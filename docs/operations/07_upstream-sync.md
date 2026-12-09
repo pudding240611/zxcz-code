@@ -12,7 +12,7 @@ t3 radar scan --project <project-id> --fetch --dry-run
 t3 radar scan --project <project-id> --fetch
 ```
 
-Review the proposals in the **Dispatch console** and accept or dismiss each one. Radar needs an `upstream` remote; `vp run fork:upstream-status` adds it if missing and prints divergence plus a dry-run merge conflict list, which is useful for judging how far a given upstream area has drifted.
+Review the proposals in the **Dispatch console** and accept or dismiss each one. Ensure the `upstream` remote points at `https://github.com/pingdotgg/t3code.git` and fetch it with `git fetch --no-tags upstream main` before inspecting or picking commits. Because `zxcz-code` starts from a standalone orphan commit without shared git ancestry with `pingdotgg/t3code`, sync changes by `cherry-pick` or manual port rather than `git merge` or `git merge-base`.
 
 ## Adopt a change
 
