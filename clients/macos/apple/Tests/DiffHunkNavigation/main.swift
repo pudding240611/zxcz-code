@@ -6,13 +6,53 @@ struct FfiDiffLine: Equatable {
     let text: String
 }
 struct FfiDiffHunk: Equatable { let oldStart, newStart: UInt32; var lines: [FfiDiffLine] = [] }
-struct FfiDiffFile: Equatable { let path: String; let isBinary: Bool; var hunks: [FfiDiffHunk] }
+struct FfiDiffRepository: Equatable { let id, name, relativePath: String }
+struct FfiDiffFile: Equatable {
+    let path: String
+    let isBinary: Bool
+    var hunks: [FfiDiffHunk]
+    var repository: FfiDiffRepository? = nil
+}
 
 let start = FfiDiffHunk(oldStart: 0, newStart: 1)
 let middle = FfiDiffHunk(oldStart: 15, newStart: 19)
 let end = FfiDiffHunk(oldStart: 35, newStart: 0)
 let alpha = FfiDiffFile(path: "alpha.swift", isBinary: false, hunks: [start, middle, end])
-let beta = FfiDiffFile(path: "beta.swift", isBinary: false, hunks: [start, middle])
+let west = FfiDiffRepository(id: "/private/example/west", name: "West", relativePath: "West")
+let east = FfiDiffRepository(id: "/private/example/east", name: "East", relativePath: "../East")
+let beta = FfiDiffFile(path: alpha.path, isBinary: false, hunks: [start, middle], repository: west)
+let gamma = FfiDiffFile(path: alpha.path, isBinary: false, hunks: [start, middle, end], repository: east)
+let files = DiffFileList([alpha, beta, gamma])
+precondition(Set(files.files.map(\.diffID)).count == 3)
+precondition(files.selected(beta.diffID) == beta && files.selected(gamma.diffID) == gamma)
+precondition(files.selected(nil) == alpha && DiffFileList([beta, alpha]).selected(gamma.diffID) == beta)
+precondition(files.repositoryLabel(for: alpha) == "Thread folder")
+precondition(files.repositoryLabel(for: beta) == "Repository: West")
+precondition(files.repositoryLabel(for: gamma) == "Repository: East (../East)")
+precondition(DiffFileList([gamma]).repositoryLabel(for: gamma) == nil)
+
+// Even identical or unusable display metadata must not expose a server path or label both rows alike.
+var hiddenWest = beta, hiddenEast = gamma
+hiddenWest.repository = .init(id: west.id, name: "/private/local/example", relativePath: "/private/example")
+hiddenEast.repository = .init(id: east.id, name: #"C:\Private\Example"#, relativePath: #"C:/Private/Example"#)
+let privateFiles = DiffFileList([hiddenWest, hiddenEast])
+precondition(privateFiles.repositoryLabel(for: hiddenWest) == "Repository 2")
+precondition(privateFiles.repositoryLabel(for: hiddenEast) == "Repository 1")
+precondition(hiddenWest.diffID == beta.diffID) // renaming or redacting a label does not change identity.
+
+// On a Linux host both the tracked directory and the file name can differ by Unicode normalization.
+let nfc = "caf\u{e9}", nfd = "cafe\u{301}"
+func unicodeFile(_ path: String, _ repositoryID: String, _ hunks: [FfiDiffHunk]) -> FfiDiffFile {
+    FfiDiffFile(path: path, isBinary: false, hunks: hunks,
+                repository: .init(id: repositoryID, name: "Cafe", relativePath: ""))
+}
+let repoA = unicodeFile("README.md", nfc, [start]), repoB = unicodeFile("README.md", nfd, [middle, end])
+let pathA = unicodeFile(nfc, nfc, [start]), pathB = unicodeFile(nfd, nfc, [middle, end])
+let unicode = DiffFileList([repoA, repoB, pathA, pathB])
+precondition(Set(unicode.files.map(\.diffID)).count == 4, "native identity collapsed byte-distinct Linux paths")
+precondition(unicode.selected(repoB.diffID)?.hunks == [middle, end] && unicode.selected(pathB.diffID)?.hunks == [middle, end])
+precondition(unicode.repositoryLabel(for: repoA) == "Repository 2: Cafe" && unicode.repositoryLabel(for: repoB) == "Repository 1: Cafe")
+precondition(unicode.repositoryLabel(for: pathA) == nil && unicode.repositoryLabel(for: pathB) == nil)
 
 let first = DiffHunkNavigation(file: alpha, selection: nil)
 precondition(first.current?.index == 0 && first.previous == nil && first.next?.index == 1)
@@ -50,10 +90,15 @@ precondition(review.takeFocus(for: destination, revision: review.revision))
 precondition(review.show(destination, revision: review.revision))
 review.accept(beta)
 precondition(!review.takeFocus(for: destination, revision: review.revision))
+let westTarget = DiffHunkLocation(file: beta, index: 1)
+var eastReview = DiffHunkReview(file: gamma)
+precondition(!eastReview.show(westTarget, revision: eastReview.revision)) // new detail, same revision/offsets
+precondition(eastReview.show(DiffHunkLocation(file: gamma, index: 1), revision: eastReview.revision))
+precondition(!eastReview.takeFocus(for: westTarget, revision: eastReview.revision))
 
 // The second file deliberately shares the first two hunk positions with the first.
 let switched = DiffHunkNavigation(file: beta, selection: second.current)
-precondition(switched.current?.filePath == beta.path && switched.current?.index == 0)
+precondition(switched.current?.fileID == beta.diffID && switched.current?.index == 0)
 precondition(switched.previous == nil && switched.next?.index == 1)
 let reordered = FfiDiffFile(path: alpha.path, isBinary: false, hunks: [start, end, middle])
 precondition(DiffHunkNavigation(file: reordered, selection: second.current).current?.index == 0)

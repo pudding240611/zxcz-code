@@ -416,117 +416,94 @@ fn push_span(
 
 /// Parses a standard git unified diff into structured files, hunks, and numbered lines.
 pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
-    let truncated = raw.ends_with("\n\n[truncated]") || raw.contains("\n[truncated]");
+    enum State {
+        Headers,
+        GitHeader,
+        Hunk(HunkRange, HunkRange),
+        Recovering,
+    }
     let mut files: Vec<DiffFile> = Vec::new();
-    let mut current_file: Option<DiffFile> = None;
-    let mut current_hunk: Option<DiffHunk> = None;
-    let mut old_ln: u32 = 0;
-    let mut new_ln: u32 = 0;
+    let mut state = State::Headers;
+    let mut truncated = false;
+    let mut lines = raw.lines().peekable();
 
-    let finish_hunk = |file: &mut Option<DiffFile>, hunk: &mut Option<DiffHunk>| {
-        if let (Some(f), Some(h)) = (file.as_mut(), hunk.take()) {
-            f.hunks.push(h);
-        }
-    };
-    let finish_file =
-        |files: &mut Vec<DiffFile>, file: &mut Option<DiffFile>, hunk: &mut Option<DiffHunk>| {
-            finish_hunk(file, hunk);
-            if let Some(f) = file.take() {
-                files.push(f);
-            }
-        };
-
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            finish_file(&mut files, &mut current_file, &mut current_hunk);
-            let (old_p, new_p) = parse_diff_git_header(rest);
-            current_file = Some(DiffFile {
-                path: new_p.clone(),
-                old_path: if old_p != new_p { Some(old_p) } else { None },
-                additions: 0,
-                deletions: 0,
-                is_binary: false,
-                hunks: Vec::new(),
-            });
+    while let Some(line) = lines.next() {
+        if line == "[truncated]" {
+            truncated = true;
+            state = State::Recovering;
             continue;
         }
-        if line.starts_with("Binary files ") || line == "GIT binary patch" {
-            if let Some(f) = current_file.as_mut() {
-                f.is_binary = true;
-            }
-            continue;
+        if line.starts_with("\\ ") {
+            continue; // A no-newline annotation belongs to neither side.
         }
-        if let Some(rest) = line.strip_prefix("--- ") {
-            if current_file.is_none() {
-                current_file = Some(DiffFile {
-                    path: strip_ab_prefix(rest).to_string(),
-                    old_path: None,
-                    additions: 0,
-                    deletions: 0,
-                    is_binary: false,
-                    hunks: Vec::new(),
-                });
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let p = strip_ab_prefix(rest);
-            if p != "/dev/null"
-                && let Some(f) = current_file.as_mut()
+        if let State::Hunk(old, new) = &mut state {
+            // Even "--- " and "+++ " are payload when they fit the declared ranges.
+            if let Some(file) = files.last_mut()
+                && let Some(hunk) = file.hunks.last_mut()
+                && let Some(row) = hunk_line(line, old, new)
             {
-                f.path = p.to_string();
-            }
-            continue;
-        }
-        if line.starts_with("@@ ") {
-            finish_hunk(&mut current_file, &mut current_hunk);
-            let (o, n) = parse_hunk_starts(line);
-            old_ln = o;
-            new_ln = n;
-            current_hunk = Some(DiffHunk {
-                header: line.to_string(),
-                old_start: o,
-                new_start: n,
-                lines: Vec::new(),
-            });
-            continue;
-        }
-        if let Some(hunk) = current_hunk.as_mut() {
-            if let Some(text) = line.strip_prefix('+') {
-                if let Some(f) = current_file.as_mut() {
-                    f.additions += 1;
+                match row.kind {
+                    DiffLineKind::Added => file.additions += 1,
+                    DiffLineKind::Removed => file.deletions += 1,
+                    DiffLineKind::Context => {}
                 }
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Added,
-                    old_line: None,
-                    new_line: Some(new_ln),
-                    text: text.to_string(),
-                });
-                new_ln += 1;
-            } else if let Some(text) = line.strip_prefix('-') {
-                if let Some(f) = current_file.as_mut() {
-                    f.deletions += 1;
-                }
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Removed,
-                    old_line: Some(old_ln),
-                    new_line: None,
-                    text: text.to_string(),
-                });
-                old_ln += 1;
-            } else if let Some(text) = line.strip_prefix(' ') {
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Context,
-                    old_line: Some(old_ln),
-                    new_line: Some(new_ln),
-                    text: text.to_string(),
-                });
-                old_ln += 1;
-                new_ln += 1;
+                hunk.lines.push(row);
+                continue;
             }
+            state = if old.left == 0 && new.left == 0 {
+                State::Headers
+            } else {
+                State::Recovering
+            };
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let (old, new) = parse_diff_git_header(rest);
+            files.push(diff_file(&old, &new));
+            state = State::GitHeader;
+        } else if let Some(old) = line.strip_prefix("--- ")
+            && let Some(new) = lines.peek().copied().and_then(|l| l.strip_prefix("+++ "))
+        {
+            // After malformed input a bare pair could still be user text.
+            if matches!(state, State::Recovering)
+                && !lines
+                    .clone()
+                    .nth(1)
+                    .is_some_and(|s| hunk_ranges(s).is_some() || is_binary_header(s))
+            {
+                continue;
+            }
+            lines.next();
+            let old = unified_path(old);
+            let new = unified_path(new);
+            if let Some(file) = files.last_mut().filter(|_| matches!(state, State::GitHeader))
+            {
+                if new != "/dev/null" {
+                    file.path = new.to_owned();
+                }
+            } else {
+                files.push(diff_file(old, new));
+            }
+            state = State::Headers;
+        } else if line.starts_with("@@ ") {
+            state = State::Recovering;
+            if let Some(file) = files.last_mut()
+                && let Some((old, new)) = hunk_ranges(line)
+            {
+                file.hunks.push(DiffHunk {
+                    header: line.to_owned(),
+                    old_start: old.next,
+                    new_start: new.next,
+                    lines: Vec::new(),
+                });
+                state = State::Hunk(old, new);
+            }
+        } else if is_binary_header(line)
+            && let Some(file) = files.last_mut()
+        {
+            file.is_binary = true;
+            state = State::Headers;
         }
     }
-    finish_file(&mut files, &mut current_file, &mut current_hunk);
 
     let total_additions = files.iter().map(|f| f.additions).sum();
     let total_deletions = files.iter().map(|f| f.deletions).sum();
@@ -557,21 +534,76 @@ fn parse_diff_git_header(rest: &str) -> (String, String) {
     }
 }
 
-fn parse_hunk_starts(header: &str) -> (u32, u32) {
-    let mut old_start = 1;
-    let mut new_start = 1;
-    for tok in header.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix('-') {
-            if let Some(num) = rest.split(',').next().and_then(|s| s.parse::<u32>().ok()) {
-                old_start = num;
-            }
-        } else if let Some(rest) = tok.strip_prefix('+')
-            && let Some(num) = rest.split(',').next().and_then(|s| s.parse::<u32>().ok())
-        {
-            new_start = num;
-        }
+fn diff_file(old: &str, new: &str) -> DiffFile {
+    DiffFile {
+        path: if new == "/dev/null" { old } else { new }.to_owned(),
+        old_path: (old != new && old != "/dev/null" && new != "/dev/null").then(|| old.to_owned()),
+        additions: 0,
+        deletions: 0,
+        is_binary: false,
+        hunks: Vec::new(),
     }
-    (old_start, new_start)
+}
+
+fn is_binary_header(line: &str) -> bool {
+    line.starts_with("Binary files ") || line == "GIT binary patch"
+}
+
+fn unified_path(s: &str) -> &str {
+    strip_ab_prefix(s.split_once('\t').map_or(s, |(path, _)| path))
+}
+
+struct HunkRange {
+    next: u32,
+    left: u32,
+}
+
+impl HunkRange {
+    fn parse(range: &str) -> Option<Self> {
+        if !range.bytes().all(|c| c.is_ascii_digit() || c == b',') {
+            return None;
+        }
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        let next = start.parse::<u32>().ok()?;
+        let left = count.parse::<u32>().ok()?;
+        if left > 0 && (next == 0 || next.checked_add(left - 1).is_none()) {
+            return None;
+        }
+        Some(Self { next, left })
+    }
+
+    fn take(&mut self) -> u32 {
+        let n = self.next;
+        self.left -= 1;
+        if self.left > 0 {
+            self.next += 1;
+        }
+        n
+    }
+}
+
+fn hunk_ranges(line: &str) -> Option<(HunkRange, HunkRange)> {
+    let mut fields = line.strip_prefix("@@ ")?.split_ascii_whitespace();
+    let old = HunkRange::parse(fields.next()?.strip_prefix('-')?)?;
+    let new = HunkRange::parse(fields.next()?.strip_prefix('+')?)?;
+    (fields.next() == Some("@@")).then_some((old, new))
+}
+
+fn hunk_line(line: &str, old: &mut HunkRange, new: &mut HunkRange) -> Option<DiffLine> {
+    let (kind, old_line, new_line) = match line.as_bytes().first()? {
+        b'+' if new.left > 0 => (DiffLineKind::Added, None, Some(new.take())),
+        b'-' if old.left > 0 => (DiffLineKind::Removed, Some(old.take()), None),
+        b' ' if old.left > 0 && new.left > 0 => {
+            (DiffLineKind::Context, Some(old.take()), Some(new.take()))
+        }
+        _ => return None,
+    };
+    Some(DiffLine {
+        kind,
+        old_line,
+        new_line,
+        text: line[1..].to_owned(),
+    })
 }
 
 /// Content-hashed cache for rendered Markdown blocks so 30Hz streaming only re-parses active rows.
@@ -680,6 +712,110 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(lines[2].kind, DiffLineKind::Added);
         assert_eq!(lines[2].new_line, Some(11));
         assert_eq!(lines[3].new_line, Some(12));
+    }
+
+    #[test]
+    fn header_like_sql_and_text_are_numbered_hunk_lines() {
+        let parsed = parse_unified_diff(concat!(
+            "diff --git a/query.sql b/query.sql\n--- a/query.sql\n+++ b/query.sql\n",
+            "@@ -10,3 +10,4 @@ report -300 +700\n context\n",
+            "--- old SQL comment\n+++ new heading\n+extra\n after\n",
+            "@@ -42 +43 @@\n--- a/pretend.sql\n\\ No newline at end of file\n+++ b/pretend.sql\n",
+        ));
+        assert_eq!(parsed.files.len(), 1);
+        let file = &parsed.files[0];
+        assert_eq!(file.path, "query.sql");
+        assert_eq!((file.additions, file.deletions), (3, 2));
+        assert_eq!((parsed.total_additions, parsed.total_deletions), (3, 2));
+        assert_eq!(file.hunks.len(), 2);
+        let rows: Vec<_> = file
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .map(|l| (l.kind, l.old_line, l.new_line, l.text.as_str()))
+            .collect();
+        use DiffLineKind::*;
+        assert_eq!(
+            rows,
+            [
+                (Context, Some(10), Some(10), "context"),
+                (Removed, Some(11), None, "-- old SQL comment"),
+                (Added, None, Some(11), "++ new heading"),
+                (Added, None, Some(12), "extra"),
+                (Context, Some(12), Some(13), "after"),
+                (Removed, Some(42), None, "-- a/pretend.sql"),
+                (Added, None, Some(43), "++ b/pretend.sql"),
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_file_boundaries_follow_empty_and_implicit_ranges() {
+        let parsed = parse_unified_diff(concat!(
+            "--- /dev/null\t2020-01-01\n+++ b/new file\t2020-01-02\n",
+            "@@ -0,0 +1,2 @@\n+++ added text\n+last\n\\ No newline at end of file\n",
+            "--- a/old file\t2020-01-02\n+++ /dev/null\t2020-01-03\n",
+            "@@ -1,2 +0,0 @@\n--- removed text\n-last\n",
+            "--- a/third\n+++ b/third\n@@ -1 +1 @@\n shared\n",
+        ));
+        let files: Vec<_> = parsed
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.additions, f.deletions, f.hunks.len()))
+            .collect();
+        assert_eq!(
+            files,
+            [("new file", 2, 0, 1), ("old file", 0, 2, 1), ("third", 0, 0, 1)]
+        );
+        assert_eq!((parsed.total_additions, parsed.total_deletions), (2, 2));
+        let added = &parsed.files[0].hunks[0];
+        let deleted = &parsed.files[1].hunks[0];
+        assert_eq!((added.old_start, added.new_start), (0, 1));
+        assert_eq!((deleted.old_start, deleted.new_start), (1, 0));
+        for (i, (a, d)) in added.lines.iter().zip(&deleted.lines).enumerate() {
+            let n = Some(i as u32 + 1);
+            assert_eq!((a.old_line, a.new_line), (None, n));
+            assert_eq!((d.old_line, d.new_line), (n, None));
+        }
+        assert_eq!(added.lines[0].text, "++ added text");
+        assert_eq!(deleted.lines[0].text, "-- removed text");
+    }
+
+    #[test]
+    fn incomplete_or_invalid_hunks_do_not_number_unrelated_text() {
+        let parsed = parse_unified_diff(concat!(
+            "diff --git a/first b/first\n--- a/first\n+++ b/first\n",
+            "@@ -4,3 +7,2 @@\n kept\n-tail\n[truncated]\n+not a row\n",
+            "@@ -missing +9 @@\n-not a row\n--- fake name\n+++ fake name\n+not a row\n",
+            "@@ -8 +9 not closed\n+not a row\n",
+            "@@ -4294967295,2 +0,0 @@\n-not a row\n",
+            "@@ -0,0 +4294967295 @@\n+last coordinate\n+outside declared range\n+++ not a path\n",
+            "@@ -invalid +missing @@\n--- a/recovered\n+++ b/recovered\n@@ -1 +1 @@\n context\n",
+            "diff --git a/old.bin b/new.bin\nsimilarity index 88%\n",
+            "rename from old.bin\nrename to new.bin\n",
+            "Binary files a/old.bin and b/new.bin differ\n",
+        ));
+        assert!(parsed.truncated);
+        assert_eq!(parsed.files.len(), 3);
+        assert_eq!((parsed.total_additions, parsed.total_deletions), (1, 1));
+        let file = &parsed.files[0];
+        assert_eq!((file.path.as_str(), file.hunks.len()), ("first", 2));
+        assert_eq!(file.hunks[0].lines.len(), 2);
+        let last = &file.hunks[1].lines;
+        assert_eq!(last.len(), 1);
+        assert_eq!(
+            (last[0].new_line, last[0].text.as_str()),
+            (Some(u32::MAX), "last coordinate")
+        );
+        let recovered = &parsed.files[1];
+        assert_eq!(recovered.path, "recovered");
+        assert_eq!(recovered.hunks[0].lines[0].new_line, Some(1));
+        let rename = &parsed.files[2];
+        assert_eq!(
+            (rename.old_path.as_deref(), rename.path.as_str()),
+            (Some("old.bin"), "new.bin")
+        );
+        assert!(rename.is_binary && rename.hunks.is_empty());
     }
 
     #[test]

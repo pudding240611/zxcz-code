@@ -4,15 +4,7 @@ struct DiffInspectorView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedFilePath: String?
-
-    private var activeFile: FfiDiffFile? {
-        guard let diff = store.activeDiff else { return nil }
-        if let path = selectedFilePath, let match = diff.files.first(where: { $0.path == path }) {
-            return match
-        }
-        return diff.files.first
-    }
+    @State private var selectedFileID: DiffFileID?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -61,13 +53,24 @@ struct DiffInspectorView: View {
                 ProgressView("Loading diff...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let diff = store.activeDiff, !diff.files.isEmpty {
+                let files = DiffFileList(diff.files)
                 HSplitView {
-                    List(diff.files, id: \.path, selection: $selectedFilePath) { file in
+                    List(files.files, id: \.diffID, selection: $selectedFileID) { file in
+                        let repository = files.repositoryLabel(for: file)
                         HStack(spacing: 6) {
-                            Text(file.path)
-                                .font(.callout.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: file.path)
+                                    .font(.callout.monospaced())
+                                    .accessibilityLabel(Text(verbatim: repository.map { "\(file.path), \($0)" } ?? file.path))
+                                if let repository {
+                                    Text(verbatim: repository)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                             Spacer()
                             if file.additions > 0 {
                                 Text("+\(file.additions)")
@@ -80,18 +83,18 @@ struct DiffInspectorView: View {
                                     .foregroundStyle(.red)
                             }
                         }
-                        .tag(file.path)
+                        .tag(file.diffID)
                     }
                     .frame(minWidth: 220, idealWidth: 260, maxWidth: 360)
 
-                    if let file = activeFile {
+                    if let file = files.selected(selectedFileID) {
                         FileDiffView(file: file)
-                            .id(file.path)
+                            .id(file.diffID)
                     }
                 }
-                .onChange(of: diff.files.map(\.path), initial: true) { _, paths in
-                    if !paths.contains(where: { $0 == selectedFilePath }) {
-                        selectedFilePath = paths.first
+                .onChange(of: diff.files.map(\.diffID), initial: true) { _, ids in
+                    if !ids.contains(where: { $0 == selectedFileID }) {
+                        selectedFileID = ids.first
                     }
                 }
             } else {

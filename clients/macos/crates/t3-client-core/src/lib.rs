@@ -1,4 +1,5 @@
 mod archive;
+mod checkpoint_diff;
 pub use archive::{FfiArchivedThread, ThreadArchive};
 mod pairing;
 pub use pairing::{FfiPairedSession, PreparedPairing};
@@ -10,14 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use phase2::{
-    FfiDiffFile, FfiDiffHunk, FfiDiffLine, FfiDiffLineKind, FfiHostTelemetry,
+    FfiDiffFile, FfiDiffHunk, FfiDiffLine, FfiDiffLineKind, FfiDiffRepository, FfiHostTelemetry,
     FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel, FfiQuotaAccount,
     FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan, FfiWebCodexOverview, FfiWebCodexRunner,
 };
 use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
-use t3_render::{RenderCache, parse_unified_diff};
+use t3_render::RenderCache;
 use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, PendingRequestCard, SessionCredentials,
     SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SupervisorEvent, SupervisorHandle,
@@ -948,24 +949,7 @@ impl T3ClientCore {
         let res = self
             .runtime
             .block_on(handle.call_rpc(methods::GET_FULL_THREAD_DIFF, payload))?;
-        let mut combined = res
-            .get("diff")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if let Some(repos) = res.get("repositories").and_then(Value::as_array) {
-            for repo in repos {
-                if let Some(rd) = repo.get("diff").and_then(Value::as_str)
-                    && !rd.trim().is_empty()
-                {
-                    if !combined.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(rd);
-                }
-            }
-        }
-        Ok(Some(parse_unified_diff(&combined).into()))
+        checkpoint_diff::parse(&res).map(Some)
     }
 
     pub fn prepare_proposal_read(

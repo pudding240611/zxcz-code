@@ -231,6 +231,13 @@ impl From<DiffHunk> for FfiDiffHunk {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDiffRepository {
+    pub id: String,
+    pub name: String,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiDiffFile {
     pub path: String,
     pub old_path: Option<String>,
@@ -238,6 +245,8 @@ pub struct FfiDiffFile {
     pub deletions: u32,
     pub is_binary: bool,
     pub hunks: Vec<FfiDiffHunk>,
+    #[uniffi(default = None)]
+    pub repository: Option<FfiDiffRepository>,
 }
 
 impl From<DiffFile> for FfiDiffFile {
@@ -249,6 +258,7 @@ impl From<DiffFile> for FfiDiffFile {
             deletions: f.deletions,
             is_binary: f.is_binary,
             hunks: f.hunks.into_iter().map(Into::into).collect(),
+            repository: None,
         }
     }
 }

@@ -1,11 +1,74 @@
+// Swift String equality normalizes Unicode, but Git paths on the host are byte-exact.
+private struct DiffPathBytes: Hashable {
+    let bytes: String.UTF8View
+
+    init(_ path: String) { bytes = path.utf8 }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.bytes.elementsEqual(rhs.bytes) }
+    func hash(into hasher: inout Hasher) { for byte in bytes { hasher.combine(byte) } }
+}
+
+struct DiffFileID: Hashable {
+    fileprivate let repositoryID: DiffPathBytes?
+    fileprivate let path: DiffPathBytes
+}
+
+extension FfiDiffFile {
+    var diffID: DiffFileID { DiffFileID(repositoryID: repository.map { DiffPathBytes($0.id) }, path: DiffPathBytes(path)) }
+}
+
+struct DiffFileList {
+    let files: [FfiDiffFile]
+    private let duplicatePaths: Set<DiffPathBytes>
+    private let repositoryLabels: [DiffPathBytes: String]
+
+    init(_ files: [FfiDiffFile]) {
+        self.files = files
+        var seen: Set<DiffPathBytes> = [], duplicates: Set<DiffPathBytes> = []
+        for path in files.lazy.map({ $0.diffID.path }) where !seen.insert(path).inserted { duplicates.insert(path) }
+        duplicatePaths = duplicates
+
+        var repositories: [DiffPathBytes: FfiDiffRepository] = [:]
+        for file in files where duplicates.contains(file.diffID.path) {
+            if let repository = file.repository { repositories[DiffPathBytes(repository.id)] = repository }
+        }
+        var labels: [DiffPathBytes: String] = [:]
+        for (caption, group) in Dictionary(grouping: repositories.values, by: Self.caption) {
+            for (i, repo) in group.sorted(by: { $0.id.utf8.lexicographicallyPrecedes($1.id.utf8) }).enumerated() {
+                let prefix = group.count == 1 ? "Repository" : "Repository \(i + 1)"
+                labels[DiffPathBytes(repo.id)] = caption.isEmpty ? prefix : "\(prefix): \(caption)"
+            }
+        }
+        repositoryLabels = labels
+    }
+
+    func selected(_ id: DiffFileID?) -> FfiDiffFile? {
+        files.first(where: { $0.diffID == id }) ?? files.first
+    }
+
+    func repositoryLabel(for file: FfiDiffFile) -> String? {
+        guard duplicatePaths.contains(file.diffID.path) else { return nil }
+        guard let repository = file.repository else { return "Thread folder" }
+        return repositoryLabels[DiffPathBytes(repository.id)]
+    }
+
+    private static func caption(_ repo: FfiDiffRepository) -> String {
+        // The server's stable ID may be an absolute path. Only display a name and a relative hint.
+        let name = repo.name.contains(where: { "/\\:".contains($0) }) ? "" : repo.name
+        let path = repo.relativePath
+        guard !path.isEmpty, path != ".", path != name, !path.hasPrefix("/"),
+              !path.hasPrefix("~"), !path.contains("\\"), !path.contains(":") else { return name }
+        return name.isEmpty ? path : "\(name) (\(path))"
+    }
+}
+
 struct DiffHunkLocation: Hashable {
-    let filePath: String
+    let fileID: DiffFileID
     let index: Int
     let oldStart: UInt32
     let newStart: UInt32
 
     init(file: FfiDiffFile, index: Int) {
-        filePath = file.path
+        fileID = file.diffID
         self.index = index
         oldStart = file.hunks[index].oldStart
         newStart = file.hunks[index].newStart
