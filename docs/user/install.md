@@ -28,7 +28,7 @@ There is no standalone `t3` binary for Intel Macs—use the desktop app, or buil
 
 ```bash
 git clone https://github.com/pudding240611/zxcz-code
-cd t3code && vp i && vp run build:desktop
+cd zxcz-code && vp i && vp run build:desktop
 node apps/server/dist/bin.mjs
 ```
 

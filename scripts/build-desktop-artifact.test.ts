@@ -543,7 +543,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         {
           provider: "github",
           owner: "pudding240611",
-          repo: "t3code",
+          repo: "zxcz-code",
           releaseType: "release",
         },
       ]);
