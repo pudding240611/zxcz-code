@@ -578,44 +578,67 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
   }).pipe(Effect.withSpan("Workflows.fireOpened"));
 
-  const noChecksSince = new Map<string, number>();
+  type WatchPoll = { readonly openedAt: string; at?: number; noChecksSince?: number | undefined };
+  let polls = new Map<string, WatchPoll>();
+  // Only serialize the snapshot, not the host reads. A wait that ends elsewhere drops out here.
+  const openWatches = (yield* Semaphore.make(1)).withPermit(
+    Effect.map(store.watches, (waits) => {
+      const active = new Map<string, WatchPoll>();
+      const batch = waits.map((wait) => {
+        const watch = WorkflowStore.jsonValue(wait.watch_json ?? "null");
+        if (typeof watch === "object" && watch !== null && "agent" in watch) return { wait };
+        const previous = polls.get(wait.token);
+        const poll =
+          previous?.openedAt === wait.opened_at ? previous : { openedAt: wait.opened_at };
+        active.set(wait.token, poll);
+        return { wait, poll, watch: watch as unknown as PullRequestWatch };
+      });
+      polls = active;
+      return batch;
+    }),
+  );
   /** End each wait on a pull request that has got where the wait wanted it. */
   const fireWatches = Effect.gen(function* () {
+    const batch = yield* openWatches;
     const now = DateTime.toEpochMillis(yield* DateTime.now);
-    for (const wait of yield* store.watches) {
-      const watched = WorkflowStore.jsonValue(wait.watch_json ?? "null");
-      // An agent's turn is watched by a fiber of its own, started again here after a reload.
-      if (typeof watched === "object" && watched !== null && "agent" in watched) {
+    for (const { wait, poll, watch } of batch) {
+      if (poll === undefined) {
         yield* seeTurn(wait);
         continue;
       }
-      const id = `watch:${wait.run_id}/${wait.name}`;
-      const last = lookedAt.get(id);
-      if (last !== undefined && now - last < Duration.toMillis(LOOK_EVERY)) continue;
-      lookedAt.set(id, now);
-      const watch = watched as unknown as PullRequestWatch;
+      if (
+        polls.get(wait.token) !== poll ||
+        (poll.at !== undefined && now - poll.at < Duration.toMillis(LOOK_EVERY))
+      )
+        continue;
+      poll.at = now;
       yield* forge.pullRequests.read(watch.pullRequest as PullRequestAddress).pipe(
         // Each look keeps where the pull request stands on the wait's own step.
         Effect.provideContext(stepReferences(store, wait.run_id, wait.name)),
         Effect.flatMap(
           Effect.fnUntraced(function* (detail) {
+            // A newer poll or a different wait generation owns the result now.
+            if (polls.get(wait.token) !== poll || poll.at !== now) return;
             const standing = standingOf(detail);
             // How long the host has listed no checks, not how long the wait is open: a push can
             // clear the list for a moment in the middle of a long wait.
-            if (standing.checks !== "none") noChecksSince.delete(id);
-            else if (!noChecksSince.has(id)) noChecksSince.set(id, now);
-            const without = now - (noChecksSince.get(id) ?? now);
+            if (standing.checks === "none") poll.noChecksSince ??= now;
+            else poll.noChecksSince = undefined;
+            const without = now - (poll.noChecksSince ?? now);
             if (!isSettled(watch.until, standing, without)) return;
             const woke = { expired: false, value: standing };
-            if (!(yield* store.waitSignalled(wait.run_id, wait.name, woke))) return;
-            lookedAt.delete(id);
-            noChecksSince.delete(id);
+            if (!(yield* store.waitSignalled(wait.run_id, wait.name, woke, undefined, wait)))
+              return;
             yield* wake(wait, woke);
           }),
         ),
         // The wait's own timeout is what ends a wait on something that cannot be read.
         Effect.catch((error) =>
-          Effect.logWarning("A workflow could not look at a pull request", { wait: id, error }),
+          Effect.logWarning("A workflow could not look at a pull request", {
+            runId: wait.run_id,
+            wait: wait.name,
+            error,
+          }),
         ),
       );
     }

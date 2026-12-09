@@ -297,12 +297,14 @@ export class WorkflowStore extends Context.Service<
     /**
      * Claims an open wait for one wake and keeps what it is woken with. False when something else
      * already claimed it. A signal's id is recorded with the claim, so a retry never claims twice.
+     * A host lookup can pin the generation it observed so it cannot claim a replacement.
      */
     readonly waitSignalled: (
       runId: string,
       name: string,
       woke: Schema.Json,
       signalId?: string,
+      observed?: Pick<WaitRow, "token" | "opened_at">,
     ) => Effect.Effect<boolean>;
     /** Waits claimed a while ago whose runs are still not past them: their wake is redone. */
     readonly waitsToWake: Effect.Effect<ReadonlyArray<WaitRow>>;
@@ -1188,12 +1190,13 @@ export const make = Effect.gen(function* () {
       );
     }),
     waitSignalled: Effect.fn("WorkflowStore.waitSignalled")(
-      function* (runId, name, woke, signalId) {
+      function* (runId, name, woke, signalId, observed) {
         const at = yield* now;
         const taken = yield* sql`
           UPDATE workflow_waits SET signalled_at = ${at}, woke_json = ${jsonText(woke)}
           WHERE run_id = ${runId} AND name = ${name} AND signalled_at IS NULL
             AND quota_json IS NULL
+            ${observed === undefined ? sql`` : sql`AND token = ${observed.token} AND opened_at = ${observed.opened_at}`}
             AND EXISTS (
               SELECT 1 FROM workflow_runs WHERE run_id = ${runId} AND ended_at IS NULL
             )

@@ -3665,6 +3665,101 @@ it.effect("a wait on a pull request ends when its checks have, and says how", ()
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
+it.effect("retiring one pull request watch forgets its grace without resetting a live watch", () =>
+  Effect.gen(function* () {
+    const exposed = exposedStore();
+    const read = yield* Deferred.make<void>();
+    const write = yield* Deferred.make<void>();
+    const gated = Layer.effect(
+      WorkflowStore.WorkflowStore,
+      Effect.map(WorkflowStore.WorkflowStore, (real) =>
+        WorkflowStore.WorkflowStore.of({
+          ...real,
+          waitSignalled: (...input) =>
+            input[0] === "racing"
+              ? Effect.andThen(
+                  Deferred.succeed(read, undefined),
+                  Effect.andThen(Deferred.await(write), real.waitSignalled(...input)),
+                )
+              : real.waitSignalled(...input),
+        }),
+      ),
+    ).pipe(Layer.provide(exposed.layer));
+    const { boot, clock, forge } = yield* harness(gated);
+    forge.pullRequest.checks.length = 0;
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const store = yield* exposed.store;
+        const open = (runId: string) =>
+          Effect.gen(function* () {
+            yield* store.runStarted({
+              runId,
+              workflow: "land",
+              version: 1,
+              engineTag: "land@1",
+              idempotencyKey: runId,
+              input: {},
+            });
+            yield* store.runPaused(runId, "held", true);
+            yield* store.waitOpened({
+              runId,
+              name: "checks",
+              workflow: "land",
+              key: undefined,
+              token: runId,
+              requestJson: null,
+              schemaJson: "{}",
+              deadline: null,
+              watchJson: WorkflowStore.jsonText({
+                kind: "pullRequest",
+                until: "checks",
+                pullRequest: { project: PROJECT, url: forge.pullRequest.url },
+              }),
+            });
+          });
+        const retire = (id: string) =>
+          Effect.gen(function* () {
+            yield* store.runEnded(id, "skipped", "out of scope", null);
+            yield* store.enginePruned(id);
+            assert.equal(yield* store.pruneSkipped(0, 1), 1);
+          });
+        const openIds = Effect.map(store.watches, (rows) =>
+          rows.map((row) => row.run_id).toSorted(),
+        );
+
+        yield* clock.close;
+        yield* open("live");
+        yield* open("reused");
+        yield* open("racing");
+        yield* workflows.sweep;
+
+        // A skipped run loses its wait on completion, then its identity once retention prunes it.
+        yield* retire("reused");
+        yield* workflows.sweep;
+        assert.deepStrictEqual(yield* openIds, ["live", "racing"]);
+
+        yield* TestClock.adjust("2 minutes");
+        yield* open("reused");
+        const sweep = yield* Effect.forkChild(workflows.sweep);
+        yield* Deferred.await(read);
+        // Another worker replaces the run after our forge read, before our SQLite write.
+        yield* retire("racing");
+        yield* open("racing");
+        yield* Deferred.succeed(write, undefined);
+        yield* Fiber.join(sweep);
+        // Only the continuously open wait earned the two-minute grace.
+        assert.deepStrictEqual(yield* openIds, ["racing", "reused"]);
+        // The racing replacement was never absent from a sweep snapshot, but is a new generation.
+        yield* TestClock.adjust("1 minute");
+        yield* workflows.sweep;
+        assert.deepStrictEqual(yield* openIds, ["racing", "reused"]);
+      }).pipe(Effect.ensuring(clock.open)),
+      [],
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.effect("a step or sleep with an option it cannot read says which and what it takes", () =>
   Effect.gen(function* () {
     assert.throws(
