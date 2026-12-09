@@ -1,0 +1,342 @@
+import SwiftUI
+
+@main
+struct ZxczMacApp: App {
+    @State private var store = ClientStore()
+
+    var body: some Scene {
+        WindowGroup("zxcz Code") {
+            MainContentView()
+                .environment(store)
+                .frame(minWidth: 920, minHeight: 600)
+        }
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Thread...") {
+                    store.showNewThreadSheet = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            CommandGroup(after: .appSettings) {
+                Button("View Releases…") {
+                    store.openReleases()
+                }
+
+                Divider()
+
+                Button("Command Palette...") {
+                    store.showCommandPalette = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Button("Inspect Thread Diff") {
+                    store.showDiffInspector = true
+                }
+                .keyboardShortcut("d", modifiers: .command)
+                .disabled(store.selectedThreadId == nil)
+
+                Button("Personal Command Center (Quota / Dispatch / WebCodex)") {
+                    store.openControlCenter(.quota)
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Connect / Pair Server...") {
+                    store.showPairingSheet = true
+                }
+                .keyboardShortcut(",", modifiers: [.command, .shift])
+
+                Button("Reconnect Now") {
+                    store.reconnectNow()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+
+                Button("Open Thread in Browser") {
+                    store.openSelectedThreadInBrowser()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+            }
+        }
+
+        MenuBarExtra {
+            MenuBarHudView()
+                .environment(store)
+        } label: {
+            let hud = store.sidebar.hud
+            HStack(spacing: 4) {
+                Image(systemName: hud.pendingApprovalCount > 0 ? "exclamationmark.bubble.fill" : "terminal.fill")
+                if hud.activeRunCount > 0 {
+                    Text("\(hud.activeRunCount)")
+                        .monospacedDigit()
+                }
+            }
+        }
+        .menuBarExtraStyle(.menu)
+    }
+}
+
+private struct MainContentView: View {
+    @Environment(ClientStore.self) private var store
+
+    var body: some View {
+        @Bindable var bindable = store
+        NavigationSplitView {
+            SidebarView()
+                .navigationSplitViewColumnWidth(min: 220, ideal: 265, max: 360)
+        } detail: {
+            ThreadDetailView()
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    store.showNewThreadSheet = true
+                } label: {
+                    Label("New Thread", systemImage: "square.and.pencil")
+                }
+                .help("New Thread (⌘N)")
+
+                Button {
+                    store.showCommandPalette = true
+                } label: {
+                    Label("Command Palette", systemImage: "command")
+                }
+                .help("Command Palette (⌘K)")
+
+                Button {
+                    store.openControlCenter(.quota)
+                } label: {
+                    Label("Command Center", systemImage: "gauge.with.dots.needle.50percent")
+                }
+                .help("Quota, Dispatch & WebCodex (⌘⇧D)")
+
+                Button {
+                    store.showDiffInspector = true
+                } label: {
+                    Label("Diff", systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(store.selectedThreadId == nil)
+                .help("Inspect Thread Diff (⌘D)")
+
+                Button {
+                    store.openSelectedThreadInBrowser()
+                } label: {
+                    Label("Open in Browser", systemImage: "safari")
+                }
+                .help("Open current thread in Web browser (⌘⇧O)")
+
+                Button {
+                    store.showPairingSheet = true
+                } label: {
+                    Label("Server Connection", systemImage: "link.badge.plus")
+                }
+            }
+        }
+        .sheet(isPresented: $bindable.showPairingSheet) {
+            PairingSheet().environment(store)
+        }
+        .sheet(isPresented: $bindable.showNewThreadSheet) {
+            NewThreadSheet().environment(store)
+        }
+        .sheet(isPresented: $bindable.showCommandPalette) {
+            CommandPaletteView().environment(store)
+        }
+        .sheet(isPresented: $bindable.showDiffInspector) {
+            DiffInspectorView().environment(store)
+        }
+        .sheet(isPresented: $bindable.showControlCenter) {
+            ControlCenterSheet().environment(store)
+        }
+    }
+}
+
+private struct ThreadDetailView: View {
+    @Environment(ClientStore.self) private var store
+
+    var body: some View {
+        @Bindable var bindable = store
+        VStack(spacing: 0) {
+            if let banner = store.errorBanner {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.yellow)
+                    Text(banner)
+                        .font(.callout)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Reconnect") { store.reconnectNow() }
+                        .controlSize(.small)
+                    Button("Re-pair") { store.showPairingSheet = true }
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.red.opacity(0.14))
+            }
+
+            if let thread = store.activeThread {
+                HStack(spacing: 10) {
+                    Text(thread.title.isEmpty ? "Thread" : thread.title)
+                        .font(.headline)
+                        .lineLimit(1)
+
+                    Menu {
+                        ForEach(store.providers.filter { $0.enabled && !$0.models.isEmpty }, id: \.instanceId) { provider in
+                            Section(provider.displayName) {
+                                ForEach(provider.models, id: \.slug) { model in
+                                    Button(model.name) {
+                                        store.setActiveThreadModel(
+                                            providerInstanceId: provider.instanceId,
+                                            driver: provider.driver,
+                                            model: model.slug
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(thread.modelLabel ?? "Select Model")
+                            .font(.caption.monospaced())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.quaternary, in: Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    Button {
+                        let next = thread.interactionMode == "plan" ? "default" : "plan"
+                        store.setActiveThreadInteractionMode(next)
+                    } label: {
+                        Text(thread.interactionMode == "plan" ? "Plan" : "Default")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                thread.interactionMode == "plan" ? Color.purple.opacity(0.22) : Color.secondary.opacity(0.14),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Plan / Default interaction mode")
+
+                    Spacer()
+
+                    if thread.hasMoreHistory {
+                        Text("Bounded window")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        store.showDiffInspector = true
+                    } label: {
+                        Label("Diff", systemImage: "doc.text.magnifyingglass")
+                            .font(.caption)
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                Divider()
+
+                TranscriptTableView(
+                    rows: thread.rows,
+                    renderMarkdown: { id, text in
+                        store.renderMarkdown(itemId: id, text: text)
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if !thread.pendingRequests.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(thread.pendingRequests, id: \.requestId) { req in
+                            ApprovalBannerView(request: req)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+
+                Divider()
+
+                HStack(alignment: .bottom, spacing: 10) {
+                    ComposerTextView(
+                        text: $bindable.composerText,
+                        onSubmit: { store.sendCurrentMessage() },
+                        onTextChanged: { store.persistCurrentDraft() }
+                    )
+                    .frame(minHeight: 40, maxHeight: 140)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(.separator, lineWidth: 1)
+                    )
+
+                    if thread.activeRunId != nil {
+                        Button(role: .destructive) {
+                            store.interruptActiveRun()
+                        } label: {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.title2)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Stop active run")
+                    }
+
+                    Button {
+                        store.sendCurrentMessage()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title2)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isSending || store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help(thread.activeRunId != nil ? "Steer active run (↩)" : "Send message (↩)")
+                }
+                .padding(12)
+            } else {
+                ContentUnavailableView(
+                    "Select a Thread",
+                    systemImage: "bubble.left.and.bubble.right",
+                    description: Text("Choose a conversation from the sidebar, press ⌘N to start one, or ⌘K for commands.")
+                )
+            }
+        }
+    }
+}
+
+private struct MenuBarHudView: View {
+    @Environment(ClientStore.self) private var store
+
+    var body: some View {
+        let hud = store.sidebar.hud
+        Text("Active runs: \(hud.activeRunCount)")
+        Text("Pending approvals: \(hud.pendingApprovalCount)")
+        Text("Unread threads: \(hud.unreadThreadCount)")
+
+        if let tel = store.hostTelemetry {
+            Divider()
+            let mb = Double(tel.rssBytes) / (1024.0 * 1024.0)
+            Text(String(format: "Server: %.1f%% CPU · %.0f MB RSS (%d procs)", tel.cpuPercent, mb, tel.processCount))
+        }
+
+        if let firstQuota = store.quotaAccounts.first, let w = firstQuota.windows.first {
+            Text(String(format: "Quota (%@ · %@): %.0f%%", firstQuota.sourceLabel, w.label, w.usedPercent))
+        }
+
+        Divider()
+        Button("View Releases…") { store.openReleases() }
+        Button("Command Center (Quota / Dispatch / WebCodex)") {
+            store.openControlCenter(.quota)
+        }
+        Button("Reconnect Now") { store.reconnectNow() }
+        Button("Open in Browser") { store.openSelectedThreadInBrowser() }
+        Divider()
+        Button("Quit zxcz Code") {
+            store.disconnect()
+            NSApplication.shared.terminate(nil)
+        }
+    }
+}

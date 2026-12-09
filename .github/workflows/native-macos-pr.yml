@@ -1,0 +1,55 @@
+name: Native macOS client
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - clients/macos/**
+      - .cargo/config.toml
+      - .github/workflows/native-macos-pr.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-macos-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Test and build on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+        working-directory: clients/macos
+    steps:
+      # The public tree has unmapped .repos gitlinks; fetch only the native sources without credentials.
+      - name: Check out the PR merge commit
+        working-directory: .
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git init --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set --cone .cargo clients/macos
+          git fetch --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+
+      - name: Run native core and protocol tests
+        run: |
+          test "$(uname -m)" = arm64
+          cargo test --workspace --locked
+
+      - name: Build and verify the native SwiftUI executable
+        run: |
+          ./scripts/build-macos-app.sh --build-only
+          binary="$(swift build --package-path apple -c release --show-bin-path)/ZxczMac"
+          test -x "$binary"
+          lipo "$binary" -verify_arch arm64
+          libraries=$(otool -L "$binary")
+          if grep -Fq libt3_client_core <<< "$libraries"; then
+            echo 'Expected the Rust core to be linked statically.' >&2
+            exit 1
+          fi

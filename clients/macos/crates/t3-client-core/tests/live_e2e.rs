@@ -1,0 +1,247 @@
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use t3_client_core::{
+    ClientObserver, FfiConnectionState, FfiHostTelemetry, FfiProviderEntry, FfiQuotaAccount,
+    FfiSidebarViewModel, FfiSyncStatus, FfiThreadDetailViewModel, T3ClientCore,
+};
+
+#[derive(Default)]
+struct ObserverState {
+    connection: Option<FfiConnectionState>,
+    sidebar_updates: Vec<FfiSidebarViewModel>,
+    thread_updates: Vec<FfiThreadDetailViewModel>,
+    providers: Vec<FfiProviderEntry>,
+    quota_accounts: Vec<FfiQuotaAccount>,
+    telemetry: Option<FfiHostTelemetry>,
+    renewed_tokens: Vec<String>,
+}
+
+struct RecordingObserver {
+    inner: Arc<(Mutex<ObserverState>, Condvar)>,
+}
+
+impl RecordingObserver {
+    fn new() -> (Self, Arc<(Mutex<ObserverState>, Condvar)>) {
+        let inner = Arc::new((Mutex::new(ObserverState::default()), Condvar::new()));
+        (
+            Self {
+                inner: Arc::clone(&inner),
+            },
+            inner,
+        )
+    }
+}
+
+impl ClientObserver for RecordingObserver {
+    fn on_connection_changed(&self, state: FfiConnectionState) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.connection = Some(state);
+        cv.notify_all();
+    }
+
+    fn on_token_renewed(
+        &self,
+        _environment_id: String,
+        access_token: String,
+        _expires_at_epoch_secs: Option<i64>,
+    ) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.renewed_tokens.push(access_token);
+        cv.notify_all();
+    }
+
+    fn on_sidebar_updated(&self, view: FfiSidebarViewModel) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.sidebar_updates.push(view);
+        cv.notify_all();
+    }
+
+    fn on_thread_updated(&self, view: FfiThreadDetailViewModel) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.thread_updates.push(view);
+        cv.notify_all();
+    }
+
+    fn on_config_updated(
+        &self,
+        providers: Vec<FfiProviderEntry>,
+        quota_accounts: Vec<FfiQuotaAccount>,
+    ) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.providers = providers;
+        guard.quota_accounts = quota_accounts;
+        cv.notify_all();
+    }
+
+    fn on_telemetry_updated(&self, telemetry: FfiHostTelemetry) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        guard.telemetry = Some(telemetry);
+        cv.notify_all();
+    }
+}
+
+fn wait_until<F>(
+    shared: &Arc<(Mutex<ObserverState>, Condvar)>,
+    timeout: Duration,
+    mut pred: F,
+) -> bool
+where
+    F: FnMut(&ObserverState) -> bool,
+{
+    let (lock, cv) = &**shared;
+    let guard = lock.lock().unwrap();
+    let (guard, _) = cv
+        .wait_timeout_while(guard, timeout, |st| !pred(st))
+        .unwrap();
+    pred(&guard)
+}
+
+#[test]
+#[ignore = "requires an isolated test server and one-time pairing token"]
+fn live_client_core_pair_sync_cache_and_resume() {
+    let url = std::env::var("T3_LIVE_TEST_URL").expect("T3_LIVE_TEST_URL must be set");
+    let pairing_token = std::env::var("T3_LIVE_PAIRING_TOKEN")
+        .expect("T3_LIVE_PAIRING_TOKEN must be set when T3_LIVE_TEST_URL is set");
+    let directory = tempfile::tempdir().expect("create isolated cache directory");
+    let db_path = directory.path().join("cache.sqlite").to_string_lossy().into_owned();
+
+    let core = T3ClientCore::new(db_path.clone()).expect("open sqlite cache");
+    let desc = core
+        .inspect_server(url.clone(), None, None)
+        .expect("inspect server");
+    assert_eq!(desc.orchestration_protocol_version, Some(2));
+
+    let paired = core
+        .pair_server(
+            url.clone(),
+            pairing_token,
+            "t3-client-core-e2e".to_string(),
+            true,
+            None,
+            None,
+        )
+        .expect("pair via DPoP");
+    assert_eq!(paired.token_type, "DPoP");
+    assert!(paired.dpop_private_key_pem.is_some());
+
+    // 1. Cold connect -> wait for Live sidebar
+    let (obs1, state1) = RecordingObserver::new();
+    core.connect(
+        paired.environment_id.clone(),
+        url.clone(),
+        paired.access_token.clone(),
+        paired.expires_at_epoch_secs,
+        paired.dpop_private_key_pem.clone(),
+        None,
+        None,
+        Box::new(obs1),
+    )
+    .expect("connect");
+
+    assert!(
+        wait_until(&state1, Duration::from_secs(10), |st| {
+            st.sidebar_updates
+                .iter()
+                .any(|s| matches!(s.status, FfiSyncStatus::Live))
+        }),
+        "timed out waiting for live sidebar"
+    );
+
+    let first_thread_id = {
+        let guard = state1.0.lock().unwrap();
+        let live = guard
+            .sidebar_updates
+            .iter()
+            .rev()
+            .find(|s| matches!(s.status, FfiSyncStatus::Live))
+            .unwrap();
+        assert!(
+            !live.projects.is_empty(),
+            "expected projects from real server DB"
+        );
+        assert!(
+            !live.threads.is_empty(),
+            "expected threads from real server DB"
+        );
+        live.threads
+            .iter()
+            .find(|t| t.visible_item_count > 0)
+            .unwrap_or(&live.threads[0])
+            .id
+            .clone()
+    };
+
+    // 2. Open real thread -> wait for Live transcript rows (tests split-frame reassembly + SQLite persistence)
+    core.open_thread(first_thread_id.clone())
+        .expect("open thread");
+    assert!(
+        wait_until(&state1, Duration::from_secs(10), |st| {
+            st.thread_updates
+                .iter()
+                .any(|t| t.thread_id == first_thread_id && matches!(t.status, FfiSyncStatus::Live))
+        }),
+        "timed out waiting for live thread"
+    );
+    {
+        let guard = state1.0.lock().unwrap();
+        let live_t = guard
+            .thread_updates
+            .iter()
+            .rev()
+            .find(|t| t.thread_id == first_thread_id && matches!(t.status, FfiSyncStatus::Live))
+            .unwrap();
+        assert!(!live_t.rows.is_empty(), "expected transcript rows");
+        if let Some(first_text) = live_t.rows.iter().find_map(|r| r.text.clone()) {
+            let blocks = core.render_markdown("e2e-row".to_string(), first_text);
+            assert!(!blocks.is_empty(), "expected rendered markdown blocks");
+        }
+        assert!(
+            !guard.providers.is_empty(),
+            "expected providers catalog from subscribeServerConfig"
+        );
+    }
+
+    core.get_webcodex_overview().expect("get_webcodex_overview");
+
+    core.disconnect();
+    drop(core);
+
+    // 3. Reopen from the SAME SQLite file -> must emit instant Cached sidebar first, then resume Live!
+    let core2 = T3ClientCore::new(db_path.clone()).expect("reopen sqlite cache");
+    assert_eq!(core2.list_profiles().unwrap().len(), 1);
+    let (obs2, state2) = RecordingObserver::new();
+    core2
+        .connect(
+            paired.environment_id.clone(),
+            url,
+            paired.access_token,
+            paired.expires_at_epoch_secs,
+            paired.dpop_private_key_pem,
+            None,
+            None,
+            Box::new(obs2),
+        )
+        .expect("reconnect");
+
+    assert!(
+        wait_until(&state2, Duration::from_secs(10), |st| {
+            st.sidebar_updates
+                .iter()
+                .any(|s| matches!(s.status, FfiSyncStatus::Cached))
+                && st
+                    .sidebar_updates
+                    .iter()
+                    .any(|s| matches!(s.status, FfiSyncStatus::Live))
+        }),
+        "expected cached cold-start followed by live resume"
+    );
+
+    core2.disconnect();
+}

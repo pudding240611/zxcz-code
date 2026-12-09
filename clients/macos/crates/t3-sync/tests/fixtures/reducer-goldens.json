@@ -1,0 +1,685 @@
+{
+  "generator": "clients/macos/tools/gen-reducer-goldens.ts",
+  "thread": {
+    "initialProjection": {
+      "thread": {
+        "id": "thread:golden-1",
+        "projectId": "proj:golden-1",
+        "title": "Golden Thread",
+        "providerInstanceId": "codex-default",
+        "modelSelection": {
+          "provider": "codex",
+          "model": "gpt-5"
+        },
+        "runtimeMode": "full-access",
+        "interactionMode": "default",
+        "branch": "main",
+        "worktreePath": null,
+        "lineage": {
+          "parentThreadId": null,
+          "relationshipToParent": null
+        },
+        "forkedFrom": null,
+        "activeProviderThreadId": null,
+        "createdAt": "2026-12-09T00:00:00.000Z",
+        "updatedAt": "2026-12-09T00:00:00.000Z",
+        "archivedAt": null,
+        "settledOverride": null,
+        "settledAt": null,
+        "deletedAt": null
+      },
+      "runs": [],
+      "attempts": [],
+      "nodes": [],
+      "subagents": [
+        {
+          "id": "sub:1",
+          "prompt": "Audit the diff carefully",
+          "result": "Looks clean"
+        }
+      ],
+      "providerSessions": [],
+      "providerThreads": [],
+      "providerTurns": [
+        {
+          "id": "pturn:1",
+          "tokenUsage": {
+            "inputTokens": 1200,
+            "outputTokens": 340
+          }
+        }
+      ],
+      "runtimeRequests": [],
+      "messages": [
+        {
+          "id": "msg:seed",
+          "role": "assistant",
+          "text": "Seed restored body"
+        }
+      ],
+      "plans": [],
+      "turnItems": [
+        {
+          "id": "item:seed",
+          "threadId": "thread:golden-1",
+          "runId": null,
+          "nodeId": null,
+          "ordinal": 1,
+          "type": "assistant_message",
+          "messageId": "msg:seed",
+          "text": "",
+          "textOmitted": true,
+          "streaming": false
+        }
+      ],
+      "checkpointScopes": [],
+      "checkpoints": [],
+      "contextHandoffs": [],
+      "contextTransfers": [],
+      "visibleTurnItems": [
+        {
+          "position": 0,
+          "visibility": "local",
+          "sourceThreadId": "thread:golden-1",
+          "sourceItemId": "item:seed",
+          "item": {
+            "id": "item:seed",
+            "threadId": "thread:golden-1",
+            "runId": null,
+            "nodeId": null,
+            "ordinal": 1,
+            "type": "assistant_message",
+            "messageId": "msg:seed",
+            "text": "",
+            "textOmitted": true,
+            "streaming": false
+          }
+        }
+      ],
+      "updatedAt": "2026-12-09T00:00:00.000Z"
+    },
+    "events": [
+      {
+        "type": "run.created",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:00.000Z",
+        "payload": {
+          "id": "run:1",
+          "threadId": "thread:golden-1",
+          "ordinal": 1,
+          "status": "queued",
+          "startedAt": null,
+          "completedAt": null
+        }
+      },
+      {
+        "type": "turn-item.updated",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:01.000Z",
+        "payload": {
+          "id": "item:queued-user",
+          "threadId": "thread:golden-1",
+          "runId": "run:1",
+          "nodeId": null,
+          "ordinal": 2,
+          "type": "user_message",
+          "messageId": "msg:u1",
+          "inputIntent": "queued_turn",
+          "text": "Run tests please",
+          "attachments": []
+        }
+      },
+      {
+        "type": "run.updated",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:02.000Z",
+        "payload": {
+          "id": "run:1",
+          "threadId": "thread:golden-1",
+          "ordinal": 1,
+          "status": "running",
+          "startedAt": "2026-12-09T00:01:02.000Z",
+          "completedAt": null
+        }
+      },
+      {
+        "type": "run.output-submitted",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:03.000Z",
+        "payload": {
+          "runId": "run:1",
+          "output": {
+            "verdict": "pass"
+          }
+        }
+      },
+      {
+        "type": "run.updated",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:04.000Z",
+        "payload": {
+          "id": "run:1",
+          "threadId": "thread:golden-1",
+          "ordinal": 1,
+          "status": "completed",
+          "startedAt": "2026-12-09T00:01:02.000Z",
+          "completedAt": "2026-12-09T00:01:04.000Z"
+        }
+      },
+      {
+        "type": "message.updated",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:05.000Z",
+        "payload": {
+          "id": "msg:a1",
+          "role": "assistant",
+          "text": "All 42 tests passed."
+        }
+      },
+      {
+        "type": "turn-item.updated",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:06.000Z",
+        "payload": {
+          "id": "item:asst-1",
+          "threadId": "thread:golden-1",
+          "runId": "run:1",
+          "nodeId": "node:1",
+          "ordinal": 3,
+          "type": "assistant_message",
+          "messageId": "msg:a1",
+          "text": "",
+          "textOmitted": true,
+          "streaming": false
+        }
+      },
+      {
+        "type": "turn-item.updated",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:07.000Z",
+        "payload": {
+          "id": "item:sub-1",
+          "threadId": "thread:golden-1",
+          "runId": "run:1",
+          "nodeId": "node:1",
+          "ordinal": 4,
+          "type": "subagent",
+          "subagentId": "sub:1",
+          "prompt": "",
+          "promptOmitted": true,
+          "result": null,
+          "resultOmitted": true
+        }
+      },
+      {
+        "type": "run-attempt.created",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:08.000Z",
+        "payload": {
+          "id": "att:1",
+          "runId": "run:1",
+          "rootNodeId": "node:sup",
+          "status": "superseded"
+        }
+      },
+      {
+        "type": "turn-item.updated",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:09.000Z",
+        "payload": {
+          "id": "item:hidden-interrupt",
+          "threadId": "thread:golden-1",
+          "runId": "run:1",
+          "nodeId": "node:sup",
+          "ordinal": 5,
+          "type": "run_interrupt_result",
+          "message": "Superseded steer"
+        }
+      },
+      {
+        "type": "provider-turn.updated",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:01:10.000Z",
+        "payload": {
+          "id": "pturn:1",
+          "status": "completed"
+        }
+      },
+      {
+        "type": "thread.visit-recorded",
+        "threadId": "thread:golden-1",
+        "occurredAt": "2026-12-09T00:09:00.000Z",
+        "payload": {
+          "lastVisitedAt": "2026-12-09T00:09:00.000Z"
+        }
+      }
+    ],
+    "expectedProjection": {
+      "thread": {
+        "id": "thread:golden-1",
+        "projectId": "proj:golden-1",
+        "title": "Golden Thread",
+        "providerInstanceId": "codex-default",
+        "modelSelection": {
+          "provider": "codex",
+          "model": "gpt-5"
+        },
+        "runtimeMode": "full-access",
+        "interactionMode": "default",
+        "branch": "main",
+        "worktreePath": null,
+        "lineage": {
+          "parentThreadId": null,
+          "relationshipToParent": null
+        },
+        "forkedFrom": null,
+        "activeProviderThreadId": null,
+        "createdAt": "2026-12-09T00:00:00.000Z",
+        "updatedAt": "2026-12-09T00:00:00.000Z",
+        "archivedAt": null,
+        "settledOverride": null,
+        "settledAt": null,
+        "deletedAt": null,
+        "lastVisitedAt": "2026-12-09T00:09:00.000Z"
+      },
+      "runs": [
+        {
+          "id": "run:1",
+          "threadId": "thread:golden-1",
+          "ordinal": 1,
+          "status": "completed",
+          "startedAt": "2026-12-09T00:01:02.000Z",
+          "completedAt": "2026-12-09T00:01:04.000Z",
+          "output": {
+            "verdict": "pass"
+          }
+        }
+      ],
+      "attempts": [
+        {
+          "id": "att:1",
+          "runId": "run:1",
+          "rootNodeId": "node:sup",
+          "status": "superseded"
+        }
+      ],
+      "nodes": [],
+      "subagents": [
+        {
+          "id": "sub:1",
+          "prompt": "Audit the diff carefully",
+          "result": "Looks clean"
+        }
+      ],
+      "providerSessions": [],
+      "providerThreads": [],
+      "providerTurns": [
+        {
+          "id": "pturn:1",
+          "status": "completed",
+          "tokenUsage": {
+            "inputTokens": 1200,
+            "outputTokens": 340
+          }
+        }
+      ],
+      "runtimeRequests": [],
+      "messages": [
+        {
+          "id": "msg:seed",
+          "role": "assistant",
+          "text": "Seed restored body"
+        },
+        {
+          "id": "msg:a1",
+          "role": "assistant",
+          "text": "All 42 tests passed."
+        }
+      ],
+      "plans": [],
+      "turnItems": [
+        {
+          "id": "item:seed",
+          "threadId": "thread:golden-1",
+          "runId": null,
+          "nodeId": null,
+          "ordinal": 1,
+          "type": "assistant_message",
+          "messageId": "msg:seed",
+          "text": "Seed restored body",
+          "streaming": false
+        },
+        {
+          "id": "item:queued-user",
+          "threadId": "thread:golden-1",
+          "runId": "run:1",
+          "nodeId": null,
+          "ordinal": 2,
+          "type": "user_message",
+          "messageId": "msg:u1",
+          "inputIntent": "queued_turn",
+          "text": "Run tests please",
+          "attachments": []
+        },
+        {
+          "id": "item:asst-1",
+          "threadId": "thread:golden-1",
+          "runId": "run:1",
+          "nodeId": "node:1",
+          "ordinal": 3,
+          "type": "assistant_message",
+          "messageId": "msg:a1",
+          "text": "All 42 tests passed.",
+          "streaming": false
+        },
+        {
+          "id": "item:sub-1",
+          "threadId": "thread:golden-1",
+          "runId": "run:1",
+          "nodeId": "node:1",
+          "ordinal": 4,
+          "type": "subagent",
+          "subagentId": "sub:1",
+          "prompt": "Audit the diff carefully",
+          "result": "Looks clean"
+        },
+        {
+          "id": "item:hidden-interrupt",
+          "threadId": "thread:golden-1",
+          "runId": "run:1",
+          "nodeId": "node:sup",
+          "ordinal": 5,
+          "type": "run_interrupt_result",
+          "message": "Superseded steer"
+        }
+      ],
+      "checkpointScopes": [],
+      "checkpoints": [],
+      "contextHandoffs": [],
+      "contextTransfers": [],
+      "visibleTurnItems": [
+        {
+          "position": 0,
+          "visibility": "local",
+          "sourceThreadId": "thread:golden-1",
+          "sourceItemId": "item:seed",
+          "item": {
+            "id": "item:seed",
+            "threadId": "thread:golden-1",
+            "runId": null,
+            "nodeId": null,
+            "ordinal": 1,
+            "type": "assistant_message",
+            "messageId": "msg:seed",
+            "text": "Seed restored body",
+            "streaming": false
+          }
+        },
+        {
+          "position": 1,
+          "visibility": "local",
+          "sourceThreadId": "thread:golden-1",
+          "sourceItemId": "item:queued-user",
+          "item": {
+            "id": "item:queued-user",
+            "threadId": "thread:golden-1",
+            "runId": "run:1",
+            "nodeId": null,
+            "ordinal": 2,
+            "type": "user_message",
+            "messageId": "msg:u1",
+            "inputIntent": "queued_turn",
+            "text": "Run tests please",
+            "attachments": []
+          }
+        },
+        {
+          "position": 2,
+          "visibility": "local",
+          "sourceThreadId": "thread:golden-1",
+          "sourceItemId": "item:asst-1",
+          "item": {
+            "id": "item:asst-1",
+            "threadId": "thread:golden-1",
+            "runId": "run:1",
+            "nodeId": "node:1",
+            "ordinal": 3,
+            "type": "assistant_message",
+            "messageId": "msg:a1",
+            "text": "All 42 tests passed.",
+            "streaming": false
+          }
+        },
+        {
+          "position": 3,
+          "visibility": "local",
+          "sourceThreadId": "thread:golden-1",
+          "sourceItemId": "item:sub-1",
+          "item": {
+            "id": "item:sub-1",
+            "threadId": "thread:golden-1",
+            "runId": "run:1",
+            "nodeId": "node:1",
+            "ordinal": 4,
+            "type": "subagent",
+            "subagentId": "sub:1",
+            "prompt": "Audit the diff carefully",
+            "result": "Looks clean"
+          }
+        }
+      ],
+      "updatedAt": "2026-12-09T00:01:10.000Z"
+    }
+  },
+  "shell": {
+    "initialSnapshot": {
+      "schemaVersion": 1,
+      "snapshotSequence": 100,
+      "projects": [
+        {
+          "id": "proj:1",
+          "title": "Demo",
+          "workspaceRoot": "/repo/demo",
+          "repositoryIdentity": {
+            "canonicalKey": "github:example/demo",
+            "locator": {
+              "source": "git-remote",
+              "remoteName": "origin",
+              "remoteUrl": "https://github.com/example/demo.git"
+            },
+            "displayName": "example/demo",
+            "provider": "github",
+            "owner": "example",
+            "name": "demo"
+          },
+          "defaultModelSelection": null,
+          "scripts": [],
+          "createdAt": "2026-12-09T00:00:00.000Z",
+          "updatedAt": "2026-12-09T00:00:00.000Z"
+        }
+      ],
+      "threads": [
+        {
+          "id": "thread:1",
+          "projectId": "proj:1",
+          "title": "Active thread",
+          "providerInstanceId": "codex-default",
+          "modelSelection": {
+            "provider": "codex",
+            "model": "gpt-5"
+          },
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "branch": null,
+          "worktreePath": null,
+          "lineage": {
+            "parentThreadId": null,
+            "relationshipToParent": null
+          },
+          "forkedFrom": null,
+          "activeProviderThreadId": null,
+          "latestRunId": null,
+          "activeRunId": null,
+          "status": "idle",
+          "pendingRuntimeRequest": null,
+          "latestVisibleMessage": null,
+          "latestUserMessageAt": null,
+          "hasActionableProposedPlan": false,
+          "itemCount": 1,
+          "visibleItemCount": 1,
+          "createdAt": "2026-12-09T00:00:00.000Z",
+          "updatedAt": "2026-12-09T00:00:00.000Z",
+          "archivedAt": null,
+          "settledOverride": null,
+          "settledAt": null,
+          "deletedAt": null
+        }
+      ],
+      "archivedThreads": []
+    },
+    "secondSnapshot": {
+      "schemaVersion": 1,
+      "snapshotSequence": 100,
+      "projects": [
+        {
+          "id": "proj:1",
+          "title": "Demo",
+          "workspaceRoot": "/repo/demo",
+          "repositoryIdentity": null,
+          "defaultModelSelection": null,
+          "scripts": [],
+          "createdAt": "2026-12-09T00:00:00.000Z",
+          "updatedAt": "2026-12-09T00:00:00.000Z"
+        }
+      ],
+      "threads": [
+        {
+          "id": "thread:1",
+          "projectId": "proj:1",
+          "title": "Active thread",
+          "providerInstanceId": "codex-default",
+          "modelSelection": {
+            "provider": "codex",
+            "model": "gpt-5"
+          },
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "branch": null,
+          "worktreePath": null,
+          "lineage": {
+            "parentThreadId": null,
+            "relationshipToParent": null
+          },
+          "forkedFrom": null,
+          "activeProviderThreadId": null,
+          "latestRunId": null,
+          "activeRunId": null,
+          "status": "idle",
+          "pendingRuntimeRequest": null,
+          "latestVisibleMessage": null,
+          "latestUserMessageAt": null,
+          "hasActionableProposedPlan": false,
+          "itemCount": 1,
+          "visibleItemCount": 1,
+          "createdAt": "2026-12-09T00:00:00.000Z",
+          "updatedAt": "2026-12-09T00:00:00.000Z",
+          "archivedAt": null,
+          "settledOverride": null,
+          "settledAt": null,
+          "deletedAt": null
+        }
+      ],
+      "archivedThreads": []
+    },
+    "deltas": [
+      {
+        "kind": "project.removed",
+        "sequence": 100,
+        "projectId": "proj:1"
+      },
+      {
+        "kind": "project.updated",
+        "sequence": 101,
+        "project": {
+          "id": "proj:1",
+          "title": "t3code-renamed",
+          "workspaceRoot": "/repo/demo",
+          "repositoryIdentity": null,
+          "defaultModelSelection": null,
+          "scripts": [],
+          "createdAt": "2026-12-09T00:00:00.000Z",
+          "updatedAt": "2026-12-09T00:00:00.000Z"
+        }
+      },
+      {
+        "kind": "thread.updated",
+        "sequence": 102,
+        "location": "archived",
+        "thread": {
+          "id": "thread:1",
+          "projectId": "proj:1",
+          "title": "Active thread",
+          "providerInstanceId": "codex-default",
+          "modelSelection": {
+            "provider": "codex",
+            "model": "gpt-5"
+          },
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "branch": null,
+          "worktreePath": null,
+          "lineage": {
+            "parentThreadId": null,
+            "relationshipToParent": null
+          },
+          "forkedFrom": null,
+          "activeProviderThreadId": null,
+          "latestRunId": null,
+          "activeRunId": null,
+          "status": "idle",
+          "pendingRuntimeRequest": null,
+          "latestVisibleMessage": null,
+          "latestUserMessageAt": null,
+          "hasActionableProposedPlan": false,
+          "itemCount": 1,
+          "visibleItemCount": 1,
+          "createdAt": "2026-12-09T00:00:00.000Z",
+          "updatedAt": "2026-12-09T00:00:00.000Z",
+          "archivedAt": "2026-12-09T00:02:00.000Z",
+          "settledOverride": null,
+          "settledAt": null,
+          "deletedAt": null
+        }
+      }
+    ],
+    "expectedSnapshot": {
+      "schemaVersion": 1,
+      "snapshotSequence": 102,
+      "projects": [
+        {
+          "id": "proj:1",
+          "title": "t3code-renamed",
+          "workspaceRoot": "/repo/demo",
+          "repositoryIdentity": {
+            "canonicalKey": "github:example/demo",
+            "locator": {
+              "source": "git-remote",
+              "remoteName": "origin",
+              "remoteUrl": "https://github.com/example/demo.git"
+            },
+            "displayName": "example/demo",
+            "provider": "github",
+            "owner": "example",
+            "name": "demo"
+          },
+          "defaultModelSelection": null,
+          "scripts": [],
+          "createdAt": "2026-12-09T00:00:00.000Z",
+          "updatedAt": "2026-12-09T00:00:00.000Z"
+        }
+      ],
+      "threads": [],
+      "archivedThreads": []
+    }
+  }
+}
