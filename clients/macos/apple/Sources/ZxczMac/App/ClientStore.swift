@@ -57,6 +57,9 @@ final class ClientStore {
     var webCodex: FfiWebCodexOverview?
     var isLoadingWebCodex: Bool = false
 
+    var threadArchive: ThreadArchiveBrowser<FfiArchivedThread>? {
+        willSet { threadArchive?.close() }
+    }
     var showSettledThreads: Bool = false
     var searchQuery: String = ""
     var errorBanner: String?
@@ -154,6 +157,7 @@ final class ClientStore {
             selectThread(nil)
         }
         diff.reset()
+        threadArchive = nil
         activeProfile = profile
         let bridge = ObserverBridge(store: self, environmentId: profile.environmentId)
         observerBridge = bridge
@@ -186,6 +190,7 @@ final class ClientStore {
         guard saveEditedDraft() else { return }
         selectThread(nil)
         diff.reset()
+        threadArchive = nil
         core.disconnect()
         activeProfile = nil
         connectionState = .disconnected
@@ -472,6 +477,20 @@ final class ClientStore {
         let coreRef = self.core
         Task.detached(priority: .userInitiated) {
             try? coreRef.setThreadSettled(threadId: threadId, settled: settled)
+        }
+    }
+
+    func openThreadArchive() {
+        guard let profile = activeProfile else { return }
+        do {
+            let access = try core.threadArchive(environmentId: profile.environmentId)
+            threadArchive = ThreadArchiveBrowser(serverLabel: profile.label, fetch: {
+                try await Task.detached(priority: .userInitiated) { try access.list() }.value
+            }, unarchive: { id in
+                try await Task.detached(priority: .userInitiated) { try access.restore(threadId: id) }.value
+            })
+        } catch {
+            errorBanner = error.localizedDescription
         }
     }
 

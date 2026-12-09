@@ -323,6 +323,13 @@ impl ThreadShell {
     }
 }
 
+/// The on-demand archive uses `threads`, unlike the active shell's legacy `archivedThreads`.
+#[derive(Debug, Deserialize)]
+pub struct ArchivedShellSnapshot {
+    pub projects: Vec<ProjectShell>,
+    pub threads: Vec<ThreadShell>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellSnapshot {

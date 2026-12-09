@@ -60,6 +60,13 @@ jobs:
             -o "$RUNNER_TEMP/palette-check"
           "$RUNNER_TEMP/palette-check"
 
+      - name: Test archive recovery and visit ownership
+        working-directory: clients/macos/apple
+        run: |
+          swiftc -swift-version 5 Sources/ZxczMac/Archive/ThreadArchiveBrowser.swift \
+            Tests/ThreadArchiveBrowser/main.swift -o "$RUNNER_TEMP/thread-archive-check"
+          "$RUNNER_TEMP/thread-archive-check"
+
       - name: Build and verify the native SwiftUI executable
         run: |
           ./scripts/build-macos-app.sh --build-only

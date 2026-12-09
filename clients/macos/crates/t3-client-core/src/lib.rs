@@ -1,3 +1,5 @@
+mod archive;
+pub use archive::{FfiArchivedThread, ThreadArchive};
 pub mod phase2;
 
 use std::sync::{Arc, Mutex};
@@ -852,6 +854,17 @@ impl T3ClientCore {
             "thread.unarchive"
         };
         self.dispatch_simple_thread_cmd(cmd_type, &thread_id)
+    }
+
+    pub fn thread_archive(&self, environment_id: String) -> Result<Arc<ThreadArchive>, CoreError> {
+        let (active_id, handle) = self.active_env_and_handle()?;
+        if active_id != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        Ok(Arc::new(ThreadArchive::new(
+            self.runtime.handle().clone(),
+            handle,
+        )))
     }
 
     pub fn snooze_thread(

@@ -66,6 +66,18 @@ struct SidebarView: View {
 
             Divider()
 
+            Button { store.openThreadArchive() } label: {
+                Label("Archived Threads", systemImage: "archivebox")
+            }
+            .buttonStyle(.borderless)
+            .disabled(store.activeProfile == nil)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .sheet(item: $bindable.threadArchive) { browser in
+                ArchivedThreadsSheet(browser: browser)
+            }
+
             HStack(spacing: 8) {
                 ConnectionDotView(state: store.connectionState)
                 Text(connectionLabel)
