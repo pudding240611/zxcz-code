@@ -12,28 +12,18 @@ import {
   OptimizationProposalPullMuseInput,
   OptimizationProposalSubmitInput,
   OptimizationProposalTriageInput,
-  ORCHESTRATION_PROTOCOL_VERSION,
   WS_METHODS,
-  WsRpcGroup,
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Redacted from "effect/Redacted";
-import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
-import * as RpcClient from "effect/rpc/RpcClient";
-import * as RpcSerialization from "effect/rpc/RpcSerialization";
-import * as Socket from "effect/socket/Socket";
 
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import * as ServerConfig from "../config.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
-import * as RunningServer from "./runningServer.ts";
+import * as RunningServerRpc from "./runningServerRpc.ts";
 import {
   jsonFlag,
   printJson,
@@ -42,12 +32,10 @@ import {
   ThreadUsageError,
 } from "./thread.ts";
 
-const makeClient = RpcClient.make(WsRpcGroup);
-
 const withProposals = Effect.fn("cli.proposals.withProposals")(function* <A, E>(
   flags: { readonly baseDir: Option.Option<string>; readonly json: boolean },
   scopes: ReadonlyArray<AuthEnvironmentScope>,
-  call: (client: Effect.Success<typeof makeClient>) => Effect.Effect<A, E>,
+  call: RunningServerRpc.Call<A, E>,
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
@@ -58,30 +46,9 @@ const withProposals = Effect.fn("cli.proposals.withProposals")(function* <A, E>(
   const { origin } = runtimeState.value;
   const minimumLogLevel = flags.json ? "Error" : config.logLevel;
 
-  return yield* Effect.gen(function* () {
-    const server = yield* RunningServer.serverClient(origin, scopes, "proposals-cli");
-    const ticket = yield* server.auth.webSocketTicket({ headers: {} });
-    const url = new URL("/ws", origin);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    url.searchParams.set("orchestrationProtocol", String(ORCHESTRATION_PROTOCOL_VERSION));
-    url.searchParams.set("wsTicket", Redacted.value(ticket.ticket));
-    const protocol = RpcClient.layerProtocolSocket({ retryTransientErrors: false }).pipe(
-      Layer.provide(
-        Socket.layerWebSocket(url.href).pipe(Layer.provide(Socket.layerWebSocketConstructorGlobal)),
-      ),
-      Layer.provide(RpcSerialization.layerJson),
-    );
-    return yield* Effect.flatMap(makeClient, call).pipe(Effect.provide(protocol));
-  }).pipe(
-    Effect.timeout("50 seconds"),
-    Effect.scoped,
-    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
-    Effect.provide(
-      EnvironmentAuth.layerRuntime.pipe(
-        Layer.provide(ServerConfig.layer(config)),
-        Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
-      ),
-    ),
+  return yield* RunningServerRpc.run(
+    { config, origin, minimumLogLevel, scopes, subject: "proposals-cli" },
+    call,
   );
 });
 

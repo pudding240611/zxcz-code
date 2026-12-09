@@ -15,34 +15,24 @@ import {
   MemorySetPolicyInput,
   MemoryStatus,
   MemoryUpdateInput,
-  ORCHESTRATION_PROTOCOL_VERSION,
   WS_METHODS,
-  WsRpcGroup,
   type MemoryDetail,
   type MemoryListResult,
 } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Redacted from "effect/Redacted";
-import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-import * as RpcClient from "effect/rpc/RpcClient";
-import * as RpcSerialization from "effect/rpc/RpcSerialization";
-import * as Socket from "effect/socket/Socket";
 
-import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import * as ServerConfig from "../config.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
-import * as RunningServer from "./runningServer.ts";
+import * as RunningServerRpc from "./runningServerRpc.ts";
 import {
   jsonFlag,
   printJson,
@@ -52,12 +42,10 @@ import {
   ThreadUsageError,
 } from "./thread.ts";
 
-const makeClient = RpcClient.make(WsRpcGroup);
-
 const withMemory = Effect.fn("cli.memory.withMemory")(function* <A, E>(
   flags: { readonly baseDir: Option.Option<string>; readonly json: boolean },
   method: string,
-  call: (client: Effect.Success<typeof makeClient>) => Effect.Effect<A, E>,
+  call: RunningServerRpc.Call<A, E>,
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, {
@@ -82,34 +70,15 @@ const withMemory = Effect.fn("cli.memory.withMemory")(function* <A, E>(
     });
   }
 
-  return yield* Effect.gen(function* () {
-    const server = yield* RunningServer.serverClient(
+  return yield* RunningServerRpc.run(
+    {
+      config,
       origin,
-      clientRpcRequiredScopes(method, undefined),
-      "memory-cli",
-    );
-    const ticket = yield* server.auth.webSocketTicket({ headers: {} });
-    const url = new URL("/ws", origin);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    url.searchParams.set("orchestrationProtocol", String(ORCHESTRATION_PROTOCOL_VERSION));
-    url.searchParams.set("wsTicket", Redacted.value(ticket.ticket));
-    const protocol = RpcClient.layerProtocolSocket({ retryTransientErrors: false }).pipe(
-      Layer.provide(
-        Socket.layerWebSocket(url.href).pipe(Layer.provide(Socket.layerWebSocketConstructorGlobal)),
-      ),
-      Layer.provide(RpcSerialization.layerJson),
-    );
-    return yield* Effect.flatMap(makeClient, call).pipe(Effect.provide(protocol));
-  }).pipe(
-    Effect.timeout("50 seconds"),
-    Effect.scoped,
-    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
-    Effect.provide(
-      EnvironmentAuth.layerRuntime.pipe(
-        Layer.provide(ServerConfig.layer(config)),
-        Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
-      ),
-    ),
+      minimumLogLevel,
+      scopes: clientRpcRequiredScopes(method, undefined),
+      subject: "memory-cli",
+    },
+    call,
   );
 });
 
