@@ -1,34 +1,24 @@
 <!--
-Read CONTRIBUTING.md before opening a PR. Review capacity is limited, and meeting
-the requirements does not guarantee review or merging. Solve one underlying problem.
-The same requirements apply to drafts. Draft status does not defer triage or closure.
-Use a conventional commit title in plain language, such as "fix(web): new threads no longer spike CPU".
+提交 PR 前请先阅读 CONTRIBUTING.md：
+1. 开发过程中请先创建为 Draft PR，全部完成并自测通过后再点 "Ready for review"（Draft 不会触发自动化双模型审查）。
+2. 同一模块/主题的小修复请合并为 1 个 PR；跨模块、逻辑独立的大功能请拆分。
+3. 标题使用 Conventional Commits 风格，例如 "fix(web): prevent duplicate toast on reconnect"。
 -->
 
-## Problem
+## 变更背景 / Problem
 
-<!-- Explain the problem in a sentence or two. Include expected behavior and
-reproduction steps or environment where relevant. -->
+<!-- 简述要解决的问题或需求背景，如有关联 Issue 请附上链接。 -->
 
-## Change
+## 改动内容 / Changes
 
-<!-- Explain how this fixes the problem. If it spans components or clients,
-explain why those changes are needed for the same fix. Split independent fixes. -->
+<!-- 说明具体改动点；如果一次 PR 包含同一主题下的多个小改动，请分条列出。 -->
 
-## Scope
+## 验证方式 / Verification
 
-<!-- We accept bug fixes, not features. Link the issue that shows the bug. For a
-small fix of an obvious bug, say why it needs no issue. If a maintainer asked for
-this PR, link the request. -->
+<!-- 列出运行过的聚焦测试/检查命令及结果；涉及 UI 改动请附脱敏前/后截图（不要提交临时产物进仓库）。 -->
 
-## Verification
+## 提交前检查 / Checklist
 
-<!-- Describe the focused tests or manual checks you ran and the observed results
-for the changed behavior. State anything you could not check. "Tests pass" alone
-is insufficient; broad repo-wide checks are not required.
-
-For UI changes, include clear before/after screenshots. Include a short recording
-when motion, timing, transitions, or interaction details are needed to demonstrate
-the change. Upload evidence to GitHub and embed or link it here. Never commit PR-only assets. -->
-
-<!-- If you used an agent, end with the model and harness that did the work. -->
+- [ ] 同一主题的小改动已合理归并，未混入无关的大功能
+- [ ] 开发期使用 Draft PR，确认自测通过后再标记为 Ready for review
+- [ ] 已脱敏处理，未包含任何密钥、Token、个人路径或临时测试文件
