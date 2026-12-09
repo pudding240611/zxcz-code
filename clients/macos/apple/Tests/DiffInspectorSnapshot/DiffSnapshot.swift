@@ -18,19 +18,31 @@ private enum DiffSnapshot: ComponentSnapshot {
 
     // NSHostingView exposes SwiftUI's navigation children separately from ordinary AppKit subviews.
     static func find(in host: NSView, matching: (NSAccessibilityProtocol) -> Bool) -> NSAccessibilityProtocol? {
-        var queue: [Any] = [host], seen: Set<ObjectIdentifier> = [], i = 0
-        while i < queue.count, seen.count < 4096 {
-            let item = queue[i] as AnyObject
+        var queue: [AnyObject] = [host], seen: Set<ObjectIdentifier> = [ObjectIdentifier(host)], i = 0
+        func enqueue(_ child: AnyObject) {
+            if queue.count < 4096, seen.insert(ObjectIdentifier(child)).inserted { queue.append(child) }
+        }
+        func appendChildren(_ item: AnyObject, _ name: String) {
+            // AppKit can mix views and private splitters in an AX array imported with a narrower element type.
+            let selector = NSSelectorFromString(name)
+            guard let object = item as? NSObject, object.responds(to: selector),
+                  let children = object.perform(selector)?.takeUnretainedValue() as? NSArray else { return }
+            for index in 0..<children.count {
+                guard queue.count < 4096 else { break }
+                enqueue(children.object(at: index) as AnyObject)
+            }
+        }
+        while i < queue.count {
+            let item = queue[i]
             i += 1
-            guard seen.insert(ObjectIdentifier(item)).inserted else { continue }
             if let view = item as? NSView {
-                queue.append(contentsOf: view.subviews)
-                queue.append(contentsOf: view.accessibilityChildrenInNavigationOrder() ?? [])
+                for subview in view.subviews { enqueue(subview) }
+                appendChildren(view, "accessibilityChildrenInNavigationOrder")
             }
             guard let element = item as? NSAccessibilityProtocol else { continue }
             if matching(element) { return element }
-            queue.append(contentsOf: element.accessibilityChildren() ?? [])
-            queue.append(contentsOf: element.accessibilityVisibleChildren() ?? [])
+            appendChildren(item, "accessibilityChildren")
+            appendChildren(item, "accessibilityVisibleChildren")
         }
         return nil
     }

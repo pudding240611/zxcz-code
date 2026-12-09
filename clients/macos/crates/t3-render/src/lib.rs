@@ -422,7 +422,7 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
         Hunk(HunkRange, HunkRange),
         Recovering,
     }
-    let mut files: Vec<DiffFile> = Vec::new();
+    let mut files: Vec<Option<DiffFile>> = Vec::new();
     let mut state = State::Headers;
     let mut truncated = false;
     let mut lines = raw.lines().peekable();
@@ -438,16 +438,17 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
         }
         if let State::Hunk(old, new) = &mut state {
             // Even "--- " and "+++ " are payload when they fit the declared ranges.
-            if let Some(file) = files.last_mut()
-                && let Some(hunk) = file.hunks.last_mut()
-                && let Some(row) = hunk_line(line, old, new)
-            {
-                match row.kind {
-                    DiffLineKind::Added => file.additions += 1,
-                    DiffLineKind::Removed => file.deletions += 1,
-                    DiffLineKind::Context => {}
+            if let Some(row) = hunk_line(line, old, new) {
+                if let Some(Some(file)) = files.last_mut()
+                    && let Some(hunk) = file.hunks.last_mut()
+                {
+                    match row.kind {
+                        DiffLineKind::Added => file.additions += 1,
+                        DiffLineKind::Removed => file.deletions += 1,
+                        DiffLineKind::Context => {}
+                    }
+                    hunk.lines.push(row);
                 }
-                hunk.lines.push(row);
                 continue;
             }
             state = if old.left == 0 && new.left == 0 {
@@ -457,9 +458,20 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
             };
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let (old, new) = parse_diff_git_header(rest);
-            files.push(diff_file(&old, &new));
+            files.push(parse_diff_git_header(rest));
             state = State::GitHeader;
+        } else if matches!(state, State::GitHeader)
+            && let Some((old, to)) = line
+                .strip_prefix("rename from ")
+                .map(|s| (s, "rename to "))
+                .or_else(|| line.strip_prefix("copy from ").map(|s| (s, "copy to ")))
+            && let Some(new) = lines.peek().and_then(|s| s.strip_prefix(to))
+            && let Some(slot) = files.last_mut()
+        {
+            *slot = git_path(old)
+                .zip(git_path(new))
+                .map(|(a, b)| diff_file(&a, &b));
+            lines.next();
         } else if let Some(old) = line.strip_prefix("--- ")
             && let Some(new) = lines.peek().copied().and_then(|l| l.strip_prefix("+++ "))
         {
@@ -473,38 +485,46 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
                 continue;
             }
             lines.next();
-            let old = unified_path(old);
-            let new = unified_path(new);
-            if let Some(file) = files.last_mut().filter(|_| matches!(state, State::GitHeader))
+            // An unquoted tab separates the timestamp; any spaces before it belong to the path.
+            let header_path = |s: &str| git_path(s.split_once('\t').map_or(s, |(path, _)| path));
+            let file = header_path(old)
+                .zip(header_path(new))
+                .and_then(|(a, b)| side_file(&a, &b));
+            if let Some(slot) = files
+                .last_mut()
+                .filter(|_| matches!(state, State::GitHeader))
             {
-                if new != "/dev/null" {
-                    file.path = new.to_owned();
-                }
+                *slot = file;
             } else {
-                files.push(diff_file(old, new));
+                files.push(file);
             }
             state = State::Headers;
         } else if line.starts_with("@@ ") {
             state = State::Recovering;
-            if let Some(file) = files.last_mut()
+            if let Some(slot) = files.last_mut()
                 && let Some((old, new)) = hunk_ranges(line)
             {
-                file.hunks.push(DiffHunk {
-                    header: line.to_owned(),
-                    old_start: old.next,
-                    new_start: new.next,
-                    lines: Vec::new(),
-                });
+                if let Some(file) = slot {
+                    file.hunks.push(DiffHunk {
+                        header: line.to_owned(),
+                        old_start: old.next,
+                        new_start: new.next,
+                        lines: Vec::new(),
+                    });
+                }
                 state = State::Hunk(old, new);
             }
         } else if is_binary_header(line)
-            && let Some(file) = files.last_mut()
+            && let Some(Some(file)) = files.last_mut()
         {
             file.is_binary = true;
             state = State::Headers;
         }
     }
 
+    // The wire path is UTF-8. Keep unsupported sections out of the UI rather than aliasing a real file.
+    truncated |= files.iter().any(Option::is_none);
+    let files: Vec<_> = files.into_iter().flatten().collect();
     let total_additions = files.iter().map(|f| f.additions).sum();
     let total_deletions = files.iter().map(|f| f.deletions).sum();
 
@@ -516,22 +536,86 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
     }
 }
 
-fn strip_ab_prefix(p: &str) -> &str {
-    p.trim()
-        .strip_prefix("a/")
-        .or_else(|| p.trim().strip_prefix("b/"))
-        .unwrap_or(p.trim())
+fn git_path(token: &str) -> Option<String> {
+    if token.starts_with('"') {
+        let (path, rest) = quoted_path(token)?;
+        return rest.is_empty().then_some(path);
+    }
+    (!token.is_empty() && !token.as_bytes().contains(&0)).then(|| token.to_owned())
 }
 
-fn parse_diff_git_header(rest: &str) -> (String, String) {
-    if let Some((a, b)) = rest.split_once(" b/") {
-        (strip_ab_prefix(a).to_string(), b.trim().to_string())
-    } else {
-        let mut parts = rest.split_whitespace();
-        let a = strip_ab_prefix(parts.next().unwrap_or("")).to_string();
-        let b = strip_ab_prefix(parts.next().unwrap_or(&a)).to_string();
-        (a, b)
+fn quoted_path(token: &str) -> Option<(String, &str)> {
+    let mut input = token.strip_prefix('"')?.bytes();
+    let mut output = Vec::new();
+    let octal = |b| match b {
+        b'0'..=b'7' => Some(b - b'0'),
+        _ => None,
+    };
+    while let Some(b) = input.next() {
+        let b = match b {
+            b'"' => {
+                let path = String::from_utf8(output).ok()?;
+                return (!path.is_empty()).then(|| (path, &token[token.len() - input.len()..]));
+            }
+            b'\\' => match input.next()? {
+                b'a' => 7,
+                b'b' => 8,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => b'\r',
+                b @ (b'"' | b'\\') => b,
+                b @ b'0'..=b'3' => {
+                    (b - b'0') << 6 | octal(input.next()?)? << 3 | octal(input.next()?)?
+                }
+                _ => return None,
+            },
+            literal => literal,
+        };
+        if b == 0 {
+            return None;
+        }
+        output.push(b);
     }
+    None
+}
+
+fn parse_diff_git_header(rest: &str) -> Option<DiffFile> {
+    let (old, new) = if rest.starts_with('"') {
+        let (old, tail) = quoted_path(rest)?;
+        (old, git_path(tail.strip_prefix(' ')?)?)
+    } else {
+        // An ordinary name may contain " b/" itself. For unchanged paths the two sides have equal length.
+        let equal = rest.split_at_checked(rest.len() / 2).and_then(|(a, b)| {
+            let b = b.strip_prefix(' ')?;
+            (a.strip_prefix("a/").unwrap_or(a) == b.strip_prefix("b/").unwrap_or(b))
+                .then_some((a, b))
+        });
+        let (old, new) = equal.or_else(|| {
+            let mut raw = rest.match_indices(" b/");
+            let i = if let Some(i) = rest.find(" \"") {
+                i
+            } else if let Some((i, _)) = raw.next() {
+                if raw.next().is_some() {
+                    return None;
+                }
+                i
+            } else {
+                let (a, b) = rest.split_once(' ')?;
+                return (!b.contains(' ')).then_some((a, b));
+            };
+            Some((&rest[..i], &rest[i + 1..]))
+        })?;
+        (git_path(old)?, git_path(new)?)
+    };
+    side_file(&old, &new)
+}
+
+fn side_file(old: &str, new: &str) -> Option<DiffFile> {
+    let old = old.strip_prefix("a/").unwrap_or(old);
+    let new = new.strip_prefix("b/").unwrap_or(new);
+    (!old.is_empty() && !new.is_empty()).then(|| diff_file(old, new))
 }
 
 fn diff_file(old: &str, new: &str) -> DiffFile {
@@ -547,10 +631,6 @@ fn diff_file(old: &str, new: &str) -> DiffFile {
 
 fn is_binary_header(line: &str) -> bool {
     line.starts_with("Binary files ") || line == "GIT binary patch"
-}
-
-fn unified_path(s: &str) -> &str {
-    strip_ab_prefix(s.split_once('\t').map_or(s, |(path, _)| path))
 }
 
 struct HunkRange {
@@ -816,6 +896,61 @@ diff --git a/src/lib.rs b/src/lib.rs
             (Some("old.bin"), "new.bin")
         );
         assert!(rename.is_binary && rename.hunks.is_empty());
+    }
+
+    #[test]
+    fn git_path_spelling_survives_headers_and_timestamps() {
+        let parsed = parse_unified_diff(concat!(
+            "diff --git a/trail b/trail\n--- a/trail\n+++ b/trail\n@@ -1 +1 @@\n same\n",
+            "--- a/trail \t2020-01-01\n+++ b/trail \t2020-01-02\n@@ -1 +1 @@\n same\n",
+            "diff --git \"a/caf\\303\\251\" \"b/caf\\303\\251\"\n",
+            "--- \"a/caf\\303\\251\"\n+++ \"b/caf\\303\\251\"\n@@ -1 +1 @@\n café\n",
+            "--- a/cafe\u{301}\n+++ b/cafe\u{301}\n@@ -1 +1 @@\n context\n",
+            "diff --git a/dir b/blob  b/dir b/blob \nGIT binary patch\n",
+            "diff --git a/a/old  \"b/b/q\\\"\\\\\\t \"\nsimilarity index 100%\n",
+            "rename from a/old \nrename to \"b/q\\\"\\\\\\t \"\n",
+        ));
+        let rows: Vec<_> = parsed
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.old_path.as_deref(), f.is_binary))
+            .collect();
+        assert!(!parsed.truncated);
+        assert_eq!(
+            rows,
+            [
+                ("trail", None, false),
+                ("trail ", None, false),
+                ("café", None, false),
+                ("cafe\u{301}", None, false),
+                ("dir b/blob ", None, true),
+                ("b/q\"\\\t ", Some("a/old "), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsupported_paths_are_partial_and_cannot_claim_another_files_hunk() {
+        for name in [r#"bad\377"#, r#"bad\q"#, r#"bad\000"#, r#"bad\400"#] {
+            let patch = format!(
+                concat!(
+                    "--- a/ok\n+++ b/ok\n@@ -1 +1 @@\n-old\n+new\n",
+                    "diff --git \"a/{}\" \"b/{}\"\n--- \"a/{}\"\n+++ \"b/{}\"\n",
+                    "@@ -1 +1 @@\n--- a/not-a-file\n+++ b/not-a-file\n",
+                    "--- a/recovered\n+++ b/recovered\n@@ -1 +1 @@\n shared\n",
+                ),
+                name, name, name, name
+            );
+            let result = parse_unified_diff(&patch);
+            assert!(result.truncated, "{name:?}");
+            let files: Vec<_> = result
+                .files
+                .iter()
+                .map(|f| (&*f.path, f.hunks.len()))
+                .collect();
+            assert_eq!(files, [("ok", 1), ("recovered", 1)]);
+            assert_eq!((result.total_additions, result.total_deletions), (1, 1));
+        }
     }
 
     #[test]
