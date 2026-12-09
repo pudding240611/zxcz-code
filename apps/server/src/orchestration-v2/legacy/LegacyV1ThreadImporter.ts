@@ -372,7 +372,10 @@ const make = Effect.gen(function* () {
   const listShellMessages = Effect.fn("LegacyV1ThreadImporter.listShellMessages")(function* (
     threadId: ThreadId,
   ) {
-    const latest = yield* sql<LegacyMessageRow>`
+    const latestMatching = (scope: "conversation" | "user") => {
+      const roleFilter =
+        scope === "user" ? sql`message.role = 'user'` : sql`message.role IN ('user', 'assistant')`;
+      return sql<LegacyMessageRow>`
         SELECT
           message.message_id,
           message.thread_id,
@@ -398,40 +401,13 @@ const make = Effect.gen(function* () {
           ) AS ordinal
         FROM projection_thread_messages AS message
         WHERE message.thread_id = ${threadId}
-          AND message.role IN ('user', 'assistant')
+          AND ${roleFilter}
         ORDER BY message.created_at DESC, message.message_id DESC
         LIMIT 1
       `.pipe(NodeSqliteClient.readOnly);
-    const latestUser = yield* sql<LegacyMessageRow>`
-        SELECT
-          message.message_id,
-          message.thread_id,
-          message.role,
-          message.text,
-          message.attachments_json,
-          message.context_json,
-          message.is_streaming,
-          message.created_at,
-          message.updated_at,
-          (
-            SELECT COUNT(*)
-            FROM projection_thread_messages AS earlier
-            WHERE earlier.thread_id = message.thread_id
-              AND earlier.role IN ('user', 'assistant')
-              AND (
-                earlier.created_at < message.created_at
-                OR (
-                  earlier.created_at = message.created_at
-                  AND earlier.message_id <= message.message_id
-                )
-              )
-          ) AS ordinal
-        FROM projection_thread_messages AS message
-        WHERE message.thread_id = ${threadId}
-          AND message.role = 'user'
-        ORDER BY message.created_at DESC, message.message_id DESC
-        LIMIT 1
-      `.pipe(NodeSqliteClient.readOnly);
+    };
+    const latest = yield* latestMatching("conversation");
+    const latestUser = yield* latestMatching("user");
     return [latestUser[0], latest[0]].filter(
       (message, index, selected): message is LegacyMessageRow =>
         message !== undefined &&
