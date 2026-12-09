@@ -25,6 +25,14 @@ describe("diffFileTreeEntries", () => {
 });
 
 describe("buildDiffFileTreeUpdates", () => {
+  it("keeps a literal backslash distinct from a directory separator", () => {
+    const literal = "back\\slash.txt";
+    expect(buildDiffFileTreeUpdates([literal], [literal, "back/slash.txt"])).toEqual([
+      { type: "add", path: "back/" },
+      { type: "add", path: "back/slash.txt" },
+    ]);
+  });
+
   it("adds a new file's directories before the file", () => {
     expect(buildDiffFileTreeUpdates(["README.md"], ["README.md", "src/lib/a.ts"])).toEqual([
       { type: "add", path: "src/" },
