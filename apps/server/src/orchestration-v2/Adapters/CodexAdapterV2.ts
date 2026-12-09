@@ -4509,15 +4509,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return true;
           });
 
-        const buildCommandExecutionArtifacts = Effect.fn(
-          "CodexAdapterV2.buildCommandExecutionArtifacts",
-        )(function* (
+        const buildToolItemBase = Effect.fnUntraced(function* (
           context: ActiveCodexTurnContext,
-          item: Extract<
-            | CodexSchema.V2ItemStartedNotification__ThreadItem
-            | CodexSchema.V2ItemCompletedNotification__ThreadItem,
-            { type: "commandExecution" }
-          >,
+          item: { readonly id: string; readonly status: Parameters<typeof codexItemStatus>[0] },
         ) {
           const updatedAt = yield* DateTime.now;
           const status = codexItemStatus(item.status);
@@ -4548,7 +4542,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             startedAt,
             completedAt,
           };
-          const turnItem: OrchestrationV2TurnItem = {
+          const turnItem = {
             id: turnItemId,
             threadId: context.projectionThreadId,
             runId: context.projectionRunId,
@@ -4563,6 +4557,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             startedAt,
             completedAt,
             updatedAt,
+          };
+          return { node, turnItem };
+        });
+
+        const buildCommandExecutionArtifacts = Effect.fn(
+          "CodexAdapterV2.buildCommandExecutionArtifacts",
+        )(function* (
+          context: ActiveCodexTurnContext,
+          item: Extract<
+            | CodexSchema.V2ItemStartedNotification__ThreadItem
+            | CodexSchema.V2ItemCompletedNotification__ThreadItem,
+            { type: "commandExecution" }
+          >,
+        ) {
+          const { node, turnItem: base } = yield* buildToolItemBase(context, item);
+          const turnItem: OrchestrationV2TurnItem = {
+            ...base,
             type: "command_execution",
             input: item.command,
             ...(item.aggregatedOutput === null || item.aggregatedOutput === undefined
@@ -4592,50 +4603,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return null;
             }
 
-            const updatedAt = yield* DateTime.now;
-            const status = codexItemStatus(item.status);
-            const completedAt = status.completed ? updatedAt : null;
-            const nodeId = idAllocator.derive.nodeFromProviderItem({
-              driver: CODEX_PROVIDER,
-              nativeItemId: item.id,
-            });
-            const turnItemId = idAllocator.derive.turnItemFromProviderItem({
-              driver: CODEX_PROVIDER,
-              nativeItemId: item.id,
-            });
-            const { ordinal, startedAt } = yield* resolveItemPosition(context, item.id);
-            const node: OrchestrationV2ExecutionNode = {
-              id: nodeId,
-              threadId: context.projectionThreadId,
-              runId: context.projectionRunId,
-              parentNodeId: context.itemParentNodeId,
-              rootNodeId: context.rootNodeId,
-              kind: "tool_call",
-              status: status.node,
-              countsForRun: false,
-              providerThreadId: context.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: codexNativeItemRef(item.id),
-              runtimeRequestId: null,
-              checkpointScopeId: null,
-              startedAt,
-              completedAt,
-            };
+            const { node, turnItem: base } = yield* buildToolItemBase(context, item);
             const turnItem: OrchestrationV2TurnItem = {
-              id: turnItemId,
-              threadId: context.projectionThreadId,
-              runId: context.projectionRunId,
-              nodeId,
-              providerThreadId: context.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: codexNativeItemRef(item.id),
-              parentItemId: null,
-              ordinal,
-              status: status.turnItem,
-              title: null,
-              startedAt,
-              completedAt,
-              updatedAt,
+              ...base,
               type: "file_change",
               fileName: firstChange.path,
               diffStr:
