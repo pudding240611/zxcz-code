@@ -23,6 +23,7 @@ t3-wire = { path = "../t3-wire" }
 thiserror.workspace = true
 tokio.workspace = true
 uniffi = { workspace = true, features = ["cli"] }
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

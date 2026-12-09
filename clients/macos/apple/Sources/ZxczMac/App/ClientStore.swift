@@ -9,10 +9,36 @@ enum ControlCenterTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+final class PairingAttempt: @unchecked Sendable {
+    fileprivate let presentation, generation: UUID
+    private let lock = NSLock()
+    private var mayStart = true
+
+    fileprivate init(presentation: UUID, generation: UUID) {
+        self.presentation = presentation
+        self.generation = generation
+    }
+
+    fileprivate func start() throws {
+        try lock.withLock {
+            guard mayStart else { throw CancellationError() }
+            mayStart = false
+        }
+    }
+
+    fileprivate func invalidate() { lock.withLock { mayStart = false } }
+}
+
 @Observable
 @MainActor
 final class ClientStore {
     private let core: T3ClientCore
+    private let credentials: LoginKeychainStore
+    private(set) var pairingPresentation: UUID?
+    private var pairingAttempt: PairingAttempt? {
+        willSet { pairingAttempt?.invalidate() }
+    }
+    private(set) var selectedVisitId: UInt64?
     private(set) var connectionGeneration = UUID()
     private var credentialWarning: String?
 
@@ -31,7 +57,13 @@ final class ClientStore {
     var activeThread: FfiThreadDetailViewModel?
     private(set) var composer = ComposerDraftState()
 
-    var showPairingSheet: Bool = false
+    var showPairingSheet = false {
+        didSet {
+            guard showPairingSheet != oldValue else { return }
+            pairingAttempt = nil
+            pairingPresentation = showPairingSheet ? UUID() : nil
+        }
+    }
     var showNewThreadSheet: Bool = false
     var showCommandPalette: Bool = false
     var showDiffInspector: Bool = false
@@ -70,8 +102,13 @@ final class ClientStore {
         return try T3ClientCore(cacheDbPath: dbPath)
     }
 
-    init(core: T3ClientCore) throws {
+    #if canImport(Security)
+    convenience init(core: T3ClientCore) throws { try self.init(core: core, credentials: .system) }
+    #endif
+
+    init(core: T3ClientCore, credentials: LoginKeychainStore) throws {
         self.core = core
+        self.credentials = credentials
         profiles = try core.listProfiles()
         if let first = profiles.first {
             connectProfile(first)
@@ -84,10 +121,6 @@ final class ClientStore {
         if let url = URL(string: "https://github.com/pudding240611/zxcz-code/releases") {
             NSWorkspace.shared.open(url)
         }
-    }
-
-    func refreshProfiles() {
-        profiles = (try? core.listProfiles()) ?? []
     }
 
     func renderMarkdown(itemId: String, text: String) -> [FfiRenderedBlock] {
@@ -110,24 +143,44 @@ final class ClientStore {
         }
     }
 
+    func reservePairing(on presentation: UUID) -> PairingAttempt? {
+        guard showPairingSheet, pairingPresentation == presentation else { return nil }
+        let attempt = PairingAttempt(presentation: presentation, generation: connectionGeneration)
+        pairingAttempt = attempt
+        return attempt
+    }
+
+    func isCurrentPairing(_ attempt: PairingAttempt) -> Bool {
+        !Task.isCancelled && showPairingSheet && pairingPresentation == attempt.presentation
+            && connectionGeneration == attempt.generation && pairingAttempt === attempt
+    }
+
+    private func pairingExchange<T>(on attempt: PairingAttempt, _ work: @Sendable @escaping () throws -> T) async throws -> T {
+        guard isCurrentPairing(attempt) else { throw CancellationError() }
+        let result = await withTaskCancellationHandler {
+            await Self.background { try attempt.start(); return try work() }
+        } onCancel: { attempt.invalidate() }
+        guard isCurrentPairing(attempt) else { throw CancellationError() }
+        return try result.get()
+    }
+
     func inspectServer(
+        on attempt: PairingAttempt,
         url: String,
         cfClientId: String?,
         cfClientSecret: String?
     ) async throws -> FfiServerDescriptor {
-        let generation = connectionGeneration
-        let result = await Self.background { [core] in
+        try await pairingExchange(on: attempt) { [core] in
             try core.inspectServer(
                 url: url,
                 cfClientId: cfClientId,
                 cfClientSecret: cfClientSecret
             )
         }
-        guard !Task.isCancelled, connectionGeneration == generation else { throw CancellationError() }
-        return try result.get()
     }
 
     func pairAndConnect(
+        on attempt: PairingAttempt,
         url: String,
         pairingToken: String,
         label: String,
@@ -135,37 +188,35 @@ final class ClientStore {
         cfClientId: String?,
         cfClientSecret: String?
     ) async throws {
-        let generation = connectionGeneration
-        let result = await Self.background { [core] in
-            try core.pairServer(
-                url: url,
-                pairingToken: pairingToken,
-                label: label,
-                useDpop: useDpop,
-                cfClientId: cfClientId,
-                cfClientSecret: cfClientSecret
-            )
+        let paired = try await pairingExchange(on: attempt) { [core] in
+            try core.preparePairing(url: url, pairingToken: pairingToken, label: label, useDpop: useDpop,
+                                    cfClientId: cfClientId, cfClientSecret: cfClientSecret)
         }
-        guard !Task.isCancelled, connectionGeneration == generation else { throw CancellationError() }
-        let paired = try result.get()
-        let creds = StoredCredentials(
-            accessToken: paired.accessToken,
-            tokenType: paired.tokenType,
-            expiresAtEpochSecs: paired.expiresAtEpochSecs,
-            dpopPrivateKeyPem: paired.dpopPrivateKeyPem,
-            cfClientId: cfClientId,
-            cfClientSecret: cfClientSecret
-        )
-        try LoginKeychainStore.save(creds, for: paired.environmentId)
-        refreshProfiles()
-        guard let profile = profiles.first(where: { $0.environmentId == paired.environmentId }) else {
-            throw CocoaError(.fileReadUnknown)
+        guard isCurrentPairing(attempt) else { throw CancellationError() }
+        guard paired.url.utf8.elementsEqual(url.utf8),
+              let binding = CredentialBinding(environmentId: paired.environmentId, url: url, slot: paired.credentialSlot)
+        else { throw LoginKeychainStore.SaveError.binding }
+        guard saveEditedDraft() else { throw CocoaError(.fileWriteUnknown) }
+        let stagedSlot = try credentials.stage(StoredCredentials(accessToken: paired.accessToken, tokenType: paired.tokenType,
+            expiresAtEpochSecs: paired.expiresAtEpochSecs, dpopPrivateKeyPem: paired.dpopPrivateKeyPem,
+            cfClientId: cfClientId, cfClientSecret: cfClientSecret), at: binding)
+        guard isCurrentPairing(attempt) else {
+            // This attempt inserted the slot and has never submitted it to SQLite.
+            credentials.remove(binding.slot)
+            throw CancellationError()
         }
+        // The SQLite pointer is the commit point. Never delete either possible binding on an ambiguous error.
+        let profile = try core.commitPairing(pairing: paired.commit, stagedCredentialSlot: stagedSlot)
+        guard profile.credentialBinding == binding else { throw LoginKeychainStore.SaveError.binding }
+        profiles.removeAll { $0.environmentId == profile.environmentId }
+        profiles.insert(profile, at: 0)
         connectProfile(profile)
     }
 
     private func endConnection() {
         connectionGeneration = UUID()
+        pairingAttempt = nil
+        selectedVisitId = nil
         activeProfile = nil
         connectionState = .disconnected
         sidebar = Self.emptySidebar
@@ -197,8 +248,8 @@ final class ClientStore {
     func connectProfile(_ profile: FfiServerProfile) {
         guard saveEditedDraft() else { return }
         endConnection()
-        guard let creds = LoginKeychainStore.load(for: profile.environmentId) else {
-            errorBanner = "Missing Keychain credentials for \(profile.label). Please re-pair."
+        guard let binding = profile.credentialBinding, let creds = credentials.load(binding) else {
+            errorBanner = "Pair this saved server again to verify its address and credentials. Your local data is unchanged."
             showPairingSheet = true
             return
         }
@@ -232,34 +283,32 @@ final class ClientStore {
         endConnection()
     }
 
-    func selectThread(_ threadId: String?) {
-        let origin = threadId.flatMap { thread in
-            activeProfile.map { ComposerDraftState.Origin(environment: $0.environmentId, thread: thread) }
-        }
-        guard composer.visit?.origin != origin, saveEditedDraft() else { return }
-        let draft: String
+    @discardableResult
+    func selectThread(_ threadId: String?) -> Task<Void, Never>? {
+        guard let environment = activeProfile?.environmentId else { return nil }
+        let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
+        guard composer.visit?.origin != origin, saveEditedDraft() else { return nil }
         do {
-            draft = try origin.flatMap { try core.loadDraft(environmentId: $0.environment, threadId: $0.thread) } ?? ""
+            let draft = try threadId.flatMap { try core.loadDraft(environmentId: environment, threadId: $0) } ?? ""
+            let seen = try threadId.map { try core.prepareThreadEdit(environmentId: environment, threadId: $0, edit: .visit) }
+            // Reserve the view synchronously, including deselection, before a background open can reorder it.
+            let open = try core.prepareThreadOpen(environmentId: environment, threadId: threadId)
+            let visit = open.visitId()
+            selectedVisitId = visit
+            composer.open(origin, draft: draft)
+            selectedThreadId = threadId
+            activeThread = nil
+            diff.reset()
+            return perform(on: connectionGeneration, { [core] in
+                try core.openPreparedThread(open: open)
+                if let seen { try core.dispatchPreparedThreadAction(action: seen) }
+            }) { result in
+                if self.selectedVisitId == visit, case .failure(let error) = result { self.errorBanner = error.localizedDescription }
+            }
         } catch {
             errorBanner = error.localizedDescription
-            return
+            return nil
         }
-        composer.open(origin, draft: draft)
-        selectedThreadId = origin?.thread
-        activeThread = nil
-        diff.reset()
-        guard let origin else { return }
-        let visit = composer.visit
-        do {
-            let open = try core.prepareThreadOpen(environmentId: origin.environment, threadId: origin.thread)
-            let seen = try core.prepareThreadEdit(environmentId: origin.environment, threadId: origin.thread, edit: .visit)
-            perform(on: connectionGeneration, { [core] in
-                try core.openPreparedThread(open: open)
-                try core.dispatchPreparedThreadAction(action: seen)
-            }) { result in
-                if self.composer.visit == visit, case .failure(let error) = result { self.errorBanner = error.localizedDescription }
-            }
-        } catch { errorBanner = error.localizedDescription }
     }
 
     func launchNewThread(
@@ -522,10 +571,8 @@ final class ClientStore {
         guard activeProfile?.environmentId == environmentId else { return }
         let message = "The renewed credentials could not be saved to the Login Keychain. You may need to re-pair on reconnect."
         do {
-            guard var existing = LoginKeychainStore.load(for: environmentId) else { throw CocoaError(.fileReadUnknown) }
-            existing.accessToken = accessToken
-            existing.expiresAtEpochSecs = expiresAt
-            try LoginKeychainStore.save(existing, for: environmentId)
+            guard let binding = activeProfile?.credentialBinding else { throw LoginKeychainStore.SaveError.binding }
+            try credentials.renew(binding, accessToken: accessToken, expiresAt: expiresAt)
             if errorBanner == credentialWarning { errorBanner = nil }
             credentialWarning = nil
         } catch {
@@ -539,7 +586,7 @@ final class ClientStore {
     }
 
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
-        if activeProfile?.environmentId == environmentId, view.threadId == selectedThreadId {
+        if activeProfile?.environmentId == environmentId, view.threadId == selectedThreadId, view.visitId == selectedVisitId {
             activeThread = view
         }
     }
@@ -551,6 +598,12 @@ final class ClientStore {
 
     fileprivate func handleTelemetryUpdated(_ telemetry: FfiHostTelemetry) {
         self.hostTelemetry = telemetry
+    }
+}
+
+private extension FfiServerProfile {
+    var credentialBinding: CredentialBinding? {
+        CredentialBinding(environmentId: environmentId, url: url, slot: credentialSlot)
     }
 }
 

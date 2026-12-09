@@ -1,86 +1,44 @@
 import Foundation
 
-// This storage double only handles synthetic data; no test opens the system Keychain.
-final class MemoryKeychain {
-    static let missing: Int32 = -1
-    static let duplicate: Int32 = -2
-    static let denied: Int32 = -3
-    var stored: Data?
-    var nextUpdateFailure: Int32?
-    var insertBeforeAdd: Data?
-    var denyAdd = false
-    var attempts = [String]()
-
-    func save(_ credentials: StoredCredentials) throws {
-        try LoginKeychainStore.replace(
-            credentials, notFound: Self.missing, duplicate: Self.duplicate,
-            update: { data in
-                self.attempts.append("update")
-                guard self.stored != nil else { return Self.missing }
-                if let status = self.nextUpdateFailure { return status }
-                self.stored = data
-                return 0
-            },
-            add: { data in
-                self.attempts.append("add")
-                if let concurrent = self.insertBeforeAdd { self.stored = concurrent }
-                if self.stored != nil { return Self.duplicate }
-                if self.denyAdd { return Self.denied }
-                self.stored = data
-                return 0
-            }
-        )
-    }
-
-    func load() throws -> StoredCredentials? {
-        try stored.map { try JSONDecoder().decode(StoredCredentials.self, from: $0) }
-    }
+let memory = MemoryKeychain(), vault = memory.store
+let old = CredentialBinding(environmentId: "A", url: "https://first.invalid/path", slot: UUID().uuidString)!
+let next = CredentialBinding(environmentId: "A", url: "https://second.invalid/path", slot: UUID().uuidString)!
+let first = StoredCredentials(accessToken: "fixture-first", tokenType: "Bearer", cfClientId: "fixture-service")
+let second = StoredCredentials(accessToken: "fixture-next", tokenType: "Bearer")
+let originalSlot = try vault.stage(first, at: old)
+precondition(originalSlot == old.slot)
+let originalBytes = memory.cells[old.slot]
+func expectFailure(_ body: () throws -> Void) {
+    do { try body(); preconditionFailure("expected a safe write failure") } catch is LoginKeychainStore.SaveError {}
+    catch { preconditionFailure("unexpected error kind") }
 }
-
-let first = StoredCredentials(accessToken: "fixture-first", tokenType: "Bearer")
-let next = StoredCredentials(accessToken: "fixture-next", tokenType: "Bearer")
-let keychain = MemoryKeychain()
-try keychain.save(first)
-precondition(keychain.attempts == ["update", "add"])
-keychain.attempts = []
-keychain.nextUpdateFailure = MemoryKeychain.denied
-func expectDenied(_ keychain: MemoryKeychain) throws {
-    do {
-        try keychain.save(next)
-        preconditionFailure("Expected the write to fail")
-    } catch let error as LoginKeychainStore.SaveError {
-        guard case let .keychain(status) = error else {
-            preconditionFailure("Expected a Keychain status")
-        }
-        precondition(status == MemoryKeychain.denied)
-        precondition(error.localizedDescription
-            == "Could not save credentials in the Login Keychain (OSStatus -3).")
-    }
+expectFailure { try vault.stage(second, at: old) }
+memory.deniedAdd = true
+expectFailure { try vault.stage(second, at: next) }
+precondition(memory.cells[old.slot] == originalBytes && memory.cells[next.slot] == nil)
+memory.deniedAdd = false
+try vault.stage(second, at: next)
+precondition(vault.load(old)?.accessToken == "fixture-first" && vault.load(next)?.accessToken == "fixture-next")
+for wrong in [
+    CredentialBinding(environmentId: "B", url: old.url, slot: old.slot)!,
+    CredentialBinding(environmentId: old.environmentId, url: next.url, slot: old.slot)!,
+    CredentialBinding(environmentId: old.environmentId, url: old.url + "/", slot: old.slot)!,
+] {
+    precondition(vault.load(wrong) == nil)
+    expectFailure { try vault.renew(wrong, accessToken: "fixture-wrong", expiresAt: nil) }
 }
-try expectDenied(keychain)
-var loaded = try keychain.load()
-precondition(loaded?.accessToken == first.accessToken && keychain.attempts == ["update"])
-keychain.nextUpdateFailure = nil
-keychain.attempts = []
-try keychain.save(next)
-loaded = try keychain.load()
-precondition(loaded?.accessToken == next.accessToken && keychain.attempts == ["update"])
-
-let missing = MemoryKeychain()
-missing.denyAdd = true
-try expectDenied(missing)
-precondition(missing.stored == nil && missing.attempts == ["update", "add"])
-
-for denied in [false, true] {
-    let race = MemoryKeychain()
-    race.insertBeforeAdd = try JSONEncoder().encode(first)
-    if denied {
-        race.nextUpdateFailure = MemoryKeychain.denied
-        try expectDenied(race)
-    } else {
-        try race.save(next)
-    }
-    loaded = try race.load()
-    precondition(loaded?.accessToken == (denied ? first.accessToken : next.accessToken))
-    precondition(race.attempts == ["update", "add", "update"])
-}
+precondition(CredentialBinding(environmentId: "A", url: old.url, slot: nil) == nil)
+let composed = CredentialBinding(environmentId: "A", url: old.url + "/\u{e9}", slot: old.slot)!
+let decomposed = CredentialBinding(environmentId: "A", url: old.url + "/e\u{0301}", slot: old.slot)!
+precondition(composed.url == decomposed.url && composed != decomposed)
+memory.deniedUpdate = true
+expectFailure { try vault.renew(old, accessToken: "fixture-denied", expiresAt: nil) }
+precondition(memory.cells[old.slot] == originalBytes)
+memory.deniedUpdate = false
+try vault.renew(old, accessToken: "fixture-renewed", expiresAt: 12)
+precondition(vault.load(old)?.cfClientId == "fixture-service" && vault.load(old)?.expiresAtEpochSecs == 12)
+precondition(vault.load(next)?.accessToken == "fixture-next")
+memory.cells[old.slot] = try JSONEncoder().encode(first) // Previously unbound shape.
+precondition(vault.load(old) == nil)
+expectFailure { try vault.renew(old, accessToken: "fixture-ignored", expiresAt: nil) }
+print("Bound secret staging and renewal checks passed without accessing the system Keychain.")

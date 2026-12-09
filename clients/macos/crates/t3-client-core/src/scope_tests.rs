@@ -65,14 +65,14 @@ fn select_fixture(core: &T3ClientCore, environment: &str) {
 fn replaced_connection_rejects_queued_edits_open_launch_and_control_center_queries() {
     let core = T3ClientCore::new_in_memory().unwrap();
     select_fixture(&core, "A");
-    assert!(matches!(core.prepare_thread_open("B".into(), "thread".into()), Err(CoreError::NotConnected)));
+    assert!(matches!(core.prepare_thread_open("B".into(), Some("thread".into())), Err(CoreError::NotConnected)));
     let actions = [
         core.prepare_approval("A".into(), "thread".into(), "request".into(), "decline".into(), None),
         core.prepare_thread_archive("A".into(), "thread".into(), true),
         core.prepare_thread_edit("A".into(), "thread".into(), FfiThreadEdit::Visit),
         core.prepare_proposal_triage("A".into(), "project".into(), "proposal".into(), 1, "dismissed".into()),
     ].map(Result::unwrap);
-    let open = core.prepare_thread_open("A".into(), "thread".into()).unwrap();
+    let open = core.prepare_thread_open("A".into(), Some("thread".into())).unwrap();
     let launch = core.prepare_thread_launch("A".into(), "project".into(), "title".into(),
         "instance".into(), "driver".into(), "model".into(), "default".into(), "default".into(), None).unwrap();
     let proposals = core.prepare_proposal_read("A".into(), "project".into(), None).unwrap();
@@ -86,6 +86,27 @@ fn replaced_connection_rejects_queued_edits_open_launch_and_control_center_queri
     assert!(matches!(core.launch_prepared_thread(launch), Err(CoreError::NotConnected)));
     assert!(matches!(core.list_optimization_proposals(proposals), Err(CoreError::NotConnected)));
     assert!(matches!(core.get_webcodex_overview(overview), Err(CoreError::NotConnected)));
+}
+
+#[test]
+fn reserving_a_new_view_does_not_rebind_or_discard_the_original_durable_visit() {
+    let core = T3ClientCore::new_in_memory().unwrap();
+    select_fixture(&core, "env");
+    let first = core.prepare_thread_open("env".into(), Some("A".into())).unwrap();
+    let seen = core.prepare_thread_edit("env".into(), "A".into(), FfiThreadEdit::Visit).unwrap();
+    let second = core.prepare_thread_open("env".into(), Some("B".into())).unwrap();
+    let again = core.prepare_thread_open("env".into(), Some("A".into())).unwrap();
+    let clear = core.prepare_thread_open("env".into(), None).unwrap();
+    let ids = [first.visit_id(), second.visit_id(), again.visit_id(), clear.visit_id()];
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    // The inert supervisor has no receiver: all three stale opens must finish without sending.
+    for stale in [first, second, again] {
+        assert!(core.open_prepared_thread(stale).is_ok());
+    }
+    let (_, (method, command)) = core.claim(&seen.0).unwrap();
+    assert_eq!(method, methods::DISPATCH_COMMAND);
+    assert_eq!(command["type"], "thread.visit");
+    assert_eq!(command["threadId"], "A");
 }
 
 #[test]

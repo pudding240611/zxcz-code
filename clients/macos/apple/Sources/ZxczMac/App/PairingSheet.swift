@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct PairingSheet: View {
+    let presentation: UUID
     @Environment(ClientStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
@@ -26,7 +27,6 @@ struct PairingSheet: View {
     }
 
     var body: some View {
-        let generation = store.connectionGeneration
         VStack(alignment: .leading, spacing: 14) {
             Text("Connect to zxcz Code")
                 .font(.title2.bold())
@@ -45,6 +45,7 @@ struct PairingSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(isBusy)
 
             if let desc = descriptor {
                 HStack(spacing: 8) {
@@ -66,19 +67,21 @@ struct PairingSheet: View {
 
             HStack {
                 Button("Test Connection") {
-                    testConnection(on: generation)
+                    run(.inspect)
                 }
                 .disabled(isBusy || serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Spacer()
 
                 Button("Cancel") {
+                    work?.cancel()
+                    guard store.pairingPresentation == presentation else { return }
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
 
                 Button("Pair & Connect") {
-                    pair(on: generation)
+                    run(.pair)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -90,53 +93,32 @@ struct PairingSheet: View {
         .onDisappear { work?.cancel() }
     }
 
-    private func testConnection(on generation: UUID) {
-        guard generation == store.connectionGeneration else { return }
-        isBusy = true
-        statusMessage = nil
-        let url = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        work = Task {
-            guard !Task.isCancelled, generation == store.connectionGeneration else { return }
-            do {
-                let desc = try await store.inspectServer(
-                    url: url,
-                    cfClientId: cfIdOrNil,
-                    cfClientSecret: cfSecretOrNil
-                )
-                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
-                descriptor = desc
-            } catch {
-                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
-                descriptor = nil
-                statusMessage = error.localizedDescription
-            }
-            isBusy = false
-        }
-    }
+    private enum Action { case inspect, pair }
 
-    private func pair(on generation: UUID) {
-        guard generation == store.connectionGeneration else { return }
+    private func run(_ action: Action) {
+        guard !isBusy, let attempt = store.reservePairing(on: presentation) else { return }
         isBusy = true
         statusMessage = nil
         let url = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let tok = pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = deviceLabel, dpop = useDpop, cfId = cfIdOrNil, cfSecret = cfSecretOrNil
         work = Task {
-            guard !Task.isCancelled, generation == store.connectionGeneration else { return }
+            defer { isBusy = false }
             do {
-                try await store.pairAndConnect(
-                    url: url,
-                    pairingToken: tok,
-                    label: deviceLabel,
-                    useDpop: useDpop,
-                    cfClientId: cfIdOrNil,
-                    cfClientSecret: cfSecretOrNil
-                )
-                // The store dismisses the originating sheet when it connects.
+                switch action {
+                case .inspect:
+                    let desc = try await store.inspectServer(on: attempt, url: url, cfClientId: cfId, cfClientSecret: cfSecret)
+                    guard store.isCurrentPairing(attempt) else { return }
+                    descriptor = desc
+                case .pair:
+                    try await store.pairAndConnect(on: attempt, url: url, pairingToken: tok, label: label,
+                                                   useDpop: dpop, cfClientId: cfId, cfClientSecret: cfSecret)
+                }
             } catch {
-                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
+                guard store.isCurrentPairing(attempt) else { return }
+                if case .inspect = action { descriptor = nil }
                 statusMessage = error.localizedDescription
             }
-            isBusy = false
         }
     }
 }

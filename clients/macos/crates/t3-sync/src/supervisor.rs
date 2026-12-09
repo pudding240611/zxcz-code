@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use crate::config::{
     parse_resource_telemetry,
 };
 use crate::shell::{ShellStore, SidebarViewModel};
-use crate::thread::{CachedThreadSeed, ThreadDetailViewModel, ThreadStore};
+use crate::thread::{CachedThreadSeed, ThreadDetailViewModel, ThreadStore, ThreadVisit};
 
 const COALESCE_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz UI push cap
 const CACHE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
@@ -97,12 +97,9 @@ pub enum SupervisorEvent {
 }
 
 enum ControlMsg {
-    OpenThread {
-        thread_id: String,
-        cached: Option<CachedThreadSeed>,
-    },
-    CloseThread {
-        thread_id: String,
+    SelectThread {
+        visit: ThreadVisit,
+        target: Option<(String, Option<CachedThreadSeed>)>,
     },
     CallRpc {
         deadline: Instant,
@@ -117,6 +114,7 @@ enum ControlMsg {
 #[derive(Clone)]
 pub struct SupervisorHandle {
     tx: mpsc::Sender<ControlMsg>,
+    visits: Arc<Mutex<u64>>,
     shutdown_tx: watch::Sender<bool>,
     state: Arc<RwLock<ConnectionState>>,
     shell: Arc<RwLock<ShellStore>>,
@@ -133,33 +131,37 @@ impl SupervisorHandle {
     }
 
     pub async fn active_thread_view(&self) -> Option<ThreadDetailViewModel> {
-        self.active_thread.read().await.as_ref().map(ThreadStore::view_model)
+        self.active_thread.read().await.as_ref()
+            .filter(|store| store.visit.as_ref().is_some_and(ThreadVisit::is_current))
+            .map(ThreadStore::view_model)
     }
 
     pub async fn diff_turn_count_for(&self, thread_id: &str) -> Option<u64> {
         self.active_thread
             .read()
             .await
-            .as_ref()?
+            .as_ref()
+            .filter(|store| store.visit.as_ref().is_some_and(ThreadVisit::is_current))?
             .diff_turn_count_for(thread_id)
     }
 
-    pub async fn open_thread(
-        &self,
-        thread_id: String,
-        cached: Option<CachedThreadSeed>,
-    ) -> Result<(), SyncError> {
-        self.tx
-            .send(ControlMsg::OpenThread { thread_id, cached })
-            .await
-            .map_err(|_| SyncError::Shutdown)
+    pub fn reserve_thread_visit(&self) -> ThreadVisit {
+        ThreadVisit::reserve(&self.visits)
     }
 
-    pub async fn close_thread(&self, thread_id: String) -> Result<(), SyncError> {
-        self.tx
-            .send(ControlMsg::CloseThread { thread_id })
-            .await
-            .map_err(|_| SyncError::Shutdown)
+    pub async fn select_thread(
+        &self,
+        visit: ThreadVisit,
+        target: Option<(String, Option<CachedThreadSeed>)>,
+    ) -> Result<(), SyncError> {
+        if !visit.belongs_to(&self.visits) {
+            return Err(SyncError::NotConnected);
+        }
+        if visit.is_current() {
+            self.tx.send(ControlMsg::SelectThread { visit, target }).await
+                .map_err(|_| SyncError::Shutdown)?;
+        }
+        Ok(())
     }
 
     pub async fn dispatch_command(&self, command: Value) -> Result<Value, SyncError> {
@@ -235,6 +237,7 @@ pub fn spawn_supervisor(
 
     let handle = SupervisorHandle {
         tx: ctrl_tx,
+        visits: Default::default(),
         shutdown_tx,
         state: Arc::clone(&state),
         shell: Arc::clone(&shell),
@@ -565,14 +568,8 @@ async fn run_supervisor(
                                     break 'outer;
                                 }
                                 Some(ControlMsg::ReconnectNow) => break,
-                                Some(ControlMsg::OpenThread { thread_id, cached }) => {
-                                    apply_offline_open_thread(&active_thread, &ev_tx, thread_id, cached).await;
-                                }
-                                Some(ControlMsg::CloseThread { thread_id }) => {
-                                    let mut guard = active_thread.write().await;
-                                    if guard.as_ref().is_some_and(|t| t.thread_id() == thread_id) {
-                                        *guard = None;
-                                    }
+                                Some(ControlMsg::SelectThread { visit, target }) => {
+                                    apply_selection(&active_thread, &ev_tx, &visit, target, || ()).await;
                                 }
                                 Some(ControlMsg::CallRpc { reply, .. }) => {
                                     let _ = reply.send(Err(SyncError::NotConnected));
@@ -596,14 +593,8 @@ async fn wait_for_manual_retry_or_shutdown(
         match msg {
             ControlMsg::Shutdown => return true,
             ControlMsg::ReconnectNow => return false,
-            ControlMsg::OpenThread { thread_id, cached } => {
-                apply_offline_open_thread(active_thread, ev_tx, thread_id, cached).await;
-            }
-            ControlMsg::CloseThread { thread_id } => {
-                let mut guard = active_thread.write().await;
-                if guard.as_ref().is_some_and(|t| t.thread_id() == thread_id) {
-                    *guard = None;
-                }
+            ControlMsg::SelectThread { visit, target } => {
+                apply_selection(active_thread, ev_tx, &visit, target, || ()).await;
             }
             ControlMsg::CallRpc { reply, .. } => {
                 let _ = reply.send(Err(SyncError::NotConnected));
@@ -613,25 +604,35 @@ async fn wait_for_manual_retry_or_shutdown(
     true
 }
 
-async fn apply_offline_open_thread(
+async fn apply_selection<S>(
     active_thread: &Arc<RwLock<Option<ThreadStore>>>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
-    thread_id: String,
-    cached: Option<CachedThreadSeed>,
-) {
-    let store = match cached {
-        Some(seed) => ThreadStore::from_cached(thread_id.clone(), seed),
-        None => ThreadStore::new(thread_id.clone()),
-    };
-    let view = store.view_model();
-    *active_thread.write().await = Some(store);
-    let _ = ev_tx
-        .send(SupervisorEvent::ThreadUpdated {
-            thread_id,
-            view,
-            persist: None,
-        })
-        .await;
+    visit: &ThreadVisit,
+    target: Option<(String, Option<CachedThreadSeed>)>,
+    take_subscription: impl FnOnce() -> S,
+) -> Option<S> {
+    if !visit.is_current() { return None; }
+    let store = target.map(|(id, seed)| {
+        let mut store = match seed {
+            Some(seed) => ThreadStore::from_cached(id, seed),
+            None => ThreadStore::new(id),
+        };
+        store.visit = Some(visit.clone());
+        store
+    });
+    let view = store.as_ref().map(ThreadStore::view_model);
+    let mut slot = active_thread.write().await;
+    let (previous, subscription) = visit.commit(|| {
+        (std::mem::replace(&mut *slot, store), take_subscription())
+    })?;
+    drop(slot);
+    drop(previous);
+    if let Some(view) = view {
+        let _ = ev_tx.send(SupervisorEvent::ThreadUpdated {
+            thread_id: view.thread_id.clone(), view, persist: None,
+        }).await;
+    }
+    Some(subscription)
 }
 
 enum SessionEnd {
@@ -669,11 +670,15 @@ async fn subscribe_thread_stream(
     conn: &RpcConnection,
     active_thread: &Arc<RwLock<Option<ThreadStore>>>,
     force_full: bool,
-) -> Result<Option<(String, RpcStream)>, SyncError> {
-    let params = {
+    current: &mut Option<RpcStream>,
+) -> Result<(), SyncError> {
+    let (thread_id, after_sequence, visit) = {
         let mut guard = active_thread.write().await;
         let Some(store) = guard.as_mut() else {
-            return Ok(None);
+            return Ok(());
+        };
+        let Some(visit) = store.visit.clone().filter(ThreadVisit::is_current) else {
+            return Ok(());
         };
         store.mark_synchronizing();
         let after_sequence = if force_full {
@@ -681,14 +686,14 @@ async fn subscribe_thread_stream(
         } else {
             store.last_sequence()
         };
-        (store.thread_id().to_string(), after_sequence)
+        (store.thread_id().to_string(), after_sequence, visit)
     };
     let stream = conn
         .subscribe_raw(
             methods::SUBSCRIBE_THREAD,
             serde_json::to_value(SubscribeThreadInput {
-                thread_id: params.0.clone(),
-                after_sequence: params.1,
+                thread_id,
+                after_sequence,
                 request_completion_marker: Some(true),
                 accept_bounded_snapshot: Some(true),
                 accept_deferred_work: Some(true),
@@ -697,7 +702,8 @@ async fn subscribe_thread_stream(
             })?,
         )
         .await?;
-    Ok(Some((params.0, stream)))
+    visit.commit(|| *current = Some(stream));
+    Ok(())
 }
 
 async fn run_connected_session(
@@ -713,14 +719,10 @@ async fn run_connected_session(
         Err(err) => return SessionEnd::Reconnect(format!("subscribeShell failed: {err}")),
     };
 
-    let mut thread_stream: Option<(String, RpcStream)> =
-        match subscribe_thread_stream(conn, active_thread, false).await {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(error = %err, "initial subscribeThread failed");
-                None
-            }
-        };
+    let mut thread_stream = None;
+    if let Err(err) = subscribe_thread_stream(conn, active_thread, false, &mut thread_stream).await {
+        tracing::warn!(error = %err, "initial subscribeThread failed");
+    }
 
     let mut shell_dirty = false;
     let mut shell_needs_persist = false;
@@ -848,7 +850,7 @@ async fn run_connected_session(
 
             maybe_thread = async {
                 match thread_stream.as_mut() {
-                    Some((_, s)) => s.next().await,
+                    Some(s) => s.next().await,
                     None => std::future::pending().await,
                 }
             } => {
@@ -870,20 +872,20 @@ async fn run_connected_session(
                                     }
                                     Some(Err(err)) => {
                                         tracing::warn!(error = %err, "thread item decode error; reloading full snapshot");
-                                        if let Some((_, mut old)) = thread_stream.take() {
+                                        if let Some(mut old) = thread_stream.take() {
                                             old.interrupt().await;
                                         }
-                                        thread_stream = subscribe_thread_stream(conn, active_thread, true).await.ok().flatten();
+                                        let _ = subscribe_thread_stream(conn, active_thread, true, &mut thread_stream).await;
                                     }
                                     _ => {}
                                 }
                             }
                             Err(err) => {
                                 tracing::warn!(error = %err, "thread stream envelope decode error; reloading");
-                                if let Some((_, mut old)) = thread_stream.take() {
+                                if let Some(mut old) = thread_stream.take() {
                                     old.interrupt().await;
                                 }
-                                thread_stream = subscribe_thread_stream(conn, active_thread, true).await.ok().flatten();
+                                let _ = subscribe_thread_stream(conn, active_thread, true, &mut thread_stream).await;
                             }
                         }
                     }
@@ -933,42 +935,21 @@ async fn run_connected_session(
                     }
                     Some(ControlMsg::ReconnectNow) => {
                         shell_stream.interrupt().await;
-                        if let Some((_, mut ts)) = thread_stream.take() {
+                        if let Some(mut ts) = thread_stream.take() {
                             ts.interrupt().await;
                         }
                         return SessionEnd::Reconnect("manual reconnect".to_string());
                     }
-                    Some(ControlMsg::OpenThread { thread_id, cached }) => {
-                        if let Some((_, mut old)) = thread_stream.take() {
-                            old.interrupt().await;
-                        }
-                        let store = match cached {
-                            Some(seed) => ThreadStore::from_cached(thread_id.clone(), seed),
-                            None => ThreadStore::new(thread_id.clone()),
+                    Some(ControlMsg::SelectThread { visit, target }) => {
+                        let Some(previous) = apply_selection(active_thread, ev_tx, &visit, target, || thread_stream.take()).await else {
+                            continue;
                         };
-                        let cached_view = store.view_model();
-                        *active_thread.write().await = Some(store);
-                        let _ = ev_tx.send(SupervisorEvent::ThreadUpdated {
-                            thread_id: thread_id.clone(),
-                            view: cached_view,
-                            persist: None,
-                        }).await;
-                        match subscribe_thread_stream(conn, active_thread, false).await {
-                            Ok(s) => thread_stream = s,
-                            Err(err) => {
-                                tracing::warn!(error = %err, thread_id = %thread_id, "subscribeThread failed");
-                            }
-                        }
-                    }
-                    Some(ControlMsg::CloseThread { thread_id }) => {
-                        if thread_stream.as_ref().is_some_and(|(id, _)| id == &thread_id)
-                            && let Some((_, mut old)) = thread_stream.take()
-                        {
-                            old.interrupt().await;
-                        }
-                        let mut guard = active_thread.write().await;
-                        if guard.as_ref().is_some_and(|t| t.thread_id() == thread_id) {
-                            *guard = None;
+                        thread_dirty = false;
+                        thread_needs_persist = false;
+                        thread_persist_now = false;
+                        if let Some(mut old) = previous { old.interrupt().await; }
+                        if let Err(err) = subscribe_thread_stream(conn, active_thread, false, &mut thread_stream).await {
+                            tracing::warn!(error = %err, "subscribeThread failed");
                         }
                     }
                     Some(ControlMsg::CallRpc { deadline, method, payload, reply }) => {
@@ -1013,11 +994,59 @@ mod shutdown_tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_delayed_selection_cannot_replace_the_live_thread_subscription() {
+        let (tx, mut queue) = mpsc::channel(2);
+        let (shutdown_tx, _keep) = watch::channel(false);
+        let handle = SupervisorHandle {
+            tx, visits: Default::default(), shutdown_tx,
+            state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
+            shell: Arc::new(RwLock::new(ShellStore::new())),
+            active_thread: Default::default(),
+        };
+        let (events, mut views) = mpsc::channel(4);
+        let first = handle.reserve_thread_visit();
+        handle.select_thread(first.clone(), Some(("A".into(), None))).await.unwrap();
+        let delayed = queue.recv().await.unwrap();
+        let (release, gate) = oneshot::channel();
+        let delayed = tokio::spawn(async move { gate.await.unwrap(); delayed });
+
+        let second = handle.reserve_thread_visit();
+        handle.select_thread(second.clone(), Some(("B".into(), None))).await.unwrap();
+        let Some(ControlMsg::SelectThread { visit, target }) = queue.recv().await else { panic!() };
+        let mut subscribed = None;
+        let replaced = apply_selection(&handle.active_thread, &events, &visit, target, || subscribed.take()).await;
+        assert!(matches!(replaced, Some(None)));
+        let (b_updates, live) = mpsc::channel(1);
+        second.commit(|| subscribed = Some(live)).unwrap();
+        let Some(SupervisorEvent::ThreadUpdated { view, .. }) = views.recv().await else { panic!() };
+        assert_eq!((view.thread_id.as_str(), view.visit_id), ("B", second.id()));
+
+        release.send(()).unwrap();
+        let ControlMsg::SelectThread { visit, target } = delayed.await.unwrap() else { panic!() };
+        assert!(apply_selection(&handle.active_thread, &events, &visit, target, || subscribed.take()).await.is_none());
+        assert!(views.try_recv().is_err());
+        b_updates.send("B update after delayed A").await.unwrap();
+        assert_eq!(subscribed.as_mut().unwrap().recv().await, Some("B update after delayed A"));
+        assert_eq!(handle.active_thread_view().await.unwrap().visit_id, second.id());
+
+        let reopened = handle.reserve_thread_visit();
+        assert!(apply_selection(&handle.active_thread, &events, &reopened, Some(("A".into(), None)),
+            || subscribed.take()).await.unwrap().is_some());
+        assert!(first.commit(|| panic!("late first-A stream installed on second A")).is_none());
+        assert_eq!(handle.active_thread_view().await.unwrap().visit_id, reopened.id());
+        let clear = handle.reserve_thread_visit();
+        assert!(apply_selection(&handle.active_thread, &events, &clear, None, || ()).await.is_some());
+        assert!(apply_selection(&handle.active_thread, &events, &reopened, Some(("A".into(), None)), || ()).await.is_none());
+        assert!(handle.active_thread_view().await.is_none());
+    }
+
+    #[tokio::test]
     async fn shutdown_preempts_inflight_work_and_a_full_control_queue() {
         let (tx, mut control) = mpsc::channel(1);
         let (shutdown_tx, mut signal) = watch::channel(false);
         let handle = SupervisorHandle {
             tx,
+            visits: Default::default(),
             shutdown_tx,
             state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
             shell: Arc::new(RwLock::new(ShellStore::new())),

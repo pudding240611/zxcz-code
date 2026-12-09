@@ -175,7 +175,9 @@ private struct MainContentView: View {
             }
         }
         .sheet(isPresented: $bindable.showPairingSheet) {
-            PairingSheet().environment(store)
+            if let presentation = store.pairingPresentation {
+                PairingSheet(presentation: presentation).id(presentation).environment(store)
+            }
         }
         .sheet(isPresented: $bindable.showNewThreadSheet) {
             NewThreadSheet().environment(store)

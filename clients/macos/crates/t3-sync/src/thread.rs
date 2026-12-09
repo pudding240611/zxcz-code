@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex};
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,7 @@ pub struct PendingRequestCard {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadDetailViewModel {
+    pub visit_id: u64,
     pub thread_id: String,
     pub title: String,
     pub status: SyncStatus,
@@ -67,10 +69,40 @@ pub struct CachedThreadSeed {
     pub latest_local_turn_ordinal: Option<i64>,
 }
 
+/// One user selection on one supervisor, including selections of the same thread.
+#[derive(Debug, Clone)]
+pub struct ThreadVisit {
+    clock: Arc<Mutex<u64>>,
+    id: u64,
+}
+
+impl ThreadVisit {
+    pub(crate) fn reserve(clock: &Arc<Mutex<u64>>) -> Self {
+        let mut current = clock.lock().unwrap_or_else(|e| e.into_inner());
+        *current += 1;
+        Self { clock: Arc::clone(clock), id: *current }
+    }
+
+    pub fn id(&self) -> u64 { self.id }
+
+    pub(crate) fn belongs_to(&self, clock: &Arc<Mutex<u64>>) -> bool {
+        Arc::ptr_eq(&self.clock, clock)
+    }
+
+    pub fn is_current(&self) -> bool { self.commit(|| ()).is_some() }
+
+    // Linearize reservation with replacing the active store/accepting a subscription. No I/O here.
+    pub(crate) fn commit<T>(&self, apply: impl FnOnce() -> T) -> Option<T> {
+        let current = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        (*current == self.id).then(apply)
+    }
+}
+
 /// Exact Rust port of `packages/client-runtime/src/state/orchestrationV2Projection.ts`
 /// + `orchestrationV2Timeline.ts` + `orchestrationV2DedupedBodies.ts`.
 #[derive(Debug, Clone)]
 pub struct ThreadStore {
+    pub(crate) visit: Option<ThreadVisit>,
     thread_id: String,
     projection: Option<ThreadProjection>,
     last_sequence: Option<u64>,
@@ -84,6 +116,7 @@ pub struct ThreadStore {
 impl ThreadStore {
     pub fn new(thread_id: impl Into<String>) -> Self {
         Self {
+            visit: None,
             thread_id: thread_id.into(),
             projection: None,
             last_sequence: None,
@@ -98,6 +131,7 @@ impl ThreadStore {
     pub fn from_cached(thread_id: impl Into<String>, mut seed: CachedThreadSeed) -> Self {
         restore_snapshot_bodies(&mut seed.projection);
         Self {
+            visit: None,
             thread_id: thread_id.into(),
             projection: Some(seed.projection),
             last_sequence: Some(seed.sequence),
@@ -275,8 +309,10 @@ impl ThreadStore {
     }
 
     pub fn view_model(&self) -> ThreadDetailViewModel {
+        let visit_id = self.visit.as_ref().map_or(0, ThreadVisit::id);
         let Some(proj) = &self.projection else {
             return ThreadDetailViewModel {
+                visit_id,
                 thread_id: self.thread_id.clone(),
                 title: String::new(),
                 status: self.status.clone(),
@@ -374,6 +410,7 @@ impl ThreadStore {
         }
 
         ThreadDetailViewModel {
+            visit_id,
             thread_id: self.thread_id.clone(),
             title,
             status: self.status.clone(),

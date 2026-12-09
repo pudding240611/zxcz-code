@@ -119,7 +119,7 @@ fn live_client_core_pair_sync_cache_and_resume() {
     assert_eq!(desc.orchestration_protocol_version, Some(2));
 
     let paired = core
-        .pair_server(
+        .prepare_pairing(
             url.clone(),
             pairing_token,
             "t3-client-core-e2e".to_string(),
@@ -130,6 +130,8 @@ fn live_client_core_pair_sync_cache_and_resume() {
         .expect("pair via DPoP");
     assert_eq!(paired.token_type, "DPoP");
     assert!(paired.dpop_private_key_pem.is_some());
+    // This disposable fixture retains its new credentials in memory for the whole test.
+    core.commit_pairing(paired.commit.clone(), paired.credential_slot.clone()).expect("select test profile");
 
     // 1. Cold connect -> wait for Live sidebar
     let (obs1, state1) = RecordingObserver::new();
@@ -179,7 +181,7 @@ fn live_client_core_pair_sync_cache_and_resume() {
     };
 
     // 2. Open real thread -> wait for Live transcript rows (tests split-frame reassembly + SQLite persistence)
-    let open = core.prepare_thread_open(paired.environment_id.clone(), first_thread_id.clone())
+    let open = core.prepare_thread_open(paired.environment_id.clone(), Some(first_thread_id.clone()))
         .expect("prepare thread open");
     core.open_prepared_thread(open).expect("open thread");
     assert!(

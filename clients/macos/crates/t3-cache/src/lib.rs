@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use t3_wire::{ShellSnapshot, ThreadProjection};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const DEFAULT_MAX_CACHED_THREADS: usize = 64;
 
 #[derive(Debug, Error)]
@@ -15,6 +15,10 @@ pub enum CacheError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("the saved server profile changed while pairing; pair again")]
+    ProfileChanged,
+    #[error("the prepared server profile has no credential slot")]
+    MissingCredentialSlot,
     #[error("draft revision exhausted")]
     DraftRevisionExhausted,
     #[error("io error: {0}")]
@@ -31,6 +35,23 @@ pub struct ServerProfile {
     pub cf_access_origin: Option<String>,
     pub token_type: String,
     pub updated_at_ms: i64,
+    /// Non-secret selector; pre-binding profiles have none.
+    #[serde(default)]
+    pub credential_slot: Option<String>,
+}
+
+impl ServerProfile {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            environment_id: row.get(0)?,
+            label: row.get(1)?,
+            url: row.get(2)?,
+            cf_access_origin: row.get(3)?,
+            token_type: row.get(4)?,
+            updated_at_ms: row.get(5)?,
+            credential_slot: row.get(6)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +111,7 @@ impl CacheStore {
         self
     }
 
-    fn init(conn: Connection) -> Result<Self, CacheError> {
+    fn init(mut conn: Connection) -> Result<Self, CacheError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -100,7 +121,11 @@ impl CacheStore {
 
         let current_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if current_version < SCHEMA_VERSION {
-            conn.execute_batch(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Another process may have finished upgrading before we acquired the write lock.
+            let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version == 0 {
+                tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS server_profiles (
                     environment_id TEXT PRIMARY KEY,
                     label TEXT NOT NULL,
@@ -137,9 +162,16 @@ impl CacheStore {
                     text TEXT NOT NULL,
                     updated_at_ms INTEGER NOT NULL,
                     PRIMARY KEY (environment_id, thread_id)
-                );
-                PRAGMA user_version = 1;",
-            )?;
+                );",
+                )?;
+            }
+            if version < 2 {
+                tx.execute_batch(
+                    "ALTER TABLE server_profiles ADD COLUMN credential_slot TEXT;
+                     PRAGMA user_version = 2;",
+                )?;
+            }
+            tx.commit()?;
         }
 
         Ok(Self {
@@ -149,46 +181,47 @@ impl CacheStore {
         })
     }
 
-    pub fn upsert_profile(&mut self, profile: &ServerProfile) -> Result<(), CacheError> {
-        self.conn.execute(
-            "INSERT INTO server_profiles (environment_id, label, url, cf_access_origin, token_type, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(environment_id) DO UPDATE SET
-               label = excluded.label,
-               url = excluded.url,
-               cf_access_origin = excluded.cf_access_origin,
-               token_type = excluded.token_type,
-               updated_at_ms = excluded.updated_at_ms",
-            params![
-                profile.environment_id,
-                profile.label,
-                profile.url,
-                profile.cf_access_origin,
-                profile.token_type,
-                profile.updated_at_ms,
-            ],
-        )?;
-        Ok(())
+    /// The Keychain slot is staged before this CAS, never by mutating the previous slot.
+    pub fn commit_profile(
+        &mut self, expected: Option<&ServerProfile>, profile: &ServerProfile,
+    ) -> Result<(), CacheError> {
+        let slot = profile.credential_slot.as_deref().ok_or(CacheError::MissingCredentialSlot)?;
+        // Pair selection must survive a restart; routine snapshot writes can keep using NORMAL.
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = (|| {
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = tx.query_row(
+                "SELECT environment_id, label, url, cf_access_origin, token_type, updated_at_ms, credential_slot
+                 FROM server_profiles WHERE environment_id = ?1",
+                [&profile.environment_id], ServerProfile::read,
+            ).optional()?;
+            if current.as_ref() != expected {
+                return Err(CacheError::ProfileChanged);
+            }
+            tx.execute(
+                "INSERT INTO server_profiles (environment_id, label, url, cf_access_origin, token_type, updated_at_ms, credential_slot)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(environment_id) DO UPDATE SET
+                   label = excluded.label, url = excluded.url, cf_access_origin = excluded.cf_access_origin,
+                   token_type = excluded.token_type, updated_at_ms = excluded.updated_at_ms,
+                   credential_slot = excluded.credential_slot",
+                params![profile.environment_id, profile.label, profile.url, profile.cf_access_origin,
+                        profile.token_type, profile.updated_at_ms, slot],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        // After a durable commit, a pragma-reset failure must not be reported as a failed pairing.
+        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        result
     }
 
     pub fn list_profiles(&self) -> Result<Vec<ServerProfile>, CacheError> {
         let mut stmt = self.conn.prepare(
-            "SELECT environment_id, label, url, cf_access_origin, token_type, updated_at_ms
-             FROM server_profiles
-             ORDER BY updated_at_ms DESC",
+            "SELECT environment_id, label, url, cf_access_origin, token_type, updated_at_ms, credential_slot
+             FROM server_profiles ORDER BY updated_at_ms DESC",
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(ServerProfile {
-                    environment_id: row.get(0)?,
-                    label: row.get(1)?,
-                    url: row.get(2)?,
-                    cf_access_origin: row.get(3)?,
-                    token_type: row.get(4)?,
-                    updated_at_ms: row.get(5)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = stmt.query_map([], ServerProfile::read)?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
@@ -504,8 +537,9 @@ mod tests {
             cf_access_origin: Some("https://code.example.com".to_string()),
             token_type: "DPoP".to_string(),
             updated_at_ms: 1_700_000_000_000,
+            credential_slot: Some("sample-slot".into()),
         };
-        cache.upsert_profile(&profile).unwrap();
+        cache.commit_profile(None, &profile).unwrap();
         assert_eq!(cache.list_profiles().unwrap(), vec![profile]);
 
         let snap = ShellSnapshot {
@@ -521,6 +555,48 @@ mod tests {
         assert_eq!(loaded.snapshot.snapshot_sequence, 42);
         assert_eq!(loaded.server_version, "0.1.14");
         assert_eq!(loaded.database_migration, Some(129));
+    }
+
+    #[test]
+    fn v1_upgrade_preserves_unbound_profiles_drafts_and_rolls_back_failed_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE server_profiles (
+                environment_id TEXT PRIMARY KEY, label TEXT NOT NULL, url TEXT NOT NULL,
+                cf_access_origin TEXT, token_type TEXT NOT NULL, updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE thread_drafts (
+                environment_id TEXT NOT NULL, thread_id TEXT NOT NULL, text TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL, PRIMARY KEY (environment_id, thread_id)
+             );
+             INSERT INTO server_profiles VALUES ('legacy','label','https://old.invalid',NULL,'Bearer',42);
+             INSERT INTO thread_drafts VALUES ('legacy','t','unsent',9);
+             PRAGMA user_version = 1;",
+        ).unwrap();
+        drop(conn);
+        let mut cache = CacheStore::open(&path).unwrap();
+        let old = cache.list_profiles().unwrap().remove(0);
+        assert_eq!((&*old.url, old.credential_slot.as_deref(), old.updated_at_ms), ("https://old.invalid", None, 42));
+        assert_eq!(cache.load_draft("legacy", "t").unwrap().unwrap().text, "unsent");
+        cache.conn.execute_batch(
+            "CREATE TRIGGER deny_changes BEFORE UPDATE ON server_profiles BEGIN SELECT RAISE(ABORT, 'test only'); END;",
+        ).unwrap();
+        let mut replacement = old.clone();
+        replacement.url = "https://new.invalid".into();
+        replacement.credential_slot = Some("unselected-slot".into());
+        assert!(matches!(cache.commit_profile(Some(&old), &replacement), Err(CacheError::Sqlite(_))));
+        drop(cache);
+        let mut reopened = CacheStore::open(&path).unwrap();
+        assert_eq!(reopened.list_profiles().unwrap(), [old.clone()]);
+        assert_eq!(reopened.load_draft("legacy", "t").unwrap().unwrap().text, "unsent");
+        reopened.conn.execute_batch("DROP TRIGGER deny_changes;").unwrap();
+        reopened.commit_profile(Some(&old), &replacement).unwrap();
+        drop(reopened);
+        let reopened = CacheStore::open(&path).unwrap();
+        assert_eq!(reopened.list_profiles().unwrap(), [replacement]);
+        assert_eq!(reopened.load_draft("legacy", "t").unwrap().unwrap().text, "unsent");
     }
 
     #[test]

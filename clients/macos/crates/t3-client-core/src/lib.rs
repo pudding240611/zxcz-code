@@ -1,5 +1,7 @@
 mod archive;
 pub use archive::{FfiArchivedThread, ThreadArchive};
+mod pairing;
+pub use pairing::{FfiPairedSession, PreparedPairing};
 pub mod phase2;
 mod thread_edit;
 pub use thread_edit::FfiThreadEdit;
@@ -13,13 +15,13 @@ pub use phase2::{
     FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan, FfiWebCodexOverview, FfiWebCodexRunner,
 };
 use serde_json::Value;
-use t3_auth::{AuthClient, AuthError, CloudflareAccessToken, DpopSigner, P256DpopSigner};
+use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::{RenderCache, parse_unified_diff};
 use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, PendingRequestCard, SessionCredentials,
     SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SupervisorEvent, SupervisorHandle,
-    SyncError, SyncStatus, ThreadDetailViewModel, TranscriptRow, spawn_supervisor,
+    SyncError, SyncStatus, ThreadDetailViewModel, ThreadVisit, TranscriptRow, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
@@ -327,6 +329,7 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
+    pub visit_id: u64,
     pub thread_id: String,
     pub title: String,
     pub status: FfiSyncStatus,
@@ -345,6 +348,7 @@ pub struct FfiThreadDetailViewModel {
 impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
     fn from(vm: ThreadDetailViewModel) -> Self {
         Self {
+            visit_id: vm.visit_id,
             thread_id: vm.thread_id,
             title: vm.title,
             status: vm.status.into(),
@@ -373,17 +377,6 @@ pub struct FfiServerDescriptor {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiPairedSession {
-    pub environment_id: String,
-    pub label: String,
-    pub url: String,
-    pub access_token: String,
-    pub token_type: String,
-    pub expires_at_epoch_secs: Option<i64>,
-    pub dpop_private_key_pem: Option<String>,
-}
-
-#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiServerProfile {
     pub environment_id: String,
     pub label: String,
@@ -391,6 +384,7 @@ pub struct FfiServerProfile {
     pub cf_access_origin: Option<String>,
     pub token_type: String,
     pub updated_at_ms: i64,
+    pub credential_slot: Option<String>,
 }
 
 impl From<ServerProfile> for FfiServerProfile {
@@ -402,6 +396,7 @@ impl From<ServerProfile> for FfiServerProfile {
             cf_access_origin: p.cf_access_origin,
             token_type: p.token_type,
             updated_at_ms: p.updated_at_ms,
+            credential_slot: p.credential_slot,
         }
     }
 }
@@ -476,7 +471,15 @@ pub struct PreparedThreadAction(BoundOperation<RpcWrite>);
 pub struct PreparedThreadLaunch(BoundOperation<RpcWrite>);
 
 #[derive(uniffi::Object)]
-pub struct PreparedThreadOpen(BoundOperation<(String, String)>);
+pub struct PreparedThreadOpen {
+    target: BoundOperation<(String, Option<String>)>,
+    visit: ThreadVisit,
+}
+
+#[uniffi::export]
+impl PreparedThreadOpen {
+    pub fn visit_id(&self) -> u64 { self.visit.id() }
+}
 
 #[derive(uniffi::Object)]
 pub struct PreparedProposalRead(BoundOperation<Value>);
@@ -553,66 +556,6 @@ impl T3ClientCore {
             orchestration_protocol_version: desc.orchestration_protocol_version,
             database_migration: desc.database_migration,
             access_token_renewal: desc.capabilities.access_token_renewal.unwrap_or(false),
-        })
-    }
-
-    pub fn pair_server(
-        &self,
-        url: String,
-        pairing_token: String,
-        label: String,
-        use_dpop: bool,
-        cf_client_id: Option<String>,
-        cf_client_secret: Option<String>,
-    ) -> Result<FfiPairedSession, CoreError> {
-        let cf = build_cf_access(&url, cf_client_id, cf_client_secret)?;
-        let cf_origin = cf.as_ref().map(|c| c.bound_origin.clone());
-        let auth = AuthClient::new(&url, cf)?;
-        let (desc, tok, dpop_pem) = self.runtime.block_on(async {
-            let desc = auth.fetch_descriptor().await?;
-            let enable_dpop = use_dpop && desc.capabilities.access_token_renewal.unwrap_or(true);
-            let signer = if enable_dpop {
-                Some(P256DpopSigner::generate())
-            } else {
-                None
-            };
-            let signer_ref: Option<&dyn DpopSigner> =
-                signer.as_ref().map(|s| s as &dyn DpopSigner);
-            let tok = auth
-                .exchange_pairing_token(&pairing_token, &label, signer_ref)
-                .await?;
-            let pem = signer
-                .as_ref()
-                .map(P256DpopSigner::to_pkcs8_pem)
-                .transpose()?;
-            Ok::<_, AuthError>((desc, tok, pem))
-        })?;
-
-        let expires_at_epoch_secs = tok
-            .expires_in
-            .map(|secs| now_epoch_secs() + secs as i64);
-
-        let profile = ServerProfile {
-            environment_id: desc.environment_id.clone(),
-            label: desc.label.clone(),
-            url: url.clone(),
-            cf_access_origin: cf_origin,
-            token_type: tok.token_type.clone(),
-            updated_at_ms: now_millis(),
-        };
-        self.cache
-            .lock()
-            .map_err(lock_err)?
-            .upsert_profile(&profile)?;
-
-        Ok(FfiPairedSession {
-            environment_id: desc.environment_id,
-            label: desc.label,
-            url,
-            access_token: tok.access_token,
-            token_type: tok.token_type,
-            expires_at_epoch_secs,
-            dpop_private_key_pem: dpop_pem,
         })
     }
 
@@ -779,33 +722,35 @@ impl T3ClientCore {
     pub fn prepare_thread_open(
         &self,
         environment_id: String,
-        thread_id: String,
+        thread_id: Option<String>,
     ) -> Result<Arc<PreparedThreadOpen>, CoreError> {
-        let target = (environment_id.clone(), thread_id);
-        Ok(Arc::new(PreparedThreadOpen(self.bind(&environment_id, target)?)))
+        let (origin, handle) = self.bound_handle(&environment_id)?;
+        let visit = handle.reserve_thread_visit();
+        let target = SessionTicket {
+            origin,
+            payload: Mutex::new(Some((handle, (environment_id, thread_id)))),
+        };
+        Ok(Arc::new(PreparedThreadOpen { target, visit }))
     }
 
     pub fn open_prepared_thread(&self, open: Arc<PreparedThreadOpen>) -> Result<(), CoreError> {
-        let (handle, (environment, thread_id)) = self.claim(&open.0)?;
-        let cached = self
-            .cache
-            .lock()
-            .map_err(lock_err)?
-            .load_thread(&environment, &thread_id)?
-            .map(|e| CachedThreadSeed {
-                sequence: e.snapshot_sequence,
-                projection: e.projection,
-                has_more_history: e.has_more_history,
-                history_cursor: e.history_cursor,
-                latest_local_turn_ordinal: e.latest_local_turn_ordinal,
-            });
-        self.runtime.block_on(handle.open_thread(thread_id, cached))?;
-        Ok(())
-    }
-
-    pub fn close_thread(&self, thread_id: String) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
-        self.runtime.block_on(handle.close_thread(thread_id))?;
+        let (handle, (environment, thread_id)) = self.claim(&open.target)?;
+        if !open.visit.is_current() { return Ok(()); }
+        let target = match thread_id {
+            Some(id) => {
+                let cached = self.cache.lock().map_err(lock_err)?.load_thread(&environment, &id)?
+                    .map(|e| CachedThreadSeed {
+                        sequence: e.snapshot_sequence,
+                        projection: e.projection,
+                        has_more_history: e.has_more_history,
+                        history_cursor: e.history_cursor,
+                        latest_local_turn_ordinal: e.latest_local_turn_ordinal,
+                    });
+                Some((id, cached))
+            }
+            None => None,
+        };
+        self.runtime.block_on(handle.select_thread(open.visit.clone(), target))?;
         Ok(())
     }
 
@@ -1227,16 +1172,17 @@ impl T3ClientCore {
             .ok_or(CoreError::NotConnected)
     }
 
-    fn bind<T>(&self, environment_id: &str, payload: T) -> Result<BoundOperation<T>, CoreError> {
+    fn bound_handle(&self, environment_id: &str) -> Result<(Arc<()>, SupervisorHandle), CoreError> {
         let guard = self.session.lock().map_err(lock_err)?;
-        let session = guard
-            .as_ref()
+        let session = guard.as_ref()
             .filter(|s| s.environment_id == environment_id)
             .ok_or(CoreError::NotConnected)?;
-        Ok(SessionTicket {
-            origin: Arc::clone(&session.instance),
-            payload: Mutex::new(Some((session.handle.clone(), payload))),
-        })
+        Ok((Arc::clone(&session.instance), session.handle.clone()))
+    }
+
+    fn bind<T>(&self, environment_id: &str, payload: T) -> Result<BoundOperation<T>, CoreError> {
+        let (origin, handle) = self.bound_handle(environment_id)?;
+        Ok(SessionTicket { origin, payload: Mutex::new(Some((handle, payload))) })
     }
 
     fn claim<T>(&self, operation: &BoundOperation<T>) -> Result<(SupervisorHandle, T), CoreError> {
@@ -1300,6 +1246,8 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
+mod pairing_tests;
 #[cfg(test)]
 mod scope_tests;
 

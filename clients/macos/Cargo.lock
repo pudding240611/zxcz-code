@@ -1742,6 +1742,7 @@ dependencies = [
  "serde",
  "serde_json",
  "t3-wire",
+ "tempfile",
  "thiserror",
 ]
 
@@ -1760,6 +1761,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "uniffi",
+ "uuid",
 ]
 
 [[package]]

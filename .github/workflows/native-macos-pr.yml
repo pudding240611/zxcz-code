@@ -78,7 +78,8 @@ jobs:
         working-directory: clients/macos/apple
         run: |
           swiftc -swift-version 5 Sources/ZxczMac/Platform/LoginKeychainStore.swift \
-            Tests/LoginKeychainStore/main.swift -framework Security -o "$RUNNER_TEMP/keychain-write-check"
+            Tests/Support/MemoryKeychain.swift Tests/LoginKeychainStore/main.swift \
+            -framework Security -o "$RUNNER_TEMP/keychain-write-check"
           "$RUNNER_TEMP/keychain-write-check"
 
       - name: Build and verify the native SwiftUI executable
@@ -102,7 +103,8 @@ jobs:
             -framework AppKit -liconv -lz \
             "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
-            "$s/Diff/ThreadDiffState.swift" Tests/ClientConnection/main.swift \
+            "$s/Diff/ThreadDiffState.swift" "$s/Platform/LoginKeychainStore.swift" \
+            Tests/Support/MemoryKeychain.swift Tests/ClientConnection/main.swift \
             -o "$RUNNER_TEMP/native-connection-check"
           "$RUNNER_TEMP/native-connection-check"
 
