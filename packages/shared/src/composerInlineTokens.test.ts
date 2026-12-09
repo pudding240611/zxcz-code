@@ -366,8 +366,8 @@ describe("composerFileLinksToPlainText", () => {
     ]
       .map(serializeComposerFileLink)
       .join(" ");
-    expect(composerFileLinksToPlainText(`Review ${mentions}`)).toBe(
-      "Review foo.ts .gitignore __init__.py My File (draft).md [TODO].md ~~draft~~.md &#91;TODO&#93;.md",
+    expect(composerFileLinksToPlainText(`Review @README.md and ${mentions}`)).toBe(
+      "Review @README.md and foo.ts .gitignore __init__.py My File (draft).md [TODO].md ~~draft~~.md &#91;TODO&#93;.md",
     );
     const links = "See [docs](https://example.com) and [the config](src/config.ts)";
     expect(composerFileLinksToPlainText(links)).toBe(links);

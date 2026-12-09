@@ -47,12 +47,21 @@ const SCOPED_PACKAGE_REFERENCE_REGEX =
   /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*(?:\/[^\s@"]+)*$/;
 const DECORATOR_CALL_REFERENCE_REGEX = /^[\p{ID_Start}_$][\p{ID_Continue}.$\u200c\u200d]*\(/u;
 
-function collectMentionTokens(text: string): ComposerInlineToken[] {
+function inlineToken(
+  match: RegExpExecArray,
+  type: ComposerInlineToken["type"],
+  value: string,
+): ComposerInlineToken {
+  const prefixLength = match[1]?.length ?? 0;
+  const source = match[0].slice(prefixLength);
+  const start = match.index + prefixLength;
+  return { type, value, source, start, end: start + source.length };
+}
+
+function collectFileLinkTokens(text: string): ComposerInlineToken[] {
   const matches: ComposerInlineToken[] = [];
 
   for (const match of text.matchAll(FILE_LINK_TOKEN_REGEX)) {
-    const fullMatch = match[0];
-    const prefix = match[1] ?? "";
     const label = (match[2] ?? "").replace(
       /\\(.)|&#9(1|3);/g,
       (_match, escaped?: string, code?: string) => escaped ?? (code === "1" ? "[" : "]"),
@@ -72,39 +81,7 @@ function collectMentionTokens(text: string): ComposerInlineToken[] {
     if (!path || hasExternalScheme || label !== basename) {
       continue;
     }
-    const start = (match.index ?? 0) + prefix.length;
-    const end = start + fullMatch.length - prefix.length;
-    matches.push({
-      type: "mention",
-      value: path,
-      source: text.slice(start, end),
-      start,
-      end,
-    });
-  }
-
-  for (const match of text.matchAll(MENTION_TOKEN_REGEX)) {
-    const fullMatch = match[0];
-    const prefix = match[1] ?? "";
-    const quotedPath = match[2];
-    const path =
-      quotedPath !== undefined ? quotedPath.replace(/\\(["\\])/g, "$1") : (match[3] ?? "");
-    if (
-      !path ||
-      (quotedPath === undefined &&
-        (SCOPED_PACKAGE_REFERENCE_REGEX.test(path) || DECORATOR_CALL_REFERENCE_REGEX.test(path)))
-    ) {
-      continue;
-    }
-    const start = (match.index ?? 0) + prefix.length;
-    const end = start + fullMatch.length - prefix.length;
-    matches.push({
-      type: "mention",
-      value: path,
-      source: text.slice(start, end),
-      start,
-      end,
-    });
+    matches.push(inlineToken(match, "mention", path));
   }
 
   return matches;
@@ -119,7 +96,7 @@ function collectMentionTokens(text: string): ComposerInlineToken[] {
 export function composerMathRanges(
   text: string,
   findMath: FindMathRanges,
-  mentions: ReadonlyArray<ComposerInlineToken> = collectMentionTokens(text),
+  mentions: ReadonlyArray<ComposerInlineToken> = collectFileLinkTokens(text),
 ) {
   const links = [
     ...mentions.filter((mention) => mention.type === "mention" && mention.source.startsWith("[")),
@@ -140,24 +117,28 @@ export function collectComposerInlineTokens(
   text: string,
   options: CollectComposerInlineTokensOptions = {},
 ): ReadonlyArray<ComposerInlineToken> {
-  const matches = collectMentionTokens(text);
+  const matches = collectFileLinkTokens(text);
+
+  for (const match of text.matchAll(MENTION_TOKEN_REGEX)) {
+    const quotedPath = match[2];
+    const path =
+      quotedPath !== undefined ? quotedPath.replace(/\\(["\\])/g, "$1") : (match[3] ?? "");
+    if (
+      !path ||
+      (quotedPath === undefined &&
+        (SCOPED_PACKAGE_REFERENCE_REGEX.test(path) || DECORATOR_CALL_REFERENCE_REGEX.test(path)))
+    ) {
+      continue;
+    }
+    matches.push(inlineToken(match, "mention", path));
+  }
 
   for (const match of text.matchAll(SKILL_TOKEN_REGEX)) {
-    const fullMatch = match[0];
-    const prefix = match[1] ?? "";
     const value = match[2] ?? "";
     if (!value) {
       continue;
     }
-    const start = (match.index ?? 0) + prefix.length;
-    const end = start + fullMatch.length - prefix.length;
-    matches.push({
-      type: "skill",
-      value,
-      source: text.slice(start, end),
-      start,
-      end,
-    });
+    matches.push(inlineToken(match, "skill", value));
   }
 
   for (const token of options.preserveTrailingFrom ?? []) {
@@ -202,8 +183,7 @@ export function composerFileLinksToPlainText(text: string): string {
   let result = "";
   let cursor = 0;
   // The composer reads a link as a mention only before whitespace, so one may end the text.
-  for (const token of collectMentionTokens(`${text} `)) {
-    if (!token.source.startsWith("[")) continue;
+  for (const token of collectFileLinkTokens(`${text} `)) {
     result += text.slice(cursor, token.start) + fileBasename(token.value);
     cursor = token.end;
   }
