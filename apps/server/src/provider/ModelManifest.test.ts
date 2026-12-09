@@ -284,7 +284,7 @@ describe("ModelManifest service", () => {
           response: (url) => {
             assert.equal(
               url,
-              "https://raw.githubusercontent.com/pudding240611/t3code/main/apps/server/src/provider/model-manifest.json",
+              "https://raw.githubusercontent.com/pudding240611/zxcz-code/main/apps/server/src/provider/model-manifest.json",
             );
             return Response.json(REMOTE_MANIFEST);
           },

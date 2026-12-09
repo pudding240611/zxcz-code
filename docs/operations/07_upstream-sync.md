@@ -16,11 +16,11 @@ Review the proposals in the **Dispatch console** and accept or dismiss each one.
 
 ## Adopt a change
 
-- **Small, self-contained fix**: `git cherry-pick -x <sha>` onto a branch from `personal/remote-workspace`. `-x` records the upstream SHA so radar and future readers can see where it came from.
+- **Small, self-contained fix**: `git cherry-pick -x <sha>` onto a branch from `main`. `-x` records the upstream SHA so radar and future readers can see where it came from.
 - **Fix touching code the fork has rewritten**: reimplement it by hand against the fork's version and cite the upstream SHA in the commit body. Don't force a cherry-pick through large conflicts.
 - **Upstream feature or refactor**: treat it as a reference design, not a patch. Adopt it only when it solves a problem you have.
 
-Run `vp run check:changed` before merging back into `personal/remote-workspace`.
+Run `vp run check:changed` before merging back into `main`.
 
 ## Keeping borrowing cheap
 

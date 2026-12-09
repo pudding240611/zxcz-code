@@ -2,7 +2,7 @@
 # Installs the zxcz Code CLI from a GitHub Release archive. Needs only sh, awk, tar,
 # sha256sum or shasum, and curl or wget; no Node, npm, or compiler.
 #
-#   curl -fsSL https://raw.githubusercontent.com/pudding240611/t3code/HEAD/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/pudding240611/zxcz-code/HEAD/scripts/install.sh | sh
 #
 # Environment:
 #   T3CODE_CHANNEL           release train to follow: stable, nightly, or preview
@@ -17,7 +17,7 @@
 # instead of fetching the release again.
 set -eu
 
-repo="pudding240611/t3code"
+repo="pudding240611/zxcz-code"
 base_url="${T3CODE_RELEASE_BASE_URL:-https://github.com/${repo}/releases/download}"
 t3_home="${T3CODE_HOME:-$HOME/.t3}"
 case "$t3_home" in
@@ -165,7 +165,7 @@ case "$(uname -m)" in
   *) fail "unsupported architecture $(uname -m)" ;;
 esac
 if [ "${platform}-${arch}" = darwin-x64 ]; then
-  fail "there is no t3 CLI for Intel Macs. Build from source: https://github.com/${repo}/blob/personal/remote-workspace/docs/user/install.md#intel-macs"
+  fail "there is no t3 CLI for Intel Macs. Build from source: https://github.com/${repo}/blob/main/docs/user/install.md#intel-macs"
 fi
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 if command -v sha256sum >/dev/null 2>&1; then

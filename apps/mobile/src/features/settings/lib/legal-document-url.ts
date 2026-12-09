@@ -1,4 +1,4 @@
-const REPOSITORY = "https://github.com/pudding240611/t3code/blob/personal/remote-workspace/";
+const REPOSITORY = "https://github.com/pudding240611/zxcz-code/blob/main/";
 
 function resolveMarketingSiteUrl(override: string | undefined): URL | undefined {
   try {

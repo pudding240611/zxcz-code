@@ -107,7 +107,7 @@ export const SHOWCASE_PROJECTS = [
     id: "t3code",
     title: "zxcz Code",
     directory: "t3code",
-    repositoryUrl: "https://github.com/pudding240611/t3code.git",
+    repositoryUrl: "https://github.com/pudding240611/zxcz-code.git",
     favicon: PROJECT_FAVICONS.t3code,
   },
   {
@@ -291,7 +291,7 @@ async function seedT3CodeWorkspace(workspaceRoot: string): Promise<void> {
   );
   await initializeRepository({
     workspaceRoot,
-    repositoryUrl: "https://github.com/pudding240611/t3code.git",
+    repositoryUrl: "https://github.com/pudding240611/zxcz-code.git",
     commitMessage: "Show connected environments",
   });
   await runGit(workspaceRoot, ["checkout", "-b", "feat/remote-command-center"]);

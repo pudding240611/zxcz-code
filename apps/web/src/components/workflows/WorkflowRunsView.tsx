@@ -43,7 +43,7 @@ import {
 } from "@t3tools/client-runtime/workflows";
 
 const WORKFLOWS_GUIDE_URL =
-  "https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/workflows.md";
+  "https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md";
 const EVERY_WORKFLOW = "";
 // Never a kind: the questions of no kind are filtered by the empty kind.
 const EVERY_KIND = "*";

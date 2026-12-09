@@ -1,2 +1,2 @@
 export const TELEMETRY_GUIDE_URL =
-  "https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/telemetry.md";
+  "https://github.com/pudding240611/zxcz-code/blob/main/docs/user/telemetry.md";

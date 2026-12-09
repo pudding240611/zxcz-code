@@ -1,4 +1,4 @@
-export const GITHUB_REPOSITORY_URL = "https://github.com/pudding240611/t3code";
+export const GITHUB_REPOSITORY_URL = "https://github.com/pudding240611/zxcz-code";
 export const SOURCE_URL = GITHUB_REPOSITORY_URL + "/tree/main";
 export const FILE_URL = GITHUB_REPOSITORY_URL + "/blob/main/";
 export const DEVELOPMENT_GUIDE = FILE_URL + "docs/operations/00_development.md";

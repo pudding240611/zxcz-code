@@ -2,9 +2,9 @@ name: Fork feature tests
 
 on:
   push:
-    branches: [personal/remote-workspace]
+    branches: [main]
   pull_request:
-    branches: [personal/remote-workspace]
+    branches: [main]
 
 permissions:
   contents: read

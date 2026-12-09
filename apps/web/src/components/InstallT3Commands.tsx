@@ -14,7 +14,7 @@ export function InstallT3Commands({
     <div className={cn("space-y-2", className)}>
       <a
         className="text-xs underline"
-        href="https://github.com/pudding240611/t3code#readme"
+        href="https://github.com/pudding240611/zxcz-code#readme"
         target="_blank"
         rel="noreferrer noopener"
       >
