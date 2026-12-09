@@ -2,7 +2,10 @@
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 
-import { T3_CONNECT_TROUBLESHOOTING_SECTIONS } from "@t3tools/contracts";
+import {
+  T3_CONNECT_TROUBLESHOOTING_SECTIONS,
+  t3ConnectTroubleshootingUrl,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -17,6 +20,7 @@ import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } fr
 import { ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
+import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ConnectReachability from "./ConnectReachability.ts";
 import { classifyReachability, type ReachabilityFacts } from "./ConnectReachability.ts";
@@ -450,11 +454,9 @@ describe("ConnectReachability DNS failures", () => {
 });
 
 describe("T3 Connect troubleshooting links", () => {
-  it("each section names a heading in the user guide", () => {
-    const guide = NodeFS.readFileSync(
-      new URL("../../../../docs/user/t3-connect-troubleshooting.md", import.meta.url),
-      "utf8",
-    );
+  it("links each section to its heading in the maintained user guide", () => {
+    const guidePath = "docs/user/t3-connect-troubleshooting.md";
+    const guide = NodeFS.readFileSync(new URL(`../../../../${guidePath}`, import.meta.url), "utf8");
     // GitHub's heading anchors: lowercase, drop punctuation, spaces become hyphens.
     const anchors = new Set(
       [...guide.matchAll(/^#{2,3} (.+)$/gm)].map(([, heading]) =>
@@ -465,6 +467,9 @@ describe("T3 Connect troubleshooting links", () => {
       ),
     );
     for (const section of T3_CONNECT_TROUBLESHOOTING_SECTIONS) {
+      expect(t3ConnectTroubleshootingUrl(section)).toBe(
+        `${packageJson.repository.url}/blob/main/${guidePath}#${section}`,
+      );
       expect(anchors, section).toContain(section);
     }
   });
