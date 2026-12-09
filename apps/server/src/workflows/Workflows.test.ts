@@ -2718,6 +2718,8 @@ it.effect("a restart dispatches a recorded start once, under its original workfl
     );
     const { boot, database } = yield* harness(store);
     const calls: Array<string> = [];
+    const issue = issueAt("7", "1970-01-01T00:00:00.000Z");
+    const initialSubject = issueReference(issue, issue);
     const version = (v: number) =>
       workflow(
         "restart-start",
@@ -2745,7 +2747,10 @@ it.effect("a restart dispatches a recorded start once, under its original workfl
       Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         const exit = yield* Effect.exit(
-          workflows.start("restart-start", "saved", { idempotencyKey: "one" }),
+          workflows.start("restart-start", "saved", {
+            idempotencyKey: "one",
+            subject: initialSubject,
+          }),
         );
         assert.isTrue(Exit.isFailure(exit));
         const id = yield* Deferred.await(written);
@@ -2760,7 +2765,9 @@ it.effect("a restart dispatches a recorded start once, under its original workfl
       Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         yield* workflows.sweep;
-        assert.isTrue((yield* workflows.get(runId)).run.retired);
+        const { run } = yield* workflows.get(runId);
+        assert.isTrue(run.retired);
+        assert.equal(run.subject?.key, initialSubject.key);
         assert.lengthOf(yield* receipts(runId), 0);
       }),
       [v2],
@@ -2773,6 +2780,10 @@ it.effect("a restart dispatches a recorded start once, under its original workfl
         assert.lengthOf(yield* receipts(runId), 1);
         const done = yield* workflows.waitFor(runId, status("completed"));
         assert.equal(done.result, "1:saved");
+        // The subject in the run list still opens beside the run after its display write was lost.
+        assert.deepStrictEqual((yield* workflows.get(runId)).references, [
+          { ...initialSubject, url: issue.url, origin: "trigger", steps: [], state: null },
+        ]);
         yield* workflows.sweep;
       }),
       [v1, v2],

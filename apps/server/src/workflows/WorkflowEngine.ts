@@ -1415,12 +1415,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       withUpdateAdmission(withdraw(...args)),
     ),
     get: Effect.fn("Workflows.get")(function* (runId) {
-      const row = yield* requireRun(runId);
+      const run = toRun(yield* requireRun(runId));
       const steps = yield* store.steps(runId);
       const children = yield* store.childrenOf(runId);
+      let references = yield* store.references(runId);
+      const { subject } = run;
+      // A crash can leave the durable subject without its best-effort display reference.
+      if (
+        subject !== undefined &&
+        !references.some(({ kind, key }) => kind === subject.kind && key === subject.key)
+      ) {
+        references = [{ ...subject, origin: "trigger", steps: [], state: null }, ...references];
+      }
       return {
-        run: toRun(row),
-        references: yield* store.references(runId),
+        run,
+        references,
         children: children.map(toRun),
         steps: steps.map((step) => ({
           name: step.name,
