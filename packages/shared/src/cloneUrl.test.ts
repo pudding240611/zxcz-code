@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cloneUrlForProtocol, cloneUrlProtocol, cloneUrlRepositoryPath } from "./cloneUrl.ts";
+import {
+  cloneUrlForProtocol,
+  cloneUrlProtocol,
+  cloneUrlRepositoryPath,
+  isScpLikeCloneUrl,
+} from "./cloneUrl.ts";
 
 describe("cloneUrlForProtocol", () => {
   it.each([
@@ -161,6 +166,16 @@ describe("cloneUrlForProtocol", () => {
     expect(cloneUrlForProtocol("https://token@github.com/a/b.git", "ssh")).toBe(
       "git@github.com:a/b.git",
     );
+  });
+
+  it("keeps Windows drive paths local without rejecting single-letter SSH hosts", () => {
+    for (const path of [String.raw`C:\src\repo.git`, "d:/src/repo.git"]) {
+      expect(cloneUrlProtocol(path)).toBeNull();
+      expect(cloneUrlForProtocol(path, "ssh")).toBeNull();
+      expect(cloneUrlForProtocol(path, "https")).toBeNull();
+      expect(isScpLikeCloneUrl(path)).toBe(false);
+    }
+    expect(cloneUrlForProtocol("x:team/repo.git", "https")).toBe("https://x/team/repo.git");
   });
 
   it("refuses rewrites that would guess wrong", () => {

@@ -7,6 +7,10 @@ const SCP_LIKE_URL = /^(?:[^@/\s]+@)?(\[[^\]@/\s]+\]|[^:/\s[\]]+):(?!\/)(.+)$/;
 const SSH_URL = /^ssh:\/\/(?:[^/\s]*@)?(\[[^\]@/\s]+\]|[^@:/\s]+)(:\d+)?\/(.+)$/;
 const HTTPS_URL = /^https?:\/\/(?:[^/\s]*@)?(\[[^\]@/\s]+\]|[^@:/\s]+)(:\d+)?\/(.+)$/;
 
+function matchScpLikeCloneUrl(url: string) {
+  return isWindowsDrivePath(url) ? null : SCP_LIKE_URL.exec(url);
+}
+
 function parseCloneUrl(url: string): {
   protocol: CloneProtocol;
   host: string;
@@ -27,7 +31,7 @@ function parseCloneUrl(url: string): {
       customPort: !!https[2],
       scp: false,
     };
-  const scp = SCP_LIKE_URL.exec(trimmed);
+  const scp = matchScpLikeCloneUrl(trimmed);
   if (scp) return { protocol: "ssh", host: scp[1]!, path: scp[2]!, customPort: false, scp: true };
   return null;
 }
@@ -42,7 +46,7 @@ export function withoutRemoteUrlCredentials(url: string): string {
 }
 
 export function isScpLikeCloneUrl(url: string): boolean {
-  return SCP_LIKE_URL.test(url);
+  return matchScpLikeCloneUrl(url) !== null;
 }
 
 export function cloneUrlProtocol(url: string): CloneProtocol | null {
@@ -96,7 +100,6 @@ const WINDOWS_DEVICE_NAME =
  * anything with a folder that could leave the root.
  */
 export function cloneUrlRepositoryPath(url: string): string | null {
-  if (isWindowsDrivePath(url.trim())) return null;
   const parsed = parseCloneUrl(url);
   if (!parsed) return null;
   let repositoryPath = parsed.path.split(parsed.scp ? "?" : /[?#]/, 1)[0]!;
