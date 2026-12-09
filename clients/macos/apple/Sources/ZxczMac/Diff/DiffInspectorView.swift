@@ -122,11 +122,7 @@ struct DiffInspectorView: View {
             }
         }
         .frame(minWidth: 860, minHeight: 560)
-        .onAppear {
-            if store.activeDiff == nil {
-                store.refreshActiveDiff()
-            }
-        }
+        .onAppear { store.refreshActiveDiff() }
     }
 }
 

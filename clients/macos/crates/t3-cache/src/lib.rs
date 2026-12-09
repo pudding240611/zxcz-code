@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use t3_wire::{ShellSnapshot, ThreadProjection};
 use thiserror::Error;
@@ -15,6 +15,8 @@ pub enum CacheError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("draft revision exhausted")]
+    DraftRevisionExhausted,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -57,8 +59,14 @@ pub struct ThreadDraft {
     pub updated_at_ms: i64,
 }
 
+pub struct DraftRevision {
+    written_at: i64,
+    peer_version: i64,
+}
+
 pub struct CacheStore {
     conn: Connection,
+    last_draft_write: i64,
     max_cached_threads: usize,
 }
 
@@ -136,6 +144,7 @@ impl CacheStore {
 
         Ok(Self {
             conn,
+            last_draft_write: 0,
             max_cached_threads: DEFAULT_MAX_CACHED_THREADS,
         })
     }
@@ -372,15 +381,60 @@ impl CacheStore {
             )?;
             return Ok(());
         }
-        self.conn.execute(
+        let next = self.last_draft_write.checked_add(1).ok_or(CacheError::DraftRevisionExhausted)?;
+        let written_at = now_millis().max(next);
+        let changed = self.conn.execute(
             "INSERT INTO thread_drafts (environment_id, thread_id, text, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(environment_id, thread_id) DO UPDATE SET
                text = excluded.text,
-               updated_at_ms = excluded.updated_at_ms",
-            params![environment_id, thread_id, text, now_millis()],
+               updated_at_ms = excluded.updated_at_ms
+             WHERE thread_drafts.text != excluded.text",
+            params![environment_id, thread_id, text, written_at],
         )?;
+        if changed != 0 {
+            self.last_draft_write = written_at;
+        }
         Ok(())
+    }
+
+    /// The per-connection clock distinguishes edits, including a delete/recreate ABA.
+    /// SQLite's data_version changes when another connection commits to this cache.
+    pub fn draft_revision(
+        &mut self,
+        env: &str,
+        thread: &str,
+        text: &str,
+    ) -> Result<Option<DraftRevision>, CacheError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let written_at = tx.query_row(
+            "SELECT updated_at_ms FROM thread_drafts WHERE environment_id=? AND thread_id=? AND text=?",
+            params![env, thread, text],
+            |row| row.get::<_, i64>(0),
+        ).optional()?;
+        let peer_version = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        tx.commit()?;
+        Ok(written_at.map(|written_at| {
+            self.last_draft_write = self.last_draft_write.max(written_at);
+            DraftRevision { written_at, peer_version }
+        }))
+    }
+
+    pub fn clear_sent_draft(
+        &mut self,
+        env: &str,
+        thread: &str,
+        text: &str,
+        revision: DraftRevision,
+    ) -> Result<bool, CacheError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let peer_version: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let cleared = peer_version == revision.peer_version && tx.execute(
+            "DELETE FROM thread_drafts WHERE environment_id=? AND thread_id=? AND text=? AND updated_at_ms=?",
+            params![env, thread, text, revision.written_at],
+        )? == 1;
+        tx.commit()?;
+        Ok(cleared)
     }
 
     pub fn load_draft(

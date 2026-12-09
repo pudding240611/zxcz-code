@@ -154,7 +154,6 @@ private struct ThreadDetailView: View {
     @Environment(ClientStore.self) private var store
 
     var body: some View {
-        @Bindable var bindable = store
         VStack(spacing: 0) {
             if let banner = store.errorBanner {
                 HStack {
@@ -262,11 +261,13 @@ private struct ThreadDetailView: View {
                 Divider()
 
                 HStack(alignment: .bottom, spacing: 10) {
+                    let visit = store.composer.visit
                     ComposerTextView(
-                        text: $bindable.composerText,
-                        onSubmit: { store.sendCurrentMessage() },
-                        onTextChanged: { store.persistCurrentDraft() }
+                        text: Binding(get: { store.composer.text }, set: { store.editDraft($0, on: visit) }),
+                        isEditable: !store.composer.isSending,
+                        onSubmit: { store.sendCurrentMessage(on: visit) }
                     )
+                    .id(visit)
                     .frame(minHeight: 40, maxHeight: 140)
                     .background(.background, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(
@@ -286,14 +287,14 @@ private struct ThreadDetailView: View {
                     }
 
                     Button {
-                        store.sendCurrentMessage()
+                        store.sendCurrentMessage(on: visit)
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.title2)
                     }
                     .buttonStyle(.plain)
-                    .disabled(store.isSending || store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .help(thread.activeRunId != nil ? "Steer active run (↩)" : "Send message (↩)")
+                    .disabled(store.composer.isSending || store.composer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help(store.composer.isSending ? "Waiting for confirmation; your draft is saved." : (thread.activeRunId != nil ? "Steer active run (↩)" : "Send message (↩)"))
                 }
                 .padding(12)
             } else {

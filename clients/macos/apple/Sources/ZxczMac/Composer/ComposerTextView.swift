@@ -6,8 +6,8 @@ import SwiftUI
 /// never prematurely dispatches a message.
 struct ComposerTextView: NSViewRepresentable {
     @Binding var text: String
+    var isEditable: Bool
     var onSubmit: () -> Void
-    var onTextChanged: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -24,6 +24,7 @@ struct ComposerTextView: NSViewRepresentable {
         textView.onSubmit = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onSubmit()
         }
+        textView.isEditable = isEditable
         textView.isRichText = false
         textView.allowsUndo = true
         textView.isAutomaticQuoteSubstitutionEnabled = false
@@ -44,6 +45,7 @@ struct ComposerTextView: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? NSTextView else { return }
+        textView.isEditable = isEditable
         if !textView.hasMarkedText(), textView.string != text {
             textView.string = text
         }
@@ -60,7 +62,6 @@ struct ComposerTextView: NSViewRepresentable {
             guard let textView = notification.object as? NSTextView else { return }
             if textView.hasMarkedText() { return }
             parent.text = textView.string
-            parent.onTextChanged()
         }
     }
 }

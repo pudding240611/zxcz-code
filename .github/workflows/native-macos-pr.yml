@@ -42,6 +42,16 @@ jobs:
           test "$(uname -m)" = arm64
           cargo test --workspace --locked
 
+      - name: Test composer and thread Diff ownership
+        working-directory: clients/macos/apple
+        run: |
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
+            Tests/ComposerDraftTests.swift -o "$RUNNER_TEMP/composer-draft-check"
+          "$RUNNER_TEMP/composer-draft-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Diff/ThreadDiffState.swift \
+            Tests/ThreadDiffState/main.swift -o "$RUNNER_TEMP/thread-diff-check"
+          "$RUNNER_TEMP/thread-diff-check"
+
       - name: Build and verify the native SwiftUI executable
         run: |
           ./scripts/build-macos-app.sh --build-only

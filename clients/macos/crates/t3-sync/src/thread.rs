@@ -129,6 +129,30 @@ impl ThreadStore {
         self.projection.as_ref()
     }
 
+    pub(crate) fn diff_turn_count_for(&self, thread_id: &str) -> Option<u64> {
+        if self.thread_id != thread_id {
+            return None;
+        }
+        let projection = self.projection.as_ref()?;
+        let completed: HashSet<&str> = projection
+            .runs
+            .iter()
+            .filter(|run| str_field(run, "status") == Some("completed"))
+            .filter_map(|run| str_field(run, "id"))
+            .collect();
+        // A non-Git thread folder can still have changes in its nested repositories.
+        projection
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| {
+                matches!(str_field(checkpoint, "status"), Some("ready" | "missing"))
+                    && str_field(checkpoint, "runId").is_some_and(|id| completed.contains(id))
+            })
+            .filter_map(|checkpoint| checkpoint.get("appRunOrdinal")?.as_u64())
+            .filter(|ordinal| *ordinal > 0)
+            .max()
+    }
+
     pub fn last_sequence(&self) -> Option<u64> {
         self.last_sequence
     }
@@ -1174,6 +1198,41 @@ mod tests {
             visible_turn_items: Vec::new(),
             updated_at: "2026-12-09T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn diff_target_uses_completed_checkpoint_ordinals_for_the_requested_thread() {
+        let mut store = ThreadStore::new("thread");
+        assert_eq!(store.diff_turn_count_for("thread"), None);
+        let apply = |store: &mut ThreadStore, frame: Value| {
+            let raw = serde_json::value::to_raw_value(&frame).unwrap();
+            store.apply_stream_item(ThreadStreamItem::from_raw(raw).unwrap()).unwrap();
+        };
+        let projection = json!({
+            "thread": {"id": "thread"}, "updatedAt": "2026-01-01T00:00:00Z",
+            "runs": [
+                {"id": "done", "status": "completed"}, {"id": "nested", "status": "completed"},
+                {"id": "later", "status": "running"}, {"id": "stopped", "status": "rolled_back"}
+            ],
+            "checkpoints": [
+                {"status": "ready", "runId": "done", "appRunOrdinal": 4},
+                {"status": "missing", "runId": "nested", "appRunOrdinal": 6},
+                {"status": "ready", "runId": "later", "appRunOrdinal": 7},
+                {"status": "ready", "runId": "stopped", "appRunOrdinal": 8},
+                {"status": "error", "runId": "done", "appRunOrdinal": 9},
+                {"status": "stale", "runId": "done", "appRunOrdinal": 10},
+                {"status": "ready", "runId": null, "appRunOrdinal": 11},
+                {"status": "ready", "runId": "done", "ordinalWithinScope": 80, "appRunOrdinal": null}
+            ]
+        });
+        apply(&mut store, json!({"kind": "snapshot", "snapshotSequence": 1, "projection": projection,
+            "hasMoreHistory": true, "latestLocalTurnOrdinal": 100}));
+        assert_eq!(store.diff_turn_count_for("other"), None);
+        assert_eq!(store.diff_turn_count_for("thread"), Some(6));
+        apply(&mut store, json!({"kind": "event", "sequence": 2, "event": {"type": "run.updated",
+            "threadId": "thread", "occurredAt": "2026-01-01T00:00:01Z",
+            "payload": {"id": "later", "status": "completed"}}}));
+        assert_eq!(store.diff_turn_count_for("thread"), Some(7));
     }
 
     #[test]

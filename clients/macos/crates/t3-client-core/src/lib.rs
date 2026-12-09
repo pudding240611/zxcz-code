@@ -10,7 +10,7 @@ pub use phase2::{
 };
 use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken, DpopSigner, P256DpopSigner};
-use t3_cache::{CacheError, CacheStore, ServerProfile};
+use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::{RenderCache, parse_unified_diff};
 use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, PendingRequestCard, SessionCredentials,
@@ -429,6 +429,19 @@ struct ActiveSession {
     observer_thread: Option<std::thread::JoinHandle<()>>,
 }
 
+struct DraftDispatch {
+    environment_id: String,
+    thread_id: String,
+    text: String,
+    revision: DraftRevision,
+    payload: Value,
+    handle: SupervisorHandle,
+    cache: Arc<Mutex<CacheStore>>,
+}
+
+#[derive(uniffi::Object)]
+pub struct PreparedMessage(Mutex<Option<DraftDispatch>>);
+
 #[derive(uniffi::Object)]
 pub struct T3ClientCore {
     runtime: tokio::runtime::Runtime,
@@ -743,13 +756,23 @@ impl T3ClientCore {
         Ok(())
     }
 
-    pub fn send_message(
+    pub fn prepare_message(
         &self,
+        environment_id: String,
         thread_id: String,
         text: String,
         steer_run_id: Option<String>,
-    ) -> Result<(), CoreError> {
-        let (env_id, handle) = self.active_env_and_handle()?;
+    ) -> Result<Arc<PreparedMessage>, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let revision = self.cache
+            .lock().map_err(lock_err)?
+            .draft_revision(&environment_id, &thread_id, &text)?
+            .ok_or_else(|| CoreError::InvalidArgument {
+                message: "The saved draft changed. Reopen the thread before sending.".into(),
+            })?;
         let mode = match steer_run_id {
             Some(target_run_id) => DispatchMode::SteerActive { target_run_id },
             None => DispatchMode::StartImmediately,
@@ -758,13 +781,28 @@ impl T3ClientCore {
         let payload = serde_json::to_value(&cmd).map_err(|e| CoreError::Internal {
             message: e.to_string(),
         })?;
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        let _ = self
-            .cache
-            .lock()
-            .map_err(lock_err)?
-            .save_draft(&env_id, &thread_id, "");
-        Ok(())
+        Ok(Arc::new(PreparedMessage(Mutex::new(Some(DraftDispatch {
+            environment_id,
+            thread_id,
+            text,
+            revision,
+            payload,
+            handle,
+            cache: self.cache.clone(),
+        })))))
+    }
+
+    /// Returns false after a successful dispatch if the saved draft had to be kept.
+    pub fn send_prepared_message(&self, prepared: Arc<PreparedMessage>) -> Result<bool, CoreError> {
+        let send = prepared.0.lock().map_err(lock_err)?.take().ok_or_else(|| CoreError::InvalidArgument {
+            message: "This submission was already dispatched.".into(),
+        })?;
+        self.runtime.block_on(send.handle.dispatch_command(send.payload))?;
+        // Once acknowledged, a local storage error is not a failed message and must not invite a retry.
+        let cleared = send.cache.lock().ok().and_then(|mut cache| {
+            cache.clear_sent_draft(&send.environment_id, &send.thread_id, &send.text, send.revision).ok()
+        }).unwrap_or(false);
+        Ok(cleared)
     }
 
     pub fn interrupt_run(&self, thread_id: String, run_id: String) -> Result<(), CoreError> {
@@ -918,10 +956,16 @@ impl T3ClientCore {
 
     pub fn get_full_thread_diff(
         &self,
+        environment_id: String,
         thread_id: String,
-        to_turn_count: u64,
-    ) -> Result<FfiParsedDiff, CoreError> {
-        let handle = self.active_handle()?;
+    ) -> Result<Option<FfiParsedDiff>, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Ok(None);
+        }
+        let Some(to_turn_count) = self.runtime.block_on(handle.diff_turn_count_for(&thread_id)) else {
+            return Ok(None);
+        };
         let payload = get_full_thread_diff_payload(&thread_id, to_turn_count);
         let res = self
             .runtime
@@ -943,7 +987,7 @@ impl T3ClientCore {
                 }
             }
         }
-        Ok(parse_unified_diff(&combined).into())
+        Ok(Some(parse_unified_diff(&combined).into()))
     }
 
     pub fn list_optimization_proposals(
@@ -1182,6 +1226,53 @@ fn now_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consumed_submissions_cannot_dispatch_again_and_retries_get_fresh_ids() {
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let consumed = Arc::new(PreparedMessage(Mutex::new(None)));
+        assert!(matches!(core.send_prepared_message(consumed), Err(CoreError::InvalidArgument { .. })));
+        let first = DispatchMessageCommand::with_mode("t", "same", DispatchMode::StartImmediately);
+        let retry = DispatchMessageCommand::with_mode("t", "same", DispatchMode::StartImmediately);
+        assert_ne!(first.command_id, retry.command_id);
+        assert_ne!(first.message_id, retry.message_id);
+    }
+
+    #[test]
+    fn draft_ack_preserves_newer_writes_and_same_text_aba() {
+        let mut cache = CacheStore::open_in_memory().unwrap();
+        let (env, thread) = ("server-a", "thread");
+        cache.save_draft(env, thread, "same").unwrap();
+        let guard = cache.draft_revision(env, thread, "same").unwrap().unwrap();
+        cache.save_draft(env, thread, "").unwrap();
+        cache.save_draft(env, thread, "same").unwrap();
+        assert!(!cache.clear_sent_draft(env, thread, "same", guard).unwrap());
+        assert_eq!(cache.load_draft(env, thread).unwrap().unwrap().text, "same");
+        assert!(cache.draft_revision(env, thread, "no match").unwrap().is_none());
+
+        let current = cache.draft_revision(env, thread, "same").unwrap().unwrap();
+        cache.save_draft(env, thread, "same").unwrap(); // Duplicate save, not a new edit.
+        cache.save_draft("server-b", thread, "other environment").unwrap();
+        cache.save_draft(env, "other-thread", "other thread").unwrap();
+        assert!(cache.clear_sent_draft(env, thread, "same", current).unwrap());
+        assert!(cache.load_draft(env, thread).unwrap().is_none());
+        assert!(cache.load_draft("server-b", thread).unwrap().is_some());
+        assert!(cache.load_draft(env, "other-thread").unwrap().is_some());
+    }
+
+    #[test]
+    fn draft_ack_respects_another_connection_replacing_identical_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("draft.sqlite");
+        let mut sender = CacheStore::open(&path).unwrap();
+        let mut other = CacheStore::open(&path).unwrap();
+        sender.save_draft("e", "t", "original").unwrap();
+        let guard = sender.draft_revision("e", "t", "original").unwrap().unwrap();
+        other.save_draft("e", "t", "replacement").unwrap();
+        other.save_draft("e", "t", "original").unwrap();
+        assert!(!sender.clear_sent_draft("e", "t", "original", guard).unwrap());
+        assert_eq!(other.load_draft("e", "t").unwrap().unwrap().text, "original");
+    }
 
     #[test]
     fn in_memory_core_manages_drafts_and_rejects_partial_cf_credentials() {

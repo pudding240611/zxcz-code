@@ -37,7 +37,7 @@ final class ClientStore {
 
     var selectedThreadId: String?
     var activeThread: FfiThreadDetailViewModel?
-    var composerText: String = ""
+    private(set) var composer = ComposerDraftState()
 
     var showPairingSheet: Bool = false
     var showNewThreadSheet: Bool = false
@@ -46,8 +46,9 @@ final class ClientStore {
     var showControlCenter: Bool = false
     var controlCenterTab: ControlCenterTab = .quota
 
-    var activeDiff: FfiParsedDiff?
-    var isLoadingDiff: Bool = false
+    private var diff = ThreadDiffState<FfiParsedDiff>()
+    var activeDiff: FfiParsedDiff? { diff.value }
+    var isLoadingDiff: Bool { diff.isLoading }
 
     var proposals: [FfiOptimizationProposal] = []
     var proposalsProjectId: String?
@@ -59,7 +60,6 @@ final class ClientStore {
     var showSettledThreads: Bool = false
     var searchQuery: String = ""
     var errorBanner: String?
-    var isSending: Bool = false
 
     init() {
         let supportDir = FileManager.default
@@ -149,8 +149,13 @@ final class ClientStore {
             return
         }
         errorBanner = nil
+        if activeProfile?.environmentId != profile.environmentId {
+            guard saveEditedDraft() else { return }
+            selectThread(nil)
+        }
+        diff.reset()
         activeProfile = profile
-        let bridge = ObserverBridge(store: self)
+        let bridge = ObserverBridge(store: self, environmentId: profile.environmentId)
         observerBridge = bridge
         do {
             try core.connect(
@@ -178,24 +183,31 @@ final class ClientStore {
     }
 
     func disconnect() {
+        guard saveEditedDraft() else { return }
+        selectThread(nil)
+        diff.reset()
         core.disconnect()
+        activeProfile = nil
         connectionState = .disconnected
     }
 
     func selectThread(_ threadId: String?) {
-        if let prevId = selectedThreadId, let envId = activeProfile?.environmentId {
-            try? core.saveDraft(environmentId: envId, threadId: prevId, text: composerText)
+        let origin = threadId.flatMap { thread in
+            activeProfile.map { ComposerDraftState.Origin(environment: $0.environmentId, thread: thread) }
         }
-        selectedThreadId = threadId
-        activeDiff = nil
-        guard let threadId else {
-            activeThread = nil
-            composerText = ""
+        guard composer.visit?.origin != origin, saveEditedDraft() else { return }
+        let draft: String
+        do {
+            draft = try origin.flatMap { try core.loadDraft(environmentId: $0.environment, threadId: $0.thread) } ?? ""
+        } catch {
+            errorBanner = error.localizedDescription
             return
         }
-        if let envId = activeProfile?.environmentId {
-            composerText = (try? core.loadDraft(environmentId: envId, threadId: threadId)) ?? ""
-        }
+        composer.open(origin, draft: draft)
+        selectedThreadId = origin?.thread
+        activeThread = nil
+        diff.reset()
+        guard let threadId = origin?.thread else { return }
         let coreRef = self.core
         Task.detached(priority: .userInitiated) {
             do {
@@ -277,21 +289,19 @@ final class ClientStore {
     }
 
     func refreshActiveDiff() {
-        guard let threadId = selectedThreadId else { return }
-        let turnCount = UInt64(max(1, activeThread?.rows.count ?? 1))
-        isLoadingDiff = true
+        guard let threadId = selectedThreadId, let environmentId = activeProfile?.environmentId else {
+            diff.reset()
+            return
+        }
+        let request = diff.begin()
         let coreRef = self.core
         Task.detached(priority: .userInitiated) {
-            do {
-                let parsed = try coreRef.getFullThreadDiff(threadId: threadId, toTurnCount: turnCount)
-                await MainActor.run {
-                    self.activeDiff = parsed
-                    self.isLoadingDiff = false
-                }
-            } catch {
-                await MainActor.run {
-                    self.isLoadingDiff = false
-                    self.errorBanner = error.localizedDescription
+            let result = Result {
+                try coreRef.getFullThreadDiff(environmentId: environmentId, threadId: threadId)
+            }
+            await MainActor.run {
+                if let message = self.diff.finish(request, result) {
+                    self.errorBanner = message
                 }
             }
         }
@@ -370,29 +380,55 @@ final class ClientStore {
         }
     }
 
-    func persistCurrentDraft() {
-        guard let envId = activeProfile?.environmentId, let threadId = selectedThreadId else { return }
-        try? core.saveDraft(environmentId: envId, threadId: threadId, text: composerText)
+    func editDraft(_ text: String, on visit: ComposerDraftState.Visit?) {
+        guard let visit, composer.edit(text, on: visit) else { return }
+        _ = saveEditedDraft()
     }
 
-    func sendCurrentMessage() {
-        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let threadId = selectedThreadId, !isSending else { return }
-        let steerRunId = activeThread?.activeRunId
-        let textToSend = composerText
-        composerText = ""
-        isSending = true
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
+    private func saveEditedDraft() -> Bool {
+        guard composer.needsSave, let origin = composer.visit?.origin else { return true }
+        do {
+            try core.saveDraft(environmentId: origin.environment, threadId: origin.thread, text: composer.text)
+            composer.saved()
+            return true
+        } catch {
+            errorBanner = error.localizedDescription
+            return false
+        }
+    }
+
+    func sendCurrentMessage(on visit: ComposerDraftState.Visit?) {
+        guard let visit, composer.visit == visit,
+              activeProfile?.environmentId == visit.origin.environment,
+              let thread = activeThread, thread.threadId == visit.origin.thread,
+              saveEditedDraft(), let submission = composer.begin(on: visit) else { return }
+        let coreRef = core
+        let prepared: PreparedMessage
+        do {
+            prepared = try coreRef.prepareMessage(
+                environmentId: visit.origin.environment, threadId: visit.origin.thread,
+                text: submission.text, steerRunId: thread.activeRunId
+            )
+        } catch {
+            composer.finish(submission, cleared: false)
+            errorBanner = error.localizedDescription
+            return
+        }
+        Task {
             do {
-                try coreRef.sendMessage(threadId: threadId, text: textToSend, steerRunId: steerRunId)
-                await MainActor.run { self.isSending = false }
-            } catch {
-                await MainActor.run {
-                    self.composerText = textToSend
-                    self.isSending = false
-                    self.errorBanner = error.localizedDescription
+                let cleared = try await Task.detached(priority: .userInitiated) {
+                    try coreRef.sendPreparedMessage(prepared: prepared)
+                }.value
+                guard composer.finish(submission, cleared: cleared), !cleared else { return }
+                do {
+                    let saved = try core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
+                    composer.reloadSaved(saved ?? "")
+                } catch {
+                    // Leave the recoverable text visible if the cache cannot be read.
                 }
+                errorBanner = "Message sent. The saved draft could not be cleared safely; check the conversation before sending again."
+            } catch {
+                if composer.finish(submission, cleared: false) { errorBanner = error.localizedDescription }
             }
         }
     }
@@ -489,8 +525,8 @@ final class ClientStore {
         sidebar = view
     }
 
-    fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel) {
-        if view.threadId == selectedThreadId {
+    fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
+        if activeProfile?.environmentId == environmentId, view.threadId == selectedThreadId {
             activeThread = view
         }
     }
@@ -508,7 +544,10 @@ final class ClientStore {
 private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     private weak var store: ClientStore?
 
-    init(store: ClientStore) {
+    private let environmentId: String
+
+    init(store: ClientStore, environmentId: String) {
+        self.environmentId = environmentId
         self.store = store
     }
 
@@ -535,8 +574,8 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     }
 
     func onThreadUpdated(view: FfiThreadDetailViewModel) {
-        Task { @MainActor [weak store] in
-            store?.handleThreadUpdated(view)
+        Task { @MainActor [weak store, environmentId] in
+            store?.handleThreadUpdated(view, environmentId: environmentId)
         }
     }
 

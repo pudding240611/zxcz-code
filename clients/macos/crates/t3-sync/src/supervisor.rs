@@ -134,6 +134,14 @@ impl SupervisorHandle {
         self.active_thread.read().await.as_ref().map(ThreadStore::view_model)
     }
 
+    pub async fn diff_turn_count_for(&self, thread_id: &str) -> Option<u64> {
+        self.active_thread
+            .read()
+            .await
+            .as_ref()?
+            .diff_turn_count_for(thread_id)
+    }
+
     pub async fn open_thread(
         &self,
         thread_id: String,
