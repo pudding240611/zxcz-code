@@ -1,0 +1,76 @@
+---
+import mark from "../../../../../.github/readme/zxcz-code.svg?url";
+import Layout from "../../layouts/Layout.astro";
+import { messagesFor } from "../../i18n";
+import { localeStaticPaths, localizedHref } from "../../i18n/locales";
+import { RUNNER_GUIDE, SOURCE_URL, WORKFLOW_GUIDE } from "../../lib/site";
+export const getStaticPaths = localeStaticPaths;
+const { locale } = Astro.props;
+const t = messagesFor(locale);
+---
+<Layout locale={locale} localizedPath="/">
+  <section class="hero">
+    <div>
+      <div class="eyebrow">
+        <span class="eyebrow-dot" aria-hidden="true"></span>
+        <span>zxcz.de · Self-hosted Agent Workspace</span>
+      </div>
+      <h1>{t.headline}</h1>
+      <p class="lede">{t.summary}</p>
+      <div class="actions">
+        <a class="primary" href={localizedHref(locale, "/download")}>{t.setup} →</a>
+        <a class="secondary" href={SOURCE_URL}>{t.source} ↗</a>
+      </div>
+      <div class="surfaces" aria-label="Supported surfaces and agents">
+        <span>Desktop</span>
+        <span>Web</span>
+        <span>Mobile</span>
+        <span>Codex</span>
+        <span>Claude Code</span>
+        <span>ACP</span>
+      </div>
+    </div>
+
+    <div class="workspace-card" aria-hidden="true">
+      <div class="workspace-bar">
+        <div class="workspace-bar-left">
+          <img src={mark} width="20" height="20" alt="" />
+          <span>zxcz Code · remote-workspace</span>
+        </div>
+        <span class="workspace-pill">Tailscale · Live</span>
+      </div>
+      <div class="workspace-body">
+        <div class="agent-row active">
+          <div class="agent-head">
+            <span class="agent-name">Codex · WebCodex Runner</span>
+            <span class="agent-tag">running</span>
+          </div>
+          <div class="agent-cmd">vp run check:changed &amp;&amp; git diff --stat</div>
+        </div>
+        <div class="agent-row">
+          <div class="agent-head">
+            <span class="agent-name">Claude Code · Review Workflow</span>
+            <span class="agent-tag ok">approved</span>
+          </div>
+          <div class="agent-cmd">quota-aware routing → plan · implement · verify</div>
+        </div>
+        <pre class="workspace-cmd"><span class="prompt">$</span><code>vp run dev --share</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section class="features">
+    <article class="feature-card">
+      <span class="feature-kicker">01 · WebCodex Runner</span>
+      <h2>{t.bindTitle}</h2>
+      <p>{t.bind}</p>
+      <a class="feature-link" href={RUNNER_GUIDE}>{t.remote} ↗</a>
+    </article>
+    <article class="feature-card">
+      <span class="feature-kicker">02 · Multi-Agent Workflows</span>
+      <h2>{t.workflowTitle}</h2>
+      <p>{t.workflow}</p>
+      <a class="feature-link" href={WORKFLOW_GUIDE}>{t.workflows} ↗</a>
+    </article>
+  </section>
+</Layout>

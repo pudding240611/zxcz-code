@@ -1,0 +1,79 @@
+---
+import mark from "../../../../.github/readme/zxcz-code.svg?url";
+import card from "../assets/social-card.webp";
+import "@fontsource-variable/inter";
+import { messagesFor } from "../i18n";
+import { DEFAULT_LOCALE, LOCALES, localizedHref, type Locale, type LocalizedPath } from "../i18n/locales";
+import { FILE_URL, GITHUB_REPOSITORY_URL } from "../lib/site";
+import "../styles/zxcz.css";
+
+interface Props {
+  title?: string;
+  description?: string;
+  locale?: Locale;
+  localizedPath?: LocalizedPath;
+  noindex?: boolean;
+}
+const { title, locale = DEFAULT_LOCALE, localizedPath, noindex } = Astro.props;
+const t = messagesFor(locale);
+const name = "zxcz Code";
+const pageTitle = title ? `${title} · ${name}` : name;
+const description = Astro.props.description ?? t.summary;
+const canonical = Astro.site ? new URL(Astro.url.pathname, Astro.site) : undefined;
+---
+<!doctype html>
+<html lang={locale}>
+  <head>
+    <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#09090b" />
+    <meta property="og:type" content="website" /><meta property="og:site_name" content="zxcz Code" />
+    <meta property="og:title" content={pageTitle} /><meta property="og:description" content={description} />
+    <meta property="og:image" content={Astro.site ? new URL(card.src, Astro.site).href : card.src} />
+    {canonical && <link rel="canonical" href={canonical.href} />}
+    {Astro.site && localizedPath && LOCALES.map(({code}) => <link rel="alternate" hreflang={code} href={new URL(localizedHref(code, localizedPath), Astro.site).href} />)}
+    {noindex && <meta name="robots" content="noindex" />}
+    <link rel="icon" href="/favicon.ico" sizes="any" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="frame">
+        <a class="brand" href={localizedHref(locale, "/")}>
+          <img src={mark} alt="" width="30" height="30" />
+          <span>zxcz Code</span>
+          <span class="brand-domain">zxcz.de</span>
+        </a>
+        <nav>
+          <a href={localizedHref(locale, "/download")}>{t.setup}</a>
+          <a href={GITHUB_REPOSITORY_URL}>GitHub ↗</a>
+          {localizedPath && (
+            <details class="languages">
+              <summary>{t.language} ▾</summary>
+              <ul>
+                {LOCALES.map(({code, name}) => (
+                  <li>
+                    <a lang={code} hreflang={code} aria-current={code === locale ? "true" : undefined} href={localizedHref(code, localizedPath)}>
+                      {name}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </nav>
+      </div>
+    </header>
+    <main class="frame"><slot /></main>
+    <footer class="site-footer">
+      <div class="frame">
+        <p>{t.notice}</p>
+        <nav>
+          <a href={FILE_URL + "LICENSE"}>MIT</a>
+          <a href="/legal">Legal</a>
+          <a href={GITHUB_REPOSITORY_URL + "/issues"}>{t.issue}</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

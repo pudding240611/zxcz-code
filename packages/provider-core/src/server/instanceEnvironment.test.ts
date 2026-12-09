@@ -1,0 +1,267 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import { SecretProviderId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
+import {
+  mergeProviderInstanceEnvironment,
+  scrubProviderHostEnvironment,
+} from "./instanceEnvironment.ts";
+
+describe("mergeProviderInstanceEnvironment", () => {
+  it.effect.each([
+    { value: "~/.account", tail: ".account" },
+    { value: "~\\.account\\work", tail: ".account\\work" },
+  ])("expands configured provider homes set to $value", ({ value, tail }) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const baseEnv = {
+        CODEX_HOME: "~/.inherited-codex",
+        CLAUDE_CONFIG_DIR: "~/.inherited-claude",
+        GROK_HOME: "~/.inherited-grok",
+      };
+      const environment = yield* mergeProviderInstanceEnvironment(
+        "codex",
+        [
+          { name: "CODEX_HOME", value, sensitive: false },
+          { name: "CLAUDE_CONFIG_DIR", value, sensitive: false },
+          { name: "GROK_HOME", value, sensitive: false },
+          { name: "CUSTOM_VALUE", value, sensitive: false },
+        ],
+        baseEnv,
+      );
+
+      expect(environment).toEqual({
+        CODEX_HOME: path.join("/home/ada", tail),
+        CLAUDE_CONFIG_DIR: path.join("/home/ada", tail),
+        GROK_HOME: path.join("/home/ada", tail),
+        CUSTOM_VALUE: value,
+      });
+      expect(baseEnv).toEqual({
+        CODEX_HOME: "~/.inherited-codex",
+        CLAUDE_CONFIG_DIR: "~/.inherited-claude",
+        GROK_HOME: "~/.inherited-grok",
+      });
+    }).pipe(
+      Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
+  it.effect("leaves inherited provider homes unchanged", () =>
+    Effect.gen(function* () {
+      const baseEnv = { CODEX_HOME: "~/.codex", CLAUDE_CONFIG_DIR: "~\\.claude" };
+
+      expect(
+        yield* mergeProviderInstanceEnvironment(
+          "codex",
+          [{ name: "CUSTOM_VALUE", value: "~/.custom", sensitive: false }],
+          baseEnv,
+        ),
+      ).toEqual({ ...baseEnv, CUSTOM_VALUE: "~/.custom" });
+    }),
+  );
+
+  it.effect("overrides inherited environment values and preserves empty strings", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* mergeProviderInstanceEnvironment(
+          "codex",
+          [
+            { name: "OPENROUTER_API_KEY", value: "sk-or-test", sensitive: true },
+            { name: "ANTHROPIC_API_KEY", value: "", sensitive: false },
+            {
+              name: "OPENAI_API_KEY",
+              value: {
+                provider: SecretProviderId.make("personal"),
+                reference: "op://Private/OpenAI/credential",
+              },
+              sensitive: true,
+            },
+          ],
+          { ANTHROPIC_API_KEY: "inherited", OPENAI_API_KEY: "inherited", PATH: "/bin" },
+        ),
+      ).toMatchObject({
+        OPENROUTER_API_KEY: "sk-or-test",
+        ANTHROPIC_API_KEY: "",
+        OPENAI_API_KEY: "inherited",
+        PATH: "/bin",
+      });
+    }),
+  );
+
+  it.effect.each([
+    { driver: "codex", ownVariable: "OPENAI_API_KEY" },
+    { driver: "claudeAgent", ownVariable: "ANTHROPIC_AUTH_TOKEN" },
+    { driver: "antigravity", ownVariable: "GEMINI_API_KEY" },
+    { driver: "copilot", ownVariable: "COPILOT_GITHUB_TOKEN" },
+    { driver: "cursor", ownVariable: "CURSOR_API_KEY" },
+    { driver: "opencode", ownVariable: "OPENCODE_API_KEY" },
+    { driver: "grok", ownVariable: "XAI_API_KEY" },
+    { driver: "pi", ownVariable: "PI_CODING_AGENT_DIR" },
+    { driver: "kiro", ownVariable: "KIRO_API_KEY" },
+    { driver: "muse", ownVariable: "MUSE_API_KEY" },
+    { driver: "fx", ownVariable: "FX_API_KEY" },
+  ])(
+    "only inherits $driver credentials and accepts explicit overrides",
+    ({ driver, ownVariable }) =>
+      Effect.gen(function* () {
+        const base = {
+          PATH: "/bin",
+          PWD: "/workspace",
+          OLDPWD: "/previous",
+          HOME: "/home/dev",
+          TMPDIR: "/tmp",
+          API_ENDPOINT: "https://api.example.com",
+          [ownVariable]: "provider-value",
+          SSH_AUTH_SOCK: "/host/socket",
+          GH_TOKEN: "host-token",
+          github_token: "host-token",
+          CF_ACCESS_CLIENT_ID: "cloudflare-client",
+          CF_ACCESS_CLIENT_SECRET: "cloudflare-secret",
+          AWS_ACCESS_KEY_ID: "aws-client",
+          AWS_SECRET_ACCESS_KEY: "aws-secret",
+          OTHER_SERVICE_TOKEN: "generic-token",
+          OTHER_SECRET: "generic-secret",
+          OTHER_API_KEY: "generic-key",
+          NAS_CPA_API_KEY: "gateway-key",
+          DATABASE_URL: "postgres://user:pass@localhost/db",
+          PGPASSWORD: "pg-secret-password",
+          MYSQL_PWD: "mysql-secret-password",
+          REDISCLI_AUTH: "redis-secret-auth",
+          SAMBA_PASSWD: "samba-secret-password",
+          LDAP_BINDPASSWD: "ldap-secret-password",
+          ACME_APIKEY: "acme-secret-key",
+          VENDORAPIKEY: "vendor-secret-key",
+          AUTHTOKEN: "bare-auth-token",
+          SERVICE_AUTHTOKEN: "service-auth-token",
+          MYAUTHTOKEN: "concat-auth-token",
+          ...(driver === "codex" ? { ANTHROPIC_API_KEY: "other" } : { OPENAI_API_KEY: "other" }),
+        };
+        expect(yield* mergeProviderInstanceEnvironment(driver, undefined, base)).toEqual({
+          PATH: "/bin",
+          PWD: "/workspace",
+          OLDPWD: "/previous",
+          HOME: "/home/dev",
+          TMPDIR: "/tmp",
+          API_ENDPOINT: "https://api.example.com",
+          [ownVariable]: "provider-value",
+        });
+        expect(
+          yield* mergeProviderInstanceEnvironment(
+            driver,
+            [
+              { name: ownVariable, value: "override", sensitive: true },
+              { name: "SSH_AUTH_SOCK", value: "/opted-in/socket", sensitive: false },
+              { name: "GH_TOKEN", value: "opted-in", sensitive: true },
+            ],
+            base,
+          ),
+        ).toEqual({
+          PATH: "/bin",
+          PWD: "/workspace",
+          OLDPWD: "/previous",
+          HOME: "/home/dev",
+          TMPDIR: "/tmp",
+          API_ENDPOINT: "https://api.example.com",
+          [ownVariable]: "override",
+          SSH_AUTH_SOCK: "/opted-in/socket",
+          GH_TOKEN: "opted-in",
+        });
+      }),
+  );
+
+  const appDir = "/tmp/.mount_T3-CodXXXX";
+  const systemLibraryPath = "/home/ada/lib:/home/ada/.local/lib";
+  it.effect.each([
+    {
+      label: "without configured variables",
+      environment: undefined,
+      libraryPath: `${appDir}/usr/lib;${systemLibraryPath}`,
+      keptLibraryPath: systemLibraryPath,
+    },
+    {
+      label: "alongside configured variables",
+      environment: [{ name: "CUSTOM_VALUE", value: "set", sensitive: false }],
+      libraryPath: `${appDir}/usr/lib;${systemLibraryPath}`,
+      keptLibraryPath: systemLibraryPath,
+    },
+    {
+      label: "keeping a lone current-directory entry",
+      environment: undefined,
+      libraryPath: `${appDir}/usr/lib:`,
+      keptLibraryPath: ":",
+    },
+  ])(
+    "drops the AppImage runtime from the inherited environment $label",
+    ({ environment, libraryPath, keptLibraryPath }) =>
+      Effect.gen(function* () {
+        const merged = yield* mergeProviderInstanceEnvironment("codex", environment, {
+          APPIMAGE: "/home/ada/T3-Code.AppImage",
+          APPDIR: appDir,
+          ARGV0: "/home/ada/T3-Code.AppImage",
+          OWD: "/home/ada",
+          PATH: `${appDir}:${appDir}/usr/sbin::/usr/bin`,
+          LD_LIBRARY_PATH: libraryPath,
+          XDG_DATA_DIRS: `${appDir}/usr/share/:/usr/share`,
+          GSETTINGS_SCHEMA_DIR: `${appDir}/usr/share/glib-2.0/schemas`,
+        });
+
+        expect(merged).toEqual({
+          PATH: ":/usr/bin",
+          LD_LIBRARY_PATH: keptLibraryPath,
+          XDG_DATA_DIRS: "/usr/share",
+          ...(environment ? { CUSTOM_VALUE: "set" } : {}),
+        });
+      }),
+  );
+
+  it.effect("replaces every inherited spelling of a name on Windows, and only there", () =>
+    Effect.gen(function* () {
+      const merge = (platform: NodeJS.Platform) =>
+        mergeProviderInstanceEnvironment(
+          "codex",
+          [{ name: "Https_Proxy", value: "http://gateway", sensitive: false }],
+          { HTTPS_PROXY: "http://mine", PATH: "/bin" },
+        ).pipe(Effect.provideService(HostProcess.Platform, platform));
+      // A home variable in another spelling is still expanded.
+      expect(
+        yield* mergeProviderInstanceEnvironment(
+          "codex",
+          [{ name: "Codex_Home", value: "~/corp", sensitive: false }],
+          {},
+        ).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
+        ),
+      ).toEqual({ CODEX_HOME: "/home/ada/corp" });
+      // Upper case sorts first, so it also wins where a spawn merges the parent environment back.
+      expect(yield* merge("win32")).toEqual({ HTTPS_PROXY: "http://gateway", PATH: "/bin" });
+      expect(yield* merge("linux")).toEqual({
+        HTTPS_PROXY: "http://mine",
+        Https_Proxy: "http://gateway",
+        PATH: "/bin",
+      });
+    }),
+  );
+
+  it("strips Claude host session variables and ELECTRON_RUN_AS_NODE when scrubbing claudeAgent host env", () => {
+    expect(
+      scrubProviderHostEnvironment("claudeAgent", {
+        PATH: "/bin",
+        ANTHROPIC_API_KEY: "own-key",
+        CLAUDE_CONFIG_DIR: "/home/dev/.claude",
+        CLAUDECODE: "1",
+        CLAUDE_CODE_SESSION_ID: "host-session",
+        CLAUDE_CODE_MESSAGING_TOKEN: "host-msg-token",
+        ELECTRON_RUN_AS_NODE: "1",
+      }),
+    ).toEqual({
+      PATH: "/bin",
+      ANTHROPIC_API_KEY: "own-key",
+      CLAUDE_CONFIG_DIR: "/home/dev/.claude",
+    });
+  });
+});

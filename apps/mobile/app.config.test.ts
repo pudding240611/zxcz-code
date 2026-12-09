@@ -1,0 +1,48 @@
+import { afterEach, expect, it, vi } from "vite-plus/test";
+
+// Keep config parsing independent of local env files and build credentials.
+vi.mock("../../scripts/lib/public-config.ts", () => ({
+  loadRepoEnv: () => ({ ...process.env }),
+}));
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+async function loadConfig(variant: string | undefined) {
+  vi.resetModules();
+  vi.stubEnv("APP_VARIANT", variant);
+  return (await import("./app.config.ts")).default;
+}
+
+it.each(["prod", ""])("rejects APP_VARIANT=%j before selecting production IDs", async (value) => {
+  await expect(loadConfig(value)).rejects.toThrow(
+    "APP_VARIANT must be development, preview, or production.",
+  );
+});
+
+it.each([
+  [undefined, "de.zxcz.code"],
+  ["development", "de.zxcz.code.dev"],
+  ["preview", "de.zxcz.code.preview"],
+  ["production", "de.zxcz.code"],
+])("keeps the iOS and Android identifiers for APP_VARIANT=%j", async (value, identifier) => {
+  const config = await loadConfig(value);
+  expect(config.ios?.bundleIdentifier).toBe(identifier);
+  expect(config.android?.package).toBe(identifier);
+  expect(config.scheme).toMatch(/^zxcz-code(?:-dev|-preview)?$/);
+  expect(config.ios?.appleTeamId).toBeUndefined();
+  expect(config.ios?.associatedDomains).toBeUndefined();
+  expect(config.android?.intentFilters).toBeUndefined();
+  expect(config.updates?.enabled).toBe(false);
+  expect(config.updates?.url).toBeUndefined();
+});
+
+it("uses only the configured fork project for over-the-air updates", async () => {
+  const projectId = "ca714bcc-57fb-46dc-97d6-742e8f129265";
+  vi.stubEnv("ZXCZ_CODE_EAS_PROJECT_ID", projectId);
+  const config = await loadConfig("production");
+  expect(config.updates?.enabled).toBe(true);
+  expect(config.updates?.url).toBe(`https://u.expo.dev/${projectId}`);
+  expect(config.extra?.eas.projectId).toBe(projectId);
+});

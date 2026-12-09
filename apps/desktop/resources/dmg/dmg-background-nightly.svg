@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="864" viewBox="0 0 640 432">
+  <rect width="640" height="432" fill="#130E24"/>
+  <g transform="translate(292 18) scale(.58333)">
+    <path fill="#271B47" d="M22 0h52a22 22 0 0 1 22 22v52a22 22 0 0 1-22 22H22A22 22 0 0 1 0 74V22A22 22 0 0 1 22 0Z"/>
+    <path fill="#FAFAFA" d="M20 20H44V25L28 39H44V44H20V39L36 25H20Z"/>
+    <path fill="#38BDF8" d="M52 20H58L64 28L70 20H76L67 32L76 44H70L64 36L58 44H52L61 32Z"/>
+    <path fill="#FAFAFA" d="M20 52H44V57H25V71H44V76H20Z"/>
+    <path fill="#FAFAFA" d="M52 52H76V57L60 71H76V76H52V71L68 57H52Z"/>
+  </g>
+  <text x="320" y="105" text-anchor="middle" fill="#FAFAFA" font-family="Helvetica, Arial, sans-serif" font-size="23" font-weight="700">Drag zxcz Code (Nightly) into Applications.</text>
+  <path d="M270 204H369m-13-12 13 12-13 12" fill="none" stroke="#38BDF8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="320" y="368" text-anchor="middle" fill="#A1A1AA" font-family="Helvetica, Arial, sans-serif" font-size="13">Once copied, open it from Applications.</text>
+</svg>

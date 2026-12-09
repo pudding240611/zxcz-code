@@ -1,0 +1,9 @@
+src/
+pkg/
+*.AppImage
+*.pkg.tar.zst
+.SRCINFO
+zxcz-code-bin-*.png
+zxcz-code-bin-*-LICENSE
+zxcz-code-nightly-bin-*.png
+zxcz-code-nightly-bin-*-LICENSE

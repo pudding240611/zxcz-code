@@ -1,0 +1,21 @@
+// Must stay first: the render counter and behavior probe wrap the DevTools hook before any React commit.
+import "./src/features/development/render-counter-entry";
+import "./src/features/development/behavior-probe-entry";
+// Load Intl polyfills before any code initializes GT.
+import "./src/i18n/intl-polyfills";
+import "./src/features/files/text-decoder-polyfill";
+import { registerRootComponent } from "expo";
+import "react-native-gesture-handler";
+import { LogBox } from "react-native";
+import { featureFlags } from "react-native-screens";
+
+import App from "./src/App";
+
+// Enables iOS FormSheet sizing for nested native stacks in non-fitToContents sheets.
+featureFlags.experiment.synchronousScreenUpdatesEnabled = true;
+
+if (process.env.EXPO_PUBLIC_SHOWCASE === "1") {
+  LogBox.ignoreAllLogs();
+}
+
+registerRootComponent(App);

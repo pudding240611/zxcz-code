@@ -1,0 +1,532 @@
+import {
+  type ModelOrchestrationRoleBinding,
+  type ModelOrchestrationSettingsPatch,
+  type ModelOrchestrationTaskRole,
+  type ModelSelection,
+} from "@t3tools/contracts";
+import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
+import { msg, useGT, useMessages } from "gt-react";
+import { XIcon } from "lucide-react";
+
+import { getCustomModelOptionsByInstance } from "../../modelSelection";
+import {
+  providerInstanceEntriesFor,
+  resolveProjectDefaultProviderModelSelection,
+} from "../../providerInstances";
+import { useEnvironmentProviders, useEnvironments } from "../../state/environments";
+import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
+import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import { TraitsPicker } from "../chat/TraitsPicker";
+import { Button } from "../ui/button";
+import { toastManager } from "../ui/toast";
+import { ScopedSwitch } from "./ScopedSwitch";
+import { useSettingsScope } from "./SettingsScopeContext";
+import { useSearchableSetting } from "./settingsSearch";
+import {
+  SETTINGS_PICKER_TRIGGER_CLASSNAME,
+  SettingResetButton,
+  SettingsRow,
+  SettingsSection,
+} from "./settingsLayout";
+import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
+import {
+  useScopedSettings,
+  useScopedSettingsMixed,
+  useUpdateScopedSettings,
+} from "./useScopedSettings";
+
+interface RoleDescriptor {
+  readonly role: ModelOrchestrationTaskRole;
+  readonly title: string;
+  readonly description: string;
+}
+
+const ORCHESTRATION_ROLES: ReadonlyArray<RoleDescriptor> = [
+  {
+    role: "design",
+    title: msg("Design specialist"),
+    description: msg("Used for delegated architecture, design, and planning tasks."),
+  },
+  {
+    role: "implementation",
+    title: msg("Implementation specialist"),
+    description: msg("Used for delegated coding and multi-file implementation tasks."),
+  },
+  {
+    role: "review",
+    title: msg("Review specialist"),
+    description: msg("Used for delegated code audits and review checks."),
+  },
+  {
+    role: "research",
+    title: msg("Research specialist"),
+    description: msg("Used for delegated exploration and information gathering."),
+  },
+  {
+    role: "test",
+    title: msg("Testing specialist"),
+    description: msg("Used for delegated test authoring and verification tasks."),
+  },
+  {
+    role: "general",
+    title: msg("General fallback specialist"),
+    description: msg("Fallback model for delegated tasks whose role has no dedicated binding."),
+  },
+];
+
+export function ModelOrchestrationSettingsSection() {
+  const setting = useSearchableSetting();
+  const gt = useGT();
+  const m = useMessages();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const { target, connectedEnvironments } = useSettingsScope();
+  const { environments } = useEnvironments();
+  const providersByEnvironment = useEnvironmentProviders();
+  const singleEnvironmentScope = connectedEnvironments.length <= 1;
+  const representative = target
+    ? environments.find((environment) => environment.environmentId === target.environmentId)
+    : undefined;
+  const providers =
+    (representative?.serverConfig
+      ? providersByEnvironment.get(representative.environmentId)
+      : undefined) ?? EMPTY_SERVER_PROVIDERS;
+  const entries = providerInstanceEntriesFor(providers, settings, target?.projectId ?? null);
+  const modelDisabledReason = useScopedModelDisabledReason(settings, entries);
+  const mixedOrchestration = useScopedSettingsMixed(["modelOrchestration"]);
+  const orchestration = settings.modelOrchestration;
+  const anyEnabled = connectedEnvironments.some(
+    (environment) => environment.serverConfig?.settings.modelOrchestration.enabled === true,
+  );
+  const enabledMixed =
+    connectedEnvironments.length > 1 &&
+    new Set(
+      connectedEnvironments.map(
+        (environment) => environment.serverConfig?.settings.modelOrchestration.enabled,
+      ),
+    ).size > 1;
+  const autoAdaptMixed =
+    connectedEnvironments.length > 1 &&
+    new Set(
+      connectedEnvironments.map(
+        (environment) => environment.serverConfig?.settings.modelOrchestration.autoAdaptEffort,
+      ),
+    ).size > 1;
+
+  const anchorFallback =
+    settings.defaultModelSelection ??
+    resolveProjectDefaultProviderModelSelection(providers, settings, target?.projectId ?? null);
+
+  const updateOrchestration = (patch: ModelOrchestrationSettingsPatch) =>
+    updateSettings({
+      modelOrchestration: patch,
+    });
+
+  const primaryAnchor = orchestration.primaryOrchestrator ?? anchorFallback;
+  const primaryEntry = primaryAnchor
+    ? entries.find((entry) => entry.instanceId === primaryAnchor.instanceId)
+    : undefined;
+  const primaryModelOptions = getCustomModelOptionsByInstance(
+    settings,
+    providers,
+    primaryAnchor?.instanceId,
+    primaryAnchor?.model,
+  );
+
+  const setPrimaryOrchestrator = (next: ModelSelection | null, toastTitle: string) => {
+    const reason = next ? modelDisabledReason(next.instanceId, next.model) : null;
+    if (reason) {
+      toastManager.add({ type: "error", title: toastTitle, description: reason });
+      return;
+    }
+    updateOrchestration({ primaryOrchestrator: next });
+  };
+
+  const setRolePrimary = (role: ModelOrchestrationTaskRole, next: ModelSelection | null) => {
+    if (next !== null) {
+      const reason = modelDisabledReason(next.instanceId, next.model);
+      if (reason) {
+        toastManager.add({
+          type: "error",
+          title: gt("Specialist model not saved"),
+          description: reason,
+        });
+        return;
+      }
+    }
+    if (next === null) {
+      updateOrchestration({ roleBindingPatches: { [role]: null } });
+      return;
+    }
+    const existing = orchestration.roleBindings[role];
+    const binding: ModelOrchestrationRoleBinding = {
+      ...existing,
+      primary: next,
+    };
+    updateOrchestration({ roleBindingPatches: { [role]: binding } });
+  };
+
+  const auditReviewers = orchestration.auditReviewers ?? [];
+  const updateAuditReviewers = (nextReviewers: ReadonlyArray<ModelSelection>) => {
+    updateOrchestration({ auditReviewers: [...nextReviewers] });
+  };
+
+  const validateAuditReviewer = (candidate: ModelSelection): boolean => {
+    const reason = modelDisabledReason(candidate.instanceId, candidate.model);
+    if (!reason) return true;
+    toastManager.add({
+      type: "error",
+      title: gt("Audit reviewer not saved"),
+      description: reason,
+    });
+    return false;
+  };
+
+  const addAuditReviewer = (instanceId: ModelSelection["instanceId"], model: string) => {
+    const nextSelection = pickModelSelection(null, instanceId, model);
+    if (!validateAuditReviewer(nextSelection)) return;
+    if (
+      auditReviewers.some(
+        (existing) =>
+          existing.instanceId === nextSelection.instanceId &&
+          existing.model === nextSelection.model,
+      )
+    ) {
+      return;
+    }
+    updateAuditReviewers([...auditReviewers, nextSelection]);
+  };
+
+  const replaceAuditReviewer = (index: number, next: ModelSelection) => {
+    if (!validateAuditReviewer(next)) return;
+    const duplicate = auditReviewers.some(
+      (entry, idx) =>
+        idx !== index && entry.instanceId === next.instanceId && entry.model === next.model,
+    );
+    if (duplicate) return;
+    const nextList = auditReviewers.map((entry, idx) => (idx === index ? next : entry));
+    updateAuditReviewers(nextList);
+  };
+
+  const removeAuditReviewer = (index: number) => {
+    updateAuditReviewers(auditReviewers.filter((_, idx) => idx !== index));
+  };
+
+  return (
+    <SettingsSection id="model-orchestration" title={gt("Model orchestration")}>
+      <SettingsRow
+        serverScoped
+        settingKeys={["modelOrchestration"]}
+        mixed={enabledMixed}
+        {...setting("model-orchestration-enabled")}
+        description={gt(
+          "Route delegated MCP sub-tasks to specialist models by role, and use the primary orchestrator for new root threads.",
+        )}
+        control={
+          <ScopedSwitch
+            settingKeys={["modelOrchestration"]}
+            mixed={enabledMixed}
+            checked={enabledMixed ? false : orchestration.enabled}
+            onCheckedChange={(checked) => updateOrchestration({ enabled: Boolean(checked) })}
+            aria-label={gt("Role-based multi-model orchestration")}
+          />
+        }
+      />
+
+      <SettingsRow
+        serverScoped
+        settingKeys={["modelOrchestration"]}
+        mixed={autoAdaptMixed}
+        {...setting("model-orchestration-auto-adapt-effort")}
+        description={gt(
+          "Adapt Codex and Antigravity reasoning effort from 5-hour and weekly quota headroom and observed turn burn without overriding explicit effort choices.",
+        )}
+        control={
+          <ScopedSwitch
+            settingKeys={["modelOrchestration"]}
+            mixed={autoAdaptMixed}
+            checked={autoAdaptMixed ? false : orchestration.autoAdaptEffort}
+            onCheckedChange={(checked) =>
+              updateOrchestration({ autoAdaptEffort: Boolean(checked) })
+            }
+            aria-label={gt("Self-learning quota and effort pacing")}
+          />
+        }
+      />
+
+      {!singleEnvironmentScope && anyEnabled ? (
+        <SettingsRow
+          serverScoped
+          settingKeys={["modelOrchestration"]}
+          mixed={mixedOrchestration}
+          id="model-orchestration-multi-environment"
+          title={gt("Specialist model bindings")}
+          description={gt(
+            "Select a single environment to configure its primary orchestrator and role-based specialist models.",
+          )}
+        />
+      ) : null}
+
+      {singleEnvironmentScope && orchestration.enabled && !mixedOrchestration ? (
+        <>
+          <SettingsRow
+            serverScoped
+            settingKeys={["modelOrchestration"]}
+            id="model-orchestration-primary"
+            title={gt("Primary orchestrator model")}
+            description={gt(
+              "Model used when starting top-level threads while multi-model orchestration is enabled.",
+            )}
+            resetAction={
+              orchestration.primaryOrchestrator !== null ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset primary orchestrator model to default")}
+                  onClick={() =>
+                    setPrimaryOrchestrator(null, gt("Primary orchestrator model not reset"))
+                  }
+                />
+              ) : null
+            }
+            control={
+              primaryAnchor ? (
+                <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+                  <ProviderModelPicker
+                    environmentId={representative?.environmentId ?? null}
+                    activeInstanceId={primaryAnchor.instanceId}
+                    model={primaryAnchor.model}
+                    lockedProvider={null}
+                    instanceEntries={entries}
+                    modelOptionsByInstance={primaryModelOptions}
+                    triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                    triggerAriaLabel={gt("Primary orchestrator model")}
+                    {...(orchestration.primaryOrchestrator === null
+                      ? { triggerLabel: gt("Default") }
+                      : {})}
+                    getModelDisabledReason={modelDisabledReason}
+                    onInstanceModelChange={(instanceId, model) =>
+                      setPrimaryOrchestrator(
+                        pickModelSelection(orchestration.primaryOrchestrator, instanceId, model),
+                        gt("Primary orchestrator model not saved"),
+                      )
+                    }
+                  />
+                  {orchestration.primaryOrchestrator !== null && primaryEntry ? (
+                    <TraitsPicker
+                      provider={primaryEntry.driverKind}
+                      models={primaryEntry.models}
+                      model={primaryAnchor.model}
+                      modelOptions={primaryAnchor.options ?? []}
+                      allowPromptInjectedEffort={false}
+                      triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                      onModelOptionsChange={(options) =>
+                        setPrimaryOrchestrator(
+                          createModelSelection(
+                            primaryAnchor.instanceId,
+                            primaryAnchor.model,
+                            options,
+                          ),
+                          gt("Primary orchestrator model not saved"),
+                        )
+                      }
+                    />
+                  ) : null}
+                </div>
+              ) : (
+                <span className="text-sm text-muted-foreground">{gt("No models available")}</span>
+              )
+            }
+          />
+
+          {ORCHESTRATION_ROLES.map((descriptor) => {
+            const bound = orchestration.roleBindings[descriptor.role]?.primary ?? null;
+            const roleAnchor = bound ?? primaryAnchor;
+            const roleEntry = roleAnchor
+              ? entries.find((entry) => entry.instanceId === roleAnchor.instanceId)
+              : undefined;
+            const roleModelOptions = getCustomModelOptionsByInstance(
+              settings,
+              providers,
+              roleAnchor?.instanceId,
+              roleAnchor?.model,
+            );
+            const titleText = m(descriptor.title);
+            return (
+              <SettingsRow
+                key={descriptor.role}
+                serverScoped
+                settingKeys={["modelOrchestration"]}
+                id={`model-orchestration-role-${descriptor.role}`}
+                title={titleText}
+                description={m(descriptor.description)}
+                resetAction={
+                  bound !== null ? (
+                    <SettingResetButton
+                      ariaLabel={gt("Reset {role} to inherit", { role: titleText })}
+                      onClick={() => setRolePrimary(descriptor.role, null)}
+                    />
+                  ) : null
+                }
+                control={
+                  roleAnchor ? (
+                    <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+                      <ProviderModelPicker
+                        environmentId={representative?.environmentId ?? null}
+                        activeInstanceId={roleAnchor.instanceId}
+                        model={roleAnchor.model}
+                        lockedProvider={null}
+                        instanceEntries={entries}
+                        modelOptionsByInstance={roleModelOptions}
+                        triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                        triggerAriaLabel={titleText}
+                        {...(bound === null
+                          ? { triggerLabel: gt("Inherit", { $context: "use the inherited value" }) }
+                          : {})}
+                        getModelDisabledReason={modelDisabledReason}
+                        onInstanceModelChange={(instanceId, model) =>
+                          setRolePrimary(
+                            descriptor.role,
+                            pickModelSelection(bound, instanceId, model),
+                          )
+                        }
+                      />
+                      {bound !== null && roleEntry ? (
+                        <TraitsPicker
+                          provider={roleEntry.driverKind}
+                          models={roleEntry.models}
+                          model={roleAnchor.model}
+                          modelOptions={roleAnchor.options ?? []}
+                          allowPromptInjectedEffort={false}
+                          triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                          onModelOptionsChange={(options) =>
+                            setRolePrimary(
+                              descriptor.role,
+                              createModelSelection(
+                                roleAnchor.instanceId,
+                                roleAnchor.model,
+                                options,
+                              ),
+                            )
+                          }
+                        />
+                      ) : null}
+                    </div>
+                  ) : (
+                    <span className="text-sm text-muted-foreground">
+                      {gt("No models available")}
+                    </span>
+                  )
+                }
+              />
+            );
+          })}
+        </>
+      ) : null}
+
+      {singleEnvironmentScope && !mixedOrchestration ? (
+        <SettingsRow
+          serverScoped
+          settingKeys={["modelOrchestration"]}
+          {...setting("model-orchestration-audit-reviewers")}
+          description={gt(
+            "Models launched in parallel by /audit and the diff audit button. Leave empty to auto-discover other ready providers.",
+          )}
+          resetAction={
+            auditReviewers.length > 0 ? (
+              <SettingResetButton
+                ariaLabel={gt("Reset cross-model audit reviewers to automatic")}
+                onClick={() => updateAuditReviewers([])}
+              />
+            ) : null
+          }
+          control={
+            auditReviewers.length > 0 || primaryAnchor ? (
+              <div className="flex min-w-0 flex-col items-end gap-2">
+                {auditReviewers.map((reviewer, index) => {
+                  const reviewerEntry = entries.find(
+                    (entry) => entry.instanceId === reviewer.instanceId,
+                  );
+                  const reviewerModelOptions = getCustomModelOptionsByInstance(
+                    settings,
+                    providers,
+                    reviewer.instanceId,
+                    reviewer.model,
+                  );
+                  return (
+                    <div
+                      key={`${reviewer.instanceId}:${reviewer.model}`}
+                      className="flex min-w-0 flex-wrap items-center justify-end gap-1.5"
+                    >
+                      <ProviderModelPicker
+                        environmentId={representative?.environmentId ?? null}
+                        activeInstanceId={reviewer.instanceId}
+                        model={reviewer.model}
+                        lockedProvider={null}
+                        instanceEntries={entries}
+                        modelOptionsByInstance={reviewerModelOptions}
+                        triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                        triggerAriaLabel={gt("Cross-model audit reviewer {index}", {
+                          index: index + 1,
+                        })}
+                        getModelDisabledReason={modelDisabledReason}
+                        onInstanceModelChange={(instanceId, model) =>
+                          replaceAuditReviewer(
+                            index,
+                            pickModelSelection(reviewer, instanceId, model),
+                          )
+                        }
+                      />
+                      {reviewerEntry ? (
+                        <TraitsPicker
+                          provider={reviewerEntry.driverKind}
+                          models={reviewerEntry.models}
+                          model={reviewer.model}
+                          modelOptions={reviewer.options ?? []}
+                          allowPromptInjectedEffort={false}
+                          triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                          onModelOptionsChange={(options) =>
+                            replaceAuditReviewer(
+                              index,
+                              createModelSelection(reviewer.instanceId, reviewer.model, options),
+                            )
+                          }
+                        />
+                      ) : null}
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={gt("Remove audit reviewer")}
+                        onClick={() => removeAuditReviewer(index)}
+                      >
+                        <XIcon className="size-3.5" />
+                      </Button>
+                    </div>
+                  );
+                })}
+                {primaryAnchor && auditReviewers.length < 4 ? (
+                  <ProviderModelPicker
+                    environmentId={representative?.environmentId ?? null}
+                    activeInstanceId={primaryAnchor.instanceId}
+                    model={primaryAnchor.model}
+                    lockedProvider={null}
+                    instanceEntries={entries}
+                    modelOptionsByInstance={primaryModelOptions}
+                    triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                    triggerAriaLabel={gt("Add cross-model audit reviewer")}
+                    triggerLabel={
+                      auditReviewers.length === 0 ? gt("Auto · Add reviewer") : gt("Add reviewer")
+                    }
+                    getModelDisabledReason={modelDisabledReason}
+                    onInstanceModelChange={addAuditReviewer}
+                  />
+                ) : null}
+              </div>
+            ) : (
+              <span className="text-sm text-muted-foreground">{gt("No models available")}</span>
+            )
+          }
+        />
+      ) : null}
+    </SettingsSection>
+  );
+}

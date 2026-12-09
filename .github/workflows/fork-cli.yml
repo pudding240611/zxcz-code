@@ -1,0 +1,328 @@
+name: Build fork CLI
+
+on:
+  push:
+    branches:
+      - build/cli
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to package
+        type: choice
+        default: linux-x64
+        options:
+          - linux-x64
+          - linux-arm64
+          - macos-arm64
+          - all
+      version:
+        description: "Fork package version, for example 0.1.14-fork.1"
+        required: true
+        type: string
+      publish:
+        description: "Create GitHub release v<version> with the built archive(s) and SHA256SUMS"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  select-platforms:
+    if: github.ref == 'refs/heads/build/cli'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Select build platforms
+        id: select
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_PLATFORM: ${{ inputs.platform }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            target=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/.github/fork-cli-platform?ref=$GITHUB_SHA")
+          else
+            target="$REQUESTED_PLATFORM"
+          fi
+
+          matrix=$(jq -cen --arg target "$target" '
+            [
+              {key: "linux-x64", platform: "linux", arch: "x64", runner: "ubuntu-24.04", resource_key: "linux-x64", rust_target: "x86_64-unknown-linux-gnu"},
+              {key: "linux-arm64", platform: "linux", arch: "arm64", runner: "ubuntu-24.04-arm", resource_key: "linux-arm64", rust_target: "aarch64-unknown-linux-gnu"},
+              {key: "macos-arm64", platform: "mac", arch: "arm64", runner: "macos-15", resource_key: "darwin-arm64", rust_target: "aarch64-apple-darwin"}
+            ] | map(select(.key == $target or $target == "all"))
+            | if length == 0 then empty else {include: .} end
+          ') || {
+            echo '::error::Choose linux-x64, linux-arm64, macos-arm64, or all.'
+            exit 1
+          }
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          printf 'Selected platform: %s\n' "$target"
+
+  build:
+    needs: select-platforms
+    name: CLI (${{ matrix.platform }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+      RESOURCE_KEY: ${{ matrix.resource_key }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      T3CODE_TELEMETRY_ENABLED: "false"
+
+    steps:
+      # The vendored reference trees include gitlinks that have no .gitmodules
+      # entries. Fetch this public repository without submodule processing.
+      - name: Check out the source commit
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git init --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git fetch --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+
+      - uses: ./.github/actions/setup-ci-deps
+
+      - name: Resolve fork version
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base_version=$(node -p 'require("./apps/server/package.json").version')
+            package_version="$base_version-fork.$GITHUB_RUN_NUMBER"
+          else
+            package_version="$REQUESTED_VERSION"
+          fi
+          if [[ ! "$package_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a version in the form X.Y.Z-fork.N, for example 0.1.14-fork.1."
+            exit 1
+          fi
+          echo "PACKAGE_VERSION=$package_version" >> "$GITHUB_ENV"
+          echo "Building fork CLI $package_version"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Linux packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libatomic1 patchelf
+
+      - name: Build CLI and web bundle
+        run: |
+          node scripts/update-release-package-versions.ts "$PACKAGE_VERSION"
+          vp run --filter t3 build
+          node apps/server/scripts/cli.ts build-exe --verbose
+
+      - name: Build resource monitor
+        shell: bash
+        run: |
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "$RUST_TARGET"
+          monitor_dir="$RUNNER_TEMP/cli-resource-monitor/$RESOURCE_KEY"
+          mkdir -p "$monitor_dir"
+          cp "native/resource-monitor/target/$RUST_TARGET/release/t3-resource-monitor" "$monitor_dir/"
+
+      - name: Package and smoke-test
+        shell: bash
+        run: |
+          node scripts/build-cli-archive.ts \
+            --platform "$PLATFORM" \
+            --arch "$ARCH" \
+            --version "$PACKAGE_VERSION" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive "release-cli/t3-$PACKAGE_VERSION-$RESOURCE_KEY.tar.gz" --expect-version "$PACKAGE_VERSION"
+
+      - name: Write the archive checksum
+        shell: bash
+        working-directory: release-cli
+        run: shasum -a 256 "t3-$PACKAGE_VERSION-$RESOURCE_KEY.tar.gz" > SHA256SUMS
+
+      - name: Upload the zxcz Code CLI archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zxcz-code-${{ env.PACKAGE_VERSION }}-${{ matrix.key }}
+          path: |
+            release-cli/t3-*.tar.gz
+            release-cli/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Encrypt the tested Linux package for the managed host
+        if: github.event_name == 'push' && matrix.key == 'linux-x64' && vars.NAS_DEV_UPDATE_CERT != ''
+        env:
+          RECIPIENT_CERT: ${{ vars.NAS_DEV_UPDATE_CERT }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/fork-update"
+          printf '%s\n' "$RECIPIENT_CERT" > "$RUNNER_TEMP/recipient.pem"
+          openssl cms -encrypt -binary -outform DER -aes-256-gcm \
+            -in "release-cli/t3-$PACKAGE_VERSION-linux-x64.tar.gz" \
+            -out "$RUNNER_TEMP/fork-update/t3-linux-x64.cms" "$RUNNER_TEMP/recipient.pem"
+          printf '%s\n' "$PACKAGE_VERSION" > "$RUNNER_TEMP/fork-update/version"
+
+      - name: Pass encrypted package to the publisher
+        if: github.event_name == 'push' && matrix.key == 'linux-x64' && vars.NAS_DEV_UPDATE_CERT != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: managed-linux-x64
+          path: ${{ runner.temp }}/fork-update/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-managed-update:
+    needs: [select-platforms, build]
+    if: github.event_name == 'push' && vars.NAS_DEV_UPDATE_CERT != '' && contains(fromJSON(needs.select-platforms.outputs.matrix).include.*.key, 'linux-x64')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: managed-linux-x64
+          path: package
+
+      - name: Publish the versioned update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="nas-dev-$GITHUB_RUN_NUMBER"
+          version=$(cat package/version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork\.$GITHUB_RUN_NUMBER$ ]]
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json name,targetCommitish,assets \
+              --jq '[.name,.targetCommitish,.assets[0].name] | @tsv' > release.tsv; then
+            [[ "$(cat release.tsv)" == "$version"$'\t'"$GITHUB_SHA"$'\t't3-linux-x64.cms ]]
+            exit
+          fi
+          gh release create "$tag" package/t3-linux-x64.cms --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$version" --prerelease --latest=false \
+            --notes "Managed Linux x64 update from build/cli at $GITHUB_SHA."
+
+  publish-release:
+    needs: [select-platforms, build]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Validate release version
+        id: validate
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a version in the form X.Y.Z-fork.N, for example 0.1.14-fork.1."
+            exit 1
+          fi
+          {
+            echo "version=$REQUESTED_VERSION"
+            echo "tag=v$REQUESTED_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download built CLI archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zxcz-code-${{ steps.validate.outputs.version }}-*
+          path: artifacts
+          merge-multiple: false
+
+      - name: Verify SHA256SUMS and stage release assets
+        shell: bash
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          MATRIX_JSON: ${{ needs.select-platforms.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          : > release-assets/SHA256SUMS
+
+          count=0
+          while IFS=$'\t' read -r key resource_key; do
+            archive="t3-${VERSION}-${resource_key}.tar.gz"
+            # download-artifact extracts a lone pattern match directly into `path`, not a per-artifact subdirectory.
+            artifact_dir="artifacts/zxcz-code-${VERSION}-${key}"
+            [[ -d "$artifact_dir" ]] || artifact_dir="artifacts"
+            if [[ ! -f "$artifact_dir/$archive" || ! -f "$artifact_dir/SHA256SUMS" ]]; then
+              echo "::error::Missing $archive or SHA256SUMS in $artifact_dir."
+              exit 1
+            fi
+            if [[ "$(awk '{print $2}' "$artifact_dir/SHA256SUMS")" != "$archive" ]]; then
+              echo "::error::Unexpected SHA256SUMS entry in $artifact_dir."
+              exit 1
+            fi
+            (cd "$artifact_dir" && sha256sum -c SHA256SUMS)
+            cp "$artifact_dir/$archive" "release-assets/$archive"
+            cat "$artifact_dir/SHA256SUMS" >> release-assets/SHA256SUMS
+            count=$((count + 1))
+          done < <(jq -r '.include[] | [.key, .resource_key] | @tsv' <<< "$MATRIX_JSON")
+
+          if [[ "$count" -eq 0 ]]; then
+            echo "::error::No platform archives were staged."
+            exit 1
+          fi
+
+          LC_ALL=C sort -k2,2 -o release-assets/SHA256SUMS release-assets/SHA256SUMS
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          cat release-assets/SHA256SUMS
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.validate.outputs.version }}
+          TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(release-assets/t3-*.tar.gz)
+          if [[ ${#archives[@]} -eq 0 || ! -f release-assets/SHA256SUMS ]]; then
+            echo "::error::Missing staged release archives or SHA256SUMS."
+            exit 1
+          fi
+
+          if existing_json=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish,assets 2>/dev/null); then
+            existing_target=$(jq -r '.targetCommitish' <<< "$existing_json")
+            if [[ "$existing_target" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release $TAG already exists targeting $existing_target (expected $GITHUB_SHA)."
+              exit 1
+            fi
+            expected_assets=$(
+              {
+                for f in "${archives[@]}" release-assets/SHA256SUMS; do
+                  basename "$f"
+                done
+              } | LC_ALL=C sort
+            )
+            existing_assets=$(jq -r '.assets[].name' <<< "$existing_json" | LC_ALL=C sort)
+            if [[ "$existing_assets" == "$expected_assets" ]]; then
+              echo "Release $TAG already exists for $GITHUB_SHA with matching assets; skipping."
+              exit 0
+            fi
+            echo "::error::Release $TAG already exists for $GITHUB_SHA with different assets."
+            exit 1
+          fi
+
+          gh release create "$TAG" "${archives[@]}" release-assets/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes "zxcz Code CLI $VERSION built from $GITHUB_SHA."

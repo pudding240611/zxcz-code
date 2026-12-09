@@ -1,0 +1,26 @@
+---
+import Layout from "../../layouts/Layout.astro";
+import { messagesFor } from "../../i18n";
+import { localeStaticPaths } from "../../i18n/locales";
+import { DEVELOPMENT_GUIDE, GITHUB_REPOSITORY_URL } from "../../lib/site";
+export const getStaticPaths = localeStaticPaths;
+const { locale } = Astro.props;
+const t = messagesFor(locale);
+const install = `git clone --branch personal/remote-workspace ${GITHUB_REPOSITORY_URL}.git zxcz-code
+cd zxcz-code
+vp i
+vp run dev`;
+---
+<Layout title={t.setup} locale={locale} localizedPath="/download">
+  <article class="prose">
+    <h1>{t.setup}</h1>
+    <p class="lede">{t.setupIntro} <a href="https://viteplus.dev/guide/">Vite+ ↗</a></p>
+    <pre><code>{install}</code></pre>
+    <p>{t.pair}</p>
+    <pre><code>vp run dev --share</code></pre>
+    <div class="actions">
+      <a class="primary" href={DEVELOPMENT_GUIDE}>{t.guides} ↗</a>
+      <a class="secondary" href={GITHUB_REPOSITORY_URL + "/releases"}>{t.releases} ↗</a>
+    </div>
+  </article>
+</Layout>

@@ -1,0 +1,46 @@
+name: Fork feature tests
+
+on:
+  push:
+    branches: [personal/remote-workspace]
+  pull_request:
+    branches: [personal/remote-workspace]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-feature-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Workflows and remote workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      T3CODE_TELEMETRY_ENABLED: "false"
+    steps:
+      # Match the fork CLI checkout: do not process gitlinks in the reference trees.
+      - name: Check out the source commit
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git init --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git fetch --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/monorepo --filter=t3...
+
+      - name: Test the fork's server features
+        working-directory: apps/server
+        run: >-
+          vp test run
+          src/workflows/Workflows.test.ts
+          src/workflows/workflowQuotaSelection.test.ts
+          src/workspace/RemoteWorkspace.test.ts
+          src/workspace/RemoteWorkspace.integration.test.ts

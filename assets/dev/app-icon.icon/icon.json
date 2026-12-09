@@ -1,0 +1,20 @@
+{
+  "fill": {
+    "solid": "srgb:0.07451,0.20784,0.23137,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "text.svg",
+          "name": "zxcz Code",
+          "glass": false
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "circles": ["watchOS"],
+    "squares": "shared"
+  }
+}

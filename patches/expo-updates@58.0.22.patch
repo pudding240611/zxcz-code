@@ -1,0 +1,406 @@
+diff --git a/ios/EXUpdates/AppLoader/FileDownloader.swift b/ios/EXUpdates/AppLoader/FileDownloader.swift
+--- a/ios/EXUpdates/AppLoader/FileDownloader.swift
++++ b/ios/EXUpdates/AppLoader/FileDownloader.swift
+@@ -12,7 +12,6 @@
+ // swiftlint:disable no_grouping_extension
+
+ import Foundation
+-import EASClient
+
+ public typealias SuccessBlock = (_ data: Data?, _ urlResponse: URLResponse) -> Void
+ public typealias ErrorBlock = (_ error: UpdatesError) -> Void
+@@ -28,19 +27,6 @@
+ private typealias ParseDirectiveErrorBlock = (_ error: UpdatesError) -> Void
+
+ private extension String {
+-  func truncate(toMaxLength: Int) -> String {
+-    if toMaxLength <= 0 {
+-      return ""
+-    }
+-
+-    if toMaxLength < self.count {
+-      let endIndex = self.index(self.startIndex, offsetBy: toMaxLength)
+-      return String(self[...endIndex])
+-    }
+-
+-    return self
+-  }
+-
+   /**
+    Truncates a response body for inclusion in an error message. The message reaches JavaScript and
+    crash reporters, so an unbounded body (typically an HTML error page) must not be embedded whole.
+@@ -392,18 +378,6 @@
+       extraHeaders["Expo-Embedded-Update-ID"] = embeddedUpdate.updateId.uuidString.lowercased()
+     }
+
+-    do {
+-      let failedUpdateIDs = try database.recentUpdateIdsWithFailedLaunch()
+-      if !failedUpdateIDs.isEmpty {
+-        let structuredHeaderList = try StringList(value: failedUpdateIDs.map({ item in
+-          try StringItem(value: item.uuidString.lowercased())
+-        }))
+-        extraHeaders["Expo-Recent-Failed-Update-IDs"] = structuredHeaderList.serialize()
+-      }
+-    } catch {
+-      logger.error(cause: UpdatesError.fileDownloaderExtraParamFailure(cause: error))
+-    }
+-
+     return extraHeaders
+   }
+
+@@ -461,7 +435,6 @@
+     request.setValue("1", forHTTPHeaderField: "Expo-Protocol-Version")
+     request.setValue("1", forHTTPHeaderField: "Expo-API-Version")
+     request.setValue("BARE", forHTTPHeaderField: "Expo-Updates-Environment")
+-    request.setValue(EASClientID.uuid().uuidString, forHTTPHeaderField: "EAS-Client-ID")
+     request.setValue(config.runtimeVersion, forHTTPHeaderField: "Expo-Runtime-Version")
+
+     for (key, value) in config.requestHeaders {
+@@ -478,16 +451,8 @@
+     request.setValue("1", forHTTPHeaderField: "Expo-Protocol-Version")
+     request.setValue("1", forHTTPHeaderField: "Expo-API-Version")
+     request.setValue("BARE", forHTTPHeaderField: "Expo-Updates-Environment")
+-    request.setValue(EASClientID.uuid().uuidString, forHTTPHeaderField: "EAS-Client-ID")
+     request.setValue("true", forHTTPHeaderField: "Expo-JSON-Error")
+     request.setValue(config.runtimeVersion, forHTTPHeaderField: "Expo-Runtime-Version")
+-
+-    if let previousFatalError = ErrorRecovery.consumeErrorLog(logger: logger) {
+-      // some servers can have max length restrictions for headers,
+-      // so we restrict the length of the string to 1024 characters --
+-      // this should satisfy the requirements of most servers
+-      request.setValue(previousFatalError.truncate(toMaxLength: 1024), forHTTPHeaderField: "Expo-Fatal-Error")
+-    }
+
+     for (key, value) in config.requestHeaders {
+       request.setValue(value, forHTTPHeaderField: key)
+diff --git a/ios/EXUpdates/ErrorRecovery.swift b/ios/EXUpdates/ErrorRecovery.swift
+--- a/ios/EXUpdates/ErrorRecovery.swift
++++ b/ios/EXUpdates/ErrorRecovery.swift
+@@ -73,7 +73,6 @@
+     case crash
+   }
+
+-  private static let ErrorLogFile = "expo-error.log"
+   private static let RemoteLoadTimeoutMs = 5000
+
+   internal weak var delegate: (any ErrorRecoveryDelegate)?
+@@ -352,21 +351,6 @@
+
+   // MARK: - error persisting
+
+-  public static func consumeErrorLog(logger: UpdatesLogger) -> String? {
+-    let errorLogFile = errorLogFile()
+-    guard let data = try? Data(contentsOf: errorLogFile) else {
+-      return nil
+-    }
+-
+-    do {
+-      try FileManager.default.removeItem(at: errorLogFile)
+-    } catch {
+-      logger.warn(message: "Could not delete error log: \(error.localizedDescription)", code: UpdatesErrorCode.unknown)
+-    }
+-
+-    return String(data: data, encoding: .utf8)
+-  }
+-
+   public static func writeErrorOrExceptionToLog(_ errorOrException: Any, _ logger: UpdatesLogger, dispatchQueue: DispatchQueue = DispatchQueue.global()) {
+     dispatchQueue.async {
+       var serializedError: String
+@@ -381,21 +365,6 @@
+       }
+
+       logger.error(cause: UpdatesError.errorRecoveryFatalException(serializedError: serializedError), code: .jsRuntimeError)
+-      let data = serializedError.data(using: .utf8)!
+-      let errorLogFile = ErrorRecovery.errorLogFile()
+-      if FileManager.default.fileExists(atPath: errorLogFile.path) {
+-        if let fileHandle = FileHandle(forWritingAtPath: errorLogFile.path) {
+-          fileHandle.seekToEndOfFile()
+-          fileHandle.write(data)
+-          fileHandle.closeFile()
+-        }
+-      } else {
+-        do {
+-          try data.write(to: errorLogFile, options: .atomic)
+-        } catch {
+-          logger.error(cause: UpdatesError.errorRecoveryCouldNotWriteToLog(cause: error))
+-        }
+-      }
+     }
+   }
+
+@@ -438,10 +407,6 @@
+     return serialization
+   }
+
+-  private static func errorLogFile() -> URL {
+-    let applicationDocumentsDirectory = UpdatesUtils.updatesApplicationDocumentsDirectory()
+-    return applicationDocumentsDirectory.appendingPathComponent(ErrorLogFile)
+-  }
+ }
+
+ // swiftlint:enable legacy_objc_type
+diff --git a/ios/EXUpdates/UpdatesError.swift b/ios/EXUpdates/UpdatesError.swift
+--- a/ios/EXUpdates/UpdatesError.swift
++++ b/ios/EXUpdates/UpdatesError.swift
+@@ -37,7 +37,6 @@
+   case appControllerInitializationError(cause: Error)
+   case errorRecoveryCrashing
+   case errorRecoveryFatalException(serializedError: String)
+-  case errorRecoveryCouldNotWriteToLog(cause: Error)
+   case appLauncherWithDatabaseAssetMissingUrl
+   case appLauncherWithDatabaseAssetBundlePathNil
+   case appLauncherWithDatabaseAssetCopyFailed
+@@ -117,8 +116,6 @@
+       return "ErrorRecovery: could not recover from error, crashing"
+     case let .errorRecoveryFatalException(serializedError):
+       return "ErrorRecovery fatal exception: \(serializedError)"
+-    case let .errorRecoveryCouldNotWriteToLog(cause):
+-      return "Could not write fatal error to log: \(cause.localizedDescription)"
+     case .appLauncherWithDatabaseAssetMissingUrl:
+       return "Failed to download asset with no URL provided"
+     case .appLauncherWithDatabaseAssetBundlePathNil:
+diff --git a/android/src/main/java/expo/modules/updates/loader/FileDownloader.kt b/android/src/main/java/expo/modules/updates/loader/FileDownloader.kt
+--- a/android/src/main/java/expo/modules/updates/loader/FileDownloader.kt
++++ b/android/src/main/java/expo/modules/updates/loader/FileDownloader.kt
+@@ -5,7 +5,6 @@
+ import expo.modules.core.logging.localizedMessageWithCauseLocalizedMessage
+ import expo.modules.jsonutils.require
+ import expo.modules.structuredheaders.Dictionary
+-import expo.modules.structuredheaders.OuterList
+ import expo.modules.structuredheaders.StringItem
+ import expo.modules.updates.BSPatch
+ import expo.modules.updates.UpdatesConfiguration
+@@ -15,7 +14,6 @@
+ import expo.modules.updates.db.UpdatesDatabase
+ import expo.modules.updates.db.entity.AssetEntity
+ import expo.modules.updates.db.entity.UpdateEntity
+-import expo.modules.updates.launcher.NoDatabaseLauncher
+ import expo.modules.updates.logging.UpdatesErrorCode
+ import expo.modules.updates.logging.UpdatesLogger
+ import expo.modules.updates.manifest.ManifestMetadata
+@@ -49,7 +47,6 @@
+ import kotlin.coroutines.resume
+ import kotlin.coroutines.resumeWithException
+ import kotlin.math.max
+-import kotlin.math.min
+
+ private const val PATCH_TEMP_SUFFIX = ".patch"
+ private const val PATCHED_TEMP_SUFFIX = ".patched"
+@@ -69,7 +66,6 @@
+  */
+ class FileDownloader(
+   private val filesDirectory: File,
+-  private val easClientID: String,
+   private val configuration: UpdatesConfiguration,
+   private val logger: UpdatesLogger,
+   private val database: UpdatesDatabase
+@@ -89,12 +85,11 @@
+    */
+   constructor(
+     filesDirectory: File,
+-    easClientID: String,
+     configuration: UpdatesConfiguration,
+     logger: UpdatesLogger,
+     database: UpdatesDatabase,
+     client: OkHttpClient
+-  ) : this(filesDirectory, easClientID, configuration, logger, database) {
++  ) : this(filesDirectory, configuration, logger, database) {
+     this.client = client
+   }
+
+@@ -729,7 +724,7 @@
+   ): UpdateResponse {
+     try {
+       val response = downloadData(
+-        createRequestForRemoteUpdate(extraHeaders, configuration, logger)
++        createRequestForRemoteUpdate(extraHeaders, configuration)
+       )
+
+       if (!response.isSuccessful) {
+@@ -897,7 +892,6 @@
+     .header("Expo-Protocol-Version", "1")
+     .header("Expo-API-Version", "1")
+     .header("Expo-Updates-Environment", "BARE")
+-    .header("EAS-Client-ID", easClientID)
+     .apply {
+       val shouldRequestPatch = allowPatch && assetEntity.isLaunchAsset && configuration.enableBsdiffPatchSupport && assetEntity.expectedHash != null
+       val currentId = extraHeaders.optString(EXPO_CURRENT_UPDATE_ID_HEADER, "")
+@@ -1001,8 +995,7 @@
+   @VisibleForTesting
+   fun createRequestForRemoteUpdate(
+     extraHeaders: JSONObject?,
+-    configuration: UpdatesConfiguration,
+-    logger: UpdatesLogger
++    configuration: UpdatesConfiguration
+   ): Request {
+     return Request.Builder()
+       .url(configuration.updateUrl.toString())
+@@ -1013,23 +1006,10 @@
+       .header("Expo-API-Version", "1")
+       .header("Expo-Updates-Environment", "BARE")
+       .header("Expo-JSON-Error", "true")
+-      .header("EAS-Client-ID", easClientID)
+       .apply {
+         val runtimeVersion = configuration.runtimeVersionRaw
+         if (!runtimeVersion.isNullOrEmpty()) {
+           header("Expo-Runtime-Version", runtimeVersion)
+-        }
+-      }
+-      .apply {
+-        val previousFatalError = NoDatabaseLauncher.consumeErrorLog(filesDirectory, logger)
+-        if (previousFatalError != null) {
+-          // some servers can have max length restrictions for headers,
+-          // so we restrict the length of the string to 1024 characters --
+-          // this should satisfy the requirements of most servers
+-          header(
+-            "Expo-Fatal-Error",
+-            previousFatalError.substring(0, min(1024, previousFatalError.length))
+-          )
+         }
+       }
+       .apply {
+@@ -1068,15 +1048,6 @@
+         extraHeaders.put(EXPO_EMBEDDED_UPDATE_ID_HEADER, it.id.toString().lowercase())
+       }
+
+-      database.updateDao().loadRecentUpdateIdsWithFailedLaunch().let {
+-        if (it.isNotEmpty()) {
+-          extraHeaders.put(
+-            "Expo-Recent-Failed-Update-IDs",
+-            OuterList.valueOf(it.map { elem -> StringItem.valueOf(elem.toString()) }).serialize()
+-          )
+-        }
+-      }
+-
+       return extraHeaders
+     }
+
+diff --git a/android/src/main/java/expo/modules/updates/launcher/NoDatabaseLauncher.kt b/android/src/main/java/expo/modules/updates/launcher/NoDatabaseLauncher.kt
+--- a/android/src/main/java/expo/modules/updates/launcher/NoDatabaseLauncher.kt
++++ b/android/src/main/java/expo/modules/updates/launcher/NoDatabaseLauncher.kt
+@@ -1,13 +1,11 @@
+ package expo.modules.updates.launcher
+
+-import android.content.Context
+ import expo.modules.updates.loader.EmbeddedLoader
+ import expo.modules.updates.logging.UpdatesLogger
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.launch
+-import java.io.File
+
+ /**
+  * Implementation of [Launcher] which always uses the update embedded in the application package,
+@@ -18,7 +16,6 @@
+  * on [UpdatesModule] should be `true` whenever this class is used.
+  */
+ class NoDatabaseLauncher @JvmOverloads constructor(
+-  private val context: Context,
+   private val logger: UpdatesLogger,
+   fatalException: Exception? = null,
+   launcherScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+@@ -29,40 +26,9 @@
+   override val localAssetFiles = null
+   override val isUsingEmbeddedAssets = true
+
+-  private fun writeErrorToLog(fatalException: Exception) {
+-    try {
+-      val errorLogFile = File(context.filesDir, ERROR_LOG_FILENAME)
+-      val exceptionString = fatalException.toString()
+-      errorLogFile.appendText(exceptionString, Charsets.UTF_8)
+-    } catch (e: Exception) {
+-      logger.error("Failed to write fatal error to log", e)
+-    }
+-  }
+-
+-  companion object {
+-    private val TAG = NoDatabaseLauncher::class.java.simpleName
+-
+-    private const val ERROR_LOG_FILENAME = "expo-error.log"
+-
+-    fun consumeErrorLog(filesDir: File, logger: UpdatesLogger): String? {
+-      return try {
+-        val errorLogFile = File(filesDir, ERROR_LOG_FILENAME)
+-        if (!errorLogFile.exists()) {
+-          return null
+-        }
+-        val logContents = errorLogFile.readText(Charsets.UTF_8)
+-        errorLogFile.delete()
+-        logContents
+-      } catch (e: Exception) {
+-        logger.error("Failed to read error log", e)
+-        null
+-      }
+-    }
+-  }
+-
+   init {
+     if (fatalException != null) {
+-      launcherScope.launch { writeErrorToLog(fatalException) }
++      launcherScope.launch { logger.error("Emergency launch failed", fatalException) }
+     }
+   }
+ }
+diff --git a/android/src/main/java/expo/modules/updates/UpdatesDevLauncherController.kt b/android/src/main/java/expo/modules/updates/UpdatesDevLauncherController.kt
+--- a/android/src/main/java/expo/modules/updates/UpdatesDevLauncherController.kt
++++ b/android/src/main/java/expo/modules/updates/UpdatesDevLauncherController.kt
+@@ -6,7 +6,6 @@
+ import com.facebook.react.ReactHost
+ import com.facebook.react.bridge.ReactContext
+ import com.facebook.react.devsupport.interfaces.DevSupportManager
+-import expo.modules.easclient.EASClientID
+ import expo.modules.kotlin.exception.CodedException
+ import expo.modules.updates.db.Reaper
+ import expo.modules.updates.db.UpdatesDatabase
+@@ -182,7 +181,6 @@
+
+     val fileDownloader = FileDownloader(
+       context.filesDir,
+-      EASClientID(context).uuid.toString(),
+       updatesConfiguration!!,
+       logger,
+       database
+diff --git a/android/src/main/java/expo/modules/updates/EnabledUpdatesController.kt b/android/src/main/java/expo/modules/updates/EnabledUpdatesController.kt
+--- a/android/src/main/java/expo/modules/updates/EnabledUpdatesController.kt
++++ b/android/src/main/java/expo/modules/updates/EnabledUpdatesController.kt
+@@ -8,7 +8,6 @@
+ import com.facebook.react.ReactHost
+ import com.facebook.react.bridge.ReactContext
+ import com.facebook.react.devsupport.interfaces.DevSupportManager
+-import expo.modules.easclient.EASClientID
+ import expo.modules.kotlin.exception.CodedException
+ import expo.modules.kotlin.exception.toCodedException
+ import expo.modules.updates.db.UpdatesDatabase
+@@ -72,7 +71,6 @@
+   private val fileDownloader: FileDownloader
+     get() = FileDownloader(
+       context.filesDir,
+-      EASClientID(context).uuid.toString(),
+       updatesConfiguration,
+       logger,
+       database
+diff --git a/android/src/main/java/expo/modules/updates/DisabledUpdatesController.kt b/android/src/main/java/expo/modules/updates/DisabledUpdatesController.kt
+--- a/android/src/main/java/expo/modules/updates/DisabledUpdatesController.kt
++++ b/android/src/main/java/expo/modules/updates/DisabledUpdatesController.kt
+@@ -113,7 +113,7 @@
+     isStarted = true
+     startupStartTimeMillis = System.currentTimeMillis()
+
+-    launcher = NoDatabaseLauncher(context, logger, fatalException, controllerScope)
++    launcher = NoDatabaseLauncher(logger, fatalException, controllerScope)
+
+     startupEndTimeMillis = System.currentTimeMillis()
+     notifyController()
+diff --git a/android/src/main/java/expo/modules/updates/procedures/StartupProcedure.kt b/android/src/main/java/expo/modules/updates/procedures/StartupProcedure.kt
+--- a/android/src/main/java/expo/modules/updates/procedures/StartupProcedure.kt
++++ b/android/src/main/java/expo/modules/updates/procedures/StartupProcedure.kt
+@@ -82,7 +82,7 @@
+     object : LoaderTask.LoaderTaskCallback {
+       override fun onFailure(e: Exception) {
+         logger.error("UpdatesController loaderTask onFailure", e, UpdatesErrorCode.None)
+-        launcher = NoDatabaseLauncher(context, logger, e, procedureScope)
++        launcher = NoDatabaseLauncher(logger, e, procedureScope)
+         emergencyLaunchException = e
+         notifyController()
+       }

@@ -1,0 +1,294 @@
+name: Build fork iOS (SideStore)
+
+on:
+  push:
+    branches:
+      - build/ios-sidestore
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "iOS CFBundleShortVersionString (X.Y.Z, e.g. 2.4.0)"
+        required: true
+        default: "2.4.2"
+        type: string
+      build_number:
+        description: "Optional numeric CFBundleVersion (defaults to GitHub run_number)"
+        required: false
+        type: string
+      publish_release:
+        description: "Publish GitHub Release and update sidestore/source.json"
+        required: true
+        default: true
+        type: boolean
+      release_notes:
+        description: "Optional changelog shown in SideStore"
+        required: false
+        type: string
+      runner:
+        description: "macOS runner label (use macos-26-intel when arm64 capacity is short)"
+        required: false
+        default: macos-26
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-ios-sidestore
+  cancel-in-progress: false
+
+jobs:
+  build-ios-sidestore:
+    name: iOS SideStore IPA (arm64, iOS 26+)
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: ${{ inputs.runner == 'macos-26-intel' && 180 || 60 }}
+    env:
+      APP_VARIANT: production
+      T3CODE_IOS_PERSONAL_TEAM: "1"
+      T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: de.zxcz.code
+      T3CODE_MOBILE_APP_NAME: zxcz Code
+      T3CODE_MOBILE_UPDATES_ENABLED: "0"
+      T3CODE_TELEMETRY_ENABLED: "false"
+      NODE_OPTIONS: --max-old-space-size=8192
+
+    steps:
+      - name: Check out source commit
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git init --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git fetch --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+
+      - name: Resolve iOS version and build number
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          version="${INPUT_VERSION:-2.4.0}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::iOS version must match X.Y.Z (for example 2.4.0)."
+            exit 1
+          fi
+          build_number="${INPUT_BUILD_NUMBER:-$GITHUB_RUN_NUMBER}"
+          if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
+            echo "::error::build_number must be numeric."
+            exit 1
+          fi
+          tag="ios-v${version}-b${build_number}"
+          ipa_name="zxcz-code-${version}-b${build_number}-ios-sidestore.ipa"
+          echo "T3CODE_MOBILE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "T3CODE_MOBILE_IOS_BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=$ipa_name" >> "$GITHUB_OUTPUT"
+          echo "Building zxcz Code iOS ${version} (build ${build_number}) -> ${ipa_name}"
+
+      - uses: ./.github/actions/setup-ci-deps
+
+      - name: Select latest Xcode and ensure CocoaPods
+        run: |
+          latest_xcode=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          if [ -n "$latest_xcode" ]; then
+            sudo xcode-select -s "$latest_xcode/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E "iphoneos|macosx" || true
+          command -v pod >/dev/null 2>&1 || sudo gem install cocoapods --no-document
+          pod --version
+
+      - name: Expo prebuild (iOS, Personal Team / SideStore profile)
+        working-directory: apps/mobile
+        env:
+          EXPO_NO_GIT_STATUS: "1"
+        run: |
+          pnpm exec expo prebuild --platform ios --clean --no-install
+          cd ios
+          pod install --repo-update
+
+      - name: Archive unsigned Release iOS app
+        working-directory: apps/mobile/ios
+        run: |
+          workspace=$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit)
+          project=$(find . -maxdepth 1 -name '*.xcodeproj' -print -quit)
+          if [ -z "$workspace" ] || [ -z "$project" ]; then
+            echo "::error::Missing .xcworkspace or .xcodeproj under apps/mobile/ios"
+            exit 1
+          fi
+          scheme=$(xcodebuild -list -json -project "$project" | jq -r '.project.schemes[0]')
+          if [ -z "$scheme" ] || [ "$scheme" = "null" ]; then
+            echo "::error::No scheme found in $project"
+            exit 1
+          fi
+          echo "Archiving workspace=$workspace project=$project scheme=$scheme"
+          xcodebuild archive \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/zxczCode.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package SideStore IPA and verify single-App-ID constraints
+        id: package
+        shell: bash
+        env:
+          IPA_NAME: ${{ steps.version.outputs.ipa_name }}
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          EXPECTED_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          app_path=$(find "$RUNNER_TEMP/zxczCode.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)
+          if [ -z "$app_path" ]; then
+            echo "::error::No .app bundle produced inside xcarchive"
+            exit 1
+          fi
+          bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app_path/Info.plist")
+          short_ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app_path/Info.plist")
+          build_ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app_path/Info.plist")
+          echo "Verified app bundle: id=$bundle_id version=$short_ver build=$build_ver"
+          if [ "$bundle_id" != "de.zxcz.code" ]; then
+            echo "::error::Expected CFBundleIdentifier=de.zxcz.code, got $bundle_id"
+            exit 1
+          fi
+          if [ "$short_ver" != "$EXPECTED_VERSION" ]; then
+            echo "::error::Expected CFBundleShortVersionString=$EXPECTED_VERSION, got $short_ver"
+            exit 1
+          fi
+          if [ "$build_ver" != "$EXPECTED_BUILD_NUMBER" ]; then
+            echo "::error::Expected CFBundleVersion=$EXPECTED_BUILD_NUMBER, got $build_ver"
+            exit 1
+          fi
+          if [ ! -s "$app_path/main.jsbundle" ]; then
+            echo "::error::Missing or empty main.jsbundle in $app_path; Release JS bundle was not embedded."
+            exit 1
+          fi
+          if [ -d "$app_path/PlugIns" ] && [ -n "$(ls -A "$app_path/PlugIns")" ]; then
+            echo "::error::Unexpected app extensions found in PlugIns/; free Apple ID SideStore builds must use 1 App ID."
+            ls -la "$app_path/PlugIns"
+            exit 1
+          fi
+
+          plutil -convert json -o - "$app_path/Info.plist" | jq '{
+            entitlements: ["keychain-access-groups"],
+            privacy: (with_entries(select(.key | test("^NS.+UsageDescription$"))))
+          }' > "$RUNNER_TEMP/app-permissions.json"
+
+          mkdir -p "$RUNNER_TEMP/ipa-stage/Payload" release-ios
+          cp -R "$app_path" "$RUNNER_TEMP/ipa-stage/Payload/"
+          (cd "$RUNNER_TEMP/ipa-stage" && zip -qry "$GITHUB_WORKSPACE/release-ios/$IPA_NAME" Payload)
+          (cd release-ios && shasum -a 256 "$IPA_NAME" > SHA256SUMS)
+
+          ipa_size=$(stat -f%z "release-ios/$IPA_NAME")
+          ipa_sha256=$(awk '{print $1}' release-ios/SHA256SUMS)
+          echo "size=$ipa_size" >> "$GITHUB_OUTPUT"
+          echo "sha256=$ipa_sha256" >> "$GITHUB_OUTPUT"
+          echo "Packaged release-ios/$IPA_NAME ($ipa_size bytes, sha256=$ipa_sha256)"
+
+      - name: Upload SideStore IPA artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zxcz-code-ios-${{ steps.version.outputs.version }}-b${{ steps.version.outputs.build_number }}
+          path: |
+            release-ios/*.ipa
+            release-ios/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish GitHub Release and update SideStore source.json
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          IPA_NAME: ${{ steps.version.outputs.ipa_name }}
+          IPA_SIZE: ${{ steps.package.outputs.size }}
+          IPA_SHA256: ${{ steps.package.outputs.sha256 }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          notes="${RELEASE_NOTES:-zxcz Code iOS ${VERSION} (build ${BUILD_NUMBER}) for SideStore (iOS 26+, free Apple ID compatible, 1 App ID).}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release tag ${TAG} already exists. Use a higher build_number instead of overwriting an existing SideStore asset."
+            exit 1
+          fi
+          gh release create "$TAG" "release-ios/$IPA_NAME" "release-ios/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "zxcz Code iOS ${VERSION} (build ${BUILD_NUMBER})" \
+            --notes "$notes" \
+            --latest=false
+
+          if [ ! -f "assets/prod/black-ios-1024.png" ]; then
+            echo "::error::Missing tracked app icon assets/prod/black-ios-1024.png"
+            exit 1
+          fi
+
+          download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${IPA_NAME}"
+          source_worktree="$RUNNER_TEMP/sidestore-branch"
+          rm -rf "$source_worktree"
+          mkdir -p "$source_worktree"
+
+          if git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" sidestore >/dev/null 2>&1; then
+            git clone --depth=1 --branch sidestore "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$source_worktree"
+          else
+            git init --quiet "$source_worktree"
+            git -C "$source_worktree" checkout --quiet -b sidestore
+            git -C "$source_worktree" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+
+          cp "assets/prod/black-ios-1024.png" "$source_worktree/icon.png"
+
+          node scripts/update-sidestore-source.ts \
+            --source-file "$source_worktree/source.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --branch sidestore \
+            --version "$VERSION" \
+            --build-version "$BUILD_NUMBER" \
+            --download-url "$download_url" \
+            --size "$IPA_SIZE" \
+            --sha256 "$IPA_SHA256" \
+            --min-os-version "26.0" \
+            --permissions-file "$RUNNER_TEMP/app-permissions.json" \
+            --notes "$notes"
+
+          git -C "$source_worktree" config user.name "github-actions[bot]"
+          git -C "$source_worktree" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$source_worktree" add source.json icon.png
+          if ! git -C "$source_worktree" diff --cached --quiet; then
+            git -C "$source_worktree" commit -m "chore(ios): publish SideStore source for ${VERSION} (build ${BUILD_NUMBER})"
+            for attempt in 1 2 3; do
+              if git -C "$source_worktree" push origin sidestore; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "::error::Failed to push sidestore branch after 3 attempts."
+                exit 1
+              fi
+              git -C "$source_worktree" fetch origin sidestore
+              git -C "$source_worktree" rebase origin/sidestore
+            done
+          fi
+
+          {
+            echo "### SideStore Source Ready"
+            echo ""
+            echo "- **Source URL**: \`https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/sidestore/source.json\`"
+            echo "- **Release**: \`${TAG}\`"
+            echo "- **Download URL**: ${download_url}"
+            echo "- **SHA-256**: \`${IPA_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
