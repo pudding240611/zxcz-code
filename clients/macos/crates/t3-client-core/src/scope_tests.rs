@@ -1,0 +1,110 @@
+use super::*;
+
+#[test]
+fn prepared_thread_actions_only_release_once_for_the_original_connection() {
+    let a = Arc::new(());
+    let b = Arc::new(());
+    let reopened_a = Arc::new(());
+    let approval = RespondRuntimeRequestCommand::approval("thread", "request", "decline", None);
+    for payload in [
+        serde_json::to_value(approval).unwrap(),
+        thread_simple_command("thread.archive", "thread"),
+    ] {
+        let click = || SessionTicket {
+            origin: Arc::clone(&a),
+            payload: Mutex::new(Some(("origin-handle", payload.clone()))),
+        };
+        for current in [None, Some(&b), Some(&reopened_a)] {
+            let queued = click();
+            assert!(matches!(queued.take(current), Err(CoreError::NotConnected)));
+            assert!(queued.take(Some(&a)).is_err(), "a rejected action is never replayed");
+        }
+        let valid = click();
+        assert_eq!(valid.take(Some(&a)).unwrap(), ("origin-handle", payload));
+        assert!(valid.take(Some(&a)).is_err());
+    }
+}
+
+#[test]
+fn inactive_core_cannot_prepare_approval_or_archive() {
+    let core = T3ClientCore::new_in_memory().unwrap();
+    assert!(matches!(
+        core.prepare_approval("env".into(), "thread".into(), "request".into(), "decline".into(), None),
+        Err(CoreError::NotConnected)
+    ));
+    assert!(matches!(
+        core.prepare_thread_archive("env".into(), "thread".into(), true),
+        Err(CoreError::NotConnected)
+    ));
+}
+
+// Exit a current-thread scheduler without driving it. The handles are inert; no server or socket exists.
+fn select_fixture(core: &T3ClientCore, environment: &str) {
+    let scheduler = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let (handle, _) = {
+        let _scope = scheduler.enter();
+        spawn_supervisor(SessionCredentials {
+            url: String::new(),
+            expected_environment_id: environment.into(),
+            access_token: String::new(),
+            expires_at_epoch_secs: None,
+            dpop_private_key_pem: None,
+            cf_access: None,
+        }, None)
+    };
+    drop(scheduler);
+    *core.session.lock().unwrap() = Some(ActiveSession {
+        environment_id: environment.into(),
+        instance: Arc::new(()),
+        handle,
+        observer_thread: None,
+    });
+}
+
+#[test]
+fn replaced_connection_rejects_queued_edits_open_launch_and_control_center_queries() {
+    let core = T3ClientCore::new_in_memory().unwrap();
+    select_fixture(&core, "A");
+    assert!(matches!(core.prepare_thread_open("B".into(), "thread".into()), Err(CoreError::NotConnected)));
+    let actions = [
+        core.prepare_approval("A".into(), "thread".into(), "request".into(), "decline".into(), None),
+        core.prepare_thread_archive("A".into(), "thread".into(), true),
+        core.prepare_thread_edit("A".into(), "thread".into(), FfiThreadEdit::Visit),
+        core.prepare_proposal_triage("A".into(), "project".into(), "proposal".into(), 1, "dismissed".into()),
+    ].map(Result::unwrap);
+    let open = core.prepare_thread_open("A".into(), "thread".into()).unwrap();
+    let launch = core.prepare_thread_launch("A".into(), "project".into(), "title".into(),
+        "instance".into(), "driver".into(), "model".into(), "default".into(), "default".into(), None).unwrap();
+    let proposals = core.prepare_proposal_read("A".into(), "project".into(), None).unwrap();
+    let overview = core.prepare_webcodex_read("A".into()).unwrap();
+    select_fixture(&core, "B");
+    assert!(matches!(core.open_prepared_thread(open), Err(CoreError::NotConnected)));
+    select_fixture(&core, "A");
+    for action in actions {
+        assert!(matches!(core.dispatch_prepared_thread_action(action), Err(CoreError::NotConnected)));
+    }
+    assert!(matches!(core.launch_prepared_thread(launch), Err(CoreError::NotConnected)));
+    assert!(matches!(core.list_optimization_proposals(proposals), Err(CoreError::NotConnected)));
+    assert!(matches!(core.get_webcodex_overview(overview), Err(CoreError::NotConnected)));
+}
+
+#[test]
+fn typed_edits_preserve_reverse_actions_and_the_selected_thread() {
+    use FfiThreadEdit::*;
+    let core = T3ClientCore::new_in_memory().unwrap();
+    select_fixture(&core, "A");
+    for (edit, name) in [
+        (Interrupt { run_id: "r".into() }, "run.interrupt"),
+        (Pin { pinned: true }, "thread.pin"), (Pin { pinned: false }, "thread.unpin"),
+        (Settle { settled: true }, "thread.settle"), (Settle { settled: false }, "thread.unsettle"),
+        (Visit, "thread.visit"),
+        (SetModel { provider_instance_id: "i".into(), driver: "d".into(), model: "m".into() }, "thread.model-selection.set"),
+        (SetInteractionMode { mode: "plan".into() }, "thread.interaction-mode.set"),
+    ] {
+        let click = core.prepare_thread_edit("A".into(), "selected".into(), edit).unwrap();
+        let (_, (method, payload)) = core.claim(&click.0).unwrap();
+        assert_eq!(method, methods::DISPATCH_COMMAND);
+        assert_eq!(payload["type"], name);
+        assert_eq!(payload["threadId"], "selected");
+    }
+}

@@ -13,24 +13,16 @@ enum ControlCenterTab: String, CaseIterable, Identifiable {
 @MainActor
 final class ClientStore {
     private let core: T3ClientCore
-    private var observerBridge: ObserverBridge?
+    private(set) var connectionGeneration = UUID()
+    private var credentialWarning: String?
 
     var profiles: [FfiServerProfile] = []
     var activeProfile: FfiServerProfile?
     var connectionState: FfiConnectionState = .disconnected
-    var sidebar: FfiSidebarViewModel = FfiSidebarViewModel(
-        status: .empty,
-        snapshotSequence: nil,
-        generation: 0,
-        projects: [],
-        threads: [],
-        hud: FfiHudSummary(
-            activeRunCount: 0,
-            pendingApprovalCount: 0,
-            pendingInputCount: 0,
-            unreadThreadCount: 0
-        )
-    )
+    private static let emptySidebar = FfiSidebarViewModel(status: .empty, snapshotSequence: nil, generation: 0,
+        projects: [], threads: [], hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0,
+        pendingInputCount: 0, unreadThreadCount: 0))
+    var sidebar = ClientStore.emptySidebar
     var providers: [FfiProviderEntry] = []
     var quotaAccounts: [FfiQuotaAccount] = []
     var hostTelemetry: FfiHostTelemetry?
@@ -52,10 +44,13 @@ final class ClientStore {
 
     var proposals: [FfiOptimizationProposal] = []
     var proposalsProjectId: String?
-    var isLoadingProposals: Bool = false
+    private var proposalsRequest: UUID?
+    private var proposalDisposition: String?
+    var isLoadingProposals: Bool { proposalsRequest != nil }
 
     var webCodex: FfiWebCodexOverview?
-    var isLoadingWebCodex: Bool = false
+    private var webRequest: UUID?
+    var isLoadingWebCodex: Bool { webRequest != nil }
 
     var threadArchive: ThreadArchiveBrowser<FfiArchivedThread>? {
         willSet { threadArchive?.close() }
@@ -64,15 +59,20 @@ final class ClientStore {
     var searchQuery: String = ""
     var errorBanner: String?
 
-    init() {
-        let supportDir = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first!
-            .appendingPathComponent("zxczCodeMac", isDirectory: true)
-        try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+    nonisolated static func openLocalCore() throws -> T3ClientCore {
+        let manager = FileManager.default
+        guard let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let supportDir = support.appendingPathComponent("zxczCodeMac", isDirectory: true)
+        try manager.createDirectory(at: supportDir, withIntermediateDirectories: true)
         let dbPath = supportDir.appendingPathComponent("cache.sqlite").path
-        self.core = try! T3ClientCore(cacheDbPath: dbPath)
-        refreshProfiles()
+        return try T3ClientCore(cacheDbPath: dbPath)
+    }
+
+    init(core: T3ClientCore) throws {
+        self.core = core
+        profiles = try core.listProfiles()
         if let first = profiles.first {
             connectProfile(first)
         } else {
@@ -94,19 +94,37 @@ final class ClientStore {
         core.renderMarkdown(itemId: itemId, markdown: text)
     }
 
+    // Run FFI off the UI actor; owners are checked again at the actual MainActor mutation.
+    private nonisolated static func background<T>(_ work: @Sendable @escaping () throws -> T) async -> Result<T, Error> {
+        await Task.detached(priority: .userInitiated) { Result(catching: work) }.value
+    }
+
+    @discardableResult
+    private func perform<T>(on generation: UUID, _ work: @Sendable @escaping () throws -> T,
+                            ifStale: (() -> Void)? = nil, then finish: @escaping (Result<T, Error>) -> Void) -> Task<Void, Never> {
+        Task {
+            guard connectionGeneration == generation else { ifStale?(); return }
+            let result = await Self.background(work)
+            guard connectionGeneration == generation else { ifStale?(); return }
+            finish(result)
+        }
+    }
+
     func inspectServer(
         url: String,
         cfClientId: String?,
         cfClientSecret: String?
     ) async throws -> FfiServerDescriptor {
-        let coreRef = self.core
-        return try await Task.detached(priority: .userInitiated) {
-            try coreRef.inspectServer(
+        let generation = connectionGeneration
+        let result = await Self.background { [core] in
+            try core.inspectServer(
                 url: url,
                 cfClientId: cfClientId,
                 cfClientSecret: cfClientSecret
             )
-        }.value
+        }
+        guard !Task.isCancelled, connectionGeneration == generation else { throw CancellationError() }
+        return try result.get()
     }
 
     func pairAndConnect(
@@ -117,9 +135,9 @@ final class ClientStore {
         cfClientId: String?,
         cfClientSecret: String?
     ) async throws {
-        let coreRef = self.core
-        let paired = try await Task.detached(priority: .userInitiated) {
-            try coreRef.pairServer(
+        let generation = connectionGeneration
+        let result = await Self.background { [core] in
+            try core.pairServer(
                 url: url,
                 pairingToken: pairingToken,
                 label: label,
@@ -127,8 +145,9 @@ final class ClientStore {
                 cfClientId: cfClientId,
                 cfClientSecret: cfClientSecret
             )
-        }.value
-
+        }
+        guard !Task.isCancelled, connectionGeneration == generation else { throw CancellationError() }
+        let paired = try result.get()
         let creds = StoredCredentials(
             accessToken: paired.accessToken,
             tokenType: paired.tokenType,
@@ -139,40 +158,62 @@ final class ClientStore {
         )
         try LoginKeychainStore.save(creds, for: paired.environmentId)
         refreshProfiles()
-        if let profile = profiles.first(where: { $0.environmentId == paired.environmentId }) {
-            connectProfile(profile)
+        guard let profile = profiles.first(where: { $0.environmentId == paired.environmentId }) else {
+            throw CocoaError(.fileReadUnknown)
         }
+        connectProfile(profile)
+    }
+
+    private func endConnection() {
+        connectionGeneration = UUID()
+        activeProfile = nil
+        connectionState = .disconnected
+        sidebar = Self.emptySidebar
+        providers = []
+        quotaAccounts = []
+        hostTelemetry = nil
+        selectedThreadId = nil
+        activeThread = nil
+        composer.open(nil)
+        diff.reset()
+        proposals = []
+        proposalsProjectId = nil
+        proposalDisposition = nil
+        proposalsRequest = nil
+        webCodex = nil
+        webRequest = nil
+        threadArchive = nil
+        showNewThreadSheet = false
+        showCommandPalette = false
+        showControlCenter = false
+        showDiffInspector = false
         showPairingSheet = false
+        searchQuery = ""
+        credentialWarning = nil
+        errorBanner = nil
+        core.disconnect()
     }
 
     func connectProfile(_ profile: FfiServerProfile) {
+        guard saveEditedDraft() else { return }
+        endConnection()
         guard let creds = LoginKeychainStore.load(for: profile.environmentId) else {
             errorBanner = "Missing Keychain credentials for \(profile.label). Please re-pair."
             showPairingSheet = true
             return
         }
-        errorBanner = nil
-        if activeProfile?.environmentId != profile.environmentId {
-            guard saveEditedDraft() else { return }
-            selectThread(nil)
-        }
-        diff.reset()
-        threadArchive = nil
         activeProfile = profile
-        let bridge = ObserverBridge(store: self, environmentId: profile.environmentId)
-        observerBridge = bridge
+        connectionState = .connecting
+        let observer = ObserverBridge(store: self, environmentId: profile.environmentId, generation: connectionGeneration)
         do {
             try core.connect(
-                environmentId: profile.environmentId,
-                url: profile.url,
-                accessToken: creds.accessToken,
-                expiresAtEpochSecs: creds.expiresAtEpochSecs,
-                dpopPrivateKeyPem: creds.dpopPrivateKeyPem,
-                cfClientId: creds.cfClientId,
-                cfClientSecret: creds.cfClientSecret,
-                observer: bridge
+                environmentId: profile.environmentId, url: profile.url,
+                accessToken: creds.accessToken, expiresAtEpochSecs: creds.expiresAtEpochSecs,
+                dpopPrivateKeyPem: creds.dpopPrivateKeyPem, cfClientId: creds.cfClientId,
+                cfClientSecret: creds.cfClientSecret, observer: observer
             )
         } catch {
+            endConnection()
             errorBanner = error.localizedDescription
         }
     }
@@ -188,12 +229,7 @@ final class ClientStore {
 
     func disconnect() {
         guard saveEditedDraft() else { return }
-        selectThread(nil)
-        diff.reset()
-        threadArchive = nil
-        core.disconnect()
-        activeProfile = nil
-        connectionState = .disconnected
+        endConnection()
     }
 
     func selectThread(_ threadId: String?) {
@@ -212,22 +248,22 @@ final class ClientStore {
         selectedThreadId = origin?.thread
         activeThread = nil
         diff.reset()
-        guard let threadId = origin?.thread else { return }
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                try coreRef.openThread(threadId: threadId)
-                try? coreRef.markThreadVisited(threadId: threadId)
-            } catch {
-                await MainActor.run {
-                    self.errorBanner = error.localizedDescription
-                }
+        guard let origin else { return }
+        let visit = composer.visit
+        do {
+            let open = try core.prepareThreadOpen(environmentId: origin.environment, threadId: origin.thread)
+            let seen = try core.prepareThreadEdit(environmentId: origin.environment, threadId: origin.thread, edit: .visit)
+            perform(on: connectionGeneration, { [core] in
+                try core.openPreparedThread(open: open)
+                try core.dispatchPreparedThreadAction(action: seen)
+            }) { result in
+                if self.composer.visit == visit, case .failure(let error) = result { self.errorBanner = error.localizedDescription }
             }
-        }
+        } catch { errorBanner = error.localizedDescription }
     }
 
     func launchNewThread(
-        projectId: String,
+        on generation: UUID, projectId: String,
         title: String,
         providerInstanceId: String,
         driver: String,
@@ -236,61 +272,31 @@ final class ClientStore {
         interactionMode: String,
         initialMessage: String?
     ) async throws {
-        let coreRef = self.core
-        let newThreadId = try await Task.detached(priority: .userInitiated) {
-            try coreRef.launchThread(
-                projectId: projectId,
-                title: title,
-                providerInstanceId: providerInstanceId,
-                driver: driver,
-                model: model,
-                runtimeMode: runtimeMode,
-                interactionMode: interactionMode,
-                initialMessage: initialMessage
-            )
-        }.value
-        selectThread(newThreadId)
+        guard !Task.isCancelled, generation == connectionGeneration, let environment = activeProfile?.environmentId else {
+            throw CancellationError()
+        }
+        let launch = try core.prepareThreadLaunch(environmentId: environment, projectId: projectId, title: title,
+            providerInstanceId: providerInstanceId, driver: driver, model: model, runtimeMode: runtimeMode,
+            interactionMode: interactionMode, initialMessage: initialMessage)
+        let result = await Self.background { [core] in try core.launchPreparedThread(launch: launch) }
+        guard !Task.isCancelled, generation == connectionGeneration else { throw CancellationError() }
+        selectThread(try result.get())
+    }
+
+    private func edit(_ threadId: String, _ change: FfiThreadEdit) {
+        dispatch(on: connectionGeneration) { environment in
+            try core.prepareThreadEdit(environmentId: environment, threadId: threadId, edit: change)
+        }
     }
 
     func setActiveThreadModel(providerInstanceId: String, driver: String, model: String) {
-        guard let threadId = selectedThreadId else { return }
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                try coreRef.setThreadModel(
-                    threadId: threadId,
-                    providerInstanceId: providerInstanceId,
-                    driver: driver,
-                    model: model
-                )
-            } catch {
-                await MainActor.run { self.errorBanner = error.localizedDescription }
-            }
-        }
+        guard let thread = selectedThreadId else { return }
+        edit(thread, .setModel(providerInstanceId: providerInstanceId, driver: driver, model: model))
     }
 
     func setActiveThreadInteractionMode(_ mode: String) {
-        guard let threadId = selectedThreadId else { return }
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                try coreRef.setThreadInteractionMode(threadId: threadId, interactionMode: mode)
-            } catch {
-                await MainActor.run { self.errorBanner = error.localizedDescription }
-            }
-        }
-    }
-
-    func setActiveThreadRuntimeMode(_ mode: String) {
-        guard let threadId = selectedThreadId else { return }
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                try coreRef.setThreadRuntimeMode(threadId: threadId, runtimeMode: mode)
-            } catch {
-                await MainActor.run { self.errorBanner = error.localizedDescription }
-            }
-        }
+        guard let thread = selectedThreadId else { return }
+        edit(thread, .setInteractionMode(mode: mode))
     }
 
     func refreshActiveDiff() {
@@ -299,78 +305,62 @@ final class ClientStore {
             return
         }
         let request = diff.begin()
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            let result = Result {
-                try coreRef.getFullThreadDiff(environmentId: environmentId, threadId: threadId)
-            }
-            await MainActor.run {
-                if let message = self.diff.finish(request, result) {
-                    self.errorBanner = message
-                }
+        perform(on: connectionGeneration, { [core] in
+            try core.getFullThreadDiff(environmentId: environmentId, threadId: threadId)
+        }) { result in
+            if let message = self.diff.finish(request, result) { self.errorBanner = message }
+        }
+    }
+
+    @discardableResult
+    func refreshProposals(projectId: String? = nil, disposition: String? = nil, on generation: UUID? = nil) -> Task<Void, Never>? {
+        guard generation == nil || generation == connectionGeneration, let environment = activeProfile?.environmentId,
+              let project = projectId ?? proposalsProjectId ?? sidebar.projects.first?.id,
+              sidebar.projects.contains(where: { $0.id == project }) else { return nil }
+        proposalsProjectId = project
+        proposalDisposition = disposition
+        let request = UUID()
+        proposalsRequest = request
+        proposals = []
+        let read: PreparedProposalRead
+        do { read = try core.prepareProposalRead(environmentId: environment, projectId: project, disposition: disposition) }
+        catch { proposalsRequest = nil; errorBanner = error.localizedDescription; return nil }
+        return perform(on: connectionGeneration, { [core] in try core.listOptimizationProposals(read: read) }) { result in
+            guard self.proposalsRequest == request else { return }
+            self.proposalsRequest = nil
+            switch result {
+            case .success(let rows): self.proposals = rows
+            case .failure(let error): self.errorBanner = error.localizedDescription
             }
         }
     }
 
-    func refreshProposals(projectId: String? = nil, disposition: String? = nil) {
-        let targetProject = projectId ?? proposalsProjectId ?? sidebar.projects.first?.id
-        guard let targetProject else { return }
-        proposalsProjectId = targetProject
-        isLoadingProposals = true
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                let items = try coreRef.listOptimizationProposals(
-                    projectId: targetProject,
-                    disposition: disposition
-                )
-                await MainActor.run {
-                    self.proposals = items
-                    self.isLoadingProposals = false
-                }
-            } catch {
-                await MainActor.run {
-                    self.isLoadingProposals = false
-                    self.errorBanner = error.localizedDescription
-                }
+    func triageProposal(_ proposal: FfiOptimizationProposal, disposition: String, on generation: UUID) {
+        guard generation == connectionGeneration, proposals.contains(where: { $0 == proposal }) else { return }
+        dispatch(on: generation, completed: {
+            if self.proposalsProjectId == proposal.projectId {
+                self.refreshProposals(projectId: proposal.projectId, disposition: self.proposalDisposition)
             }
+        }) { environment in
+            try core.prepareProposalTriage(environmentId: environment, projectId: proposal.projectId, proposalId: proposal.id,
+                                           expectedRevision: proposal.revision, disposition: disposition)
         }
     }
 
-    func triageProposal(_ proposal: FfiOptimizationProposal, disposition: String) {
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                try coreRef.triageOptimizationProposal(
-                    projectId: proposal.projectId,
-                    proposalId: proposal.id,
-                    expectedRevision: proposal.revision,
-                    disposition: disposition
-                )
-                await MainActor.run {
-                    self.refreshProposals(projectId: proposal.projectId)
-                }
-            } catch {
-                await MainActor.run { self.errorBanner = error.localizedDescription }
-            }
-        }
-    }
-
-    func refreshWebCodex() {
-        isLoadingWebCodex = true
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                let overview = try coreRef.getWebcodexOverview()
-                await MainActor.run {
-                    self.webCodex = overview
-                    self.isLoadingWebCodex = false
-                }
-            } catch {
-                await MainActor.run {
-                    self.isLoadingWebCodex = false
-                    self.errorBanner = error.localizedDescription
-                }
+    @discardableResult
+    func refreshWebCodex() -> Task<Void, Never>? {
+        guard let environment = activeProfile?.environmentId else { return nil }
+        let request = UUID()
+        webRequest = request
+        let read: PreparedWebcodexRead
+        do { read = try core.prepareWebcodexRead(environmentId: environment) }
+        catch { webRequest = nil; errorBanner = error.localizedDescription; return nil }
+        return perform(on: connectionGeneration, { [core] in try core.getWebcodexOverview(read: read) }) { result in
+            guard self.webRequest == request else { return }
+            self.webRequest = nil
+            switch result {
+            case .success(let overview): self.webCodex = overview
+            case .failure(let error): self.errorBanner = error.localizedDescription
             }
         }
     }
@@ -407,6 +397,7 @@ final class ClientStore {
               activeProfile?.environmentId == visit.origin.environment,
               let thread = activeThread, thread.threadId == visit.origin.thread,
               saveEditedDraft(), let submission = composer.begin(on: visit) else { return }
+        let generation = connectionGeneration
         let coreRef = core
         let prepared: PreparedMessage
         do {
@@ -419,65 +410,58 @@ final class ClientStore {
             errorBanner = error.localizedDescription
             return
         }
-        Task {
-            do {
-                let cleared = try await Task.detached(priority: .userInitiated) {
-                    try coreRef.sendPreparedMessage(prepared: prepared)
-                }.value
-                guard composer.finish(submission, cleared: cleared), !cleared else { return }
+        perform(on: generation, { try coreRef.sendPreparedMessage(prepared: prepared) }, ifStale: {
+            // Retire the old send lock without applying its text, ACK or error to the new visit.
+            self.composer.finish(submission, cleared: false)
+        }) { result in
+            switch result {
+            case .success(let cleared):
+                guard self.composer.finish(submission, cleared: cleared), !cleared else { return }
                 do {
-                    let saved = try core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
-                    composer.reloadSaved(saved ?? "")
-                } catch {
-                    // Leave the recoverable text visible if the cache cannot be read.
-                }
-                errorBanner = "Message sent. The saved draft could not be cleared safely; check the conversation before sending again."
-            } catch {
-                if composer.finish(submission, cleared: false) { errorBanner = error.localizedDescription }
+                    let saved = try self.core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
+                    self.composer.reloadSaved(saved ?? "")
+                } catch { /* Keep the recoverable draft in the composer. */ }
+                self.errorBanner = "Message sent. The saved draft could not be cleared safely; check the conversation before sending again."
+            case .failure(let error):
+                if self.composer.finish(submission, cleared: false) { self.errorBanner = error.localizedDescription }
             }
         }
     }
 
     func interruptActiveRun() {
         guard let threadId = selectedThreadId, let runId = activeThread?.activeRunId else { return }
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                try coreRef.interruptRun(threadId: threadId, runId: runId)
-            } catch {
-                await MainActor.run { self.errorBanner = error.localizedDescription }
-            }
-        }
+        edit(threadId, .interrupt(runId: runId))
     }
 
-    func respondApproval(threadId: String, requestId: String, decision: String, feedback: String? = nil) {
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            do {
-                try coreRef.respondApproval(
-                    threadId: threadId,
-                    requestId: requestId,
-                    decision: decision,
-                    feedback: feedback
-                )
-            } catch {
-                await MainActor.run { self.errorBanner = error.localizedDescription }
+    private func dispatch(on generation: UUID, completed: (() -> Void)? = nil, _ prepare: (String) throws -> PreparedThreadAction) {
+        guard connectionGeneration == generation, let environment = activeProfile?.environmentId else { return }
+        do {
+            let action = try prepare(environment)
+            perform(on: generation, { [core] in try core.dispatchPreparedThreadAction(action: action) }) { result in
+                switch result {
+                case .success: completed?()
+                case .failure(let error): self.errorBanner = error.localizedDescription
+                }
             }
+        } catch { errorBanner = error.localizedDescription }
+    }
+
+    func respondApproval(threadId: String, requestId: String, decision: String, feedback: String? = nil, on generation: UUID) {
+        guard selectedThreadId == threadId, activeThread?.pendingRequests.contains(where: {
+            $0.threadId == threadId && $0.requestId == requestId
+        }) == true else { return }
+        dispatch(on: generation) { environment in
+            try core.prepareApproval(environmentId: environment, threadId: threadId, requestId: requestId,
+                                     decision: decision, feedback: feedback)
         }
     }
 
     func setThreadPinned(_ threadId: String, pinned: Bool) {
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            try? coreRef.setThreadPinned(threadId: threadId, pinned: pinned)
-        }
+        edit(threadId, .pin(pinned: pinned))
     }
 
     func setThreadSettled(_ threadId: String, settled: Bool) {
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            try? coreRef.setThreadSettled(threadId: threadId, settled: settled)
-        }
+        edit(threadId, .settle(settled: settled))
     }
 
     func openThreadArchive() {
@@ -494,10 +478,10 @@ final class ClientStore {
         }
     }
 
-    func setThreadArchived(_ threadId: String, archived: Bool) {
-        let coreRef = self.core
-        Task.detached(priority: .userInitiated) {
-            try? coreRef.setThreadArchived(threadId: threadId, archived: archived)
+    func setThreadArchived(_ threadId: String, archived: Bool, on generation: UUID) {
+        guard sidebar.threads.contains(where: { $0.id == threadId }) else { return }
+        dispatch(on: generation) { environment in
+            try core.prepareThreadArchive(environmentId: environment, threadId: threadId, archived: archived)
         }
     }
 
@@ -520,6 +504,7 @@ final class ClientStore {
     // MARK: - Observer callbacks (MainActor)
 
     fileprivate func handleConnectionChanged(_ state: FfiConnectionState) {
+        if case .live(let environment, _) = state, activeProfile?.environmentId != environment { return }
         connectionState = state
         switch state {
         case .cfAccessBlocked(let status):
@@ -527,17 +512,26 @@ final class ClientStore {
         case .authRequired(let reason):
             errorBanner = "Authentication expired: \(reason). Please re-pair."
         case .live:
-            errorBanner = nil
+            errorBanner = credentialWarning
         default:
             break
         }
     }
 
     fileprivate func handleTokenRenewed(environmentId: String, accessToken: String, expiresAt: Int64?) {
-        guard var existing = LoginKeychainStore.load(for: environmentId) else { return }
-        existing.accessToken = accessToken
-        existing.expiresAtEpochSecs = expiresAt
-        try? LoginKeychainStore.save(existing, for: environmentId)
+        guard activeProfile?.environmentId == environmentId else { return }
+        let message = "The renewed credentials could not be saved to the Login Keychain. You may need to re-pair on reconnect."
+        do {
+            guard var existing = LoginKeychainStore.load(for: environmentId) else { throw CocoaError(.fileReadUnknown) }
+            existing.accessToken = accessToken
+            existing.expiresAtEpochSecs = expiresAt
+            try LoginKeychainStore.save(existing, for: environmentId)
+            if errorBanner == credentialWarning { errorBanner = nil }
+            credentialWarning = nil
+        } catch {
+            credentialWarning = message
+            errorBanner = message
+        }
     }
 
     fileprivate func handleSidebarUpdated(_ view: FfiSidebarViewModel) {
@@ -564,49 +558,37 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     private weak var store: ClientStore?
 
     private let environmentId: String
+    private let generation: UUID
 
-    init(store: ClientStore, environmentId: String) {
-        self.environmentId = environmentId
+    init(store: ClientStore, environmentId: String, generation: UUID) {
         self.store = store
+        self.environmentId = environmentId
+        self.generation = generation
+    }
+
+    private func deliver(_ body: @escaping @MainActor (ClientStore) -> Void) {
+        DispatchQueue.main.async { [weak store, generation, environmentId] in
+            guard let store, store.connectionGeneration == generation,
+                  store.activeProfile?.environmentId == environmentId else { return }
+            body(store)
+        }
     }
 
     func onConnectionChanged(state: FfiConnectionState) {
-        Task { @MainActor [weak store] in
-            store?.handleConnectionChanged(state)
-        }
+        deliver { $0.handleConnectionChanged(state) }
     }
 
     func onTokenRenewed(environmentId: String, accessToken: String, expiresAtEpochSecs: Int64?) {
-        Task { @MainActor [weak store] in
-            store?.handleTokenRenewed(
-                environmentId: environmentId,
-                accessToken: accessToken,
-                expiresAt: expiresAtEpochSecs
-            )
-        }
+        guard environmentId == self.environmentId else { return }
+        deliver { $0.handleTokenRenewed(environmentId: environmentId, accessToken: accessToken, expiresAt: expiresAtEpochSecs) }
     }
 
-    func onSidebarUpdated(view: FfiSidebarViewModel) {
-        Task { @MainActor [weak store] in
-            store?.handleSidebarUpdated(view)
-        }
-    }
-
+    func onSidebarUpdated(view: FfiSidebarViewModel) { deliver { $0.handleSidebarUpdated(view) } }
     func onThreadUpdated(view: FfiThreadDetailViewModel) {
-        Task { @MainActor [weak store, environmentId] in
-            store?.handleThreadUpdated(view, environmentId: environmentId)
-        }
+        deliver { [environmentId] in $0.handleThreadUpdated(view, environmentId: environmentId) }
     }
-
     func onConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
-        Task { @MainActor [weak store] in
-            store?.handleConfigUpdated(providers: providers, quotaAccounts: quotaAccounts)
-        }
+        deliver { $0.handleConfigUpdated(providers: providers, quotaAccounts: quotaAccounts) }
     }
-
-    func onTelemetryUpdated(telemetry: FfiHostTelemetry) {
-        Task { @MainActor [weak store] in
-            store?.handleTelemetryUpdated(telemetry)
-        }
-    }
+    func onTelemetryUpdated(telemetry: FfiHostTelemetry) { deliver { $0.handleTelemetryUpdated(telemetry) } }
 }

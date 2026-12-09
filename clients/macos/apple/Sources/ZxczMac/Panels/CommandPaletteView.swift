@@ -89,7 +89,7 @@ struct CommandPaletteView: View {
     }
 
     private func activate(_ id: PaletteResultID?) {
-        navigation.take(id, from: actions + matchingThreads, environmentID: store.activeProfile?.environmentId)?.run()
+        navigation.take(id, from: actions + matchingThreads, environmentID: store.connectionGeneration.uuidString)?.run()
     }
 
     @ViewBuilder
@@ -122,7 +122,7 @@ struct CommandPaletteView: View {
         let commands = actions
         let threads = matchingThreads
         let results = PaletteResults(query: query, ids: (commands + threads).map(\.id),
-                                     environmentID: store.activeProfile?.environmentId)
+                                     environmentID: store.connectionGeneration.uuidString)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)

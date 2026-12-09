@@ -1,23 +1,27 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 
 /// Prefix marking non-final parts of a split WebSocket text frame (`frameParts=1`).
 pub const FRAME_PART_PREFIX: char = '\u{001e}';
 pub const MAX_REASSEMBLED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(10);
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -31,6 +35,8 @@ pub enum ProtoError {
     Transport(String),
     #[error("connection liveness timeout after {0:?}")]
     LivenessTimeout(Duration),
+    #[error("RPC deadline elapsed; the result is unknown")]
+    RpcTimeout,
     #[error("rpc call failed: {0}")]
     RpcFailure(String),
     #[error("rpc defect: {0}")]
@@ -192,10 +198,7 @@ impl RpcStream {
             return;
         }
         self.closed = true;
-        let msg = ClientMessage::Interrupt {
-            request_id: self.request_id.clone(),
-        };
-        if let Ok(text) = serde_json::to_string(&msg) {
+        if let Some(text) = interrupt_frame(&self.request_id) {
             let _ = self.outbound.send(text).await;
         }
     }
@@ -203,15 +206,14 @@ impl RpcStream {
 
 impl Drop for RpcStream {
     fn drop(&mut self) {
-        if !self.closed {
-            let msg = ClientMessage::Interrupt {
-                request_id: self.request_id.clone(),
-            };
-            if let Ok(text) = serde_json::to_string(&msg) {
-                let _ = self.outbound.try_send(text);
-            }
+        if !self.closed && let Some(text) = interrupt_frame(&self.request_id) {
+            let _ = self.outbound.try_send(text);
         }
     }
+}
+
+fn interrupt_frame(id: &str) -> Option<String> {
+    serde_json::to_string(&ClientMessage::Interrupt { request_id: id.to_owned() }).ok()
 }
 
 enum PendingRequest {
@@ -219,12 +221,40 @@ enum PendingRequest {
     Stream(mpsc::Sender<StreamEvent>),
 }
 
+#[derive(Default)]
+struct Pending(Mutex<HashMap<String, PendingRequest>>);
+
+impl Pending {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, PendingRequest>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+struct PendingUnary<'a> {
+    conn: &'a RpcConnection,
+    id: &'a str,
+}
+
+impl Drop for PendingUnary<'_> {
+    fn drop(&mut self) {
+        if self.conn.pending.lock().remove(self.id).is_some() {
+            // The peer may already have applied a write. Interrupt once, never replay it.
+            if let Some(text) = interrupt_frame(self.id) {
+                let _ = self.conn.outbound.try_send(text);
+            }
+        }
+    }
+}
+
+/// Keep a connection handle while consuming its streams; the last handle closes the transport.
 #[derive(Clone)]
 pub struct RpcConnection {
     next_id: Arc<AtomicU64>,
     outbound: mpsc::Sender<String>,
-    pending: Arc<Mutex<HashMap<String, PendingRequest>>>,
+    pending: Arc<Pending>,
     inbound_frames: Arc<AtomicU64>,
+    // Only connection handles own these workers; ACK/Pong senders must not keep the socket alive.
+    _io: Arc<JoinSet<()>>,
 }
 
 pub struct ConnectConfig {
@@ -289,24 +319,31 @@ impl RpcConnection {
                 other => ProtoError::Transport(other.to_string()),
             })?;
 
+        Ok(Self::from_socket(ws_stream, cfg))
+    }
+
+    fn from_socket<S>(ws_stream: WebSocketStream<S>, cfg: ConnectConfig) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (mut ws_sink, mut ws_rx) = ws_stream.split();
+        let mut io = JoinSet::new();
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(256);
         let (text_tx, mut text_rx) = mpsc::channel::<String>(256);
-        let pending: Arc<Mutex<HashMap<String, PendingRequest>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Pending::default());
         let inbound_frames = Arc::new(AtomicU64::new(0));
 
         // Dedicated writer task so reader Ack/Pong sends can never self-deadlock on outbound_tx.
         let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<ProtoError>();
         let writer_outbound = outbound_tx.clone();
-        let forward_task = tokio::spawn(async move {
+        let forward_task = io.spawn(async move {
             while let Some(text) = text_rx.recv().await {
                 if writer_outbound.send(Message::Text(text.into())).await.is_err() {
                     break;
                 }
             }
         });
-        let writer_task = tokio::spawn(async move {
+        let writer_task = io.spawn(async move {
             let reason = loop {
                 match outbound_rx.recv().await {
                     Some(msg) => {
@@ -328,7 +365,7 @@ impl RpcConnection {
         let liveness_timeout = cfg.liveness_timeout;
         let ping_interval = cfg.ping_interval;
 
-        tokio::spawn(async move {
+        io.spawn(async move {
             let mut joiner = FramePartJoiner::default();
             let mut last_frame = Instant::now();
             let mut ping_tick = tokio::time::interval(ping_interval);
@@ -391,8 +428,8 @@ impl RpcConnection {
             forward_task.abort();
             writer_task.abort();
 
-            let mut guard = pending_reader.lock().await;
-            for (_, req) in guard.drain() {
+            let closed = std::mem::take(&mut *pending_reader.lock());
+            for (_, req) in closed {
                 match req {
                     PendingRequest::Unary(tx) => {
                         let _ = tx.send(Err(ProtoError::Transport(close_reason.to_string())));
@@ -408,12 +445,13 @@ impl RpcConnection {
             }
         });
 
-        Ok(Self {
+        Self {
             next_id: Arc::new(AtomicU64::new(1)),
             outbound: text_tx,
             pending,
             inbound_frames,
-        })
+            _io: Arc::new(io),
+        }
     }
 
     pub fn inbound_frame_count(&self) -> u64 {
@@ -425,25 +463,50 @@ impl RpcConnection {
         tag: &str,
         payload: serde_json::Value,
     ) -> Result<Box<RawValue>, ProtoError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
+        self.call_raw_until(tag, payload, Instant::now() + DEFAULT_RPC_TIMEOUT)
             .await
-            .insert(id.clone(), PendingRequest::Unary(tx));
+    }
 
-        let req = ClientMessage::Request {
-            id: id.clone(),
-            tag,
-            payload: &payload,
-            headers: Vec::new(),
+    pub async fn call_raw_until(
+        &self,
+        tag: &str,
+        payload: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<Box<RawValue>, ProtoError> {
+        let response = async {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+            let (tx, rx) = oneshot::channel();
+            self.start_request(&id, tag, &payload, PendingRequest::Unary(tx), Some(deadline))
+                .await?;
+            let _pending = PendingUnary { conn: self, id: &id };
+            rx.await.map_err(|_| ProtoError::Closed)?
         };
-        let encoded = serde_json::to_string(&req)?;
-        if self.outbound.send(encoded).await.is_err() {
-            self.pending.lock().await.remove(&id);
-            return Err(ProtoError::Closed);
+        tokio::time::timeout_at(deadline, response)
+            .await
+            .map_err(|_| ProtoError::RpcTimeout)?
+    }
+
+    async fn start_request(
+        &self,
+        id: &str,
+        tag: &str,
+        payload: &serde_json::Value,
+        entry: PendingRequest,
+        deadline: Option<Instant>,
+    ) -> Result<(), ProtoError> {
+        let frame = serde_json::to_string(&ClientMessage::Request {
+            id: id.to_owned(),
+            tag,
+            payload,
+            headers: Vec::new(),
+        })?;
+        let permit = self.outbound.reserve().await.map_err(|_| ProtoError::Closed)?;
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(ProtoError::RpcTimeout);
         }
-        rx.await.map_err(|_| ProtoError::Closed)?
+        self.pending.lock().insert(id.to_owned(), entry);
+        permit.send(frame);
+        Ok(())
     }
 
     pub async fn call<T: serde::de::DeserializeOwned>(
@@ -462,22 +525,8 @@ impl RpcConnection {
     ) -> Result<RpcStream, ProtoError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         let (tx, rx) = mpsc::channel(128);
-        self.pending
-            .lock()
-            .await
-            .insert(id.clone(), PendingRequest::Stream(tx));
-
-        let req = ClientMessage::Request {
-            id: id.clone(),
-            tag,
-            payload: &payload,
-            headers: Vec::new(),
-        };
-        let encoded = serde_json::to_string(&req)?;
-        if self.outbound.send(encoded).await.is_err() {
-            self.pending.lock().await.remove(&id);
-            return Err(ProtoError::Closed);
-        }
+        self.start_request(&id, tag, &payload, PendingRequest::Stream(tx), None)
+            .await?;
         Ok(RpcStream {
             request_id: id,
             rx,
@@ -489,7 +538,7 @@ impl RpcConnection {
 
 async fn handle_server_frame(
     frame: &str,
-    pending: &Arc<Mutex<HashMap<String, PendingRequest>>>,
+    pending: &Pending,
     ack_tx: &mpsc::Sender<String>,
 ) -> Result<(), serde_json::Error> {
     let trimmed = frame.trim();
@@ -517,7 +566,7 @@ async fn handle_server_frame(
                 let values = msg.values.unwrap_or_default();
                 let key = request_id.as_key();
                 let stream_tx = {
-                    let guard = pending.lock().await;
+                    let guard = pending.lock();
                     match guard.get(&key) {
                         Some(PendingRequest::Stream(tx)) => Some(tx.clone()),
                         _ => None,
@@ -532,7 +581,7 @@ async fn handle_server_frame(
                         }
                     }
                     if dropped {
-                        pending.lock().await.remove(&key);
+                        pending.lock().remove(&key);
                     } else {
                         // Crucial: send Ack after queueing the chunk so the server's 8-chunk
                         // output window never stalls.
@@ -549,7 +598,7 @@ async fn handle_server_frame(
                 };
                 let exit: ExitEnvelope = serde_json::from_str(exit_raw.get())?;
                 let key = request_id.as_key();
-                let removed = pending.lock().await.remove(&key);
+                let removed = pending.lock().remove(&key);
                 let Some(entry) = removed else {
                     continue;
                 };
@@ -590,6 +639,119 @@ async fn handle_server_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn memory_connection(capacity: usize) -> (RpcConnection, mpsc::Receiver<String>) {
+        let (outbound, wire) = mpsc::channel(capacity);
+        let conn = RpcConnection {
+            next_id: Arc::new(AtomicU64::new(1)),
+            outbound,
+            pending: Default::default(),
+            inbound_frames: Default::default(),
+            _io: Default::default(),
+        };
+        (conn, wire)
+    }
+
+    fn take_frame(wire: &mut mpsc::Receiver<String>) -> serde_json::Value {
+        serde_json::from_str(&wire.try_recv().unwrap()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_connection_owner_stops_backpressured_io_and_releases_waiters() {
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (local, remote) = tokio::io::duplex(1);
+        let client = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+        let (tap, mut frames) = mpsc::unbounded_channel();
+        let mut cfg = ConnectConfig::new("ws://in-memory.invalid");
+        cfg.raw_frame_tap = Some(tap);
+        let first = RpcConnection::from_socket(client, cfg);
+        let last = first.clone();
+        drop(first);
+
+        // Read just one byte of a normal subscription, leaving the writer backpressured.
+        let mut stream = last.subscribe_raw("test.stream", serde_json::Value::Null).await.unwrap();
+        peer.get_mut().read_u8().await.unwrap();
+        let (slow, mut stalled) = mpsc::channel(1);
+        slow.try_send(StreamEvent::Item(RawValue::from_string("0".into()).unwrap())).unwrap();
+        last.pending.lock().insert("slow".into(), PendingRequest::Stream(slow));
+        let (unary, waiting) = oneshot::channel();
+        last.pending.lock().insert("waiting".into(), PendingRequest::Unary(unary));
+        let chunk = r#"{"_tag":"Chunk","requestId":"slow","values":[1]}"#;
+        peer.send(Message::Text(chunk.into())).await.unwrap();
+        assert_eq!(frames.recv().await.as_deref(), Some(chunk));
+
+        drop(last);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            // No peer reads or consumer capacity are needed to release the three tasks.
+            stream.outbound.closed().await;
+            assert!(frames.recv().await.is_none());
+            assert!(matches!(waiting.await, Err(_) | Ok(Err(_))));
+            assert!(stream.next().await.is_none());
+            assert!(stalled.recv().await.is_some());
+            assert!(stalled.recv().await.is_none());
+            peer.get_mut().read_to_end(&mut Vec::new()).await.unwrap();
+        }).await.expect("connection-owned I/O did not stop");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unanswered_unary_clears_just_its_registration() {
+        let (conn, mut wire) = memory_connection(4);
+        let mut remaining = std::pin::pin!(conn.call_raw("test.remaining", serde_json::Value::Null));
+        assert!(futures_util::poll!(&mut remaining).is_pending());
+        {
+            let mut cancelled = std::pin::pin!(conn.call_raw("test.cancelled", serde_json::Value::Null));
+            assert!(futures_util::poll!(&mut cancelled).is_pending());
+        }
+        assert_eq!(conn.pending.lock().len(), 1);
+        assert_eq!(take_frame(&mut wire)["id"], "1");
+        assert_eq!(take_frame(&mut wire)["id"], "2");
+        assert_eq!(take_frame(&mut wire), serde_json::json!({"_tag":"Interrupt","requestId":"2"}));
+        handle_server_frame(
+            r#"[{"_tag":"Exit","requestId":"2","exit":{"_tag":"Success","value":0}},
+                {"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":42}}]"#,
+            &conn.pending,
+            &conn.outbound,
+        )
+        .await
+        .unwrap();
+        assert_eq!(remaining.await.unwrap().get(), "42");
+        assert!(conn.pending.lock().is_empty());
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_does_not_extend_unary_deadline() {
+        let (conn, mut wire) = memory_connection(2);
+        let mut call = std::pin::pin!(conn.call_raw("test.read", serde_json::Value::Null));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        assert!(wire.try_recv().is_ok());
+        tokio::time::advance(DEFAULT_RPC_TIMEOUT / 2).await;
+        handle_server_frame(r#"{"_tag":"Pong"}"#, &conn.pending, &conn.outbound)
+            .await
+            .unwrap();
+        tokio::time::advance(DEFAULT_RPC_TIMEOUT / 2).await;
+        assert!(matches!(call.await, Err(ProtoError::RpcTimeout)));
+        assert!(conn.pending.lock().is_empty());
+        assert_eq!(take_frame(&mut wire), serde_json::json!({"_tag":"Interrupt","requestId":"1"}));
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_work_is_not_registered_or_sent_even_after_capacity_returns() {
+        let (conn, mut wire) = memory_connection(1);
+        conn.outbound.try_send("occupied".into()).unwrap();
+        let mut waiting = std::pin::pin!(conn.call_raw("test.queued", serde_json::Value::Null));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(conn.pending.lock().is_empty());
+        tokio::time::advance(DEFAULT_RPC_TIMEOUT).await;
+        assert_eq!(wire.try_recv().unwrap(), "occupied");
+        assert!(matches!(waiting.await, Err(ProtoError::RpcTimeout)));
+        assert!(wire.try_recv().is_err());
+        assert!(conn.pending.lock().is_empty());
+    }
 
     #[test]
     fn reassembles_split_frame_parts() {

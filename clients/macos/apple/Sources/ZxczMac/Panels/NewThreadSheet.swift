@@ -12,6 +12,7 @@ struct NewThreadSheet: View {
     @State private var initialPrompt: String = ""
     @State private var errorMsg: String?
     @State private var isCreating: Bool = false
+    @State private var work: Task<Void, Never>?
 
     private var enabledProviders: [FfiProviderEntry] {
         store.providers.filter { $0.enabled && !$0.models.isEmpty }
@@ -22,6 +23,7 @@ struct NewThreadSheet: View {
     }
 
     var body: some View {
+        let generation = store.connectionGeneration
         VStack(alignment: .leading, spacing: 14) {
             Text("New Thread")
                 .font(.title2.bold())
@@ -76,7 +78,7 @@ struct NewThreadSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Create Thread") { create() }
+                Button("Create Thread") { create(on: generation) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(isCreating || projectId.isEmpty || selectedProvider == nil || modelSlug.isEmpty)
@@ -84,6 +86,7 @@ struct NewThreadSheet: View {
         }
         .padding(20)
         .frame(width: 480)
+        .onDisappear { work?.cancel() }
         .onAppear {
             projectId = store.sidebar.projects.first(where: { !$0.archived })?.id ?? ""
             if let first = enabledProviders.first {
@@ -93,15 +96,16 @@ struct NewThreadSheet: View {
         }
     }
 
-    private func create() {
-        guard let provider = selectedProvider else { return }
+    private func create(on generation: UUID) {
+        guard generation == store.connectionGeneration, let provider = selectedProvider else { return }
         isCreating = true
         errorMsg = nil
         let prompt = initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
+        work = Task {
+            guard !Task.isCancelled, generation == store.connectionGeneration else { return }
             do {
                 try await store.launchNewThread(
-                    projectId: projectId,
+                    on: generation, projectId: projectId,
                     title: "New thread",
                     providerInstanceId: provider.instanceId,
                     driver: provider.driver,
@@ -110,8 +114,10 @@ struct NewThreadSheet: View {
                     interactionMode: interactionMode,
                     initialMessage: prompt.isEmpty ? nil : prompt
                 )
+                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
                 dismiss()
             } catch {
+                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
                 errorMsg = error.localizedDescription
             }
             isCreating = false

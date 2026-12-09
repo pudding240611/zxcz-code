@@ -20,10 +20,11 @@ struct SidebarView: View {
 
     var body: some View {
         @Bindable var bindable = store
+        let generation = store.connectionGeneration
         VStack(spacing: 0) {
             List(selection: Binding(
                 get: { store.selectedThreadId },
-                set: { store.selectThread($0) }
+                set: { if store.connectionGeneration == generation { store.selectThread($0) } }
             )) {
                 ForEach(store.sidebar.projects.filter { !$0.archived }, id: \.id) { project in
                     let projectThreads = threadsByProject[project.id] ?? []
@@ -34,14 +35,16 @@ struct SidebarView: View {
                                     .tag(thread.id)
                                     .contextMenu {
                                         Button(thread.pinned ? "Unpin" : "Pin") {
+                                            guard store.connectionGeneration == generation else { return }
                                             store.setThreadPinned(thread.id, pinned: !thread.pinned)
                                         }
                                         Button(thread.settled ? "Reopen" : "Settle") {
+                                            guard store.connectionGeneration == generation else { return }
                                             store.setThreadSettled(thread.id, settled: !thread.settled)
                                         }
                                         Divider()
                                         Button("Archive", role: .destructive) {
-                                            store.setThreadArchived(thread.id, archived: true)
+                                            store.setThreadArchived(thread.id, archived: true, on: generation)
                                         }
                                     }
                             }
@@ -62,11 +65,14 @@ struct SidebarView: View {
                 }
             }
             .listStyle(.sidebar)
-            .searchable(text: $bindable.searchQuery, placement: .sidebar, prompt: "Filter threads")
+            .searchable(text: Binding(
+                get: { store.connectionGeneration == generation ? store.searchQuery : "" },
+                set: { if store.connectionGeneration == generation { store.searchQuery = $0 } }
+            ), placement: .sidebar, prompt: "Filter threads")
 
             Divider()
 
-            Button { store.openThreadArchive() } label: {
+            Button { if store.connectionGeneration == generation { store.openThreadArchive() } } label: {
                 Label("Archived Threads", systemImage: "archivebox")
             }
             .buttonStyle(.borderless)
@@ -74,7 +80,10 @@ struct SidebarView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.top, 8)
-            .sheet(item: $bindable.threadArchive) { browser in
+            .sheet(item: Binding(
+                get: { store.connectionGeneration == generation ? store.threadArchive : nil },
+                set: { if store.connectionGeneration == generation { store.threadArchive = $0 } }
+            )) { browser in
                 ArchivedThreadsSheet(browser: browser)
             }
 

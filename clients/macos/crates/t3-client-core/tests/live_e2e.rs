@@ -179,8 +179,9 @@ fn live_client_core_pair_sync_cache_and_resume() {
     };
 
     // 2. Open real thread -> wait for Live transcript rows (tests split-frame reassembly + SQLite persistence)
-    core.open_thread(first_thread_id.clone())
-        .expect("open thread");
+    let open = core.prepare_thread_open(paired.environment_id.clone(), first_thread_id.clone())
+        .expect("prepare thread open");
+    core.open_prepared_thread(open).expect("open thread");
     assert!(
         wait_until(&state1, Duration::from_secs(10), |st| {
             st.thread_updates
@@ -208,7 +209,9 @@ fn live_client_core_pair_sync_cache_and_resume() {
         );
     }
 
-    core.get_webcodex_overview().expect("get_webcodex_overview");
+    let read = core.prepare_webcodex_read(paired.environment_id.clone())
+        .expect("prepare WebCodex overview");
+    core.get_webcodex_overview(read).expect("get_webcodex_overview");
 
     core.disconnect();
     drop(core);

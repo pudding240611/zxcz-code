@@ -13,6 +13,7 @@ struct PairingSheet: View {
     @State private var descriptor: FfiServerDescriptor?
     @State private var statusMessage: String?
     @State private var isBusy: Bool = false
+    @State private var work: Task<Void, Never>?
 
     private var cfIdOrNil: String? {
         let t = cfClientId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -25,6 +26,7 @@ struct PairingSheet: View {
     }
 
     var body: some View {
+        let generation = store.connectionGeneration
         VStack(alignment: .leading, spacing: 14) {
             Text("Connect to zxcz Code")
                 .font(.title2.bold())
@@ -64,7 +66,7 @@ struct PairingSheet: View {
 
             HStack {
                 Button("Test Connection") {
-                    testConnection()
+                    testConnection(on: generation)
                 }
                 .disabled(isBusy || serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
@@ -76,7 +78,7 @@ struct PairingSheet: View {
                 .keyboardShortcut(.cancelAction)
 
                 Button("Pair & Connect") {
-                    pair()
+                    pair(on: generation)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -85,21 +87,26 @@ struct PairingSheet: View {
         }
         .padding(20)
         .frame(width: 480)
+        .onDisappear { work?.cancel() }
     }
 
-    private func testConnection() {
+    private func testConnection(on generation: UUID) {
+        guard generation == store.connectionGeneration else { return }
         isBusy = true
         statusMessage = nil
         let url = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
+        work = Task {
+            guard !Task.isCancelled, generation == store.connectionGeneration else { return }
             do {
                 let desc = try await store.inspectServer(
                     url: url,
                     cfClientId: cfIdOrNil,
                     cfClientSecret: cfSecretOrNil
                 )
+                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
                 descriptor = desc
             } catch {
+                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
                 descriptor = nil
                 statusMessage = error.localizedDescription
             }
@@ -107,12 +114,14 @@ struct PairingSheet: View {
         }
     }
 
-    private func pair() {
+    private func pair(on generation: UUID) {
+        guard generation == store.connectionGeneration else { return }
         isBusy = true
         statusMessage = nil
         let url = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let tok = pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
+        work = Task {
+            guard !Task.isCancelled, generation == store.connectionGeneration else { return }
             do {
                 try await store.pairAndConnect(
                     url: url,
@@ -122,8 +131,9 @@ struct PairingSheet: View {
                     cfClientId: cfIdOrNil,
                     cfClientSecret: cfSecretOrNil
                 )
-                dismiss()
+                // The store dismisses the originating sheet when it connects.
             } catch {
+                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
                 statusMessage = error.localizedDescription
             }
             isBusy = false

@@ -7,6 +7,7 @@ struct ApprovalBannerView: View {
     @State private var feedbackText: String = ""
 
     var body: some View {
+        let generation = store.connectionGeneration
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "hand.raised.fill")
@@ -34,16 +35,16 @@ struct ApprovalBannerView: View {
                     .textFieldStyle(.roundedBorder)
 
                 Button("Deny", role: .destructive) {
-                    respond("decline")
+                    respond("decline", on: generation)
                 }
 
                 Button("Approve Once") {
-                    respond("accept")
+                    respond("accept", on: generation)
                 }
                 .buttonStyle(.borderedProminent)
 
                 Button("Always Allow") {
-                    respond("acceptForSession")
+                    respond("acceptForSession", on: generation)
                 }
             }
         }
@@ -55,13 +56,13 @@ struct ApprovalBannerView: View {
         )
     }
 
-    private func respond(_ decision: String) {
+    private func respond(_ decision: String, on generation: UUID) {
         let fb = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
         store.respondApproval(
             threadId: request.threadId,
             requestId: request.requestId,
             decision: decision,
-            feedback: fb.isEmpty ? nil : fb
+            feedback: fb.isEmpty ? nil : fb, on: generation
         )
         feedbackText = ""
     }

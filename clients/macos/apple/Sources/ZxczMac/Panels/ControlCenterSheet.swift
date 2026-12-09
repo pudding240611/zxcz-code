@@ -6,6 +6,7 @@ struct ControlCenterSheet: View {
 
     var body: some View {
         @Bindable var bindable = store
+        let generation = store.connectionGeneration
         VStack(spacing: 0) {
             HStack {
                 Text("Personal Command Center")
@@ -19,6 +20,7 @@ struct ControlCenterSheet: View {
                 .pickerStyle(.segmented)
                 .frame(width: 320)
                 .onChange(of: store.controlCenterTab) { _, tab in
+                    guard store.connectionGeneration == generation else { return }
                     if tab == .dispatch { store.refreshProposals() }
                     if tab == .webcodex { store.refreshWebCodex() }
                 }
@@ -157,11 +159,12 @@ private struct DispatchProposalsTabView: View {
     @State private var dispositionFilter: String = "new"
 
     var body: some View {
+        let generation = store.connectionGeneration
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Picker("Project", selection: Binding(
                     get: { store.proposalsProjectId ?? store.sidebar.projects.first?.id ?? "" },
-                    set: { store.refreshProposals(projectId: $0, disposition: dispositionFilter == "all" ? nil : dispositionFilter) }
+                    set: { store.refreshProposals(projectId: $0, disposition: dispositionFilter == "all" ? nil : dispositionFilter, on: generation) }
                 )) {
                     ForEach(store.sidebar.projects, id: \.id) { p in
                         Text(p.title).tag(p.id)
@@ -178,12 +181,12 @@ private struct DispatchProposalsTabView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 260)
                 .onChange(of: dispositionFilter) { _, val in
-                    store.refreshProposals(disposition: val == "all" ? nil : val)
+                    store.refreshProposals(disposition: val == "all" ? nil : val, on: generation)
                 }
 
                 Spacer()
                 Button("Refresh") {
-                    store.refreshProposals(disposition: dispositionFilter == "all" ? nil : dispositionFilter)
+                    store.refreshProposals(disposition: dispositionFilter == "all" ? nil : dispositionFilter, on: generation)
                 }
                 .disabled(store.isLoadingProposals)
             }
@@ -218,14 +221,14 @@ private struct DispatchProposalsTabView: View {
                         Spacer()
                         if p.disposition != "accepted" {
                             Button("Accept") {
-                                store.triageProposal(p, disposition: "accepted")
+                                store.triageProposal(p, disposition: "accepted", on: generation)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                         }
                         if p.disposition != "dismissed" {
                             Button("Dismiss") {
-                                store.triageProposal(p, disposition: "dismissed")
+                                store.triageProposal(p, disposition: "dismissed", on: generation)
                             }
                             .controlSize(.small)
                         }
@@ -241,12 +244,13 @@ private struct WebCodexTabView: View {
     @Environment(ClientStore.self) private var store
 
     var body: some View {
+        let generation = store.connectionGeneration
         VStack(spacing: 0) {
             HStack {
                 Text("WebCodex Hub & Mac Runners")
                     .font(.headline)
                 Spacer()
-                Button("Refresh") { store.refreshWebCodex() }
+                Button("Refresh") { if store.connectionGeneration == generation { store.refreshWebCodex() } }
                     .disabled(store.isLoadingWebCodex)
             }
             .padding(12)

@@ -17,6 +17,7 @@ struct FixtureProfile { let environmentId = "fixture" }
 enum ControlCenterTab { case quota, dispatch, webcodex }
 
 @Observable @MainActor final class ClientStore {
+    let connectionGeneration = UUID()
     let sidebar = FixtureSidebar(threads: [
         FfiThreadRow(id: "alpha", title: "Fixture Alpha", branch: "example/alpha"),
         FfiThreadRow(id: "bravo", title: "Fixture Bravo", branch: "example/bravo"),

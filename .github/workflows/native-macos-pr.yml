@@ -67,6 +67,20 @@ jobs:
             Tests/ThreadArchiveBrowser/main.swift -o "$RUNNER_TEMP/thread-archive-check"
           "$RUNNER_TEMP/thread-archive-check"
 
+      - name: Test cache startup and retry
+        working-directory: clients/macos/apple
+        run: |
+          swiftc -swift-version 5 Sources/ZxczMac/App/CacheStartup.swift \
+            Tests/CacheStartup/main.swift -o "$RUNNER_TEMP/cache-startup-check"
+          "$RUNNER_TEMP/cache-startup-check"
+
+      - name: Test non-destructive Keychain updates with a fake store
+        working-directory: clients/macos/apple
+        run: |
+          swiftc -swift-version 5 Sources/ZxczMac/Platform/LoginKeychainStore.swift \
+            Tests/LoginKeychainStore/main.swift -framework Security -o "$RUNNER_TEMP/keychain-write-check"
+          "$RUNNER_TEMP/keychain-write-check"
+
       - name: Build and verify the native SwiftUI executable
         run: |
           ./scripts/build-macos-app.sh --build-only
@@ -78,6 +92,19 @@ jobs:
             echo 'Expected the Rust core to be linked statically.' >&2
             exit 1
           fi
+
+      - name: Test native connection ownership with synthetic observers
+        working-directory: clients/macos/apple
+        run: |
+          s=Sources/ZxczMac
+          swiftc -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
+            -framework Security -framework SystemConfiguration -framework CoreFoundation \
+            -framework AppKit -liconv -lz \
+            "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
+            "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
+            "$s/Diff/ThreadDiffState.swift" Tests/ClientConnection/main.swift \
+            -o "$RUNNER_TEMP/native-connection-check"
+          "$RUNNER_TEMP/native-connection-check"
 
       # The migration PR has no native client on its base; compare the last pre-navigation revision.
       - name: Capture synthetic palette before and after

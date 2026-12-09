@@ -34,7 +34,7 @@ pub enum AuthError {
     CfAccessBlocked { status: u16 },
     #[error("http request failed: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("server rejected auth request (HTTP {status}): {detail}")]
+    #[error("server rejected auth request: {detail}")]
     Rejected { status: u16, detail: String },
     #[error("incompatible orchestration protocol: server reports {found:?}, client requires {required}")]
     ProtocolIncompatible { found: Option<u32>, required: u32 },
@@ -300,27 +300,70 @@ impl AuthClient {
         (300..400).contains(&status) || content_type.to_ascii_lowercase().contains("text/html")
     }
 
+    fn check_response_status(
+        status: reqwest::StatusCode,
+        content_type: &str,
+    ) -> Result<(), AuthError> {
+        let code = status.as_u16();
+        if Self::is_cf_access_block(code, content_type) {
+            return Err(AuthError::CfAccessBlocked { status: code });
+        }
+        if code >= 400 {
+            // The reconnect UI displays detail without the enclosing error.
+            let reason = status.canonical_reason().unwrap_or("request rejected");
+            return Err(AuthError::Rejected {
+                status: code,
+                detail: format!("HTTP {code}: {reason}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn decode_response<T: serde::de::DeserializeOwned>(
+        status: u16,
+        body: &[u8],
+    ) -> Result<T, AuthError> {
+        use serde_json::error::Category;
+
+        serde_json::from_slice(body).map_err(|error| {
+            let detail = match error.classify() {
+                Category::Eof => "incomplete JSON".to_owned(),
+                Category::Syntax => "invalid JSON syntax".to_owned(),
+                Category::Io => "could not read JSON".to_owned(),
+                Category::Data => {
+                    // Serde may quote a rejected value. Only return schema-owned field names.
+                    const REQUIRED_FIELDS: &[&str] = &[
+                        "access_token", "token_type", "ticket", "environmentId",
+                        "label", "platform", "serverVersion",
+                    ];
+                    let message = error.to_string();
+                    let field = message
+                        .strip_prefix("missing field `")
+                        .and_then(|rest| rest.split_once('`'))
+                        .and_then(|(missing, _)| {
+                            REQUIRED_FIELDS.iter().copied().find(|&field| field == missing)
+                        });
+                    match field {
+                        Some(field) => format!("missing field {field}"),
+                        None => "invalid response field type or value".to_owned(),
+                    }
+                }
+            };
+            AuthError::InvalidResponse(format!("HTTP {status}: {detail}"))
+        })
+    }
+
     async fn check_json_response<T: serde::de::DeserializeOwned>(
         resp: reqwest::Response,
     ) -> Result<T, AuthError> {
-        let status = resp.status().as_u16();
+        let status = resp.status();
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if Self::is_cf_access_block(status, content_type) {
-            return Err(AuthError::CfAccessBlocked { status });
-        }
-        let body = resp.text().await?;
-        if status >= 400 {
-            return Err(AuthError::Rejected {
-                status,
-                detail: body.chars().take(500).collect(),
-            });
-        }
-        serde_json::from_str(&body)
-            .map_err(|e| AuthError::InvalidResponse(format!("{e}: {}", &body[..body.len().min(200)])))
+        Self::check_response_status(status, content_type)?;
+        Self::decode_response(status.as_u16(), &resp.bytes().await?)
     }
 
     /// Fetches `GET /.well-known/t3/environment` and validates `orchestrationProtocolVersion == 2`.
@@ -491,6 +534,50 @@ impl AuthClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_errors_report_only_status_category_and_known_field_names() {
+        let missing = br#"{"access_token":"placeholder-for-unit-test"}"#;
+        let err = AuthClient::decode_response::<TokenResponse>(200, missing).unwrap_err();
+        assert_eq!(err.to_string(), "invalid server response: HTTP 200: missing field token_type");
+
+        // Unicode values and their lengths must not change the diagnostic.
+        for count in [1, 32, 128] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "access_token": "placeholder-for-unit-test",
+                "token_type": "Bearer",
+                "expires_in": "示例字段".repeat(count)
+            })).unwrap();
+            let err = AuthClient::decode_response::<TokenResponse>(200, &body).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "invalid server response: HTTP 200: invalid response field type or value"
+            );
+        }
+        let err = AuthClient::decode_response::<WebSocketTicketResponse>(202, "示例".as_bytes())
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid server response: HTTP 202: invalid JSON syntax");
+        let err = AuthClient::decode_response::<EnvironmentDescriptor>(200, b"{").unwrap_err();
+        assert_eq!(err.to_string(), "invalid server response: HTTP 200: incomplete JSON");
+    }
+
+    #[test]
+    fn rejected_auth_responses_use_standard_http_reasons_not_server_text() {
+        let err = AuthClient::check_response_status(
+            reqwest::StatusCode::FORBIDDEN, "application/json",
+        ).unwrap_err();
+        assert!(matches!(
+            err,
+            AuthError::Rejected { status: 403, ref detail } if detail == "HTTP 403: Forbidden"
+        ));
+        assert!(matches!(
+            AuthClient::check_response_status(reqwest::StatusCode::FOUND, "text/plain"),
+            Err(AuthError::CfAccessBlocked { status: 302 })
+        ));
+        let body = br#"{"access_token":"placeholder-for-unit-test","token_type":"Bearer"}"#;
+        let token: TokenResponse = AuthClient::decode_response(200, body).unwrap();
+        assert_eq!(token.token_type, "Bearer");
+    }
 
     #[test]
     fn cf_access_headers_require_exact_https_or_wss_origin() {

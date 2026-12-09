@@ -2,77 +2,119 @@ import SwiftUI
 
 @main
 struct ZxczMacApp: App {
-    @State private var store = ClientStore()
+    @State private var startup = CacheStartup<ClientStore>()
+
+    private var store: ClientStore? { startup.value }
 
     var body: some Scene {
         WindowGroup("zxcz Code") {
-            MainContentView()
-                .environment(store)
-                .frame(minWidth: 920, minHeight: 600)
+            Group {
+                if let store {
+                    MainContentView().environment(store)
+                } else if case .unavailable = startup.phase {
+                    ContentUnavailableView {
+                        Label("Local cache unavailable", systemImage: "externaldrive.badge.exclamationmark")
+                    } description: {
+                        Text("The local cache could not be opened. Existing data has not been deleted.")
+                    } actions: {
+                        Button("Retry") { Task { await openLocalCache() } }
+                    }
+                } else {
+                    ProgressView("Opening local cache…")
+                }
+            }
+            .frame(minWidth: 920, minHeight: 600)
+            .task {
+                if case .idle = startup.phase { await openLocalCache() }
+            }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Thread...") {
-                    store.showNewThreadSheet = true
+                    store?.showNewThreadSheet = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(store == nil)
             }
             CommandGroup(after: .appSettings) {
                 Button("View Releases…") {
-                    store.openReleases()
+                    store?.openReleases()
                 }
+                .disabled(store == nil)
 
                 Divider()
 
                 Button("Command Palette...") {
-                    store.showCommandPalette = true
+                    store?.showCommandPalette = true
                 }
                 .keyboardShortcut("k", modifiers: .command)
+                .disabled(store == nil)
 
                 Button("Inspect Thread Diff") {
-                    store.showDiffInspector = true
+                    store?.showDiffInspector = true
                 }
                 .keyboardShortcut("d", modifiers: .command)
-                .disabled(store.selectedThreadId == nil)
+                .disabled(store?.selectedThreadId == nil)
 
                 Button("Personal Command Center (Quota / Dispatch / WebCodex)") {
-                    store.openControlCenter(.quota)
+                    store?.openControlCenter(.quota)
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(store == nil)
 
                 Divider()
 
                 Button("Connect / Pair Server...") {
-                    store.showPairingSheet = true
+                    store?.showPairingSheet = true
                 }
                 .keyboardShortcut(",", modifiers: [.command, .shift])
+                .disabled(store == nil)
 
                 Button("Reconnect Now") {
-                    store.reconnectNow()
+                    store?.reconnectNow()
                 }
                 .keyboardShortcut("r", modifiers: .command)
+                .disabled(store == nil)
 
                 Button("Open Thread in Browser") {
-                    store.openSelectedThreadInBrowser()
+                    store?.openSelectedThreadInBrowser()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(store?.selectedThreadId == nil)
             }
         }
 
         MenuBarExtra {
-            MenuBarHudView()
-                .environment(store)
+            if let store {
+                MenuBarHudView().environment(store)
+            } else if case .unavailable = startup.phase {
+                Button("Retry Local Cache") { Task { await openLocalCache() } }
+            } else {
+                Text("Opening local cache…")
+            }
         } label: {
-            let hud = store.sidebar.hud
+            let hud = store?.sidebar.hud
             HStack(spacing: 4) {
-                Image(systemName: hud.pendingApprovalCount > 0 ? "exclamationmark.bubble.fill" : "terminal.fill")
-                if hud.activeRunCount > 0 {
+                Image(systemName: (hud?.pendingApprovalCount ?? 0) > 0 ? "exclamationmark.bubble.fill" : "terminal.fill")
+                if let hud, hud.activeRunCount > 0 {
                     Text("\(hud.activeRunCount)")
                         .monospacedDigit()
                 }
             }
         }
         .menuBarExtraStyle(.menu)
+    }
+
+    @MainActor private func openLocalCache() async {
+        guard startup.begin() else { return }
+        do {
+            let core = try await Task.detached(priority: .userInitiated) {
+                try ClientStore.openLocalCore()
+            }.value
+            startup.finish(try ClientStore(core: core))
+        } catch {
+            startup.finish(nil)
+        }
     }
 }
 
@@ -147,6 +189,7 @@ private struct MainContentView: View {
         .sheet(isPresented: $bindable.showControlCenter) {
             ControlCenterSheet().environment(store)
         }
+        .id(store.connectionGeneration)
     }
 }
 
@@ -174,6 +217,7 @@ private struct ThreadDetailView: View {
             }
 
             if let thread = store.activeThread {
+                let visit = store.composer.visit
                 HStack(spacing: 10) {
                     Text(thread.title.isEmpty ? "Thread" : thread.title)
                         .font(.headline)
@@ -184,6 +228,7 @@ private struct ThreadDetailView: View {
                             Section(provider.displayName) {
                                 ForEach(provider.models, id: \.slug) { model in
                                     Button(model.name) {
+                                        guard store.composer.visit == visit else { return }
                                         store.setActiveThreadModel(
                                             providerInstanceId: provider.instanceId,
                                             driver: provider.driver,
@@ -204,6 +249,7 @@ private struct ThreadDetailView: View {
                     .fixedSize()
 
                     Button {
+                        guard store.composer.visit == visit else { return }
                         let next = thread.interactionMode == "plan" ? "default" : "plan"
                         store.setActiveThreadInteractionMode(next)
                     } label: {
@@ -261,7 +307,6 @@ private struct ThreadDetailView: View {
                 Divider()
 
                 HStack(alignment: .bottom, spacing: 10) {
-                    let visit = store.composer.visit
                     ComposerTextView(
                         text: Binding(get: { store.composer.text }, set: { store.editDraft($0, on: visit) }),
                         isEditable: !store.composer.isSending,
@@ -277,6 +322,7 @@ private struct ThreadDetailView: View {
 
                     if thread.activeRunId != nil {
                         Button(role: .destructive) {
+                            guard store.composer.visit == visit, store.activeThread?.activeRunId == thread.activeRunId else { return }
                             store.interruptActiveRun()
                         } label: {
                             Image(systemName: "stop.circle.fill")

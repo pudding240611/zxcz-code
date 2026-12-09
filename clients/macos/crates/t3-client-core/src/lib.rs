@@ -1,6 +1,8 @@
 mod archive;
 pub use archive::{FfiArchivedThread, ThreadArchive};
 pub mod phase2;
+mod thread_edit;
+pub use thread_edit::FfiThreadEdit;
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,10 +23,9 @@ use t3_sync::{
 };
 use t3_wire::methods;
 use t3_wire::{
-    DispatchMessageCommand, DispatchMode, InterruptRunCommand, RespondRuntimeRequestCommand,
+    DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
     get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
-    optimization_proposals_triage_payload, thread_interaction_mode_command,
-    thread_model_selection_command, thread_runtime_mode_command, thread_simple_command,
+    optimization_proposals_triage_payload, thread_runtime_mode_command, thread_simple_command,
     thread_snooze_command,
 };
 use thiserror::Error;
@@ -426,6 +427,8 @@ pub trait ClientObserver: Send + Sync {
 }
 
 struct ActiveSession {
+    // Reopening the same environment must not revive actions from its previous session.
+    instance: Arc<()>,
     environment_id: String,
     handle: SupervisorHandle,
     observer_thread: Option<std::thread::JoinHandle<()>>,
@@ -443,6 +446,43 @@ struct DraftDispatch {
 
 #[derive(uniffi::Object)]
 pub struct PreparedMessage(Mutex<Option<DraftDispatch>>);
+
+struct SessionTicket<T> {
+    origin: Arc<()>,
+    payload: Mutex<Option<T>>,
+}
+
+impl<T> SessionTicket<T> {
+    fn take(&self, current: Option<&Arc<()>>) -> Result<T, CoreError> {
+        let Some(payload) = self.payload.lock().map_err(lock_err)?.take() else {
+            return Err(CoreError::InvalidArgument {
+                message: "This request was already used.".into(),
+            });
+        };
+        if !current.is_some_and(|id| Arc::ptr_eq(id, &self.origin)) {
+            return Err(CoreError::NotConnected);
+        }
+        Ok(payload)
+    }
+}
+
+type BoundOperation<T> = SessionTicket<(SupervisorHandle, T)>;
+type RpcWrite = (&'static str, Value);
+
+#[derive(uniffi::Object)]
+pub struct PreparedThreadAction(BoundOperation<RpcWrite>);
+
+#[derive(uniffi::Object)]
+pub struct PreparedThreadLaunch(BoundOperation<RpcWrite>);
+
+#[derive(uniffi::Object)]
+pub struct PreparedThreadOpen(BoundOperation<(String, String)>);
+
+#[derive(uniffi::Object)]
+pub struct PreparedProposalRead(BoundOperation<Value>);
+
+#[derive(uniffi::Object)]
+pub struct PreparedWebcodexRead(BoundOperation<()>);
 
 #[derive(uniffi::Object)]
 pub struct T3ClientCore {
@@ -609,6 +649,7 @@ impl T3ClientCore {
 
         let _guard = self.runtime.enter();
         let (handle, mut ev_rx) = spawn_supervisor(creds, cached_shell);
+        let shutdown = handle.shutdown_signal();
         let cache = Arc::clone(&self.cache);
         let env_for_task = environment_id.clone();
         let observer: Arc<dyn ClientObserver> = Arc::from(observer);
@@ -619,6 +660,7 @@ impl T3ClientCore {
         let observer_thread = std::thread::Builder::new()
             .name("t3-observer".to_string())
             .spawn(move || {
+                let can_persist = || !*shutdown.borrow();
                 let mut last_server_version = String::new();
                 while let Some(ev) = ev_rx.blocking_recv() {
                     match ev {
@@ -644,6 +686,7 @@ impl T3ClientCore {
                         SupervisorEvent::ShellUpdated { view, snapshot } => {
                             if let Some(snap) = snapshot
                                 && let Ok(mut guard) = cache.lock()
+                                && can_persist()
                             {
                                 let _ = guard.save_shell(
                                     &env_for_task,
@@ -661,6 +704,7 @@ impl T3ClientCore {
                         } => {
                             if let Some(seed) = persist
                                 && let Ok(mut guard) = cache.lock()
+                                && can_persist()
                             {
                                 let _ = guard.save_thread(
                                     &env_for_task,
@@ -695,6 +739,7 @@ impl T3ClientCore {
 
         let mut sess = self.session.lock().map_err(lock_err)?;
         *sess = Some(ActiveSession {
+            instance: Arc::new(()),
             environment_id,
             handle,
             observer_thread: Some(observer_thread),
@@ -703,15 +748,12 @@ impl T3ClientCore {
     }
 
     pub fn disconnect(&self) {
-        let old = self.session.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut active) = old {
-            self.runtime.block_on(active.handle.shutdown());
-            if let Some(join) = active.observer_thread.take() {
-                // Guard against self-join if disconnect() is invoked from an observer callback.
-                if join.thread().id() != std::thread::current().id() {
-                    let _ = join.join();
-                }
-            }
+        if let Ok(mut session) = self.session.lock()
+            && let Some(active) = session.take()
+        {
+            active.handle.request_shutdown();
+            // A finishing observer may call back into the UI; never join it on the caller's thread.
+            drop(active.observer_thread);
         }
     }
 
@@ -734,13 +776,22 @@ impl T3ClientCore {
             .map(Into::into))
     }
 
-    pub fn open_thread(&self, thread_id: String) -> Result<(), CoreError> {
-        let (env_id, handle) = self.active_env_and_handle()?;
+    pub fn prepare_thread_open(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Result<Arc<PreparedThreadOpen>, CoreError> {
+        let target = (environment_id.clone(), thread_id);
+        Ok(Arc::new(PreparedThreadOpen(self.bind(&environment_id, target)?)))
+    }
+
+    pub fn open_prepared_thread(&self, open: Arc<PreparedThreadOpen>) -> Result<(), CoreError> {
+        let (handle, (environment, thread_id)) = self.claim(&open.0)?;
         let cached = self
             .cache
             .lock()
             .map_err(lock_err)?
-            .load_thread(&env_id, &thread_id)?
+            .load_thread(&environment, &thread_id)?
             .map(|e| CachedThreadSeed {
                 sequence: e.snapshot_sequence,
                 projection: e.projection,
@@ -807,53 +858,45 @@ impl T3ClientCore {
         Ok(cleared)
     }
 
-    pub fn interrupt_run(&self, thread_id: String, run_id: String) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
-        let cmd = InterruptRunCommand::new(thread_id, run_id);
-        let payload = serde_json::to_value(&cmd).map_err(|e| CoreError::Internal {
-            message: e.to_string(),
-        })?;
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        Ok(())
-    }
-
-    pub fn respond_approval(
+    pub fn prepare_approval(
         &self,
+        environment_id: String,
         thread_id: String,
         request_id: String,
         decision: String,
         feedback: Option<String>,
-    ) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
         let cmd = RespondRuntimeRequestCommand::approval(thread_id, request_id, decision, feedback);
-        let payload = serde_json::to_value(&cmd).map_err(|e| CoreError::Internal {
+        let payload = serde_json::to_value(cmd).map_err(|e| CoreError::Internal {
             message: e.to_string(),
         })?;
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        Ok(())
+        self.prepare_thread_action(&environment_id, payload)
     }
 
-    pub fn set_thread_settled(&self, thread_id: String, settled: bool) -> Result<(), CoreError> {
-        let cmd_type = if settled {
-            "thread.settle"
-        } else {
-            "thread.unsettle"
-        };
-        self.dispatch_simple_thread_cmd(cmd_type, &thread_id)
+    pub fn prepare_thread_edit(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        edit: FfiThreadEdit,
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
+        self.prepare_thread_action(&environment_id, edit.payload(thread_id)?)
     }
 
-    pub fn set_thread_pinned(&self, thread_id: String, pinned: bool) -> Result<(), CoreError> {
-        let cmd_type = if pinned { "thread.pin" } else { "thread.unpin" };
-        self.dispatch_simple_thread_cmd(cmd_type, &thread_id)
+    pub fn prepare_thread_archive(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        archived: bool,
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
+        let kind = if archived { "thread.archive" } else { "thread.unarchive" };
+        self.prepare_thread_action(&environment_id, thread_simple_command(kind, &thread_id))
     }
 
-    pub fn set_thread_archived(&self, thread_id: String, archived: bool) -> Result<(), CoreError> {
-        let cmd_type = if archived {
-            "thread.archive"
-        } else {
-            "thread.unarchive"
-        };
-        self.dispatch_simple_thread_cmd(cmd_type, &thread_id)
+    pub fn dispatch_prepared_thread_action(
+        &self,
+        action: Arc<PreparedThreadAction>,
+    ) -> Result<(), CoreError> {
+        self.execute_write(&action.0).map(|_| ())
     }
 
     pub fn thread_archive(&self, environment_id: String) -> Result<Arc<ThreadArchive>, CoreError> {
@@ -881,10 +924,6 @@ impl T3ClientCore {
         Ok(())
     }
 
-    pub fn mark_thread_visited(&self, thread_id: String) -> Result<(), CoreError> {
-        self.dispatch_simple_thread_cmd("thread.visit", &thread_id)
-    }
-
     pub fn render_markdown(&self, item_id: String, markdown: String) -> Vec<FfiRenderedBlock> {
         let Ok(mut guard) = self.render_cache.lock() else {
             return Vec::new();
@@ -897,8 +936,9 @@ impl T3ClientCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_thread(
+    pub fn prepare_thread_launch(
         &self,
+        environment_id: String,
         project_id: String,
         title: String,
         provider_instance_id: String,
@@ -907,8 +947,7 @@ impl T3ClientCore {
         runtime_mode: String,
         interaction_mode: String,
         initial_message: Option<String>,
-    ) -> Result<String, CoreError> {
-        let handle = self.active_handle()?;
+    ) -> Result<Arc<PreparedThreadLaunch>, CoreError> {
         let payload = launch_thread_payload(
             &project_id,
             &title,
@@ -919,9 +958,15 @@ impl T3ClientCore {
             &interaction_mode,
             initial_message.as_deref(),
         );
-        let res = self
-            .runtime
-            .block_on(handle.call_rpc(methods::LAUNCH_THREAD, payload))?;
+        let bound = self.bind(&environment_id, (methods::LAUNCH_THREAD, payload))?;
+        Ok(Arc::new(PreparedThreadLaunch(bound)))
+    }
+
+    pub fn launch_prepared_thread(
+        &self,
+        launch: Arc<PreparedThreadLaunch>,
+    ) -> Result<String, CoreError> {
+        let res = self.execute_write(&launch.0)?;
         let thread_id = res
             .get("threadId")
             .and_then(Value::as_str)
@@ -929,31 +974,6 @@ impl T3ClientCore {
                 message: "launchThread response missing threadId".to_string(),
             })?;
         Ok(thread_id.to_string())
-    }
-
-    pub fn set_thread_model(
-        &self,
-        thread_id: String,
-        provider_instance_id: String,
-        driver: String,
-        model: String,
-    ) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
-        let payload =
-            thread_model_selection_command(&thread_id, &provider_instance_id, &driver, &model);
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        Ok(())
-    }
-
-    pub fn set_thread_interaction_mode(
-        &self,
-        thread_id: String,
-        interaction_mode: String,
-    ) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
-        let payload = thread_interaction_mode_command(&thread_id, &interaction_mode);
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        Ok(())
     }
 
     pub fn set_thread_runtime_mode(
@@ -1003,14 +1023,22 @@ impl T3ClientCore {
         Ok(Some(parse_unified_diff(&combined).into()))
     }
 
-    pub fn list_optimization_proposals(
+    pub fn prepare_proposal_read(
         &self,
+        environment_id: String,
         project_id: String,
         disposition: Option<String>,
-    ) -> Result<Vec<FfiOptimizationProposal>, CoreError> {
-        let handle = self.active_handle()?;
+    ) -> Result<Arc<PreparedProposalRead>, CoreError> {
         let payload =
             optimization_proposals_list_payload(&project_id, disposition.as_deref(), Some(50));
+        Ok(Arc::new(PreparedProposalRead(self.bind(&environment_id, payload)?)))
+    }
+
+    pub fn list_optimization_proposals(
+        &self,
+        read: Arc<PreparedProposalRead>,
+    ) -> Result<Vec<FfiOptimizationProposal>, CoreError> {
+        let (handle, payload) = self.claim(&read.0)?;
         let res = self
             .runtime
             .block_on(handle.call_rpc(methods::OPTIMIZATION_PROPOSALS_LIST, payload))?;
@@ -1051,27 +1079,36 @@ impl T3ClientCore {
         Ok(proposals)
     }
 
-    pub fn triage_optimization_proposal(
+    pub fn prepare_proposal_triage(
         &self,
+        environment_id: String,
         project_id: String,
         proposal_id: String,
         expected_revision: u64,
         disposition: String,
-    ) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
         let payload = optimization_proposals_triage_payload(
             &project_id,
             &proposal_id,
             expected_revision,
             &disposition,
         );
-        self.runtime
-            .block_on(handle.call_rpc(methods::OPTIMIZATION_PROPOSALS_TRIAGE, payload))?;
-        Ok(())
+        let bound = self.bind(&environment_id, (methods::OPTIMIZATION_PROPOSALS_TRIAGE, payload))?;
+        Ok(Arc::new(PreparedThreadAction(bound)))
     }
 
-    pub fn get_webcodex_overview(&self) -> Result<FfiWebCodexOverview, CoreError> {
-        let handle = self.active_handle()?;
+    pub fn prepare_webcodex_read(
+        &self,
+        environment_id: String,
+    ) -> Result<Arc<PreparedWebcodexRead>, CoreError> {
+        Ok(Arc::new(PreparedWebcodexRead(self.bind(&environment_id, ())?)))
+    }
+
+    pub fn get_webcodex_overview(
+        &self,
+        read: Arc<PreparedWebcodexRead>,
+    ) -> Result<FfiWebCodexOverview, CoreError> {
+        let (handle, ()) = self.claim(&read.0)?;
         let status = self
             .runtime
             .block_on(handle.call_rpc(methods::REMOTE_WORKSPACE_GET_STATUS, serde_json::json!({})))?;
@@ -1190,16 +1227,43 @@ impl T3ClientCore {
             .ok_or(CoreError::NotConnected)
     }
 
-    fn dispatch_simple_thread_cmd(
-        &self,
-        cmd_type: &str,
-        thread_id: &str,
-    ) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
-        let payload = thread_simple_command(cmd_type, thread_id);
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        Ok(())
+    fn bind<T>(&self, environment_id: &str, payload: T) -> Result<BoundOperation<T>, CoreError> {
+        let guard = self.session.lock().map_err(lock_err)?;
+        let session = guard
+            .as_ref()
+            .filter(|s| s.environment_id == environment_id)
+            .ok_or(CoreError::NotConnected)?;
+        Ok(SessionTicket {
+            origin: Arc::clone(&session.instance),
+            payload: Mutex::new(Some((session.handle.clone(), payload))),
+        })
     }
+
+    fn claim<T>(&self, operation: &BoundOperation<T>) -> Result<(SupervisorHandle, T), CoreError> {
+        let current = self.session.lock().map_err(lock_err)?;
+        operation.take(current.as_ref().map(|s| &s.instance))
+    }
+
+    fn prepare_thread_action(
+        &self,
+        environment_id: &str,
+        payload: Value,
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
+        let bound = self.bind(environment_id, (methods::DISPATCH_COMMAND, payload))?;
+        Ok(Arc::new(PreparedThreadAction(bound)))
+    }
+
+    fn execute_write(&self, operation: &BoundOperation<RpcWrite>) -> Result<Value, CoreError> {
+        let (handle, (method, payload)) = self.claim(operation)?;
+        self.runtime.block_on(async {
+            if !matches!(handle.connection_state().await, ConnectionState::Live { .. }) {
+                return Err(CoreError::NotConnected);
+            }
+            Ok(handle.call_rpc(method, payload).await?)
+        })
+    }
+
+
 }
 
 fn build_cf_access(
@@ -1235,6 +1299,9 @@ fn now_millis() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod scope_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1305,6 +1372,50 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, CoreError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn disconnect_releases_the_session_before_a_busy_callback_finishes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct Paused(Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>);
+        impl ClientObserver for Paused {
+            fn on_connection_changed(&self, _: FfiConnectionState) {
+                if let Some((entered, resume)) = self.0.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
+            }
+            fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
+            fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
+            fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
+            fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+        }
+
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let (entered, callback) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        core.connect(
+            "local".into(), "invalid URL".into(), "unused".into(),
+            None, None, None, None, Box::new(Paused(Mutex::new(Some((entered, wait))))),
+        ).unwrap();
+        callback.recv().unwrap();
+        let signal = core.active_handle().unwrap().shutdown_signal();
+        let (done, returned) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                core.disconnect();
+                done.send(()).unwrap();
+            });
+            // A failure ceiling only. Success is signalled before the observer is released.
+            let detached = returned.recv_timeout(Duration::from_secs(5));
+            resume.send(()).unwrap();
+            detached.expect("disconnect waited for the observer");
+        });
+        assert!(*signal.borrow());
+        assert!(matches!(core.active_handle(), Err(CoreError::NotConnected)));
     }
 
     #[test]

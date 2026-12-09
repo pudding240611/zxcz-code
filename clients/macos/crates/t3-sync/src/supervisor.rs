@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken, DpopSigner, P256DpopSigner};
-use t3_proto::{ConnectConfig, ProtoError, RpcConnection, RpcStream};
+use t3_proto::{ConnectConfig, DEFAULT_RPC_TIMEOUT, ProtoError, RpcConnection, RpcStream};
 use t3_wire::methods;
 use t3_wire::{
     ServerConfigStreamEvent, ShellSnapshot, ShellStreamItem, SubscribeServerConfigInput,
@@ -12,6 +12,7 @@ use t3_wire::{
 };
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::config::{
     HostResourceTelemetryView, ProviderCatalogEntry, QuotaAccountView, ServerConfigStore,
@@ -104,6 +105,7 @@ enum ControlMsg {
         thread_id: String,
     },
     CallRpc {
+        deadline: Instant,
         method: String,
         payload: Value,
         reply: oneshot::Sender<Result<Value, SyncError>>,
@@ -165,16 +167,26 @@ impl SupervisorHandle {
     }
 
     pub async fn call_rpc(&self, method: &str, payload: Value) -> Result<Value, SyncError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ControlMsg::CallRpc {
-                method: method.to_string(),
-                payload,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| SyncError::Shutdown)?;
-        reply_rx.await.map_err(|_| SyncError::Shutdown)?
+        let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+        let mut shutdown = self.shutdown_signal();
+        let response = async {
+            let (reply, received) = oneshot::channel();
+            self.tx
+                .send(ControlMsg::CallRpc {
+                    deadline,
+                    method: method.to_string(),
+                    payload,
+                    reply,
+                })
+                .await
+                .map_err(|_| SyncError::Shutdown)?;
+            received.await.map_err(|_| SyncError::Shutdown)?
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|done| *done) => Err(SyncError::Shutdown),
+            res = tokio::time::timeout_at(deadline, response) => res.map_err(|_| ProtoError::RpcTimeout)?,
+        }
     }
 
     pub async fn reconnect_now(&self) -> Result<(), SyncError> {
@@ -184,9 +196,23 @@ impl SupervisorHandle {
             .map_err(|_| SyncError::Shutdown)
     }
 
-    pub async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-        let _ = self.tx.send(ControlMsg::Shutdown).await;
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+}
+
+async fn next_control(
+    control: &mut mpsc::Receiver<ControlMsg>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<ControlMsg> {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|done| *done) => Some(ControlMsg::Shutdown),
+        msg = control.recv() => msg,
     }
 }
 
@@ -458,6 +484,7 @@ async fn run_supervisor(
                 let outcome = run_connected_session(
                     &conn,
                     &mut ctrl_rx,
+                    &mut shutdown_rx,
                     &ev_tx,
                     &shell,
                     &active_thread,
@@ -496,7 +523,7 @@ async fn run_supervisor(
             Err(SyncError::Auth(AuthError::CfAccessBlocked { status }))
             | Err(SyncError::Proto(ProtoError::CfAccessBlocked { status })) => {
                 set_conn_state(&state, &ev_tx, ConnectionState::CfAccessBlocked { status }).await;
-                if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &active_thread, &ev_tx).await {
+                if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &mut shutdown_rx, &active_thread, &ev_tx).await {
                     break 'outer;
                 }
             }
@@ -507,7 +534,7 @@ async fn run_supervisor(
                     ConnectionState::AuthRequired { reason: detail },
                 )
                 .await;
-                if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &active_thread, &ev_tx).await {
+                if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &mut shutdown_rx, &active_thread, &ev_tx).await {
                     break 'outer;
                 }
             }
@@ -531,7 +558,7 @@ async fn run_supervisor(
                 loop {
                     tokio::select! {
                         _ = &mut sleep => break,
-                        msg = ctrl_rx.recv() => {
+                        msg = next_control(&mut ctrl_rx, &mut shutdown_rx) => {
                             match msg {
                                 Some(ControlMsg::Shutdown) | None => {
                                     set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
@@ -561,10 +588,11 @@ async fn run_supervisor(
 
 async fn wait_for_manual_retry_or_shutdown(
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
+    shutdown_rx: &mut watch::Receiver<bool>,
     active_thread: &Arc<RwLock<Option<ThreadStore>>>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
 ) -> bool {
-    while let Some(msg) = ctrl_rx.recv().await {
+    while let Some(msg) = next_control(ctrl_rx, shutdown_rx).await {
         match msg {
             ControlMsg::Shutdown => return true,
             ControlMsg::ReconnectNow => return false,
@@ -675,6 +703,7 @@ async fn subscribe_thread_stream(
 async fn run_connected_session(
     conn: &RpcConnection,
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
+    shutdown_rx: &mut watch::Receiver<bool>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
     shell: &Arc<RwLock<ShellStore>>,
     active_thread: &Arc<RwLock<Option<ThreadStore>>>,
@@ -872,7 +901,7 @@ async fn run_connected_session(
                 }
             }
 
-            ctrl = ctrl_rx.recv() => {
+            ctrl = next_control(ctrl_rx, shutdown_rx) => {
                 match ctrl {
                     Some(ControlMsg::Shutdown) | None => {
                         if shell_needs_persist {
@@ -899,10 +928,7 @@ async fn run_connected_session(
                                 }).await;
                             }
                         }
-                        shell_stream.interrupt().await;
-                        if let Some((_, mut ts)) = thread_stream.take() {
-                            ts.interrupt().await;
-                        }
+                        // Dropping the streams interrupts without waiting for space in the old socket.
                         return SessionEnd::Shutdown;
                     }
                     Some(ControlMsg::ReconnectNow) => {
@@ -945,18 +971,31 @@ async fn run_connected_session(
                             *guard = None;
                         }
                     }
-                    Some(ControlMsg::CallRpc { method, payload, reply }) => {
-                        let res = conn
-                            .call_raw(&method, payload)
-                            .await
-                            .map_err(SyncError::Proto)
-                            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).map_err(SyncError::Json));
-                        let _ = reply.send(res);
+                    Some(ControlMsg::CallRpc { deadline, method, payload, reply }) => {
+                        complete_rpc(shutdown_rx, reply, async {
+                            let raw = conn.call_raw_until(&method, payload, deadline).await?;
+                            Ok(serde_json::from_str(raw.get())?)
+                        }).await;
                     }
                 }
             }
         }
     }
+}
+
+async fn complete_rpc(
+    shutdown: &mut watch::Receiver<bool>,
+    mut reply: oneshot::Sender<Result<Value, SyncError>>,
+    work: impl Future<Output = Result<Value, SyncError>>,
+) {
+    // Keep mutations in order, but never wait on a cancelled caller or an old session.
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|done| *done) => Err(SyncError::Shutdown),
+        _ = reply.closed() => return,
+        result = work => result,
+    };
+    let _ = reply.send(result);
 }
 
 fn build_cached_seed(store: &ThreadStore) -> Option<CachedThreadSeed> {
@@ -967,4 +1006,62 @@ fn build_cached_seed(store: &ThreadStore) -> Option<CachedThreadSeed> {
         history_cursor: store.history_cursor().map(ToString::to_string),
         latest_local_turn_ordinal: store.latest_local_turn_ordinal(),
     })
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_preempts_inflight_work_and_a_full_control_queue() {
+        let (tx, mut control) = mpsc::channel(1);
+        let (shutdown_tx, mut signal) = watch::channel(false);
+        let handle = SupervisorHandle {
+            tx,
+            shutdown_tx,
+            state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
+            shell: Arc::new(RwLock::new(ShellStore::new())),
+            active_thread: Default::default(),
+        };
+        let submit = handle.clone();
+        let original = tokio::spawn(async move { submit.call_rpc("test.first", Value::Null).await });
+        let Some(ControlMsg::CallRpc { reply, .. }) = control.recv().await else {
+            panic!("expected a queued call");
+        };
+        let (entered, started) = oneshot::channel();
+        let outstanding = tokio::spawn(async move {
+            complete_rpc(&mut signal, reply, async {
+                entered.send(()).unwrap();
+                std::future::pending().await
+            })
+            .await;
+        });
+        started.await.unwrap();
+        let (reply, queued) = oneshot::channel();
+        handle.tx.try_send(ControlMsg::CallRpc {
+            deadline: Instant::now() + DEFAULT_RPC_TIMEOUT,
+            method: "test.queued".into(),
+            payload: Value::Null,
+            reply,
+        }).unwrap();
+
+        handle.request_shutdown();
+        outstanding.await.unwrap();
+        assert!(matches!(original.await.unwrap(), Err(SyncError::Shutdown)));
+        assert!(matches!(
+            next_control(&mut control, &mut handle.shutdown_signal()).await,
+            Some(ControlMsg::Shutdown)
+        ));
+        drop(control);
+        assert!(queued.await.is_err());
+        assert!(matches!(handle.call_rpc("test.after", Value::Null).await, Err(SyncError::Shutdown)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_caller_does_not_start_queued_work() {
+        let (_keep, mut shutdown) = watch::channel(false);
+        let (reply, received) = oneshot::channel();
+        drop(received);
+        complete_rpc(&mut shutdown, reply, async { panic!("cancelled work started") }).await;
+    }
 }
