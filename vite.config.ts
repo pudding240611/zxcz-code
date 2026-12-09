@@ -119,9 +119,8 @@ export default defineConfig({
             cache: false,
           },
       "typecheck:all": {
-        // No lock wrapper: vp can only detect `-r` reaching the root's own `typecheck` script when it
-        // plans the command itself. Behind a wrapper the recursion runs for real instead of failing fast.
-        command: `vp run -r --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
+        // The root's typecheck delegates here; run all workspace typechecks except that alias.
+        command: `vp run --filter '!@t3tools/monorepo' --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
         cache: false,
       },
     },
