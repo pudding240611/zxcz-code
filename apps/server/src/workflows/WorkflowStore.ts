@@ -180,6 +180,16 @@ const subjectTitle = (title: string) =>
     0,
     splitsSurrogatePair(title, SUBJECT_TITLE_KEPT) ? SUBJECT_TITLE_KEPT - 1 : SUBJECT_TITLE_KEPT,
   );
+const keptSubject = (
+  subject: ReferenceInput,
+  known?: { readonly title: string; readonly url: string | null },
+): WorkflowRunSubject => ({
+  kind: subject.kind,
+  key: subject.key,
+  address: subject.address,
+  title: subjectTitle(subject.title || (known?.title ?? "")),
+  url: subject.url ?? known?.url ?? null,
+});
 const idsKeptUntil = Effect.map(DateTime.now, (at) =>
   DateTime.formatIso(DateTime.addDuration(at, SIGNAL_IDS_KEPT)),
 );
@@ -212,7 +222,8 @@ export class WorkflowStore extends Context.Service<
       readonly idempotencyKey: string;
       readonly input: Schema.Json;
       readonly parent?: RunParent | undefined;
-    }) => Effect.Effect<void>;
+      readonly subject?: ReferenceInput | undefined;
+    }) => Effect.Effect<boolean>;
     readonly runStatus: (
       runId: string,
       status: "running" | "waiting",
@@ -798,23 +809,27 @@ export const make = Effect.gen(function* () {
     changes,
     runStarted: Effect.fn("WorkflowStore.runStarted")(function* (run) {
       const at = yield* now;
+      const subject = run.subject === undefined ? null : keptSubject(run.subject);
       // A start under a key that already has its run changes nothing, and tells nobody.
       const inserted = yield* sql`
           INSERT INTO workflow_runs (
             run_id, workflow, version, engine_tag, idempotency_key, title, status, input_json,
-            parent_run_id, parent_wait, started_at, updated_at
+            parent_run_id, parent_wait, subject_kind, subject_key, subject_url, subject_json,
+            started_at, updated_at
           ) VALUES (
             ${run.runId}, ${run.workflow}, ${run.version}, ${run.engineTag},
             ${run.idempotencyKey}, ${`${run.workflow} ${run.idempotencyKey}`}, 'running',
             ${jsonText(run.input)}, ${run.parent?.runId ?? null}, ${run.parent?.wait ?? null},
-            ${at}, ${at}
+            ${subject?.kind ?? null}, ${subject?.key ?? null}, ${subject?.url ?? null},
+            ${subject === null ? null : jsonText(subject)}, ${at}, ${at}
           )
           ON CONFLICT DO NOTHING
           RETURNING run_id
         `.pipe(Effect.orDie);
-      if (inserted.length === 0) return;
+      if (inserted.length === 0) return false;
       yield* PubSub.publish(changes, run.runId);
       yield* tell(run.runId, run.runId, at, { type: "workflow.run_started" });
+      return true;
     }),
     runStatus: Effect.fn("WorkflowStore.runStatus")(function* (runId, status, detail) {
       const at = yield* now;
@@ -1044,13 +1059,7 @@ export const make = Effect.gen(function* () {
         SELECT title, url FROM workflow_run_references
         WHERE run_id = ${runId} AND kind = ${subject.kind} AND key = ${subject.key}
       `.pipe(Effect.orDie))[0];
-      const kept = {
-        kind: subject.kind,
-        key: subject.key,
-        address: subject.address,
-        title: subjectTitle(subject.title === "" ? (known?.title ?? "") : subject.title),
-        url: subject.url ?? known?.url ?? null,
-      } satisfies WorkflowRunSubject;
+      const kept = keptSubject(subject, known);
       yield* write(
         runId,
         sql`

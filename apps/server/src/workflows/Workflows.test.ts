@@ -2549,8 +2549,8 @@ it.effect("a wait past its timeout wakes with nothing, and a workflow may stop o
 
 it.effect("a cancelled run ends, and two steps with one name pause their run", () =>
   Effect.gen(function* () {
-    // The start of `v3` is cut off once its row is written, before the engine has it.
-    const cutOff = new Set(["v3"]);
+    // Cut off each start once its row is written, before the engine has it.
+    const cutOff = new Set(["v3", "v4"]);
     const store = Layer.effect(
       WorkflowStore.WorkflowStore,
       Effect.map(WorkflowStore.make, (real) =>
@@ -2627,14 +2627,74 @@ it.effect("a cancelled run ends, and two steps with one name pause their run", (
           yield* workflows.start("versioned", {}, { idempotencyKey: "v1" }),
           older,
         );
-        // A start cut off between its row and the engine is executed by the next start.
-        const cut = yield* Effect.exit(
-          workflows.start("versioned", {}, { idempotencyKey: "v3", version: 1 }),
-        );
-        assert.isTrue(Exit.isFailure(cut));
-        const again = yield* workflows.start("versioned", {}, { idempotencyKey: "v3" });
-        assert.equal((yield* workflows.waitFor(again.runId, status("completed"))).result, 1);
+        // A same- or cross-version retry delivers the recorded start, not the new input.
+        for (const [idempotencyKey, retry] of [
+          ["v3", {}],
+          ["v4", { version: 1 }],
+        ] as const) {
+          const cut = yield* Effect.exit(
+            workflows.start("versioned", {}, { idempotencyKey, version: 1 }),
+          );
+          assert.isTrue(Exit.isFailure(cut));
+          const again = yield* workflows.start("versioned", null, { idempotencyKey, ...retry });
+          assert.equal((yield* workflows.waitFor(again.runId, status("completed"))).result, 1);
+        }
       }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("concurrent starts under one key use the recorded input and subject", () =>
+  Effect.gen(function* () {
+    const retryReady = yield* Deferred.make<void>();
+    const recorded = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const store = Layer.effect(
+      WorkflowStore.WorkflowStore,
+      Effect.map(WorkflowStore.make, (real) =>
+        WorkflowStore.WorkflowStore.of({
+          ...real,
+          runStarted: (run) =>
+            Effect.gen(function* () {
+              if (run.input === "retry") {
+                yield* Deferred.succeed(retryReady, undefined);
+                yield* Deferred.await(recorded);
+              }
+              const result = yield* real.runStarted(run);
+              if (run.input === "original" && (yield* Deferred.succeed(recorded, undefined))) {
+                yield* Deferred.await(release);
+              }
+              return result;
+            }),
+        }),
+      ),
+    );
+    const { boot } = yield* harness(store);
+    const definition = workflow(
+      "echo",
+      { version: 1, payload: Schema.String, returns: Schema.String },
+      Effect.succeed,
+    );
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const start = (input: string) =>
+          workflows.start("echo", input, {
+            idempotencyKey: "one",
+            subject: { kind: "thread", key: input, address: { threadId: input }, title: input },
+          });
+        const retry = yield* Effect.forkChild(start("retry"));
+        // Both callers see a free key; the first row is durable before the retry dispatches.
+        yield* Deferred.await(retryReady);
+        const first = yield* Effect.forkChild(start("original"));
+        const { runId } = yield* Fiber.join(retry);
+        const subject = (yield* workflows.get(runId)).run.subject?.key;
+        yield* Deferred.succeed(release, undefined);
+        assert.equal((yield* Fiber.join(first)).runId, runId);
+        const run = yield* workflows.waitFor(runId, status("completed"));
+        assert.deepStrictEqual([run.result, subject], ["original", "original"]);
+      }),
+      [definition],
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
@@ -2649,8 +2709,9 @@ it.effect("a restart dispatches a recorded start once, under its original workfl
           ...real,
           runStarted: (run) =>
             Effect.gen(function* () {
-              yield* real.runStarted(run);
+              const inserted = yield* real.runStarted(run);
               if (yield* Deferred.succeed(written, run.runId)) return yield* Effect.die("cut off");
+              return inserted;
             }),
         }),
       ),
