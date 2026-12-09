@@ -25,6 +25,13 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+# Match Package.swift: otherwise bundled C and assembly default to the build machine's SDK version.
+case "${MACOSX_DEPLOYMENT_TARGET:-15.0}" in
+  15|15.0|15.0.0) ;;
+  *) echo "Warning: overriding MACOSX_DEPLOYMENT_TARGET to 15.0 to match the native app's minimum." >&2 ;;
+esac
+export MACOSX_DEPLOYMENT_TARGET=15.0
+
 echo "==> 1. Building Rust staticlib + cdylib (release)"
 cd "$MACOS_ROOT"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$MACOS_ROOT/target}"
@@ -84,7 +91,7 @@ cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key>
   <string>${APP_BUILD}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>15.0</string>
+  <string>${MACOSX_DEPLOYMENT_TARGET}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

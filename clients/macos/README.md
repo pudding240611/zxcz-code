@@ -11,6 +11,8 @@ On Apple Silicon with macOS 15 or later, install Xcode Command Line Tools and st
 open dist/zxczCode.app
 ```
 
+The build targets macOS 15.0 even when your shell sets a different `MACOSX_DEPLOYMENT_TARGET`.
+
 To compile and link without packaging or signing, pass `--build-only`. Generated Swift bindings, Rust libraries, and application bundles are build outputs and are not checked in. The client does not automatically download or install updates. The bundle ID, cache, and Keychain service are shared with earlier native builds: for an isolated device test, use a separate macOS account and a disposable server rather than replacing your installed app.
 
 ## Verify
