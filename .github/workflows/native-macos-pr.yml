@@ -52,6 +52,14 @@ jobs:
             Tests/ThreadDiffState/main.swift -o "$RUNNER_TEMP/thread-diff-check"
           "$RUNNER_TEMP/thread-diff-check"
 
+      - name: Test AppKit command palette keyboard handling
+        working-directory: clients/macos/apple
+        run: |
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/PaletteNavigation.swift \
+            Sources/ZxczMac/Panels/PaletteSearchField.swift Tests/PaletteNavigation/main.swift \
+            -o "$RUNNER_TEMP/palette-check"
+          "$RUNNER_TEMP/palette-check"
+
       - name: Build and verify the native SwiftUI executable
         run: |
           ./scripts/build-macos-app.sh --build-only
@@ -63,3 +71,56 @@ jobs:
             echo 'Expected the Rust core to be linked statically.' >&2
             exit 1
           fi
+
+      # The migration PR has no native client on its base; compare the last pre-navigation revision.
+      - name: Capture synthetic palette before and after
+        id: palette_evidence
+        if: >-
+          github.repository == 'pudding240611/zxcz-code' && github.event.pull_request.number == 6 &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'dot/native-macos-client'
+        continue-on-error: true
+        timeout-minutes: 7
+        working-directory: .
+        env:
+          BEFORE: ed4ae4933d2835764992ee6d7874b29c51d3dc5d
+          AFTER: ${{ github.event.pull_request.head.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/palette-checkouts.XXXXXX")
+          for phase in before after; do
+            if [[ $phase == before ]]; then sha=$BEFORE; else sha=$AFTER; fi
+            dir="$work/$phase"
+            git init --quiet "$dir"
+            git -C "$dir" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+            git -C "$dir" sparse-checkout set --cone clients/macos/apple clients/macos/scripts
+            git -C "$dir" fetch --quiet --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$sha"
+            git -C "$dir" -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          done
+          capture="$work/after/clients/macos/scripts/capture-palette.py"
+          python3 "$capture" before "$work/before"
+          python3 "$capture" after "$work/after"
+          for png in "before-${BEFORE:0:12}" "after-${AFTER:0:12}"; do
+            file="$RUNNER_TEMP/palette-evidence/$png.png"
+            [[ -s "$file" && ! -L "$file" ]]
+          done
+          printf 'before=%s\nafter=%s\n' "${BEFORE:0:12}" "${AFTER:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload only the two verified component PNGs
+        if: steps.palette_evidence.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-palette-${{ steps.palette_evidence.outputs.after }}
+          path: |
+            ${{ runner.temp }}/palette-evidence/before-${{ steps.palette_evidence.outputs.before }}.png
+            ${{ runner.temp }}/palette-evidence/after-${{ steps.palette_evidence.outputs.after }}.png
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Report missing visual evidence
+        if: ${{ !cancelled() && steps.palette_evidence.outcome == 'failure' }}
+        working-directory: .
+        run: |
+          echo '::warning::Palette snapshots unavailable. No images uploaded; check the capture diagnostics for WindowServer, Vision OCR, or rendering failures.'
+          echo 'Palette visual evidence unavailable. The AppKit test is not a substitute for the missing before/after screenshots or a motion clip.' >> "$GITHUB_STEP_SUMMARY"

@@ -4,57 +4,59 @@ struct CommandPaletteView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
-    @State private var query: String = ""
+    @State private var query = ""
+    @State private var navigation = PaletteNavigation()
 
-    private struct ActionItem: Identifiable {
-        let id: String
+    private struct ResultItem: Identifiable {
+        let id: PaletteResultID
         let title: String
         let subtitle: String
         let icon: String
+        var isLive = false
         let run: () -> Void
     }
 
-    private var actions: [ActionItem] {
-        var list: [ActionItem] = [
-            ActionItem(id: "new-thread", title: "New Thread", subtitle: "⌘N", icon: "plus.bubble") {
+    private var actions: [ResultItem] {
+        var list: [ResultItem] = [
+            ResultItem(id: .command("new-thread"), title: "New Thread", subtitle: "⌘N", icon: "plus.bubble") {
                 dismiss()
                 store.showNewThreadSheet = true
             },
-            ActionItem(id: "diff", title: "Inspect Thread Diff", subtitle: "⌘D", icon: "doc.text.magnifyingglass") {
+            ResultItem(id: .command("diff", threadID: store.selectedThreadId), title: "Inspect Thread Diff", subtitle: "⌘D", icon: "doc.text.magnifyingglass") {
                 dismiss()
                 store.showDiffInspector = true
             },
-            ActionItem(id: "quota", title: "Open Quota & Host Telemetry", subtitle: "⌘⇧D", icon: "gauge.with.dots.needle.50percent") {
+            ResultItem(id: .command("quota"), title: "Open Quota & Host Telemetry", subtitle: "⌘⇧D", icon: "gauge.with.dots.needle.50percent") {
                 dismiss()
                 store.openControlCenter(.quota)
             },
-            ActionItem(id: "dispatch", title: "Open Dispatch Proposals", subtitle: "Triage", icon: "tray.full") {
+            ResultItem(id: .command("dispatch"), title: "Open Dispatch Proposals", subtitle: "Triage", icon: "tray.full") {
                 dismiss()
                 store.openControlCenter(.dispatch)
             },
-            ActionItem(id: "webcodex", title: "Open WebCodex Hub & Mac Runners", subtitle: "Remote Workspace", icon: "laptopcomputer.and.iphone") {
+            ResultItem(id: .command("webcodex"), title: "Open WebCodex Hub & Mac Runners", subtitle: "Remote Workspace", icon: "laptopcomputer.and.iphone") {
                 dismiss()
                 store.openControlCenter(.webcodex)
             },
-            ActionItem(id: "browser", title: "Open Current Thread in Browser", subtitle: "⌘⇧O", icon: "safari") {
+            ResultItem(id: .command("browser", threadID: store.selectedThreadId), title: "Open Current Thread in Browser", subtitle: "⌘⇧O", icon: "safari") {
                 dismiss()
                 store.openSelectedThreadInBrowser()
             },
-            ActionItem(id: "reconnect", title: "Reconnect Server Now", subtitle: "⌘R", icon: "arrow.clockwise") {
+            ResultItem(id: .command("reconnect"), title: "Reconnect Server Now", subtitle: "⌘R", icon: "arrow.clockwise") {
                 dismiss()
                 store.reconnectNow()
             },
-            ActionItem(id: "updates", title: "View Releases…", subtitle: "GitHub", icon: "arrow.down.app") {
+            ResultItem(id: .command("updates"), title: "View Releases…", subtitle: "GitHub", icon: "arrow.down.app") {
                 dismiss()
                 store.openReleases()
             },
         ]
 
-        if let thread = store.activeThread {
+        if let thread = store.activeThread, thread.threadId == store.selectedThreadId {
             let nextMode = thread.interactionMode == "plan" ? "default" : "plan"
             list.insert(
-                ActionItem(
-                    id: "toggle-plan",
+                ResultItem(
+                    id: .command("mode:\(nextMode)", threadID: thread.threadId),
                     title: nextMode == "plan" ? "Switch to Plan Mode" : "Switch to Default Mode",
                     subtitle: thread.title,
                     icon: "list.bullet.clipboard"
@@ -71,83 +73,85 @@ struct CommandPaletteView: View {
         return list.filter { $0.title.lowercased().contains(q) || $0.subtitle.lowercased().contains(q) }
     }
 
-    private var matchingThreads: [FfiThreadRow] {
+    private var matchingThreads: [ResultItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = store.sidebar.threads.filter { !$0.archived }
-        if q.isEmpty { return Array(base.prefix(8)) }
-        return Array(base.filter {
-            $0.title.lowercased().contains(q) || ($0.branch?.lowercased().contains(q) ?? false)
-        }.prefix(12))
+        let matches = store.sidebar.threads.lazy.filter { thread in
+            !thread.archived && (q.isEmpty || thread.title.lowercased().contains(q)
+                || (thread.branch?.lowercased().contains(q) ?? false))
+        }
+        return Array(matches.prefix(q.isEmpty ? 8 : 12)).map { thread in
+            ResultItem(id: .thread(thread.id), title: thread.title, subtitle: thread.branch ?? "",
+                       icon: thread.isLiveRun ? "bolt.fill" : "bubble.left", isLive: thread.isLiveRun) {
+                dismiss()
+                store.selectThread(thread.id)
+            }
+        }
+    }
+
+    private func activate(_ id: PaletteResultID?) {
+        navigation.take(id, from: actions + matchingThreads, environmentID: store.activeProfile?.environmentId)?.run()
+    }
+
+    @ViewBuilder
+    private func section(_ heading: LocalizedStringKey, _ items: [ResultItem]) -> some View {
+        if !items.isEmpty {
+            Section(heading) {
+                ForEach(items) { item in
+                    Button { activate(item.id) } label: {
+                        HStack {
+                            Image(systemName: item.icon)
+                                .frame(width: 20)
+                                .foregroundStyle(item.isLive ? Color.green : .secondary)
+                            Text(item.title).lineLimit(1)
+                            Spacer()
+                            if !item.subtitle.isEmpty {
+                                Text(item.subtitle).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .tag(item.id)
+                    .id(item.id)
+                }
+            }
+        }
     }
 
     var body: some View {
+        let commands = actions
+        let threads = matchingThreads
+        let results = PaletteResults(query: query, ids: (commands + threads).map(\.id),
+                                     environmentID: store.activeProfile?.environmentId)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Jump to thread or run command...", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.title3)
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                PaletteSearchField(text: $query, move: { down in
+                    navigation.move(down: down, in: (actions + matchingThreads).map(\.id))
+                }, submit: { activate(navigation.selected) }, cancel: { dismiss() })
                 Button("Esc") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
                     .buttonStyle(.plain)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
+                    .accessibilityLabel("Close command palette")
+                    .onExitCommand { dismiss() }
             }
             .padding(14)
-
             Divider()
-
-            List {
-                if !actions.isEmpty {
-                    Section("Commands") {
-                        ForEach(actions) { item in
-                            Button {
-                                item.run()
-                            } label: {
-                                HStack {
-                                    Image(systemName: item.icon)
-                                        .frame(width: 20)
-                                        .foregroundStyle(.secondary)
-                                    Text(item.title)
-                                    Spacer()
-                                    Text(item.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+            ScrollViewReader { reader in
+                List(selection: $navigation.selected) {
+                    section("Commands", commands)
+                    section("Threads", threads)
                 }
-
-                if !matchingThreads.isEmpty {
-                    Section("Threads") {
-                        ForEach(matchingThreads, id: \.id) { thread in
-                            Button {
-                                dismiss()
-                                store.selectThread(thread.id)
-                            } label: {
-                                HStack {
-                                    Image(systemName: thread.isLiveRun ? "bolt.fill" : "bubble.left")
-                                        .frame(width: 20)
-                                        .foregroundStyle(thread.isLiveRun ? .green : .secondary)
-                                    Text(thread.title)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if let branch = thread.branch {
-                                        Text(branch)
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                .listStyle(.inset)
+                .onExitCommand { dismiss() }
+                .onChange(of: results, initial: true) { old, new in
+                    navigation.reconcile(from: old, to: new)
+                }
+                .onChange(of: navigation.selected) { _, id in
+                    if let id { reader.scrollTo(id) }
                 }
             }
-            .listStyle(.inset)
         }
         .frame(width: 560, height: 420)
     }

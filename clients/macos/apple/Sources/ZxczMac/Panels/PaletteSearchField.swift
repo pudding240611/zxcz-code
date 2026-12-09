@@ -1,0 +1,89 @@
+import AppKit
+import SwiftUI
+
+struct PaletteSearchField: NSViewRepresentable {
+    @Binding var text: String
+    var move: (Bool) -> Void
+    var submit: () -> Void
+    var cancel: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = FocusedField()
+        field.isBezeled = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.font = .preferredFont(forTextStyle: .title3, options: [:])
+        field.placeholderString = "Jump to thread or run command..."
+        field.setAccessibilityLabel("Search commands and threads")
+        field.setAccessibilityHelp("Use the Up and Down arrows to choose a result, then press Return.")
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        let editor = field.currentEditor() as? NSTextView
+        if editor?.hasMarkedText() != true, (editor?.string ?? field.stringValue) != text {
+            field.stringValue = text
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: PaletteSearchField
+        private var wasComposing = false
+        private var compositionKeyTime: TimeInterval?
+        init(_ parent: PaletteSearchField) { self.parent = parent }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            let editor = field.currentEditor() as? NSTextView
+            updateQuery(editor?.string ?? field.stringValue, marked: editor?.hasMarkedText() == true,
+                        event: NSApp?.currentEvent)
+        }
+
+        func updateQuery(_ value: String, marked: Bool, event: NSEvent?) {
+            if marked {
+                wasComposing = true
+                return
+            }
+            if wasComposing {
+                compositionKeyTime = event?.type == .keyDown ? event?.timestamp : nil
+                wasComposing = false
+            }
+            parent.text = value
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            handle(selector, in: textView, event: NSApp?.currentEvent)
+        }
+
+        func handle(_ selector: Selector, in textView: NSTextView, event key: NSEvent?) -> Bool {
+            // Preserve the field editor's composition, selection and modified editing commands.
+            guard !textView.hasMarkedText() else { return false }
+            if let key, key.type == .keyDown {
+                if key.timestamp == compositionKeyTime { return false }
+                if !key.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return false }
+            }
+            switch selector {
+            case #selector(NSStandardKeyBindingResponding.moveUp(_:)): parent.move(false)
+            case #selector(NSStandardKeyBindingResponding.moveDown(_:)): parent.move(true)
+            case #selector(NSStandardKeyBindingResponding.insertNewline(_:)):
+                if key?.type != .keyDown || key?.isARepeat != true { parent.submit() }
+            case #selector(NSResponder.cancelOperation(_:)): parent.cancel()
+            default: return false
+            }
+            return true
+        }
+    }
+
+    private final class FocusedField: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.makeFirstResponder(self)
+        }
+    }
+}
