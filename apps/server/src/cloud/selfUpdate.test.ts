@@ -202,7 +202,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 
 it.layer(NodeServices.layer)("server self update", (it) => {
   it.effect.each([
-    [undefined, "https://github.com/pudding240611/t3code/releases/download"],
+    [undefined, "https://github.com/pudding240611/zxcz-code/releases/download"],
     ["https://mirror.example/t3/", "https://mirror.example/t3"],
   ] as const)(
     "checks and installs a fork archive with T3CODE_RELEASE_BASE_URL=%s",

@@ -199,7 +199,7 @@ function namedProjectReadme(name: string): string {
     "",
     `# ${name}`,
     "",
-    "Created in [zxcz Code](https://github.com/pudding240611/t3code).",
+    "Created in [zxcz Code](https://github.com/pudding240611/zxcz-code).",
     "",
   ].join("\n");
 }

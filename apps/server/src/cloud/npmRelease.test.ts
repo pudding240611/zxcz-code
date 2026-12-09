@@ -235,7 +235,7 @@ it.effect("reads the fork's releases by default without invoking any npm registr
     expect(yield* service.get({ spec: "3.0.0" })).toBeNull();
     expect(
       urls.every((url) =>
-        url.startsWith("https://api.github.com/repos/pudding240611/t3code/releases"),
+        url.startsWith("https://api.github.com/repos/pudding240611/zxcz-code/releases"),
       ),
     ).toBe(true);
   }),

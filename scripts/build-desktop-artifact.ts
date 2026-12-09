@@ -2865,7 +2865,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   if (!isDesktopPreviewVersion(version)) {
     const publishConfig = yield* resolveGitHubPublishConfig(
       updateChannel,
-      mockUpdates ? undefined : "pudding240611/t3code",
+      mockUpdates ? undefined : "pudding240611/zxcz-code",
     );
     if (publishConfig) {
       buildConfig.publish = [publishConfig];

@@ -56,14 +56,14 @@ describe("environment maintenance access", () => {
 
 describe("environment release checks", () => {
   const signal = new AbortController().signal;
-  const latestUrl = "https://github.com/pudding240611/t3code/releases/latest";
+  const latestUrl = "https://github.com/pudding240611/zxcz-code/releases/latest";
   const latest = (tag: string) =>
     Object.defineProperty(new Response(null), "url", {
-      value: `https://github.com/pudding240611/t3code/releases/tag/${tag}`,
+      value: `https://github.com/pudding240611/zxcz-code/releases/tag/${tag}`,
     });
   const feed = (...tags: ReadonlyArray<string>) =>
     new Response(
-      `<feed><id>tag:github.com,2008:https://github.com/pudding240611/t3code/releases</id>${tags
+      `<feed><id>tag:github.com,2008:https://github.com/pudding240611/zxcz-code/releases</id>${tags
         .map((tag) => `<entry><id>tag:github.com,2008:Repository/1/${tag}</id></entry>`)
         .join("")}</feed>`,
     );
@@ -74,7 +74,7 @@ describe("environment release checks", () => {
       const fetchRelease = vi.fn(async (url: string) => {
         if (url === latestUrl) return new Response(null, { status: 404 });
         expect(url).toBe(
-          "https://api.github.com/repos/pudding240611/t3code/releases?per_page=100&page=1",
+          "https://api.github.com/repos/pudding240611/zxcz-code/releases?per_page=100&page=1",
         );
         return Response.json([
           { tag_name: "v0.1.14-fork.1", prerelease, draft: true },
@@ -168,7 +168,7 @@ describe("environment release checks", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) =>
-        url === "https://github.com/pudding240611/t3code/releases.atom"
+        url === "https://github.com/pudding240611/zxcz-code/releases.atom"
           ? feed(
               "desktop-preview",
               "v1.0.0-preview.20260924.3",
@@ -194,15 +194,15 @@ describe("environment release checks", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url === "https://github.com/pudding240611/t3code/releases.atom")
+        if (url === "https://github.com/pudding240611/zxcz-code/releases.atom")
           return feed(...nightlies);
         if (
-          url === "https://api.github.com/repos/pudding240611/t3code/releases?per_page=100&page=1"
+          url === "https://api.github.com/repos/pudding240611/zxcz-code/releases?per_page=100&page=1"
         ) {
           return Response.json(Array.from({ length: 100 }, () => ({ tag_name: "v2.0.0" })));
         }
         if (
-          url === "https://api.github.com/repos/pudding240611/t3code/releases?per_page=100&page=2"
+          url === "https://api.github.com/repos/pudding240611/zxcz-code/releases?per_page=100&page=2"
         ) {
           return Response.json([
             { tag_name: "v1.0.0-preview.20260925.1", draft: true },

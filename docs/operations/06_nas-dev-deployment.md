@@ -4,7 +4,7 @@ nas-dev 是 Debian x86-64 主机。以现有服务所属用户登录 `ssh nas-de
 
 ## 发布
 
-在 `build/cli` 合并要发布的提交，由 GitHub Actions 构建。`.github/fork-cli-platform` 选择 `linux-x64` 或 `all`。在 [fork 的 GitHub Releases](https://github.com/pudding240611/t3code/releases) 发布 `v<版本>`，附上 `t3-<版本>-linux-x64.tar.gz` 和 `SHA256SUMS`。将最新的 NAS 版本标为 GitHub **Latest** 正式发布，并确保该版本包含 `linux-x64` 包。`X.Y.Z-fork.N` 和无后缀版本都属于 Stable 渠道，即使前者在 GitHub 上标为 prerelease。
+在 `build/cli` 合并要发布的提交，由 GitHub Actions 构建。`.github/fork-cli-platform` 选择 `linux-x64` 或 `all`。在 [fork 的 GitHub Releases](https://github.com/pudding240611/zxcz-code/releases) 发布 `v<版本>`，附上 `t3-<版本>-linux-x64.tar.gz` 和 `SHA256SUMS`。将最新的 NAS 版本标为 GitHub **Latest** 正式发布，并确保该版本包含 `linux-x64` 包。`X.Y.Z-fork.N` 和无后缀版本都属于 Stable 渠道，即使前者在 GitHub 上标为 prerelease。
 
 旧版 `0.1.13-fork.gaa51d34f` 按 SemVer 高于任何 `0.1.13-fork.N`。首次原生发布从 `0.1.14-fork.N` 开始。`N` 沿用现有工作流的 GitHub Actions `run_number`，例如 `0.1.14-fork.6`。同一个标签只发布一次。
 

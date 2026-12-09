@@ -6,7 +6,7 @@ import { DEVELOPMENT_GUIDE, GITHUB_REPOSITORY_URL } from "../../lib/site";
 export const getStaticPaths = localeStaticPaths;
 const { locale } = Astro.props;
 const t = messagesFor(locale);
-const install = `git clone --branch personal/remote-workspace ${GITHUB_REPOSITORY_URL}.git zxcz-code
+const install = `git clone --branch main ${GITHUB_REPOSITORY_URL}.git zxcz-code
 cd zxcz-code
 vp i
 vp run dev`;

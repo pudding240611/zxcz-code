@@ -37,7 +37,7 @@ describe("environmentReleaseCheckAtom", () => {
       using _fetch = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
       const fetchRelease = vi.fn(async () =>
         Object.defineProperty(new Response(null), "url", {
-          value: "https://github.com/pudding240611/t3code/releases/tag/v0.0.41",
+          value: "https://github.com/pudding240611/zxcz-code/releases/tag/v0.0.41",
         }),
       );
       vi.stubGlobal("fetch", fetchRelease);
@@ -55,7 +55,7 @@ describe("environmentReleaseCheckAtom", () => {
         targetVersion: "0.0.41",
       });
       expect(fetchRelease).toHaveBeenCalledExactlyOnceWith(
-        "https://github.com/pudding240611/t3code/releases/latest",
+        "https://github.com/pudding240611/zxcz-code/releases/latest",
         { signal: expect.any(AbortSignal) },
       );
     }),

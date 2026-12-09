@@ -10,16 +10,16 @@ zxcz Code is a self-hosted workspace for coding agents. Start a task at your des
 
 ## 这个分支加了什么
 
-- **把编译和测试交给另一台机器。** 在项目设置里绑定 WebCodex Runner，支持该连接的 Agent 就能在对话里读写远端检出目录、发起检查并查看结果。内置 Git 和终端仍操作开发机上的本地目录。[配置远程工作区](https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/project-settings.md#webcodex-workspaces)
-- **让不同的 Agent 分工。** 启用 Workflows、配置至少两个 Provider 实例后，可以导入个人开发工作流。用 `review` 让多个 Agent 评审方案；在本地检出目录用 `develop` 实施、运行检查，再由另一个实例验收。绑定 WebCodex 的项目支持 `review`，远端实施和验证在项目对话里完成。[工作流示例](https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/workflows.md#run-multi-agent-development-on-one-machine)
-- **按剩余额度选模型。** 给同一个工作流角色配置多个候选模型和优先顺序。有额度余量时可以先用高推理配置，再按设定顺序尝试其他候选。每次选择的模型和理由都可以在运行记录里查看。[额度选择规则](https://github.com/pudding240611/t3code/blob/personal/remote-workspace/docs/user/workflows.md#choose-an-agent-by-available-quota)
+- **把编译和测试交给另一台机器。** 在项目设置里绑定 WebCodex Runner，支持该连接的 Agent 就能在对话里读写远端检出目录、发起检查并查看结果。内置 Git 和终端仍操作开发机上的本地目录。[配置远程工作区](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/project-settings.md#webcodex-workspaces)
+- **让不同的 Agent 分工。** 启用 Workflows、配置至少两个 Provider 实例后，可以导入个人开发工作流。用 `review` 让多个 Agent 评审方案；在本地检出目录用 `develop` 实施、运行检查，再由另一个实例验收。绑定 WebCodex 的项目支持 `review`，远端实施和验证在项目对话里完成。[工作流示例](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#run-multi-agent-development-on-one-machine)
+- **按剩余额度选模型。** 给同一个工作流角色配置多个候选模型和优先顺序。有额度余量时可以先用高推理配置，再按设定顺序尝试其他候选。每次选择的模型和理由都可以在运行记录里查看。[额度选择规则](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#choose-an-agent-by-available-quota)
 
 ## 从源码运行 · Run from source
 
 在开发机上安装 Git 和 [Vite+](https://viteplus.dev/guide/)，并配置至少一个你要使用的 Agent CLI。以下命令会检出包含上述功能的开发分支。
 
 ```sh
-git clone --branch personal/remote-workspace https://github.com/pudding240611/t3code.git zxcz-code
+git clone --branch main https://github.com/pudding240611/zxcz-code.git zxcz-code
 cd zxcz-code
 vp i
 vp run dev
@@ -31,9 +31,9 @@ For remote access from a phone on the same Tailscale network, use `vp run dev --
 
 ## 构建与反馈
 
-CLI 打包使用专门的 `build/cli` 分支，推送到该分支时默认构建 Linux x64。手动运行 **Build fork CLI** 时，选择 `build/cli`，填写版本，再选择 Linux x64、Linux arm64、macOS arm64 或全部平台。[构建工作流](https://github.com/pudding240611/t3code/actions/workflows/fork-cli.yml)
+CLI 打包使用专门的 `build/cli` 分支，推送到该分支时默认构建 Linux x64。手动运行 **Build fork CLI** 时，选择 `build/cli`，填写版本，再选择 Linux x64、Linux arm64、macOS arm64 或全部平台。[构建工作流](https://github.com/pudding240611/zxcz-code/actions/workflows/fork-cli.yml)
 
-使用这个分支碰到问题，请附上提交号、操作系统和复现步骤，方便定位到对应版本。[提交 Issue](https://github.com/pudding240611/t3code/issues)
+使用这个分支碰到问题，请附上提交号、操作系统和复现步骤，方便定位到对应版本。[提交 Issue](https://github.com/pudding240611/zxcz-code/issues)
 
 ## 许可与署名
 

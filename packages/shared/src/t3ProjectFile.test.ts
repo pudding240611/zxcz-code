@@ -13,7 +13,7 @@ it("preserves the published schema ID and links to the fork reference guide", ()
   const schema = buildT3ProjectFileJsonSchema();
   expect(schema.$id).toBe("https://t3.codes/schema/t3.json");
   expect(schema.description).toContain(
-    "https://github.com/pudding240611/t3code/blob/main/docs/user/t3-json.md",
+    "https://github.com/pudding240611/zxcz-code/blob/main/docs/user/t3-json.md",
   );
 });
 

@@ -12,15 +12,15 @@ t3 radar scan --project <project-id> --fetch --dry-run
 t3 radar scan --project <project-id> --fetch
 ```
 
-Review the proposals in the **Dispatch console** and accept or dismiss each one. Radar needs an `upstream` remote; `vp run fork:upstream-status` adds it if missing and prints divergence plus a dry-run merge conflict list, which is useful for judging how far a given upstream area has drifted.
+Review the proposals in the **Dispatch console** and accept or dismiss each one. Ensure the `upstream` remote points at `https://github.com/pingdotgg/t3code.git` and fetch it with `git fetch --no-tags upstream main` before inspecting or picking commits. Because `zxcz-code` starts from a standalone orphan commit without shared git ancestry with `pingdotgg/t3code`, sync changes by `cherry-pick` or manual port rather than `git merge` or `git merge-base`.
 
 ## Adopt a change
 
-- **Small, self-contained fix**: `git cherry-pick -x <sha>` onto a branch from `personal/remote-workspace`. `-x` records the upstream SHA so radar and future readers can see where it came from.
+- **Small, self-contained fix**: `git cherry-pick -x <sha>` onto a branch from `main`. `-x` records the upstream SHA so radar and future readers can see where it came from.
 - **Fix touching code the fork has rewritten**: reimplement it by hand against the fork's version and cite the upstream SHA in the commit body. Don't force a cherry-pick through large conflicts.
 - **Upstream feature or refactor**: treat it as a reference design, not a patch. Adopt it only when it solves a problem you have.
 
-Run `vp run check:changed` before merging back into `personal/remote-workspace`.
+Run `vp run check:changed` before merging back into `main`.
 
 ## Keeping borrowing cheap
 

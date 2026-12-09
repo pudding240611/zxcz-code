@@ -119,7 +119,7 @@ describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()
           if (failures-- > 0) return response.writeHead(504).end();
           const url = new URL(request.url ?? "/", "http://fixture");
           const body =
-            url.pathname === "/repos/pudding240611/t3code/releases"
+            url.pathname === "/repos/pudding240611/zxcz-code/releases"
               ? {
                   "1": nightlies,
                   "2": [
@@ -186,7 +186,7 @@ it.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()))(
       },
     ];
     const requests: string[] = [];
-    const releaseIndex = "/repos/pudding240611/t3code/releases?per_page=100&page=1";
+    const releaseIndex = "/repos/pudding240611/zxcz-code/releases?per_page=100&page=1";
     const checksumPath = `/v${version}/SHA256SUMS`;
     const archivePath = `/v${version}/${archiveName(version)}`;
     let archive: Buffer | undefined;

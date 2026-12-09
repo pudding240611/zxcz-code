@@ -151,7 +151,7 @@ export const T3ProjectFile = Schema.Struct({
 }).annotate({
   title: "zxcz Code project file",
   description:
-    "Checked-in project configuration for zxcz Code (t3.json at the repository root). See https://github.com/pudding240611/t3code/blob/main/docs/user/t3-json.md for documentation.",
+    "Checked-in project configuration for zxcz Code (t3.json at the repository root). See https://github.com/pudding240611/zxcz-code/blob/main/docs/user/t3-json.md for documentation.",
 });
 export type T3ProjectFile = typeof T3ProjectFile.Type;
 

@@ -30,7 +30,7 @@ permissions:
 
 jobs:
   select-platforms:
-    if: github.ref == 'refs/heads/build/cli'
+    if: github.ref == 'refs/heads/build/cli' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}

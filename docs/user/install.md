@@ -8,7 +8,7 @@ You need at least one installed, authenticated coding agent (provider) before st
 
 ## Command line
 
-Start from the [source checkout](../../README.md) to run the fork on a computer or VPS. For a packaged installation, choose a zxcz Code [release](https://github.com/pudding240611/t3code/releases) that contains a native archive for your platform and `SHA256SUMS`, then run `sh scripts/install.sh` or `./scripts/install.ps1` from this repository. Use `T3CODE_VERSION` to pin that release. The native CLI command is `t3`.
+Start from the [source checkout](../../README.md) to run the fork on a computer or VPS. For a packaged installation, choose a zxcz Code [release](https://github.com/pudding240611/zxcz-code/releases) that contains a native archive for your platform and `SHA256SUMS`, then run `sh scripts/install.sh` or `./scripts/install.ps1` from this repository. Use `T3CODE_VERSION` to pin that release. The native CLI command is `t3`.
 
 | Task                          | Command                                                                 |
 | ----------------------------- | ----------------------------------------------------------------------- |
@@ -27,14 +27,14 @@ If `t3` reports a server is already running, connect with `t3 pair` or pass a se
 There is no standalone `t3` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](../operations/00_development.md#first-checkout)):
 
 ```bash
-git clone https://github.com/pudding240611/t3code
-cd t3code && vp i && vp run build:desktop
+git clone https://github.com/pudding240611/zxcz-code
+cd zxcz-code && vp i && vp run build:desktop
 node apps/server/dist/bin.mjs
 ```
 
 ## Desktop app
 
-Use `vp run dev:desktop` from a [source checkout](../operations/00_development.md#first-checkout), or choose a desktop artifact when offered by [zxcz Code releases](https://github.com/pudding240611/t3code/releases).
+Use `vp run dev:desktop` from a [source checkout](../operations/00_development.md#first-checkout), or choose a desktop artifact when offered by [zxcz Code releases](https://github.com/pudding240611/zxcz-code/releases).
 
 ### The `t3` command
 

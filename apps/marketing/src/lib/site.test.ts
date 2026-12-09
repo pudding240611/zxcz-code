@@ -10,10 +10,10 @@ import {
 
 describe("public fork entry points", () => {
   it("sends visitors to the independent repository and its default branch", () => {
-    expect(GITHUB_REPOSITORY_URL).toBe("https://github.com/pudding240611/t3code");
+    expect(GITHUB_REPOSITORY_URL).toBe("https://github.com/pudding240611/zxcz-code");
     expect(SOURCE_URL).toBe(`${GITHUB_REPOSITORY_URL}/tree/main`);
     for (const guide of [DEVELOPMENT_GUIDE, RUNNER_GUIDE, WORKFLOW_GUIDE]) {
-      expect(guide).toMatch(/^https:\/\/github\.com\/pudding240611\/t3code\/blob\/main\/docs\//);
+      expect(guide).toMatch(/^https:\/\/github\.com\/pudding240611\/zxcz-code\/blob\/main\/docs\//);
     }
   });
 
