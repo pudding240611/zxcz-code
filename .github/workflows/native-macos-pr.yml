@@ -51,6 +51,9 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Diff/ThreadDiffState.swift \
             Tests/ThreadDiffState/main.swift -o "$RUNNER_TEMP/thread-diff-check"
           "$RUNNER_TEMP/thread-diff-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Diff/DiffHunkNavigation.swift \
+            Tests/DiffHunkNavigation/main.swift -o "$RUNNER_TEMP/diff-hunk-check"
+          "$RUNNER_TEMP/diff-hunk-check"
 
       - name: Test AppKit command palette keyboard handling
         working-directory: clients/macos/apple
@@ -160,3 +163,63 @@ jobs:
         run: |
           echo '::warning::Palette snapshots unavailable. No images uploaded; check the capture diagnostics for WindowServer, Vision OCR, or rendering failures.'
           echo 'Palette visual evidence unavailable. The AppKit test is not a substitute for the missing before/after screenshots or a motion clip.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Capture synthetic Diff navigation before and after
+        id: diff_evidence
+        if: >-
+          github.repository == 'pudding240611/zxcz-code' && github.event.pull_request.number == 6 &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'dot/native-macos-client'
+        continue-on-error: true
+        timeout-minutes: 7
+        working-directory: .
+        env:
+          BEFORE: 4a8ea1f2f9b0e5c0c0bbbeb38fb62652cb782f8f
+          AFTER: ${{ github.event.pull_request.head.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/diff-checkouts.XXXXXX")
+          git fetch --quiet --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$BEFORE" "$AFTER"
+          for phase in before after; do
+            if [[ $phase == before ]]; then sha=$BEFORE; else sha=$AFTER; fi
+            dir="$work/$phase"
+            git -c submodule.recurse=false worktree add --quiet --detach --no-checkout "$dir" "$sha"
+            git -C "$dir" sparse-checkout set --cone clients/macos/apple
+            git -C "$dir" -c submodule.recurse=false checkout --quiet --detach "$sha"
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+            test -z "$(git -C "$dir" status --porcelain)"
+          done
+          capture="$work/after/clients/macos/apple/Tests/DiffInspectorSnapshot/capture.py"
+          python3 "$capture" before "$work/before"
+          python3 "$capture" after "$work/after"
+          out="$RUNNER_TEMP/diff-evidence"
+          [[ -d "$out" && ! -L "$out" ]]
+          for name in "before-${BEFORE:0:12}.png" "after-${AFTER:0:12}.png" "navigation-${AFTER:0:12}.gif"; do
+            path="$out/$name"
+            [[ -f "$path" && -s "$path" && ! -L "$path" ]]
+            test "$(file -b --mime-type "$path")" = "image/${name##*.}"
+            sips -Z 64 -s format png "$path" --out "$work/decoded-$name.png" >/dev/null
+            test -s "$work/decoded-$name.png"
+          done
+          printf 'before=%s\nafter=%s\n' "${BEFORE:0:12}" "${AFTER:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload only the verified Diff PNGs and recorded GIF
+        id: diff_upload
+        if: steps.diff_evidence.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-diff-${{ steps.diff_evidence.outputs.after }}
+          path: |
+            ${{ runner.temp }}/diff-evidence/before-${{ steps.diff_evidence.outputs.before }}.png
+            ${{ runner.temp }}/diff-evidence/after-${{ steps.diff_evidence.outputs.after }}.png
+            ${{ runner.temp }}/diff-evidence/navigation-${{ steps.diff_evidence.outputs.after }}.gif
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Report unavailable Diff evidence
+        if: ${{ !cancelled() && (steps.diff_evidence.outcome == 'failure' || steps.diff_upload.outcome == 'failure') }}
+        working-directory: .
+        run: |
+          echo '::warning::Diff component evidence unavailable. Check WindowServer, OCR, accessibility and artifact upload diagnostics.'
+          echo 'A complete Diff before/after PNG pair and interaction GIF could not be delivered. The navigation test is not visual or VoiceOver evidence.' >> "$GITHUB_STEP_SUMMARY"

@@ -84,34 +84,15 @@ struct DiffInspectorView: View {
                     }
                     .frame(minWidth: 220, idealWidth: 260, maxWidth: 360)
 
-                    ScrollView([.vertical, .horizontal]) {
-                        if let file = activeFile {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                if file.isBinary {
-                                    Text("Binary file changed (\(file.path))")
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .padding(16)
-                                } else {
-                                    ForEach(Array(file.hunks.enumerated()), id: \.offset) { _, hunk in
-                                        Text(hunk.header)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 4)
-                                            .background(.blue.opacity(0.08))
-
-                                        ForEach(Array(hunk.lines.enumerated()), id: \.offset) { _, line in
-                                            DiffLineRowView(line: line)
-                                        }
-                                    }
-                                }
-                            }
-                            .textSelection(.enabled)
-                        }
+                    if let file = activeFile {
+                        FileDiffView(file: file)
+                            .id(file.path)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .onChange(of: diff.files.map(\.path), initial: true) { _, paths in
+                    if !paths.contains(where: { $0 == selectedFilePath }) {
+                        selectedFilePath = paths.first
+                    }
                 }
             } else {
                 ContentUnavailableView(
@@ -126,6 +107,100 @@ struct DiffInspectorView: View {
     }
 }
 
+private struct FileDiffView: View {
+    let incomingFile: FfiDiffFile
+    @State private var review: DiffHunkReview
+    @AccessibilityFocusState(for: .voiceOver) private var focusedHeading: DiffHunkLocation?
+
+    init(file: FfiDiffFile) {
+        incomingFile = file
+        _review = State(initialValue: DiffHunkReview(file: file))
+    }
+
+    var body: some View {
+        let file = review.file
+        let revision = review.revision
+        let navigation = review.navigation
+        ScrollViewReader { reader in
+            VStack(spacing: 0) {
+                HStack {
+                    if let current = navigation.current {
+                        Text("Change \(current.index + 1) of \(file.hunks.count)")
+                            .monospacedDigit()
+                    } else {
+                        Text("No text changes")
+                    }
+                    Spacer()
+                    Button {
+                        show(navigation.previous, revision: revision, using: reader)
+                    } label: {
+                        Label("Previous change", systemImage: "chevron.up")
+                    }
+                    .disabled(navigation.previous == nil)
+                    Button {
+                        show(navigation.next, revision: revision, using: reader)
+                    } label: {
+                        Label("Next change", systemImage: "chevron.down")
+                    }
+                    .disabled(navigation.next == nil)
+                }
+                .font(.caption)
+                .controlSize(.small)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Divider()
+
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if file.isBinary {
+                            Text("Binary file changed (\(file.path))")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(16)
+                        } else {
+                            ForEach(Array(file.hunks.enumerated()), id: \.offset) { index, hunk in
+                                let location = DiffHunkLocation(file: file, index: index)
+                                Text(hunk.header)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 4)
+                                    .background(navigation.current == location ? Color.accentColor.opacity(0.16) : Color.blue.opacity(0.08))
+                                    .accessibilityLabel(Text(verbatim: location.heading(total: file.hunks.count, header: hunk.header)))
+                                    .accessibilityAddTraits(.isHeader)
+                                    .accessibilityFocused($focusedHeading, equals: location)
+                                    .id(location)
+                                    .onChange(of: review.pendingFocus, initial: true) { _, pending in
+                                        // A distant heading cannot receive VoiceOver focus until the lazy stack mounts it.
+                                        if pending == location, review.takeFocus(for: location, revision: revision) {
+                                            focusedHeading = location
+                                        }
+                                    }
+                                ForEach(Array(hunk.lines.enumerated()), id: \.offset) { _, line in
+                                    DiffLineRowView(line: line)
+                                }
+                            }
+                        }
+                    }
+                    .textSelection(.enabled)
+                }
+                .id(revision)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onChange(of: incomingFile) { _, updated in
+            review.accept(updated)
+            focusedHeading = nil
+        }
+    }
+
+    private func show(_ target: DiffHunkLocation?, revision: UInt64, using reader: ScrollViewProxy) {
+        guard let target, review.show(target, revision: revision) else { return }
+        reader.scrollTo(target, anchor: .topLeading)
+    }
+}
+
 private struct DiffLineRowView: View {
     let line: FfiDiffLine
 
@@ -134,13 +209,17 @@ private struct DiffLineRowView: View {
             Text(line.oldLine.map(String.init) ?? "")
                 .frame(width: 40, alignment: .trailing)
                 .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
             Text(line.newLine.map(String.init) ?? "")
                 .frame(width: 40, alignment: .trailing)
                 .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
             Text(prefix)
                 .foregroundStyle(prefixColor)
+                .accessibilityHidden(true)
             Text(line.text)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel(Text(verbatim: line.spokenDescription))
         }
         .font(.system(size: 12, design: .monospaced))
         .padding(.horizontal, 10)
