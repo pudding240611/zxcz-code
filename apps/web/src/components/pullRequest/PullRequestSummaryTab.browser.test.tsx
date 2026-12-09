@@ -58,7 +58,9 @@ function setup() {
 }
 
 import "~/index.css";
+import { DEFAULT_LOCALE } from "~/i18n/locales";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
+import { getActiveEnvironmentTimeZone, setActiveEnvironmentTimeZone } from "~/timestampFormat";
 import { act, render as renderUi } from "../../../test/render";
 import { PullRequestSummaryTab } from "./PullRequestSummaryTab";
 
@@ -256,10 +258,14 @@ it("fixes an overview thread as its opening remark, since it has no line to atta
   expect(onFixFinding).toHaveBeenCalledWith({ kind: "comment", comment: remark });
 });
 
-it("shows a comment's exact time in the chosen 24-hour clock", async () => {
+it("shows the comment time in the environment zone and the chosen 24-hour clock", async () => {
   setup();
   state.timestampFormat = "24-hour";
-  const createdAt = "2026-09-01T17:30:00Z";
+  const timeZone = "America/New_York";
+  const previousZone = getActiveEnvironmentTimeZone();
+  using _zone = { [Symbol.dispose]: () => setActiveEnvironmentTimeZone(previousZone) };
+  setActiveEnvironmentTimeZone(timeZone);
+  const createdAt = "2026-09-01T01:30:42Z";
   const comment = {
     id: "10",
     kind: "review-comment" as const,
@@ -272,8 +278,15 @@ it("shows a comment's exact time in the chosen 24-hour clock", async () => {
   };
   await using screen = await render({ ...detail, comments: [comment], commentCount: 1 });
 
-  await userEvent.hover(screen.container.querySelector(`time[datetime="${createdAt}"]`)!);
-  const expected = new Date(createdAt).toLocaleString(undefined, { hour12: false });
+  const time = screen.container.querySelector("time")!;
+  expect(time.dateTime).toBe(createdAt);
+  await userEvent.hover(time);
+  const expected = new Intl.DateTimeFormat(DEFAULT_LOCALE, {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone,
+    hour12: false,
+  }).format(new Date(createdAt));
   await vi.waitFor(() =>
     expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toBe(expected),
   );
