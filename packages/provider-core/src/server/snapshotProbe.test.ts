@@ -164,6 +164,19 @@ describe("ProviderCommandNotFoundError", () => {
 });
 
 describe("resolveProviderProbeTimeoutMs", () => {
+  it("reads the documented host timeout without adding it back to the child env", () => {
+    const host = { T3CODE_CLAUDE_PROBE_TIMEOUT_MS: "60000" };
+    expect(resolveProviderProbeTimeoutMs("claude", 25000, {}, host)).toBe(60000);
+    expect(
+      resolveProviderProbeTimeoutMs(
+        "claude",
+        25000,
+        { T3CODE_CLAUDE_PROBE_TIMEOUT_MS: "30000" },
+        host,
+      ),
+    ).toBe(30000);
+  });
+
   it.each([
     "codex",
     "claude",

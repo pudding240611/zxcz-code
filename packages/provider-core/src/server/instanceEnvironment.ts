@@ -64,6 +64,7 @@ export function scrubProviderHostEnvironment(
   return Object.fromEntries(
     Object.entries(stripAppImageRuntimeEnv(baseEnv)).filter(([name]) => {
       const key = name.toUpperCase();
+      if (key.startsWith("T3CODE_") || key.startsWith("OTEL_")) return false;
       if (key === "SSH_AUTH_SOCK" || key.startsWith("CF_ACCESS_")) return false;
       if (driver === "claudeAgent" && claudeStrippedHostNames.has(key)) return false;
       if (ownPrefixes.some((prefix) => key.startsWith(prefix))) return true;
@@ -80,6 +81,39 @@ export function scrubProviderHostEnvironment(
   );
 }
 
+// These are defaults for the launched driver, not a global telemetry policy. Explicit host and
+// instance values win; unknown drivers receive no unrelated vendor variables.
+const providerPrivacyDefaults: Readonly<Record<string, NodeJS.ProcessEnv>> = {
+  claudeAgent: {
+    DISABLE_TELEMETRY: "1",
+    DISABLE_ERROR_REPORTING: "1",
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+  },
+  grok: { GROK_DISABLE_AUTOUPDATER: "1" },
+  muse: { MUSE_NO_AUTO_UPDATE: "1" },
+  // OpenCode 1's documented flag; OpenCode 2 manages updates through its own server config.
+  opencode: { OPENCODE_DISABLE_AUTOUPDATE: "1" },
+  // PI_TELEMETRY covers older installations; Pi removed install telemetry in 1.7.0.
+  pi: { PI_TELEMETRY: "0", PI_SKIP_VERSION_CHECK: "1" },
+};
+
+export function withProviderPrivacyDefaults(
+  driver: string,
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
+): NodeJS.ProcessEnv {
+  const defaults = Object.hasOwn(providerPrivacyDefaults, driver)
+    ? providerPrivacyDefaults[driver]
+    : {};
+  const names = new Set(Object.keys(environment).map((name) => name.toUpperCase()));
+  return {
+    ...Object.fromEntries(
+      Object.entries(defaults ?? {}).filter(([name]) => platform !== "win32" || !names.has(name)),
+    ),
+    ...environment,
+  };
+}
+
 export const mergeProviderInstanceEnvironment = Effect.fn(function* (
   driver: string,
   environment: ProviderInstanceEnvironment | undefined,
@@ -87,7 +121,11 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
 ) {
   return yield* applyProviderInstanceEnvironment(
     environment,
-    scrubProviderHostEnvironment(driver, baseEnv),
+    withProviderPrivacyDefaults(
+      driver,
+      scrubProviderHostEnvironment(driver, baseEnv),
+      yield* HostProcess.Platform,
+    ),
   );
 });
 

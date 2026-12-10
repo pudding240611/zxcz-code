@@ -49,6 +49,12 @@ In the desktop app, open **Settings → Environments → Add environment → SSH
 - For 2FA/Duo hosts on macOS/Linux, enable SSH `ControlMaster` in `~/.ssh/config` and open a terminal SSH session first.
 - Revoke unused SSH sessions in **Settings → Sharing & access** or `t3 auth session revoke <id>`.
 
+## Isolate an execution host
+
+Run the native server (`t3 serve`) and its Provider CLIs inside a rootless container on Linux or a lightweight Linux VM on macOS. Use an unprivileged account such as `dev`, mount only the projects you want to share at `/workspace`, and keep server state and Provider credentials in a dedicated volume inside the environment. Avoid mounting your host home, keychain, agent or container sockets. Sign in to Providers inside the isolated environment; host logins are not shared with it. A container limits what is mounted; use a VM if you also need a separate kernel.
+
+For a fixed outbound IP, route the environment through a trusted VPS gateway or proxy. Enforce egress on the container network or VM firewall: allow connections only to your approved gateway, enforce destination domains there, and deny direct outbound connections. Setting `HTTPS_PROXY` alone is not enforcement: a Provider CLI may ignore it, and [Node's built-in proxy support](https://nodejs.org/api/cli.html#--use-env-proxy) is version-dependent and opt-in. Keep the allowlist specific to the services you use, including your Providers and the remote access service you enable.
+
 ## Browser on a remote environment
 
 Browser tabs belong to the host environment so you and your agents share them from any device.
