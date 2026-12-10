@@ -1206,14 +1206,16 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
       );
       yield* Activity.make({
         name: "run/begin",
-        execute: store.runStarted({
-          runId,
-          workflow: definition.name,
-          version: definition.version,
-          engineTag: engineTag(definition),
-          idempotencyKey: payload.idempotencyKey,
-          input: payload.input,
-        }),
+        execute: store
+          .runStarted({
+            runId,
+            workflow: definition.name,
+            version: definition.version,
+            engineTag: engineTag(definition),
+            idempotencyKey: payload.idempotencyKey,
+            input: payload.input,
+          })
+          .pipe(Effect.asVoid),
       });
       const input = (yield* Effect.orDie(decodePayload(payload.input))) as never;
       const body = definition.body(input, { id: runId });

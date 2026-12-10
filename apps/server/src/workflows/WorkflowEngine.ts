@@ -58,7 +58,7 @@ import {
   type Woke,
   type WorkflowDefinition,
 } from "./workflow.ts";
-import { issueReference, noteFor, stepReferences, subjectSet } from "./runReferences.ts";
+import { issueReference, noteFor, stepReferences } from "./runReferences.ts";
 import {
   forStep,
   KeyValues,
@@ -334,7 +334,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const [definition, engine] = found;
       // A key is one run of the workflow: the engine's own id also counts the version, so a
       // start after a new version would otherwise begin the same work again.
-      const other = Effect.fnUntraced(function* (earlier: WorkflowStore.RunRow) {
+      const existing = Effect.fnUntraced(function* (earlier: WorkflowStore.RunRow) {
         if (
           options.parent !== undefined &&
           (earlier.parent_run_id !== options.parent.runId ||
@@ -350,13 +350,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return { runId: earlier.run_id };
       });
       const earlier = yield* store.runByKey(name, options.idempotencyKey);
-      // An ended run's journal may be pruned, so executing it again would start the work over.
-      if (
-        earlier !== undefined &&
-        (earlier.engine_tag !== engineTag(definition) || earlier.ended_at !== null)
-      ) {
-        return yield* other(earlier);
-      }
+      if (earlier !== undefined) return yield* existing(earlier);
       const payloadCodec = Schema.toCodecJson(definition.payload);
       const encode = Schema.encodeUnknownEffect(payloadCodec);
       const encoded = yield* encode(input).pipe(
@@ -371,7 +365,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       // The row is written first, with who waits for it: the run's own first step writes the same
       // row without that, and whichever write lands first is the one that stays.
       const runId = yield* engine.executionId(payload);
-      yield* store.runStarted({
+      const inserted = yield* store.runStarted({
         runId,
         workflow: definition.name,
         version: definition.version,
@@ -379,26 +373,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         idempotencyKey: options.idempotencyKey,
         input: payload.input,
         parent: options.parent,
+        subject: options.subject,
       });
-      // The key is unique, so the row holding it is the run, even one another version started.
-      const holder = yield* store.runByKey(name, options.idempotencyKey);
-      if (holder !== undefined && holder.run_id !== runId) return yield* other(holder);
-      if (earlier === undefined && options.subject !== undefined) {
-        yield* subjectSet(store, runId, options.subject);
+      if (!inserted) {
+        const holder = yield* store.runByKey(name, options.idempotencyKey);
+        if (holder === undefined) return yield* new WorkflowRunNotFoundError({ runId });
+        return yield* existing(holder);
       }
+      if (options.subject !== undefined) yield* noteFor(store, runId, null, options.subject);
       yield* withEngine(engine.execute(payload, { discard: true }));
-      if (options.parent !== undefined) {
-        // The key named a run that someone else started: it would never tell this parent.
-        const row = yield* store.run(runId);
-        if (
-          row?.parent_run_id !== options.parent.runId ||
-          row.parent_wait !== options.parent.wait
-        ) {
-          return yield* new WorkflowInputError({
-            problem: `Run ${runId} of ${name} was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.`,
-          });
-        }
-      }
       return { runId };
     },
   );
@@ -889,7 +872,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     yield* store.pruneSkipped(kept, SKIPPED_PRUNE_BATCH);
   });
 
-  // Do not race a live start between writing its row and saving its subject.
+  // Only starts that predate this engine could have been interrupted by its predecessor.
   const startsAtBoot = new Map(
     (registered.length === 0 ? [] : yield* store.everyRun("running"))
       .filter((row) => row.input_json !== null && byTag.has(row.engine_tag))
@@ -1432,12 +1415,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       withUpdateAdmission(withdraw(...args)),
     ),
     get: Effect.fn("Workflows.get")(function* (runId) {
-      const row = yield* requireRun(runId);
+      const run = toRun(yield* requireRun(runId));
       const steps = yield* store.steps(runId);
       const children = yield* store.childrenOf(runId);
+      let references = yield* store.references(runId);
+      const { subject } = run;
+      // A crash can leave the durable subject without its best-effort display reference.
+      if (
+        subject !== undefined &&
+        !references.some(({ kind, key }) => kind === subject.kind && key === subject.key)
+      ) {
+        references = [{ ...subject, origin: "trigger", steps: [], state: null }, ...references];
+      }
       return {
-        run: toRun(row),
-        references: yield* store.references(runId),
+        run,
+        references,
         children: children.map(toRun),
         steps: steps.map((step) => ({
           name: step.name,
