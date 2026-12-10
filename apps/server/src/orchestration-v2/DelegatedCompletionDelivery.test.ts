@@ -161,7 +161,7 @@ const layerTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerPlatformTest),
 );
@@ -4349,6 +4349,11 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        yield* serverSettings.updateSettings({ autoResumeLimitedThreads: true });
+        yield* Effect.addFinalizer(() =>
+          serverSettings.updateSettings({ autoResumeLimitedThreads: false }).pipe(Effect.ignore),
+        );
         const now = yield* DateTime.now;
         const parentThreadId = ThreadId.make("thread:limit-resume-parent");
         const projectId = ProjectId.make("project:limit-resume");
@@ -4429,7 +4434,8 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           threadId: arm.threadId,
           limitRecovery: arm.limitRecovery,
         });
-        yield* TestClock.adjust("1 minute");
+        const wakeMs = Date.parse(arm.limitRecovery.wakeAt ?? arm.limitRecovery.resetAt);
+        yield* TestClock.adjust(`${Math.max(0, wakeMs - DateTime.toEpochMillis(now))} millis`);
         const resume = limitRecoveryCommand(
           (yield* childShell)!,
           true,
@@ -4447,7 +4453,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         );
         assert.equal(followup?.childThreadId, child.childThreadId);
         assert.isNull(followup?.result);
-      }),
+      }).pipe(Effect.scoped),
     );
 
     it.effect("serializes a recovered child answer with its parent and tracks the follow-up", () =>

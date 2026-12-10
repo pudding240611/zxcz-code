@@ -104,7 +104,9 @@ it.effect("coalesces a targeted refresh with startup and discards a replaced end
     expect(seen).toEqual(["old.test"]);
     const settings = yield* ServerSettings.ServerSettingsService;
     yield* settings.updateSettings({
-      usageLimitSources: { [id]: { ...initial, url: "https://new.test" } },
+      usageLimitSources: {
+        [id]: { ...initial, url: "https://new.test", managementKey: "new-test-token" },
+      },
     });
     yield* Deferred.await(interrupted);
     yield* Fiber.join(same);
