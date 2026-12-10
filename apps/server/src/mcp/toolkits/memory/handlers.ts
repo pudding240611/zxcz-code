@@ -4,7 +4,6 @@ import * as Effect from "effect/Effect";
 import * as CrossProjectMemory from "../../../memory/CrossProjectMemory.ts";
 import * as PrivateMemoryThreads from "../../../memory/PrivateMemoryThreads.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
-import * as RemoteWorkspace from "../../../workspace/RemoteWorkspace.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { MemoryToolkit } from "./tools.ts";
@@ -46,7 +45,6 @@ export const authorize = Effect.fn("MemoryToolkit.authorize")(function* (
     return yield* denied();
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const privateMemory = yield* PrivateMemoryThreads.PrivateMemoryThreads;
-  const remote = yield* RemoteWorkspace.RemoteWorkspace;
   const active = yield* projections
     .getActiveTurnAuthority(caller.threadId, caller.providerInstanceId, caller.attemptId)
     .pipe(
@@ -61,8 +59,6 @@ export const authorize = Effect.fn("MemoryToolkit.authorize")(function* (
       (active.startedModes?.interactionMode !== "default" ||
         active.startedModes.runtimeMode === "approval-required"))
   )
-    return yield* denied();
-  if ((yield* remote.bindingStateForProject(active.thread.projectId)).status !== "unbound")
     return yield* denied();
   const run = {
     threadId: caller.threadId,

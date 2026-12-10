@@ -8,7 +8,6 @@ import {
   PI_T3_MCP_EXTENSION_SOURCE,
   T3_MCP_BEARER_ENV,
   T3_MCP_URL_ENV,
-  T3_WEBCODEX_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
   T3_PI_WORKSPACE_INSTRUCTIONS_PATH_ENV,
@@ -301,7 +300,6 @@ export function buildPiRpcLaunch(input: {
   const environment = { ...input.environment };
   // MCP credentials belong to this zxcz Code session; discard inherited server/parent credentials.
   delete environment[T3_MCP_URL_ENV];
-  delete environment[T3_WEBCODEX_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
   delete environment[T3_PI_WORKSPACE_INSTRUCTIONS_PATH_ENV];
@@ -328,9 +326,6 @@ export function buildPiRpcLaunch(input: {
             [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
               input.mcpSession.authorizationHeader,
             ),
-            ...(input.mcpSession.webcodexEndpoint !== undefined
-              ? { [T3_WEBCODEX_MCP_URL_ENV]: input.mcpSession.webcodexEndpoint }
-              : {}),
           }
         : {}),
     },

@@ -5,7 +5,6 @@ import * as CrossProjectMemory from "../../../memory/CrossProjectMemory.ts";
 import * as PrivateMemoryThreads from "../../../memory/PrivateMemoryThreads.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
-import * as RemoteWorkspace from "../../../workspace/RemoteWorkspace.ts";
 import * as Schema from "effect/Schema";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
@@ -19,7 +18,6 @@ const shared = {
     PrivateMemoryThreads.PrivateMemoryThreads,
     ProjectionStore.ProjectionStoreV2,
     ThreadManagement.ThreadManagementService,
-    RemoteWorkspace.RemoteWorkspace,
   ],
 };
 

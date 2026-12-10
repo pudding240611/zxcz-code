@@ -8,7 +8,7 @@ export const zh = {
   source: "项目源码",
   language: "语言",
   bindTitle: "把编译交给另一台机器",
-  bind: "给项目绑定 WebCodex Runner，Agent 就可以在对话里修改远端检出目录、运行检查。内置终端和 Git 仍操作本地目录。",
+  bind: "在每台开发机或容器中运行原生 zxcz Code 环境，通过 Tailscale 或 Peer Link 从桌面、网页或移动端无缝连接与协作。",
   workflowTitle: "让另一个 Agent 来评审",
   workflow: "用个人开发工作流，让不同的 Provider 实例分工完成规划、实施和验收。",
   setupIntro: "在开发机上安装 Git 和 Vite+，配置你要使用的 Agent CLI，然后克隆仓库并启动服务。",
@@ -16,7 +16,7 @@ export const zh = {
   guides: "开发指南",
   releases: "发行记录",
   workflows: "工作流指南",
-  remote: "配置 Runner",
+  remote: "远程访问指南",
   issue: "反馈问题",
   notice:
     "本项目是 T3 Code 的非官方分支，由 zxcz 独立维护。T3 Tools, Inc. 与本项目无隶属关系，也未参与维护或为其背书。",

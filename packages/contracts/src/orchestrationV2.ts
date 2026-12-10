@@ -955,27 +955,6 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
   ),
-  /** The WebCodex binding authorized at turn start, independent of what the prompt delivered. */
-  authorizedRemoteWorkspace: Schema.optional(
-    Schema.Union([
-      Schema.Null,
-      Schema.Literal("local-only"),
-      Schema.Struct({
-        project: TrimmedNonEmptyString,
-        originFingerprint: TrimmedNonEmptyString,
-        trustedSubpaths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
-        mode: Schema.optionalKey(Schema.Literals(["full", "restricted"])),
-      }),
-    ]),
-  ),
-  /** WebCodex project ID associated with this attempt's workspace guidance. */
-  remoteWorkspaceTarget: Schema.optional(TrimmedNonEmptyString),
-  /** Origin fingerprint for the target in this attempt's prompt, or null for an unavailable or removed binding. */
-  remoteWorkspaceOriginFingerprint: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-  /** Trusted subdirectories associated with this attempt's WebCodex workspace guidance. */
-  remoteWorkspaceTrustedSubpaths: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
-  /** Access mode associated with this attempt's WebCodex workspace guidance. */
-  remoteWorkspaceMode: Schema.optional(Schema.Literals(["full", "restricted"])),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 

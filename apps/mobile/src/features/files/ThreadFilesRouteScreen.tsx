@@ -20,8 +20,7 @@ import {
   type ProjectReadFileResult,
   ThreadId,
 } from "@t3tools/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { AsyncResult } from "effect/reactivity";
 import * as Schema from "effect/Schema";
 import { videoMimeType } from "@t3tools/shared/video";
 import {
@@ -54,9 +53,6 @@ import { useFreshAssetUrl } from "../../state/assets";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { projectEnvironment } from "../../state/projects";
-import { remoteWorkspaceEnvironment } from "../../state/remoteWorkspace";
-
-const EMPTY_REMOTE_PROJECT_TARGET_ATOM = Atom.make<null>(null);
 import type { AssetUrlFailureReason } from "../../state/asset-url-state";
 import {
   Inspector,
@@ -274,7 +270,6 @@ function FileContent(props: {
   readonly threadId: ThreadId | null;
   readonly initialLine: number | null;
   readonly truncated: boolean;
-  readonly isRemoteWorkspaceProject: boolean;
   /** Renders Markdown in lazily parsed chunks; set for files past the 1 MB preview. */
   readonly selectable: boolean;
   readonly onRefresh?: () => Promise<void> | void;
@@ -296,17 +291,6 @@ function FileContent(props: {
     isAudioFile ||
     isEpubFile ||
     (props.activeMode === "preview" && (isImageFile || isBrowserFile));
-
-  if (needsAssetUrl && props.isRemoteWorkspaceProject) {
-    return (
-      <View className="flex-1 items-center justify-center bg-sheet px-6">
-        <EmptyState
-          title={gt("Preview unavailable")}
-          detail={gt("Binary and rendered previews are not available for remote workspaces.")}
-        />
-      </View>
-    );
-  }
 
   if (needsAssetUrl && props.previewFailure !== null) {
     return (
@@ -709,23 +693,14 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     messages,
   );
   const { canReadFiles } = fileAccess;
-  const remoteProjectTarget = useAtomValue(
-    environmentId !== null && selectedThread?.projectId !== undefined
-      ? remoteWorkspaceEnvironment.projectTarget(
-          scopeProjectRef(environmentId, selectedThread.projectId),
-        )
-      : EMPTY_REMOTE_PROJECT_TARGET_ATOM,
-  );
-  const isRemoteWorkspaceProject = remoteProjectTarget?.kind === "webcodex";
   const targetPath =
     cwd !== null && relativePath !== null ? resolveWorkspaceFilePath(cwd, relativePath) : null;
   const metadata = useEnvironmentQuery(
-    !isRemoteWorkspaceProject && canReadFiles && environmentId !== null && targetPath !== null
+    canReadFiles && environmentId !== null && targetPath !== null
       ? projectEnvironment.fileMetadata({ environmentId, input: { path: targetPath } })
       : null,
   );
-  const metadataPending =
-    !isRemoteWorkspaceProject && !metadata.isSuccess && metadata.error === null;
+  const metadataPending = !metadata.isSuccess && metadata.error === null;
   const directoryPath = metadata.data?.kind === "directory" ? targetPath : null;
   const [searchQuery, setSearchQuery] = useState("");
   const entriesQuery = useFileTreeEntries({
@@ -789,15 +764,12 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     environmentId,
     threadId,
     absolutePath:
-      !isRemoteWorkspaceProject &&
-      fileData?.truncated === true &&
-      fileData.byteLength <= MOBILE_FULL_FILE_MAX_BYTES
+      fileData?.truncated === true && fileData.byteLength <= MOBILE_FULL_FILE_MAX_BYTES
         ? targetPath
         : null,
     revision: `${fileData?.byteLength ?? 0}:${fileRefreshCount}`,
   });
   const assetPreviewPath =
-    !isRemoteWorkspaceProject &&
     !metadataPending &&
     directoryPath === null &&
     (isBrowserFile || isImageFile || isVideoFile || isAudioFile || isEpubFile)
@@ -814,9 +786,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   // The server reads only UTF-8. Like web, a file it rejects is decoded from its downloaded bytes,
   // which covers GBK/GB18030; mobile never saves, so the decoded text cannot rewrite the file.
   const needsDecodedText =
-    !isRemoteWorkspaceProject &&
-    isProjectReadFileError(fileQuery.failure) &&
-    fileQuery.failure.failure === "binary_file";
+    isProjectReadFileError(fileQuery.failure) && fileQuery.failure.failure === "binary_file";
   const decodedTextResource = useMemo<AssetResource | null>(() => {
     if (!needsDecodedText || targetPath === null || relativePath === null) return null;
     if (threadId !== null) {
@@ -1198,7 +1168,6 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
           activeMode={resolvedActiveMode}
           cwd={cwd}
           environmentId={environmentId}
-          isRemoteWorkspaceProject={isRemoteWorkspaceProject}
           previewUri={previewUri}
           previewFailure={assetPreview._tag === "Failure" ? assetPreview.reason : null}
           onRetryPreview={handleRetryPreview}

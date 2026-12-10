@@ -55,7 +55,6 @@ import {
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ProjectOptimizationProposalsSettings } from "./ProjectOptimizationProposalsSettings";
-import { ProjectRemoteWorkspaceSettings } from "./ProjectRemoteWorkspaceSettings";
 import { ProjectRepositoriesSettings } from "./ProjectRepositoriesSettings";
 import { ProjectWorktreeLayoutSettings } from "./ProjectWorktreeLayoutSettings";
 import {
@@ -694,7 +693,6 @@ function ProjectDetail({
             </>
           ) : null}
         </SettingsSection>
-        <ProjectRemoteWorkspaceSettings members={group.memberProjects} />
         <ProjectOptimizationProposalsSettings members={group.memberProjects} />
         <ProjectMemorySettings members={group.memberProjects} />
         <ProjectDefaultsSettings category="project" />

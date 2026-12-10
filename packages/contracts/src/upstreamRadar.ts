@@ -77,7 +77,6 @@ export type UpstreamRadarScanResult = typeof UpstreamRadarScanResult.Type;
 
 const RpcErrorMessages = {
   project_not_found: "The project was not found.",
-  remote_workspace_unsupported: "Upstream radar is only supported for local workspace projects.",
   git_unavailable: "Git remote history could not be inspected in this project.",
   invalid_input: "The upstream radar request is invalid.",
   storage_error: "The upstream radar cursor or proposals could not be saved.",

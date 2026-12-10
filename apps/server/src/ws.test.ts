@@ -134,7 +134,6 @@ import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewG
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
-import * as RemoteWorkspace from "./workspace/RemoteWorkspace.ts";
 import * as CrossProjectMemory from "./memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
 import {
@@ -904,9 +903,6 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(IssueService.IssueService)({}),
   Layer.mock(ThreadIssueService.ThreadIssueService)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
-  Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-    resolveActiveProjectForCwd: () => Effect.undefined,
-  }),
   Layer.mock(CrossProjectMemory.CrossProjectMemory)({}),
   Layer.mock(OptimizationProposals.OptimizationProposals)({}),
   Layer.mock(MuseBotProposalSource.MuseBotProposalSource)({}),

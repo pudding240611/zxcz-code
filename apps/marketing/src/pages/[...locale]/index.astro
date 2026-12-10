@@ -3,7 +3,7 @@ import mark from "../../../../../.github/readme/zxcz-code.svg?url";
 import Layout from "../../layouts/Layout.astro";
 import { messagesFor } from "../../i18n";
 import { localeStaticPaths, localizedHref } from "../../i18n/locales";
-import { RUNNER_GUIDE, SOURCE_URL, WORKFLOW_GUIDE } from "../../lib/site";
+import { REMOTE_ACCESS_GUIDE, SOURCE_URL, WORKFLOW_GUIDE } from "../../lib/site";
 export const getStaticPaths = localeStaticPaths;
 const { locale } = Astro.props;
 const t = messagesFor(locale);
@@ -35,14 +35,14 @@ const t = messagesFor(locale);
       <div class="workspace-bar">
         <div class="workspace-bar-left">
           <img src={mark} width="20" height="20" alt="" />
-          <span>zxcz Code · remote-workspace</span>
+          <span>zxcz Code · multi-environment</span>
         </div>
         <span class="workspace-pill">Tailscale · Live</span>
       </div>
       <div class="workspace-body">
         <div class="agent-row active">
           <div class="agent-head">
-            <span class="agent-name">Codex · WebCodex Runner</span>
+            <span class="agent-name">Codex · Isolated Environment</span>
             <span class="agent-tag">running</span>
           </div>
           <div class="agent-cmd">vp run check:changed &amp;&amp; git diff --stat</div>
@@ -61,10 +61,10 @@ const t = messagesFor(locale);
 
   <section class="features">
     <article class="feature-card">
-      <span class="feature-kicker">01 · WebCodex Runner</span>
+      <span class="feature-kicker">01 · Multi-Environment</span>
       <h2>{t.bindTitle}</h2>
       <p>{t.bind}</p>
-      <a class="feature-link" href={RUNNER_GUIDE}>{t.remote} ↗</a>
+      <a class="feature-link" href={REMOTE_ACCESS_GUIDE}>{t.remote} ↗</a>
     </article>
     <article class="feature-card">
       <span class="feature-kicker">02 · Multi-Agent Workflows</span>

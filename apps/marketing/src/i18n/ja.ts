@@ -8,7 +8,7 @@ export const ja = {
   source: "ソースコード",
   language: "言語",
   bindTitle: "別のマシンでビルド",
-  bind: "プロジェクトを WebCodex Runner に接続すると、エージェントがリモートの作業コピーを編集して検証できます。内蔵ターミナルと Git はローカルのコピーを使います。",
+  bind: "各開発ホストやコンテナでネイティブの zxcz Code 環境を実行し、Tailscale やピアリンク経由でデスクトップ・Web・モバイルから接続できます。",
   workflowTitle: "別のエージェントにレビューを依頼",
   workflow:
     "個人開発ワークフローでは、異なるプロバイダーのインスタンスで計画・実装・検証を分担できます。",
@@ -18,7 +18,7 @@ export const ja = {
   guides: "開発ガイド",
   releases: "リリース履歴",
   workflows: "ワークフローガイド",
-  remote: "Runner の設定",
+  remote: "リモートアクセスガイド",
   issue: "問題を報告",
   notice:
     "T3 Code の非公式フォークで、zxcz が独立して保守しています。T3 Tools, Inc. との提携関係はなく、同社による保守や承認もありません。",

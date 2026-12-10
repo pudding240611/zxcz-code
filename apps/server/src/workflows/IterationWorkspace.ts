@@ -14,7 +14,6 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import { isSameRevision, RevisionVerification } from "./RevisionVerification.ts";
 import {
   Fingerprint,
@@ -113,7 +112,6 @@ export const layer = Layer.effect(
   IterationWorkspace,
   Effect.gen(function* () {
     const projects = yield* ProjectStore.ProjectStoreV2;
-    const remote = yield* RemoteWorkspace.RemoteWorkspace;
     const vcs = yield* VcsProcess.VcsProcess;
     const driver = yield* GitVcsDriver.GitVcsDriver;
     const verification = yield* RevisionVerification;
@@ -148,8 +146,7 @@ export const layer = Layer.effect(
         project === undefined ||
         project.archivedAt !== null ||
         project.trackedFolders.length > 0 ||
-        (yield* HostProcess.Platform) === "win32" ||
-        (yield* remote.bindingStateForProject(projectId)).status !== "unbound"
+        (yield* HostProcess.Platform) === "win32"
       ) {
         return yield* fail("project_unavailable");
       }

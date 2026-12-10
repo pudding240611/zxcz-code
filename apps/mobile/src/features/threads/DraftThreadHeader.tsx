@@ -11,7 +11,6 @@ import type {
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import { useEnvironmentQuery } from "../../state/query";
-import { useRemoteWorkspaceLabel } from "../../state/remoteWorkspace";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { vcsActionManager, vcsEnvironment } from "../../state/vcs";
@@ -27,10 +26,6 @@ export function DraftThreadHeader(props: {
   const messages = useMessages();
   const navigation = useNavigation();
   const environmentId = props.thread.environmentId;
-  const remoteWorkspaceLabel = useRemoteWorkspaceLabel({
-    environmentId,
-    projectId: props.project.id,
-  });
   const canReadFiles = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
   const canWriteGit = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
   const status = useEnvironmentQuery(
@@ -56,7 +51,7 @@ export function DraftThreadHeader(props: {
     <ThreadHeader
       draft
       title={gt("New thread")}
-      subtitle={remoteWorkspaceLabel ?? ""}
+      subtitle=""
       hasThreadCwd={props.cwd !== null}
       inspectorMode={null}
       onOpenFilesInspector={openFiles}

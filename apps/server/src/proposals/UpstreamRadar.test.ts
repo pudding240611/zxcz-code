@@ -10,30 +10,16 @@ import * as SqlClient from "effect/sql/SqlClient";
 import UpstreamRadarCursorMigration from "../persistence/Migrations/129_UpstreamRadarCursors.ts";
 import UpstreamRadarWindowMigration from "../persistence/Migrations/130_UpstreamRadarScanWindow.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as OptimizationProposals from "./OptimizationProposals.ts";
-import { layerCollector, otherProjectId, projectId } from "./OptimizationProposals.testkit.ts";
+import { layerCollector, projectId } from "./OptimizationProposals.testkit.ts";
 import * as UpstreamRadar from "./UpstreamRadar.ts";
 
-const makeTestLayer = (bound = false) =>
+const makeTestLayer = () =>
   UpstreamRadar.layer.pipe(
     Layer.provideMerge(
       Layer.effectDiscard(
         UpstreamRadarCursorMigration.pipe(Effect.andThen(UpstreamRadarWindowMigration)),
       ).pipe(Layer.provideMerge(layerCollector)),
-    ),
-    Layer.provideMerge(
-      Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-        bindingStateForProject: () =>
-          Effect.succeed(
-            bound
-              ? {
-                  status: "active",
-                  target: { project: "remote/proj", originFingerprint: "abc123" },
-                }
-              : { status: "unbound" },
-          ),
-      }),
     ),
     Layer.provideMerge(VcsProcess.layer),
     Layer.provideMerge(NodeServices.layer),
@@ -254,7 +240,7 @@ it.effect(
         proposalId: OptimizationProposalId.make(batch2.candidates[0]!.proposalId!),
       });
       assert.isAtMost(batchProposal.priority ?? 0, 1);
-    }).pipe(Effect.provide(makeTestLayer(false))),
+    }).pipe(Effect.provide(makeTestLayer())),
 );
 
 it.effect("pages merged histories once and catches up when the upstream advances mid-scan", () =>
@@ -302,19 +288,4 @@ it.effect("pages merged histories once and catches up when the upstream advances
     assert.isUndefined(fourth.truncated);
     assert.isEmpty((yield* radar.scan(page)).candidates);
   }).pipe(Effect.provide(makeTestLayer())),
-);
-
-it.effect("rejects bound remote-workspace projects", () =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const radar = yield* UpstreamRadar.UpstreamRadar;
-    const { localRepo } = yield* setupRepos();
-    yield* sql`
-      UPDATE projection_projects SET workspace_root = ${localRepo} WHERE project_id = ${otherProjectId}
-    `;
-    const listErr = yield* radar.listSources({ projectId: otherProjectId }).pipe(Effect.flip);
-    assert.equal(listErr.reason, "remote_workspace_unsupported");
-    const scanErr = yield* radar.scan({ projectId: otherProjectId }).pipe(Effect.flip);
-    assert.equal(scanErr.reason, "remote_workspace_unsupported");
-  }).pipe(Effect.provide(makeTestLayer(true))),
 );

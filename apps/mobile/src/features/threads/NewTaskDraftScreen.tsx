@@ -1,4 +1,3 @@
-import { remoteWorkspaceEnvironment } from "../../state/remoteWorkspace";
 import {
   memoryCopy,
   memoryRecallModes,
@@ -27,7 +26,7 @@ import { ThreadId } from "@t3tools/contracts";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult } from "effect/reactivity";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
@@ -167,8 +166,6 @@ function NewTaskWorkspaceIcon(props: {
   );
 }
 
-const noRemoteMemoryTarget = Atom.make(null);
-
 export function NewTaskDraftScreen(props: {
   readonly initialProjectRef?: {
     readonly environmentId?: string;
@@ -229,17 +226,6 @@ export function NewTaskDraftScreen(props: {
     selectedProject?.environmentId ?? null,
     AuthOrchestrationReadScope,
   );
-  const remoteMemoryTarget = useAtomValue(
-    selectedProject &&
-      canReadPrivateThread &&
-      canReadMemory &&
-      memoryCapabilities?.privateMemoryRecallScope === true
-      ? remoteWorkspaceEnvironment.projectTarget({
-          environmentId: selectedProject.environmentId,
-          projectId: selectedProject.id,
-        })
-      : noRemoteMemoryTarget,
-  );
   const memoryPolicy = useEnvironmentQuery(
     selectedProject &&
       !flow.isScratchDraft &&
@@ -257,11 +243,7 @@ export function NewTaskDraftScreen(props: {
     capabilities: memoryCapabilities,
     canRead: canReadMemory,
     freshTopLevel:
-      selectedProject !== null &&
-      !flow.isScratchDraft &&
-      canOperate &&
-      canReadPrivateThread &&
-      remoteMemoryTarget?.kind === "local",
+      selectedProject !== null && !flow.isScratchDraft && canOperate && canReadPrivateThread,
     recallMode: effectiveMemoryRecall,
     optedIn: true,
   });

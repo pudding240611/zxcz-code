@@ -24,8 +24,6 @@ export interface McpProviderSessionConfig {
   readonly providerSessionId: string;
   readonly providerInstanceId: ProviderInstanceId;
   readonly endpoint: string;
-  /** Present when the thread's bound WebCodex project uses transparent full proxy mode. */
-  readonly webcodexEndpoint?: string;
   readonly authorizationHeader: string;
   /** Omit preview_* instructions when the user withholds agent browser access. */
   readonly browserToolsAvailable: boolean;

@@ -78,31 +78,6 @@ function makeProject(title: string): Project {
 }
 
 describe("CommandPalette open intents", () => {
-  it("opens WebCodex settings for the active checkout", async () => {
-    const other = makeProject("Other");
-    const active = makeProject("Active");
-    setup({
-      projects: [other, active],
-      activeThread: makeThreadFixture({
-        environmentId: active.environmentId,
-        projectId: active.id,
-      }),
-    });
-    await using screen = await render(<CommandPalette>{null}</CommandPalette>);
-
-    openCommandPalette({ query: "WebCodex" });
-    await page.getByRole("option", { name: /WebCodex remote workspace/ }).click();
-    await vi.waitFor(() => {
-      const current = screen.router?.state.location;
-      expect(current?.pathname).toBe("/settings/projects");
-      expect(current?.search).toMatchObject({
-        machine: active.environmentId,
-        checkout: "local:/work/Active",
-      });
-      expect(current?.hash).toBe("project-remote-workspace");
-    });
-  });
-
   it("drags a searched thread into the current composer without navigating", async () => {
     const environmentId = EnvironmentId.make("remote");
     const threadId = ThreadId.make("dragged-thread");

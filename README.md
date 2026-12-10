@@ -10,8 +10,7 @@ zxcz Code is a self-hosted workspace for coding agents. Start a task at your des
 
 ## 这个分支加了什么
 
-- **把编译和测试交给另一台机器。** 在项目设置里绑定 WebCodex Runner，支持该连接的 Agent 就能在对话里读写远端检出目录、发起检查并查看结果。内置 Git 和终端仍操作开发机上的本地目录。[配置远程工作区](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/project-settings.md#webcodex-workspaces)
-- **让不同的 Agent 分工。** 启用 Workflows、配置至少两个 Provider 实例后，可以导入个人开发工作流。用 `review` 让多个 Agent 评审方案；在本地检出目录用 `develop` 实施、运行检查，再由另一个实例验收。绑定 WebCodex 的项目支持 `review`，远端实施和验证在项目对话里完成。[工作流示例](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#run-multi-agent-development-on-one-machine)
+- **让不同的 Agent 分工。** 启用 Workflows、配置至少两个 Provider 实例后，可以导入个人开发工作流。用 `review` 让多个 Agent 评审方案；在本地检出目录用 `develop` 实施、运行检查，再由另一个实例验收。[工作流示例](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#run-multi-agent-development-on-one-machine)
 - **按剩余额度选模型。** 给同一个工作流角色配置多个候选模型和优先顺序。有额度余量时可以先用高推理配置，再按设定顺序尝试其他候选。每次选择的模型和理由都可以在运行记录里查看。[额度选择规则](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#choose-an-agent-by-available-quota)
 
 ## 从源码运行 · Run from source

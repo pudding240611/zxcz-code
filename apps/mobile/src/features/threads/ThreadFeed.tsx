@@ -97,8 +97,6 @@ import {
   replaceComposerContextReferences,
   formatComposerContextReference,
 } from "@t3tools/shared/composerContextReferences";
-import { remoteWorkspaceEnvironment } from "../../state/remoteWorkspace";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { ComposerContextSheet } from "../../components/ComposerContextSheet";
 import { writeComposerContextClipboard } from "../../lib/composerContextClipboard";
 import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
@@ -3280,7 +3278,6 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     path: string,
     signal: AbortSignal,
     reply: MarkdownLinkReply | undefined,
-    isRemoteWorkspaceProject = false,
   ): Promise<string> => {
     const relativePath = resolveWorkspaceRelativeFilePath(props.workspaceRoot, path);
     if (
@@ -3325,11 +3322,6 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     const lookup = async () => {
       const own = await searchRoot(workspaceRoot);
       let match = pickWorkspaceLinkMatch(relativePath, workspaceRoot, own.entries);
-      // Remote-bound projects must never fall back to searching other local projects or local agent
-      // working directories, which could silently open an unrelated local file.
-      if (isRemoteWorkspaceProject) {
-        return match ?? relativePath;
-      }
       const otherProject = match === null;
       if (otherProject) {
         const threadProjectId = appAtomRegistry.get(
@@ -3466,31 +3458,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
 
     const presentation = resolveMarkdownLinkPresentation(href);
     if (presentation.kind === "file") {
-      const threadProjectId = appAtomRegistry.get(
-        environmentThreadShells.threadShellAtom(
-          scopeThreadRef(props.environmentId, props.threadId),
-        ),
-      )?.projectId;
-      const isRemoteWorkspaceProject =
-        threadProjectId !== undefined &&
-        appAtomRegistry.get(
-          remoteWorkspaceEnvironment.projectTarget(
-            scopeProjectRef(props.environmentId, threadProjectId),
-          ),
-        )?.kind === "webcodex";
-      const normalizedPresentationPath =
-        isRemoteWorkspaceProject && presentation.path.startsWith("/workspace/")
-          ? presentation.path.slice("/workspace/".length)
-          : presentation.path;
-      const path = resolveFileLinkPath(props.workspaceRoot, normalizedPresentationPath);
+      const path = resolveFileLinkPath(props.workspaceRoot, presentation.path);
       if (path === null) return;
-      void findFileLinkTarget(
-        normalizedPresentationPath,
-        path,
-        request.signal,
-        reply,
-        isRemoteWorkspaceProject,
-      ).then((target) => {
+      void findFileLinkTarget(presentation.path, path, request.signal, reply).then((target) => {
         if (request.signal.aborted) return;
         void Haptics.selectionAsync();
         navigation.navigate("ThreadFile", {

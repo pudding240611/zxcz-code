@@ -46,7 +46,6 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
 import {
   isProjectPath,
@@ -158,7 +157,6 @@ const make = Effect.gen(function* () {
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   const projects = yield* ProjectService.ProjectService;
-  const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
   const digest = yield* Digest.Digest;
@@ -253,14 +251,6 @@ const make = Effect.gen(function* () {
     return found.value.id;
   });
 
-  const isBound = (projectId: ProjectId) =>
-    remoteWorkspace
-      .bindingStateForProject(projectId)
-      .pipe(Effect.map(({ status }) => status !== "unbound"));
-  const remoteWorkspaceUnsupported = new WorkflowAgentError({
-    reason:
-      "This agent step requires a local workspace. Use a WebCodex thread for remote changes and checks.",
-  });
   const agents = WorkflowAgents.of({
     isSettled: Effect.fn("WorkflowAgentThreads.isSettled")(function* (turn) {
       if (elsewhere(turn.environment) !== undefined) {
@@ -284,9 +274,7 @@ const make = Effect.gen(function* () {
         outbox.hasPendingSessionDetach(threadId),
       ).pipe(Effect.mapError(failed("Could not confirm the writer settled")));
     }),
-    isWebCodexBound: Effect.fn("WorkflowAgentThreads.isWebCodexBound")(function* (project) {
-      return yield* isBound(yield* projectIdOf(project));
-    }),
+    isWebCodexBound: Effect.fn("WorkflowAgentThreads.isWebCodexBound")(() => Effect.succeed(false)),
     start: Effect.fn("WorkflowAgentThreads.start")(function* (input) {
       const id = yield* idOf(input.key);
       const environment = elsewhere(input.environment);
@@ -350,9 +338,6 @@ const make = Effect.gen(function* () {
             reason: `Thread ${input.thread} no longer exists, so it cannot be continued.`,
           });
         }
-        if (input.localWorkspaceOnly && (yield* isBound(shell.projectId))) {
-          return yield* remoteWorkspaceUnsupported;
-        }
         yield* authorizeIteration(shell.projectId, shell.worktreePath, shell.branch ?? undefined);
         const sent = yield* threads
           .sendToThread({
@@ -381,8 +366,6 @@ const make = Effect.gen(function* () {
         });
       }
       const projectId = yield* projectIdOf(input.project);
-      if (input.localWorkspaceOnly && (yield* isBound(projectId)))
-        return yield* remoteWorkspaceUnsupported;
       const workspace = input.launch?.workspace;
       yield* authorizeIteration(
         projectId,
