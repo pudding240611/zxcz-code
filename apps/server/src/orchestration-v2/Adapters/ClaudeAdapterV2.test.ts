@@ -89,6 +89,7 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ServerConfig from "../../config.ts";
+import { withProviderPrivacyDefaults } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import { T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -375,6 +376,24 @@ describe("ClaudeAdapterV2 native resume history", () => {
 });
 
 describe("ClaudeAdapterV2 runtime query policy", () => {
+  it("keeps explicit fast mode and settings precedence with privacy defaults", () => {
+    const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: {
+        ...CLAUDE_TEST_MODEL_SELECTION,
+        model: "claude-opus-4-6",
+        options: [{ id: "fastMode", value: true }],
+      },
+      nativeThreadId: "privacy-query",
+      resume: false,
+      cwd: "/workspace",
+      environment: withProviderPrivacyDefaults("claudeAgent", { HOME: "/Users/fixture" }),
+      sdkSettings: { env: { DISABLE_TELEMETRY: "" } },
+    });
+    assert.include(options.env, { DISABLE_TELEMETRY: "1", HOME: "/Users/fixture" });
+    assert.deepInclude(options.settings, { fastMode: true, env: { DISABLE_TELEMETRY: "" } });
+    assert.isUndefined(options.env?.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
+  });
+
   it.each([
     "-- --thinking-display omitted",
     "--thinking-display summarized -- --thinking-display omitted",
@@ -3470,6 +3489,12 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
         cli.controlRequests.find((request) => Reflect.get(request, "subtype") === "initialize"),
         { title: "Existing T3 title" },
       );
+      assert.include(cli.spawns[0]?.env, {
+        DISABLE_TELEMETRY: "1",
+        DISABLE_ERROR_REPORTING: "1",
+        CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+      });
+      assert.isUndefined(cli.spawns[0]?.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
       const spawned = JSON.stringify(cli.spawns);
       assert.notInclude(spawned, "--title");
       assert.notInclude(spawned, "--mcp-config");

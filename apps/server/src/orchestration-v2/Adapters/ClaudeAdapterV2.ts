@@ -198,6 +198,10 @@ import { NativeTelemetryClient } from "../../resourceTelemetry/NativeTelemetryCl
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import {
+  scrubProviderHostEnvironment,
+  withProviderPrivacyDefaults,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -1600,7 +1604,7 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
       [...workerArguments, input.method, input.sessionId, encodeClaudeJson(input.options ?? {})],
       {
         env: {
-          ...input.environment,
+          ...withProviderPrivacyDefaults("claudeAgent", input.environment),
           ELECTRON_RUN_AS_NODE: "1",
         },
       },
@@ -1758,6 +1762,10 @@ export const layerQueryRunner: Layer.Layer<
       );
       // Send MCP credentials over stdin to keep them out of SDK argv and inherited command environments.
       const { mcpServers, ...sdkOptions } = input.options;
+      const environment = withProviderPrivacyDefaults(
+        "claudeAgent",
+        sdkOptions.env ?? scrubProviderHostEnvironment("claudeAgent", hostEnvironment),
+      );
       // Jobs the agent starts inherit the thread, so port discovery can attribute their servers.
       let resumeSessionAt = sdkOptions.resumeSessionAt;
       let endsOnFailedRequest = false;
@@ -1766,7 +1774,7 @@ export const layerQueryRunner: Layer.Layer<
           method: "getSessionMessages",
           sessionId: sdkOptions.resume,
           options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
-          environment: sdkOptions.env ?? hostEnvironment,
+          environment,
         }).pipe(
           Effect.flatMap(decodeClaudeHistoryMessages),
           Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
@@ -1785,7 +1793,7 @@ export const layerQueryRunner: Layer.Layer<
         ...sdkOptions,
         ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
         env: {
-          ...(sdkOptions.env ?? hostEnvironment),
+          ...environment,
           // The CLI would re-run a failed request by itself, then run the resume prompt as a second turn.
           ...(input.resume && !endsOnFailedRequest
             ? {

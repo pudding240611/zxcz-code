@@ -34,6 +34,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { appendAcpStderrTail, sanitizeAcpStderrExcerpt } from "./stderr.ts";
 import {
   collectSessionConfigOptionValues,
@@ -102,11 +103,6 @@ export interface AcpSpawnInput {
   readonly extendEnv?: boolean;
   readonly shell?: false;
 }
-
-// A provided env is the complete child environment, as in OpenCodeRuntime. Extending it would
-// put back variables the AppImage scrub deleted, such as a mount-only LD_LIBRARY_PATH.
-const spawnExtendsEnv = (spawn: AcpSpawnInput): boolean =>
-  spawn.extendEnv ?? spawn.env === undefined;
 
 export interface AcpSessionRuntimeOptions {
   readonly spawn: AcpSpawnInput;
@@ -1463,16 +1459,21 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
     );
 
+  // Generic ACP has no driver credential allowlist. Callers provide their resolved instance env.
+  const commandLookupEnv =
+    (options.spawn.extendEnv ?? options.spawn.env === undefined)
+      ? {
+          ...scrubProviderHostEnvironment("acp", yield* HostProcess.Environment),
+          ...options.spawn.env,
+        }
+      : (options.spawn.env ?? {});
   const spawnCommand =
     options.spawn.shell === false
       ? { command: options.spawn.command, args: options.spawn.args, shell: false }
       : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
-          ...(options.spawn.env ? { env: options.spawn.env } : {}),
-          extendEnv: spawnExtendsEnv(options.spawn),
+          env: commandLookupEnv,
+          extendEnv: false,
         });
-  const commandLookupEnv = spawnExtendsEnv(options.spawn)
-    ? { ...process.env, ...options.spawn.env }
-    : (options.spawn.env ?? {});
   const linuxCgroupLease =
     options.ownDescendantProcessGroups === true && options.processGroupPlatform === "linux"
       ? yield* Effect.sync(() => {
@@ -1536,9 +1537,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         };
   const spawnEnvironment =
     linuxCgroupLease === undefined
-      ? options.spawn.env
+      ? commandLookupEnv
       : {
-          ...options.spawn.env,
+          ...commandLookupEnv,
           ELECTRON_RUN_AS_NODE: "1",
           T3_ACP_CGROUP_WRAPPER: "1",
         };
@@ -1546,8 +1547,8 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     .spawn(
       ChildProcess.make(containedSpawnCommand.command, containedSpawnCommand.args, {
         ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}),
-        ...(spawnEnvironment ? { env: spawnEnvironment } : {}),
-        extendEnv: spawnExtendsEnv(options.spawn),
+        env: spawnEnvironment,
+        extendEnv: false,
         // Windows `detached` gives the child its own console, which breaks stdio pipes through
         // `.cmd` shims; taskkill /T cleans up the tree there without it.
         ...(options.ownDetachedProcessGroup === undefined

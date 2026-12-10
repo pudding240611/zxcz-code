@@ -1,3 +1,7 @@
+import {
+  scrubProviderHostEnvironment,
+  withProviderPrivacyDefaults,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import * as NodeURL from "node:url";
 
@@ -57,14 +61,9 @@ const OpenCodeHealthSchema = Schema.Struct({
 const decodeOpenCodeHealth = Schema.decodeUnknownEffect(OpenCodeHealthSchema);
 
 function resolveOpenCodeConfigContent(
-  inputEnvironment: Readonly<Record<string, string | undefined>> | undefined,
-  inheritedEnvironment: Readonly<Record<string, string | undefined>> = process.env,
+  environment: Readonly<Record<string, string | undefined>>,
 ): string {
-  return (
-    inputEnvironment?.OPENCODE_CONFIG_CONTENT ??
-    inheritedEnvironment.OPENCODE_CONFIG_CONTENT ??
-    OPENCODE_EMPTY_CONFIG_CONTENT
-  );
+  return environment.OPENCODE_CONFIG_CONTENT ?? OPENCODE_EMPTY_CONFIG_CONTENT;
 }
 
 export function resolveOpenCodeServerPassword(
@@ -527,13 +526,19 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     "OpenCodeRuntime.runOpenCodeCommand",
   )(
     function* (input) {
-      const spawnCommand = yield* resolveCommand(input.binaryPath, input.args, input.environment);
+      const environment = withProviderPrivacyDefaults(
+        "opencode",
+        input.environment ??
+          scrubProviderHostEnvironment("opencode", yield* HostProcess.Environment),
+      );
+      const spawnCommand = yield* resolveCommand(input.binaryPath, input.args, environment);
       const child = yield* spawner.spawn(
         ChildProcess.make(spawnCommand.command, spawnCommand.args, {
           detached: hostPlatform !== "win32",
           shell: spawnCommand.shell,
           ...(input.cwd ? { cwd: input.cwd } : {}),
-          ...(input.environment ? { env: input.environment } : { extendEnv: true }),
+          env: environment,
+          extendEnv: false,
         }),
       );
       const terminateCommandGroup =
@@ -593,6 +598,10 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     "OpenCodeRuntime.startServerAttempt",
   )(function* (input) {
     const runtimeScope = yield* Scope.Scope;
+    const environment = withProviderPrivacyDefaults(
+      "opencode",
+      input.environment ?? scrubProviderHostEnvironment("opencode", yield* HostProcess.Environment),
+    );
 
     const hostname = input.hostname ?? DEFAULT_HOSTNAME;
     const port =
@@ -619,17 +628,17 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       command: input.binaryPath,
       args,
       name: "opencode",
-      env: input.environment,
+      env: environment,
       shared: true,
     });
-    const spawnCommand = yield* resolveCommand(launch.command, launch.args, input.environment);
+    const spawnCommand = yield* resolveCommand(launch.command, launch.args, environment);
     // A server zxcz Code starts always has a password; without a configured one it is generated and
     // kept in memory.
     const serverPassword =
       resolveOpenCodeServerPassword({
         external: false,
         ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
-        ...(input.environment !== undefined ? { environment: input.environment } : {}),
+        environment,
       }) || Base64Url.encode(yield* random.randomBytes(32));
 
     // Scopes close in reverse order. Forking this before the group kill is
@@ -641,13 +650,11 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           detached: hostPlatform !== "win32",
           shell: spawnCommand.shell,
           env: {
-            ...input.environment,
+            ...environment,
             OPENCODE_SERVER_PASSWORD: serverPassword,
-            // The value is set explicitly (rather than relying on inheritance) because
-            // `extendEnv` is false whenever `input.environment` is provided.
-            OPENCODE_CONFIG_CONTENT: resolveOpenCodeConfigContent(input.environment),
+            OPENCODE_CONFIG_CONTENT: resolveOpenCodeConfigContent(environment),
           },
-          extendEnv: input.environment === undefined,
+          extendEnv: false,
         }),
       )
       .pipe(

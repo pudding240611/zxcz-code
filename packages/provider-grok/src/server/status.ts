@@ -1,3 +1,4 @@
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   type CustomModelSetting,
@@ -397,7 +398,7 @@ const discoverGrokMetadataViaAcpInitialize = Effect.fn(
 
 export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(function* (
   grokSettings: GrokSettings,
-  environment: NodeJS.ProcessEnv = process.env,
+  environment: NodeJS.ProcessEnv = scrubProviderHostEnvironment("grok"),
   cwd?: string,
 ): Effect.fn.Return<
   ServerProviderDraft,

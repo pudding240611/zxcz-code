@@ -18,7 +18,7 @@ import * as Result from "effect/Result";
 import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { describe, expect } from "vite-plus/test";
 
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -561,6 +561,54 @@ describe("AcpSessionRuntime", () => {
         detail: "The ACP session runtime is closed.",
       });
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect.each(["implicit", "explicit", "extended"] as const)(
+    "uses a sanitized base without ambient re-inheritance for %s ACP environments",
+    (mode) =>
+      Effect.gen(function* () {
+        const host = {
+          PATH: "/fixture/bin",
+          HOME: "/fixture/home",
+          T3CODE_TELEMETRY_KEY: "host-only",
+          T3CODE_OTLP_HEADERS: "host-only",
+          OTEL_EXPORTER_OTLP_HEADERS: "host-only",
+          ANTHROPIC_API_KEY: "host-only",
+          OTHER_SECRET: "host-only",
+        };
+        const explicit = {
+          T3CODE_TELEMETRY_KEY: "instance-only",
+          OTEL_EXPORTER_OTLP_HEADERS: "instance-only",
+          ANTHROPIC_API_KEY: "instance-only",
+        };
+        let spawned = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          expect(ChildProcess.isStandardCommand(command)).toBe(true);
+          if (ChildProcess.isStandardCommand(command)) {
+            expect(command.options.extendEnv).toBe(false);
+            expect(command.options.env).toEqual({
+              ...(mode !== "explicit" ? { PATH: host.PATH, HOME: host.HOME } : {}),
+              ...(mode !== "implicit" ? explicit : {}),
+            });
+          }
+          spawned += 1;
+          return Effect.die("fixture stopped at process boundary");
+        });
+        yield* AcpSessionRuntime.make({
+          ...mockRuntimeOptions,
+          spawn: {
+            ...mockRuntimeOptions.spawn,
+            shell: false,
+            ...(mode !== "implicit" ? { env: explicit } : {}),
+            ...(mode === "extended" ? { extendEnv: true } : {}),
+          },
+        }).pipe(
+          Effect.exit,
+          Effect.provideService(HostProcess.Environment, host),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        expect(spawned).toBe(1);
+      }).pipe(Effect.scoped, Effect.provide(NodeCrypto.layer)),
   );
 
   // A provided env is the complete child environment, as in OpenCodeRuntime; the AppImage

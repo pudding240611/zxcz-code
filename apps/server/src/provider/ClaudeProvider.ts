@@ -1,4 +1,7 @@
-import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  scrubProviderHostEnvironment,
+  withProviderPrivacyDefaults,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
 import * as NodeChildProcess from "node:child_process";
 
@@ -294,7 +297,7 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
     mcpServers: {},
     ...(input.managedMcpConfig ? {} : { strictMcpConfig: true }),
     env: {
-      ...providerProbeEnvironment(input.environment),
+      ...withProviderPrivacyDefaults("claudeAgent", providerProbeEnvironment(input.environment)),
       // Disable claude.ai MCP separately; it is discovered outside filesystem config.
       ENABLE_CLAUDEAI_MCP_SERVERS: "false",
       // Skipping this avoids a Windows tasklist | findstr process tree on every refresh.

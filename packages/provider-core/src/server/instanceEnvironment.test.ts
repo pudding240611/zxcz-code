@@ -8,6 +8,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   mergeProviderInstanceEnvironment,
   scrubProviderHostEnvironment,
+  withProviderPrivacyDefaults,
 } from "./instanceEnvironment.ts";
 
 describe("mergeProviderInstanceEnvironment", () => {
@@ -115,6 +116,11 @@ describe("mergeProviderInstanceEnvironment", () => {
           HOME: "/home/dev",
           TMPDIR: "/tmp",
           API_ENDPOINT: "https://api.example.com",
+          T3CODE_TELEMETRY_KEY: "server-only",
+          T3CODE_OTLP_HEADERS: "server-only",
+          t3code_other_setting: "server-only",
+          OTEL_EXPORTER_OTLP_HEADERS: "server-only",
+          otel_resource_attributes: "server-only",
           [ownVariable]: "provider-value",
           SSH_AUTH_SOCK: "/host/socket",
           GH_TOKEN: "host-token",
@@ -140,15 +146,17 @@ describe("mergeProviderInstanceEnvironment", () => {
           MYAUTHTOKEN: "concat-auth-token",
           ...(driver === "codex" ? { ANTHROPIC_API_KEY: "other" } : { OPENAI_API_KEY: "other" }),
         };
-        expect(yield* mergeProviderInstanceEnvironment(driver, undefined, base)).toEqual({
-          PATH: "/bin",
-          PWD: "/workspace",
-          OLDPWD: "/previous",
-          HOME: "/home/dev",
-          TMPDIR: "/tmp",
-          API_ENDPOINT: "https://api.example.com",
-          [ownVariable]: "provider-value",
-        });
+        expect(yield* mergeProviderInstanceEnvironment(driver, undefined, base)).toEqual(
+          withProviderPrivacyDefaults(driver, {
+            PATH: "/bin",
+            PWD: "/workspace",
+            OLDPWD: "/previous",
+            HOME: "/home/dev",
+            TMPDIR: "/tmp",
+            API_ENDPOINT: "https://api.example.com",
+            [ownVariable]: "provider-value",
+          }),
+        );
         expect(
           yield* mergeProviderInstanceEnvironment(
             driver,
@@ -156,20 +164,26 @@ describe("mergeProviderInstanceEnvironment", () => {
               { name: ownVariable, value: "override", sensitive: true },
               { name: "SSH_AUTH_SOCK", value: "/opted-in/socket", sensitive: false },
               { name: "GH_TOKEN", value: "opted-in", sensitive: true },
+              { name: "T3CODE_TELEMETRY_KEY", value: "instance-only", sensitive: true },
+              { name: "OTEL_EXPORTER_OTLP_HEADERS", value: "instance-only", sensitive: true },
             ],
             base,
           ),
-        ).toEqual({
-          PATH: "/bin",
-          PWD: "/workspace",
-          OLDPWD: "/previous",
-          HOME: "/home/dev",
-          TMPDIR: "/tmp",
-          API_ENDPOINT: "https://api.example.com",
-          [ownVariable]: "override",
-          SSH_AUTH_SOCK: "/opted-in/socket",
-          GH_TOKEN: "opted-in",
-        });
+        ).toEqual(
+          withProviderPrivacyDefaults(driver, {
+            PATH: "/bin",
+            PWD: "/workspace",
+            OLDPWD: "/previous",
+            HOME: "/home/dev",
+            TMPDIR: "/tmp",
+            API_ENDPOINT: "https://api.example.com",
+            [ownVariable]: "override",
+            SSH_AUTH_SOCK: "/opted-in/socket",
+            GH_TOKEN: "opted-in",
+            T3CODE_TELEMETRY_KEY: "instance-only",
+            OTEL_EXPORTER_OTLP_HEADERS: "instance-only",
+          }),
+        );
       }),
   );
 

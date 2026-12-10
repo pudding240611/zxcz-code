@@ -81,6 +81,10 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverConfig = yield* Effect.service(ServerConfig.ServerConfig);
   const resolvedEnvironment = environment ?? scrubProviderHostEnvironment("codex");
+  const defaultLaunchArgs = resolveCodexLaunchArgs(
+    codexConfig.launchArgs,
+    environment ?? (yield* HostProcess.Environment),
+  );
 
   const readStreamAsString = <E>(
     operation: string,
@@ -281,7 +285,9 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         requestedModel;
       // The selection's options were chosen for the requested model and may not fit a fallback.
       const fellBack = matchedModel === undefined && model !== requestedModel;
-      const launchArgs = resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment);
+      const launchArgs = resolved
+        ? resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment)
+        : defaultLaunchArgs;
       const reasoningEffort =
         (fellBack
           ? undefined

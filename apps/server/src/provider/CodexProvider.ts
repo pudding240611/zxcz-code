@@ -1000,7 +1000,10 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
   const launch = {
     binaryPath: input.codexSettings.binaryPath,
     homePath: input.codexSettings.homePath,
-    launchArgs: resolveCodexLaunchArgs(input.codexSettings.launchArgs, resolvedEnvironment),
+    launchArgs: resolveCodexLaunchArgs(
+      input.codexSettings.launchArgs,
+      input.environment ?? (yield* HostProcess.Environment),
+    ),
     environment: resolvedEnvironment,
   };
   return yield* input.helper
@@ -1230,7 +1233,10 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     probeTimeoutMs,
     binaryPath: codexSettings.binaryPath,
     homePath: codexSettings.homePath,
-    launchArgs: resolveCodexLaunchArgs(codexSettings.launchArgs, resolvedEnvironment),
+    launchArgs: resolveCodexLaunchArgs(
+      codexSettings.launchArgs,
+      environment ?? (yield* HostProcess.Environment),
+    ),
     cwd: process.cwd(),
     environment: resolvedEnvironment,
     ...(managedAuth ? { skipNativeUsage: true } : {}),

@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import {
   CLAUDE_HOST_SESSION_VARIABLES,
   mergeProviderInstanceEnvironment,
+  withProviderPrivacyDefaults,
   scrubProviderHostEnvironment,
 } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -38,7 +39,10 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   config: Pick<ClaudeSettings, "homePath">,
   baseEnv?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const resolvedBaseEnv = baseEnv ?? scrubProviderHostEnvironment("claudeAgent");
+  const resolvedBaseEnv = withProviderPrivacyDefaults(
+    "claudeAgent",
+    baseEnv ?? scrubProviderHostEnvironment("claudeAgent"),
+  );
   const homePath = config.homePath.trim();
   if (homePath.length === 0) return resolvedBaseEnv;
   const resolvedHomePath = yield* resolveClaudeHomePath(config);

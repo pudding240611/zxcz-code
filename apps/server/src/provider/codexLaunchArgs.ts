@@ -1,3 +1,9 @@
+import type { CodexSettings, ProviderInstanceEnvironment } from "@t3tools/contracts";
+import {
+  applyProviderInstanceEnvironment,
+  mergeProviderInstanceEnvironment,
+} from "@t3tools/provider-core/server/instanceEnvironment";
+import * as Effect from "effect/Effect";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 
@@ -10,6 +16,33 @@ export const resolveCodexLaunchArgs = (
   const override = environment[T3CODE_CODEX_LAUNCH_ARGS_ENV];
   return override?.trim() ? override : launchArgs?.trim() || "";
 };
+
+// Consume host-only launch configuration before stripping it from the child environment.
+export const resolveCodexInstanceLaunch = Effect.fn(function* (
+  config: Pick<CodexSettings, "setupMode" | "launchArgs">,
+  instanceEnvironment: ProviderInstanceEnvironment | undefined,
+  hostEnvironment: NodeJS.ProcessEnv,
+) {
+  const overrides = yield* applyProviderInstanceEnvironment(
+    instanceEnvironment?.filter(
+      (variable) => variable.name.toUpperCase() === T3CODE_CODEX_LAUNCH_ARGS_ENV,
+    ),
+    { [T3CODE_CODEX_LAUNCH_ARGS_ENV]: hostEnvironment[T3CODE_CODEX_LAUNCH_ARGS_ENV] },
+  );
+  const environment = yield* mergeProviderInstanceEnvironment(
+    "codex",
+    instanceEnvironment,
+    hostEnvironment,
+  );
+  delete environment[T3CODE_CODEX_LAUNCH_ARGS_ENV];
+  return {
+    launchArgs:
+      config.setupMode === "managed"
+        ? config.launchArgs
+        : resolveCodexLaunchArgs(config.launchArgs, overrides),
+    environment,
+  };
+});
 
 const codexLaunchArgv = (launchArgs?: string): ReadonlyArray<string> => tokenizeCliArgs(launchArgs);
 
@@ -24,6 +57,8 @@ export const codexAppServerArgs = (launchArgs?: string, strictConfigVersion?: st
     (strictConfigVersion != null &&
       parseSemver(strictConfigVersion) !== null &&
       compareSemverVersions(strictConfigVersion, "0.154.0") >= 0);
+  // App-server defaults analytics off. Do not force analytics/feedback with -c:
+  // CLI overrides would outrank the user's config.toml instead of supplying defaults.
   return ["app-server", ...(setUnloadDelay ? ["-c", "thread_unload_delay_secs=0"] : []), ...args];
 };
 

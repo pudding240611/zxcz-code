@@ -13,6 +13,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodeBuffer from "node:buffer";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { scrubProviderHostEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { gitForWindowsBash, SpawnExecutableResolution } from "@t3tools/shared/shell";
 
 const MAX_LIVE_TERMINALS = 16;
@@ -247,8 +248,11 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             );
           }
           // Thread credentials and identity must come from the requesting session.
+          const baseEnvironment =
+            options.environment ??
+            scrubProviderHostEnvironment("acp", yield* HostProcess.Environment);
           const inheritedEnvironment = Object.fromEntries(
-            Object.entries(options.environment ?? (yield* HostProcess.Environment)).filter(
+            Object.entries(baseEnvironment).filter(
               ([name]) =>
                 !name.toUpperCase().startsWith("T3_ACP_MCP_") &&
                 name.toUpperCase() !== "T3CODE_THREAD_ID",

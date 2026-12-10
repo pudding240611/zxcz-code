@@ -1,3 +1,7 @@
+import {
+  scrubProviderHostEnvironment,
+  withProviderPrivacyDefaults,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   ProviderDriverKind,
@@ -434,7 +438,7 @@ export const buildInitialPiProviderSnapshot = Effect.fn(
 
 export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function* (
   piSettings: PiSettings,
-  environment: NodeJS.ProcessEnv = process.env,
+  environment: NodeJS.ProcessEnv = scrubProviderHostEnvironment("pi"),
   cwd?: string,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
@@ -457,7 +461,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     });
   }
 
-  const probeEnvironment = providerProbeEnvironment(environment);
+  const probeEnvironment = withProviderPrivacyDefaults("pi", providerProbeEnvironment(environment));
   const versionResult = yield* runPiVersionCommand(piSettings, probeEnvironment).pipe(
     Effect.timeoutOption(
       resolveProviderProbeTimeoutMs("pi", VERSION_PROBE_TIMEOUT_MS, environment),
