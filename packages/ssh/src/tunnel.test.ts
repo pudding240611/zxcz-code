@@ -573,7 +573,7 @@ describe("ssh tunnel scripts", () => {
         const environment = yield* HostProcess.Environment;
         for (const folder of (environment.PATH ?? "").split(":")) {
           const nu = `${folder}/nu`;
-          if (folder && (yield* fs.exists(nu))) {
+          if (folder && (yield* fs.exists(nu).pipe(Effect.orElseSucceed(() => false)))) {
             cases.push({ shell: nu, outerShell: nu, expected: "missing" });
             break;
           }

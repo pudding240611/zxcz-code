@@ -73,6 +73,8 @@ vi.mock("expo", () => ({
   requireOptionalNativeModule: () => null,
 }));
 
+vi.mock("expo/fetch", () => ({ fetch: vi.fn() }));
+
 vi.mock("expo-secure-store", () => ({
   deleteItemAsync: mocks.deleteItemAsync,
   getItemAsync: mocks.getItemAsync,

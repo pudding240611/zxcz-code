@@ -38,6 +38,18 @@ const decodeTargetedTestReport = Schema.decodeUnknownOption(
 const executionFailed = () => new RevisionVerificationError({ reason: "execution_failed" });
 const onHost = <A>(run: (signal: AbortSignal) => Promise<A>) =>
   Effect.tryPromise({ try: run, catch: executionFailed });
+const withWallTimeout = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  ms: number,
+): Effect.Effect<A, E | RevisionVerificationError, R> =>
+  Effect.raceFirst(
+    effect,
+    Effect.callback<never, RevisionVerificationError>((resume) => {
+      // @effect-diagnostics-next-line globalTimersInEffect:off -- An OS subprocess deadline uses wall time.
+      const timer = NodeTimers.setTimeout(() => resume(Effect.fail(executionFailed())), ms);
+      return Effect.sync(() => NodeTimers.clearTimeout(timer));
+    }),
+  );
 const hashText = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const VERIFICATION_ENV_ALLOWLIST = new Set([
   "PATH",
@@ -205,7 +217,7 @@ export const legacyWorkspaceRevision = Effect.fn("RevisionVerification.legacyWor
       if (code !== 0) throw new Error("Could not list untracked workspace files.");
       return { headCommit: head.trim() || null, dirtyFingerprint: hash.digest("hex") };
     }).pipe(
-      Effect.timeout("30 seconds"),
+      (effect) => withWallTimeout(effect, 30_000),
       Effect.orElseSucceed(() => ({ headCommit: null, dirtyFingerprint: null })),
     );
   },
@@ -317,10 +329,7 @@ const snapshot = Effect.fn("RevisionVerification.snapshot")(function* (
         : {}),
     } satisfies WorkspaceRevision;
   });
-  return yield* read(cwd, 0).pipe(
-    Effect.timeout("30 seconds"),
-    Effect.orElseSucceed(() => null),
-  );
+  return yield* withWallTimeout(read(cwd, 0), 30_000).pipe(Effect.orElseSucceed(() => null));
 });
 
 type Argv = readonly [string, ...ReadonlyArray<string>];
