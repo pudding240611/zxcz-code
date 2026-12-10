@@ -13,11 +13,11 @@ import OrchestrationV2 from "./Migrations/055_OrchestrationV2.ts";
 // The preview already applied OrchestrationV2 under id 53. Reconciliation moves it
 // to 55 without replaying it; all migrations after the preview boundary still run.
 const expectedPreviewUpgrade = [
-  [53, "PullRequestFilesViewed"],
-  [54, "ProjectionThreadsAutoSettleDisabledAt"],
-  [56, "RemoveRedundantProjectionIndexes"],
+  [53, "PullRequestFilesViewed"] as const,
+  [54, "ProjectionThreadsAutoSettleDisabledAt"] as const,
+  [56, "RemoveRedundantProjectionIndexes"] as const,
   ...migrationManifest.filter(([id]) => id > 56),
-] as const;
+];
 
 const seedPreview = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;

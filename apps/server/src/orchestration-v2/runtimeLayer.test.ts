@@ -354,26 +354,29 @@ const layerProjectionReplayTest = ProjectionReplay.layer.pipe(
   ),
 );
 
-const layerTest = Layer.mergeAll(
-  RuntimeLayer.layer,
-  layerProjectionReplayTest,
-  RuntimeLayer.layerEventSink,
-  ProjectStore.layer,
-  ProjectionStore.layer,
-  EffectOutbox.layer,
-  ThreadCommandExecutor.layer,
-).pipe(
-  Layer.provide(McpSessionRegistryTestkit.layer),
-  Layer.provide(McpProviderSessions.layer),
-  Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(layerCheckpointStoreTest),
-  Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
-  Layer.provide(layerTestProviderInstanceRegistry),
-  Layer.provide(layerGitWorkflowTest),
-  Layer.provide(layerProjectServiceTest),
-  Layer.provide(layerPlatformTest),
-);
+const makeLayerTest = (settings?: Parameters<typeof ServerSettings.layerTest>[0]) =>
+  Layer.mergeAll(
+    RuntimeLayer.layer,
+    layerProjectionReplayTest,
+    RuntimeLayer.layerEventSink,
+    ProjectStore.layer,
+    ProjectionStore.layer,
+    EffectOutbox.layer,
+    ThreadCommandExecutor.layer,
+  ).pipe(
+    Layer.provide(McpSessionRegistryTestkit.layer),
+    Layer.provide(McpProviderSessions.layer),
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.provide(layerCheckpointStoreTest),
+    Layer.provide(layerServerConfig),
+    Layer.provide(ServerSettings.layerTest(settings)),
+    Layer.provide(layerTestProviderInstanceRegistry),
+    Layer.provide(layerGitWorkflowTest),
+    Layer.provide(layerProjectServiceTest),
+    Layer.provide(layerPlatformTest),
+  );
+
+const layerTest = makeLayerTest();
 
 const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionReplayTest).pipe(
   Layer.provide(McpSessionRegistryTestkit.layer),
@@ -13817,7 +13820,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("shared application data plane", (
   );
 });
 
-it.layer(layerTest)("usage-limit recovery", (it) => {
+it.layer(makeLayerTest({ autoResumeLimitedThreads: true }))("usage-limit recovery", (it) => {
   it.effect.each(["interrupted", "usage_limit"] as const)(
     "manually resumes an %s run ahead of its queued message only once",
     (reason) =>
@@ -13944,7 +13947,11 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           const armed = (yield* orchestrator.getShellSnapshot()).threads.find(
             (thread) => thread.id === threadId,
           )!;
-          scheduledResume = limitRecoveryCommand(armed, true, Date.parse(resetAt));
+          scheduledResume = limitRecoveryCommand(
+            armed,
+            true,
+            Date.parse(armed.limitRecovery?.wakeAt ?? resetAt),
+          );
           assert.isNotNull(scheduledResume);
         }
         const resume = (suffix: string) => ({
@@ -14053,8 +14060,8 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           text: "Run after recovery.",
           attachments: [],
           dispatchMode: { type: "queue_after_active" },
-          createdBy: "user",
-          creationSource: "web",
+          createdBy: "agent",
+          creationSource: "server",
         });
       }
       const projection = yield* orchestrator.getThreadProjection(threadId);
@@ -14241,24 +14248,43 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           resetAt,
           autoResume: false,
           snooze: false,
+          cancelled: true,
           requestId: CommandId.make(`recovery:stop:${scenario}`),
         });
       }
       const armCommand = stopBeforeArm
-        ? { ...arm, commandId: CommandId.make(`recovery:explicit-rearm:${scenario}`) }
+        ? {
+            ...arm,
+            commandId: CommandId.make(`recovery:explicit-rearm:${scenario}`),
+            limitRecovery: { runId: run.id, resetAt, autoResume, snooze },
+          }
         : arm;
       if (stopBeforeArm) yield* orchestrator.dispatch(armCommand);
       else yield* orchestrator.autoArmLimitRecovery(automaticArm);
       let armedShell = (yield* orchestrator.getShellSnapshot()).threads.find(
         (thread) => thread.id === threadId,
       )!;
-      assert.deepEqual(armedShell.limitRecovery, {
-        runId: run.id,
-        resetAt,
-        autoResume,
-        snooze,
-        requestId: armCommand.commandId,
-      });
+      assert.deepEqual(
+        armedShell.limitRecovery,
+        stopBeforeArm
+          ? {
+              runId: run.id,
+              resetAt,
+              ...(autoResume ? { wakeAt: resetAt } : {}),
+              source: "explicit",
+              autoResume,
+              snooze,
+              cancelled: false,
+              requestId: armCommand.commandId,
+            }
+          : {
+              ...arm.limitRecovery,
+              autoResume,
+              snooze,
+              cancelled: false,
+              requestId: armCommand.commandId,
+            },
+      );
       if (snooze)
         assert.equal(DateTime.toEpochMillis(armedShell.snoozedUntil!), Date.parse(resetAt));
       if (scenario === "cancel-resume-keep-snooze") {
@@ -14358,7 +14384,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         });
         assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.snoozedUntil);
       }
-      assert.isNull(limitRecoveryCommand(armedShell, true, DateTime.toEpochMillis(now)));
+      assert.isNull(limitRecoveryCommand(armedShell, autoResume, DateTime.toEpochMillis(now)));
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(`recovery:early:${scenario}`),
@@ -14375,10 +14401,15 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         (yield* orchestrator.getThreadProjection(threadId)).runs,
         scenario === "queued-resume" ? 2 : 1,
       );
-      yield* TestClock.adjust("1 minute");
+      const currentMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const targetMs = Math.max(
+        Date.parse(resetAt),
+        Date.parse(armedShell.limitRecovery?.wakeAt ?? resetAt),
+      );
+      yield* TestClock.adjust(`${Math.max(0, targetMs - currentMs)} millis`);
       const resume = limitRecoveryCommand(
         armedShell,
-        true,
+        autoResume,
         DateTime.toEpochMillis(yield* DateTime.now),
       );
       if (autoResume && scenario !== "cancel-resume-keep-snooze") assert.isNotNull(resume);
