@@ -235,23 +235,6 @@ import {
   GuestShareCreateResult,
 } from "./guestShare.ts";
 import { PullRequestReviewGuideResult } from "./pullRequestReviewGuide.ts";
-import {
-  RemoteWorkspaceConfigureInput,
-  RemoteWorkspaceListProjectJobsInput,
-  RemoteWorkspaceProjectJobs,
-  RemoteWorkspaceRpcError,
-  RemoteWorkspaceSetProjectBindingInput,
-  RemoteWorkspaceStatus,
-  WebCodexHubConfigureInput,
-  WebCodexHubCreatePairingCodeInput,
-  WebCodexHubInstallInput,
-  WebCodexHubRevokeRunnerInput,
-  WebCodexHubRevokeRunnerResult,
-  WebCodexHubRpcError,
-  WebCodexHubStatus,
-  WebCodexPairingResult,
-  WebCodexRunnersAndProjects,
-} from "./remoteWorkspace.ts";
 import * as Memory from "./memory.ts";
 import * as OptimizationProposals from "./optimizationProposals.ts";
 import * as UpstreamRadar from "./upstreamRadar.ts";
@@ -764,19 +747,6 @@ export const WS_METHODS = {
   optimizationProposalsPullMuse: "optimizationProposals.pullMuse",
   upstreamRadarListSources: "upstreamRadar.listSources",
   upstreamRadarScan: "upstreamRadar.scan",
-  remoteWorkspaceGetStatus: "remoteWorkspace.getStatus",
-  remoteWorkspaceConfigure: "remoteWorkspace.configure",
-  remoteWorkspaceSetProjectBinding: "remoteWorkspace.setProjectBinding",
-  remoteWorkspaceListProjectJobs: "remoteWorkspace.listProjectJobs",
-  remoteWorkspaceHubStatus: "remoteWorkspace.hubStatus",
-  remoteWorkspaceHubConfigure: "remoteWorkspace.hubConfigure",
-  remoteWorkspaceHubStart: "remoteWorkspace.hubStart",
-  remoteWorkspaceHubStop: "remoteWorkspace.hubStop",
-  remoteWorkspaceHubRestart: "remoteWorkspace.hubRestart",
-  remoteWorkspaceHubInstallOrUpgrade: "remoteWorkspace.hubInstallOrUpgrade",
-  remoteWorkspaceHubCreatePairingCode: "remoteWorkspace.hubCreatePairingCode",
-  remoteWorkspaceHubListRunnersAndProjects: "remoteWorkspace.hubListRunnersAndProjects",
-  remoteWorkspaceHubRevokeRunner: "remoteWorkspace.hubRevokeRunner",
 
   sourceControlLookupRepository: "sourceControl.lookupRepository",
   sourceControlCloneRepository: "sourceControl.cloneRepository",
@@ -1739,100 +1709,6 @@ const WsUpstreamRadarScanRpc = Rpc.make(WS_METHODS.upstreamRadarScan, {
   payload: UpstreamRadar.UpstreamRadarScanInput,
   success: UpstreamRadar.UpstreamRadarScanResult,
   error: UpstreamRadarError,
-});
-
-const RemoteWorkspaceError = Schema.Union([RemoteWorkspaceRpcError, EnvironmentAuthorizationError]);
-
-const WsRemoteWorkspaceGetStatusRpc = Rpc.make(WS_METHODS.remoteWorkspaceGetStatus, {
-  payload: Schema.Struct({}),
-  success: RemoteWorkspaceStatus,
-  error: RemoteWorkspaceError,
-});
-
-const WsRemoteWorkspaceConfigureRpc = Rpc.make(WS_METHODS.remoteWorkspaceConfigure, {
-  payload: RemoteWorkspaceConfigureInput,
-  success: RemoteWorkspaceStatus,
-  error: RemoteWorkspaceError,
-});
-
-const WsRemoteWorkspaceSetProjectBindingRpc = Rpc.make(
-  WS_METHODS.remoteWorkspaceSetProjectBinding,
-  {
-    payload: RemoteWorkspaceSetProjectBindingInput,
-    success: RemoteWorkspaceStatus,
-    error: RemoteWorkspaceError,
-  },
-);
-
-const WsRemoteWorkspaceListProjectJobsRpc = Rpc.make(WS_METHODS.remoteWorkspaceListProjectJobs, {
-  payload: RemoteWorkspaceListProjectJobsInput,
-  success: RemoteWorkspaceProjectJobs,
-  error: RemoteWorkspaceError,
-});
-
-const WebCodexHubError = Schema.Union([WebCodexHubRpcError, EnvironmentAuthorizationError]);
-
-const WsRemoteWorkspaceHubStatusRpc = Rpc.make(WS_METHODS.remoteWorkspaceHubStatus, {
-  payload: Schema.Struct({}),
-  success: WebCodexHubStatus,
-  error: WebCodexHubError,
-});
-
-const WsRemoteWorkspaceHubConfigureRpc = Rpc.make(WS_METHODS.remoteWorkspaceHubConfigure, {
-  payload: WebCodexHubConfigureInput,
-  success: WebCodexHubStatus,
-  error: WebCodexHubError,
-});
-
-const WsRemoteWorkspaceHubStartRpc = Rpc.make(WS_METHODS.remoteWorkspaceHubStart, {
-  payload: Schema.Struct({}),
-  success: WebCodexHubStatus,
-  error: WebCodexHubError,
-});
-
-const WsRemoteWorkspaceHubStopRpc = Rpc.make(WS_METHODS.remoteWorkspaceHubStop, {
-  payload: Schema.Struct({}),
-  success: WebCodexHubStatus,
-  error: WebCodexHubError,
-});
-
-const WsRemoteWorkspaceHubRestartRpc = Rpc.make(WS_METHODS.remoteWorkspaceHubRestart, {
-  payload: Schema.Struct({}),
-  success: WebCodexHubStatus,
-  error: WebCodexHubError,
-});
-
-const WsRemoteWorkspaceHubInstallOrUpgradeRpc = Rpc.make(
-  WS_METHODS.remoteWorkspaceHubInstallOrUpgrade,
-  {
-    payload: WebCodexHubInstallInput,
-    success: WebCodexHubStatus,
-    error: WebCodexHubError,
-  },
-);
-
-const WsRemoteWorkspaceHubCreatePairingCodeRpc = Rpc.make(
-  WS_METHODS.remoteWorkspaceHubCreatePairingCode,
-  {
-    payload: WebCodexHubCreatePairingCodeInput,
-    success: WebCodexPairingResult,
-    error: WebCodexHubError,
-  },
-);
-
-const WsRemoteWorkspaceHubListRunnersAndProjectsRpc = Rpc.make(
-  WS_METHODS.remoteWorkspaceHubListRunnersAndProjects,
-  {
-    payload: Schema.Struct({}),
-    success: WebCodexRunnersAndProjects,
-    error: WebCodexHubError,
-  },
-);
-
-const WsRemoteWorkspaceHubRevokeRunnerRpc = Rpc.make(WS_METHODS.remoteWorkspaceHubRevokeRunner, {
-  payload: WebCodexHubRevokeRunnerInput,
-  success: WebCodexHubRevokeRunnerResult,
-  error: WebCodexHubError,
 });
 
 const WsSourceControlLookupRepositoryRpc = Rpc.make(WS_METHODS.sourceControlLookupRepository, {
@@ -2810,19 +2686,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsOptimizationProposalsPullMuseRpc,
   WsUpstreamRadarListSourcesRpc,
   WsUpstreamRadarScanRpc,
-  WsRemoteWorkspaceGetStatusRpc,
-  WsRemoteWorkspaceConfigureRpc,
-  WsRemoteWorkspaceSetProjectBindingRpc,
-  WsRemoteWorkspaceListProjectJobsRpc,
-  WsRemoteWorkspaceHubStatusRpc,
-  WsRemoteWorkspaceHubConfigureRpc,
-  WsRemoteWorkspaceHubStartRpc,
-  WsRemoteWorkspaceHubStopRpc,
-  WsRemoteWorkspaceHubRestartRpc,
-  WsRemoteWorkspaceHubInstallOrUpgradeRpc,
-  WsRemoteWorkspaceHubCreatePairingCodeRpc,
-  WsRemoteWorkspaceHubListRunnersAndProjectsRpc,
-  WsRemoteWorkspaceHubRevokeRunnerRpc,
   WsGuestShareCreateRpc,
   WsServerProbeRpc,
   WsServerGetConfigRpc,

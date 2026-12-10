@@ -1,4 +1,3 @@
-import { remoteWorkspaceEnvironment } from "../state/remoteWorkspace";
 import {
   memoryCopy,
   memoryRecallModes,
@@ -174,7 +173,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult } from "effect/reactivity";
 import { isElectron } from "../env";
 import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
 import { composerRequiresModifier } from "../composer-logic";
@@ -489,8 +488,6 @@ type ChatViewProps =
 const DismissedFallbackWindowSchema = Schema.NullOr(Schema.String);
 
 const ignoreComposerFocus = () => {};
-
-const noRemoteMemoryTarget = Atom.make(null);
 
 export default function ChatView(props: ChatViewProps) {
   const gt = useGT();
@@ -1919,14 +1916,6 @@ export default function ChatView(props: ChatViewProps) {
     }
   }, [environmentId, gitStatusCwd, liveIsGitRepo]);
   const isGitRepo = liveIsGitRepo ?? recallCheckoutIsRepo(environmentId, gitStatusCwd) ?? true;
-  const activeRemoteProjectTarget = useAtomValue(
-    activeProject
-      ? remoteWorkspaceEnvironment.projectTarget(
-          scopeProjectRef(activeProject.environmentId, activeProject.id),
-        )
-      : noRemoteMemoryTarget,
-  );
-  const isRemoteWorkspaceProject = activeRemoteProjectTarget?.kind === "webcodex";
   // A plain folder holding tracked repositories has turn diffs without being a Git repository.
   const diffAvailable =
     isGitRepo ||
@@ -3194,16 +3183,6 @@ export default function ChatView(props: ChatViewProps) {
   const canReadMemory = useAtomValue(
     memoryEnvironment.canRead(memoryProject?.environmentId ?? null),
   );
-  const remoteMemoryTarget = useAtomValue(
-    memoryProject &&
-      canReadPrivateThread &&
-      canReadMemory &&
-      memoryCapabilities?.privateMemoryRecallScope === true
-      ? remoteWorkspaceEnvironment.projectTarget(
-          scopeProjectRef(memoryProject.environmentId, memoryProject.id),
-        )
-      : noRemoteMemoryTarget,
-  );
   const memoryPolicy = useEnvironmentQuery(
     memoryProject && canReadMemory && memoryCapabilities?.privateMemoryRecallScope === true
       ? memoryEnvironment.policy(memoryProject.environmentId, {
@@ -3217,11 +3196,7 @@ export default function ChatView(props: ChatViewProps) {
   const memoryRecallScope = privateMemoryLaunchPreference({
     capabilities: memoryCapabilities,
     canRead: canReadMemory,
-    freshTopLevel:
-      memoryProject !== null &&
-      canOperateThread &&
-      canReadPrivateThread &&
-      remoteMemoryTarget?.kind === "local",
+    freshTopLevel: memoryProject !== null && canOperateThread && canReadPrivateThread,
     recallMode: effectiveMemoryRecall,
     optedIn: true,
   });
@@ -4205,10 +4180,8 @@ export default function ChatView(props: ChatViewProps) {
                                   projectId={activeThread.projectId}
                                   worktreePath={activeThread.worktreePath}
                                   isServerThread={isServerThread}
-                                  showGitControls={
-                                    workspaceModesOffered && !isRemoteWorkspaceProject
-                                  }
-                                  showBranchControls={isGitRepo && !isRemoteWorkspaceProject}
+                                  showGitControls={workspaceModesOffered}
+                                  showBranchControls={isGitRepo}
                                   {...(routeKind === "draft" && draftId ? { draftId } : {})}
                                   onEnvModeChange={onEnvModeChangeStable}
                                   startFromOrigin={startFromOrigin}
@@ -4331,8 +4304,8 @@ export default function ChatView(props: ChatViewProps) {
                   }
                   gitCwd={gitCwd}
                   workspaceMutationId={workspaceRevision.revision}
-                  isGitRepo={isGitRepo && !isRemoteWorkspaceProject}
-                  offersWorkspaceModes={workspaceModesOffered && !isRemoteWorkspaceProject}
+                  isGitRepo={isGitRepo}
+                  offersWorkspaceModes={workspaceModesOffered}
                   envLocked={envLocked}
                   availableEnvironments={logicalProjectEnvironments}
                   autoEnvironmentLabel={autoEnvironmentLabel}

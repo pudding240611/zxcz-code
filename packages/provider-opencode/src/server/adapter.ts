@@ -1116,22 +1116,6 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             Effect.map(({ data }) => data?.["t3-code"]?.status === "connected"),
             Effect.orElseSucceed(() => false),
           ));
-        if (hasT3Mcp && mcpSession?.webcodexEndpoint !== undefined) {
-          yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", (signal) =>
-            client.mcp.add(
-              {
-                name: "webcodex",
-                config: {
-                  type: "remote",
-                  url: mcpSession.webcodexEndpoint!,
-                  headers: { Authorization: mcpSession.authorizationHeader },
-                  oauth: false,
-                },
-              },
-              { signal },
-            ),
-          ).pipe(Effect.timeout("5 seconds"), Effect.ignore);
-        }
         const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(
           hasT3Mcp,
           mcpSession?.capabilities?.has("device") === true,

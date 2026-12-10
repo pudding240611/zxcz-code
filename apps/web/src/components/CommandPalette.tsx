@@ -77,7 +77,6 @@ import {
   FolderIcon,
   LightbulbIcon,
   RadarIcon,
-  CloudIcon,
   FolderPlusIcon,
   MessageSquareDashedIcon,
   LinkIcon,
@@ -274,7 +273,6 @@ import {
 } from "./CommandPaletteThreadItems";
 import { useCommandPaletteSettingsItems } from "./CommandPaletteSettingsItems";
 import { projectOptimizationProposalsLocation } from "./settings/ProjectOptimizationProposalsSettings.logic";
-import { projectRemoteWorkspaceLocation } from "./settings/ProjectRemoteWorkspaceSettings.logic";
 import { useCommandPaletteThemeItems } from "./CommandPaletteThemeItems";
 import {
   PORT_FORWARD_GROUP_PREFIX,
@@ -1924,19 +1922,6 @@ function OpenCommandPaletteDialog(props: {
       member.id === currentProjectId,
   );
   if (currentProjectGroup && currentProjectCheckout) {
-    actionItems.push({
-      kind: "action",
-      value: "action:project-remote-workspace",
-      searchTerms: ["WebCodex", "remote workspace", "runner", "target"],
-      title: gt("WebCodex remote workspace"),
-      description: currentProjectGroup.displayName,
-      icon: <CloudIcon className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        await navigate(
-          projectRemoteWorkspaceLocation(currentProjectGroup.projectKey, currentProjectCheckout),
-        );
-      },
-    });
     actionItems.push({
       kind: "action",
       value: "action:project-optimization-proposals",

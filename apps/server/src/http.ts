@@ -75,7 +75,6 @@ import {
   browserApiCorsAllowedMethods,
   DESKTOP_RENDERER_ORIGINS,
   MCP_HTTP_PATH,
-  WEBCODEX_MCP_HTTP_PATH,
 } from "./httpCors.ts";
 import { requestUrl } from "./requestUrl.ts";
 
@@ -346,7 +345,7 @@ export const layerBrowserApiCors = Layer.unwrap(
         const withDevCors = devCors ? devCors(httpEffect) : undefined;
         return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
           const pathname = request.url.split("?", 1)[0];
-          if (pathname === MCP_HTTP_PATH || pathname === WEBCODEX_MCP_HTTP_PATH) return httpEffect;
+          if (pathname === MCP_HTTP_PATH) return httpEffect;
           if (!withDevCors) return withWildcardCors;
           if (request.headers.origin !== undefined) return withDevCors;
           if (request.method === "OPTIONS") {

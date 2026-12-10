@@ -8,7 +8,7 @@ export const fr = {
   source: "Code source",
   language: "Langue",
   bindTitle: "Compiler sur une autre machine",
-  bind: "Associez le projet à un WebCodex Runner. L’agent peut modifier la copie distante et y lancer des vérifications. Le terminal intégré et Git utilisent toujours la copie locale.",
+  bind: "Exécutez un environnement zxcz Code natif sur chaque hôte ou conteneur de développement et connectez-vous depuis le bureau, le web ou le mobile via Tailscale ou des liens pair-à-pair.",
   workflowTitle: "Confier la revue à un autre agent",
   workflow:
     "Le workflow de développement personnel répartit la planification, la réalisation et la vérification entre plusieurs instances de fournisseurs.",
@@ -18,7 +18,7 @@ export const fr = {
   guides: "Guide de développement",
   releases: "Versions publiées",
   workflows: "Guide du workflow",
-  remote: "Configurer le Runner",
+  remote: "Guide d’accès à distance",
   issue: "Signaler un problème",
   notice:
     "Fork non officiel de T3 Code, maintenu indépendamment par zxcz. T3 Tools, Inc. n’est pas affiliée à ce projet, ne le maintient pas et ne le soutient pas.",

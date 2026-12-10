@@ -106,7 +106,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Function from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -121,8 +120,6 @@ import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachme
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
-import { ServerSettingsService } from "../../serverSettings.ts";
-import * as RemoteWorkspace from "../../workspace/RemoteWorkspace.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import {
@@ -1781,15 +1778,6 @@ function codexThreadRuntimeParams(input: {
               enabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
               omit_tools_from: ["code_mode", "deferred"],
             },
-            ...(mcpSession?.webcodexEndpoint === undefined
-              ? {}
-              : {
-                  "mcp_servers.webcodex": {
-                    url: mcpSession.webcodexEndpoint,
-                    tool_timeout_sec: CODEX_T3_MCP_TOOL_TIMEOUT_SEC,
-                    http_headers: { Authorization: mcpSession.authorizationHeader },
-                  },
-                }),
           }),
     },
   };
@@ -2167,12 +2155,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   adapterOptions: CodexAdapterV2Options,
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-  const remoteWorkspace = Option.getOrUndefined(
-    yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace),
-  );
-  const runtimeModeCeiling = Option.getOrUndefined(
-    yield* Effect.serviceOption(ServerSettingsService),
-  )?.managedPolicy?.limits?.maxRuntimeMode;
   // The elicitation handler shows zxcz Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const readMcpSession = (threadId: ThreadId | null) =>
@@ -6664,26 +6646,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const ownRequest = CODEX_T3_MCP_SERVERS.has(payload.serverName)
               ? yield* mcpSessions.findApprovalRequest(context.input.threadId, payload.message)
               : undefined;
-            const metadata = Predicate.isObject(payload._meta) ? payload._meta : undefined;
-            const remoteMutation =
-              ownRequest === undefined &&
-              CODEX_T3_MCP_SERVERS.has(payload.serverName) &&
-              metadata?.["codex_approval_kind"] === "mcp_tool_call"
-                ? RemoteWorkspace.mutationToolForMcpName(metadata["tool_name"])
-                : undefined;
-            if (
-              remoteMutation !== undefined &&
-              (remoteWorkspace === undefined ||
-                !(yield* remoteWorkspace
-                  .checkMutationAccess(context.input.threadId, remoteMutation, {
-                    providerInstanceId: adapterOptions.instanceId,
-                    attemptId: context.input.attemptId,
-                    ...(runtimeModeCeiling === undefined ? {} : { ceiling: runtimeModeCeiling }),
-                  })
-                  .pipe(Effect.isSuccess)))
-            ) {
-              return { action: "cancel" } satisfies CodexSchema.McpServerElicitationRequestResponse;
-            }
 
             // zxcz Code asks only when a person has to answer, so its own request is never
             // answered here: a turn's runtime mode alone does not say the thread is in Full access.

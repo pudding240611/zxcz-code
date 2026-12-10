@@ -16,7 +16,6 @@ import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as Option from "effect/Option";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
@@ -172,9 +171,7 @@ export interface McpInvocationScope {
   readonly origin?: string | undefined;
   /** False when the calling thread's project is on no forge zxcz Code reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
-  readonly remoteWorkspaceBound?: Effect.Effect<boolean>;
   readonly memoryToolVisible?: (name: string) => Effect.Effect<boolean>;
-  readonly remoteMutationVisible?: (name: string) => Effect.Effect<boolean>;
   readonly runOutputRequested?: Effect.Effect<boolean>;
   /** Set from `t3-tool-exposure` when an ACP client defers optional zxcz Code MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
@@ -238,23 +235,6 @@ export const hiddenFromReadOnlyClients = (): boolean => {
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.client?.access !== "read-only";
 };
-
-export const hasRemoteWorkspace = Effect.serviceOption(McpInvocationContext).pipe(
-  Effect.flatMap((scope) => {
-    const invocation = Option.getOrUndefined(scope);
-    return invocation?.thread === undefined
-      ? Effect.succeed(false)
-      : (invocation.remoteWorkspaceBound ?? Effect.succeed(false));
-  }),
-);
-
-export const remoteToolVisible = Effect.fn("McpInvocationContext.remoteToolVisible")(function* (
-  name: string,
-) {
-  if (!(yield* hasRemoteWorkspace)) return false;
-  const scope = yield* Effect.serviceOption(McpInvocationContext);
-  return yield* Option.getOrUndefined(scope)?.remoteMutationVisible?.(name) ?? Effect.succeed(true);
-});
 
 /** `hiddenFromOutsideClients`, and hidden from a thread whose provider cannot hold for background work. */
 export const hiddenWithoutBackgroundWait = (): boolean => {

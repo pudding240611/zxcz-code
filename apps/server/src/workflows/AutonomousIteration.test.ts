@@ -25,7 +25,6 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as IterationSteps from "./IterationSteps.ts";
 import * as IterationWorkspace from "./IterationWorkspace.ts";
 import * as RevisionVerification from "./RevisionVerification.ts";
@@ -400,13 +399,8 @@ it.effect(
     }).pipe(Effect.provide(bank)),
 );
 
-type Binding = Effect.Success<
-  ReturnType<RemoteWorkspace.RemoteWorkspace["Service"]["bindingStateForProject"]>
->;
-
 const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
   behavior: "approve" | "reject" | "drift" | "red" | "repair-verify" | "hold" | "quota",
-  binding: Binding = { status: "unbound" },
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -447,7 +441,7 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
   let holdWriter = behavior === "hold";
   let overQuota = behavior === "quota";
   const agents = Layer.succeed(WorkflowAgents, {
-    isWebCodexBound: () => Effect.succeed(binding.status !== "unbound"),
+    isWebCodexBound: () => Effect.succeed(false),
     isSettled: () => Effect.succeed(!holdWriter),
     interrupt: () => Effect.succeed("stopped"),
     start: (request) =>
@@ -509,9 +503,6 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
         })),
       ),
   });
-  const remote = Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-    bindingStateForProject: () => Effect.succeed(binding),
-  });
   const scoped = Layer.succeedContext(
     yield* Effect.context<
       | SqlClient.SqlClient
@@ -526,7 +517,7 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
   );
   const workspace = IterationWorkspace.layer.pipe(
     Layer.provide(RevisionVerification.layer),
-    Layer.provide(Layer.merge(scoped, remote)),
+    Layer.provide(scoped),
   );
   const steps = IterationSteps.layer.pipe(
     Layer.provide(workspace),
@@ -534,7 +525,6 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
     Layer.provide(
       Layer.mergeAll(
         scoped,
-        remote,
         Layer.mock(ServerEnvironment)({
           getEnvironmentId: Effect.succeed(EnvironmentId.make("test")),
         }),
@@ -594,12 +584,6 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
     base,
     held,
     workspace,
-    bindRemote: Effect.sync(() => {
-      binding = {
-        status: "active",
-        target: { project: "remote", originFingerprint: "fingerprint" },
-      };
-    }),
     recoverQuota: Effect.sync(() => {
       overQuota = false;
     }),
@@ -701,22 +685,6 @@ it.live(
   () => exercise("repair-verify", "kept"),
 );
 
-it.live.each<Binding>([
-  { status: "active", target: { project: "remote", originFingerprint: "fingerprint" } },
-  { status: "unavailable", project: "remote", reason: "offline" },
-])("stops before launching or creating a worktree for a $status binding", (binding) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const test = yield* fixture("approve", binding);
-    const run = yield* test.boot(Effect.flatMap(test.start, ({ runId }) => test.ended(runId)));
-    assert.equal(run.status, "stopped", run.detail ?? "");
-    assert.isEmpty(test.launches);
-    assert.isEmpty(yield* fs.readDirectory(test.worktreesDir));
-    assert.isEmpty(yield* test.receipt);
-    yield* test.unchanged;
-  }).pipe(Effect.provide(integration)),
-);
-
 it.live("rejects a symbolic iteration ref without deleting its target", () =>
   Effect.gen(function* () {
     const test = yield* fixture("approve");
@@ -814,7 +782,7 @@ it.live.each(["initial publication", "identity publication", "cancellation"] as 
     }).pipe(Effect.provide(integration)),
 );
 
-it.live.each(["no project change", "archive", "WebCodex rebind", "tracked folders"])(
+it.live.each(["no project change", "archive", "tracked folders"])(
   "cleans up a cancelled workflow after restoring its SQLite journal with %s",
   (change) =>
     Effect.gen(function* () {
@@ -830,8 +798,6 @@ it.live.each(["no project change", "archive", "WebCodex rebind", "tracked folder
       const sql = yield* SqlClient.SqlClient;
       if (change === "archive") {
         yield* sql`UPDATE projection_projects SET archived_at = '2026-01-01' WHERE project_id = ${projectId}`;
-      } else if (change === "WebCodex rebind") {
-        yield* test.bindRemote;
       } else if (change === "tracked folders") {
         yield* sql`UPDATE projection_projects SET tracked_folders_json = '[{"path":"/fixture/src","name":"src"}]' WHERE project_id = ${projectId}`;
       }

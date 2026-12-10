@@ -18,45 +18,18 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
-import * as RemoteWorkspace from "./RemoteWorkspace.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
-const REMOTE_WORKSPACE_VIRTUAL_PREFIX = "/workspace/";
-
-const normalizeRemoteRelativePath = (raw: string): string | undefined => {
-  let normalized = raw.trim().replaceAll("\\", "/");
-  if (normalized.startsWith(REMOTE_WORKSPACE_VIRTUAL_PREFIX)) {
-    normalized = normalized.slice(REMOTE_WORKSPACE_VIRTUAL_PREFIX.length);
-  }
-  if (
-    normalized.length === 0 ||
-    normalized.startsWith("/") ||
-    normalized.startsWith("~") ||
-    /^[A-Za-z]:/.test(normalized) ||
-    /[\p{Cc}]/u.test(normalized)
-  ) {
-    return undefined;
-  }
-  const segments = normalized.split("/");
-  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
-    return undefined;
-  }
-  return normalized;
-};
-
-const isJsonObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 // NTFS reaches .git through trailing dots/spaces, stream suffixes and GIT~1; compare uppercased names.
 const isGitMetadataName = (segment: string) => {
@@ -190,7 +163,6 @@ export const make = Effect.gen(function* () {
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
-  const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
@@ -408,161 +380,9 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  const readRemoteFile = Effect.fn("WorkspaceFileSystem.readRemoteFile")(function* (
-    remoteService: RemoteWorkspace.RemoteWorkspace["Service"],
-    remote: RemoteWorkspace.ResolvedRemoteProjectForCwd,
-    input: ProjectReadFileInput,
-  ) {
-    const normalizedRelPath = normalizeRemoteRelativePath(input.relativePath);
-    if (normalizedRelPath === undefined) {
-      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
-        workspaceRoot: input.cwd,
-        relativePath: input.relativePath,
-      });
-    }
-    const callResult = yield* remoteService
-      .callReadOnlyForProject(remote.projectId, "read_files", {
-        items: [{ path: normalizedRelPath }],
-        with_line_numbers: false,
-        max_result_bytes: PROJECT_READ_FILE_MAX_BYTES,
-      })
-      .pipe(
-        Effect.mapError((error) =>
-          error.reason === "invalid_path"
-            ? new WorkspacePaths.WorkspacePathOutsideRootError({
-                workspaceRoot: input.cwd,
-                relativePath: input.relativePath,
-              })
-            : new WorkspaceFileSystemOperationError({
-                workspaceRoot: input.cwd,
-                relativePath: input.relativePath,
-                resolvedPath: normalizedRelPath,
-                operationPath: normalizedRelPath,
-                operation: "read",
-                cause: error,
-              }),
-        ),
-      );
-    const outputObj = isJsonObject(callResult.output) ? callResult.output : undefined;
-    const rawItems = Array.isArray(outputObj?.items) ? outputObj.items : undefined;
-    const matchedItem =
-      rawItems !== undefined
-        ? rawItems.find(
-            (candidate) =>
-              isJsonObject(candidate) &&
-              typeof candidate.path === "string" &&
-              normalizeRemoteRelativePath(candidate.path) === normalizedRelPath,
-          )
-        : undefined;
-    const firstItem =
-      matchedItem !== undefined && isJsonObject(matchedItem) ? matchedItem : undefined;
-    const itemFailed = callResult.success === false || firstItem?.success === false;
-    if (itemFailed) {
-      const errorText =
-        typeof firstItem?.error === "string"
-          ? firstItem.error
-          : typeof callResult.error === "string"
-            ? callResult.error
-            : "Remote file read failed.";
-      const lower = errorText.toLowerCase();
-      if (
-        firstItem !== undefined &&
-        (lower.includes("not found") ||
-          lower.includes("enoent") ||
-          lower.includes("does not exist") ||
-          lower.includes("no such file"))
-      ) {
-        if (input.allowMissing === true) {
-          return {
-            relativePath: normalizedRelPath,
-            contents: "",
-            byteLength: 0,
-            truncated: false,
-            exists: false,
-          };
-        }
-        const notFoundCause = Object.assign(new Error(errorText), { code: "ENOENT" });
-        return yield* new WorkspaceFileSystemOperationError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: normalizedRelPath,
-          operationPath: normalizedRelPath,
-          operation: "open",
-          cause: notFoundCause,
-        });
-      }
-      if (
-        firstItem !== undefined &&
-        (lower.includes("binary") || lower.includes("utf-8") || lower.includes("utf8"))
-      ) {
-        return yield* new WorkspaceBinaryFileError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: normalizedRelPath,
-        });
-      }
-      if (
-        firstItem !== undefined &&
-        (lower.includes("directory") || lower.includes("not a file"))
-      ) {
-        return yield* new WorkspacePathNotFileError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: normalizedRelPath,
-        });
-      }
-      return yield* new WorkspaceFileSystemOperationError({
-        workspaceRoot: input.cwd,
-        relativePath: input.relativePath,
-        resolvedPath: normalizedRelPath,
-        operationPath: normalizedRelPath,
-        operation: "read",
-        cause: new Error(errorText),
-      });
-    }
-
-    const itemOutput = isJsonObject(firstItem?.output) ? firstItem.output : firstItem;
-    const rawContents =
-      firstItem !== undefined && typeof itemOutput?.text === "string"
-        ? itemOutput.text
-        : firstItem !== undefined && typeof itemOutput?.content === "string"
-          ? itemOutput.content
-          : undefined;
-    if (firstItem === undefined || rawContents === undefined) {
-      return yield* new WorkspaceFileSystemOperationError({
-        workspaceRoot: input.cwd,
-        relativePath: input.relativePath,
-        resolvedPath: normalizedRelPath,
-        operationPath: normalizedRelPath,
-        operation: "read",
-        cause: new Error("Remote workspace returned no readable file contents."),
-      });
-    }
-    const contents = rawContents;
-    const truncated = itemOutput?.truncated === true || outputObj?.output_truncated === true;
-    const byteLength =
-      typeof itemOutput?.byte_length === "number" && Number.isFinite(itemOutput.byte_length)
-        ? itemOutput.byte_length
-        : typeof itemOutput?.total_bytes === "number" && Number.isFinite(itemOutput.total_bytes)
-          ? itemOutput.total_bytes
-          : Buffer.byteLength(contents, "utf8");
-    return {
-      relativePath: normalizedRelPath,
-      contents,
-      byteLength,
-      truncated,
-    };
-  });
-
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
     "WorkspaceFileSystem.readFile",
   )(function* (input) {
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-      if (remote !== undefined) {
-        return yield* readRemoteFile(remoteWorkspace.value, remote, input);
-      }
-    }
     const target = yield* resolveReadTarget(input);
     const absentResult = {
       relativePath: target.relativePath,
@@ -767,21 +587,6 @@ export const make = Effect.gen(function* () {
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-      if (remote !== undefined) {
-        return yield* new WorkspaceFileSystemOperationError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: input.relativePath,
-          operationPath: input.relativePath,
-          operation: "write-file",
-          cause: new Error(
-            "Direct editor writes are not supported for remote WebCodex workspaces.",
-          ),
-        });
-      }
-    }
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;

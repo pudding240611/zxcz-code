@@ -175,7 +175,7 @@ export function upsertSideStoreSource(
     developerName,
     subtitle: "Self-hosted coding agent workspace",
     localizedDescription:
-      "Connect to your self-hosted zxcz Code servers, manage coding agents, WebCodex remote workspaces, and custom OpenAI-compatible voice dictation on iOS.",
+      "Connect to your self-hosted zxcz Code servers, manage coding agents across isolated environments, and use custom OpenAI-compatible voice dictation on iOS.",
     iconURL,
     tintColor: "#09090B",
     category: "developer",

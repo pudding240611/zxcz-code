@@ -27,6 +27,17 @@ their owning server. An unavailable settings target must never fall back to anot
 **All environments** is an explicit bulk edit of currently connected servers, not a durable global
 default or sync promise.
 
+## Target multi-environment topology
+
+In the native topology, each execution environment owns its durable thread state, checkpoints,
+workspaces, and native provider credentials. In the target multi-environment deployment, a
+long-lived environment (typically on a VPS) acts as a control hub for always-on automation,
+delegation over peer links (see [remote environments](./05_remote.md)), and explicit, profile-scoped
+roaming of approved artifacts (skills, non-secret MCP templates, and explicitly reviewed memory).
+Roaming does not change settings ownership and never falls back across environments. Execution hosts
+run native environments inside OS/container/VM boundaries as needed for host privacy, and running
+threads stay pinned to their owning environment.
+
 ## Durable intent and side effects
 
 Orchestration state is decided as events, and persisted projections are the source of truth once

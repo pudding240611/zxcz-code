@@ -5,7 +5,7 @@ import {
   DEVELOPMENT_GUIDE,
   FILE_URL,
   WORKFLOW_GUIDE,
-  RUNNER_GUIDE,
+  REMOTE_ACCESS_GUIDE,
 } from "../lib/site";
 export const GET: APIRoute = () =>
   new Response(
@@ -15,7 +15,7 @@ A self-hosted workspace for coding agents, independently maintained by zxcz. Thi
 
 - [Source code](${SOURCE_URL})
 - [Run from source](${DEVELOPMENT_GUIDE})
-- [Remote runners](${RUNNER_GUIDE})
+- [Remote access and multi-environment setup](${REMOTE_ACCESS_GUIDE})
 - [Multi-agent workflows](${WORKFLOW_GUIDE})
 - [Release history](${GITHUB_REPOSITORY_URL}/releases)
 - [MIT license](${FILE_URL}LICENSE)

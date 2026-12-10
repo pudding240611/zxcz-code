@@ -136,6 +136,8 @@ const composerAttachmentCleanupMocks = vi.hoisted(() => ({
 }));
 
 const pickMedia = vi.hoisted(() => vi.fn());
+vi.mock("react-native", () => ({ Platform: { OS: "ios" } }));
+vi.mock("expo/fetch", () => ({ fetch: vi.fn() }));
 vi.mock("expo-image-picker", () => ({ launchImageLibraryAsync: pickMedia }));
 
 const incomingShareStorageMocks = vi.hoisted(() => ({

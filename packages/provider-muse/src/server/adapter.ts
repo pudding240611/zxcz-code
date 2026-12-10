@@ -1975,16 +1975,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       url: mcpSession.endpoint,
                       headers: { Authorization: mcpSession.authorizationHeader },
                     },
-                    ...(mcpSession.webcodexEndpoint === undefined
-                      ? {}
-                      : {
-                          webcodex: {
-                            transport: "streamableHttp",
-                            mode: "optional",
-                            url: mcpSession.webcodexEndpoint,
-                            headers: { Authorization: mcpSession.authorizationHeader },
-                          },
-                        }),
                   },
                 }
               : undefined;

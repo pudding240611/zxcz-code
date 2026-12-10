@@ -3,11 +3,9 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import {
-  GitCommandError,
   VcsRepositoryDetectionError,
   VcsUnsupportedOperationError,
   type ReviewBranchCommitsInput,
@@ -23,8 +21,6 @@ import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
-import { toRemoteReviewDiffPreviewResult } from "../workspace/remoteWebCodexReview.ts";
 
 const WORKSPACE_BOUND_SUBJECTS = {
   "ReviewService.getBranchCommits": "commit list",
@@ -55,7 +51,6 @@ export const make = Effect.gen(function* () {
   const vcsRegistry = yield* VcsDriverRegistry.VcsDriverRegistry;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
-  const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
 
   const canonicalizePath = (value: string) => {
     const resolvedPath = path.resolve(value);
@@ -103,13 +98,6 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     yield* assertWorkspaceBoundCwd("ReviewService.getBranchCommits", input.cwd);
 
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-      if (remote !== undefined) {
-        return { commits: [], truncated: false };
-      }
-    }
-
     const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
     if (!handle) return { commits: [], truncated: false };
     if (handle.kind !== "git") {
@@ -127,65 +115,6 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     yield* assertWorkspaceBoundCwd("ReviewService.getDiffPreview", input.cwd);
 
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-      if (remote !== undefined) {
-        const generatedAt = yield* DateTime.now;
-        if (input.sourceKind === "branch-range" || input.commitSha !== undefined) {
-          return {
-            cwd: input.cwd,
-            generatedAt,
-            sources: [],
-          };
-        }
-        const reviewArgs = {
-          scope: { kind: "workspace" },
-          ...(input.file !== undefined ? { paths: [input.file.path] } : {}),
-        };
-        const response = yield* remoteWorkspace.value
-          .callReadOnlyForProject(remote.projectId, "review_changes", reviewArgs)
-          .pipe(
-            Effect.mapError(
-              (error) =>
-                new GitCommandError({
-                  operation: "ReviewService.getDiffPreview",
-                  command: "webcodex review_changes",
-                  cwd: input.cwd,
-                  detail: error.message,
-                  cause: error,
-                }),
-            ),
-          );
-        if (!response.success) {
-          return yield* new GitCommandError({
-            operation: "ReviewService.getDiffPreview",
-            command: "webcodex review_changes",
-            cwd: input.cwd,
-            detail: response.error ?? "Remote review_changes failed.",
-          });
-        }
-        const translated = toRemoteReviewDiffPreviewResult({
-          cwd: input.cwd,
-          generatedAt,
-          output: response.output,
-          ...(remote.trustedSubpaths === undefined
-            ? {}
-            : { trustedSubpaths: remote.trustedSubpaths }),
-          ...(input.sourceKind === undefined ? {} : { sourceKind: input.sourceKind }),
-          ...(input.file === undefined ? {} : { requestedFilePath: input.file.path }),
-        });
-        if (translated === null) {
-          return yield* new GitCommandError({
-            operation: "ReviewService.getDiffPreview",
-            command: "webcodex review_changes",
-            cwd: input.cwd,
-            detail: "Remote review_changes returned an invalid response payload.",
-          });
-        }
-        return translated;
-      }
-    }
-
     const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
     if (!handle) {
       return {
@@ -202,17 +131,6 @@ export const make = Effect.gen(function* () {
     "ReviewService.getDiffFileContents",
   )(function* (input) {
     yield* assertWorkspaceBoundCwd("ReviewService.getDiffFileContents", input.cwd);
-
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-      if (remote !== undefined) {
-        return yield* new VcsUnsupportedOperationError({
-          operation: "ReviewService.getDiffFileContents",
-          kind: "unknown",
-          detail: "Unchanged diff expansion is not available for remote WebCodex workspaces.",
-        });
-      }
-    }
 
     const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
     if (handle?.kind !== "git") {

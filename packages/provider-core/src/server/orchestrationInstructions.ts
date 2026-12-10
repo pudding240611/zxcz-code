@@ -61,7 +61,7 @@ export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstr
 );
 
 const T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS =
-  "Deferred zxcz Code tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any zxcz Code tool outside this list (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, or `remote_*` for a bound WebCodex workspace), call `tool_search` with the exact tool name to get its schema. Run the result with `tool_call({ name, arguments })`.";
+  "Deferred zxcz Code tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any zxcz Code tool outside this list (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, or `request_secret`), call `tool_search` with the exact tool name to get its schema. Run the result with `tool_call({ name, arguments })`.";
 
 // ACP only: some ACP agents accept the injected MCP server but never expose
 // its tools, so they need the terminal transport other harnesses never use.

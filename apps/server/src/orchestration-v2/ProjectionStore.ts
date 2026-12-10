@@ -852,7 +852,6 @@ export interface ProjectionStoreV2Shape {
     {
       readonly thread: OrchestrationV2AppThread | null;
       readonly startedModes: OrchestrationV2ThreadProjection["attempts"][number]["startedModes"];
-      readonly authorizedRemoteWorkspace?: OrchestrationV2ThreadProjection["attempts"][number]["authorizedRemoteWorkspace"];
       readonly attemptId?: RunAttemptId;
       readonly runId?: RunId;
     },
@@ -6458,7 +6457,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         return {
           thread,
           startedModes: attempt?.startedModes,
-          authorizedRemoteWorkspace: attempt?.authorizedRemoteWorkspace,
           ...(attempt === undefined ? {} : { attemptId: attempt.id, runId: attempt.runId }),
         };
       },

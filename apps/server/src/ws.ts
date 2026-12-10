@@ -1,8 +1,4 @@
-import {
-  GitCommandError,
-  OrchestrationDispatchCommandError,
-  VcsUnsupportedOperationError,
-} from "@t3tools/contracts";
+import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
@@ -43,7 +39,6 @@ import {
   ProviderDriverKind,
   type ScheduledTaskListResult,
   WorkflowRequestError,
-  WebCodexHubRpcError,
   AuthSessionId,
   ClientConnectionMethod,
   ClientDeviceType,
@@ -279,8 +274,6 @@ import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
-import * as RemoteWorkspace from "./workspace/RemoteWorkspace.ts";
-import * as WebCodexHub from "./workspace/WebCodexHub.ts";
 import * as PrivateMemoryThreads from "./memory/PrivateMemoryThreads.ts";
 import * as CrossProjectMemory from "./memory/CrossProjectMemory.ts";
 import * as OptimizationProposals from "./proposals/OptimizationProposals.ts";
@@ -699,7 +692,6 @@ const SPLIT_WS_RPC_PREFIXES = [
   "pullRequests",
   "issues",
   "issueTrackers",
-  "remoteWorkspace",
   "provider",
   "orchestration",
 ] as const;
@@ -1529,23 +1521,6 @@ export const layerWsRpc = (
       const issues = yield* IssueService.IssueService;
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
       const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
-      const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
-      const webCodexHub = Option.getOrUndefined(
-        yield* Effect.serviceOption(WebCodexHub.WebCodexHub),
-      );
-      const requireWebCodexHub = <A>(
-        run: (
-          hub: Context.Service.Shape<typeof WebCodexHub.WebCodexHub>,
-        ) => Effect.Effect<A, WebCodexHubRpcError>,
-      ): Effect.Effect<A, WebCodexHubRpcError> =>
-        webCodexHub === undefined
-          ? Effect.fail(
-              new WebCodexHubRpcError({
-                reason: "not_running",
-                detail: "Managed WebCodex Hub is unavailable on this server.",
-              }),
-            )
-          : run(webCodexHub);
       const memory = yield* CrossProjectMemory.CrossProjectMemory;
       const proposals = yield* OptimizationProposals.OptimizationProposals;
       const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
@@ -2133,49 +2108,6 @@ export const layerWsRpc = (
         [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
         [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
         [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
-        [WS_METHODS.remoteWorkspaceGetStatus]: () => remoteWorkspace.getStatus(),
-        [WS_METHODS.remoteWorkspaceConfigure]: (input) => remoteWorkspace.configure(input),
-        [WS_METHODS.remoteWorkspaceSetProjectBinding]: (input) =>
-          remoteWorkspace.setProjectBinding(input),
-        [WS_METHODS.remoteWorkspaceListProjectJobs]: (input) =>
-          remoteWorkspace.listProjectJobs(input),
-        [WS_METHODS.remoteWorkspaceHubStatus]: () =>
-          webCodexHub === undefined
-            ? Effect.succeed({
-                state: "not_installed" as const,
-                enabled: false,
-                useManagedHub: false,
-                installed: false,
-                installedVersion: null,
-                latestVersion: null,
-                binaryPath: null,
-                listenHost: "127.0.0.1",
-                port: 3200,
-                listenAddress: "127.0.0.1:3200",
-                loopbackEndpoint: "http://127.0.0.1:3200",
-                runnerEndpoint: "http://127.0.0.1:3200",
-                runnerAdvertiseUrl: null,
-                username: "t3code",
-                pid: null,
-                startedAt: null,
-                lastError: "Managed WebCodex Hub is unavailable on this server.",
-                recentLogs: [],
-                patProvisioned: false,
-              })
-            : webCodexHub.getStatus(),
-        [WS_METHODS.remoteWorkspaceHubConfigure]: (input) =>
-          requireWebCodexHub((hub) => hub.configure(input)),
-        [WS_METHODS.remoteWorkspaceHubStart]: () => requireWebCodexHub((hub) => hub.start()),
-        [WS_METHODS.remoteWorkspaceHubStop]: () => requireWebCodexHub((hub) => hub.stop()),
-        [WS_METHODS.remoteWorkspaceHubRestart]: () => requireWebCodexHub((hub) => hub.restart()),
-        [WS_METHODS.remoteWorkspaceHubInstallOrUpgrade]: (input) =>
-          requireWebCodexHub((hub) => hub.installOrUpgrade(input)),
-        [WS_METHODS.remoteWorkspaceHubCreatePairingCode]: (input) =>
-          requireWebCodexHub((hub) => hub.createPairingCode(input)),
-        [WS_METHODS.remoteWorkspaceHubListRunnersAndProjects]: () =>
-          requireWebCodexHub((hub) => hub.listRunnersAndProjects()),
-        [WS_METHODS.remoteWorkspaceHubRevokeRunner]: (input) =>
-          requireWebCodexHub((hub) => hub.revokeRunner(input)),
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,
@@ -3458,12 +3390,6 @@ export const layerWsRpc = (
               return yield* issueAssetUrl({ resource: input.resource });
             }
             if (input.resource._tag === "draft-workspace-file") {
-              const remote = yield* remoteWorkspace.resolveActiveProjectForCwd(input.resource.cwd);
-              if (remote !== undefined) {
-                return yield* new AssetWorkspaceContextNotFoundError({
-                  resource: input.resource,
-                });
-              }
               return yield* issueAssetUrl({
                 resource: input.resource,
                 workspaceRoot: input.resource.cwd,
@@ -3482,14 +3408,6 @@ export const layerWsRpc = (
                   ),
                 );
               if (Option.isNone(project)) {
-                return yield* new AssetWorkspaceContextNotFoundError({
-                  resource: input.resource,
-                });
-              }
-              const bindingState = yield* remoteWorkspace.bindingStateForProject(
-                project.value.projectId,
-              );
-              if (bindingState.status !== "unbound") {
                 return yield* new AssetWorkspaceContextNotFoundError({
                   resource: input.resource,
                 });
@@ -3531,12 +3449,6 @@ export const layerWsRpc = (
                 resource: input.resource,
               });
             }
-            const bindingState = yield* remoteWorkspace.bindingStateForProject(project.value.id);
-            if (bindingState.status !== "unbound") {
-              return yield* new AssetWorkspaceContextNotFoundError({
-                resource: input.resource,
-              });
-            }
             if (
               input.resource._tag === "media-file" &&
               path.isAbsolute(input.resource.path) &&
@@ -3563,20 +3475,7 @@ export const layerWsRpc = (
         [WS_METHODS.vcsRefreshStatus]: (input) =>
           vcsStatusBroadcaster.refreshStatus(input.cwd, { localOnly: input.localOnly ?? false }),
         [WS_METHODS.vcsPull]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.fail(
-                    new GitCommandError({
-                      operation: "GitWorkflowService.pullCurrentBranch",
-                      command: "git pull",
-                      cwd: input.cwd,
-                      detail:
-                        "Local Git mutations are disabled for projects bound to a remote WebCodex workspace.",
-                    }),
-                  )
-                : gitWorkflow.pullCurrentBranch(input.cwd),
-            ),
+          gitWorkflow.pullCurrentBranch(input.cwd).pipe(
             Effect.matchCauseEffect({
               onFailure: (cause) => Effect.failCause(cause),
               onSuccess: (result) =>
@@ -3585,201 +3484,113 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.gitRunStackedAction]: (input) =>
           Stream.callback<GitActionProgressEvent, GitManagerServiceError>((queue) =>
-            remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-              Effect.flatMap((remote) =>
-                remote !== undefined
-                  ? Effect.fail(
-                      new GitCommandError({
-                        operation: "GitWorkflowService.runStackedAction",
-                        command: "git",
-                        cwd: input.cwd,
-                        detail:
-                          "Local Git mutations are disabled for projects bound to a remote WebCodex workspace.",
-                      }),
-                    )
-                  : gitWorkflow.runStackedAction(input, {
-                      actionId: input.actionId,
-                      progressReporter: {
-                        publish: (event) => Queue.offer(queue, event).pipe(Effect.asVoid),
-                      },
-                    }),
-              ),
-              Effect.matchCauseEffect({
-                // Earlier steps (branch, commit) may have landed before the failing one.
-                onFailure: (cause) =>
-                  refreshGitStatus(input.cwd).pipe(Effect.andThen(Queue.failCause(queue, cause))),
-                onSuccess: (result) =>
-                  (input.threadId === undefined
-                    ? Effect.void
-                    : linkCreatedPullRequest({
-                        threadId: input.threadId,
-                        cwd: input.cwd,
-                        result,
-                        commandId: serverCommandId("pr-created-link"),
-                      }).pipe(
-                        Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
-                        Effect.provideService(ProjectService.ProjectService, projectService),
-                        Effect.provideService(
-                          RepositoryIdentityResolver.RepositoryIdentityResolver,
-                          repositoryIdentityResolver,
+            gitWorkflow
+              .runStackedAction(input, {
+                actionId: input.actionId,
+                progressReporter: {
+                  publish: (event) => Queue.offer(queue, event).pipe(Effect.asVoid),
+                },
+              })
+              .pipe(
+                Effect.matchCauseEffect({
+                  // Earlier steps (branch, commit) may have landed before the failing one.
+                  onFailure: (cause) =>
+                    refreshGitStatus(input.cwd).pipe(Effect.andThen(Queue.failCause(queue, cause))),
+                  onSuccess: (result) =>
+                    (input.threadId === undefined
+                      ? Effect.void
+                      : linkCreatedPullRequest({
+                          threadId: input.threadId,
+                          cwd: input.cwd,
+                          result,
+                          commandId: serverCommandId("pr-created-link"),
+                        }).pipe(
+                          Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
+                          Effect.provideService(ProjectService.ProjectService, projectService),
+                          Effect.provideService(
+                            RepositoryIdentityResolver.RepositoryIdentityResolver,
+                            repositoryIdentityResolver,
+                          ),
+                        )
+                    ).pipe(
+                      Effect.andThen(
+                        refreshPushedPullRequests(input, result).pipe(
+                          Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
+                          Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
+                          Effect.provideService(
+                            PullRequestService.PullRequestService,
+                            pullRequests,
+                          ),
                         ),
-                      )
-                  ).pipe(
-                    Effect.andThen(
-                      refreshPushedPullRequests(input, result).pipe(
-                        Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
-                        Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
-                        Effect.provideService(PullRequestService.PullRequestService, pullRequests),
                       ),
+                      Effect.andThen(refreshGitStatus(input.cwd)),
+                      Effect.andThen(Queue.end(queue).pipe(Effect.asVoid)),
                     ),
-                    Effect.andThen(refreshGitStatus(input.cwd)),
-                    Effect.andThen(Queue.end(queue).pipe(Effect.asVoid)),
-                  ),
-              }),
-            ),
+                }),
+              ),
           ),
-        [WS_METHODS.gitResolvePullRequest]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.fail(
-                    new GitCommandError({
-                      operation: "GitWorkflowService.resolvePullRequest",
-                      command: "gh",
-                      cwd: input.cwd,
-                      detail:
-                        "Local Git pull request resolution is disabled for projects bound to a remote WebCodex workspace.",
-                    }),
-                  )
-                : gitWorkflow.resolvePullRequest(input),
-            ),
-          ),
+        [WS_METHODS.gitResolvePullRequest]: (input) => gitWorkflow.resolvePullRequest(input),
         [WS_METHODS.gitPreparePullRequestThread]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.fail(
-                    new GitCommandError({
-                      operation: "GitWorkflowService.preparePullRequestThread",
-                      command: "git",
-                      cwd: input.cwd,
-                      detail:
-                        "Local Git PR checkout is disabled for projects bound to a remote WebCodex workspace.",
-                    }),
-                  )
-                : (input.mode === "local"
-                    ? assertCheckoutIdle("GitWorkflowService.preparePullRequestThread", input.cwd)
-                    : Effect.void
-                  ).pipe(Effect.andThen(gitWorkflow.preparePullRequestThread(input))),
-            ),
+          (input.mode === "local"
+            ? assertCheckoutIdle("GitWorkflowService.preparePullRequestThread", input.cwd)
+            : Effect.void
+          ).pipe(
+            Effect.andThen(gitWorkflow.preparePullRequestThread(input)),
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
-        [WS_METHODS.vcsListRefs]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.succeed({
-                    refs: [],
-                    isRepo: true,
-                    hasPrimaryRemote: false,
-                    nextCursor: null,
-                    totalCount: 0,
-                  })
-                : gitWorkflow.listRefs(input),
-            ),
-          ),
+        [WS_METHODS.vcsListRefs]: (input) => gitWorkflow.listRefs(input),
         [WS_METHODS.vcsCreateWorktree]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.fail(
-                    new GitCommandError({
-                      operation: "GitWorkflowService.createWorktree",
-                      command: "git worktree add",
-                      cwd: input.cwd,
-                      detail:
-                        "Local Git worktrees are disabled for projects bound to a remote WebCodex workspace.",
-                    }),
-                  )
-                : taskFolders.createForProjectFolder(input, { projectCommands }).pipe(
-                    Effect.mapError(
-                      (cause) =>
-                        new GitCommandError({
-                          operation: "TaskFolders.create",
-                          command: "git worktree add",
-                          cwd: input.cwd,
-                          detail: cause.detail,
-                        }),
-                    ),
-                    Effect.filterOrElse(
-                      (created) => created !== null,
-                      () => gitWorkflow.createWorktree(input),
-                    ),
-                  ),
+          taskFolders.createForProjectFolder(input, { projectCommands }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new GitCommandError({
+                  operation: "TaskFolders.create",
+                  command: "git worktree add",
+                  cwd: input.cwd,
+                  detail: cause.detail,
+                }),
+            ),
+            Effect.filterOrElse(
+              (created) => created !== null,
+              () => gitWorkflow.createWorktree(input),
             ),
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.fail(
-                    new GitCommandError({
-                      operation: "GitWorkflowService.removeWorktree",
-                      command: "git worktree remove",
-                      cwd: input.cwd,
-                      detail:
-                        "Local Git worktrees are disabled for projects bound to a remote WebCodex workspace.",
-                    }),
-                  )
-                : taskFolders
-                    .removeIfTaskFolder({
-                      path: input.path,
-                      force: input.force === true,
-                      projectCommands,
-                    })
-                    .pipe(
-                      Effect.mapError(
-                        (cause) =>
-                          new GitCommandError({
-                            operation: "TaskFolders.remove",
-                            command: "git worktree remove",
-                            cwd: input.cwd,
-                            detail: cause.detail,
-                          }),
-                      ),
-                      Effect.flatMap((removed) =>
-                        removed ? Effect.void : gitWorkflow.removeWorktree(input),
-                      ),
-                    ),
+          taskFolders
+            .removeIfTaskFolder({
+              path: input.path,
+              force: input.force === true,
+              projectCommands,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new GitCommandError({
+                    operation: "TaskFolders.remove",
+                    command: "git worktree remove",
+                    cwd: input.cwd,
+                    detail: cause.detail,
+                  }),
+              ),
+              Effect.flatMap((removed) =>
+                removed ? Effect.void : gitWorkflow.removeWorktree(input),
+              ),
+              // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
+              // second refresh would queue behind this one and reread an unchanged repository.
+              // Subscribers of the removed checkout learn it is no longer a repository.
+              Effect.tap(() =>
+                vcsStatusBroadcaster
+                  .refreshLocalStatus(input.path)
+                  .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
+              ),
             ),
-            // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
-            // second refresh would queue behind this one and reread an unchanged repository.
-            // Subscribers of the removed checkout learn it is no longer a repository.
-            Effect.tap(() =>
-              vcsStatusBroadcaster
-                .refreshLocalStatus(input.path)
-                .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
-            ),
-          ),
         [WS_METHODS.vcsCreateRef]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.fail(
-                    new GitCommandError({
-                      operation: "GitWorkflowService.createRef",
-                      command: "git checkout -b",
-                      cwd: input.cwd,
-                      detail:
-                        "Local Git branch mutations are disabled for projects bound to a remote WebCodex workspace.",
-                    }),
-                  )
-                : (input.switchRef
-                    ? assertCheckoutIdle("GitWorkflowService.createRef", input.cwd)
-                    : Effect.void
-                  ).pipe(Effect.andThen(gitWorkflow.createRef(input))),
-            ),
+          (input.switchRef
+            ? assertCheckoutIdle("GitWorkflowService.createRef", input.cwd)
+            : Effect.void
+          ).pipe(
+            Effect.andThen(gitWorkflow.createRef(input)),
             Effect.tap(() =>
               input.switchRef
                 ? vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)
@@ -3787,40 +3598,12 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.vcsSwitchRef]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.fail(
-                    new GitCommandError({
-                      operation: "GitWorkflowService.switchRef",
-                      command: "git checkout",
-                      cwd: input.cwd,
-                      detail:
-                        "Local Git branch mutations are disabled for projects bound to a remote WebCodex workspace.",
-                    }),
-                  )
-                : assertCheckoutIdle("GitWorkflowService.switchRef", input.cwd).pipe(
-                    Effect.andThen(gitWorkflow.switchRef(input)),
-                  ),
-            ),
+          assertCheckoutIdle("GitWorkflowService.switchRef", input.cwd).pipe(
+            Effect.andThen(gitWorkflow.switchRef(input)),
             Effect.tap(() => vcsStatusBroadcaster.refreshAfterCheckout(input.cwd)),
           ),
         [WS_METHODS.vcsInit]: (input) =>
-          remoteWorkspace.resolveActiveProjectForCwd(input.cwd).pipe(
-            Effect.flatMap((remote) =>
-              remote !== undefined
-                ? Effect.fail(
-                    new VcsUnsupportedOperationError({
-                      operation: "VcsProvisioning.initRepository",
-                      kind: "git",
-                      detail:
-                        "Local Git initialization is disabled for projects bound to a remote WebCodex workspace.",
-                    }),
-                  )
-                : vcsProvisioning.initRepository(input),
-            ),
-            Effect.tap(() => refreshGitStatus(input.cwd)),
-          ),
+          vcsProvisioning.initRepository(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
         [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
@@ -4191,8 +3974,6 @@ export const layer = Layer.unwrap(
     const issues = yield* IssueService.IssueService;
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
-    const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
-    const webCodexHub = Option.getOrUndefined(yield* Effect.serviceOption(WebCodexHub.WebCodexHub));
     const memory = yield* CrossProjectMemory.CrossProjectMemory;
     const proposals = yield* OptimizationProposals.OptimizationProposals;
     const museProposals = yield* MuseBotProposalSource.MuseBotProposalSource;
@@ -4401,15 +4182,7 @@ export const layer = Layer.unwrap(
               Layer.provide(
                 Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
               ),
-              Layer.provide(
-                Layer.mergeAll(
-                  Layer.succeed(CrossProjectMemory.CrossProjectMemory, memory),
-                  Layer.succeed(RemoteWorkspace.RemoteWorkspace, remoteWorkspace),
-                  webCodexHub === undefined
-                    ? Layer.empty
-                    : Layer.succeed(WebCodexHub.WebCodexHub, webCodexHub),
-                ),
-              ),
+              Layer.provide(Layer.succeed(CrossProjectMemory.CrossProjectMemory, memory)),
               Layer.provide(
                 Layer.mergeAll(
                   Layer.succeed(OptimizationProposals.OptimizationProposals, proposals),

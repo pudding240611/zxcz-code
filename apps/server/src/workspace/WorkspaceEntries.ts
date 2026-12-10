@@ -30,129 +30,8 @@ import { normalizeSearchQuery } from "@t3tools/shared/searchRanking";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import * as RemoteWorkspace from "./RemoteWorkspace.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
-
-const REMOTE_ENTRIES_CACHE_TTL_MS = 20_000;
-const IMAGE_FILE_EXT_PATTERN = /\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico)$/i;
-
-const isJsonRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const isWithinRemoteTrustedSubpaths = (
-  entryPath: string,
-  trustedSubpaths: ReadonlyArray<string> | undefined,
-): boolean => {
-  if (trustedSubpaths === undefined || trustedSubpaths.length === 0) return true;
-  return trustedSubpaths.some(
-    (sub) =>
-      entryPath === sub || entryPath.startsWith(`${sub}/`) || sub.startsWith(`${entryPath}/`),
-  );
-};
-
-const extractRemoteProjectEntries = (
-  output: unknown,
-  trustedSubpaths: ReadonlyArray<string> | undefined,
-): { readonly entries: ReadonlyArray<ProjectEntry>; readonly truncated: boolean } | null => {
-  const obj = isJsonRecord(output) ? output : undefined;
-  const rawList = Array.isArray(output)
-    ? output
-    : Array.isArray(obj?.entries)
-      ? obj.entries
-      : Array.isArray(obj?.files)
-        ? obj.files
-        : Array.isArray(obj?.items)
-          ? obj.items
-          : Array.isArray(obj?.paths)
-            ? obj.paths
-            : null;
-  if (rawList === null) return null;
-  const truncated = obj?.truncated === true || obj?.output_truncated === true;
-  const byPath = new Map<string, ProjectEntry>();
-
-  const addEntry = (rawPath: string, kind: "file" | "directory"): boolean => {
-    if (/[\u0000-\u001f\u007f]/.test(rawPath)) return false;
-    let clean = rawPath.trim().replaceAll("\\", "/");
-    if (clean.startsWith("/workspace/")) clean = clean.slice("/workspace/".length);
-    if (clean.startsWith("./")) clean = clean.slice(2);
-    if (clean.endsWith("/")) clean = clean.slice(0, -1);
-    if (
-      clean.length === 0 ||
-      clean.startsWith("/") ||
-      /^[a-zA-Z]:/.test(clean) ||
-      clean.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
-    ) {
-      return false;
-    }
-    if (clean.split("/").includes(".git")) return true;
-    if (!isWithinRemoteTrustedSubpaths(clean, trustedSubpaths)) return true;
-    const existing = byPath.get(clean);
-    if (existing === undefined || (existing.kind === "directory" && kind === "file")) {
-      byPath.set(clean, { path: clean, kind });
-    }
-    // Synthesize ancestor directory entries so folder trees and directory search work even when
-    // upstream returns a flat file list.
-    const parts = clean.split("/");
-    for (let i = 1; i < parts.length; i += 1) {
-      const dir = parts.slice(0, i).join("/");
-      if (!byPath.has(dir) && isWithinRemoteTrustedSubpaths(dir, trustedSubpaths)) {
-        byPath.set(dir, { path: dir, kind: "directory" });
-      }
-    }
-    return true;
-  };
-
-  for (const raw of rawList) {
-    if (typeof raw === "string") {
-      const isDir = raw.trim().endsWith("/");
-      if (!addEntry(raw, isDir ? "directory" : "file")) return null;
-      continue;
-    }
-    if (!isJsonRecord(raw)) return null;
-    const rawPath =
-      typeof raw.path === "string"
-        ? raw.path
-        : typeof raw.relative_path === "string"
-          ? raw.relative_path
-          : typeof raw.name === "string"
-            ? raw.name
-            : undefined;
-    if (rawPath === undefined) return null;
-    const rawKind =
-      typeof raw.kind === "string"
-        ? raw.kind.toLowerCase()
-        : typeof raw.type === "string"
-          ? raw.type.toLowerCase()
-          : "";
-    const kind: "file" | "directory" =
-      rawKind === "dir" || rawKind === "directory" || rawPath.trim().endsWith("/")
-        ? "directory"
-        : "file";
-    if (!addEntry(rawPath, kind)) return null;
-  }
-
-  return {
-    entries: [...byPath.values()].toSorted((a, b) => a.path.localeCompare(b.path)),
-    truncated,
-  };
-};
-
-const scoreRemoteEntryMatch = (entryPath: string, queryLower: string): number => {
-  if (queryLower.length === 0) return 0;
-  const pathLower = entryPath.toLowerCase();
-  const slashIdx = pathLower.lastIndexOf("/");
-  const baseLower = slashIdx >= 0 ? pathLower.slice(slashIdx + 1) : pathLower;
-  if (baseLower === queryLower) return 1000;
-  if (pathLower === queryLower) return 950;
-  if (baseLower.startsWith(queryLower)) return 800 - baseLower.length;
-  if (pathLower.startsWith(queryLower)) return 700 - pathLower.length;
-  const baseIdx = baseLower.indexOf(queryLower);
-  if (baseIdx >= 0) return 500 - baseIdx - baseLower.length * 0.1;
-  const pathIdx = pathLower.indexOf(queryLower);
-  if (pathIdx >= 0) return 300 - pathIdx - pathLower.length * 0.1;
-  return -1;
-};
 
 export class WorkspaceEntriesWindowsPathUnsupportedError extends Schema.TaggedError<WorkspaceEntriesWindowsPathUnsupportedError>()(
   "WorkspaceEntriesWindowsPathUnsupportedError",
@@ -303,84 +182,6 @@ export const make = Effect.gen(function* () {
       });
   };
   const vcsProcess = yield* VcsProcess.VcsProcess;
-  const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
-  const remoteEntriesCache = new Map<
-    string,
-    {
-      readonly entries: ReadonlyArray<ProjectEntry>;
-      readonly truncated: boolean;
-      readonly fetchedAtMs: number;
-    }
-  >();
-
-  const remoteCacheKey = (remote: RemoteWorkspace.ResolvedRemoteProjectForCwd) =>
-    JSON.stringify([remote.projectId, remote.bindingRevision]);
-
-  const loadRemoteEntries = Effect.fn("WorkspaceEntries.loadRemoteEntries")(function* (
-    remoteService: RemoteWorkspace.RemoteWorkspace["Service"],
-    remote: RemoteWorkspace.ResolvedRemoteProjectForCwd,
-    cwd: string,
-  ) {
-    const cacheKey = remoteCacheKey(remote);
-    const nowMs = yield* Clock.currentTimeMillis;
-    const cached = remoteEntriesCache.get(cacheKey);
-    if (cached !== undefined && nowMs - cached.fetchedAtMs < REMOTE_ENTRIES_CACHE_TTL_MS) {
-      return cached;
-    }
-    const subpathCalls =
-      remote.trustedSubpaths !== undefined && remote.trustedSubpaths.length > 0
-        ? remote.trustedSubpaths.map((subpath) => ({ path: subpath, limit: 2000 }))
-        : [{ limit: 2000 }];
-    const merged = new Map<string, ProjectEntry>();
-    let anyTruncated = false;
-    for (const args of subpathCalls) {
-      const response = yield* remoteService
-        .callReadOnlyForProject(remote.projectId, "list_project_files", args)
-        .pipe(Effect.result);
-      if (response._tag === "Failure") {
-        return yield* new WorkspaceEntriesReadDirectoryError({
-          cwd,
-          partialPath: "path" in args && typeof args.path === "string" ? args.path : "",
-          parentPath: cwd,
-          cause: response.failure,
-        });
-      }
-      if (!response.success.success) {
-        return yield* new WorkspaceEntriesReadDirectoryError({
-          cwd,
-          partialPath: "path" in args && typeof args.path === "string" ? args.path : "",
-          parentPath: cwd,
-          cause: new Error(response.success.error ?? "Remote file listing failed."),
-        });
-      }
-      const extracted = extractRemoteProjectEntries(
-        response.success.output,
-        remote.trustedSubpaths,
-      );
-      if (extracted === null) {
-        return yield* new WorkspaceEntriesReadDirectoryError({
-          cwd,
-          partialPath: "path" in args && typeof args.path === "string" ? args.path : "",
-          parentPath: cwd,
-          cause: new Error("Remote file listing returned an invalid response payload."),
-        });
-      }
-      if (extracted.truncated) anyTruncated = true;
-      for (const entry of extracted.entries) {
-        const existing = merged.get(entry.path);
-        if (existing === undefined || (existing.kind === "directory" && entry.kind === "file")) {
-          merged.set(entry.path, entry);
-        }
-      }
-    }
-    const next = {
-      entries: [...merged.values()].toSorted((a, b) => a.path.localeCompare(b.path)),
-      truncated: anyTruncated,
-      fetchedAtMs: nowMs,
-    };
-    remoteEntriesCache.set(cacheKey, next);
-    return next;
-  });
 
   const normalizeWorkspaceRoot = Effect.fn("WorkspaceEntries.normalizeWorkspaceRoot")(function* (
     cwd: string,
@@ -402,13 +203,6 @@ export const make = Effect.gen(function* () {
 
   const refresh: WorkspaceEntries["Service"]["refresh"] = Effect.fn("WorkspaceEntries.refresh")(
     function* (cwd, mode) {
-      if (Option.isSome(remoteWorkspace)) {
-        const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(cwd);
-        if (remote !== undefined) {
-          remoteEntriesCache.delete(remoteCacheKey(remote));
-          return;
-        }
-      }
       const normalizedCwd = yield* normalizeWorkspaceRoot(cwd).pipe(
         Effect.orElseSucceed(() => cwd),
       );
@@ -519,39 +313,6 @@ export const make = Effect.gen(function* () {
 
   const search: WorkspaceEntries["Service"]["search"] = Effect.fn("WorkspaceEntries.search")(
     function* (input) {
-      if (Option.isSome(remoteWorkspace)) {
-        const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-        if (remote !== undefined) {
-          const normalizedQuery = normalizeSearchQuery(input.query, {
-            trimLeadingPattern: /^[@./]+/,
-          });
-          const queryLower = normalizedQuery.toLowerCase();
-          const { entries, truncated } = yield* loadRemoteEntries(
-            remoteWorkspace.value,
-            remote,
-            input.cwd,
-          );
-          const filtered = entries.filter((entry) => {
-            if (input.kind !== undefined && entry.kind !== input.kind) return false;
-            if (input.imageOnly === true && !IMAGE_FILE_EXT_PATTERN.test(entry.path)) return false;
-            if (queryLower.length === 0) return true;
-            return scoreRemoteEntryMatch(entry.path, queryLower) >= 0;
-          });
-          const ranked =
-            queryLower.length === 0
-              ? filtered
-              : filtered.toSorted((left, right) => {
-                  const diff =
-                    scoreRemoteEntryMatch(right.path, queryLower) -
-                    scoreRemoteEntryMatch(left.path, queryLower);
-                  return diff !== 0 ? diff : left.path.localeCompare(right.path);
-                });
-          return {
-            entries: ranked.slice(0, input.limit),
-            truncated: truncated || ranked.length > input.limit,
-          };
-        }
-      }
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
       const normalizedQuery = normalizeSearchQuery(input.query, {
         trimLeadingPattern: /^[@./]+/,
@@ -649,20 +410,6 @@ export const make = Effect.gen(function* () {
   const searchContents: WorkspaceEntries["Service"]["searchContents"] = Effect.fn(
     "WorkspaceEntries.searchContents",
   )(function* (input) {
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-      if (remote !== undefined) {
-        return yield* new WorkspaceEntriesReadDirectoryError({
-          cwd: input.cwd,
-          partialPath: "",
-          parentPath: input.cwd,
-          cause: new Error(
-            remote.unavailableReason ??
-              "Local content search is disabled for projects bound to a remote WebCodex workspace.",
-          ),
-        });
-      }
-    }
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
     const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "content");
     markSearched(indexKey, yield* Clock.currentTimeMillis);
@@ -674,38 +421,6 @@ export const make = Effect.gen(function* () {
 
   const list: WorkspaceEntries["Service"]["list"] = Effect.fn("WorkspaceEntries.list")(
     function* (input) {
-      if (Option.isSome(remoteWorkspace)) {
-        const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-        if (remote !== undefined) {
-          const { entries, truncated } = yield* loadRemoteEntries(
-            remoteWorkspace.value,
-            remote,
-            input.cwd,
-          );
-          if (input.directoryPath === undefined) {
-            return { entries, truncated };
-          }
-          const dirClean = input.directoryPath
-            .trim()
-            .replaceAll("\\", "/")
-            .replace(/^\/+|\/+$/g, "");
-          const prefix = dirClean.length > 0 ? `${dirClean}/` : "";
-          const directChildren = entries
-            .filter((entry) => {
-              if (prefix.length === 0) {
-                return !entry.path.includes("/");
-              }
-              if (!entry.path.startsWith(prefix)) return false;
-              const rest = entry.path.slice(prefix.length);
-              return rest.length > 0 && !rest.includes("/");
-            })
-            .toSorted((left, right) => {
-              if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
-              return left.path.localeCompare(right.path);
-            });
-          return { entries: directChildren, truncated };
-        }
-      }
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
       if (input.directoryPath !== undefined) {
         const directoryPath = input.directoryPath;
@@ -891,12 +606,6 @@ export const make = Effect.gen(function* () {
   const listIgnoredFiles: WorkspaceEntries["Service"]["listIgnoredFiles"] = Effect.fn(
     "WorkspaceEntries.listIgnoredFiles",
   )(function* (input) {
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(input.cwd);
-      if (remote !== undefined) {
-        return { files: [], truncated: false };
-      }
-    }
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
     // `--directory` reports a folder holding nothing but ignored files as one
     // `name/` entry, which is how `node_modules` and build output drop out.

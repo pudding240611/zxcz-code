@@ -29,7 +29,6 @@ import * as PrivateMemoryThreads from "../../../memory/PrivateMemoryThreads.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
-import * as RemoteWorkspace from "../../../workspace/RemoteWorkspace.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpSessionRegistry from "../../McpSessionRegistry.ts";
@@ -118,10 +117,6 @@ const withFixture = <A, E, R>(
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: () => Effect.succeed(shell),
       }),
-      Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-        bindingStateForProject: () => Effect.succeed({ status: "unbound" }),
-        isThreadBound: () => Effect.succeed(false),
-      }),
       PrivateMemoryThreads.layer.pipe(
         Layer.provide(
           Layer.mock(SessionStore.SessionStore)({
@@ -185,7 +180,6 @@ const withFixture = <A, E, R>(
         | CrossProjectMemory.CrossProjectMemory
         | PrivateMemoryThreads.PrivateMemoryThreads
         | ProjectionStore.ProjectionStoreV2
-        | RemoteWorkspace.RemoteWorkspace
         | ThreadManagement.ThreadManagementService
       >();
       const providerSessions = yield* McpProviderSessions.McpProviderSessions;

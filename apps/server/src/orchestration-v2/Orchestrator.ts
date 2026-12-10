@@ -7778,7 +7778,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )
           : true;
       const stopReached =
-        run !== null && (yield* stopReachedRun(command, command.threadId, run.id));
+        recovery?.source === "inherited" &&
+        run !== null &&
+        (yield* stopReachedRun(command, command.threadId, run.id));
       if (
         run?.id !== command.usageLimitContinuationOfRunId ||
         failure?.class !== "usage_limit" ||

@@ -23,6 +23,7 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
     );
     return (
       isWithinRoot(path, file, secretsDir) ||
+      isWithinRoot(path, file, path.join(stateDir, "webcodex")) ||
       (path.dirname(file) === stateDir &&
         (path.basename(file).includes(".sqlite") ||
           path.basename(file) === remoteWorkspaceBindingFile)) ||

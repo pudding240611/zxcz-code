@@ -42,8 +42,6 @@ import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import * as RedactingWebCodexMcpProxy from "../workspace/RedactingWebCodexMcpProxy.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -94,8 +92,6 @@ import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { ProposalsToolkit } from "./toolkits/proposals/tools.ts";
 import * as ProposalsHandlers from "./toolkits/proposals/handlers.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
-import * as RemoteWorkspaceHandlers from "./toolkits/remoteWorkspace/handlers.ts";
-import { RemoteWorkspaceToolkit } from "./toolkits/remoteWorkspace/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
@@ -128,7 +124,7 @@ import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
-import { MCP_HTTP_PATH, WEBCODEX_MCP_HTTP_PATH } from "../httpCors.ts";
+import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -371,7 +367,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
-  const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const privateMemory = yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads);
   const providerSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
@@ -444,10 +439,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const asked = withModeLimit(withSenderThread(invocation, request), request);
     if (asked === undefined) return invalidModeLimit;
     const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
-    const method = request.headers["mcp-method"];
-    const toolName = request.headers["mcp-name"];
     const thread = limited.thread;
-    const workspace = Option.getOrUndefined(remoteWorkspace);
     const projectionStore = Option.getOrUndefined(projections);
     const activeAttempt =
       thread === undefined || projectionStore === undefined
@@ -459,18 +451,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
               Effect.orElseSucceed(() => null),
             ),
           );
-    const isWebCodexProxyPath = request.url.split("?", 1)[0] === WEBCODEX_MCP_HTTP_PATH;
-    const attemptId =
-      Option.isSome(privateMemory) ||
-      (workspace !== undefined &&
-        request.method === "POST" &&
-        (isWebCodexProxyPath ||
-          ((method === undefined || method === "tools/call") &&
-            (toolName === undefined ||
-              toolName === McpToolExposure.TOOL_CALL ||
-              RemoteWorkspace.mutationToolForMcpName(toolName) !== undefined))))
-        ? ((yield* activeAttempt) ?? undefined)
-        : undefined;
+    const attemptId = Option.isSome(privateMemory)
+      ? ((yield* activeAttempt) ?? undefined)
+      : undefined;
     const { linkedEnvironments, agentFeedback, workflows } = yield* settingsFlags;
     if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
@@ -484,34 +467,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       toolExposure === undefined || thread === undefined || Option.isNone(threads)
         ? undefined
         : threads.value.hasRunOutputRequest(thread.threadId).pipe(Effect.orElseSucceed(() => true));
-    const remoteWorkspaceBound =
-      limited.thread !== undefined && Option.isSome(remoteWorkspace)
-        ? yield* Effect.cached(
-            remoteWorkspace.value.isThreadRestrictedBound(
-              limited.thread.threadId,
-              limited.thread.providerInstanceId,
-            ),
-          )
-        : undefined;
-    const remoteMutationVisible =
-      thread === undefined || workspace === undefined
-        ? undefined
-        : Effect.fn("McpHttpServer.remoteMutationVisible")(function* (name: string) {
-            const tool = RemoteWorkspace.mutationToolForMcpName(name);
-            if (tool === undefined) return true;
-            const attemptId = yield* activeAttempt;
-            if (attemptId === null) return false;
-            if (attemptId === undefined) return true;
-            return yield* workspace
-              .checkMutationAccess(thread.threadId, tool, {
-                providerInstanceId: thread.providerInstanceId,
-                attemptId,
-                ...(limited.runtimeModeCeiling === undefined
-                  ? {}
-                  : { ceiling: limited.runtimeModeCeiling }),
-              })
-              .pipe(Effect.isSuccess);
-          });
     const admitted = {
       ...limited,
       ...(thread === undefined || attemptId === undefined
@@ -523,8 +478,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       admitted.client !== undefined ||
       Option.isNone(privateMemory) ||
       Option.isNone(providerSessions) ||
-      projectionStore === undefined ||
-      workspace === undefined
+      projectionStore === undefined
         ? undefined
         : Effect.fn("McpHttpServer.memoryToolVisible")((name: string) =>
             MemoryHandlers.authorize(admitted, name !== "memory_search").pipe(
@@ -534,7 +488,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
                 providerSessions.value,
               ),
               Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore),
-              Effect.provideService(RemoteWorkspace.RemoteWorkspace, workspace),
               Effect.isSuccess,
             ),
           );
@@ -546,8 +499,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       workflows,
       origin,
       ...(forge === undefined ? {} : { forge }),
-      ...(remoteWorkspaceBound === undefined ? {} : { remoteWorkspaceBound }),
-      ...(remoteMutationVisible === undefined ? {} : { remoteMutationVisible }),
       ...(runOutputRequested === undefined ? {} : { runOutputRequested }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
@@ -1753,19 +1704,6 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
-export const layerRemoteWorkspaceToolkit = toolkitRegistration(
-  RemoteWorkspaceToolkit,
-  RemoteWorkspaceHandlers.layer,
-).pipe(
-  Layer.provide(
-    McpServer.visibility(({ method, target }) =>
-      method === "tools/list"
-        ? McpInvocationContext.remoteToolVisible(target)
-        : Effect.succeed(true),
-    ).layer,
-  ),
-);
-
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   McpServer.layerHttp({
     name: "zxcz Code",
@@ -1796,7 +1734,6 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
-  layerRemoteWorkspaceToolkit,
 );
 
 const enabledWhenFallbackClient = {
@@ -1831,7 +1768,6 @@ const layerToolExposure = Layer.effect(
           inputSchema: tool.inputSchema,
           isEnabled: () => isToolRegistrationEnabled(annotations),
           requiresPrivateMemory: isMemoryTool(tool.name),
-          requiresRemoteWorkspace: Object.hasOwn(RemoteWorkspaceToolkit.tools, tool.name),
         })),
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
@@ -2069,36 +2005,6 @@ export const layerMilestoneEvents = Layer.effectDiscard(
   Layer.provide(layerWebhookTransport),
 );
 
-const layerWebCodexProxyRoutes = HttpRouter.use(
-  Effect.fn("McpHttpServer.registerWebCodexProxyRoutes")(function* (router) {
-    const authMiddleware = yield* makeMcpAuthMiddleware;
-    const proxy = yield* Effect.serviceOption(RedactingWebCodexMcpProxy.RedactingWebCodexMcpProxy);
-    const handler = authMiddleware(
-      Effect.gen(function* () {
-        if (Option.isNone(proxy)) {
-          return HttpServerResponse.jsonUnsafe(
-            {
-              jsonrpc: "2.0",
-              id: null,
-              error: {
-                code: -32001,
-                message: "WebCodex MCP proxy is not enabled on this server.",
-              },
-            },
-            { status: 404, headers: { "cache-control": "no-store" } },
-          );
-        }
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        return yield* proxy.value.handleHttpRequest(request);
-      }) as AuthenticatedHttpEffect,
-    ).pipe(Effect.orDie);
-    yield* router.add("POST", WEBCODEX_MCP_HTTP_PATH, handler);
-    yield* router.add("GET", WEBCODEX_MCP_HTTP_PATH, handler);
-    yield* router.add("DELETE", WEBCODEX_MCP_HTTP_PATH, handler);
-  }),
-);
-
-export const layer = Layer.merge(
-  layerMcpTransport(Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents)),
-  layerWebCodexProxyRoutes,
+export const layer = layerMcpTransport(
+  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents),
 );

@@ -4493,20 +4493,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           );
         if (mcpAvailable) {
           state.mcp = wanted;
-          if (mcpSession?.webcodexEndpoint !== undefined) {
-            yield* client.mcp
-              .add({
-                server: "webcodex",
-                location: { directory },
-                config: new Mcp.RemoteConfig({
-                  type: "remote",
-                  url: mcpSession.webcodexEndpoint,
-                  headers: { Authorization: wanted.credential },
-                  oauth: false,
-                }),
-              })
-              .pipe(Effect.timeout(INVENTORY_TIMEOUT), Effect.ignore);
-          }
         }
         // Before 2.2.6, OpenCode loads a new server's tools 100 ms after it connects, and a prompt sent sooner lacks them.
         if (mcpAvailable && fresh && compareSemverVersions(connection.version, "2.2.6") < 0) {

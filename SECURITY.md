@@ -129,6 +129,20 @@ A user opts a fresh top-level thread into memory recall. The resulting thread an
 
 A provider that receives recalled text can retain it in prompts, responses, and native session history under its own terms. Permission and policy changes govern subsequent zxcz Code access and provider delivery. The host OS owner and provider remain part of the trust boundary.
 
+## Multi-environment privacy
+
+- **Peer-link blast radius.** A compromised hub environment can exercise whatever grant it holds on
+  a peer-linked environment, including full access if paired that way. Keep high-sensitivity hosts
+  direct-only or paired with peer links granted only the required scopes and modes (the pairing
+  grant sets the ceiling; `T3-Mode-Limit` narrows individual requests further and `linkOrigin`
+  fences non-full-access linked work).
+- **Host and telemetry isolation.** A dedicated OS account limits access according to filesystem
+  permissions; containers and lightweight VMs can further restrict visible files and host
+  identifiers (hostname, hardware IDs, real home paths, installed software). Host isolation is a
+  deployment the operator sets up—a local or desktop-hosted server runs as the current user with no
+  host isolation. Provider-specific telemetry opt-outs and network-level egress filtering reduce
+  optional traffic, whereas post-hoc output redaction regexes are not an isolation boundary.
+
 ## Where enforcement lives
 
 - Session issuance, pairing, token exchange: [`auth/http.ts`](apps/server/src/auth/http.ts), [`auth/EnvironmentAuth.ts`](apps/server/src/auth/EnvironmentAuth.ts), [`auth/dpop.ts`](apps/server/src/auth/dpop.ts)

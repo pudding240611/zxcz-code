@@ -8,7 +8,7 @@ export const de = {
   source: "Quellcode",
   language: "Sprache",
   bindTitle: "Auf einem zweiten Rechner bauen",
-  bind: "Binde das Projekt an einen WebCodex Runner. Der Agent kann dort die Arbeitskopie bearbeiten und Prüfungen starten. Das integrierte Terminal und Git arbeiten weiter mit der lokalen Kopie.",
+  bind: "Starte eine native zxcz-Code-Umgebung auf jedem Entwicklungsrechner oder Container und verbinde dich per Tailscale oder Peer-Link vom Desktop, Web oder Smartphone.",
   workflowTitle: "Einen zweiten Agenten prüfen lassen",
   workflow:
     "Der persönliche Entwicklungsworkflow verteilt Planung, Umsetzung und Prüfung auf verschiedene Provider-Instanzen.",
@@ -18,7 +18,7 @@ export const de = {
   guides: "Entwicklungsanleitung",
   releases: "Veröffentlichungen",
   workflows: "Workflow-Anleitung",
-  remote: "Runner einrichten",
+  remote: "Fernzugriff einrichten",
   issue: "Problem melden",
   notice:
     "Inoffizieller Fork von T3 Code, unabhängig von zxcz gepflegt. T3 Tools, Inc. ist mit diesem Projekt nicht verbunden und übernimmt weder Pflege noch Unterstützung.",

@@ -9,7 +9,21 @@ Development sessions can run inside this workspace. Give each test instance its 
 ## Terminology
 
 - The maintainer of this fork is zxcz. A user operates the workspace. An agent is a coding agent running within it.
-- See the [glossary](docs/internals/00_glossary.md) for environments, projects, threads, turns, providers, and checkpoints.
+- See the [glossary](docs/internals/00_glossary.md) for environments, control hubs, environment profiles, projects, threads, turns, providers, and checkpoints.
+
+## North star
+
+zxcz Code builds on T3 Code's native multi-environment and peer-link architecture: each execution host runs a native server (optionally inside an isolated OS user, rootless container, or lightweight VM) with full native provider tools, while the target deployment uses a long-lived environment (typically on a VPS) as its control hub for always-on work, scheduled bots/automation, roaming configuration, and delegation over peer links—controlled from lightweight web, desktop, and mobile clients.
+
+New features, settings, and surfaces should make "configure once, work seamlessly across isolated environments from any client" simpler or safer; otherwise they need maintainer sign-off (bug fixes and upstream syncs are exempt).
+
+- **Stay focused and low-cognitive-load.** Prefer smart defaults and hub-managed roaming setup over per-machine knobs or feature sprawl. Every new setting, mode, or surface must justify its ongoing mental cost.
+- **Native environments over proxy runners.** Prefer T3's native multi-environment + peer-link model (running threads, checkpoints, Git, and native provider tools where the workspace lives). WebCodex has been removed from this repository—do not reintroduce proxy runners.
+- **Isolation over redaction.** Protect host files and host fingerprints through OS/container/VM boundaries, provider shadow homes, env sanitization, provider-specific opt-outs, and least-privilege per-environment credentials—never rely on prompt instructions or output scrubbing as the isolation boundary (credential scrubbing in logs, telemetry, and feedback remains as defense in depth).
+- **Enforce boundaries on both sides.** Server-side identity, scope, mode ceilings, and route authorization govern what can be called; host/container isolation governs what executing processes can touch. A capability that does not work for a target environment or peer-linked thread must fail or disable with a visible reason—never fall back silently to another host or placeholder checkout.
+- **Profile-scoped roaming.** Environment profiles (e.g. `work` vs. `personal`) are a proposed concept for carrying approved skills, non-secret MCP templates, and explicitly reviewed memory across environments keyed by repository identity. Recall never crosses profiles implicitly, and running threads stay pinned to their owning environment.
+- **Subtract at the product surface.** Hide or stop extending features outside the north star. Do not delete upstream code unless the maintainer has chosen to hard-fork that area; fork-only code (such as WebCodex) may be deleted outright.
+- **Local and desktop-hosted servers remain first-class.** The VPS hub + multi-environment topology is the target, not the only supported mode.
 
 ## The three ways to hurt yourself
 

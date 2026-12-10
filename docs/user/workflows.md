@@ -44,7 +44,7 @@ export default workflow(
 
 Copy [`personal-development.ts`](../../apps/server/examples/workflows/personal-development.ts) from the source repository into the server's workflows directory after enabling Workflows. Register a regular project folder and configure at least two Provider instances in **Settings → Providers**. Avoid the **No project** folder because zxcz Code gives each of its threads a separate workspace. Use the configured instance IDs and model IDs in the run input.
 
-Keep each version registered while its runs or cleanup are unfinished so it can finish or release its workspace lease after a restart. The example includes versions 3, 4, and 5. New CLI runs use version 5. Cancel any unfinished `develop` run targeting a WebCodex project and use a new `--key` when starting a replacement run.
+Keep each version registered while its runs or cleanup are unfinished so it can finish or release its workspace lease after a restart. The example includes versions 3, 4, and 5. New CLI runs use version 5.
 
 Save this JSON as `development.json` and edit the project path, requirement, model choices, and verification recipe.
 
@@ -64,7 +64,6 @@ t3 workflow start personal-development --input "$(cat development.json)" --key p
 ```
 
 - `review` mode returns a plan after parallel reviews. `develop` requires the registered absolute project path without symlink aliases. It implements the plan, runs `verification` in the project directory, and asks a separate instance to audit the resulting files and test output. After a failed check or a request for changes, it makes one revision and runs both checks again. After cancellation, the workspace stays reserved until cleanup can confirm the implementation agent has settled.
-- For a [WebCodex-bound project](project-settings.md#webcodex-workspaces), use `review` for a read-only plan and make and verify the changes in a WebCodex thread. `develop` stops because its verification recipes run against the local checkout.
 - Set `implementer` or `auditor` to choose a different instance and model. By default, the lead implements and an available reviewer audits. An optional `leadFallback` takes over planning after a confirmed usage limit and must be a different instance from the lead and all reviewers. An optional `implementerFallback` takes over a quota-limited implementation only after you approve the handoff. Use a separate auditor when your reviewer is also a backup implementer.
 - For `lead`, `implementer`, or `auditor`, pass a non-empty array to choose from an ordered list just before that role starts. For example, `"lead": [{"instanceId":"codex","model":"your-model","when":"surplus","options":[{"id":"reasoningEffort","value":"high"}]},{"instanceId":"codex","model":"your-model"},{"instanceId":"claude","model":"your-claude-model"}]` tries high reasoning effort when there is surplus quota, then the normal configurations in order. For a lead that shares a weekly pool, put the expensive model behind `"when":"paced"` and follow it with a cheaper model at lower effort. For execution, list the high-effort options for your preferred pools with `"when":"surplus"`, followed by ordinary fallbacks. Single model objects use the specified model directly. Inspect the selected candidate and its reason with `t3 workflow show <run> --json`.
 - The definition provides `git-diff-check` for unstaged whitespace errors, `workflow-tests` for zxcz Code's workflow tests, and `server-typecheck` for its server typecheck. Select a recipe ID in `verification`. The `workflow-tests` and `server-typecheck` recipes execute checkout code and require `"implementationMode": "full-access"` and plan approval. Development verification runs on a POSIX server with a five-minute deadline. Each check records its recipe, attempt, Git HEAD, and a fingerprint of the local changes. The audit must still match that revision for development to complete. The step result gives the full log path outside the project and the last lines on failure.
@@ -81,7 +80,7 @@ Hand off an accepted proposal to a model from any enabled coding agent, or to a 
 
 ### Scan upstream git remotes
 
-For local projects (not bound to WebCodex), **Upstream radar** inspects configured upstream git remotes, scores candidate fixes, and ingests them as deduplicated optimization proposals while tracking the last scanned commit per remote.
+For local projects, **Upstream radar** inspects configured upstream git remotes, scores candidate fixes, and ingests them as deduplicated optimization proposals while tracking the last scanned commit per remote.
 
 ```sh
 t3 radar sources --project your-project-id
@@ -206,6 +205,5 @@ To target a particular accepted revision, pass `proposal` with its `id` and `rev
 the workflow selects one accepted revision by priority. It parks when quota has a known reset,
 works in a separate local worktree on Linux or macOS, and keeps a passing, independently approved change as one
 local commit for you to review. Use a single Git checkout and Plan-capable providers for planning and audit.
-Projects bound to WebCodex stop before a worktree is created.
 With project memory writes enabled, recurring failure lessons create a proposal for triage
 after three distinct UTC reporting days.

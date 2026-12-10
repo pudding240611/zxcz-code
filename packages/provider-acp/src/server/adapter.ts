@@ -1232,7 +1232,6 @@ function acpMcpContext(
   const exposure = mcpToolExposureMode(deferMcpTools);
   const bridgeToolExposure = exposure === "deferred-proxy" ? exposure : undefined;
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
-  const webcodexEndpoint = session.webcodexEndpoint;
   return {
     servers: [
       {
@@ -1248,20 +1247,6 @@ function acpMcpContext(
             : [{ name: "T3_ACP_MCP_TOOL_EXPOSURE", value: bridgeToolExposure }]),
         ],
       },
-      ...(webcodexEndpoint === undefined
-        ? []
-        : [
-            {
-              name: "webcodex",
-              command: self.command,
-              args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
-              env: [
-                { name: "ELECTRON_RUN_AS_NODE", value: "1" },
-                { name: "T3_ACP_MCP_ENDPOINT", value: webcodexEndpoint },
-                { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
-              ],
-            },
-          ]),
     ],
     acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
     httpServers:
@@ -1278,16 +1263,6 @@ function acpMcpContext(
                   : [{ name: McpProviderSession.MCP_TOOL_EXPOSURE_HEADER, value: exposure }]),
               ],
             },
-            ...(webcodexEndpoint === undefined
-              ? []
-              : [
-                  {
-                    type: "http" as const,
-                    name: "webcodex",
-                    url: webcodexEndpoint,
-                    headers: [{ name: "Authorization", value: session.authorizationHeader }],
-                  },
-                ]),
           ]
         : [],
     endpoint: session.endpoint,
