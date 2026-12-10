@@ -15,6 +15,9 @@ build/
 .logs/
 release/
 release-mock/
+/release-cli/
+/npm-packages/
+/release-assets/
 .t3
 .idea/
 apps/web/.playwright
