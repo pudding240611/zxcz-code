@@ -1,3 +1,5 @@
+name: ${COMPOSE_PROJECT_NAME:?Set a unique Compose project name for this environment}
+
 services:
   server:
     build:
@@ -26,5 +28,4 @@ services:
         target: /state
 
 volumes:
-  state:
-    name: ${STATE_VOLUME:-zxcz-isolated-state}
+  state: {}

@@ -95,7 +95,9 @@ sensitive_paths() {
 }
 
 mounts() {
-  local all type source dest name disk count_project=0 count_state=0
+  local all type source dest name disk stack count_project=0 count_state=0
+  stack=$("$engine" inspect --format '{{with index .Config.Labels "com.docker.compose.project"}}{{.}}{{else}}{{index .Config.Labels "io.podman.compose.project"}}{{end}}' "$server") || return 1
+  [[ $stack =~ ^[a-z0-9][a-z0-9_-]*$ ]] || return 1
   all=$("$engine" inspect --format '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}|{{.Name}}{{println}}{{end}}' "$server") || return 1
   while IFS='|' read -r type source dest name; do
     case "$type:$dest" in
@@ -108,9 +110,9 @@ mounts() {
         ((count_project += 1))
         ;;
       volume:/state)
-        [[ -n $name ]] || return 1
-        disk=$("$engine" volume inspect --format '{{.Driver}}|{{len .Options}}' "$name") || return 1
-        [[ $disk == 'local|0' ]] || return 1
+        [[ $name == "${stack}_state" ]] || return 1
+        disk=$("$engine" volume inspect --format '{{.Driver}}|{{len .Options}}|{{with index .Labels "com.docker.compose.project"}}{{.}}{{else}}{{index .Labels "io.podman.compose.project"}}{{end}}' "$name") || return 1
+        [[ $disk == "local|0|$stack" ]] || return 1
         ((count_state += 1))
         ;;
       tmpfs:/tmp) ;;

@@ -5,7 +5,7 @@
 ## 三步启动
 
 1. **选引擎。** Linux 用 [rootless Docker](https://docs.docker.com/engine/security/rootless/) 和 Docker Compose v2，或 rootless Podman 加 Compose provider。Podman 的基本模式把下方 `docker compose` 换成 `podman compose`，自检前加 `ENGINE=podman`。Apple Silicon Mac 用 OrbStack 或 Colima 的 Linux VM，使用原生 ARM64。只共享专用检出，不额外挂载主目录。
-2. **授权目录。** 进入 `deploy/isolated-environment`，运行 `cp .env.example .env`。若要改本机端口或为不同项目使用不同卷，编辑 `HOST_PORT`、`STATE_VOLUME`，不要复用其他环境已有的卷。用以下命令检查并设置项目路径，检查失败就不要启动。不要选包含个人密钥的目录，或 `.git` 指向授权目录之外的 linked worktree。
+2. **授权目录。** 进入 `deploy/isolated-environment`，运行 `cp .env.example .env`。在 `.env` 为每个环境填写不同且稳定的 `COMPOSE_PROJECT_NAME`，需要时改 `HOST_PORT`。Compose 会为该项目创建专用状态卷，不要给不同的检出复用同一个项目名。用以下命令检查并设置项目路径，检查失败就不要启动。不要选包含个人密钥的目录，或 `.git` 指向授权目录之外的 linked worktree。
 
    ```sh
    PROJECT_DIR=$(bash verify-isolation.sh --check-project /absolute/path/to/project) &&
@@ -23,6 +23,8 @@
    ```
 
    配对后在界面添加 `/workspace/project`。可从 Compose 状态和本机浏览器确认服务确实启动。首次构建会拉取源码和依赖，可能较慢。`docker compose down` 保留卷；除非明确要删除环境数据和登录态，否则不要加 `-v`。
+
+若试跑过使用全局 `zxcz-isolated-state` 卷的早期草稿，新配置不会迁移或删除旧卷。需要保留数据或登录态时，先停旧组合并确认旧卷只属于该环境，再决定如何备份；不要给多个环境复用旧卷。
 
 ## 连接 Mac 和 iOS
 
@@ -43,7 +45,7 @@ docker compose exec server t3 auth pairing create --ttl 5m --base-url "$PAIR_BAS
 
 ## 可选：限制网络出口
 
-需 Docker Engine 28 或更新版本，以及支持 `!reset` 的 Docker Compose（2.24.4+）。先用原组合 `down`，再**单独**使用以下文件，不与基本模式合并：
+需 Docker Engine 28 或更新版本，以及支持 `!reset` 的 Docker Compose（2.24.4+）。先用原组合 `down`，保留同一个 `COMPOSE_PROJECT_NAME` 以继续使用该环境的状态卷，再**单独**使用以下文件，不与基本模式合并：
 
 ```sh
 docker compose -f compose.egress.yml --profile egress config

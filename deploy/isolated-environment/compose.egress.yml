@@ -1,4 +1,6 @@
 # Use this file by itself with --profile egress. Do not stack it on compose.yml.
+name: ${COMPOSE_PROJECT_NAME:?Set a unique Compose project name for this environment}
+
 services:
   server:
     extends:
@@ -70,5 +72,4 @@ networks:
   inbound: {}
 
 volumes:
-  state:
-    name: ${STATE_VOLUME:-zxcz-isolated-state}
+  state: {}
