@@ -1,0 +1,62 @@
+# 隔离环境部署
+
+模板在 Linux 容器内直接运行原生 `t3 serve`，不需要远程 Runner。每个环境只挂载一个授权检出和一个独立状态卷。镜像从固定的本仓库提交构建 Linux x64 或 ARM64 CLI；不依赖发布页同时提供两种架构。
+
+## 三步启动
+
+1. **选引擎。** Linux 用 [rootless Docker](https://docs.docker.com/engine/security/rootless/) 和 Docker Compose v2，或 rootless Podman 加 Compose provider。Podman 的基本模式把下方 `docker compose` 换成 `podman compose`，自检前加 `ENGINE=podman`。Apple Silicon Mac 用 OrbStack 或 Colima 的 Linux VM，使用原生 ARM64。只共享专用检出，不额外挂载主目录。
+2. **授权目录。** 进入 `deploy/isolated-environment`，运行 `cp .env.example .env`。若要改本机端口或为不同项目使用不同卷，编辑 `HOST_PORT`、`STATE_VOLUME`，不要复用其他环境已有的卷。用以下命令检查并设置项目路径，检查失败就不要启动。不要选包含个人密钥的目录，或 `.git` 指向授权目录之外的 linked worktree。
+
+   ```sh
+   PROJECT_DIR=$(bash verify-isolation.sh --check-project /absolute/path/to/project) &&
+     export PROJECT_DIR
+   ```
+
+   在启用 SELinux 的 Linux 上，若专用项目目录需要容器标签，按本机 Podman 或 Docker 的方式仅为该检出设置，不给整个主目录重新打标签。遇到不可写，先核对 rootless UID 映射和 VM 共享，只给专用检出必要权限；不要使用 root、`--privileged` 或改整个主目录权限。
+
+3. **启动并验证。** 执行：
+
+   ```sh
+   docker compose config
+   docker compose up -d --build
+   bash verify-isolation.sh "$PROJECT_DIR"
+   ```
+
+   配对后在界面添加 `/workspace/project`。可从 Compose 状态和本机浏览器确认服务确实启动。首次构建会拉取源码和依赖，可能较慢。`docker compose down` 保留卷；除非明确要删除环境数据和登录态，否则不要加 `-v`。
+
+## 连接 Mac 和 iOS
+
+服务只发布到宿主机 loopback。将 `PAIR_BASE` 设为客户端可达的 URL，使用与启动时相同的 Compose 文件、profile 和工程名：
+
+```sh
+docker compose exec server t3 auth pairing create --ttl 5m --base-url "$PAIR_BASE"
+```
+
+- **本机或有 SSH 的 Mac：** 本机使用已发布端口的 loopback URL。远程 Mac 可用普通 SSH 到宿主机的本地端口转发，再使用 Mac 的 loopback URL。不要使用可能在宿主机另启服务的桌面 SSH 安装流程。
+- **Mac 或 iOS 经 HTTPS 直连：** 设备加入同一 tailnet，启用 MagicDNS 和 HTTPS。在**宿主机**设置 `HOST_PORT` 为已发布端口，按 [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) 执行 `tailscale serve --bg "http://localhost:$HOST_PORT"`。只通过 tailnet 策略授权所需设备，不用 Funnel。以输出的 HTTPS 地址为 `PAIR_BASE`；原生客户端在 **Settings → Environments → Add environment** 填此地址和一次性 `Token`，浏览器使用 `Pair URL`。每台设备签发一个新 token；不要分享可能包含临时配对信息的容器日志。
+
+## 在环境内登录 Provider
+
+用 `docker compose exec server bash` 以 `dev` 进入同一容器。在容器内按 [Claude Code 安装指南](https://code.claude.com/docs/en/setup) 或 [Codex 安装指南](https://developers.openai.com/codex/cli) 安装所需 CLI；npm 全局前缀已设为 `/state/.local`，不需要 sudo。Claude 订阅用 `claude auth login`（不加面向 API 计费的 `--console`）；Codex 在账户或工作区允许设备码时可用 `codex login --device-auth`。在自己的浏览器完成 CLI 的官方流程，再用 `claude auth status` 或 `codex login status` 检查。
+
+镜像没有预装账号和凭证。不要复制宿主机登录文件、挂载 SSH agent 或借用宿主机 HOME。容器的 HOME、`T3_HOME` 和原生 `T3CODE_HOME` 都是 `/state`，登录态和 `userdata` 保存在同一独立卷。卷与备份按凭证保管；环境内以同一用户运行的程序也能读该卷。
+
+## 可选：限制网络出口
+
+需 Docker Engine 28 或更新版本，以及支持 `!reset` 的 Docker Compose（2.24.4+）。先用原组合 `down`，再**单独**使用以下文件，不与基本模式合并：
+
+```sh
+docker compose -f compose.egress.yml --profile egress config
+docker compose -f compose.egress.yml --profile egress up -d --build
+bash verify-isolation.sh --egress "$PROJECT_DIR"
+```
+
+应用只连无公网路由的 Docker internal 网络。独立入口转发只指向应用的固定端口，让宿主机 loopback 可以访问；Squid 在另一张网卡上提供受控出站代理，代理端口不发布。编辑 `allowed-domains.txt`，只保留实际需要的 TLS 推理、授权、包源和 Git 域名。白名单默认拒绝未列域名；保留 `registry.npmjs.org` 作为自检的正向对照。
+
+默认 Squid 直接连接白名单站点。按 `parent.conf` 的注释设定自管的 TLS 上游代理后，允许的请求统一经该上游，失败时不回退直连；也在上游配置同样的访问规则。只对经代理的请求改变公网出口，不代表账号匿名。不要提交上游地址或凭证。规则修改后用相同组合重建容器并复跑自检。
+
+出口只支持遵循 HTTP 正向代理的 HTTPS CONNECT。环境变量（包括 Node 的代理开关）是兼容性配置，不是安全边界：不遵循代理的子进程和客户端不能直连，也不支持经此出口走 SSH Git 或任意 UDP。走 Git HTTPS；如登录跳转需要额外域名，先确认官方归属再按需放行。域名名单按 CONNECT 目标控制，既不解密 TLS，也不能区分同一允许域名内的遥测路径。Podman 的增强模式不作兼容承诺，基本模式不限制普通公网流量。
+
+## 隔离边界
+
+容器不继承宿主主目录、真实主机名、引擎套接字或其他未授权挂载；受控出口模式阻断应用直接访问公网。它不是虚拟机安全边界或隐私匿名保证：Linux 内核、CPU、资源或 VM 信息仍可能可见，Git 配置和项目内容也可能带原路径。当前项目和独立状态卷对环境内程序可见；主动发给云模型的代码不受这层边界保护。不要为高敏环境开启 Full access Peer Link 来跨越这层隔离。

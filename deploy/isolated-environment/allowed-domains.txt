@@ -1,0 +1,15 @@
+api.anthropic.com
+claude.ai
+platform.claude.com
+api.openai.com
+auth.openai.com
+chatgpt.com
+generativelanguage.googleapis.com
+aiplatform.googleapis.com
+oauth2.googleapis.com
+github.com
+api.github.com
+codeload.github.com
+objects.githubusercontent.com
+release-assets.githubusercontent.com
+registry.npmjs.org

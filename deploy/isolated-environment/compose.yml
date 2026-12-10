@@ -1,0 +1,30 @@
+services:
+  server:
+    build:
+      context: .
+      target: server
+    hostname: devbox
+    init: true
+    working_dir: /workspace/project
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+    ports:
+      - "127.0.0.1:${HOST_PORT:-3773}:3773"
+    volumes:
+      - type: bind
+        source: ${PROJECT_DIR:?Set PROJECT_DIR to an authorized dedicated checkout}
+        target: /workspace/project
+        bind:
+          create_host_path: false
+      - type: volume
+        source: state
+        target: /state
+
+volumes:
+  state:
+    name: ${STATE_VOLUME:-zxcz-isolated-state}
