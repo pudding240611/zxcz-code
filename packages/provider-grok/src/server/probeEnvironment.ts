@@ -1,7 +1,6 @@
-import { withProviderPrivacyDefaults } from "@t3tools/provider-core/server/instanceEnvironment";
 import { providerProbeEnvironment } from "@t3tools/provider-core/server/snapshotProbe";
 
-/** Keep driver defaults below explicit update settings, including for probes. */
+/** Suppress probe-time updater consoles on Windows; preserve update settings for other invocations. */
 export function grokProbeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return withProviderPrivacyDefaults("grok", providerProbeEnvironment(environment));
+  return { ...providerProbeEnvironment(environment), GROK_DISABLE_AUTOUPDATER: "1" };
 }
