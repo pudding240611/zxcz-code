@@ -105,12 +105,13 @@ export function withProviderPrivacyDefaults(
   const defaults = Object.hasOwn(providerPrivacyDefaults, driver)
     ? providerPrivacyDefaults[driver]
     : {};
-  const names = new Set(Object.keys(environment).map((name) => name.toUpperCase()));
+  const definedEntries = Object.entries(environment).filter(([, value]) => value !== undefined);
+  const names = new Set(definedEntries.map(([name]) => name.toUpperCase()));
   return {
     ...Object.fromEntries(
       Object.entries(defaults ?? {}).filter(([name]) => platform !== "win32" || !names.has(name)),
     ),
-    ...environment,
+    ...Object.fromEntries(definedEntries),
   };
 }
 

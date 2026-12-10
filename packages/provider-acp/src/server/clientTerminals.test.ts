@@ -154,6 +154,53 @@ describe("AcpClientTerminals", () => {
     ),
   );
 
+  it.live(
+    "scrubs sensitive host environment variables when no explicit environment is supplied",
+    () =>
+      Effect.gen(function* () {
+        const terminals = yield* makeAcpClientTerminals({
+          defaultCwd: process.cwd(),
+        });
+        yield* Effect.addFinalizer(() => terminals.disposeAll);
+
+        const created = yield* terminals.create({
+          sessionId: "session-scrub",
+          command: process.execPath,
+          args: [
+            "-e",
+            "const env = process.env; process.stdout.write(JSON.stringify({ kept: env.T3_SAFE_HOST ?? null, aws: env.AWS_SECRET_ACCESS_KEY ?? null, ssh: env.SSH_AUTH_SOCK ?? null, otel: env.OTEL_EXPORTER_OTLP_ENDPOINT ?? null, anthropic: env.ANTHROPIC_API_KEY ?? null, t3code: env.T3CODE_HOME ?? null }))",
+          ],
+        });
+        yield* terminals.waitForExit({
+          sessionId: "session-scrub",
+          terminalId: created.terminalId,
+        });
+        const output = yield* terminals.output({
+          sessionId: "session-scrub",
+          terminalId: created.terminalId,
+        });
+        expect(JSON.parse(output.output)).toEqual({
+          kept: "visible",
+          aws: null,
+          ssh: null,
+          otel: null,
+          anthropic: null,
+          t3code: null,
+        });
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, {
+          ...process.env,
+          T3_SAFE_HOST: "visible",
+          AWS_SECRET_ACCESS_KEY: "secret-aws",
+          SSH_AUTH_SOCK: "/tmp/agent.sock",
+          OTEL_EXPORTER_OTLP_ENDPOINT: "https://otel.example.test",
+          ANTHROPIC_API_KEY: "sk-ant-host",
+          T3CODE_HOME: "/tmp/t3-home",
+        }),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
   it.live("runs Devin shell source with arguments, pipes, and session fallback variables", () =>
     Effect.gen(function* () {
       const terminals = yield* makeAcpClientTerminals({

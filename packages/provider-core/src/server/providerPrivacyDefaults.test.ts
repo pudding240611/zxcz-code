@@ -48,6 +48,27 @@ describe("provider privacy defaults", () => {
     expect(withProviderPrivacyDefaults(driver, { PATH: "/bin" })).toEqual({ PATH: "/bin" });
   });
 
+  it("ignores explicit undefined entries when applying privacy defaults", () => {
+    expect(
+      withProviderPrivacyDefaults("claudeAgent", {
+        PATH: "/bin",
+        DISABLE_TELEMETRY: undefined,
+      }),
+    ).toEqual({
+      PATH: "/bin",
+      DISABLE_TELEMETRY: "1",
+      DISABLE_ERROR_REPORTING: "1",
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+    });
+    expect(
+      withProviderPrivacyDefaults("pi", { PATH: "/bin", pi_telemetry: undefined }, "win32"),
+    ).toEqual({
+      PATH: "/bin",
+      PI_TELEMETRY: "0",
+      PI_SKIP_VERSION_CHECK: "1",
+    });
+  });
+
   it("does not insert a competing Windows spelling above an explicit host value", () => {
     expect(withProviderPrivacyDefaults("pi", { pi_telemetry: "1" }, "win32")).toEqual({
       pi_telemetry: "1",
