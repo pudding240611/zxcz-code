@@ -1,0 +1,75 @@
+# Use this file by itself with --profile egress. Do not stack it on compose.yml.
+name: ${COMPOSE_PROJECT_NAME:?Set a unique Compose project name for this environment}
+
+services:
+  server:
+    extends:
+      file: compose.yml
+      service: server
+    profiles: [egress]
+    ports: !reset []
+    environment:
+      HTTP_PROXY: http://egress:3128
+      HTTPS_PROXY: http://egress:3128
+      http_proxy: http://egress:3128
+      https_proxy: http://egress:3128
+      NO_PROXY: localhost,127.0.0.1,::1
+      no_proxy: localhost,127.0.0.1,::1
+      NODE_USE_ENV_PROXY: "1"
+    dns:
+      - 127.0.0.1
+    networks:
+      - isolated
+    depends_on:
+      - egress
+
+  egress:
+    build:
+      context: .
+      target: egress
+    profiles: [egress]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+    volumes:
+      - ./squid.conf:/etc/squid/isolated.conf:ro
+      - ./allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+      - ./parent.conf:/etc/squid/parent.conf:ro
+    networks:
+      - isolated
+      - outbound
+
+  ingress:
+    build:
+      context: .
+      target: ingress
+    profiles: [egress]
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      - server
+    ports:
+      - "127.0.0.1:${HOST_PORT:-3773}:3773"
+    networks:
+      - isolated
+      - inbound
+
+networks:
+  isolated:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  outbound: {}
+  inbound: {}
+
+volumes:
+  state: {}
