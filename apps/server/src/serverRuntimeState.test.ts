@@ -6,8 +6,10 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -208,9 +210,12 @@ describe("server ownership", () => {
     ] as const)("monitors ownership after %s", (operation) => {
       const messages: unknown[] = [];
       const warnings: unknown[] = [];
-      const logger = Logger.make(({ message, logLevel }) =>
-        (logLevel === "Warn" ? warnings : messages).push(message),
-      );
+      const waiting = Latch.makeUnsafe();
+      const lost = Latch.makeUnsafe();
+      const logger = Logger.make(({ message, logLevel }) => {
+        (logLevel === "Warn" ? warnings : messages).push(message);
+        if (logLevel === "Error") lost.openUnsafe();
+      });
       return Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -235,7 +240,21 @@ describe("server ownership", () => {
             (spy) => Effect.sync(() => spy.mockRestore()),
           );
         }
-        yield* ServerOwnership.acquireServerOwnership(statePath);
+        const clock = yield* Clock.Clock;
+        yield* ServerOwnership.acquireServerOwnership(statePath).pipe(
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            sleep: (duration) => waiting.open.pipe(Effect.andThen(clock.sleep(duration))),
+          }),
+        );
+        // A clock tick starts the native stat; the watcher finishes it before sleeping again or logging loss.
+        const observed = Effect.raceFirst(waiting.await, lost.await);
+        yield* observed;
+        const check = waiting.close.pipe(
+          Effect.andThen(TestClock.adjust("5 seconds")),
+          Effect.andThen(observed),
+        );
+        const threeChecks = Effect.replicateEffect(check, 3, { discard: true });
         if (operation === "unlink") {
           yield* fs.remove(lockPath);
         } else if (operation === "replace") {
@@ -244,17 +263,15 @@ describe("server ownership", () => {
         }
         if (operation === "stat error") {
           yield* fs.chmod(root, 0);
-          yield* TestClock.adjust("15 seconds").pipe(
-            Effect.ensuring(fs.chmod(root, 0o700).pipe(Effect.orDie)),
-          );
+          yield* threeChecks.pipe(Effect.ensuring(fs.chmod(root, 0o700).pipe(Effect.orDie)));
           assert.deepEqual(warnings, [
             [`Cannot check server ownership lock at ${lockPath} (EACCES).`],
           ]);
-          yield* TestClock.adjust("5 seconds");
+          yield* check;
           assert.deepEqual(messages, []);
           yield* fs.remove(lockPath);
         }
-        yield* TestClock.adjust("5 seconds");
+        yield* check;
         const expected =
           operation === "unchanged"
             ? []
@@ -268,7 +285,7 @@ describe("server ownership", () => {
           yield* fs.remove(`${lockPath}-journal`, { force: true });
           yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath));
         }
-        yield* TestClock.adjust("15 seconds");
+        yield* threeChecks;
         assert.deepEqual(messages, expected);
         assert.lengthOf(warnings, operation === "stat error" ? 1 : 0);
       }).pipe(
