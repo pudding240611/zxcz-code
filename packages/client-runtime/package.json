@@ -399,10 +399,6 @@
       "types": "./src/state/issueTrackers.ts",
       "default": "./src/state/issueTrackers.ts"
     },
-    "./state/remote-workspace": {
-      "types": "./src/state/remoteWorkspace.ts",
-      "default": "./src/state/remoteWorkspace.ts"
-    },
     "./state/memory": {
       "types": "./src/state/memory.ts",
       "default": "./src/state/memory.ts"

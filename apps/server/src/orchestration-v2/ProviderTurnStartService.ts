@@ -6,7 +6,6 @@ import {
   quotaThreadBlocked,
   quotaThreadClosed,
 } from "./usageLimitRecovery.ts";
-import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -15,7 +14,6 @@ import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
-  trustedSubpathsEqual,
   withMessageSenderNote,
   type CheckpointId,
   type MessageId,
@@ -64,7 +62,7 @@ import {
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
+import * as RetiredWebCodexGuard from "../workspace/RetiredWebCodexGuard.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -128,12 +126,12 @@ class WorktreeSetupScriptFailedError extends Schema.TaggedError<WorktreeSetupScr
   }
 }
 
-class LocalWorkspaceRequiredError extends Schema.TaggedError<
-  LocalWorkspaceRequiredError,
+class RetiredWebCodexProjectError extends Schema.TaggedError<
+  RetiredWebCodexProjectError,
   { readonly brand: unique symbol }
->()("LocalWorkspaceRequiredError", {}) {
+>()("RetiredWebCodexProjectError", {}) {
   override get message(): string {
-    return "This workflow turn requires a local workspace. Its project's WebCodex binding is active or unavailable.";
+    return RetiredWebCodexGuard.RETIRED_WEBCODEX_PROJECT_ERROR;
   }
 }
 
@@ -364,37 +362,6 @@ export const isProviderTurnStartRunStateMissingError = Schema.is(
 
 const RESUME_PROMPT = "Continue where you left off.";
 
-function lastDeliveredRemoteTarget(
-  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "attempts" | "providerTurns">,
-): OrchestrationV2RunAttempt | undefined {
-  const attempts = new Map(
-    projection.attempts
-      .filter(
-        (attempt) =>
-          attempt.remoteWorkspaceTarget !== undefined ||
-          attempt.remoteWorkspaceOriginFingerprint !== undefined,
-      )
-      .map((attempt) => [attempt.id, attempt]),
-  );
-  if (attempts.size === 0) return undefined;
-  const runOrdinals = new Map(projection.runs.map((run) => [run.id, run.ordinal]));
-  let latest: { attempt: OrchestrationV2RunAttempt; runOrdinal: number } | undefined;
-  for (const turn of projection.providerTurns) {
-    if (turn.runAttemptId === null || !isDeliveredProviderTurn(turn)) continue;
-    const attempt = attempts.get(turn.runAttemptId);
-    if (attempt === undefined) continue;
-    const runOrdinal = runOrdinals.get(attempt.runId) ?? 0;
-    if (
-      latest === undefined ||
-      runOrdinal > latest.runOrdinal ||
-      (runOrdinal === latest.runOrdinal && attempt.attemptOrdinal > latest.attempt.attemptOrdinal)
-    ) {
-      latest = { attempt, runOrdinal };
-    }
-  }
-  return latest?.attempt;
-}
-
 const START_GAVE_UP_MESSAGE =
   "zxcz Code could not start this turn. Send the message again; if it keeps failing, check the server logs.";
 
@@ -518,7 +485,6 @@ export const layer: Layer.Layer<
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const agentScope = yield* AgentScope;
-    const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
     const privateMemory = Option.getOrUndefined(
       yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads),
     );
@@ -1064,6 +1030,18 @@ export const layer: Layer.Layer<
           return;
         }
       }
+      const retiredWebCodexProject = yield* RetiredWebCodexGuard.isRetiredWebCodexProject(
+        projection.thread.projectId,
+      ).pipe(Effect.orElseSucceed(() => false));
+      if (retiredWebCodexProject) {
+        yield* settleStartFailure({
+          signal: "retired-webcodex-project",
+          title: "WebCodex remote workspace was removed",
+          error: new RetiredWebCodexProjectError({}),
+          message: RetiredWebCodexGuard.RETIRED_WEBCODEX_PROJECT_ERROR,
+        });
+        return;
+      }
       const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
@@ -1177,59 +1155,8 @@ export const layer: Layer.Layer<
         return;
       }
       const privateThread = continuation.success;
-      const readRemoteBinding =
-        Option.getOrUndefined(remoteWorkspace)?.bindingStateForProject(
-          projection.thread.projectId,
-        ) ?? Effect.undefined;
-      const rejectRemoteBinding = settleStartFailure({
-        signal: "local-workspace-required",
-        title: "Local workspace required",
-        error: new LocalWorkspaceRequiredError({}),
-      });
-      const remoteBinding = yield* readRemoteBinding;
-      if (
-        privateThread &&
-        privateMemory !== undefined &&
-        remoteBinding !== undefined &&
-        remoteBinding.status !== "unbound"
-      ) {
-        yield* privateMemory.clearRun(runId).pipe(Effect.ignore);
-      }
-      if (
-        run.localWorkspaceOnly &&
-        remoteBinding !== undefined &&
-        remoteBinding.status !== "unbound"
-      ) {
-        yield* rejectRemoteBinding;
-        return;
-      }
-      const remoteTarget = remoteBinding?.status === "active" ? remoteBinding.target : undefined;
-      const basePolicy = resolvedPolicy.success;
-      let resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
-        remoteBinding !== undefined && remoteBinding.status !== "unbound"
-          ? (({ workspace: _workspace, ...rest }) => rest)(basePolicy)
-          : basePolicy;
-      if (remoteTarget !== undefined) {
-        resolvedRuntimePolicy = {
-          ...resolvedRuntimePolicy,
-          workspaceInstructions: RemoteWorkspace.instructions(
-            remoteTarget.project,
-            remoteTarget.trustedSubpaths,
-            remoteTarget.mode,
-            remoteTarget.capabilities,
-          ),
-          workspaceInstructionsWithoutMcp: `This thread's WebCodex target is "${remoteTarget.project}". The WebCodex tools are unavailable in this provider session. Do not modify the local placeholder checkout. Ask the user to use a provider session with zxcz Code's MCP server connected.`,
-        };
-      } else if (remoteBinding?.status === "unavailable") {
-        const bindingNotice =
-          remoteBinding.project === undefined
-            ? "The WebCodex workspace configuration could not be verified."
-            : `This project is still bound to WebCodex target "${remoteBinding.project}".`;
-        resolvedRuntimePolicy = {
-          ...resolvedRuntimePolicy,
-          workspaceInstructions: `${bindingNotice} The WebCodex tools are unavailable. ${remoteBinding.reason} Do not modify the local placeholder checkout. Ask the user to restore the WebCodex configuration and personal access token before continuing project work.`,
-        };
-      }
+      const resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
+        resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -2331,36 +2258,7 @@ export const layer: Layer.Layer<
         sideChatHandoff !== undefined ||
         restartNote !== "" ||
         noteContinuation;
-      const previousRemoteTarget =
-        slashCommand && !compactCommand ? undefined : lastDeliveredRemoteTarget(projection);
-      const previousProject = previousRemoteTarget?.remoteWorkspaceTarget;
-      const previousOriginFingerprint = previousRemoteTarget?.remoteWorkspaceOriginFingerprint;
-      const previousTrustedSubpaths = previousRemoteTarget?.remoteWorkspaceTrustedSubpaths;
-      const previousMode = previousRemoteTarget?.remoteWorkspaceMode ?? "restricted";
-      let remoteTargetChange: string | undefined;
-      if (previousProject !== undefined) {
-        if (remoteBinding?.status === "unbound") {
-          remoteTargetChange = `Remote binding removed for "${previousProject}". Stop using the old WebCodex target. This thread now uses its local workspace.`;
-        } else if (remoteTarget !== undefined) {
-          if (previousProject !== remoteTarget.project) {
-            remoteTargetChange = `Remote target changed from "${previousProject}" to "${remoteTarget.project}".`;
-          } else if (previousOriginFingerprint == null) {
-            remoteTargetChange = `Use the current WebCodex server for "${remoteTarget.project}". Refresh files and job handles before continuing.`;
-          } else if (previousOriginFingerprint !== remoteTarget.originFingerprint) {
-            remoteTargetChange = `The WebCodex server for "${remoteTarget.project}" has changed. Refresh files and job handles before continuing.`;
-          } else if (previousMode !== (remoteTarget.mode ?? "restricted")) {
-            remoteTargetChange = `WebCodex mode for "${remoteTarget.project}" switched from "${previousMode}" to "${remoteTarget.mode ?? "restricted"}".`;
-          } else if (!trustedSubpathsEqual(previousTrustedSubpaths, remoteTarget.trustedSubpaths)) {
-            remoteTargetChange = `Trusted WebCodex subdirectories for "${remoteTarget.project}" were updated.`;
-          }
-        }
-      }
-      const needsWorkspacePrompt =
-        remoteTargetChange !== undefined ||
-        remoteBinding?.status === "unavailable" ||
-        (previousProject === undefined && remoteTarget !== undefined);
-      // An unprompted native resume cannot deliver a new binding or a binding change.
-      const resume = manualResume && unsentResumeMessage === undefined && !needsWorkspacePrompt;
+      const resume = manualResume && unsentResumeMessage === undefined;
       if (resume && session.resumeTurn === undefined && !carriesPendingContext) {
         yield* settleStartFailure({
           signal: "resume-unsupported",
@@ -2398,36 +2296,11 @@ export const layer: Layer.Layer<
         startedAt: run.startedAt ?? now,
       };
       const resourceBudget = yield* agentScope.resourceBudget;
-      const policyWithBudget =
+      const turnRuntimePolicy =
         resourceBudget === undefined
           ? resolvedRuntimePolicy
           : { ...resolvedRuntimePolicy, resourceBudget };
-      const turnRuntimePolicy =
-        remoteTargetChange === undefined
-          ? policyWithBudget
-          : {
-              ...policyWithBudget,
-              workspaceInstructions: [
-                remoteTargetChange,
-                buildWorkspaceInstructions(resolvedRuntimePolicy),
-              ]
-                .filter(Boolean)
-                .join("\n\n"),
-              ...(resolvedRuntimePolicy.workspaceInstructionsWithoutMcp === undefined
-                ? {}
-                : {
-                    workspaceInstructionsWithoutMcp: `${remoteTargetChange}\n\n${resolvedRuntimePolicy.workspaceInstructionsWithoutMcp}`,
-                  }),
-            };
-      // Native commands and unprompted resumes can start a provider turn without delivering context.
-      const unavailableProject =
-        remoteBinding?.status === "unavailable"
-          ? (remoteBinding.project ?? previousProject)
-          : undefined;
-      const promptedRemoteProject =
-        slashCommand || resume ? undefined : (remoteTarget?.project ?? unavailableProject);
-      const turnUserText =
-        manualResume && needsWorkspacePrompt && userText === "" ? RESUME_PROMPT : userText;
+      const turnUserText = userText;
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
@@ -2439,22 +2312,6 @@ export const layer: Layer.Layer<
           runtimeMode: turnRuntimePolicy.runtimeMode,
           interactionMode: turnRuntimePolicy.interactionMode,
         },
-        authorizedRemoteWorkspace: run.localWorkspaceOnly ? "local-only" : (remoteTarget ?? null),
-        ...(promptedRemoteProject !== undefined
-          ? {
-              remoteWorkspaceTarget: promptedRemoteProject,
-              remoteWorkspaceOriginFingerprint: remoteTarget?.originFingerprint ?? null,
-              ...(remoteTarget?.mode === undefined
-                ? {}
-                : { remoteWorkspaceMode: remoteTarget.mode }),
-              ...(remoteTarget?.trustedSubpaths === undefined ||
-              remoteTarget.trustedSubpaths.length === 0
-                ? {}
-                : { remoteWorkspaceTrustedSubpaths: remoteTarget.trustedSubpaths }),
-            }
-          : slashCommand || remoteTargetChange === undefined
-            ? {}
-            : { remoteWorkspaceOriginFingerprint: null }),
       };
       const runningRootNode: OrchestrationV2ExecutionNode = {
         ...rootNode,
@@ -2556,13 +2413,6 @@ export const layer: Layer.Layer<
           payload: runningRootNode,
         },
       ];
-      if (run.localWorkspaceOnly) {
-        const binding = yield* readRemoteBinding;
-        if (binding !== undefined && binding.status !== "unbound") {
-          yield* rejectRemoteBinding;
-          return;
-        }
-      }
       const runningWrite = yield* eventSink.writeIfRunCurrent({
         threadId: projection.thread.id,
         runId: run.id,
@@ -2625,7 +2475,6 @@ export const layer: Layer.Layer<
         run.restartContinuationOfRunId === undefined &&
         providerMessage.role === "user" &&
         providerMessage.createdBy === "user" &&
-        (remoteBinding === undefined || remoteBinding.status === "unbound") &&
         (yield* privateMemory.hasRunGrant(runId).pipe(Effect.orElseSucceed(() => false)));
       const inlineDeliveryLock = yield* Semaphore.make(1);
       const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
@@ -2717,8 +2566,6 @@ export const layer: Layer.Layer<
             );
             if (byteBudget > 0) {
               const recalled = yield* Effect.gen(function* () {
-                const binding = yield* readRemoteBinding;
-                if (binding !== undefined && binding.status !== "unbound") return undefined;
                 const recallMode = yield* privateMemory.authorizeRun(memoryRun);
                 const digest = yield* memoryBank.buildPromptDigest(
                   { projectId: memoryRun.projectId, recallMode },
@@ -2734,9 +2581,6 @@ export const layer: Layer.Layer<
                   promptByteLength(combined) - promptByteLength(baseText) >
                     Math.min(2_048, remainingWindowBytes + joinBytes)
                 )
-                  return undefined;
-                const currentBinding = yield* readRemoteBinding;
-                if (currentBinding !== undefined && currentBinding.status !== "unbound")
                   return undefined;
                 yield* privateMemory.admitRecall(memoryRun, recallMode);
                 return combined;

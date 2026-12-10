@@ -10,7 +10,6 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
@@ -19,7 +18,6 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import {
-  GitCommandError,
   type GitManagerServiceError,
   type VcsStatusInput,
   type VcsBranchStatus,
@@ -39,8 +37,6 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
-import { toRemoteVcsLocalStatus } from "../workspace/remoteWebCodexReview.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 
@@ -266,7 +262,6 @@ export const make = Effect.gen(function* () {
   const autoPullPolicy = yield* VcsAutoPullPolicy;
   const workflow = yield* GitWorkflowService.GitWorkflowService;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
-  const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const changesPubSub = yield* Effect.acquireRelease(
@@ -404,61 +399,9 @@ export const make = Effect.gen(function* () {
         }),
     );
 
-  const readRemoteLocalStatus = Effect.fn("VcsStatusBroadcaster.readRemoteLocalStatus")(function* (
-    remoteService: RemoteWorkspace.RemoteWorkspace["Service"],
-    remote: RemoteWorkspace.ResolvedRemoteProjectForCwd,
-    cwd: string,
-  ) {
-    const response = yield* remoteService
-      .callReadOnlyForProject(remote.projectId, "review_changes", {
-        scope: { kind: "workspace" },
-        max_hunks: 1,
-      })
-      .pipe(
-        Effect.mapError(
-          (error) =>
-            new GitCommandError({
-              operation: "VcsStatusBroadcaster.readRemoteLocalStatus",
-              command: "webcodex review_changes",
-              cwd,
-              detail: error.message,
-              cause: error,
-            }),
-        ),
-      );
-    if (!response.success) {
-      return yield* new GitCommandError({
-        operation: "VcsStatusBroadcaster.readRemoteLocalStatus",
-        command: "webcodex review_changes",
-        cwd,
-        detail: response.error ?? "Remote review_changes failed.",
-      });
-    }
-    const translated = toRemoteVcsLocalStatus({
-      output: response.output,
-      ...(remote.trustedSubpaths === undefined ? {} : { trustedSubpaths: remote.trustedSubpaths }),
-    });
-    if (translated === null) {
-      return yield* new GitCommandError({
-        operation: "VcsStatusBroadcaster.readRemoteLocalStatus",
-        command: "webcodex review_changes",
-        cwd,
-        detail: "Remote review_changes returned an invalid response payload.",
-      });
-    }
-    return translated;
-  });
-
   const readLocalStatus = Effect.fn("VcsStatusBroadcaster.readLocalStatus")(function* (
     cwd: string,
   ) {
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(cwd);
-      if (remote !== undefined) {
-        const local = yield* readRemoteLocalStatus(remoteWorkspace.value, remote, cwd);
-        return { local, includesBranchChanges: wantsBranchChanges(cwd) };
-      }
-    }
     const includeBranchChanges = wantsBranchChanges(cwd);
     const local = yield* workflow.localStatus({ cwd }, { includeBranchChanges });
     // A subscriber that shows totals arrived during the read and must not receive it without them.
@@ -680,16 +623,6 @@ export const make = Effect.gen(function* () {
     options?: Parameters<GitWorkflowService.GitWorkflowService["Service"]["remoteStatus"]>[1],
     readPollInputs = false,
   ) {
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(cwd);
-      if (remote !== undefined) {
-        return {
-          remote: null,
-          inputStamp: null,
-          refreshedLocal: false,
-        };
-      }
-    }
     const branch = yield* workflow.currentBranch(cwd);
     // GitManager's remote TTL cache is keyed by cwd, not the checked-out branch.
     yield* workflow.invalidateRemoteStatus(cwd);
@@ -1150,13 +1083,6 @@ export const make = Effect.gen(function* () {
 
   const readHeadBranch = Effect.fn("VcsStatusBroadcaster.readHeadBranch")(function* (cwd: string) {
     const observation = ++branchObservation;
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(cwd);
-      if (remote !== undefined) {
-        const local = yield* readRemoteLocalStatus(remoteWorkspace.value, remote, cwd);
-        return { observation, refName: local.refName, isRepo: local.isRepo };
-      }
-    }
     const refName = yield* workflow.currentBranch(cwd);
     // A null branch is a detached HEAD or a checkout that is gone, such as a removed worktree.
     const isRepo = refName !== null || (yield* workflow.repositoryRoot(cwd)) !== null;
@@ -1229,13 +1155,6 @@ export const make = Effect.gen(function* () {
 
   // Runs for the subscription lifetime, so tracing would leave a span open indefinitely.
   const watchHead = Effect.fnUntraced(function* (cwd: string, ready: Deferred.Deferred<void>) {
-    if (Option.isSome(remoteWorkspace)) {
-      const remote = yield* remoteWorkspace.value.resolveActiveProjectForCwd(cwd);
-      if (remote !== undefined) {
-        Deferred.doneUnsafe(ready, Exit.void);
-        return;
-      }
-    }
     const headPath = yield* workflow.headPath(cwd);
     if (headPath === null) return;
     const headDirectory = path.dirname(headPath);

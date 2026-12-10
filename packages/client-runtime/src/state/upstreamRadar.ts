@@ -35,7 +35,6 @@ export const upstreamRadarCopy = {
   dryRunSummary: msg("Preview: {candidates} candidate(s) found across {sources} source(s)."),
   appliedSummary: msg("Scanned {sources} source(s): {created} created, {duplicate} duplicate."),
   noCandidates: msg("No new upstream commits matched."),
-  remoteUnsupported: msg("Upstream radar is only available for local workspace projects."),
   gitUnavailable: msg("Git remote history could not be inspected in this project."),
   failed: msg("Upstream radar scan could not be completed."),
   scoreLabel: msg("Score {score}"),
@@ -68,9 +67,8 @@ export function upstreamRadarCandidateEntries(candidates: readonly UpstreamRadar
 }
 
 export function upstreamRadarFailureMessage(error: unknown): string {
-  if (isUpstreamRadarRpcError(error)) {
-    if (error.reason === "remote_workspace_unsupported") return upstreamRadarCopy.remoteUnsupported;
-    if (error.reason === "git_unavailable") return upstreamRadarCopy.gitUnavailable;
+  if (isUpstreamRadarRpcError(error) && error.reason === "git_unavailable") {
+    return upstreamRadarCopy.gitUnavailable;
   }
   return upstreamRadarCopy.failed;
 }

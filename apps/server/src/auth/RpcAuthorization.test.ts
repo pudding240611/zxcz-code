@@ -268,68 +268,6 @@ it.effect("allows issue reads but requires a source-control grant before comment
   }).pipe(Effect.scoped),
 );
 
-it.effect("allows remote workspace reads and denies mutations with a read-only grant", () =>
-  Effect.gen(function* () {
-    const methods = [
-      WS_METHODS.remoteWorkspaceGetStatus,
-      WS_METHODS.remoteWorkspaceListProjectJobs,
-      WS_METHODS.remoteWorkspaceConfigure,
-      WS_METHODS.remoteWorkspaceSetProjectBinding,
-    ] as const;
-    const group = WsRpcGroup.omit(
-      ...[...WsRpcGroup.requests.keys()].filter(
-        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
-          !(methods as ReadonlyArray<string>).includes(tag),
-      ),
-    );
-    const status = {
-      configured: false,
-      endpoint: null,
-      patConfigured: false,
-      configIssue: null,
-      bindings: {},
-    };
-    let writes = 0;
-    const write = () =>
-      Effect.sync(() => {
-        writes++;
-        return status;
-      });
-    const handlers = group.toLayer({
-      [WS_METHODS.remoteWorkspaceGetStatus]: () => Effect.succeed(status),
-      [WS_METHODS.remoteWorkspaceListProjectJobs]: () =>
-        Effect.succeed({ jobs: [], truncated: false }),
-      [WS_METHODS.remoteWorkspaceConfigure]: write,
-      [WS_METHODS.remoteWorkspaceSetProjectBinding]: write,
-    });
-    const clientWith = (...scopes: Parameters<typeof RpcAuthorization.layer>[0]) =>
-      RpcTest.makeClient(group).pipe(
-        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(scopes))),
-      );
-    const reader = yield* clientWith(AuthOrchestrationReadScope);
-    const project = { projectId: ProjectId.make("project") };
-    expect(yield* reader[WS_METHODS.remoteWorkspaceGetStatus]({})).toEqual(status);
-    expect(yield* reader[WS_METHODS.remoteWorkspaceListProjectJobs](project)).toEqual({
-      jobs: [],
-      truncated: false,
-    });
-    for (const command of [
-      reader[WS_METHODS.remoteWorkspaceConfigure]({ action: "revoke" }),
-      reader[WS_METHODS.remoteWorkspaceSetProjectBinding]({ ...project, target: null }),
-    ]) {
-      expect(yield* Effect.flip(command)).toMatchObject({
-        _tag: "EnvironmentAuthorizationError",
-        requiredPermission: AuthSettingsWriteScope,
-      });
-    }
-    expect(writes).toBe(0);
-    const writer = yield* clientWith(AuthSettingsWriteScope);
-    yield* writer[WS_METHODS.remoteWorkspaceConfigure]({ action: "revoke" });
-    yield* writer[WS_METHODS.remoteWorkspaceSetProjectBinding]({ ...project, target: null });
-    expect(writes).toBe(2);
-  }).pipe(Effect.scoped),
-);
-
 it.effect("reads a linked environment's thread only for a client that may read threads here", () =>
   Effect.gen(function* () {
     const linkedThreadTags = [

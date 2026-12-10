@@ -18,11 +18,9 @@ import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { TaskFolders } from "../workspace/TaskFolders.ts";
 import { OptimizationProposals } from "../proposals/OptimizationProposals.ts";
-import { RemoteWorkspace } from "../workspace/RemoteWorkspace.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { McpSessionRegistry } from "../mcp/McpSessionRegistry.ts";
-import { RemoteWorkspaceToolkit } from "../mcp/toolkits/remoteWorkspace/tools.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import {
   CLAUDE_PROVIDER,
@@ -102,9 +100,6 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(PullRequestService)({}),
   Layer.mock(GitManager)({}),
   Layer.mock(RemoteDelegation)({}),
-  Layer.mock(RemoteWorkspace)({
-    bindingStateForProject: () => Effect.succeed({ status: "unbound" }),
-  }),
   Layer.mock(ScheduledTaskService)({}),
   Layer.mock(SecretRequests)({}),
   Layer.mock(FeedbackStore)({}),
@@ -177,15 +172,11 @@ it.effect("agent context matches the committed budget", () =>
     const memoryTools = modelTools.filter(({ name }) => Object.hasOwn(MemoryToolkit.tools, name));
     expect(memoryTools).toHaveLength(3);
     expect(utf8Bytes(JSON.stringify(memoryTools)) - 1).toBeLessThanOrEqual(1_200);
-    const remoteWorkspaceNames = new Set(Object.keys(RemoteWorkspaceToolkit.tools));
     const measured = {
       claudeSystemAppendBytes: utf8Bytes(claudeSystemAppend()),
       codexAdditionalContextBytes: utf8Bytes(codexAdditionalContext()),
       // The model sees these fields. outputSchema and annotations are protocol metadata.
-      mcpToolListJsonBytes: utf8Bytes(
-        JSON.stringify(modelTools.filter((tool) => !remoteWorkspaceNames.has(tool.name))),
-      ),
-      boundWorkspaceMcpToolListJsonBytes: utf8Bytes(JSON.stringify(modelTools)),
+      mcpToolListJsonBytes: utf8Bytes(JSON.stringify(modelTools)),
     };
 
     expect(

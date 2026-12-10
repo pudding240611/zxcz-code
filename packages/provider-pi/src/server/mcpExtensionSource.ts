@@ -5,7 +5,6 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
 export const T3_MCP_URL_ENV = "T3_MCP_URL";
-export const T3_WEBCODEX_MCP_URL_ENV = "T3_WEBCODEX_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
@@ -23,7 +22,6 @@ import * as NodePath from "node:path";
 import { Type } from "typebox";
 
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
-const WEBCODEX_URL_ENV = ${JSON.stringify(T3_WEBCODEX_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
@@ -599,7 +597,6 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   });
 
   const endpoint = env(URL_ENV);
-  const webcodexEndpoint = env(WEBCODEX_URL_ENV);
   const token = env(TOKEN_ENV);
   const workspaceInstructionsPath = env(WORKSPACE_INSTRUCTIONS_PATH_ENV);
   let refreshCatalog:
@@ -623,18 +620,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
             available: string;
             unavailable: string;
           };
-      const exampleRemoteTool =
-        webcodexEndpoint !== undefined
-          ? "mcp__webcodex__read_files"
-          : "mcp__t3-code__remote_read_files";
       const workspaceInstructions = [
         (availability.workspace ? workspace?.available : workspace?.unavailable) ?? "",
         availability.workspace &&
         workspace?.available !== workspace?.unavailable &&
         hasBuiltinToolSearch()
-          ? "Use Pi's tool_search with the registered name, such as " +
-            exampleRemoteTool +
-            ", to load a remote tool."
+          ? "Use Pi's tool_search with the registered name to load an optional tool."
           : "",
       ].filter(Boolean).join("\\n\\n");
       const sections = event.systemPromptOptions?.sections;
@@ -859,20 +850,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     ...(supportsExposure ? { aliasPrefix: ALIAS_PREFIX } : {}),
     directTools: new Set(["orchestrator_capabilities", "delegate_task", "task_status"]),
   });
-  const webcodexMount =
-    webcodexEndpoint === undefined
-      ? undefined
-      : createMount({
-          serverName: "webcodex",
-          endpoint: webcodexEndpoint,
-          publicPrefix: "mcp__webcodex__",
-          directTools: new Set(),
-        });
-  const mounts = webcodexMount === undefined ? [t3Mount] : [t3Mount, webcodexMount];
+  const mounts = [t3Mount];
 
   // CLI extensions load before builtins, and Pi keeps the first registration
-  // of a tool name. Register now so the bridge owns the T3/WebCodex namespaces
-  // even when mcp.json configures them. Bound initial startup below Pi's 15s
+  // of a tool name. Register now so the bridge owns the T3 namespace
+  // even when mcp.json configures it. Bound initial startup below Pi's 15s
   // get_state RPC timeout and defer retrying failed mounts until after startup.
   const initialFailures = new Map<McpMount, unknown>();
   await Promise.all(
@@ -884,21 +866,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   );
 
   refreshCatalog = async () => {
-    const [orchestration, webcodexAvailable] = await Promise.all([
-      t3Mount.refresh().then((ok) => {
-        if (ok) initialFailures.delete(t3Mount);
-        return ok;
-      }),
-      webcodexMount === undefined
-        ? Promise.resolve(false)
-        : webcodexMount.refresh().then((ok) => {
-            if (ok) initialFailures.delete(webcodexMount);
-            return ok;
-          }),
-    ]);
+    const orchestration = await t3Mount.refresh().then((ok) => {
+      if (ok) initialFailures.delete(t3Mount);
+      return ok;
+    });
     return {
       orchestration,
-      workspace: webcodexMount === undefined ? orchestration : webcodexAvailable,
+      workspace: orchestration,
     };
   };
 
@@ -920,7 +894,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       for (const mount of mounts) mount.registerAll();
     }
     // Completion gateways can silently drop calls to undeclared tools named
-    // in history or guidance. Eagerly load T3/WebCodex schemas, including after
+    // in history or guidance. Eagerly load T3 schemas, including after
     // tree restores, while retaining deferred exposure for Pi's allowlist rules.
     // Pi still applies --tools/--exclude-tools to this active loadout.
     const required = [

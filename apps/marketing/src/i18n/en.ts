@@ -6,7 +6,7 @@ export const en = {
   source: "Source code",
   language: "Language",
   bindTitle: "Build on a remote machine",
-  bind: "Bind a project to a WebCodex Runner. An agent can edit its remote checkout and run checks there while the built-in terminal and Git stay with your local project.",
+  bind: "Run a native zxcz Code environment on each development host or container and connect from desktop, web, or mobile over Tailscale or peer links.",
   workflowTitle: "Give another agent the review",
   workflow:
     "Use the personal development workflow to plan, implement and verify a change with separate provider instances.",
@@ -16,7 +16,7 @@ export const en = {
   guides: "Development guide",
   releases: "Release history",
   workflows: "Workflow guide",
-  remote: "Runner setup",
+  remote: "Remote access guide",
   issue: "Report an issue",
   notice:
     "An unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not maintain or endorse this project and has no affiliation with it.",

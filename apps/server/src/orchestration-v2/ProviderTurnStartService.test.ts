@@ -53,7 +53,6 @@ import { renderMemoryDigest } from "../memory/MemoryContent.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import {
@@ -2848,22 +2847,8 @@ effectIt.effect.each(
         });
       }
       harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
-      const target = "agent:fixture:project";
-      yield* harness.start.pipe(
-        Effect.provide(
-          Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-            bindingStateForProject: () =>
-              Effect.succeed({
-                status: "active",
-                target: { project: target, originFingerprint: "origin" },
-              }),
-          }),
-        ),
-      );
+      yield* harness.start;
       expect(harness.startTurn.mock.calls[0]?.[0].message.text).toBe("/goal all tests pass");
-      expect(harness.startTurn.mock.calls[0]?.[0].runtimePolicy.workspaceInstructions).toBe(
-        RemoteWorkspace.instructions(target),
-      );
     }),
 );
 
@@ -2887,176 +2872,6 @@ effectIt.effect("records the provider's effective modes on the active attempt", 
     expect(requested.runtimeMode).toBe("full-access");
     expect(harness.startTurn.mock.calls[0]?.[0].runtimePolicy).toMatchObject(effective);
     expect(harness.startRootRun.mock.calls[0]?.[0].attempt.startedModes).toEqual(effective);
-  }),
-);
-
-effectIt.effect.each([
-  {
-    status: "active",
-    target: { project: "agent:fixture:remote", originFingerprint: "remote-origin" },
-  },
-  {
-    status: "active",
-    target: { project: "agent:fixture:remote", originFingerprint: "remote-origin" },
-    afterSessionSetup: true,
-  },
-  { status: "unavailable", project: "agent:fixture:remote", reason: "Missing token" },
-  { status: "unbound" },
-] as const)("rechecks a local-only workflow turn at admission with a $status binding", (binding) =>
-  Effect.gen(function* () {
-    const harness = makeLocalCommandHarness({
-      text: "Work locally",
-      sideChat: { contextRun: "delivered" },
-    });
-    const projection = harness.projection();
-    harness.setProjection({
-      ...projection,
-      runs: projection.runs.map((run) => ({ ...run, localWorkspaceOnly: true })),
-    });
-    harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
-    let reads = 0;
-    const bindingStateForProject = vi.fn(() =>
-      Effect.sync(() => {
-        reads++;
-        return "afterSessionSetup" in binding && reads === 1
-          ? { status: "unbound" as const }
-          : binding;
-      }),
-    );
-    yield* harness.start.pipe(
-      Effect.provide(Layer.mock(RemoteWorkspace.RemoteWorkspace)({ bindingStateForProject })),
-    );
-    expect(bindingStateForProject).toHaveBeenCalledWith(projection.thread.projectId);
-    if (binding.status !== "unbound") {
-      if ("afterSessionSetup" in binding) expect(reads).toBe(2);
-      expect(harness.startTurn).not.toHaveBeenCalled();
-      expect(harness.startRootRun).not.toHaveBeenCalled();
-      expect(harness.settledRuns).toEqual(["failed"]);
-      expect(harness.projection().turnItems).toContainEqual(
-        expect.objectContaining({
-          type: "error",
-          failure: expect.objectContaining({
-            message: expect.stringContaining("requires a local workspace"),
-          }),
-        }),
-      );
-      return;
-    }
-    expect(harness.startRootRun.mock.calls[0]?.[0].attempt.authorizedRemoteWorkspace).toBe(
-      "local-only",
-    );
-    expect(
-      harness.startTurn.mock.calls[0]?.[0].runtimePolicy.workspaceInstructions,
-    ).toBeUndefined();
-  }),
-);
-
-effectIt.effect("announces WebCodex binding changes and fails closed", () =>
-  Effect.gen(function* () {
-    const initialTarget = "agent:fixture:initial";
-    const nextTarget = "agent:fixture:next";
-    const delivered: Array<OrchestrationV2ThreadProjection> = [];
-    for (const [binding, expectedNotice, promptDropped, resume, compact, reason] of [
-      [{ project: initialTarget, originFingerprint: "old-origin" }, undefined, false, true],
-      [{ project: nextTarget, originFingerprint: "old-origin" }, "Remote target changed", true],
-      [{ project: nextTarget, originFingerprint: "old-origin" }, "Remote target changed", false],
-      [{ project: nextTarget, originFingerprint: "old-origin" }, undefined, false],
-      [{ project: nextTarget, originFingerprint: "new-origin" }, "WebCodex server", false, true],
-      [{ project: nextTarget, originFingerprint: "new-origin" }, undefined, false],
-      [undefined, undefined, false, true, false, "The WebCodex personal access token is missing."],
-      [{ project: nextTarget, originFingerprint: "new-origin" }, "WebCodex server", false, true],
-      [undefined, "Remote binding removed", false, false, true],
-      [undefined, "Remote binding removed", true],
-      [undefined, "Remote binding removed", false, true],
-      [undefined, undefined, false],
-      [{ project: nextTarget, originFingerprint: "new-origin" }, undefined, false],
-    ] as const) {
-      const harness = makeLocalCommandHarness({
-        text: resume ? "" : compact ? "/compact" : "Read the project file",
-        ...(compact ? { previousMessages: ["Read the project file"] } : {}),
-        ...(resume ? { manualContinuation: true } : {}),
-        sideChat: { contextRun: "delivered" },
-      });
-      const projection = harness.projection();
-      harness.setProjection({
-        ...projection,
-        runs: [...delivered.flatMap((prior) => prior.runs), ...projection.runs],
-        attempts: [...delivered.flatMap((prior) => prior.attempts), ...projection.attempts],
-        providerTurns: delivered.flatMap((prior) => prior.providerTurns),
-      });
-      harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
-      yield* harness.start.pipe(
-        Effect.provide(
-          Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-            bindingStateForProject: () =>
-              Effect.succeed(
-                reason !== undefined
-                  ? { status: "unavailable", project: nextTarget, reason }
-                  : binding === undefined
-                    ? { status: "unbound" }
-                    : { status: "active", target: binding },
-              ),
-          }),
-        ),
-      );
-      const sent = harness.startTurn.mock.calls[0]?.[0];
-      expect(sent?.message.text).toBe(
-        resume ? "Continue where you left off." : compact ? "/compact" : "Read the project file",
-      );
-      const instructions = sent?.runtimePolicy.workspaceInstructions ?? "";
-      if (binding !== undefined) expect(instructions).toContain(binding.project);
-      if (reason !== undefined) {
-        expect(instructions).toContain(`still bound to WebCodex target "${nextTarget}"`);
-        expect(instructions).toContain(reason);
-        expect(instructions).toContain("Do not modify the local placeholder checkout.");
-        expect(instructions).toContain("Ask the user to restore");
-        expect(instructions).not.toMatch(/now uses its local workspace|remote_read_files/);
-      }
-      if (expectedNotice === undefined) {
-        expect(instructions).not.toMatch(
-          /Remote target changed|WebCodex server|Remote binding removed/,
-        );
-      } else {
-        expect(instructions).toContain(expectedNotice);
-        if (binding !== undefined) {
-          expect(sent?.runtimePolicy.workspaceInstructionsWithoutMcp).toContain(expectedNotice);
-        }
-      }
-      const started = harness.startRootRun.mock.calls[0]![0];
-      expect(started.attempt.authorizedRemoteWorkspace).toEqual(binding ?? null);
-      expect(started.attempt.remoteWorkspaceTarget).toBe(
-        binding?.project ?? (reason === undefined ? undefined : nextTarget),
-      );
-      expect(started.attempt.remoteWorkspaceOriginFingerprint).toBe(
-        binding?.originFingerprint ??
-          ((expectedNotice !== undefined || reason !== undefined) && !compact ? null : undefined),
-      );
-      const ordinal = delivered.length + 1;
-      const runId = RunId.make(`remote-run-${ordinal}`);
-      const attemptId = RunAttemptId.make(`remote-attempt-${ordinal}`);
-      const providerTurnId = ProviderTurnId.make(`remote-turn-${ordinal}`);
-      delivered.push({
-        ...projection,
-        runs: [{ ...started.run, id: runId, ordinal, status: "completed" }],
-        attempts: [
-          { ...started.attempt, id: attemptId, runId, providerTurnId, status: "completed" },
-        ],
-        providerTurns: [
-          {
-            id: providerTurnId,
-            providerThreadId: started.providerThread.id,
-            nodeId: started.rootNode.id,
-            runAttemptId: attemptId,
-            nativeTurnRef: null,
-            ordinal,
-            status: "completed",
-            startedAt: started.attempt.startedAt,
-            completedAt: started.attempt.startedAt,
-            ...(promptDropped ? { promptDropped: true } : {}),
-          },
-        ],
-      });
-    }
   }),
 );
 
@@ -4012,7 +3827,6 @@ effectIt.effect.each([
   { mode: "limit", text: "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 20), expected: false },
   { mode: "small window", text: "Find the jar", expected: false },
   { mode: "handoff budget", text: "Find the jar", expected: false },
-  { mode: "remote-bound", text: "Find the jar", expected: false },
   { mode: "revoked", text: "Find the jar", expected: false },
 ])(
   "keeps private memory on the eligible provider prompt only ($mode)",
@@ -4054,18 +3868,7 @@ effectIt.effect.each([
       },
     });
     return Effect.gen(function* () {
-      yield* harness.start.pipe(
-        Effect.provide(
-          Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-            bindingStateForProject: () =>
-              Effect.succeed(
-                mode === "remote-bound"
-                  ? { status: "active", target: { project: "remote", originFingerprint: "test" } }
-                  : { status: "unbound" },
-              ),
-          }),
-        ),
-      );
+      yield* harness.start;
       const sent = harness.startTurn.mock.calls[0]?.[0];
       expect(sent).toBeDefined();
       expect(sent?.message.text.includes(marker)).toBe(expected);
@@ -4078,98 +3881,4 @@ effectIt.effect.each([
       expect(JSON.stringify(harness.projection())).not.toContain("<memory_digest>");
     });
   },
-);
-
-effectIt.effect(
-  "omits local workspace folders for WebCodex turns, pins trustedSubpaths, and announces trusted subdirectory changes",
-  () =>
-    Effect.gen(function* () {
-      const target = "agent:fixture:remote";
-      const delivered: Array<OrchestrationV2ThreadProjection> = [];
-      for (const [trustedSubpaths, expectNotice] of [
-        [["packages/app"], false],
-        [["packages/app", "packages/shared"], true],
-      ] as const) {
-        const harness = makeLocalCommandHarness({
-          text: "Check remote tests",
-          sideChat: { contextRun: "delivered" },
-        });
-        const projection = harness.projection();
-        harness.setProjection({
-          ...projection,
-          runs: [...delivered.flatMap((prior) => prior.runs), ...projection.runs],
-          attempts: [...delivered.flatMap((prior) => prior.attempts), ...projection.attempts],
-          providerTurns: delivered.flatMap((prior) => prior.providerTurns),
-        });
-        harness.resolveRuntimePolicy.mockReturnValue(
-          Effect.succeed({
-            cwd: "/tmp/local-project",
-            runtimeMode: projection.thread.runtimeMode,
-            interactionMode: projection.thread.interactionMode,
-            workspace: {
-              folders: [{ name: "local", path: "/tmp/local-project", isGitRepository: false }],
-              extraRoots: ["/tmp/extra-local"],
-            },
-          }),
-        );
-        harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
-        yield* harness.start.pipe(
-          Effect.provide(
-            Layer.mock(RemoteWorkspace.RemoteWorkspace)({
-              bindingStateForProject: () =>
-                Effect.succeed({
-                  status: "active",
-                  target: { project: target, originFingerprint: "origin", trustedSubpaths },
-                }),
-            }),
-          ),
-        );
-        const sent = harness.startTurn.mock.calls[0]?.[0];
-        expect(sent?.runtimePolicy.workspace).toBeUndefined();
-        expect(sent?.runtimePolicy.workspaceInstructions).toContain(trustedSubpaths.join(", "));
-        if (expectNotice) {
-          expect(sent?.runtimePolicy.workspaceInstructions).toContain(
-            `Trusted WebCodex subdirectories for "${target}" were updated.`,
-          );
-          expect(sent?.runtimePolicy.workspaceInstructionsWithoutMcp).toContain(
-            `Trusted WebCodex subdirectories for "${target}" were updated.`,
-          );
-        } else {
-          expect(sent?.runtimePolicy.workspaceInstructions).not.toContain(
-            "Trusted WebCodex subdirectories for",
-          );
-        }
-        const started = harness.startRootRun.mock.calls[0]![0];
-        expect(started.attempt.authorizedRemoteWorkspace).toEqual({
-          project: target,
-          originFingerprint: "origin",
-          trustedSubpaths,
-        });
-        expect(started.attempt.remoteWorkspaceTrustedSubpaths).toEqual(trustedSubpaths);
-        const ordinal = delivered.length + 1;
-        const runId = RunId.make(`subpath-run-${ordinal}`);
-        const attemptId = RunAttemptId.make(`subpath-attempt-${ordinal}`);
-        const providerTurnId = ProviderTurnId.make(`subpath-turn-${ordinal}`);
-        delivered.push({
-          ...projection,
-          runs: [{ ...started.run, id: runId, ordinal, status: "completed" }],
-          attempts: [
-            { ...started.attempt, id: attemptId, runId, providerTurnId, status: "completed" },
-          ],
-          providerTurns: [
-            {
-              id: providerTurnId,
-              providerThreadId: started.providerThread.id,
-              nodeId: started.rootNode.id,
-              runAttemptId: attemptId,
-              nativeTurnRef: null,
-              ordinal,
-              status: "completed",
-              startedAt: started.attempt.startedAt,
-              completedAt: started.attempt.startedAt,
-            },
-          ],
-        });
-      }
-    }),
 );

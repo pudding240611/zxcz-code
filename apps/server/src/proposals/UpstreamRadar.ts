@@ -23,7 +23,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { hasSensitiveMemoryContent, redactSensitiveExcerpt } from "../memory/MemoryContent.ts";
 import * as OptimizationProposals from "./OptimizationProposals.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 
 export class UpstreamRadarError extends Schema.TaggedError<
   UpstreamRadarError,
@@ -151,10 +150,9 @@ const remoteSortWeight = (remote: DiscoveredRemote) => {
   const lowerKey = remote.sourceKey.toLowerCase();
   const combined = `${lowerKey} ${remote.remoteUrl}`.toLowerCase();
   if (lowerKey === "upstream") return 0;
-  if (combined.includes("webcodex")) return 1;
-  if (combined.includes("t3code")) return 2;
-  if (combined.includes("upstream")) return 3;
-  return 4;
+  if (combined.includes("t3code")) return 1;
+  if (combined.includes("upstream")) return 2;
+  return 3;
 };
 
 const parseGitRemotes = (stdout: string): ReadonlyArray<DiscoveredRemote> => {
@@ -274,7 +272,6 @@ const mapStorageError = (cause: unknown) =>
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const proposals = yield* OptimizationProposals.OptimizationProposals;
-  const remoteWorkspace = yield* RemoteWorkspace.RemoteWorkspace;
   const vcs = yield* VcsProcess.VcsProcess;
   const fs = yield* FileSystem.FileSystem;
   const scanLock = yield* KeyedLock.make<string>();
@@ -312,10 +309,6 @@ const make = Effect.gen(function* () {
     `.pipe(Effect.mapError(mapStorageError));
     if (project === undefined) {
       return yield* new UpstreamRadarError({ reason: "project_not_found" });
-    }
-    const binding = yield* remoteWorkspace.bindingStateForProject(projectId);
-    if (binding.status !== "unbound") {
-      return yield* new UpstreamRadarError({ reason: "remote_workspace_unsupported" });
     }
     const stat = yield* Effect.result(fs.stat(project.workspaceRoot));
     if (stat._tag === "Failure" || stat.success.type !== "Directory") {

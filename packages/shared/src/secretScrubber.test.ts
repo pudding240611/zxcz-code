@@ -5,8 +5,6 @@ import {
   REDACTED_SECRET,
   scrubSecrets,
   scrubUrlQuerySecrets,
-  WEBCODEX_PAIR_TOKEN_RE,
-  WEBCODEX_PAT_TOKEN_RE,
 } from "./secretScrubber.ts";
 
 describe("secretScrubber", () => {
@@ -441,10 +439,6 @@ describe("secretScrubber", () => {
     const trailingPunct = ["wc", "pat", "abc123DEF"].join("_");
     const longSuffix257 = ["wc", "pat", "a".repeat(257)].join("_");
     const pairLongSuffix257 = ["wc", "pair", `.${"b".repeat(256)}`].join("_");
-
-    expect(WEBCODEX_PAT_TOKEN_RE.exec(`token=${leadingDot}`)?.[0]).toBe(leadingDot);
-    expect(WEBCODEX_PAT_TOKEN_RE.exec(`token=${longSuffix257}`)?.[0]).toBe(longSuffix257);
-    expect(WEBCODEX_PAIR_TOKEN_RE.exec(`code=${pairLongSuffix257}`)?.[0]).toBe(pairLongSuffix257);
 
     expect(scrubSecrets(`token=${leadingDot}`)).toBe(`token=${REDACTED_SECRET}`);
     expect(scrubSecrets(`token=${minLenLeadingDot}`)).toBe(`token=${REDACTED_SECRET}`);

@@ -34,8 +34,7 @@ import {
   TurnItemId,
   type ServerProviderModel,
 } from "@t3tools/contracts";
-import { assert, describe, expect, it } from "@effect/vitest";
-import { vi } from "vite-plus/test";
+import { assert, describe, it } from "@effect/vitest";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexReplay from "effect-codex-app-server/replay";
 import * as CodexError from "effect-codex-app-server/errors";
@@ -79,7 +78,6 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
-import * as RemoteWorkspace from "../../workspace/RemoteWorkspace.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import { withCodexReplayChildMetadata } from "./CodexAdapterV2.testkit.ts";
 import * as CodexAdapterV2Testkit from "./CodexAdapterV2.testkit.ts";
@@ -2308,142 +2306,6 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
       ),
-  );
-
-  it.effect.each([
-    {
-      interactionMode: "plan",
-      toolName: "remote_edit_files",
-      tool: "edit_project_files",
-      asks: false,
-    },
-    { interactionMode: "plan", toolName: "remote_run", tool: "project_validate", asks: false },
-    { interactionMode: "plan", toolName: "remote_stop_job", tool: "stop_job", asks: false },
-    { interactionMode: "default", toolName: "remote_run", tool: "project_validate", asks: false },
-    { interactionMode: "default", toolName: "remote_stop_job", tool: "stop_job", asks: false },
-    {
-      interactionMode: "default",
-      toolName: "remote_edit_files",
-      tool: "edit_project_files",
-      asks: true,
-    },
-  ] as const)(
-    "guards the Codex $toolName elicitation in $interactionMode with Auto-accept edits",
-    ({ interactionMode, toolName, tool, asks }) => {
-      const checkMutationAccess = vi.fn(() =>
-        asks
-          ? Effect.void
-          : Effect.fail(
-              new RemoteWorkspace.RemoteWorkspaceError({
-                reason: tool === "edit_project_files" ? "read_only" : "full_access_required",
-              }),
-            ),
-      );
-      return Effect.gen(function* () {
-        const nativeThreadId = "remote-approval-thread";
-        const nativeTurnId = "remote-approval-turn";
-        const prompt = "Use the configured workspace.";
-        const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
-        const harness = yield* makeCodexReplayHarness(
-          makeCodexReplayTranscript({
-            scenario: `remote-approval-${toolName}-${interactionMode}`,
-            entries: [
-              ...codexReplayPreamble({
-                nativeThreadId,
-                nativeTurnId,
-                prompt,
-                interactionMode,
-                turnPolicy: {
-                  approvalPolicy: "on-request",
-                  sandboxPolicy: { type: "workspaceWrite" },
-                },
-              }),
-              {
-                type: "emit_inbound",
-                frame: {
-                  id: 0,
-                  method: "mcpServer/elicitation/request",
-                  params: {
-                    threadId: nativeThreadId,
-                    turnId: nativeTurnId,
-                    serverName: "t3-code",
-                    mode: "form",
-                    message: `Allow ${toolName}?`,
-                    _meta: { codex_approval_kind: "mcp_tool_call", tool_name: toolName },
-                    requestedSchema: { type: "object", properties: {} },
-                  },
-                },
-              },
-              {
-                type: "expect_outbound",
-                frame: {
-                  id: 0,
-                  result: asks ? { action: "accept", content: {} } : { action: "cancel" },
-                },
-              },
-              {
-                type: "emit_inbound",
-                frame: {
-                  method: "turn/completed",
-                  params: {
-                    threadId: nativeThreadId,
-                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
-                  },
-                },
-              },
-            ],
-          }),
-          (event) =>
-            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
-              ? Queue.offer(pending, event.runtimeRequest)
-              : Effect.void,
-        );
-        const turnInput = makeCodexTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make("remote-approval-attempt"),
-          text: prompt,
-        });
-        yield* harness.runtime.startTurn({
-          ...turnInput,
-          runtimePolicy: {
-            ...turnInput.runtimePolicy,
-            runtimeMode: "auto-accept-edits",
-            interactionMode,
-          },
-        });
-        const request = yield* Effect.raceFirst(
-          Queue.take(pending),
-          harness.firstTerminal.pipe(Effect.as(undefined)),
-        );
-        if (asks) {
-          assert.isDefined(request);
-          yield* harness.runtime.respondToRuntimeRequest({
-            requestId: request.id,
-            decision: "accept",
-          });
-        } else {
-          assert.isUndefined(request);
-        }
-        yield* harness.firstTerminal;
-        expect(checkMutationAccess).toHaveBeenCalledExactlyOnceWith(harness.threadId, tool, {
-          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
-          attemptId: turnInput.attemptId,
-        });
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
-            NodeCrypto.layer,
-            Layer.mock(RemoteWorkspace.RemoteWorkspace)({ checkMutationAccess }),
-          ),
-        ),
-      );
-    },
   );
 
   it.effect.each([

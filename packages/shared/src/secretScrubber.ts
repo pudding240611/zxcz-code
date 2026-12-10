@@ -190,15 +190,8 @@ const URL_USERINFO_SECRET_RE = /((?:https?|wss?):\/\/[^/@"'\s\\:]+:)([^/@"'\s\\]
 const BEARER_TOKEN_RE =
   /(?:(?<=\\[nrt])|(?<![A-Za-z0-9_-]))(Bearer(?:[ \t]|\\t)+)([A-Za-z0-9._~+/-]{16,}=*)/gi;
 
+// Retain scrubbing for historical WebCodex tokens in persisted transcripts and logs.
 const WEBCODEX_TOKEN_SUFFIX_PATTERN = "[A-Za-z0-9._-]{7,}[A-Za-z0-9_-]";
-
-export const WEBCODEX_PAT_TOKEN_RE = new RegExp(
-  `(?:(?<=\\\\[nrt])|(?<![A-Za-z0-9_-]))wc_pat_${WEBCODEX_TOKEN_SUFFIX_PATTERN}(?![A-Za-z0-9_-])`,
-);
-
-export const WEBCODEX_PAIR_TOKEN_RE = new RegExp(
-  `(?:(?<=\\\\[nrt])|(?<![A-Za-z0-9_-]))wc_pair_${WEBCODEX_TOKEN_SUFFIX_PATTERN}(?![A-Za-z0-9_-])`,
-);
 
 const KNOWN_TOKEN_RE = new RegExp(
   `(?:(?<=\\\\[nrt])|(?<![A-Za-z0-9_-]))(?:sk-(?:proj-|svcacct-|admin-|ant-(?:api\\d+-)?)?[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[bpasr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|wc_(?:pat|pair|agent)_${WEBCODEX_TOKEN_SUFFIX_PATTERN}|AIza[A-Za-z0-9_-]{35}|xai-[A-Za-z0-9]{16,128})(?![A-Za-z0-9_-])`,

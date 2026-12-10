@@ -104,7 +104,6 @@ describe("T3 device instructions", () => {
       state: { ...state, toolExposure: "deferred-proxy" },
     });
     assert.include(withProxy, "including `delegate_task`");
-    assert.include(withProxy, "`remote_*` for a bound WebCodex workspace");
     assert.include(withProxy, "`tool_search` with the exact tool name");
     assert.include(withProxy, "tool_call({ name, arguments })");
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");

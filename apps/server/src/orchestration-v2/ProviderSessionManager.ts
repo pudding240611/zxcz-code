@@ -57,7 +57,6 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
-import * as RemoteWorkspace from "../workspace/RemoteWorkspace.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import {
@@ -332,7 +331,6 @@ interface LiveSessionEntry {
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
   /** null marks an unknown catalog; undefined means MCP refresh is not configured. */
   readonly openedWithLinkedEnvironments: boolean | null | undefined;
-  readonly openedWithWebCodexFullMode: boolean | undefined;
   readonly linkedEnvironmentsByThread: ReadonlyMap<ThreadId, boolean | null>;
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
   readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
@@ -485,7 +483,6 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
-      const remoteWorkspace = yield* Effect.serviceOption(RemoteWorkspace.RemoteWorkspace);
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
       const promptSuggestionStore = yield* SubscriptionRef.make<
@@ -602,7 +599,6 @@ export const layerWithOptions = (
       interface PreparedMcpCredential {
         readonly mcpCredentialId: string | undefined;
         readonly issued: boolean;
-        readonly webcodexFullMode: boolean | undefined;
       }
       /** ACP and OpenCode consume credentials during openSession; reserve them against revocation until publication. */
       const mcpCredentialReservations = new Map<string, number>();
@@ -634,7 +630,6 @@ export const layerWithOptions = (
               Effect.as<PreparedMcpCredential>({
                 mcpCredentialId: undefined,
                 issued: false,
-                webcodexFullMode: undefined,
               }),
             )
           : mcpPrepareLock.withLock(
@@ -675,18 +670,12 @@ export const layerWithOptions = (
                         ),
                       ),
                     );
-                  const webcodexFullMode = Option.isSome(remoteWorkspace)
-                    ? yield* remoteWorkspace.value
-                        .isThreadFullBound(threadId, providerInstanceId)
-                        .pipe(Effect.orElseSucceed(() => false))
-                    : false;
                   if (
                     resolved !== undefined &&
                     resolved.thread.threadId === threadId &&
                     resolved.thread.providerInstanceId === providerInstanceId &&
                     resolved.capabilities.has("preview") === browserToolsAvailable &&
                     resolved.capabilities.has("device") === deviceToolsAvailable &&
-                    (existing.webcodexEndpoint !== undefined) === webcodexFullMode &&
                     // A failed capability read cannot tell that the live credential is wrong.
                     (Option.isNone(backgroundWait) ||
                       resolved.capabilities.has("background-wait") === backgroundWait.value) &&
@@ -696,18 +685,10 @@ export const layerWithOptions = (
                     return {
                       mcpCredentialId: existing.providerSessionId,
                       issued: false,
-                      webcodexFullMode: Option.isSome(remoteWorkspace)
-                        ? webcodexFullMode
-                        : undefined,
                     };
                   }
                   dropMcpCredentialReservation(threadId, existing.providerSessionId);
                 }
-                const webcodexFullMode = Option.isSome(remoteWorkspace)
-                  ? yield* remoteWorkspace.value
-                      .isThreadFullBound(threadId, providerInstanceId)
-                      .pipe(Effect.orElseSucceed(() => false))
-                  : false;
                 yield* mcpSessionRegistry.revokeThread(threadId);
                 const credential = yield* mcpSessionRegistry.issue({
                   threadId,
@@ -718,9 +699,6 @@ export const layerWithOptions = (
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
-                  ...(webcodexFullMode
-                    ? { webcodexEndpoint: `${credential.config.endpoint}/webcodex` }
-                    : {}),
                   hasPendingWake: projectionStore
                     .getThreadRecords(threadId, ["runs", "subagents"])
                     .pipe(
@@ -732,7 +710,6 @@ export const layerWithOptions = (
                 return {
                   mcpCredentialId: credential.config.providerSessionId,
                   issued: true,
-                  webcodexFullMode: Option.isSome(remoteWorkspace) ? webcodexFullMode : undefined,
                 };
               }),
             );
@@ -2442,7 +2419,7 @@ export const layerWithOptions = (
       /** An exclusive runtime configures MCP at open, so it reopens once nothing would be lost. */
       const releaseForLinkedEnvironments = Effect.fn(
         "ProviderSessionManager.releaseForLinkedEnvironments",
-      )(function* (entry: LiveSessionEntry, threadId: ThreadId) {
+      )(function* (entry: LiveSessionEntry, _threadId: ThreadId) {
         if (
           entry.supportsMultipleProviderThreads ||
           entry.runtime.canResumeAfterRestart === false ||
@@ -2458,17 +2435,7 @@ export const layerWithOptions = (
           entry.openedWithLinkedEnvironments !== undefined &&
           typeof linkedEnvironments === "boolean" &&
           linkedEnvironments !== entry.openedWithLinkedEnvironments;
-        const webcodexFullMode =
-          entry.openedWithWebCodexFullMode !== undefined && Option.isSome(remoteWorkspace)
-            ? yield* remoteWorkspace.value
-                .isThreadFullBound(threadId, entry.runtime.instanceId)
-                .pipe(Effect.option)
-            : Option.none<boolean>();
-        const webcodexChanged =
-          entry.openedWithWebCodexFullMode !== undefined &&
-          Option.isSome(webcodexFullMode) &&
-          webcodexFullMode.value !== entry.openedWithWebCodexFullMode;
-        if (!linkedChanged && !webcodexChanged) {
+        if (!linkedChanged) {
           return;
         }
         const providerSessionId = entry.runtime.providerSessionId;
@@ -3426,7 +3393,6 @@ export const layerWithOptions = (
                 attachedThreadIds: new Set([input.threadId]),
                 loadedProviderThreadKeyByThread: new Map(),
                 openedWithLinkedEnvironments,
-                openedWithWebCodexFullMode: prepared.webcodexFullMode,
                 linkedEnvironmentsByThread: new Map(),
                 mcpCredentialIdByThread:
                   mcpCredentialId === undefined

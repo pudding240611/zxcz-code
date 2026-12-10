@@ -142,8 +142,6 @@ A provider that receives recalled text can retain it in prompts, responses, and 
   deployment the operator sets up—a local or desktop-hosted server runs as the current user with no
   host isolation. Provider-specific telemetry opt-outs and network-level egress filtering reduce
   optional traffic, whereas post-hoc output redaction regexes are not an isolation boundary.
-- **Deprecated WebCodex (`WebCodex*` / `RemoteWorkspace`).** Deprecated, unsupported, and slated for
-  complete removal; existing builds may still expose its RPC and MCP routes until removed.
 
 ## Where enforcement lives
 

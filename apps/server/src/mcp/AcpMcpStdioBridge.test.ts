@@ -554,7 +554,7 @@ describe("AcpMcpStdioBridge", () => {
         const input = new NodeStream.PassThrough();
         const written: Array<string> = [];
         const bridge = runAcpMcpStdioBridge({
-          endpoint: "http://127.0.0.1:1/mcp/webcodex",
+          endpoint: "http://127.0.0.1:1/mcp",
           authorization: "Bearer bridge-test",
           input,
           output: {

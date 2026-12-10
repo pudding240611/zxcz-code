@@ -42,5 +42,4 @@ jobs:
           vp test run
           src/workflows/Workflows.test.ts
           src/workflows/workflowQuotaSelection.test.ts
-          src/workspace/RemoteWorkspace.test.ts
-          src/workspace/RemoteWorkspace.integration.test.ts
+          src/workspace/RetiredWebCodexGuard.test.ts
