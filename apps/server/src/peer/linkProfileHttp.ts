@@ -48,8 +48,16 @@ const parseModeLimitHeader = (value: string) => {
   return rest.length === 0 ? decodeModeLimit({ runtimeMode, interactionMode }) : Option.none();
 };
 
-const refusal = (status: number, error: string, message: string) =>
-  HttpServerResponse.jsonUnsafe({ error, message }, { status, headers: NO_STORE });
+const refusal = (
+  status: number,
+  error: string,
+  message: string,
+  extra?: Readonly<Record<string, unknown>>,
+) =>
+  HttpServerResponse.jsonUnsafe(
+    extra === undefined ? { error, message } : { error, message, ...extra },
+    { status, headers: NO_STORE },
+  );
 
 const withLinkExpiry = (
   response: HttpServerResponse.HttpServerResponse,
@@ -193,6 +201,7 @@ export const layer = Layer.unwrap(
           const payload = yield* encodeStatusResponse({
             profile: current.success.bundle.profile,
             revision: current.success.bundle.revision,
+            sourceEnvironmentId: current.success.bundle.source?.environmentId ?? null,
           }).pipe(Effect.option);
           if (payload._tag === "None") {
             return refusal(
@@ -216,7 +225,7 @@ export const layer = Layer.unwrap(
         Effect.gen(function* () {
           const admitted = yield* admitRoamingPeerLink;
           if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
-          const { request, client } = admitted;
+          const { request } = admitted;
 
           const rawBody = yield* readBoundedBodyText(request, MAX_HTTP_BODY_BYTES).pipe(
             Effect.result,
@@ -236,7 +245,12 @@ export const layer = Layer.unwrap(
             );
           }
 
-          const normalizedLabel = client.label
+          // Re-verify peer admission after reading the body so revocations or settings changes
+          // made during upload cannot slip through to commit.
+          const reAdmitted = yield* admitRoamingPeerLink;
+          if (HttpServerResponse.isHttpServerResponse(reAdmitted)) return reAdmitted;
+
+          const normalizedLabel = reAdmitted.client.label
             .replace(PeerLinks.LINK_CLIENT_NAME_PREFIX, "")
             .trim();
           const applied = yield* roaming
@@ -244,6 +258,7 @@ export const layer = Layer.unwrap(
               profile: body.value.profile,
               revision: body.value.revision,
               expectedTargetRevision: body.value.expectedTargetRevision,
+              ...(body.value.allowOverwrite === true ? { allowOverwrite: true } : {}),
               source: {
                 environmentId: body.value.sourceEnvironmentId,
                 label: normalizedLabel.length > 0 ? normalizedLabel : "Linked Hub",
@@ -259,6 +274,11 @@ export const layer = Layer.unwrap(
             }
             if (applied.failure._tag === "ProfileRoamingStalePushError") {
               return refusal(409, "stale_revision", applied.failure.message);
+            }
+            if (applied.failure._tag === "ProfileRoamingLocalChangesError") {
+              return refusal(409, "target_has_local_edits", applied.failure.message, {
+                targetRevision: applied.failure.targetRevision,
+              });
             }
             return refusal(500, "profile_roaming_failed", applied.failure.message);
           }
@@ -277,7 +297,7 @@ export const layer = Layer.unwrap(
               contentType: "application/json",
               headers: NO_STORE,
             }),
-            client.linkExpiresAt,
+            reAdmitted.client.linkExpiresAt,
           );
         }),
       ),

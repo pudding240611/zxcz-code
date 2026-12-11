@@ -115,8 +115,10 @@ it("validates MCP endpoint URLs and shared bundle size budget strictly", () => {
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/sse#secret")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/sse#")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/sk-1234567890abcdef")).toBe(false);
+  expect(isValidNonSecretMcpUrl("https://mcp.example.com/sk-1234567890abcdef/../sse")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/%73k-1234567890abcdef")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/%2573k-1234567890abcdef")).toBe(false);
+  expect(isValidNonSecretMcpUrl("https://mcp.example.com/%25252573k-1234567890abcdef")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/%ZZ")).toBe(false);
 
   const duplicate = decodeSaveInput({
@@ -453,16 +455,16 @@ it.effect(
           "local-only",
         ]);
 
-        // Retrying the older Hub rev 1 after a local edit is also rejected as stale.
+        // Retrying the older Hub rev 1 after a local edit is refused because target has local edits.
         expect(
           yield* hub.roaming.push({
             profile: "work",
             expectedRevision: 1,
             environmentId: peerDescriptor.environmentId,
           }),
-        ).toMatchObject({ ok: false, reason: "stale_revision" });
+        ).toMatchObject({ ok: false, reason: "target_has_local_edits", targetRevision: 2 });
 
-        // A fresh explicit push of Hub rev 2 probes target's current revision (2) and succeeds.
+        // Even with Hub rev 2, pushing without forceOverwrite refuses to clobber receiver's local edits.
         yield* hub.roaming.save({
           profile: "work",
           expectedRevision: 1,
@@ -480,6 +482,31 @@ it.effect(
           yield* hub.roaming.push({
             profile: "work",
             expectedRevision: 2,
+            environmentId: peerDescriptor.environmentId,
+          }),
+        ).toMatchObject({ ok: false, reason: "target_has_local_edits", targetRevision: 2 });
+        expect((yield* targetHost.roaming.get()).bundle.skills.map((s) => s.slug)).toEqual([
+          "local-only",
+        ]);
+
+        // Overwrite with stale expectedTargetRevision is rejected cleanly.
+        expect(
+          yield* hub.roaming.push({
+            profile: "work",
+            expectedRevision: 2,
+            expectedTargetRevision: 1,
+            forceOverwrite: true,
+            environmentId: peerDescriptor.environmentId,
+          }),
+        ).toMatchObject({ ok: false, reason: "stale_revision", targetRevision: 2 });
+
+        // Explicit overwrite bound to the exact reviewed target revision (2) succeeds.
+        expect(
+          yield* hub.roaming.push({
+            profile: "work",
+            expectedRevision: 2,
+            expectedTargetRevision: 2,
+            forceOverwrite: true,
             environmentId: peerDescriptor.environmentId,
           }),
         ).toMatchObject({ ok: true, profile: "work", skillCount: 1, mcpTemplateCount: 0 });

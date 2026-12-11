@@ -71,6 +71,7 @@ const decodeRefusalJson = Schema.decodeUnknownOption(
     Schema.Struct({
       error: Schema.optionalKey(Schema.String),
       message: Schema.optionalKey(Schema.String),
+      targetRevision: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
     }),
   ),
 );
@@ -100,10 +101,23 @@ export class ProfileRoamingStalePushError extends Schema.TaggedError<ProfileRoam
   }
 }
 
+export class ProfileRoamingLocalChangesError extends Schema.TaggedError<ProfileRoamingLocalChangesError>()(
+  "ProfileRoamingLocalChangesError",
+  {
+    activeProfile: EnvironmentProfileId,
+    targetRevision: Schema.Int,
+  },
+) {
+  override get message(): string {
+    return `Target profile '${this.activeProfile}' has local edits at revision ${this.targetRevision}; confirm overwrite before replacing.`;
+  }
+}
+
 export interface ProfileRoamingApplyInput {
   readonly profile: EnvironmentProfileId;
   readonly revision: number;
   readonly expectedTargetRevision: number;
+  readonly allowOverwrite?: boolean;
   readonly source: {
     readonly environmentId: EnvironmentId;
     readonly label: string;
@@ -163,6 +177,8 @@ const mapRemoteRefusalReason = (
       return "profile_mismatch";
     case "stale_revision":
       return "stale_revision";
+    case "target_has_local_edits":
+      return "target_has_local_edits";
     case "insufficient_access":
       return "insufficient_access";
     case "mode_limit_exceeded":
@@ -225,7 +241,10 @@ export interface ProfileRoamingServiceShape {
     input: ProfileRoamingApplyInput,
   ) => Effect.Effect<
     ProfileRoamingApplyResult,
-    ProfileRoamingProfileMismatchError | ProfileRoamingStalePushError | ProfileRoamingError
+    | ProfileRoamingProfileMismatchError
+    | ProfileRoamingStalePushError
+    | ProfileRoamingLocalChangesError
+    | ProfileRoamingError
   >;
   readonly push: (
     input: ProfileRoamingPushInput,
@@ -252,9 +271,12 @@ export const layer = Layer.effect(
     const changeSeq = yield* Ref.make(0);
     const changePubSub = yield* PubSub.unbounded<number>();
 
-    // Only the verified peer origin may receive the bearer token and roaming bundle.
-    const peerHttpClient = HttpClient.transform(http, (response) =>
-      Effect.provideService(response, FetchHttpClient.RequestInit, { redirect: "manual" }),
+    // Only the verified peer origin may receive the bearer token and roaming bundle, and each
+    // request binds to its own Scope so header-only refusals abort the transport immediately.
+    const peerHttpClient = HttpClient.withScope(
+      HttpClient.transform(http, (response) =>
+        Effect.provideService(response, FetchHttpClient.RequestInit, { redirect: "manual" }),
+      ),
     );
 
     const notifyChange = Ref.updateAndGet(changeSeq, (seq) => seq + 1).pipe(
@@ -329,9 +351,9 @@ export const layer = Layer.effect(
         }),
       );
 
-    // Stage the complete skill snapshot into a versioned directory, atomically commit
-    // bundle.json inside an uninterruptible step so cancellation can never delete a committed
-    // skills directory, and only then prune superseded revision directories.
+    // Stage the complete skill snapshot into a versioned directory, then re-verify active
+    // profile, atomically rename bundle.json, notify subscribers, and prune old directories
+    // inside one uninterruptible commit step.
     const persistManifest = Effect.fn("ProfileRoamingService.persistManifest")(function* (
       bundle: ProfileRoamingBundle,
       sourceRevisions: Readonly<Record<string, number>>,
@@ -366,39 +388,39 @@ export const layer = Layer.effect(
           });
           yield* fs.writeFileString(tempManifest, `${encoded}\n`, { mode: PRIVATE_FILE_MODE });
           yield* Effect.uninterruptible(
-            fs.rename(tempManifest, bundlePath).pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  committed = true;
-                }),
-              ),
-            ),
+            Effect.gen(function* () {
+              const latestProfile = yield* activeProfile;
+              if (latestProfile !== bundle.profile) {
+                return yield* new ProfileRoamingProfileMismatchError({
+                  activeProfile: latestProfile,
+                  requestedProfile: bundle.profile,
+                });
+              }
+              yield* fs.rename(tempManifest, bundlePath);
+              committed = true;
+              yield* notifyChange;
+              const entries = yield* fs
+                .readDirectory(roamingDir)
+                .pipe(Effect.orElseSucceed(() => [] as Array<string>));
+              for (const entry of entries) {
+                if (entry === skillsDirName) continue;
+                if (!entry.startsWith(STAGED_SKILLS_DIR_PREFIX) && entry !== "skills") continue;
+                yield* fs
+                  .remove(path.join(roamingDir, entry), { recursive: true, force: true })
+                  .pipe(Effect.ignore);
+              }
+            }),
           );
         }),
       ).pipe(
         Effect.onExit(() => (committed ? Effect.void : cleanupStaged)),
-        Effect.mapError(
-          (cause) =>
-            new ProfileRoamingError({
-              message: `Could not persist roaming bundle for profile '${bundle.profile}': ${String(cause)}`,
-            }),
+        Effect.mapError((cause) =>
+          cause._tag === "ProfileRoamingProfileMismatchError"
+            ? cause
+            : new ProfileRoamingError({
+                message: `Could not persist roaming bundle for profile '${bundle.profile}': ${String(cause)}`,
+              }),
         ),
-      );
-
-      yield* Effect.uninterruptible(
-        Effect.gen(function* () {
-          const entries = yield* fs
-            .readDirectory(roamingDir)
-            .pipe(Effect.orElseSucceed(() => [] as Array<string>));
-          for (const entry of entries) {
-            if (entry === skillsDirName) continue;
-            if (!entry.startsWith(STAGED_SKILLS_DIR_PREFIX) && entry !== "skills") continue;
-            yield* fs
-              .remove(path.join(roamingDir, entry), { recursive: true, force: true })
-              .pipe(Effect.ignore);
-          }
-          yield* notifyChange;
-        }),
       );
 
       return { bundle } satisfies ProfileRoamingState;
@@ -436,7 +458,13 @@ export const layer = Layer.effect(
             skills: input.skills,
             mcpTemplates: input.mcpTemplates,
           };
-          return yield* persistManifest(next, stored.sourceRevisions ?? {});
+          return yield* persistManifest(next, stored.sourceRevisions ?? {}).pipe(
+            Effect.mapError((cause) =>
+              cause._tag === "ProfileRoamingError"
+                ? cause
+                : new ProfileRoamingError({ message: cause.message }),
+            ),
+          );
         }),
       );
     });
@@ -467,7 +495,13 @@ export const layer = Layer.effect(
             skills: [],
             mcpTemplates: [],
           };
-          return yield* persistManifest(next, stored.sourceRevisions ?? {});
+          return yield* persistManifest(next, stored.sourceRevisions ?? {}).pipe(
+            Effect.mapError((cause) =>
+              cause._tag === "ProfileRoamingError"
+                ? cause
+                : new ProfileRoamingError({ message: cause.message }),
+            ),
+          );
         }),
       );
     });
@@ -514,6 +548,16 @@ export const layer = Layer.effect(
             });
           }
 
+          const hasUnsyncedLocalChanges =
+            stored.bundle.revision > 0 &&
+            stored.bundle.source?.environmentId !== input.source.environmentId;
+          if (hasUnsyncedLocalChanges && input.allowOverwrite !== true) {
+            return yield* new ProfileRoamingLocalChangesError({
+              activeProfile: currentProfile,
+              targetRevision: stored.bundle.revision,
+            });
+          }
+
           if (prevSourceRevision !== undefined && input.revision <= prevSourceRevision) {
             return yield* new ProfileRoamingStalePushError({
               sourceEnvironmentId: input.source.environmentId,
@@ -557,37 +601,45 @@ export const layer = Layer.effect(
       | { readonly kind: "too_large" }
       | { readonly kind: "unreachable" };
 
+    // Scope each outbound request via HttpClient.withScope so header-only refusals (redirects,
+    // oversized Content-Length) immediately abort the transport and close the response body.
     const executePeerRequest = (
       environmentId: EnvironmentId,
       peerUrl: string,
       request: HttpClientRequest.HttpClientRequest,
     ): Effect.Effect<PeerHttpOutcome> =>
-      peerHttpClient.execute(request).pipe(
-        Effect.flatMap((response) =>
-          Effect.gen(function* () {
-            const expiry = parseExpiryHeader(response.headers[LINK_EXPIRY_HEADER]);
-            if (Option.isSome(expiry)) {
-              yield* peerLinks.recordExpiry(environmentId, expiry.value);
-            }
-            // Reject redirects from headers immediately without reading any response body.
-            if (response.status >= 300 && response.status < 400) {
-              return { kind: "redirect", status: response.status } satisfies PeerHttpOutcome;
-            }
-            const body = yield* readBoundedResponseText(response, MAX_PEER_RESPONSE_BYTES).pipe(
-              Effect.result,
-            );
-            if (body._tag === "Failure") {
-              return body.failure === "too_large"
-                ? ({ kind: "too_large" } satisfies PeerHttpOutcome)
-                : ({ kind: "ok", status: response.status, text: "" } satisfies PeerHttpOutcome);
-            }
-            return {
-              kind: "ok",
-              status: response.status,
-              text: body.success,
-            } satisfies PeerHttpOutcome;
-          }),
+      Effect.scoped(
+        peerHttpClient.execute(request).pipe(
+          Effect.flatMap((response) =>
+            Effect.gen(function* () {
+              const expiry = parseExpiryHeader(response.headers[LINK_EXPIRY_HEADER]);
+              if (Option.isSome(expiry)) {
+                yield* peerLinks.recordExpiry(environmentId, expiry.value);
+              }
+              if (response.status >= 300 && response.status < 400) {
+                return { kind: "redirect", status: response.status } satisfies PeerHttpOutcome;
+              }
+              const body = yield* readBoundedResponseText(response, MAX_PEER_RESPONSE_BYTES).pipe(
+                Effect.result,
+              );
+              if (body._tag === "Failure") {
+                return body.failure === "too_large"
+                  ? ({ kind: "too_large" } satisfies PeerHttpOutcome)
+                  : ({
+                      kind: "ok",
+                      status: response.status,
+                      text: "",
+                    } satisfies PeerHttpOutcome);
+              }
+              return {
+                kind: "ok",
+                status: response.status,
+                text: body.success,
+              } satisfies PeerHttpOutcome;
+            }),
+          ),
         ),
+      ).pipe(
         Effect.timeout(PeerLinks.probeTimeout(peerUrl)),
         Effect.orElseSucceed((): PeerHttpOutcome => ({ kind: "unreachable" })),
       );
@@ -600,10 +652,12 @@ export const layer = Layer.effect(
       const refusal = (
         reason: ProfileRoamingPushRefusalReason,
         message: string,
+        targetRevision?: number,
       ): ProfileRoamingPushResult => ({
         ok: false,
         profile: bundle.profile,
         revision: bundle.revision,
+        ...(targetRevision === undefined ? {} : { targetRevision }),
         skillCount: bundle.skills.length,
         mcpTemplateCount: bundle.mcpTemplates.length,
         reason,
@@ -654,8 +708,18 @@ export const layer = Layer.effect(
         );
       }
 
-      // Probe target's active profile and current revision before transmitting the bundle so
-      // delayed or concurrent edits on the receiver cannot be overwritten silently.
+      const descriptor = yield* environment.getDescriptor.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProfileRoamingError({
+              message: `Could not read local environment identity: ${String(cause)}`,
+            }),
+        ),
+      );
+      const hubEnvironmentId = EnvironmentId.make(descriptor.environmentId);
+
+      // Probe target's active profile, revision, and origin before uploading the bundle so
+      // receiver-side local edits require explicit confirmation bound to that exact revision.
       const statusOutcome = yield* executePeerRequest(
         input.environmentId,
         resolved.url,
@@ -705,19 +769,37 @@ export const layer = Layer.effect(
         );
       }
 
-      const descriptor = yield* environment.getDescriptor.pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProfileRoamingError({
-              message: `Could not read local environment identity: ${String(cause)}`,
-            }),
-        ),
-      );
+      if (
+        input.expectedTargetRevision !== undefined &&
+        remoteStatus.success.revision !== input.expectedTargetRevision
+      ) {
+        return refusal(
+          "stale_revision",
+          `${resolved.link.label} changed to revision ${remoteStatus.success.revision}; review before pushing.`,
+          remoteStatus.success.revision,
+        );
+      }
+
+      const targetHasUnsyncedEdits =
+        remoteStatus.success.revision > 0 &&
+        remoteStatus.success.sourceEnvironmentId !== hubEnvironmentId;
+      if (targetHasUnsyncedEdits) {
+        if (input.forceOverwrite !== true || input.expectedTargetRevision === undefined) {
+          return refusal(
+            "target_has_local_edits",
+            `${resolved.link.label} has local edits at revision ${remoteStatus.success.revision}; confirm overwrite to replace them.`,
+            remoteStatus.success.revision,
+          );
+        }
+      }
+
+      const expectedTargetRevision = input.expectedTargetRevision ?? remoteStatus.success.revision;
       const bodyJson = yield* encodePushBody({
         profile: bundle.profile,
         revision: bundle.revision,
-        expectedTargetRevision: remoteStatus.success.revision,
-        sourceEnvironmentId: EnvironmentId.make(descriptor.environmentId),
+        expectedTargetRevision,
+        ...(input.forceOverwrite === true ? { allowOverwrite: true } : {}),
+        sourceEnvironmentId: hubEnvironmentId,
         skills: bundle.skills,
         mcpTemplates: bundle.mcpTemplates,
       }).pipe(
@@ -763,10 +845,12 @@ export const layer = Layer.effect(
         const parsed = decodeRefusalJson(pushOutcome.text);
         const errorCode = Option.isSome(parsed) ? parsed.value.error : undefined;
         const peerMessage = Option.isSome(parsed) ? parsed.value.message : undefined;
+        const peerTargetRevision = Option.isSome(parsed) ? parsed.value.targetRevision : undefined;
         const reason = mapRemoteRefusalReason(pushOutcome.status, errorCode);
         return refusal(
           reason,
           peerMessage ?? `${resolved.link.label} refused the profile roaming bundle.`,
+          peerTargetRevision,
         );
       }
 

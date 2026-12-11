@@ -77,6 +77,10 @@ function ProfileRoamingPanel({
 
   const [roamingBusy, setRoamingBusy] = useState(false);
   const [pushingTargetId, setPushingTargetId] = useState<EnvironmentId | null>(null);
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly targetRevision: number;
+  } | null>(null);
   const [expandedSkillSlug, setExpandedSkillSlug] = useState<string | null>(null);
   const [expandedMcpSlug, setExpandedMcpSlug] = useState<string | null>(null);
   const [skillSlug, setSkillSlug] = useState("");
@@ -99,7 +103,28 @@ function ProfileRoamingPanel({
   const mcpTemplates = bundleMatchesActive ? bundle.mcpTemplates : [];
   const peerLinks = linksQuery.data?.links ?? [];
 
-  if (!bundleMatchesActive) return null;
+  if (!bundleMatchesActive) {
+    if (roamingQuery.error) {
+      return (
+        <View className="gap-2 border-t border-border pt-3">
+          <Text className="text-xs text-danger-foreground">
+            {gt("Could not load roaming bundle for this profile.")}
+          </Text>
+          <View className="self-start">
+            <Button
+              size="compact"
+              tone="secondary"
+              label={gt("Try again")}
+              loading={roamingQuery.isPending}
+              disabled={roamingQuery.isPending}
+              onPress={() => roamingQuery.refresh()}
+            />
+          </View>
+        </View>
+      );
+    }
+    return null;
+  }
 
   const persistBundle = async (
     nextSkills: ReadonlyArray<RoamingSkill>,
@@ -139,6 +164,13 @@ function ProfileRoamingPanel({
         return gt("Revision changed on this machine or {label}. Reload and try again.", {
           label: peerLabel,
         });
+      case "target_has_local_edits":
+        return outcome.targetRevision !== undefined
+          ? gt("{label} has local edits at rev {revision}. Confirm to replace them.", {
+              label: peerLabel,
+              revision: String(outcome.targetRevision),
+            })
+          : gt("{label} has local edits. Confirm to replace them.", { label: peerLabel });
       case "insufficient_access":
         return gt("Pushing roaming bundles requires a full-access link to {label}.", {
           label: peerLabel,
@@ -250,7 +282,11 @@ function ProfileRoamingPanel({
     });
   };
 
-  const handlePush = async (targetEnvironmentId: EnvironmentId, peerLabel: string) => {
+  const handlePush = async (
+    targetEnvironmentId: EnvironmentId,
+    peerLabel: string,
+    overwriteTargetRevision?: number,
+  ) => {
     if (!canPushRoaming || pushingTargetId !== null) return;
     setPushingTargetId(targetEnvironmentId);
     setRoamingStatus(null);
@@ -260,10 +296,14 @@ function ProfileRoamingPanel({
         profile: bundle.profile,
         expectedRevision: bundle.revision,
         environmentId: targetEnvironmentId,
+        ...(overwriteTargetRevision === undefined
+          ? {}
+          : { expectedTargetRevision: overwriteTargetRevision, forceOverwrite: true }),
       },
     });
     setPushingTargetId(null);
     if (result._tag === "Failure") {
+      setPendingOverwrite(null);
       roamingQuery.refresh();
       setRoamingStatus({
         error: true,
@@ -273,12 +313,21 @@ function ProfileRoamingPanel({
     }
     const outcome = result.value;
     if (!outcome.ok) {
+      if (outcome.reason === "target_has_local_edits" && outcome.targetRevision !== undefined) {
+        setPendingOverwrite({
+          environmentId: targetEnvironmentId,
+          targetRevision: outcome.targetRevision,
+        });
+      } else {
+        setPendingOverwrite(null);
+      }
       if (outcome.reason === "stale_revision" || outcome.reason === "profile_mismatch") {
         roamingQuery.refresh();
       }
       setRoamingStatus({ error: true, text: formatPushFailure(outcome, peerLabel) });
       return;
     }
+    setPendingOverwrite(null);
     setRoamingStatus({
       error: false,
       text: gt('Pushed profile "{profile}" (rev {revision}) to {label}.', {
@@ -320,6 +369,22 @@ function ProfileRoamingPanel({
           </Text>
         ) : null}
       </View>
+
+      {roamingQuery.error ? (
+        <View className="flex-row items-center justify-between gap-2 rounded-xl border border-danger-foreground/30 bg-subtle px-3 py-2">
+          <Text className="min-w-0 flex-1 text-xs text-danger-foreground">
+            {gt("Could not load roaming bundle for this profile.")}
+          </Text>
+          <Button
+            size="compact"
+            tone="secondary"
+            label={gt("Try again")}
+            loading={roamingQuery.isPending}
+            disabled={roamingQuery.isPending}
+            onPress={() => roamingQuery.refresh()}
+          />
+        </View>
+      ) : null}
 
       {skills.length > 0 ? (
         <View className="gap-1.5">
@@ -577,14 +642,43 @@ function ProfileRoamingPanel({
                     {peer.access === "full-access" ? peer.access : gt("Requires full-access link")}
                   </Text>
                 </View>
-                <Button
-                  size="compact"
-                  tone="secondary"
-                  label={gt("Push bundle")}
-                  loading={pushingTargetId === peer.environmentId}
-                  disabled={!eligible || pushingTargetId !== null}
-                  onPress={() => void handlePush(peer.environmentId, peer.label)}
-                />
+                {pendingOverwrite?.environmentId === peer.environmentId ? (
+                  <View className="flex-row items-center gap-1">
+                    <Button
+                      size="compact"
+                      tone="danger"
+                      label={gt("Replace remote edits")}
+                      loading={pushingTargetId === peer.environmentId}
+                      disabled={!eligible || pushingTargetId !== null}
+                      onPress={() =>
+                        void handlePush(
+                          peer.environmentId,
+                          peer.label,
+                          pendingOverwrite.targetRevision,
+                        )
+                      }
+                    />
+                    <Button
+                      size="compact"
+                      tone="text"
+                      label={gt("Cancel")}
+                      disabled={pushingTargetId !== null}
+                      onPress={() => {
+                        setPendingOverwrite(null);
+                        setRoamingStatus(null);
+                      }}
+                    />
+                  </View>
+                ) : (
+                  <Button
+                    size="compact"
+                    tone="secondary"
+                    label={gt("Push bundle")}
+                    loading={pushingTargetId === peer.environmentId}
+                    disabled={!eligible || pushingTargetId !== null}
+                    onPress={() => void handlePush(peer.environmentId, peer.label)}
+                  />
+                )}
               </View>
             );
           })}

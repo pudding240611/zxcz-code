@@ -248,7 +248,15 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       tag: WS_METHODS.profileRoamingPush,
       concurrency: {
         mode: "singleFlight",
-        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.environmentId]),
+        key: ({ environmentId, input }) =>
+          JSON.stringify([
+            environmentId,
+            input.environmentId,
+            input.profile,
+            input.expectedRevision,
+            input.expectedTargetRevision ?? null,
+            input.forceOverwrite === true,
+          ]),
       },
       onSuccess: ({ environmentId, input }, registry) =>
         Effect.sync(() => {

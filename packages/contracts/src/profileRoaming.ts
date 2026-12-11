@@ -20,6 +20,15 @@ const OBVIOUS_SECRET_PATH_PATTERN =
 
 const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).byteLength;
 
+const DOT_SEGMENT_PATTERN = /(?:^|\/)\.\.?(?:\/|$)/u;
+
+const extractRawPath = (rawUrl: string): string => {
+  const schemeSep = rawUrl.indexOf("://");
+  if (schemeSep === -1) return "";
+  const pathStart = rawUrl.indexOf("/", schemeSep + 3);
+  return pathStart === -1 ? "/" : rawUrl.slice(pathStart);
+};
+
 const decodePathnamePasses = (pathname: string): ReadonlyArray<string> | null => {
   const seen = [pathname];
   let current = pathname;
@@ -30,9 +39,15 @@ const decodePathnamePasses = (pathname: string): ReadonlyArray<string> | null =>
     } catch {
       return null;
     }
-    if (decoded === current) break;
+    if (decoded === current) return seen;
     seen.push(decoded);
     current = decoded;
+  }
+  // Reject paths that still have further percent-encoded layers after 3 passes.
+  try {
+    if (decodeURIComponent(current) !== current) return null;
+  } catch {
+    return null;
   }
   return seen;
 };
@@ -53,9 +68,19 @@ export const isValidNonSecretMcpUrl = (raw: string): boolean => {
   if (!allowedProtocol) return false;
   if (parsed.username.length > 0 || parsed.password.length > 0) return false;
   if (parsed.search.length > 0 || parsed.hash.length > 0) return false;
-  const decodedPaths = decodePathnamePasses(parsed.pathname);
-  if (decodedPaths === null) return false;
-  if (decodedPaths.some((candidate) => OBVIOUS_SECRET_PATH_PATTERN.test(candidate))) return false;
+  const rawPath = extractRawPath(trimmed);
+  const rawDecoded = decodePathnamePasses(rawPath);
+  const parsedDecoded = decodePathnamePasses(parsed.pathname);
+  if (rawDecoded === null || parsedDecoded === null) return false;
+  const allCandidates = [...rawDecoded, ...parsedDecoded];
+  if (
+    allCandidates.some(
+      (candidate) =>
+        DOT_SEGMENT_PATTERN.test(candidate) || OBVIOUS_SECRET_PATH_PATTERN.test(candidate),
+    )
+  ) {
+    return false;
+  }
   return true;
 };
 
@@ -190,6 +215,8 @@ export const ProfileRoamingPushInput = Schema.Struct({
   profile: EnvironmentProfileId,
   expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   environmentId: EnvironmentId,
+  expectedTargetRevision: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  forceOverwrite: Schema.optionalKey(Schema.Boolean),
 });
 export type ProfileRoamingPushInput = typeof ProfileRoamingPushInput.Type;
 
@@ -200,6 +227,7 @@ export const ProfileRoamingPushRefusalReason = Schema.Literals([
   "incompatible",
   "profile_mismatch",
   "stale_revision",
+  "target_has_local_edits",
   "mode_limit_exceeded",
   "unreachable",
   "rejected",
@@ -210,6 +238,7 @@ export const ProfileRoamingPushResult = Schema.Struct({
   ok: Schema.Boolean,
   profile: EnvironmentProfileId,
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  targetRevision: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   skillCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   mcpTemplateCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   reason: Schema.NullOr(ProfileRoamingPushRefusalReason),
@@ -220,6 +249,7 @@ export type ProfileRoamingPushResult = typeof ProfileRoamingPushResult.Type;
 export const PeerLinkProfileBundleStatusResponse = Schema.Struct({
   profile: EnvironmentProfileId,
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  sourceEnvironmentId: Schema.NullOr(EnvironmentId),
 });
 export type PeerLinkProfileBundleStatusResponse = typeof PeerLinkProfileBundleStatusResponse.Type;
 
@@ -227,6 +257,7 @@ export const PeerLinkProfileBundlePushBody = Schema.Struct({
   profile: EnvironmentProfileId,
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   expectedTargetRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  allowOverwrite: Schema.optionalKey(Schema.Boolean),
   sourceEnvironmentId: EnvironmentId,
   skills: RoamingSkillList,
   mcpTemplates: RoamingMcpTemplateList,

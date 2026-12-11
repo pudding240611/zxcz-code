@@ -106,6 +106,10 @@ function ProfileRoamingPanel({
 
   const [roamingBusy, setRoamingBusy] = useState(false);
   const [pushingTargetId, setPushingTargetId] = useState<EnvironmentId | null>(null);
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly targetRevision: number;
+  } | null>(null);
   const [roamingMessage, setRoamingMessage] = useState<{
     readonly tone: "success" | "error";
     readonly text: string;
@@ -155,6 +159,13 @@ function ProfileRoamingPanel({
         return gt("Revision changed on this machine or {label}. Reload and try again.", {
           label: peerLabel,
         });
+      case "target_has_local_edits":
+        return outcome.targetRevision !== undefined
+          ? gt("{label} has local edits at rev {revision}. Confirm to replace them.", {
+              label: peerLabel,
+              revision: String(outcome.targetRevision),
+            })
+          : gt("{label} has local edits. Confirm to replace them.", { label: peerLabel });
       case "insufficient_access":
         return gt("Pushing roaming bundles requires a full-access link to {label}.", {
           label: peerLabel,
@@ -296,7 +307,11 @@ function ProfileRoamingPanel({
     });
   };
 
-  const handlePushToPeer = async (targetEnvironmentId: EnvironmentId, peerLabel: string) => {
+  const handlePushToPeer = async (
+    targetEnvironmentId: EnvironmentId,
+    peerLabel: string,
+    overwriteTargetRevision?: number,
+  ) => {
     if (!canPushRoaming || pushingTargetId !== null || !bundleMatchesActive) return;
     setPushingTargetId(targetEnvironmentId);
     setRoamingMessage(null);
@@ -306,10 +321,14 @@ function ProfileRoamingPanel({
         profile: bundle.profile,
         expectedRevision: bundle.revision,
         environmentId: targetEnvironmentId,
+        ...(overwriteTargetRevision === undefined
+          ? {}
+          : { expectedTargetRevision: overwriteTargetRevision, forceOverwrite: true }),
       },
     });
     setPushingTargetId(null);
     if (result._tag === "Failure") {
+      setPendingOverwrite(null);
       roamingQuery.refresh();
       setRoamingMessage({
         tone: "error",
@@ -319,12 +338,21 @@ function ProfileRoamingPanel({
     }
     const outcome = result.value;
     if (!outcome.ok) {
+      if (outcome.reason === "target_has_local_edits" && outcome.targetRevision !== undefined) {
+        setPendingOverwrite({
+          environmentId: targetEnvironmentId,
+          targetRevision: outcome.targetRevision,
+        });
+      } else {
+        setPendingOverwrite(null);
+      }
       if (outcome.reason === "stale_revision" || outcome.reason === "profile_mismatch") {
         roamingQuery.refresh();
       }
       setRoamingMessage({ tone: "error", text: formatPushFailure(outcome, peerLabel) });
       return;
     }
+    setPendingOverwrite(null);
     setRoamingMessage({
       tone: "success",
       text: gt('Pushed profile "{profile}" (rev {revision}) to {label}.', {
@@ -388,6 +416,22 @@ function ProfileRoamingPanel({
           ) : null}
         </div>
       </div>
+
+      {roamingQuery.error ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2">
+          <p role="alert" className="text-xs text-destructive">
+            {gt("Could not load roaming bundle for this profile.")}
+          </p>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={roamingQuery.isPending}
+            onClick={() => roamingQuery.refresh()}
+          >
+            <T>Try again</T>
+          </Button>
+        </div>
+      ) : null}
 
       {roamingMessage ? (
         <p
@@ -689,14 +733,54 @@ function ProfileRoamingPanel({
                       </span>
                     ) : null}
                   </div>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={!eligible || pushingTargetId !== null}
-                    onClick={() => void handlePushToPeer(peer.environmentId, peer.label)}
-                  >
-                    {pushingTargetId === peer.environmentId ? <T>Pushing…</T> : <T>Push bundle</T>}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {pendingOverwrite?.environmentId === peer.environmentId ? (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="destructive"
+                          disabled={!eligible || pushingTargetId !== null}
+                          onClick={() =>
+                            void handlePushToPeer(
+                              peer.environmentId,
+                              peer.label,
+                              pendingOverwrite.targetRevision,
+                            )
+                          }
+                        >
+                          {pushingTargetId === peer.environmentId ? (
+                            <T>Pushing…</T>
+                          ) : (
+                            <T>Replace remote edits</T>
+                          )}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={pushingTargetId !== null}
+                          onClick={() => {
+                            setPendingOverwrite(null);
+                            setRoamingMessage(null);
+                          }}
+                        >
+                          <T>Cancel</T>
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={!eligible || pushingTargetId !== null}
+                        onClick={() => void handlePushToPeer(peer.environmentId, peer.label)}
+                      >
+                        {pushingTargetId === peer.environmentId ? (
+                          <T>Pushing…</T>
+                        ) : (
+                          <T>Push bundle</T>
+                        )}
+                      </Button>
+                    )}
+                  </div>
                 </div>
               );
             })}
