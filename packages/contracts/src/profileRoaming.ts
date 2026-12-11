@@ -21,13 +21,8 @@ const OBVIOUS_SECRET_PATH_PATTERN =
 const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).byteLength;
 
 const DOT_SEGMENT_PATTERN = /(?:^|\/)\.\.?(?:\/|$)/u;
-
-const extractRawPath = (rawUrl: string): string => {
-  const schemeSep = rawUrl.indexOf("://");
-  if (schemeSep === -1) return "";
-  const pathStart = rawUrl.indexOf("/", schemeSep + 3);
-  return pathStart === -1 ? "/" : rawUrl.slice(pathStart);
-};
+const UNAMBIGUOUS_HTTP_URL_PATTERN = /^https?:\/\/([^/?#\\]+)(\/[^?#\\]*)?$/iu;
+const CONTROL_OR_BACKSLASH_PATTERN = /[\u0000-\u001f\u007f\\]/u;
 
 const decodePathnamePasses = (pathname: string): ReadonlyArray<string> | null => {
   const seen = [pathname];
@@ -55,7 +50,10 @@ const decodePathnamePasses = (pathname: string): ReadonlyArray<string> | null =>
 export const isValidNonSecretMcpUrl = (raw: string): boolean => {
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed.length > 2048 || trimmed !== raw) return false;
+  if (CONTROL_OR_BACKSLASH_PATTERN.test(trimmed)) return false;
   if (trimmed.includes("?") || trimmed.includes("#")) return false;
+  const match = UNAMBIGUOUS_HTTP_URL_PATTERN.exec(trimmed);
+  if (match === null) return false;
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -68,15 +66,17 @@ export const isValidNonSecretMcpUrl = (raw: string): boolean => {
   if (!allowedProtocol) return false;
   if (parsed.username.length > 0 || parsed.password.length > 0) return false;
   if (parsed.search.length > 0 || parsed.hash.length > 0) return false;
-  const rawPath = extractRawPath(trimmed);
-  const rawDecoded = decodePathnamePasses(rawPath);
-  const parsedDecoded = decodePathnamePasses(parsed.pathname);
-  if (rawDecoded === null || parsedDecoded === null) return false;
-  const allCandidates = [...rawDecoded, ...parsedDecoded];
+  const rawPath = match[2] ?? "/";
+  // Reject any URL whose path WHATWG parsing rewrote (e.g. collapsed dot segments).
+  if (parsed.pathname !== rawPath) return false;
+  const decodedPaths = decodePathnamePasses(rawPath);
+  if (decodedPaths === null) return false;
   if (
-    allCandidates.some(
+    decodedPaths.some(
       (candidate) =>
-        DOT_SEGMENT_PATTERN.test(candidate) || OBVIOUS_SECRET_PATH_PATTERN.test(candidate),
+        CONTROL_OR_BACKSLASH_PATTERN.test(candidate) ||
+        DOT_SEGMENT_PATTERN.test(candidate) ||
+        OBVIOUS_SECRET_PATH_PATTERN.test(candidate),
     )
   ) {
     return false;

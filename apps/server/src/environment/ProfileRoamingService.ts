@@ -113,11 +113,25 @@ export class ProfileRoamingLocalChangesError extends Schema.TaggedError<ProfileR
   }
 }
 
+export class ProfileRoamingCommitRefusedError extends Schema.TaggedError<ProfileRoamingCommitRefusedError>()(
+  "ProfileRoamingCommitRefusedError",
+  {
+    status: Schema.Int,
+    code: Schema.String,
+    detail: Schema.String,
+  },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
 export interface ProfileRoamingApplyInput {
   readonly profile: EnvironmentProfileId;
   readonly revision: number;
   readonly expectedTargetRevision: number;
   readonly allowOverwrite?: boolean;
+  readonly beforeCommit?: Effect.Effect<void, ProfileRoamingCommitRefusedError>;
   readonly source: {
     readonly environmentId: EnvironmentId;
     readonly label: string;
@@ -244,6 +258,7 @@ export interface ProfileRoamingServiceShape {
     | ProfileRoamingProfileMismatchError
     | ProfileRoamingStalePushError
     | ProfileRoamingLocalChangesError
+    | ProfileRoamingCommitRefusedError
     | ProfileRoamingError
   >;
   readonly push: (
@@ -357,6 +372,7 @@ export const layer = Layer.effect(
     const persistManifest = Effect.fn("ProfileRoamingService.persistManifest")(function* (
       bundle: ProfileRoamingBundle,
       sourceRevisions: Readonly<Record<string, number>>,
+      beforeCommit?: Effect.Effect<void, ProfileRoamingCommitRefusedError>,
     ) {
       const { roamingDir, bundlePath } = pathsForProfile(bundle.profile);
       const token = (yield* random.uuidV4()).slice(0, 8);
@@ -396,6 +412,9 @@ export const layer = Layer.effect(
                   requestedProfile: bundle.profile,
                 });
               }
+              if (beforeCommit !== undefined) {
+                yield* beforeCommit;
+              }
               yield* fs.rename(tempManifest, bundlePath);
               committed = true;
               yield* notifyChange;
@@ -415,7 +434,8 @@ export const layer = Layer.effect(
       ).pipe(
         Effect.onExit(() => (committed ? Effect.void : cleanupStaged)),
         Effect.mapError((cause) =>
-          cause._tag === "ProfileRoamingProfileMismatchError"
+          cause._tag === "ProfileRoamingProfileMismatchError" ||
+          cause._tag === "ProfileRoamingCommitRefusedError"
             ? cause
             : new ProfileRoamingError({
                 message: `Could not persist roaming bundle for profile '${bundle.profile}': ${String(cause)}`,
@@ -558,7 +578,14 @@ export const layer = Layer.effect(
             });
           }
 
-          if (prevSourceRevision !== undefined && input.revision <= prevSourceRevision) {
+          // Allow explicitly confirmed overwrite to reapply the last Hub revision after a
+          // receiver-side edit, while still rejecting strictly older Hub revisions.
+          if (
+            prevSourceRevision !== undefined &&
+            (input.allowOverwrite === true
+              ? input.revision < prevSourceRevision
+              : input.revision <= prevSourceRevision)
+          ) {
             return yield* new ProfileRoamingStalePushError({
               sourceEnvironmentId: input.source.environmentId,
               incomingRevision: input.revision,
@@ -580,10 +607,14 @@ export const layer = Layer.effect(
             skills: input.skills,
             mcpTemplates: input.mcpTemplates,
           };
-          yield* persistManifest(next, {
-            ...sourceRevisions,
-            [input.source.environmentId]: input.revision,
-          });
+          yield* persistManifest(
+            next,
+            {
+              ...sourceRevisions,
+              [input.source.environmentId]: input.revision,
+            },
+            input.beforeCommit,
+          );
           return {
             profile: currentProfile,
             revision: nextRevision,
