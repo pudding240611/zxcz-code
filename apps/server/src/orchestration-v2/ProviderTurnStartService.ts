@@ -1045,24 +1045,28 @@ export const layer: Layer.Layer<
       }
       const maxRuntimeMode = settings.managedPolicy?.limits?.maxRuntimeMode;
       const restoreProjectCommands: TaskFolders.ProjectCommandsNow =
-        (providerMessage.createdBy ?? projection.thread.createdBy) === "agent"
-          ? Effect.gen(function* () {
-              const askerId = providerMessage.senderThreadId ?? projection.thread.id;
-              const asker = yield* projectionStore.getThreadShell(askerId).pipe(
-                Effect.map((shell) => (shell === null || shell.deletedAt !== null ? null : shell)),
-                Effect.orElseSucceed(() => null),
-              );
-              const linkOrigin =
-                asker?.linkOrigin !== undefined && linkOriginIsFenced(asker.linkOrigin)
-                  ? asker.linkOrigin
-                  : projection.thread.linkOrigin;
-              return TaskFolders.projectCommandsForAgent(
-                linkOrigin,
-                asker ?? { runtimeMode: "approval-required", interactionMode: "default" },
-                maxRuntimeMode,
-              );
-            })
-          : TaskFolders.projectCommandsForLink(projection.thread.linkOrigin);
+        run.projectCommandsRestricted === true
+          ? "request-not-permitted"
+          : (providerMessage.createdBy ?? projection.thread.createdBy) === "agent"
+            ? Effect.gen(function* () {
+                const askerId = providerMessage.senderThreadId ?? projection.thread.id;
+                const asker = yield* projectionStore.getThreadShell(askerId).pipe(
+                  Effect.map((shell) =>
+                    shell === null || shell.deletedAt !== null ? null : shell,
+                  ),
+                  Effect.orElseSucceed(() => null),
+                );
+                const linkOrigin =
+                  asker?.linkOrigin !== undefined && linkOriginIsFenced(asker.linkOrigin)
+                    ? asker.linkOrigin
+                    : projection.thread.linkOrigin;
+                return TaskFolders.projectCommandsForAgent(
+                  linkOrigin,
+                  asker ?? { runtimeMode: "approval-required", interactionMode: "default" },
+                  maxRuntimeMode,
+                );
+              })
+            : TaskFolders.projectCommandsForLink(projection.thread.linkOrigin);
       const restoreProjectCommandsPermitted = (
         typeof restoreProjectCommands === "string"
           ? Effect.succeed(restoreProjectCommands)

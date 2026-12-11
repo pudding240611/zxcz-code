@@ -36,6 +36,11 @@ export const WorktreeMcpSetupScriptStatus = Schema.Union([
     terminalId: TrimmedNonEmptyString,
   }),
   Schema.Struct({
+    status: Schema.Literal("pending"),
+    scriptName: TrimmedNonEmptyString,
+    terminalId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
     status: Schema.Literal("no-script"),
   }),
   Schema.Struct({

@@ -8144,6 +8144,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? command.creationSource === "server"
         : command.restartContinuationOfRunId !== undefined &&
           continuedRun?.workflowOwnerLocal === true;
+    const dispatchLimit = yield* DispatchModeLimit;
+    const projectCommandsRestricted =
+      (dispatchLimit !== undefined &&
+        (dispatchLimit.runtimeMode !== "full-access" ||
+          dispatchLimit.interactionMode !== "default")) ||
+      continuedRun?.projectCommandsRestricted === true;
     const runOptions = {
       ...(taskRole === undefined ? {} : { taskRole }),
       ...(workflowOwner === undefined ? {} : { workflowOwner }),
@@ -8154,6 +8160,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { quotaRecoveryRequestId: command.usageLimitRecoveryRequestId }),
       ...(outputSchema === undefined ? {} : { outputSchema }),
       ...(localWorkspaceOnly ? { localWorkspaceOnly: true as const } : {}),
+      ...(projectCommandsRestricted ? { projectCommandsRestricted: true as const } : {}),
     };
     if (
       (freshContext || command.outputSchema !== undefined || localWorkspaceOnly) &&

@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -103,7 +104,13 @@ interface HarnessOptions {
   readonly notARepo?: boolean;
   readonly newWorktreesStartFromOrigin?: boolean;
   readonly projectNewWorktreesStartFromOrigin?: boolean;
-  readonly setupScript?: "started" | "skipped-on-write" | "no-script" | "fails" | "dies";
+  readonly setupScript?:
+    | "started"
+    | "skipped-on-write"
+    | "pending-on-write"
+    | "no-script"
+    | "fails"
+    | "dies";
   readonly dispatchFails?: boolean;
   readonly dispatchDies?: boolean;
   readonly dispatchInterrupts?: boolean;
@@ -270,6 +277,17 @@ const makeHarness = (options: HarnessOptions = {}) => {
           terminalId: "setup-terminal",
           cwd: input.worktreePath,
           commandWriteOutcome: Effect.succeed("skipped" as const),
+        } as const);
+      case "pending-on-write":
+        return Effect.succeed({
+          status: "started",
+          async: false,
+          scriptId: "setup",
+          scriptName: "Setup",
+          scriptCommand: "vp install",
+          terminalId: "setup-terminal",
+          cwd: input.worktreePath,
+          commandWriteOutcome: Effect.never,
         } as const);
       case "dies":
         return Effect.die(new Error("setup runner defect"));
@@ -637,11 +655,15 @@ describe("t3_worktree_handoff", () => {
     "disables Git repository hooks below full access and never widens an enclosing none policy",
     () =>
       Effect.gen(function* () {
-        const seenPolicies: Array<GitVcsDriver.RepositoryHooksPolicy["_tag"]> = [];
+        const seenPolicies: Array<GitVcsDriver.ResolvedRepositoryHooksPolicy["_tag"]> = [];
         const recordHookPolicy = Effect.flatMap(GitVcsDriver.RepositoryHooks, (policy) =>
-          Effect.sync(() => {
-            seenPolicies.push(policy._tag);
-          }),
+          GitVcsDriver.resolveRepositoryHooksPolicy(policy).pipe(
+            Effect.tap((resolved) =>
+              Effect.sync(() => {
+                seenPolicies.push(resolved._tag);
+              }),
+            ),
+          ),
         );
 
         const belowFullHarness = makeHarness({
@@ -710,6 +732,26 @@ describe("t3_worktree_handoff", () => {
       expect(result.setupScript).toEqual({ status: "skipped" });
     });
   });
+
+  it.effect(
+    "returns pending setupScript after a bounded wait when a startup prompt delays readiness",
+    () => {
+      const harness = makeHarness({ setupScript: "pending-on-write" });
+      return Effect.gen(function* () {
+        const handoffFiber = yield* Effect.forkChild(
+          runHandoff(harness, { branch: "feature/setup-pending" }),
+        );
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("1 second");
+        const result = yield* Fiber.join(handoffFiber);
+        expect(result.setupScript).toEqual({
+          status: "pending",
+          scriptName: "Setup",
+          terminalId: "setup-terminal",
+        });
+      });
+    },
+  );
 
   it.effect("runs the setup script even when interrupted during the binding dispatch", () =>
     Effect.gen(function* () {

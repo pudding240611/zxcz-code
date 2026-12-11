@@ -258,8 +258,9 @@ export const projectCommandsForAgent = (
 };
 
 /**
- * Evaluate `projectCommands` right before a Git command and disable repository hooks unless
- * permitted, without widening an enclosing `{ _tag: "none" }` hook policy.
+ * Carry `projectCommands` into `GitVcsDriver.RepositoryHooks` so every hook-capable Git spawn
+ * evaluates it immediately before spawning (after shared-config lock and process-permit waits),
+ * without ever widening an enclosing `{ _tag: "none" }` hook policy.
  */
 export const withRepositoryHooksFor = (projectCommands: ProjectCommandsNow) =>
   Effect.provideServiceEffect(
@@ -267,10 +268,20 @@ export const withRepositoryHooksFor = (projectCommands: ProjectCommandsNow) =>
     Effect.gen(function* () {
       const existing = yield* GitVcsDriver.RepositoryHooks;
       if (existing._tag === "none") return existing;
-      const asked = typeof projectCommands === "string" ? projectCommands : yield* projectCommands;
-      return asked === "permitted"
-        ? existing
-        : ({ _tag: "none" } satisfies GitVcsDriver.RepositoryHooksPolicy);
+      if (typeof projectCommands === "string") {
+        return projectCommands === "permitted"
+          ? existing
+          : ({ _tag: "none" } satisfies GitVcsDriver.RepositoryHooksPolicy);
+      }
+      return {
+        _tag: "dynamic",
+        evaluate: Effect.gen(function* () {
+          const base = yield* GitVcsDriver.resolveRepositoryHooksPolicy(existing);
+          if (base._tag === "none") return base;
+          const asked = yield* projectCommands;
+          return asked === "permitted" ? base : ({ _tag: "none" } as const);
+        }),
+      } satisfies GitVcsDriver.RepositoryHooksPolicy;
     }),
   );
 

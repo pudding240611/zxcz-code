@@ -1357,7 +1357,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * the approved ones fails the command instead of running.
    */
   const hookLimits = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
-    const policy = yield* GitVcsDriver.RepositoryHooks;
+    const policy = yield* GitVcsDriver.resolveRepositoryHooksPolicy(
+      yield* GitVcsDriver.RepositoryHooks,
+    );
     if (policy._tag === "all") return undefined;
     const none = (configured: ReadonlyArray<ConfiguredHook>) => ({
       hooksPath: "/dev/null",

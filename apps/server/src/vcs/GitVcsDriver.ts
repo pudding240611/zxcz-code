@@ -392,10 +392,22 @@ export class PushHooksUnapprovedError extends Schema.TaggedError<PushHooksUnappr
  * again as its last step before starting that push and lets it start those and no other.
  * Everything else runs with hooks off: no hooks directory and no configured hook.
  */
-export type RepositoryHooksPolicy =
+export type ResolvedRepositoryHooksPolicy =
   | { readonly _tag: "all" }
   | { readonly _tag: "none" }
   | { readonly _tag: "approved-push"; readonly digest: string | null };
+
+export type RepositoryHooksPolicy =
+  | ResolvedRepositoryHooksPolicy
+  | {
+      readonly _tag: "dynamic";
+      readonly evaluate: Effect.Effect<ResolvedRepositoryHooksPolicy>;
+    };
+
+export const resolveRepositoryHooksPolicy = (
+  policy: RepositoryHooksPolicy,
+): Effect.Effect<ResolvedRepositoryHooksPolicy> =>
+  policy._tag === "dynamic" ? policy.evaluate : Effect.succeed(policy);
 
 export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/RepositoryHooks", {
   defaultValue: () => ({ _tag: "all" }),

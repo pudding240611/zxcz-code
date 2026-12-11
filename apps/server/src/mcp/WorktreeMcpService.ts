@@ -17,6 +17,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -32,6 +33,8 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import type { McpInvocationScope, McpThreadInvocationScope } from "./McpInvocationContext.ts";
+
+const SETUP_COMMAND_WRITE_WAIT = Duration.seconds(1);
 
 export class WorktreeMcpService extends Context.Service<
   WorktreeMcpService,
@@ -427,7 +430,9 @@ const make = Effect.gen(function* () {
 
         // Below Full access or under a no-hooks policy, skip remote fetches and auto-pull hooks.
         yield* Effect.gen(function* () {
-          const existing = yield* GitVcsDriver.RepositoryHooks;
+          const existing = yield* GitVcsDriver.resolveRepositoryHooksPolicy(
+            yield* GitVcsDriver.RepositoryHooks,
+          );
           const policy = yield* projectCommandsNow;
           const localOnly = existing._tag === "none" || policy !== "permitted";
           return yield* vcsStatusBroadcaster
@@ -473,8 +478,18 @@ const make = Effect.gen(function* () {
                 if (result.commandWriteOutcome === undefined) {
                   return Effect.succeed(started);
                 }
+                // Do not let an interactive shell startup prompt hang handoff; keep write-time authorization active.
                 return result.commandWriteOutcome.pipe(
-                  Effect.map((outcome): WorktreeMcpSetupScriptStatus => {
+                  Effect.timeoutOption(SETUP_COMMAND_WRITE_WAIT),
+                  Effect.map((maybeOutcome): WorktreeMcpSetupScriptStatus => {
+                    if (Option.isNone(maybeOutcome)) {
+                      return {
+                        status: "pending",
+                        scriptName: result.scriptName,
+                        terminalId: result.terminalId,
+                      };
+                    }
+                    const outcome = maybeOutcome.value;
                     if (outcome === "written") return started;
                     if (outcome === "skipped") return { status: "skipped" };
                     return {

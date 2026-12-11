@@ -5531,6 +5531,24 @@ describe("OpenCodeAdapterV2", () => {
     ]);
     assert.equal(permissionAction(unmarkedWithChildBashDeny, "bash"), "deny");
     assert.equal(permissionAction(unmarkedWithChildBashDeny, "edit"), "ask");
+
+    // Legacy unmarked child created under Full access with a single child-owned bash deny keeps it
+    // when the parent switches to Supervised (even though Supervised seeds bash:deny) and back.
+    const fullAccessRules = openCodePermissionRules(fullAccess);
+    for (const stored of [
+      [...fullAccessRules, bashDeny, taskDeny],
+      [bashDeny, taskDeny],
+    ]) {
+      for (const prior of [[], fullAccessRules]) {
+        const migrated = openCodeChildPermissionRules(supervised, stored, prior);
+        assert.equal(permissionAction(migrated, "bash"), "deny");
+        assert.equal(permissionAction(migrated, "edit"), "ask");
+        assert.equal(permissionAction(migrated, "task"), "deny");
+        const backToFull = openCodeChildPermissionRules(fullAccess, migrated);
+        assert.equal(permissionAction(backToFull, "bash"), "deny");
+        assert.equal(permissionAction(backToFull, "edit"), "allow");
+      }
+    }
   });
 
   it("uses the next native user message as the exclusive fork and revert boundary", () => {

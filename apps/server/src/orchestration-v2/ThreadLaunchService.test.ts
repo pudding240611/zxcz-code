@@ -73,6 +73,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -4728,14 +4729,18 @@ it.effect(
     Effect.gen(function* () {
       const seenPolicies: Array<{
         readonly step: "fetch" | "create";
-        readonly policy: GitVcsDriver.RepositoryHooksPolicy["_tag"];
+        readonly policy: GitVcsDriver.ResolvedRepositoryHooksPolicy["_tag"];
       }> = [];
       const created = yield* Deferred.make<void>();
       const recordPolicy = (step: "fetch" | "create") =>
         Effect.flatMap(GitVcsDriver.RepositoryHooks, (policy) =>
-          Effect.sync(() => {
-            seenPolicies.push({ step, policy: policy._tag });
-          }),
+          GitVcsDriver.resolveRepositoryHooksPolicy(policy).pipe(
+            Effect.tap((resolved) =>
+              Effect.sync(() => {
+                seenPolicies.push({ step, policy: resolved._tag });
+              }),
+            ),
+          ),
         );
       const harness = makeHarness({
         hasCommit: ({ refName }) => Effect.succeed(refName !== "origin/remote-only"),
@@ -4796,6 +4801,51 @@ it.effect(
           { step: "fetch", policy: "none" },
           { step: "create", policy: "none" },
         ]);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "stamps projectCommandsRestricted on runs dispatched under a restricted DispatchModeLimit",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeHarness();
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const threadId = ThreadId.make("thread:restricted-dispatch-run");
+        yield* threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create-restricted-dispatch"),
+          threadId,
+          projectId,
+          title: "Restricted send target",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const sent = yield* threads
+          .sendToThread({
+            projectId,
+            commandId: CommandId.make("cmd:send-restricted-dispatch"),
+            threadId,
+            messageId: MessageId.make("msg:send-restricted-dispatch"),
+            text: "Queued under T3-Mode-Limit",
+            attachments: [],
+            mode: "queue",
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+            }),
+          );
+        assert.isTrue(sent.run.projectCommandsRestricted);
       }).pipe(Effect.provide(harness.layer));
     }),
 );

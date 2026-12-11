@@ -779,21 +779,38 @@ const OPENCODE_CHILD_RULES_MARKER = {
   action: "ask",
 } as const;
 
-/** The denies T3 writes for any policy below full access; in a child they came from its parent. */
-const OPENCODE_POLICY_DENIES: PermissionRuleset = [
+/** The fixed seed-deny prefix T3 writes at the start of every restricted policy. */
+const OPENCODE_SEED_DENIES: PermissionRuleset = [
   { permission: "*", pattern: "*", action: "deny" },
   ...OPENCODE_RESTRICTED_PERMISSIONS.map((permission) => ({
     permission,
     pattern: "*",
     action: "deny" as const,
   })),
+];
+
+const OPENCODE_ENV_DENIES: PermissionRuleset = [
   { permission: "read", pattern: "*.env", action: "deny" },
   { permission: "read", pattern: "*.env.*", action: "deny" },
 ];
 
+const OPENCODE_LEGACY_ENV_TRIPLE: PermissionRuleset = [
+  ...OPENCODE_ENV_DENIES,
+  { permission: "read", pattern: "*.env.example", action: "allow" },
+];
+
+function startsWithPermissionRules(
+  rules: PermissionRuleset,
+  prefix: PermissionRuleset,
+  offset = 0,
+): boolean {
+  if (prefix.length === 0 || rules.length - offset < prefix.length) return false;
+  return prefix.every((rule, index) => permissionRuleEquals(rules[offset + index]!, rule));
+}
+
 /**
  * Children inherit only deny/external-directory rules; restore parent policy while retaining agent restrictions.
- * `previousParentRules` are the parent rules already written into `childRules` by a T3 that wrote no marker.
+ * `previousParentRules` are the known prior parent rules (if any) written into `childRules` before a marker existed.
  * The last matching rule wins, so a child keeps only its own denies: anything else could widen the parent policy.
  */
 export function openCodeChildPermissionRules(
@@ -820,25 +837,33 @@ export function openCodeChildPermissionRules(
       pushUniqueDeny(childRule);
     }
   } else {
-    // Without a marker, strip at most one inherited copy of each parent/policy deny so a child's own deny survives.
-    const inheritedDeniesToConsume: Array<PermissionRuleset[number]> = [];
-    for (const rule of [...parentRules, ...previousParentRules]) {
-      if (
-        rule.action === "deny" &&
-        !inheritedDeniesToConsume.some((existing) => permissionRuleEquals(existing, rule))
-      ) {
-        inheritedDeniesToConsume.push(rule);
+    // Only strip inherited parent rules evidenced by the stored prior policy or the child's stored prefix.
+    // Never subtract the *new* parent policy's seed denies against an unmarked Full-access child.
+    let remainder: PermissionRuleset = childRules;
+    const priorInheritedPrefix = previousParentRules.filter(
+      (rule) => rule.permission === "external_directory" || rule.action === "deny",
+    );
+    if (startsWithPermissionRules(childRules, previousParentRules)) {
+      remainder = childRules.slice(previousParentRules.length);
+    } else if (startsWithPermissionRules(childRules, priorInheritedPrefix)) {
+      remainder = childRules.slice(priorInheritedPrefix.length);
+    } else if (startsWithPermissionRules(childRules, OPENCODE_SEED_DENIES)) {
+      remainder = childRules.slice(OPENCODE_SEED_DENIES.length);
+      if (startsWithPermissionRules(remainder, OPENCODE_ENV_DENIES)) {
+        remainder = remainder.slice(OPENCODE_ENV_DENIES.length);
+      } else {
+        const envTripleIndex = remainder.findIndex((_, index) =>
+          startsWithPermissionRules(remainder, OPENCODE_LEGACY_ENV_TRIPLE, index),
+        );
+        if (envTripleIndex !== -1) {
+          remainder = [
+            ...remainder.slice(0, envTripleIndex),
+            ...remainder.slice(envTripleIndex + OPENCODE_LEGACY_ENV_TRIPLE.length),
+          ];
+        }
       }
     }
-    for (const childRule of childRules) {
-      if (childRule.action !== "deny") continue;
-      const inheritedIndex = inheritedDeniesToConsume.findIndex((inheritedRule) =>
-        permissionRuleEquals(childRule, inheritedRule),
-      );
-      if (inheritedIndex !== -1) {
-        inheritedDeniesToConsume.splice(inheritedIndex, 1);
-        continue;
-      }
+    for (const childRule of remainder) {
       pushUniqueDeny(childRule);
     }
   }
@@ -1624,14 +1649,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             const nativeChildSession = unwrapData("session.get", childSessionResponse);
             const knownChild = threads.get(childSessionId);
             const resumedChild = knownChild?.parentSubagent == null ? undefined : knownChild;
-            const resumingUnknownChild =
-              resumedChild === undefined && recordString(input, "task_id") === childSessionId;
-            // A child T3 wrote before the marker existed holds parent rules T3 no longer knows.
+            // A child T3 wrote before the marker existed carries its own prefix; unknown legacy sessions pass [].
             const childPermission = openCodeChildPermissionRules(
               turn.runtimePolicy,
               nativeChildSession.permission ?? [],
-              resumedChild?.inheritedPermission ??
-                (resumingUnknownChild ? OPENCODE_POLICY_DENIES : []),
+              resumedChild?.inheritedPermission ?? [],
             );
             yield* sdkCall(
               "session.update",
@@ -3489,7 +3511,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     previous,
                     target.kind === "known" && target.state.parentSubagent !== null
                       ? target.state.inheritedPermission
-                      : OPENCODE_POLICY_DENIES,
+                      : [],
                   );
             if (
               !previousKnown ||
