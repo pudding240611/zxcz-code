@@ -89,7 +89,10 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
 export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
     effect: EffectOutbox.OrchestrationEffectV2,
-    options?: { readonly willRetry: boolean },
+    options?: {
+      readonly willRetry: boolean;
+      readonly recordUpdatedRequest?: (request: EffectOutbox.OrchestrationEffectRequestV2) => void;
+    },
   ) => Effect.Effect<void, OrchestrationEffectExecutionError>;
 }
 
@@ -757,6 +760,9 @@ export const layerExecutor: Layer.Layer<
               ...(effect.request.targetSubagentIds === undefined
                 ? {}
                 : { targetSubagentIds: new Set(effect.request.targetSubagentIds) }),
+              ...(effect.request.stopCommittedAt === undefined
+                ? {}
+                : { stopCommittedAt: effect.request.stopCommittedAt }),
               excludedStopThreadIds: new Set(effect.request.excludedStopThreadIds ?? []),
               settledSubtreeThreadIds: new Set(effect.request.settledSubtreeThreadIds ?? []),
             };
@@ -788,6 +794,11 @@ export const layerExecutor: Layer.Layer<
                 ? stop
                 : Effect.provideService(stop, DispatchModeLimit, effect.request.modeLimit)
             ).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  options?.recordUpdatedRequest?.(buildUpdatedRequest());
+                }),
+              ),
               Effect.mapError((cause) => {
                 const modeRefusal = isThreadAboveModeLimitError(cause)
                   ? {
@@ -797,26 +808,31 @@ export const layerExecutor: Layer.Layer<
                       interactionMode: cause.interactionMode,
                     }
                   : undefined;
+                const updatedRequest = buildUpdatedRequest(modeRefusal);
+                options?.recordUpdatedRequest?.(updatedRequest);
                 return new OrchestrationEffectExecutionError({
                   effectId: effect.id,
                   effectType: effect.request.type,
                   cause,
-                  updatedRequest: buildUpdatedRequest(modeRefusal),
+                  updatedRequest,
                   ...(modeRefusal === undefined ? {} : { terminalFailure: true }),
                 });
               }),
-              // Bound inside the executor so timeouts preserve accumulated stop progress on retry.
+              // Single timeout boundary inside the executor so async interrupt cleanup still preserves progress.
               Effect.timeoutOrElse({
                 duration: DELEGATED_TASKS_STOP_TIMEOUT,
-                orElse: () =>
-                  Effect.fail(
+                orElse: () => {
+                  const updatedRequest = buildUpdatedRequest();
+                  options?.recordUpdatedRequest?.(updatedRequest);
+                  return Effect.fail(
                     new OrchestrationEffectExecutionError({
                       effectId: effect.id,
                       effectType: effect.request.type,
                       cause: `Timed out after ${Duration.format(DELEGATED_TASKS_STOP_TIMEOUT)}.`,
-                      updatedRequest: buildUpdatedRequest(),
+                      updatedRequest,
                     }),
-                  ),
+                  );
+                },
               }),
             );
           }
@@ -829,25 +845,6 @@ export const layerExecutor: Layer.Layer<
 // A running effect blocks later work on its thread and its lease is never reclaimed in-process,
 // so a stop that hangs must give up and fall through to the normal retry/fail path.
 const DELEGATED_TASKS_STOP_TIMEOUT = Duration.seconds(30);
-
-const boundExecution =
-  (effect: EffectOutbox.OrchestrationEffectV2) =>
-  (execution: Effect.Effect<void, OrchestrationEffectExecutionError>) =>
-    effect.request.type === "delegated-tasks.stop"
-      ? execution.pipe(
-          Effect.timeoutOrElse({
-            duration: DELEGATED_TASKS_STOP_TIMEOUT,
-            orElse: () =>
-              Effect.fail(
-                new OrchestrationEffectExecutionError({
-                  effectId: effect.id,
-                  effectType: effect.request.type,
-                  cause: `Timed out after ${Duration.format(DELEGATED_TASKS_STOP_TIMEOUT)}.`,
-                }),
-              ),
-          }),
-        )
-      : execution;
 
 export class OrchestrationEffectWorkerError extends Schema.TaggedError<OrchestrationEffectWorkerError>()(
   "OrchestrationEffectWorkerError",
@@ -997,12 +994,13 @@ export const layerWithOptions = (
       const recoverPostSuccessSettlement = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
+        updatedRequest?: EffectOutbox.OrchestrationEffectRequestV2,
       ) =>
         EffectOutbox.REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS.some(
           (effectType) => effectType === effect.request.type,
         )
-          ? requeueClaim(effect, cause)
-          : terminalizeClaim(effect, cause);
+          ? requeueClaim(effect, cause, updatedRequest)
+          : terminalizeClaim(effect, cause, updatedRequest);
 
       // The worker probes for work repeatedly, including when the outbox is empty.
       const runOnce = Effect.fnUntraced(
@@ -1047,9 +1045,15 @@ export const layerWithOptions = (
           }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (cancelledBeforeExecution) return true;
 
+          let recordedUpdatedRequest: EffectOutbox.OrchestrationEffectRequestV2 | undefined;
           const execution = executor
-            .execute(effect, { willRetry: effect.attemptCount < maxAttempts })
-            .pipe(boundExecution(effect), Effect.as("executed" as const));
+            .execute(effect, {
+              willRetry: effect.attemptCount < maxAttempts,
+              recordUpdatedRequest: (request) => {
+                recordedUpdatedRequest = request;
+              },
+            })
+            .pipe(Effect.as("executed" as const));
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
             Effect.ensuring(outbox.clearCancellation(effect.id)),
           );
@@ -1068,7 +1072,11 @@ export const layerWithOptions = (
                 });
               }
               return true;
-            }).pipe(Effect.onError((cause) => recoverPostSuccessSettlement(effect, cause)));
+            }).pipe(
+              Effect.onError((cause) =>
+                recoverPostSuccessSettlement(effect, cause, recordedUpdatedRequest),
+              ),
+            );
           }
 
           const error = Cause.pretty(exit.cause);

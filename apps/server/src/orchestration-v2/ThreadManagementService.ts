@@ -1,4 +1,5 @@
 import type {
+  NodeId,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
 } from "@t3tools/contracts";
@@ -1811,10 +1812,41 @@ const make = Effect.gen(function* () {
   // Mirrors what Orchestrator's thread.stop would change; a clause missing here leaves that work running.
   const childNeedsStop = (
     child: ProjectionRecords<"runs" | "providerThreads" | "turnItems" | "subagents">,
-  ): boolean => {
-    if (child.thread.deletedAt !== null) return false;
-    const latestRun = child.runs.findLast((run) => run.status !== "queued");
-    const hasStoppableRun = child.runs.some(
+    stopScope?: {
+      readonly targetSubagentIds?: ReadonlySet<NodeId> | undefined;
+      readonly stopCommittedAt?: DateTime.Utc | undefined;
+    },
+  ): { readonly shouldStop: boolean; readonly excludedRunIds: ReadonlySet<RunId> } => {
+    if (child.thread.deletedAt !== null) {
+      return { shouldStop: false, excludedRunIds: new Set() };
+    }
+    const isAfterStop = (timestamp: DateTime.Utc | null | undefined): boolean =>
+      stopScope?.stopCommittedAt !== undefined &&
+      timestamp != null &&
+      DateTime.isGreaterThan(timestamp, stopScope.stopCommittedAt);
+    const excludedRunIds = new Set<RunId>();
+    const eligibleRuns: Array<(typeof child.runs)[number]> = [];
+    for (const run of child.runs) {
+      const createdByUntargetedFollowUp =
+        stopScope?.targetSubagentIds !== undefined &&
+        run.delegatedTaskId !== undefined &&
+        !stopScope.targetSubagentIds.has(run.delegatedTaskId);
+      if (createdByUntargetedFollowUp || isAfterStop(run.requestedAt)) {
+        excludedRunIds.add(run.id);
+      } else {
+        eligibleRuns.push(run);
+      }
+    }
+    const eligibleTurnItems = child.turnItems.filter(
+      (item) =>
+        (item.runId === null || !excludedRunIds.has(item.runId)) && !isAfterStop(item.startedAt),
+    );
+    const eligibleSubagents = child.subagents.filter(
+      (task) =>
+        (task.runId === null || !excludedRunIds.has(task.runId)) && !isAfterStop(task.startedAt),
+    );
+    const latestRun = eligibleRuns.findLast((run) => run.status !== "queued");
+    const hasStoppableRun = eligibleRuns.some(
       (run) =>
         run.status === "preparing" ||
         run.status === "starting" ||
@@ -1829,7 +1861,7 @@ const make = Effect.gen(function* () {
           (latestRun.restartContinuationOfRunId !== undefined ||
             child.thread.limitRecovery?.runId !== latestRun.id ||
             child.thread.limitRecovery.autoResume !== false)));
-    const hasPendingSubagent = child.subagents.some(
+    const hasPendingSubagent = eligibleSubagents.some(
       (task) =>
         (task.origin === "provider_native" &&
           task.runId !== null &&
@@ -1841,7 +1873,7 @@ const make = Effect.gen(function* () {
               task.completionDelivery?.state !== "delivered" &&
               task.completionDelivery?.state !== "disposed"))),
     );
-    return (
+    const shouldStop =
       hasStoppableRun ||
       hasPendingRecovery ||
       child.thread.limitRecovery?.autoResume === true ||
@@ -1850,15 +1882,15 @@ const make = Effect.gen(function* () {
       derivePendingBackgroundWork({
         latestRun,
         providerThreads: child.providerThreads,
-        turnItems: child.turnItems,
+        turnItems: eligibleTurnItems,
         activeProviderThreadId: child.thread.activeProviderThreadId,
-        runs: child.runs,
+        runs: eligibleRuns,
       }).length > 0 ||
-      child.turnItems.some(
+      eligibleTurnItems.some(
         (item) => item.type === "link_request" && item.linkStatus === "pending",
       ) ||
-      hasPendingSubagent
-    );
+      hasPendingSubagent;
+    return { shouldStop, excludedRunIds };
   };
 
   const stopDelegatedTasksWalk: (input: {
@@ -1867,6 +1899,7 @@ const make = Effect.gen(function* () {
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
     readonly progress?: Orchestrator.DelegatedTasksStopProgress;
+    readonly excludedSourceRunIds?: ReadonlySet<RunId>;
   }) => Effect.Effect<
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -1883,11 +1916,29 @@ const make = Effect.gen(function* () {
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
     > = [];
+    const stopCommittedAt =
+      input.progress?.stopCommittedAt === undefined
+        ? undefined
+        : DateTime.makeUnsafe(input.progress.stopCommittedAt);
     const targetSubagentIds = input.progress?.targetSubagentIds;
-    const targetSubagents =
-      targetSubagentIds === undefined
-        ? subagents
-        : subagents.filter((task) => targetSubagentIds.has(task.id));
+    const targetSubagents = subagents.filter((task) => {
+      if (targetSubagentIds !== undefined && !targetSubagentIds.has(task.id)) return false;
+      if (
+        input.excludedSourceRunIds !== undefined &&
+        task.runId !== null &&
+        input.excludedSourceRunIds.has(task.runId)
+      ) {
+        return false;
+      }
+      if (
+        stopCommittedAt !== undefined &&
+        task.startedAt !== null &&
+        DateTime.isGreaterThan(task.startedAt, stopCommittedAt)
+      ) {
+        return false;
+      }
+      return true;
+    });
     const activeChildThreadIds = new Set(
       targetSubagents.flatMap((task) =>
         task.origin === "app_owned" &&
@@ -1945,6 +1996,7 @@ const make = Effect.gen(function* () {
       yield* Effect.gen(function* () {
         const alreadySettledSelf = input.progress?.excludedStopThreadIds.has(threadId) === true;
         let hasAppOwnedChildren = true;
+        let excludedChildRunIds: ReadonlySet<RunId> | undefined;
         if (!alreadySettledSelf) {
           let shouldStop = activeChildThreadIds.has(threadId);
           if (!shouldStop) {
@@ -1956,9 +2008,19 @@ const make = Effect.gen(function* () {
                 turnItemStatuses: ["pending", "running", "waiting"],
               },
             );
-            shouldStop = childNeedsStop(child);
+            const inspection = childNeedsStop(child, {
+              targetSubagentIds,
+              stopCommittedAt,
+            });
+            shouldStop = inspection.shouldStop;
+            excludedChildRunIds = inspection.excludedRunIds;
             hasAppOwnedChildren = child.subagents.some(
-              (childTask) => childTask.origin === "app_owned",
+              (childTask) =>
+                childTask.origin === "app_owned" &&
+                (childTask.runId === null || !inspection.excludedRunIds.has(childTask.runId)) &&
+                (stopCommittedAt === undefined ||
+                  childTask.startedAt === null ||
+                  !DateTime.isGreaterThan(childTask.startedAt, stopCommittedAt)),
             );
           }
           if (shouldStop) {
@@ -1978,11 +2040,17 @@ const make = Effect.gen(function* () {
             threadId,
             commandId: input.commandId,
             reason: input.reason,
-            // targetSubagentIds scopes only the root parent; descendants of targeted children walk normally.
+            ...(excludedChildRunIds === undefined || excludedChildRunIds.size === 0
+              ? {}
+              : { excludedSourceRunIds: excludedChildRunIds }),
+            // targetSubagentIds scopes only the root parent; descendants of targeted children keep stopCommittedAt.
             ...(input.progress === undefined
               ? {}
               : {
                   progress: {
+                    ...(input.progress.stopCommittedAt === undefined
+                      ? {}
+                      : { stopCommittedAt: input.progress.stopCommittedAt }),
                     excludedStopThreadIds: input.progress.excludedStopThreadIds,
                     settledSubtreeThreadIds: input.progress.settledSubtreeThreadIds,
                   },

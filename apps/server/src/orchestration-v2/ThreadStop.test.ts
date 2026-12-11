@@ -768,6 +768,17 @@ it.effect(
       });
       yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'completed' WHERE child_thread_id = ${idleChildId}`;
 
+      // Second idle child that attempt 1 never reaches before failing (tests reused child thread).
+      const reusedIdleChildId = yield* delegate(parentThreadId, "reused idle child");
+      const reusedRun = (yield* projections.getThreadRecords(reusedIdleChildId, ["runs"])).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("stop-retry:finish-reused-child"),
+        threadId: reusedIdleChildId,
+        runId: reusedRun.id,
+      });
+      yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'completed' WHERE child_thread_id = ${reusedIdleChildId}`;
+
       const activeChildId = yield* delegate(parentThreadId, "active child");
       const stopCommandId = CommandId.make("stop-retry:parent-stop");
       yield* orchestrator.dispatch({
@@ -776,7 +787,8 @@ it.effect(
         threadId: parentThreadId,
       });
 
-      // Simulate a transient failure on the active child on attempt 1 while idleChildId is idle.
+      // Simulate a transient failure on the active child on attempt 1 while idleChildId is idle;
+      // reusedIdleChildId is never reached during attempt 1.
       let failActiveChild = true;
       const attempt1Exit = yield* Effect.exit(
         orchestrator.runInlineDelegatedTasksStop(stopCommandId, (progress) =>
@@ -796,15 +808,19 @@ it.effect(
       );
       assert.isTrue(Exit.isFailure(attempt1Exit));
 
-      // Now idleChildId starts brand-new work AND parent starts a new run delegating a brand-new child.
+      // Advance clock past stopCommittedAt, then start brand-new work on idleChildId,
+      // reusedIdleChildId (which attempt 1 never reached), and a brand-new delegated child.
+      yield* TestClock.adjust("1 second");
       yield* send(idleChildId, "post-stop-work", "start_immediately");
+      yield* send(reusedIdleChildId, "post-stop-reused-work", "start_immediately");
       assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
+      assert.deepEqual((yield* threadState(reusedIdleChildId)).runs, ["interrupted", "starting"]);
       yield* send(parentThreadId, "post-stop-parent-run", "start_immediately");
       const newlyDelegatedChildId = yield* delegate(parentThreadId, "newly delegated child");
       assert.deepEqual((yield* threadState(newlyDelegatedChildId)).runs, ["starting"]);
 
-      // Retrying Stop with the same commandId stops activeChildId without interrupting idleChildId
-      // or the brand-new child delegated after the original Stop.
+      // Retrying Stop with the same commandId stops activeChildId without interrupting idleChildId,
+      // reusedIdleChildId, or the brand-new child delegated after the original Stop.
       failActiveChild = false;
       yield* threads.stopDelegatedTasks({
         threadId: parentThreadId,
@@ -813,8 +829,54 @@ it.effect(
       });
       assert.deepEqual((yield* threadState(activeChildId)).runs, ["interrupted"]);
       assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
+      assert.deepEqual((yield* threadState(reusedIdleChildId)).runs, ["interrupted", "starting"]);
       assert.deepEqual((yield* threadState(newlyDelegatedChildId)).runs, ["starting"]);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("inline Stop wakes when a worker requeues a running row and claims it immediately", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const parentThreadId = ThreadId.make("thread:stop-requeue-wake-parent");
+    yield* createWatchingThread(parentThreadId, 93);
+    yield* send(parentThreadId, "parent", "start_immediately");
+    yield* delegate(parentThreadId, "child");
+
+    const stopCommandId = CommandId.make("stop-requeue-wake:parent-stop");
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: stopCommandId,
+      threadId: parentThreadId,
+    });
+
+    const effectId = `effect:${stopCommandId}:delegated-tasks.stop`;
+    const claimed = yield* outbox.claimById({ effectId, workerId: "worker:requeue" });
+    assert.isTrue(claimed._tag === "Some");
+
+    let ranInline = false;
+    const inlineFiber = yield* orchestrator
+      .runInlineDelegatedTasksStop(stopCommandId, () =>
+        Effect.sync(() => {
+          ranInline = true;
+        }),
+      )
+      .pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+    assert.isFalse(ranInline);
+
+    // Requeueing to pending (even with a future delayMs that holds workers off) must wake inline Stop.
+    assert.isTrue(
+      yield* outbox.retry({
+        effectId,
+        workerId: "worker:requeue",
+        error: "transient worker retry",
+        delayMs: 30_000,
+      }),
+    );
+    yield* Fiber.join(inlineFiber);
+    assert.isTrue(ranInline);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect(

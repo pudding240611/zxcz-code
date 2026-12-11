@@ -2,6 +2,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  IsoDateTime,
   MessageId,
   ModelSelection,
   NodeId,
@@ -152,6 +153,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
       }),
     ),
     targetSubagentIds: Schema.optional(Schema.Array(NodeId)),
+    stopCommittedAt: Schema.optional(IsoDateTime),
     excludedStopThreadIds: Schema.optional(Schema.Array(ThreadId)),
     settledSubtreeThreadIds: Schema.optional(Schema.Array(ThreadId)),
     modeRefusal: Schema.optional(
@@ -272,6 +274,8 @@ export interface EffectOutboxV2Shape {
   readonly clearCancellation: (effectId: string) => Effect.Effect<void>;
   /** Resolves once the effect is neither pending nor running, or right away when it does not exist. */
   readonly awaitSettled: (effectId: string) => Effect.Effect<void, EffectOutboxError>;
+  /** Resolves once the effect is no longer running (including after retry requeues it to pending). */
+  readonly awaitNotRunning: (effectId: string) => Effect.Effect<void, EffectOutboxError>;
   readonly reconcileAfterProcessLoss: Effect.Effect<
     { readonly requeued: number; readonly cancelled: number },
     EffectOutboxError
@@ -359,6 +363,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const available = yield* Queue.dropping<void>(64);
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
+    const notRunningSignals = new Map<string, Deferred.Deferred<void>>();
+    const signalNotRunning = (effectIds: ReadonlyArray<string>) =>
+      Effect.forEach(
+        effectIds,
+        (effectId) => {
+          const signal = notRunningSignals.get(effectId);
+          if (signal === undefined) return Effect.void;
+          notRunningSignals.delete(effectId);
+          return Deferred.succeed(signal, undefined);
+        },
+        { discard: true },
+      );
     const signalSettled = (effectIds: ReadonlyArray<string>) =>
       Effect.forEach(
         effectIds,
@@ -369,7 +385,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           return Deferred.succeed(signal, undefined);
         },
         { discard: true },
-      );
+      ).pipe(Effect.andThen(signalNotRunning(effectIds)));
     const notifyAvailable = (count = 1) =>
       Queue.offerAll(
         available,
@@ -597,6 +613,16 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }
         yield* signalSettled([effectId]);
       }),
+      awaitNotRunning: Effect.fn("EffectOutbox.awaitNotRunning")(function* (effectId) {
+        // Registered before the read, so a retry or settle right after it still resolves.
+        const signal = notRunningSignals.get(effectId) ?? Deferred.makeUnsafe<void>();
+        notRunningSignals.set(effectId, signal);
+        const effect = yield* service.get(effectId);
+        if (Option.exists(effect, ({ status }) => status === "running")) {
+          return yield* Deferred.await(signal);
+        }
+        yield* signalNotRunning([effectId]);
+      }),
       reconcileAfterProcessLoss: Effect.gen(function* () {
         const now = DateTime.formatIso(yield* DateTime.now);
         const cancelledRows = yield* sql<{ readonly effect_id: string }>`
@@ -807,6 +833,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
+            yield* signalNotRunning([effectId]);
             yield* notifyAvailable();
           }
           return rows.length === 1;

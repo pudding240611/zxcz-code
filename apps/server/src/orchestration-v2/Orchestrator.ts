@@ -9,6 +9,7 @@ import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
+  IsoDateTime,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
@@ -432,6 +433,7 @@ export interface OrchestratorV2DispatchResult {
 
 export interface DelegatedTasksStopProgress {
   readonly targetSubagentIds?: ReadonlySet<NodeId>;
+  readonly stopCommittedAt?: IsoDateTime;
   readonly excludedStopThreadIds: Set<ThreadId>;
   readonly settledSubtreeThreadIds: Set<ThreadId>;
 }
@@ -815,6 +817,7 @@ function delegatedTasksStopEffect(
   },
   modeLimit?: DispatchModes | undefined,
   targetSubagentIds?: ReadonlyArray<NodeId>,
+  stopCommittedAt?: IsoDateTime,
 ): PendingOrchestrationEffectV2 {
   return {
     id: `effect:${command.commandId}:delegated-tasks.stop`,
@@ -832,6 +835,7 @@ function delegatedTasksStopEffect(
             },
           }),
       ...(targetSubagentIds === undefined ? {} : { targetSubagentIds }),
+      ...(stopCommittedAt === undefined ? {} : { stopCommittedAt }),
     },
   };
 }
@@ -1722,6 +1726,7 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
   );
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
+  const orchestratorScope = yield* Effect.scope;
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
@@ -14562,6 +14567,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "run.interrupt" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    targetSubagentIdsOut?: Ref.Ref<ReadonlyArray<NodeId> | undefined>,
   ) {
     const projection = yield* loadProjectionForCommand(
       command,
@@ -14591,6 +14597,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         omitSettledLeafNodes: true,
       },
     );
+    if (targetSubagentIdsOut !== undefined) {
+      yield* Ref.set(
+        targetSubagentIdsOut,
+        projection.subagents
+          .filter(
+            (task) =>
+              task.origin === "app_owned" &&
+              (task.childThreadId !== null || task.remoteChild !== undefined),
+          )
+          .map((task) => task.id),
+      );
+    }
     const run = projection.runs.find((candidate) => candidate.id === command.runId);
     const rootNode =
       run?.rootNodeId === null
@@ -15206,12 +15224,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (task.childThreadId !== null || task.remoteChild !== undefined),
       )
       .map((task) => task.id);
+    const stopCommittedAt = DateTime.formatIso(yield* DateTime.now);
     const stopDelegatedTasks =
       command.stopDelegatedTasks === false || stopTargetSubagentIds.length === 0
         ? Effect.void
         : Ref.update(effects, (existing) => [
             ...existing,
-            delegatedTasksStopEffect(command, modeLimit, stopTargetSubagentIds),
+            delegatedTasksStopEffect(command, modeLimit, stopTargetSubagentIds, stopCommittedAt),
           ]);
     const latestRun = projection.runs.findLast((run) => run.status !== "queued");
     const target =
@@ -16836,13 +16855,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "subagent.stop":
         yield* dispatchSubagentStop(command, events, effects);
         break;
-      case "run.interrupt":
-        cancelUnsettledEffects = yield* dispatchRunInterrupt(command, events, effects);
+      case "run.interrupt": {
+        const interruptTargetSubagentIds = yield* Ref.make<ReadonlyArray<NodeId> | undefined>(
+          undefined,
+        );
+        cancelUnsettledEffects = yield* dispatchRunInterrupt(
+          command,
+          events,
+          effects,
+          interruptTargetSubagentIds,
+        );
         if (command.holdQueue === true) {
           // Stop must still commit when a child can't be read, so a failed repair's
           // partial events are dropped.
           const repairEvents = yield* Ref.make(yield* Ref.get(events));
-          let stopTargetSubagentIds: ReadonlyArray<NodeId> | undefined;
+          let stopTargetSubagentIds = yield* Ref.get(interruptTargetSubagentIds);
           const repaired = yield* Effect.exit(
             loadProjectionForCommand(command, ["subagents", "turnItems"], {
               turnItemTypes: ["subagent"],
@@ -16867,12 +16894,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause: repaired.cause,
             });
           const modeLimit = narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling);
+          const stopCommittedAt = DateTime.formatIso(yield* DateTime.now);
           yield* Ref.update(effects, (existing) => [
             ...existing,
-            delegatedTasksStopEffect(command, modeLimit, stopTargetSubagentIds),
+            delegatedTasksStopEffect(command, modeLimit, stopTargetSubagentIds, stopCommittedAt),
           ]);
         }
         break;
+      }
       case "thread.stop":
         cancelUnsettledEffects = yield* dispatchThreadStop(command, events, effects);
         break;
@@ -18214,22 +18243,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause,
         });
       // If both inline settlement and its immediate fallback fail during a DB outage, keep trying
-      // in the background so this running lease cannot permanently block later thread effects.
+      // in the background until the DB recovers or the server shuts down so a running lease cannot
+      // permanently block later thread effects.
       const forkLeaseRelease = (release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>) =>
         release.pipe(
           Effect.retry(
-            Schedule.exponential("200 millis").pipe(
-              Schedule.upTo({ duration: Duration.minutes(5) }),
-            ),
+            Schedule.min([Schedule.exponential("200 millis"), Schedule.spaced("30 seconds")]),
           ),
           Effect.catchCause((releaseCause) =>
-            Effect.logError("Failed to release inline delegated-tasks.stop lease in background", {
-              effectId,
-              cause: Cause.pretty(releaseCause),
-            }),
+            Cause.hasInterruptsOnly(releaseCause)
+              ? Effect.void
+              : Effect.logError(
+                  "Failed to release inline delegated-tasks.stop lease in background",
+                  {
+                    effectId,
+                    cause: Cause.pretty(releaseCause),
+                  },
+                ),
           ),
           Effect.asVoid,
-          Effect.forkDetach,
+          Effect.forkIn(orchestratorScope),
           Effect.asVoid,
         );
       const rethrowModeRefusal = Effect.fnUntraced(function* (
@@ -18292,7 +18325,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
             if (existing.value.status === "running") {
               yield* restore(
-                effectOutbox.awaitSettled(effectId).pipe(Effect.mapError(mapOutboxError)),
+                effectOutbox.awaitNotRunning(effectId).pipe(Effect.mapError(mapOutboxError)),
               );
               continue;
             }
@@ -18324,6 +18357,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(claimedEffect.request.type === "delegated-tasks.stop" &&
             claimedEffect.request.targetSubagentIds !== undefined
               ? { targetSubagentIds: new Set(claimedEffect.request.targetSubagentIds) }
+              : {}),
+            ...(claimedEffect.request.type === "delegated-tasks.stop" &&
+            claimedEffect.request.stopCommittedAt !== undefined
+              ? { stopCommittedAt: claimedEffect.request.stopCommittedAt }
               : {}),
             excludedStopThreadIds: new Set(
               claimedEffect.request.type === "delegated-tasks.stop"

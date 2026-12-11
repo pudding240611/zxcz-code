@@ -995,7 +995,11 @@ it.effect(
             Effect.sync(() => {
               input.progress?.excludedStopThreadIds.add(idleChildId);
               input.progress?.settledSubtreeThreadIds.add(idleChildId);
-            }).pipe(Effect.andThen(Effect.never)),
+            }).pipe(
+              Effect.andThen(
+                Effect.never.pipe(Effect.onInterrupt(() => Effect.sleep("50 millis"))),
+              ),
+            ),
         },
       });
       const retriedRequests = yield* Ref.make<
@@ -1047,6 +1051,7 @@ it.effect(
       }).pipe(Effect.provide(workerLayer), Effect.forkChild);
       yield* Effect.yieldNow;
       yield* TestClock.adjust("30 seconds");
+      yield* TestClock.adjust("50 millis");
       yield* Fiber.join(fiber);
 
       const saved = yield* Ref.get(retriedRequests);
@@ -1056,5 +1061,167 @@ it.effect(
         excludedStopThreadIds: [idleChildId],
         settledSubtreeThreadIds: [idleChildId],
       });
+    }),
+);
+
+it.effect(
+  "delegated-tasks.stop retains updatedRequest on failed succeed requeue and terminal fail recovery",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const idleChildId = ThreadId.make("thread:succeed-recovery-idle-child");
+      const refusedChildId = ThreadId.make("thread:fail-recovery-refused-child");
+
+      // 1. Failed `succeed` write requeues with accumulated progress.
+      {
+        const stopEffect: EffectOutbox.OrchestrationEffectV2 = {
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:cmd:succeed-fail-stop:delegated-tasks.stop",
+          request: { type: "delegated-tasks.stop" },
+        };
+        const retriedRequests = yield* Ref.make<
+          ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2 | undefined>
+        >([]);
+        let claimedOnce = false;
+        const workerLayer = EffectWorker.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              layerExecutorFor({
+                events,
+                threads: {
+                  stopDelegatedTasks: (input) =>
+                    Effect.sync(() => {
+                      input.progress?.excludedStopThreadIds.add(idleChildId);
+                      input.progress?.settledSubtreeThreadIds.add(idleChildId);
+                    }),
+                },
+              }),
+              Layer.mock(EffectOutbox.EffectOutboxV2)({
+                claimNext: () =>
+                  Effect.sync(() => {
+                    if (claimedOnce) return Option.none();
+                    claimedOnce = true;
+                    return Option.some(stopEffect);
+                  }),
+                get: () => Effect.succeedSome(stopEffect),
+                awaitCancellation: () => Effect.never,
+                clearCancellation: () => Effect.void,
+                succeed: () =>
+                  Effect.fail(
+                    new EffectOutbox.EffectOutboxError({
+                      operation: "succeed",
+                      effectId: stopEffect.id,
+                      cause: new Error("transient succeed write error"),
+                    }),
+                  ),
+                fail: () => Effect.succeed(true),
+                retry: ({ request }) =>
+                  Ref.update(retriedRequests, (current) => [...current, request]).pipe(
+                    Effect.as(true),
+                  ),
+              }),
+            ),
+          ),
+        );
+        const exit = yield* Effect.gen(function* () {
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          return yield* Effect.exit(worker.runOnce());
+        }).pipe(Effect.provide(workerLayer));
+        assert.isTrue(Exit.isFailure(exit));
+        const saved = yield* Ref.get(retriedRequests);
+        assert.deepEqual(saved, [
+          {
+            type: "delegated-tasks.stop",
+            excludedStopThreadIds: [idleChildId],
+            settledSubtreeThreadIds: [idleChildId],
+          },
+        ]);
+      }
+
+      // 2. Failed terminal `fail` write recovers via terminalizeClaim with modeRefusal intact.
+      {
+        const stopEffect: EffectOutbox.OrchestrationEffectV2 = {
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:cmd:mode-refusal-recovery:delegated-tasks.stop",
+          request: {
+            type: "delegated-tasks.stop",
+            modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
+          },
+        };
+        const failedRequests = yield* Ref.make<
+          ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2 | undefined>
+        >([]);
+        let claimedOnce = false;
+        let failAttempts = 0;
+        const workerLayer = EffectWorker.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              layerExecutorFor({
+                events,
+                threads: {
+                  stopDelegatedTasks: () =>
+                    Effect.fail(
+                      new OrchestratorThreadAboveModeLimitError({
+                        commandId: stopEffect.commandId,
+                        threadId: refusedChildId,
+                        mode: "runtime",
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                      }),
+                    ),
+                },
+              }),
+              Layer.mock(EffectOutbox.EffectOutboxV2)({
+                claimNext: () =>
+                  Effect.sync(() => {
+                    if (claimedOnce) return Option.none();
+                    claimedOnce = true;
+                    return Option.some(stopEffect);
+                  }),
+                get: () => Effect.succeedSome(stopEffect),
+                awaitCancellation: () => Effect.never,
+                clearCancellation: () => Effect.void,
+                succeed: () => Effect.succeed(true),
+                retry: () => Effect.succeed(true),
+                fail: ({ request }) =>
+                  Effect.suspend(() => {
+                    failAttempts += 1;
+                    if (failAttempts === 1) {
+                      return Effect.fail(
+                        new EffectOutbox.EffectOutboxError({
+                          operation: "fail",
+                          effectId: stopEffect.id,
+                          cause: new Error("transient fail write error"),
+                        }),
+                      );
+                    }
+                    return Ref.update(failedRequests, (current) => [...current, request]).pipe(
+                      Effect.as(true),
+                    );
+                  }),
+              }),
+            ),
+          ),
+        );
+        const exit = yield* Effect.gen(function* () {
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          return yield* Effect.exit(worker.runOnce());
+        }).pipe(Effect.provide(workerLayer));
+        assert.isTrue(Exit.isFailure(exit));
+        const saved = yield* Ref.get(failedRequests);
+        assert.deepEqual(saved, [
+          {
+            type: "delegated-tasks.stop",
+            modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
+            modeRefusal: {
+              threadId: refusedChildId,
+              mode: "runtime",
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            },
+          },
+        ]);
+      }
     }),
 );
