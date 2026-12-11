@@ -43,7 +43,7 @@ docker compose exec server t3 auth pairing create --ttl 5m --base-url "$PAIR_BAS
 用 `docker compose exec server bash` 以 `dev` 进入同一容器。npm 全局前缀已设为 `/state/.local`（位于持久化状态卷且已在 `PATH` 中），不需要 sudo：
 
 - **Claude Code / Codex：** 容器内直接通过 npm 装入 `/state/.local/bin`（兼容受控出口的 `registry.npmjs.org` 白名单），例如 `npm install -g @anthropic-ai/claude-code @openai/codex`，也可按 [Claude Code 安装指南](https://code.claude.com/docs/en/setup) 或 [Codex 安装指南](https://developers.openai.com/codex/cli) 安装。Claude 订阅用 `claude auth login`（不加面向 API 计费的 `--console`）；Codex 在账户或工作区允许设备码时可用 `codex login --device-auth`。在自己的浏览器完成官方流程后，用 `claude auth status` 或 `codex login status` 检查。
-- **Antigravity (`agy`)：** 在宿主机下载对应架构的官方 release（`antigravity-cli-auto-updater-*.run.app/manifests/<os>_<arch>.json`）并校验 SHA-512 后，复制到容器 `/state/.local/bin/agy`（权限 `0755` 并建 `antigravity` 软链）；若启用了受控出口模式，按需将 Antigravity 运行时用到的 Google API 域名加入 `allowed-domains.txt` 并重建 `egress` 容器。
+- **Antigravity (`agy`)：** 在宿主机从官方 manifest（`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json`，ARM64 为 `linux_arm64.json`）获取对应 Linux 架构的 `.tar.gz` 归档与 `sha512`，校验 SHA-512 并解压出其中的 `antigravity` 可执行文件后，复制到容器 `/state/.local/bin/agy`（权限 `0755`，并建 `/state/.local/bin/antigravity` 软链）；若启用了受控出口模式，按需将 Antigravity 运行时用到的 Google API 域名加入 `allowed-domains.txt` 并重建 `egress` 容器。
 
 镜像没有预装账号和凭证。不要复制宿主机登录文件、挂载 SSH agent 或借用宿主机 HOME。容器的 HOME、`T3_HOME` 和原生 `T3CODE_HOME` 都是 `/state`，登录态和 `userdata` 保存在同一独立卷。卷与备份按凭证保管；环境内以同一用户运行的程序也能读该卷。
 
