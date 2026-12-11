@@ -1,3 +1,4 @@
+import { makeUpdateAdmission, UpdateAdmission } from "../cloud/updateAdmission.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as NodeUtil from "node:util";
 
@@ -1338,8 +1339,13 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
       yield* TestClock.adjust("61 seconds");
       const work = yield* Ref.get(dueWork);
       assert.isNotNull(work);
-      yield* work!;
+      const admission = makeUpdateAdmission();
+      yield* work!.pipe(Effect.provideService(UpdateAdmission, admission));
       yield* Deferred.await(lookupStarted);
+
+      // Update handoff stays deferred after runDueTasks returns while the forked child is still running.
+      const handoff = admission.tryHandoff(Effect.succeedSome("accepted"));
+      assert.isTrue(Option.isNone(yield* handoff));
 
       const paused = yield* service.setEnabled({ id: task.id, enabled: false });
       assert.isFalse(paused.task.enabled);
@@ -1351,6 +1357,7 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
       const after = (yield* service.list()).tasks.find((candidate) => candidate.id === task.id);
       assert.isFalse(after?.enabled);
       assert.equal(after?.lastRunStatus, "never");
+      assert.deepEqual(yield* handoff, Option.some("accepted"));
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

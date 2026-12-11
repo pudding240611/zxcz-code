@@ -180,6 +180,7 @@ import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as LayoutCommandApprovalWrites from "./workspace/LayoutCommandApprovalWrites.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { withWorktreeBindReservation } from "./workspace/workspaceLease.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
@@ -2040,6 +2041,7 @@ it.effect(
               ),
             removeIfTaskFolder: (input) =>
               Effect.sync(() => seen.push(input.projectCommands)).pipe(Effect.as(true)),
+            find: () => Effect.succeed(null),
             worktreeThreadIds: () => Effect.succeed([]),
           }),
           Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
@@ -3541,6 +3543,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const tmp = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ws-worktree-symlink-" });
       const worktree = `${tmp}/feature`;
       const alias = `${tmp}/feature-alias`;
@@ -3568,13 +3571,16 @@ it.effect(
           { threadId: privateThreadId, worktreePath: alias },
         ];
       let removedCount = 0;
+      let onFind: Effect.Effect<void> = Effect.void;
       const scopes = [AuthOrchestrationReadScope, AuthSourceControlWriteScope];
       const services = Layer.mergeAll(
         layerUnusedConfigRpcServices,
         Layer.mock(TaskFolders.TaskFolders)({
+          find: () => onFind.pipe(Effect.as(null)),
           worktreeThreadIds: (worktreePath) =>
             TaskFolders.findWorktreeThreadIds(bindings, worktreePath).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
             ),
           removeIfTaskFolder: () =>
             Effect.sync(() => {
@@ -3635,11 +3641,93 @@ it.effect(
         path: worktree,
       }).pipe(
         Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
-        Effect.flip,
+        Effect.exit,
       );
-      assert.equal(refused._tag, "GitCommandError");
-      if (refused._tag === "GitCommandError") {
-        assert.notInclude(refused.detail, privateThreadId);
+      assert.isTrue(Exit.isFailure(refused), "expected absolute worktree removal to fail");
+      if (Exit.isFailure(refused)) {
+        const refusedError = Cause.squash(refused.cause) as { _tag?: string; detail?: string };
+        assert.equal(refusedError._tag, "GitCommandError");
+        assert.notInclude(refusedError.detail ?? "", privateThreadId);
+      }
+      assert.equal(removedCount, 0);
+
+      // Relative removal paths resolve against input.cwd, not process.cwd().
+      const refusedRelative = yield* client[WS_METHODS.vcsRemoveWorktree]({
+        cwd: tmp,
+        path: "feature",
+      }).pipe(
+        Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+        Effect.exit,
+      );
+      assert.isTrue(Exit.isFailure(refusedRelative), "expected relative worktree removal to fail");
+      if (Exit.isFailure(refusedRelative)) {
+        assert.equal(
+          (Cause.squash(refusedRelative.cause) as { _tag?: string })._tag,
+          "GitCommandError",
+        );
+      }
+      assert.equal(removedCount, 0);
+
+      // A live thread pointing to a missing subdirectory through a symlinked parent still protects the checkout.
+      bindings = [{ threadId: privateThreadId, worktreePath: `${alias}/missing/nested` }];
+      const refusedMissingSubdir = yield* client[WS_METHODS.vcsRemoveWorktree]({
+        cwd: tmp,
+        path: worktree,
+      }).pipe(
+        Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+        Effect.exit,
+      );
+      assert.isTrue(
+        Exit.isFailure(refusedMissingSubdir),
+        "expected missing subdirectory under symlinked parent to block removal",
+      );
+      if (Exit.isFailure(refusedMissingSubdir)) {
+        assert.equal(
+          (Cause.squash(refusedMissingSubdir.cause) as { _tag?: string })._tag,
+          "GitCommandError",
+        );
+      }
+      assert.equal(removedCount, 0);
+
+      // Concurrent binding via withWorktreeBindReservation blocks removal until the binding is committed.
+      bindings = [];
+      const bindEntered = yield* Deferred.make<void>();
+      const releaseBind = yield* Deferred.make<void>();
+      const removeQueued = yield* Deferred.make<void>();
+      onFind = Deferred.succeed(removeQueued, undefined).pipe(Effect.asVoid);
+      const bindFiber = yield* withWorktreeBindReservation(
+        fileSystem,
+        path,
+        alias,
+        Effect.gen(function* () {
+          yield* Deferred.succeed(bindEntered, undefined);
+          yield* Deferred.await(releaseBind);
+          bindings = [{ threadId: publicThreadId, worktreePath: alias }];
+        }),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(bindEntered);
+      const removeFiber = yield* client[WS_METHODS.vcsRemoveWorktree]({
+        cwd: tmp,
+        path: "feature",
+      }).pipe(
+        Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(removeQueued);
+      onFind = Effect.void;
+      assert.equal(removedCount, 0);
+      yield* Deferred.succeed(releaseBind, undefined);
+      yield* Fiber.join(bindFiber);
+      const refusedAfterBind = yield* Fiber.join(removeFiber).pipe(Effect.exit);
+      assert.isTrue(
+        Exit.isFailure(refusedAfterBind),
+        "expected removal waiting on concurrent bind reservation to fail after bind commits",
+      );
+      if (Exit.isFailure(refusedAfterBind)) {
+        assert.equal(
+          (Cause.squash(refusedAfterBind.cause) as { _tag?: string })._tag,
+          "GitCommandError",
+        );
       }
       assert.equal(removedCount, 0);
 

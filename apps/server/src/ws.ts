@@ -231,6 +231,7 @@ import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as LayoutCommandApprovalWrites from "./workspace/LayoutCommandApprovalWrites.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { withWorktreeRemoveReservation } from "./workspace/workspaceLease.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import { readWorkflowScript } from "./orchestration-v2/workflowScriptQuery.ts";
@@ -3589,44 +3590,78 @@ export const layerWsRpc = (
             ),
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
-        [WS_METHODS.vcsRemoveWorktree]: (input) =>
-          taskFolders.worktreeThreadIds(input.path).pipe(
-            Effect.filterOrFail(
-              (threadIds) => threadIds.length === 0,
-              () =>
-                new TaskFolderError({
-                  operation: "remove",
-                  detail: "Cannot remove a worktree that is still used by another thread.",
-                }),
+        [WS_METHODS.vcsRemoveWorktree]: Effect.fn("ws.vcs.removeWorktree")(function* (input) {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const targetPath = isNetworkPath(input.path)
+            ? input.path
+            : path.resolve(input.cwd, input.path);
+          const taskFolder = isNetworkPath(targetPath)
+            ? null
+            : yield* taskFolders.find(targetPath).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new GitCommandError({
+                      operation: "TaskFolders.remove",
+                      command: "git worktree remove",
+                      cwd: input.cwd,
+                      detail: cause.detail,
+                    }),
+                ),
+              );
+          const reservationPath =
+            taskFolder !== null &&
+            (targetPath === taskFolder.root || targetPath === taskFolder.projectPath)
+              ? taskFolder.root
+              : targetPath;
+          return yield* withWorktreeRemoveReservation(
+            fileSystem,
+            path,
+            reservationPath,
+            Effect.suspend(() =>
+              taskFolders.worktreeThreadIds(targetPath).pipe(
+                Effect.filterOrFail(
+                  (threadIds) => threadIds.length === 0,
+                  () =>
+                    new TaskFolderError({
+                      operation: "remove",
+                      detail: "Cannot remove a worktree that is still used by another thread.",
+                    }),
+                ),
+                Effect.andThen(
+                  taskFolders.removeIfTaskFolder({
+                    path: targetPath,
+                    force: input.force === true,
+                    projectCommands,
+                  }),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new GitCommandError({
+                      operation: "TaskFolders.remove",
+                      command: "git worktree remove",
+                      cwd: input.cwd,
+                      detail: cause.detail,
+                    }),
+                ),
+                Effect.flatMap((removed) =>
+                  removed
+                    ? Effect.void
+                    : gitWorkflow.removeWorktree({ ...input, path: targetPath }),
+                ),
+              ),
             ),
-            Effect.andThen(
-              taskFolders.removeIfTaskFolder({
-                path: input.path,
-                force: input.force === true,
-                projectCommands,
-              }),
-            ),
-            Effect.mapError(
-              (cause) =>
-                new GitCommandError({
-                  operation: "TaskFolders.remove",
-                  command: "git worktree remove",
-                  cwd: input.cwd,
-                  detail: cause.detail,
-                }),
-            ),
-            Effect.flatMap((removed) =>
-              removed ? Effect.void : gitWorkflow.removeWorktree(input),
-            ),
+          ).pipe(
             // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
             // second refresh would queue behind this one and reread an unchanged repository.
             // Subscribers of the removed checkout learn it is no longer a repository.
             Effect.tap(() =>
               vcsStatusBroadcaster
-                .refreshLocalStatus(input.path)
+                .refreshLocalStatus(targetPath)
                 .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
             ),
-          ),
+          );
+        }),
         [WS_METHODS.vcsCreateRef]: (input) =>
           (input.switchRef
             ? assertCheckoutIdle("GitWorkflowService.createRef", input.cwd)

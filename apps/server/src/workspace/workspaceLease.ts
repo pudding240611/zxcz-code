@@ -1,3 +1,4 @@
+import { isNetworkPath } from "@t3tools/shared/path";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -30,7 +31,7 @@ export const withWorkspaceLease = <A, E, R>(
 // restores call Git work that leases the project root.
 interface Reservation {
   readonly cwd: string;
-  readonly kind: "restore" | "turn-start";
+  readonly kind: "restore" | "turn-start" | "worktree-remove" | "worktree-bind";
 }
 
 const reservations = new Set<Reservation>();
@@ -46,9 +47,14 @@ const contains = (path: Path.Path, parent: string, child: string) => {
   );
 };
 
-const conflicts = (path: Path.Path, a: Reservation, b: Reservation) =>
-  (a.kind === "restore" || b.kind === "restore") &&
-  (contains(path, a.cwd, b.cwd) || contains(path, b.cwd, a.cwd));
+const conflicts = (path: Path.Path, a: Reservation, b: Reservation) => {
+  const excludes =
+    a.kind === "worktree-remove" ||
+    b.kind === "worktree-remove" ||
+    (a.kind === "restore" && (b.kind === "restore" || b.kind === "turn-start")) ||
+    (b.kind === "restore" && a.kind === "turn-start");
+  return excludes && (contains(path, a.cwd, b.cwd) || contains(path, b.cwd, a.cwd));
+};
 
 const reserve = (path: Path.Path, reservation: Reservation): Effect.Effect<void> =>
   Effect.suspend(() => {
@@ -69,10 +75,10 @@ const release = (reservation: Reservation) =>
     Deferred.doneUnsafe(released, Effect.void);
   });
 
-// A worktree removed by storage cleanup is recreated inside the reserved
-// section, so resolve its nearest existing ancestor: a symlink alias above it
-// must still canonicalize the same on both sides. Walks at most the path depth.
-const canonicalize = (
+// A worktree removed by storage cleanup or pointing to a missing subdirectory
+// may not exist yet, so resolve its nearest existing ancestor: a symlink alias
+// above it must still canonicalize the same on both sides.
+const canonicalizePath = (
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
   target: string,
@@ -82,12 +88,22 @@ const canonicalize = (
       const parent = path.dirname(target);
       return parent === target
         ? Effect.succeed(target)
-        : canonicalize(fileSystem, path, parent).pipe(
+        : canonicalizePath(fileSystem, path, parent).pipe(
             Effect.map((resolved) => path.join(resolved, path.basename(target))),
           );
     }),
     Effect.orElseSucceed(() => target),
   );
+
+// Touching a network path from Windows signs in to its host, so those stay as written.
+export const canonicalizeExistingAncestor = (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  target: string,
+): Effect.Effect<string> =>
+  target.length === 0 || isNetworkPath(target)
+    ? Effect.succeed(target)
+    : canonicalizePath(fileSystem, path, target);
 
 const withReservation =
   (kind: Reservation["kind"]) =>
@@ -97,7 +113,7 @@ const withReservation =
     cwd: string,
     effect: Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E, R> =>
-    canonicalize(fileSystem, path, cwd).pipe(
+    canonicalizeExistingAncestor(fileSystem, path, cwd).pipe(
       Effect.flatMap((canonical) => {
         const reservation: Reservation = { cwd: canonical, kind };
         return reserve(path, reservation).pipe(
@@ -112,3 +128,9 @@ export const withCheckpointRestoreReservation = withReservation("restore");
 
 /** Waits out overlapping restores; turn startups never wait on each other. */
 export const withTurnStartReservation = withReservation("turn-start");
+
+/** Exclusive over overlapping workspaces while removing a worktree after checking occupancy. */
+export const withWorktreeRemoveReservation = withReservation("worktree-remove");
+
+/** Waits out overlapping worktree removals while binding a thread to a worktree. */
+export const withWorktreeBindReservation = withReservation("worktree-bind");

@@ -21,6 +21,7 @@ import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import {
@@ -1515,4 +1516,32 @@ it.live("leaves an approved layout command unrun when policy turns layout comman
       limits: { worktreeLayoutCommands: false },
     },
   ),
+);
+
+it.effect(
+  "skips filesystem realPath probes for network paths in TaskFolderStore.findContaining",
+  () =>
+    Effect.gen(function* () {
+      const probed: string[] = [];
+      const baseFs = yield* FileSystem.FileSystem;
+      const spyingFs = FileSystem.makeNoop({
+        ...baseFs,
+        realPath: (target) =>
+          Effect.sync(() => {
+            probed.push(target);
+          }).pipe(Effect.andThen(baseFs.realPath(target))),
+      });
+      const store = yield* TaskFolderStore.TaskFolderStore.pipe(
+        Effect.provide(
+          TaskFolderStore.layer.pipe(
+            Layer.provide(Layer.succeed(FileSystem.FileSystem, spyingFs)),
+            Layer.provide(NodePath.layer),
+            Layer.provide(SqlitePersistence.layerMemory),
+          ),
+        ),
+      );
+      assert.isNull(yield* store.findContaining("//evil.example/share/wt"));
+      assert.isNull(yield* store.findContaining("\\\\evil.example\\share\\wt"));
+      assert.deepEqual(probed, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

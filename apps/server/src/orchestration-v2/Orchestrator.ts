@@ -136,6 +136,7 @@ import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import { withWorktreeBindReservation } from "../workspace/workspaceLease.ts";
 import {
   isCheckpointRestoreIsolated,
   SHARED_WORKSPACE_RESTORE_MESSAGE,
@@ -17529,6 +17530,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchWithReceiptEffect owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
+    const boundWorktreePath =
+      command.type === "thread.create"
+        ? command.worktreePath
+        : command.type === "thread.metadata.update"
+          ? (command.worktreePath ?? null)
+          : null;
+    const withWorktreeBind = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      boundWorktreePath === null
+        ? effect
+        : withWorktreeBindReservation(fileSystem, path, boundWorktreePath, effect);
     // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
     // outside the locks its commit takes, so a fork right after a turn starts from that turn.
     if (
@@ -17537,9 +17548,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* awaitLatestRunCapture(command.sourceThreadId);
     }
-    const dispatch = threadDispatch.withLock(
-      commandThreadId(command),
-      dispatchWithReceiptEffect(command),
+    const dispatch = withWorktreeBind(
+      threadDispatch.withLock(commandThreadId(command), dispatchWithReceiptEffect(command)),
     );
     // A fork holds its source's lock, so a source deletion and its fork never interleave. A
     // parent's lock comes before its side chats' locks. A side chat fork from a side chat or a

@@ -1,4 +1,5 @@
 import { ProjectId, TaskFolder, TaskFolderError, TaskFolderRepository } from "@t3tools/contracts";
+import { isNetworkPath } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -44,14 +45,16 @@ const make = Effect.gen(function* () {
 
   // What Git and sandboxes resolve a path to: the nearest real ancestor plus what is missing.
   const realLocation = (target: string): Effect.Effect<string> =>
-    fileSystem.realPath(target).pipe(
-      Effect.catch(() => {
-        const parent = path.dirname(target);
-        return parent === target
-          ? Effect.succeed(target)
-          : Effect.map(realLocation(parent), (real) => path.join(real, path.basename(target)));
-      }),
-    );
+    isNetworkPath(target)
+      ? Effect.succeed(target)
+      : fileSystem.realPath(target).pipe(
+          Effect.catch(() => {
+            const parent = path.dirname(target);
+            return parent === target
+              ? Effect.succeed(target)
+              : Effect.map(realLocation(parent), (real) => path.join(real, path.basename(target)));
+          }),
+        );
 
   const ancestors = (target: string) => {
     const result = [target];
@@ -96,7 +99,7 @@ const make = Effect.gen(function* () {
   const findContaining: TaskFolderStore["Service"]["findContaining"] = Effect.fn(
     "TaskFolderStore.findContaining",
   )(function* (target) {
-    if (!path.isAbsolute(target)) return null;
+    if (isNetworkPath(target) || !path.isAbsolute(target)) return null;
     const named = path.resolve(target);
     const candidates = [
       ...new Set([...ancestors(named), ...ancestors(yield* realLocation(named))]),

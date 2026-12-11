@@ -59,6 +59,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
+import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isMissedFixedTimeRun, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
@@ -1379,19 +1380,22 @@ export const layer = Layer.effect(
         yield* Effect.forEach(
           due,
           ({ task, dueAt }) =>
-            Effect.suspend(() =>
-              isMissedFixedTimeRun(task.schedule, dueAt, now)
-                ? rescheduleMissedRun(
-                    task,
-                    now,
-                    "missed",
-                    "Missed a scheduled run because the server was not running at that time.",
-                  )
-                : runTask(task, "scheduled"),
-            ).pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
+            withUpdateAdmission(
+              Effect.suspend(() =>
+                isMissedFixedTimeRun(task.schedule, dueAt, now)
+                  ? rescheduleMissedRun(
+                      task,
+                      now,
+                      "missed",
+                      "Missed a scheduled run because the server was not running at that time.",
+                    )
+                  : runTask(task, "scheduled"),
+              ).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
+                ),
               ),
+            ).pipe(
               // Not awaited: a dispatch that never returns would hold the scheduler's
               // permit and stop every other task. activeRuns keeps a task to one run.
               Effect.forkIn(serviceScope, { startImmediately: true }),

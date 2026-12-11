@@ -57,7 +57,7 @@ import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
-import { withWorkspaceLease } from "./workspaceLease.ts";
+import { canonicalizeExistingAncestor, withWorkspaceLease } from "./workspaceLease.ts";
 
 // Each worktree is a checkout: enough at once to finish four repositories together, few enough
 // to leave Git's server-wide process slots to running threads.
@@ -287,11 +287,8 @@ export const findWorktreeThreadIds = Effect.fn("TaskFolders.findWorktreeThreadId
   worktreePath: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
-  // Touching a network path from Windows signs in to its host, so those stay as written.
-  const realPath = (target: string) =>
-    isNetworkPath(target)
-      ? Effect.succeed(target)
-      : fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
+  const path = yield* Path.Path;
+  const realPath = (target: string) => canonicalizeExistingAncestor(fileSystem, path, target);
   const worktreeRealPath = yield* realPath(worktreePath);
   const storedPaths = [...new Set(bindings.map((binding) => binding.worktreePath))];
   const realPaths = new Map(
@@ -1763,19 +1760,23 @@ const make = Effect.gen(function* () {
     const bindings = yield* projections
       .getThreadWorktreePaths({ includeArchived: true })
       .pipe(Effect.mapError(fail("read", "Could not list the threads' worktrees")));
-    const taskFolder = yield* store
-      .findContaining(worktreePath)
-      .pipe(Effect.mapError(fail("read", "Could not inspect task folders")));
-    const resolvedTarget = path.resolve(worktreePath);
+    const taskFolder = isNetworkPath(worktreePath)
+      ? null
+      : yield* store
+          .findContaining(worktreePath)
+          .pipe(Effect.mapError(fail("read", "Could not inspect task folders")));
+    const resolvedTarget = isNetworkPath(worktreePath) ? worktreePath : path.resolve(worktreePath);
     const removesWholeTaskFolder =
       taskFolder !== null &&
       (resolvedTarget === taskFolder.root || resolvedTarget === taskFolder.projectPath);
     const direct = yield* findWorktreeThreadIds(bindings, worktreePath).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
     );
     if (!removesWholeTaskFolder) return direct;
     const folderMatches = yield* findWorktreeThreadIds(bindings, taskFolder.root).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
     );
     return [...new Set([...direct, ...folderMatches])];
   });

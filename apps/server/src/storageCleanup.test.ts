@@ -4498,3 +4498,32 @@ it.effect("keeps saved usage data when removing a settled checkout", () =>
     }),
   ),
 );
+
+it.effect(
+  "keeps a deleted worktree when a live thread points to a missing subdirectory through a symlinked parent",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+        });
+        const symlinkParent = `${fixture.worktree}-alias`;
+        yield* fixture.fs.symlink(fixture.worktree, symlinkParent);
+        fixture.setDeletedThreads([
+          shell({ branch: "feature", worktreePath: fixture.worktree, deletedAt: at(0) }),
+        ]);
+        fixture.setThreads([
+          shell({
+            id: ThreadId.make("thread-live-missing-subdir"),
+            branch: "feature",
+            worktreePath: `${symlinkParent}/missing/nested`,
+          }),
+        ]);
+        const report = yield* fixture.service.runNow;
+        expect(report.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+);
