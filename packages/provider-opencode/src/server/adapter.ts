@@ -3552,6 +3552,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           },
           abortController: AbortController,
           messageText: string,
+          refreshBeforeSend?: () => Effect.Effect<
+            {
+              readonly text: string;
+              readonly parts: NonNullable<
+                Parameters<typeof client.session.promptAsync>[0]["parts"]
+              >;
+            } | null,
+            ProviderAdapter.ProviderAdapterV2Error
+          >,
         ) {
           const sendIfLive =
             <A>(send: (signal: AbortSignal) => Promise<A>) =>
@@ -3571,11 +3580,23 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             abortController.signal,
             variantCache,
           );
-          const payload = {
+          let effectiveMessageText = messageText;
+          let payload = {
             ...payloadWithoutVariant,
             ...(selectedVariant === undefined ? {} : { variant: selectedVariant }),
           };
-          const match = messageText.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
+          if (refreshBeforeSend !== undefined) {
+            const refreshed = yield* refreshBeforeSend();
+            if (refreshed === null || !turnIsLive(state, turn)) {
+              if (turnIsLive(state, turn)) {
+                yield* finalizeTurn(state, turn, "interrupted");
+              }
+              return;
+            }
+            effectiveMessageText = refreshed.text;
+            payload = { ...payload, parts: refreshed.parts };
+          }
+          const match = effectiveMessageText.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
           const command = match
             ? (yield* OpenCodeRuntime.loadOpenCodeCommands(client, abortController.signal).pipe(
                 Effect.timeout("10 seconds"),
@@ -3588,6 +3609,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               payload,
               sendIfLive((signal) => client.session.promptAsync(payload, { signal })),
             ).pipe(Effect.asVoid);
+          }
+          if (refreshBeforeSend !== undefined) {
+            const refreshed = yield* refreshBeforeSend();
+            if (refreshed === null || !turnIsLive(state, turn)) {
+              if (turnIsLive(state, turn)) {
+                yield* finalizeTurn(state, turn, "interrupted");
+              }
+              return;
+            }
+            payload = { ...payload, parts: refreshed.parts };
           }
           const receipt = Deferred.makeUnsafe<void>();
           commandReceipts.set(payload.messageID, receipt);
@@ -3997,35 +4028,35 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 );
                 return;
               }
-              let submitText = turnInput.message.text;
-              let submitParts = parts;
-              if (turnInput.resolveLatestMessageText !== undefined) {
-                const latestText = yield* turnInput.resolveLatestMessageText();
-                if (latestText === null || !turnIsLive(state, turn)) {
-                  if (turnIsLive(state, turn)) {
-                    yield* finalizeTurn(state, turn, "interrupted");
-                  }
-                  yield* Deferred.succeed(admissionSettled, undefined).pipe(Effect.ignore);
-                  if (turn.admissionAbortController === admissionAbortController) {
-                    turn.admissionAbortController = null;
-                  }
-                  return;
-                }
-                if (latestText !== submitText) {
-                  submitText = latestText;
-                  submitParts = yield* resolvePromptParts({
-                    ...turnInput,
-                    message: { ...turnInput.message, text: latestText },
-                  });
-                  if (!turnIsLive(state, turn)) {
-                    yield* Deferred.succeed(admissionSettled, undefined).pipe(Effect.ignore);
-                    if (turn.admissionAbortController === admissionAbortController) {
-                      turn.admissionAbortController = null;
-                    }
-                    return;
-                  }
-                }
-              }
+              let cachedSubmitText = turnInput.message.text;
+              let cachedSubmitParts = parts;
+              const refreshBeforeSend =
+                turnInput.resolveLatestMessageText === undefined
+                  ? undefined
+                  : () =>
+                      turnInput.resolveLatestMessageText!().pipe(
+                        Effect.flatMap((latestText) => {
+                          if (latestText === null || !turnIsLive(state, turn)) {
+                            return Effect.succeed(null);
+                          }
+                          if (latestText === cachedSubmitText) {
+                            return Effect.succeed({
+                              text: cachedSubmitText,
+                              parts: cachedSubmitParts,
+                            });
+                          }
+                          return resolvePromptParts({
+                            ...turnInput,
+                            message: { ...turnInput.message, text: latestText },
+                          }).pipe(
+                            Effect.map((rebuilt) => {
+                              cachedSubmitText = latestText;
+                              cachedSubmitParts = rebuilt;
+                              return { text: cachedSubmitText, parts: cachedSubmitParts };
+                            }),
+                          );
+                        }),
+                      );
               yield* submitPrompt(
                 state,
                 turn,
@@ -4034,10 +4065,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   messageID: turn.admissionMessageId!,
                   model: parsedModel,
                   ...turnPromptOptions(turn),
-                  parts: submitParts,
+                  parts,
                 },
                 admissionAbortController!,
-                submitText,
+                turnInput.message.text,
+                refreshBeforeSend,
               ).pipe(
                 Effect.tapError((cause) =>
                   admissionAbortController!.signal.aborted

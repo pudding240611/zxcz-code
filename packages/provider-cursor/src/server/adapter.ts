@@ -3022,7 +3022,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 providerThreadId: turnInput.providerThread.id,
               });
             }
-            const { message, prompt, runtimeInstructions } =
+            let { message, prompt, runtimeInstructions } =
               resume === "native"
                 ? {
                     message: "",
@@ -3054,7 +3054,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               ...(yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy)),
               ...mcpServers,
             };
-            let sendMessage = message;
             if (
               resume === undefined &&
               !compacted &&
@@ -3072,13 +3071,15 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   delivered,
                   dropped?.text,
                 );
-                sendMessage = refreshed.message;
+                message = refreshed.message;
+                prompt = refreshed.prompt;
+                runtimeInstructions = refreshed.runtimeInstructions;
               }
             }
             let starting = true;
             const sdkRun = yield* agent.session
               .send({
-                message: sendMessage,
+                message,
                 summarize: compacted,
                 resume: resume === "native",
                 options: {

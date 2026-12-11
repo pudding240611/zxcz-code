@@ -14276,31 +14276,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         excludedRunIds.add(run.id);
       }
     }
-    let recovery = thread.limitRecovery;
-    const latest = latestExecutedRun(runs.filter((run) => !excludedRunIds.has(run.id)));
-    if (latest?.status === "failed") {
-      const { turnItems } = yield* projectionStore
-        .getThreadRecords(thread.id, ["turnItems"], {
-          turnItemTypes: ["error"],
-          turnItemRunIds: [latest.id],
-        })
-        .pipe(mapDispatchError(input.command));
-      const failure = latestRootProviderFailure(latest, turnItems);
-      if (
-        failure?.class === "usage_limit" &&
-        failure.resetAt != null &&
-        Number.isFinite(Date.parse(failure.resetAt)) &&
-        (recovery?.runId !== latest.id || recovery.resetAt !== failure.resetAt)
-      ) {
-        recovery = {
-          runId: latest.id,
-          resetAt: failure.resetAt,
-          autoResume: false,
-          snooze: false,
-        };
+    const existingRecoveryExcluded =
+      thread.limitRecovery != null && excludedRunIds.has(thread.limitRecovery.runId);
+    let recovery = existingRecoveryExcluded ? undefined : thread.limitRecovery;
+    if (!existingRecoveryExcluded) {
+      const latest = latestExecutedRun(runs.filter((run) => !excludedRunIds.has(run.id)));
+      if (latest?.status === "failed") {
+        const { turnItems } = yield* projectionStore
+          .getThreadRecords(thread.id, ["turnItems"], {
+            turnItemTypes: ["error"],
+            turnItemRunIds: [latest.id],
+          })
+          .pipe(mapDispatchError(input.command));
+        const failure = latestRootProviderFailure(latest, turnItems);
+        if (
+          failure?.class === "usage_limit" &&
+          failure.resetAt != null &&
+          Number.isFinite(Date.parse(failure.resetAt)) &&
+          (recovery?.runId !== latest.id || recovery.resetAt !== failure.resetAt)
+        ) {
+          recovery = {
+            runId: latest.id,
+            resetAt: failure.resetAt,
+            autoResume: false,
+            snooze: false,
+          };
+        }
       }
     }
-    if (recovery && !recovery.cancelled && !excludedRunIds.has(recovery.runId)) {
+    if (recovery && !recovery.cancelled) {
       thread = {
         ...thread,
         limitRecovery: {

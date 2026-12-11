@@ -2424,13 +2424,9 @@ export const layer: Layer.Layer<
       }
       let turnUserText = userText;
       let lastDelegatedMessageText = providerMessage.text;
-      const refreshDelegatedCompletionUserText = Effect.gen(function* () {
-        if (providerMessage.delegatedCompletion === undefined) {
-          return turnUserText;
-        }
-        const currentMessage = yield* projectionStore
-          .getRunMessage(projection.thread.id, run.id)
-          .pipe(Effect.orElseSucceed(() => undefined));
+      const applyDelegatedCompletionMessage = (
+        currentMessage: typeof providerMessage | undefined,
+      ) => {
         if (currentMessage === undefined || currentMessage.text === lastDelegatedMessageText) {
           return turnUserText;
         }
@@ -2447,35 +2443,65 @@ export const layer: Layer.Layer<
             ? refreshedMessageText
             : `${refreshedMessageText}\n\n${outputInstructions(run.outputSchema)}`;
         return turnUserText;
+      };
+      const refreshDelegatedCompletionUserText = Effect.gen(function* () {
+        if (providerMessage.delegatedCompletion === undefined) {
+          return turnUserText;
+        }
+        const currentMessage = yield* projectionStore
+          .getRunMessage(projection.thread.id, run.id)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        return applyDelegatedCompletionMessage(currentMessage);
       });
       yield* refreshDelegatedCompletionUserText;
       const resolveActiveDelegatedCompletionUserText = Effect.gen(function* () {
-        if (!(yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))) {
-          return null;
-        }
-        if (
-          yield* runControls
-            .hasUnpairedRunInterruptRequest()
-            .pipe(Effect.orElseSucceed(() => false))
-        ) {
-          return null;
-        }
-        const delegated = providerMessage.delegatedCompletion;
-        if (delegated !== undefined) {
-          const parentRun = yield* projectionStore
-            .getRun(projection.thread.id, delegated.parentRunId)
-            .pipe(Effect.orElseSucceed(() => undefined));
-          const cohort = parentRun?.delegatedCompletion;
+        for (let readAttempt = 0; readAttempt < 3; readAttempt += 1) {
+          const currentMessage =
+            providerMessage.delegatedCompletion === undefined
+              ? undefined
+              : yield* projectionStore
+                  .getRunMessage(projection.thread.id, run.id)
+                  .pipe(Effect.orElseSucceed(() => undefined));
           if (
-            cohort !== undefined &&
-            (cohort.delivery == null ||
-              cohort.delivery.messageId !== providerMessage.id ||
-              cohort.delivery.taskIds.length === 0)
+            !(yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))
           ) {
             return null;
           }
+          if (
+            yield* runControls
+              .hasUnpairedRunInterruptRequest()
+              .pipe(Effect.orElseSucceed(() => false))
+          ) {
+            return null;
+          }
+          const delegated = providerMessage.delegatedCompletion;
+          if (delegated !== undefined) {
+            const parentRun = yield* projectionStore
+              .getRun(projection.thread.id, delegated.parentRunId)
+              .pipe(Effect.orElseSucceed(() => undefined));
+            const cohort = parentRun?.delegatedCompletion;
+            if (
+              cohort !== undefined &&
+              (cohort.delivery == null ||
+                cohort.delivery.messageId !== providerMessage.id ||
+                cohort.delivery.taskIds.length === 0)
+            ) {
+              return null;
+            }
+            const expectedTaskIds = cohort?.delivery?.taskIds;
+            const messageTaskIds = currentMessage?.delegatedCompletion?.taskIds;
+            if (
+              expectedTaskIds !== undefined &&
+              messageTaskIds !== undefined &&
+              (expectedTaskIds.length !== messageTaskIds.length ||
+                expectedTaskIds.some((taskId, index) => messageTaskIds[index] !== taskId))
+            ) {
+              continue;
+            }
+          }
+          return applyDelegatedCompletionMessage(currentMessage);
         }
-        return yield* refreshDelegatedCompletionUserText;
+        return null;
       });
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
