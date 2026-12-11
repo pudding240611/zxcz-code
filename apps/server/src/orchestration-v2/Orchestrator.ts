@@ -12064,7 +12064,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
       readonly threadId: ThreadId;
       readonly now: DateTime.Utc;
+      readonly excludedRunIds?: ReadonlySet<RunId>;
     }) {
+      const stopScope = yield* DelegatedStopScope;
       const { turnItems } = yield* projectionStore
         .getThreadRecords(input.threadId, ["turnItems"], {
           turnItemTypes: ["link_request"],
@@ -12074,6 +12076,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .pipe(mapDispatchError(input.command));
       for (const item of turnItems) {
         if (item.type !== "link_request" || item.linkStatus !== "pending") continue;
+        if (item.runId !== null && input.excludedRunIds?.has(item.runId) === true) continue;
+        if (
+          stopScope?.stopCommittedAt !== undefined &&
+          item.startedAt !== null &&
+          DateTime.isGreaterThan(item.startedAt, stopScope.stopCommittedAt)
+        ) {
+          continue;
+        }
         yield* emit(
           input.events,
           input.command,
@@ -14160,11 +14170,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
             )).messages;
     const stopScope = yield* DelegatedStopScope;
+    const excludedRunIds = new Set<RunId>();
+    for (const run of runs) {
+      if (isRunExcludedByStopScope(run, stopScope)) excludedRunIds.add(run.id);
+    }
     const bufferedMessageIds = new Set(
       queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
     );
     for (const run of runs) {
-      if (isRunExcludedByStopScope(run, stopScope)) continue;
+      if (excludedRunIds.has(run.id)) continue;
       // A resumed queue can have a lower ordinal than a pending continuation source.
       // Stop must reach those sources even when interrupting the resumed run succeeds.
       if (
@@ -14226,11 +14240,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: stoppedThread,
       });
     }
-    const cohortRunIds = new Set(input.cohortRunIds);
+    const cohortRunIds = new Set(
+      [...input.cohortRunIds].filter((runId) => !excludedRunIds.has(runId)),
+    );
     for (const run of runs) {
+      if (excludedRunIds.has(run.id)) continue;
       if (run.delegatedCompletion?.delivery != null) cohortRunIds.add(run.id);
     }
     for (const task of subagents) {
+      if (task.runId !== null && excludedRunIds.has(task.runId)) continue;
+      if (
+        stopScope?.stopCommittedAt !== undefined &&
+        task.startedAt !== null &&
+        DateTime.isGreaterThan(task.startedAt, stopScope.stopCommittedAt)
+      ) {
+        continue;
+      }
       const delivery = task.completionDelivery?.state;
       if (
         task.origin === "app_owned" &&
@@ -14253,7 +14278,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now: input.now,
       });
     }
-    yield* closePendingLinkRequests({ ...input, threadId: thread.id });
+    yield* closePendingLinkRequests({ ...input, threadId: thread.id, excludedRunIds });
   });
 
   const dispatchInterruptUnresponsive = Effect.fn("Orchestrator.dispatchInterruptUnresponsive")(
@@ -15210,7 +15235,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ) {
     const projection = yield* projectionStore
       .getThreadRecords(command.threadId, ["runs", "providerThreads", "turnItems", "subagents"], {
-        turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+        turnItemTypes: ["command_execution", "dynamic_tool", "subagent", "link_request"],
         turnItemStatuses: ["pending", "running", "waiting"],
       })
       .pipe(
@@ -15281,9 +15306,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !(latestRun?.status === "failed" && latestRun.restartContinuationOfRunId !== undefined) &&
       !eligibleSubagents.some(
         (subagent) =>
-          subagent.origin === "provider_native" &&
-          subagent.runId !== null &&
-          isOrchestrationV2WorkActive(subagent.status),
+          (subagent.origin === "provider_native" &&
+            subagent.runId !== null &&
+            isOrchestrationV2WorkActive(subagent.status)) ||
+          (subagent.origin === "app_owned" &&
+            (isOrchestrationV2WorkActive(subagent.status) ||
+              (subagent.runId !== null &&
+                subagent.completionDelivery?.state !== "acknowledged" &&
+                subagent.completionDelivery?.state !== "delivered" &&
+                subagent.completionDelivery?.state !== "disposed"))),
+      ) &&
+      !eligibleTurnItems.some(
+        (item) => item.type === "link_request" && item.linkStatus === "pending",
       ) &&
       (projection.thread.pullRequests ?? []).every((link) => link.watch === undefined) &&
       (projection.thread.threadWatches ?? []).length === 0 &&
