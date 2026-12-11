@@ -2423,24 +2423,32 @@ export const layer: Layer.Layer<
         return;
       }
       let turnUserText = userText;
-      if (providerMessage.delegatedCompletion !== undefined) {
+      let lastDelegatedMessageText = providerMessage.text;
+      const refreshDelegatedCompletionUserText = Effect.gen(function* () {
+        if (providerMessage.delegatedCompletion === undefined) {
+          return turnUserText;
+        }
         const currentMessage = yield* projectionStore
           .getRunMessage(projection.thread.id, run.id)
           .pipe(Effect.orElseSucceed(() => undefined));
-        if (currentMessage !== undefined && currentMessage.text !== providerMessage.text) {
-          const refreshedMessageText = withMessageSenderNote(
-            currentMessage,
-            projectComposerContextForProvider({
-              text: currentMessage.text,
-              records: currentMessage.context?.records ?? [],
-            }),
-          );
-          turnUserText =
-            run.outputSchema === undefined || goalCommand || isProviderCommand(currentMessage)
-              ? refreshedMessageText
-              : `${refreshedMessageText}\n\n${outputInstructions(run.outputSchema)}`;
+        if (currentMessage === undefined || currentMessage.text === lastDelegatedMessageText) {
+          return turnUserText;
         }
-      }
+        lastDelegatedMessageText = currentMessage.text;
+        const refreshedMessageText = withMessageSenderNote(
+          currentMessage,
+          projectComposerContextForProvider({
+            text: currentMessage.text,
+            records: currentMessage.context?.records ?? [],
+          }),
+        );
+        turnUserText =
+          run.outputSchema === undefined || goalCommand || isProviderCommand(currentMessage)
+            ? refreshedMessageText
+            : `${refreshedMessageText}\n\n${outputInstructions(run.outputSchema)}`;
+        return turnUserText;
+      });
+      yield* refreshDelegatedCompletionUserText;
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
         (subagent) =>
@@ -2563,7 +2571,7 @@ export const layer: Layer.Layer<
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
             turnInput.resume && prompted && turnUserText === "" ? RESUME_PROMPT : turnUserText;
-          const baseText = slashCommand ? turnUserText : withInlineContext(context, requestText);
+          let baseText = slashCommand ? turnUserText : withInlineContext(context, requestText);
           let text = baseText;
           if (recallEligible && !compact && !turnInput.resume && requestText.trim() !== "") {
             const promptDelimiterCost = Buffer.byteLength(withInlineContext(" ", "")) - 1;
@@ -2622,6 +2630,19 @@ export const layer: Layer.Layer<
             });
           }
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          if (providerMessage.delegatedCompletion !== undefined) {
+            const latestTurnUserText = yield* refreshDelegatedCompletionUserText;
+            if (latestTurnUserText !== requestText) {
+              const latestRequestText =
+                turnInput.resume && prompted && latestTurnUserText === ""
+                  ? RESUME_PROMPT
+                  : latestTurnUserText;
+              baseText = slashCommand
+                ? latestTurnUserText
+                : withInlineContext(context, latestRequestText);
+              text = baseText;
+            }
+          }
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -2724,7 +2745,23 @@ export const layer: Layer.Layer<
       const deliverySession =
         carriesPendingContext || privateThread
           ? makeDeliverySession(session, startWithHandoffs)
-          : session;
+          : providerMessage.delegatedCompletion !== undefined
+            ? {
+                ...session,
+                startTurn: (turnInput: Parameters<typeof session.startTurn>[0]) =>
+                  refreshDelegatedCompletionUserText.pipe(
+                    Effect.flatMap((latestText) =>
+                      session.startTurn({
+                        ...turnInput,
+                        message: {
+                          ...turnInput.message,
+                          text: latestText,
+                        },
+                      }),
+                    ),
+                  ),
+              }
+            : session;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
