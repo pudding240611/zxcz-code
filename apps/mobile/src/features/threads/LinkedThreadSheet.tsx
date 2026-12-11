@@ -421,7 +421,10 @@ function LinkedThreadComposer(props: {
             </View>
           ) : null}
         </View>
-      ) : !props.interactive && props.restriction ? (
+      ) : null}
+      {!props.interactive &&
+      props.restriction &&
+      (!props.controlError || props.restriction.retryable) ? (
         <View
           accessibilityLiveRegion="polite"
           className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3"

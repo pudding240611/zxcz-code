@@ -576,11 +576,11 @@ const controlRoute = HttpRouter.add(
           Effect.map(({ runs, attempts }) => {
             const activeRun = runs.find(
               (run) =>
-                run.status === "preparing" ||
-                run.status === "queued" ||
-                run.status === "starting" ||
-                run.status === "running" ||
-                run.status === "waiting",
+                (run.status === "starting" ||
+                  run.status === "running" ||
+                  run.status === "waiting") &&
+                run.activeAttemptId !== undefined &&
+                run.activeAttemptId !== null,
             );
             if (activeRun === undefined) return undefined;
             // Match Orchestrator.turnStartedModes fallback when startedModes is not yet recorded.

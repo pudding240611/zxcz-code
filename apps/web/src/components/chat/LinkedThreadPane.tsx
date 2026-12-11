@@ -256,7 +256,12 @@ function LinkedThreadComposer(props: {
         </Button>
       ),
     });
-  } else if (!props.interactive && props.restriction) {
+  }
+  if (
+    !props.interactive &&
+    props.restriction &&
+    (!props.controlError || props.restriction.retryable)
+  ) {
     banners.push({
       id: "control-restriction",
       variant: props.restriction.retryable ? "warning" : "info",
