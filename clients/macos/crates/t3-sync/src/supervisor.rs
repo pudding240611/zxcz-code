@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken, DpopSigner, P256DpopSigner};
 use t3_proto::{ConnectConfig, DEFAULT_RPC_TIMEOUT, ProtoError, RpcConnection, RpcStream};
 use t3_wire::methods;
@@ -96,8 +96,14 @@ pub enum SupervisorEvent {
     TelemetryUpdated(HostResourceTelemetryView),
 }
 
+type ThreadSlot = Arc<RwLock<Option<ThreadStore>>>;
+type ThreadSlots = [ThreadSlot; 2];
+const PRIMARY: usize = 0;
+const SECONDARY: usize = 1;
+
 enum ControlMsg {
     SelectThread {
+        slot: usize,
         visit: ThreadVisit,
         target: Option<(String, Option<CachedThreadSeed>)>,
     },
@@ -114,11 +120,11 @@ enum ControlMsg {
 #[derive(Clone)]
 pub struct SupervisorHandle {
     tx: mpsc::Sender<ControlMsg>,
-    visits: Arc<Mutex<u64>>,
+    visits: [Arc<Mutex<u64>>; 2],
     shutdown_tx: watch::Sender<bool>,
     state: Arc<RwLock<ConnectionState>>,
     shell: Arc<RwLock<ShellStore>>,
-    active_thread: Arc<RwLock<Option<ThreadStore>>>,
+    threads: ThreadSlots,
 }
 
 impl SupervisorHandle {
@@ -131,22 +137,34 @@ impl SupervisorHandle {
     }
 
     pub async fn active_thread_view(&self) -> Option<ThreadDetailViewModel> {
-        self.active_thread.read().await.as_ref()
+        self.threads[PRIMARY].read().await.as_ref()
             .filter(|store| store.visit.as_ref().is_some_and(ThreadVisit::is_current))
             .map(ThreadStore::view_model)
     }
 
     pub async fn diff_turn_count_for(&self, thread_id: &str) -> Option<u64> {
-        self.active_thread
-            .read()
-            .await
-            .as_ref()
-            .filter(|store| store.visit.as_ref().is_some_and(ThreadVisit::is_current))?
-            .diff_turn_count_for(thread_id)
+        for slot in &self.threads {
+            let guard = slot.read().await;
+            if let Some(count) = guard.as_ref()
+                .filter(|store| store.visit.as_ref().is_some_and(ThreadVisit::is_current))
+                .and_then(|store| store.diff_turn_count_for(thread_id))
+            {
+                return Some(count);
+            }
+        }
+        None
     }
 
     pub fn reserve_thread_visit(&self) -> ThreadVisit {
-        ThreadVisit::reserve(&self.visits)
+        ThreadVisit::reserve(&self.visits[PRIMARY])
+    }
+
+    pub fn reserve_secondary_visit(&self) -> ThreadVisit {
+        ThreadVisit::reserve(&self.visits[SECONDARY])
+    }
+
+    pub fn reserve_secondary_close(&self, expected: u64) -> Option<ThreadVisit> {
+        ThreadVisit::reserve_checked(&self.visits[SECONDARY], Some(expected))
     }
 
     pub async fn select_thread(
@@ -154,11 +172,10 @@ impl SupervisorHandle {
         visit: ThreadVisit,
         target: Option<(String, Option<CachedThreadSeed>)>,
     ) -> Result<(), SyncError> {
-        if !visit.belongs_to(&self.visits) {
-            return Err(SyncError::NotConnected);
-        }
+        let slot = self.visits.iter().position(|clock| visit.belongs_to(clock))
+            .ok_or(SyncError::NotConnected)?;
         if visit.is_current() {
-            self.tx.send(ControlMsg::SelectThread { visit, target }).await
+            self.tx.send(ControlMsg::SelectThread { slot, visit, target }).await
                 .map_err(|_| SyncError::Shutdown)?;
         }
         Ok(())
@@ -233,7 +250,7 @@ pub fn spawn_supervisor(
 
     let state = Arc::new(RwLock::new(ConnectionState::Disconnected));
     let shell = Arc::new(RwLock::new(initial_shell));
-    let active_thread = Arc::new(RwLock::new(None));
+    let threads: ThreadSlots = std::array::from_fn(|_| Arc::new(RwLock::new(None)));
 
     let handle = SupervisorHandle {
         tx: ctrl_tx,
@@ -241,7 +258,7 @@ pub fn spawn_supervisor(
         shutdown_tx,
         state: Arc::clone(&state),
         shell: Arc::clone(&shell),
-        active_thread: Arc::clone(&active_thread),
+        threads: threads.clone(),
     };
 
     tokio::spawn(run_supervisor(
@@ -251,7 +268,7 @@ pub fn spawn_supervisor(
         ev_tx,
         state,
         shell,
-        active_thread,
+        threads,
     ));
 
     (handle, ev_rx)
@@ -387,7 +404,7 @@ async fn run_supervisor(
     ev_tx: mpsc::Sender<SupervisorEvent>,
     state: Arc<RwLock<ConnectionState>>,
     shell: Arc<RwLock<ShellStore>>,
-    active_thread: Arc<RwLock<Option<ThreadStore>>>,
+    threads: ThreadSlots,
 ) {
     // Emit initial cached shell view immediately for instant cold-start rendering.
     {
@@ -490,7 +507,7 @@ async fn run_supervisor(
                     &mut shutdown_rx,
                     &ev_tx,
                     &shell,
-                    &active_thread,
+                    &threads,
                 )
                 .await;
 
@@ -498,8 +515,13 @@ async fn run_supervisor(
                 telemetry_task.abort();
                 {
                     shell.write().await.mark_disconnected();
-                    if let Some(t) = active_thread.write().await.as_mut() {
-                        t.mark_disconnected();
+                    // Publish the stale detail views before any later Live handshake.
+                    // Reopening a socket does not make a previous approval current.
+                    for slot in &threads {
+                        if let Some(t) = slot.write().await.as_mut() {
+                            t.mark_disconnected();
+                        }
+                        publish_thread_view(slot, &ev_tx, false).await;
                     }
                 }
 
@@ -526,7 +548,7 @@ async fn run_supervisor(
             Err(SyncError::Auth(AuthError::CfAccessBlocked { status }))
             | Err(SyncError::Proto(ProtoError::CfAccessBlocked { status })) => {
                 set_conn_state(&state, &ev_tx, ConnectionState::CfAccessBlocked { status }).await;
-                if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &mut shutdown_rx, &active_thread, &ev_tx).await {
+                if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &mut shutdown_rx, &threads, &ev_tx).await {
                     break 'outer;
                 }
             }
@@ -537,7 +559,7 @@ async fn run_supervisor(
                     ConnectionState::AuthRequired { reason: detail },
                 )
                 .await;
-                if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &mut shutdown_rx, &active_thread, &ev_tx).await {
+                if wait_for_manual_retry_or_shutdown(&mut ctrl_rx, &mut shutdown_rx, &threads, &ev_tx).await {
                     break 'outer;
                 }
             }
@@ -568,8 +590,8 @@ async fn run_supervisor(
                                     break 'outer;
                                 }
                                 Some(ControlMsg::ReconnectNow) => break,
-                                Some(ControlMsg::SelectThread { visit, target }) => {
-                                    apply_selection(&active_thread, &ev_tx, &visit, target, || ()).await;
+                                Some(ControlMsg::SelectThread { slot, visit, target }) => {
+                                    apply_selection(&threads[slot], &ev_tx, &visit, target, || ()).await;
                                 }
                                 Some(ControlMsg::CallRpc { reply, .. }) => {
                                     let _ = reply.send(Err(SyncError::NotConnected));
@@ -586,15 +608,15 @@ async fn run_supervisor(
 async fn wait_for_manual_retry_or_shutdown(
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
-    active_thread: &Arc<RwLock<Option<ThreadStore>>>,
+    threads: &ThreadSlots,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
 ) -> bool {
     while let Some(msg) = next_control(ctrl_rx, shutdown_rx).await {
         match msg {
             ControlMsg::Shutdown => return true,
             ControlMsg::ReconnectNow => return false,
-            ControlMsg::SelectThread { visit, target } => {
-                apply_selection(active_thread, ev_tx, &visit, target, || ()).await;
+            ControlMsg::SelectThread { slot, visit, target } => {
+                apply_selection(&threads[slot], ev_tx, &visit, target, || ()).await;
             }
             ControlMsg::CallRpc { reply, .. } => {
                 let _ = reply.send(Err(SyncError::NotConnected));
@@ -666,11 +688,28 @@ async fn subscribe_shell_stream(
     Ok(stream)
 }
 
+async fn publish_thread_view(slot: &ThreadSlot, ev_tx: &mpsc::Sender<SupervisorEvent>, persist: bool) {
+    let payload = {
+        let guard = slot.read().await;
+        guard.as_ref()
+            .filter(|t| t.visit.as_ref().is_some_and(ThreadVisit::is_current))
+            .map(|t| SupervisorEvent::ThreadUpdated {
+                thread_id: t.thread_id().to_string(),
+                view: t.view_model(),
+                persist: if persist { build_cached_seed(t) } else { None },
+            })
+    };
+    if let Some(payload) = payload {
+        let _ = ev_tx.send(payload).await;
+    }
+}
+
 async fn subscribe_thread_stream(
     conn: &RpcConnection,
     active_thread: &Arc<RwLock<Option<ThreadStore>>>,
     force_full: bool,
     current: &mut Option<RpcStream>,
+    ev_tx: &mpsc::Sender<SupervisorEvent>,
 ) -> Result<(), SyncError> {
     let (thread_id, after_sequence, visit) = {
         let mut guard = active_thread.write().await;
@@ -688,6 +727,10 @@ async fn subscribe_thread_stream(
         };
         (store.thread_id().to_string(), after_sequence, visit)
     };
+    publish_thread_view(active_thread, ev_tx, false).await;
+    if !visit.is_current() {
+        return Ok(());
+    }
     let stream = conn
         .subscribe_raw(
             methods::SUBSCRIBE_THREAD,
@@ -706,30 +749,134 @@ async fn subscribe_thread_stream(
     Ok(())
 }
 
+struct ThreadSubscription<'a> {
+    slot: &'a ThreadSlot,
+    stream: Option<RpcStream>,
+    dirty: bool,
+    needs_persist: bool,
+    persist_now: bool,
+}
+
+impl<'a> ThreadSubscription<'a> {
+    fn new(slot: &'a ThreadSlot) -> Self {
+        Self { slot, stream: None, dirty: false, needs_persist: false, persist_now: false }
+    }
+
+    async fn flush(&self, ev_tx: &mpsc::Sender<SupervisorEvent>, persist: bool) {
+        publish_thread_view(self.slot, ev_tx, persist).await;
+    }
+
+    async fn interrupt(&mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            stream.interrupt().await;
+        }
+    }
+
+    async fn subscribe(&mut self, conn: &RpcConnection, ev_tx: &mpsc::Sender<SupervisorEvent>, force_full: bool) {
+        if let Err(err) = subscribe_thread_stream(conn, self.slot, force_full, &mut self.stream, ev_tx).await {
+            self.mark_error(err.to_string()).await;
+        }
+    }
+
+    async fn mark_error(&mut self, reason: String) {
+        if let Some(t) = self.slot.write().await.as_mut() {
+            t.mark_error(reason);
+            self.dirty = true;
+        }
+    }
+
+    async fn select(
+        &mut self,
+        conn: &RpcConnection,
+        ev_tx: &mpsc::Sender<SupervisorEvent>,
+        visit: &ThreadVisit,
+        target: Option<(String, Option<CachedThreadSeed>)>,
+    ) {
+        let stream = &mut self.stream;
+        let Some(previous) = apply_selection(self.slot, ev_tx, visit, target, || stream.take()).await else {
+            return;
+        };
+        self.dirty = false;
+        self.needs_persist = false;
+        self.persist_now = false;
+        if let Some(mut old) = previous {
+            old.interrupt().await;
+        }
+        self.subscribe(conn, ev_tx, false).await;
+    }
+
+    async fn next(&mut self) -> Option<Result<Box<RawValue>, ProtoError>> {
+        match self.stream.as_mut() {
+            Some(stream) => stream.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn apply(&mut self, conn: &RpcConnection, ev_tx: &mpsc::Sender<SupervisorEvent>, next: Option<Result<Box<RawValue>, ProtoError>>) {
+        match next {
+            Some(Ok(raw)) => {
+                match ThreadStreamItem::from_raw(raw) {
+                    Ok(item) => {
+                        let result = {
+                            let mut guard = self.slot.write().await;
+                            guard.as_mut()
+                                .filter(|t| t.visit.as_ref().is_some_and(ThreadVisit::is_current))
+                                .map(|t| t.apply_stream_item(item))
+                        };
+                        match result {
+                            Some(Ok(outcome)) if outcome.changed || outcome.became_live => {
+                                self.dirty = true;
+                                self.needs_persist = true;
+                                self.persist_now |= outcome.became_live;
+                            }
+                            Some(Err(err)) => {
+                                tracing::warn!(error = %err, "thread item decode error; reloading full snapshot");
+                                self.interrupt().await;
+                                self.subscribe(conn, ev_tx, true).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "thread stream envelope decode error; reloading");
+                        self.interrupt().await;
+                        self.subscribe(conn, ev_tx, true).await;
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                self.stream = None;
+                self.mark_error(err.to_string()).await;
+            }
+            None => {
+                self.stream = None;
+                self.mark_error("Conversation stream closed.".into()).await;
+            }
+        }
+    }
+}
+
 async fn run_connected_session(
     conn: &RpcConnection,
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
     shell: &Arc<RwLock<ShellStore>>,
-    active_thread: &Arc<RwLock<Option<ThreadStore>>>,
+    threads: &ThreadSlots,
 ) -> SessionEnd {
     let mut shell_stream = match subscribe_shell_stream(conn, shell, false).await {
         Ok(s) => s,
         Err(err) => return SessionEnd::Reconnect(format!("subscribeShell failed: {err}")),
     };
 
-    let mut thread_stream = None;
-    if let Err(err) = subscribe_thread_stream(conn, active_thread, false, &mut thread_stream).await {
-        tracing::warn!(error = %err, "initial subscribeThread failed");
-    }
+    let mut primary = ThreadSubscription::new(&threads[PRIMARY]);
+    let mut secondary = ThreadSubscription::new(&threads[SECONDARY]);
+    primary.subscribe(conn, ev_tx, false).await;
+    secondary.subscribe(conn, ev_tx, false).await;
 
     let mut shell_dirty = false;
     let mut shell_needs_persist = false;
     let mut shell_persist_now = false;
-    let mut thread_dirty = false;
-    let mut thread_needs_persist = false;
-    let mut thread_persist_now = false;
     let mut coalesce_tick = tokio::time::interval(COALESCE_INTERVAL);
     coalesce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut persist_tick = tokio::time::interval(CACHE_PERSIST_INTERVAL);
@@ -737,7 +884,7 @@ async fn run_connected_session(
 
     loop {
         tokio::select! {
-            _ = persist_tick.tick(), if shell_needs_persist || thread_needs_persist => {
+            _ = persist_tick.tick(), if shell_needs_persist || primary.needs_persist || secondary.needs_persist => {
                 if shell_needs_persist {
                     shell_needs_persist = false;
                     let (view, snap) = {
@@ -746,27 +893,15 @@ async fn run_connected_session(
                     };
                     let _ = ev_tx.send(SupervisorEvent::ShellUpdated { view, snapshot: snap }).await;
                 }
-                if thread_needs_persist {
-                    thread_needs_persist = false;
-                    let payload = {
-                        let guard = active_thread.read().await;
-                        guard.as_ref().map(|t| (
-                            t.thread_id().to_string(),
-                            t.view_model(),
-                            build_cached_seed(t),
-                        ))
-                    };
-                    if let Some((thread_id, view, persist)) = payload {
-                        let _ = ev_tx.send(SupervisorEvent::ThreadUpdated {
-                            thread_id,
-                            view,
-                            persist,
-                        }).await;
+                for thread in [&mut primary, &mut secondary] {
+                    if thread.needs_persist {
+                        thread.needs_persist = false;
+                        thread.flush(ev_tx, true).await;
                     }
                 }
             }
 
-            _ = coalesce_tick.tick(), if shell_dirty || thread_dirty => {
+            _ = coalesce_tick.tick(), if shell_dirty || primary.dirty || secondary.dirty => {
                 if shell_dirty {
                     shell_dirty = false;
                     let include_snap = shell_persist_now;
@@ -783,27 +918,14 @@ async fn run_connected_session(
                     };
                     let _ = ev_tx.send(SupervisorEvent::ShellUpdated { view, snapshot: snap }).await;
                 }
-                if thread_dirty {
-                    thread_dirty = false;
-                    let include_snap = thread_persist_now;
-                    thread_persist_now = false;
-                    if include_snap {
-                        thread_needs_persist = false;
-                    }
-                    let payload = {
-                        let guard = active_thread.read().await;
-                        guard.as_ref().map(|t| (
-                            t.thread_id().to_string(),
-                            t.view_model(),
-                            if include_snap { build_cached_seed(t) } else { None },
-                        ))
-                    };
-                    if let Some((thread_id, view, persist)) = payload {
-                        let _ = ev_tx.send(SupervisorEvent::ThreadUpdated {
-                            thread_id,
-                            view,
-                            persist,
-                        }).await;
+                for thread in [&mut primary, &mut secondary] {
+                    if thread.dirty {
+                        thread.dirty = false;
+                        let include_snap = std::mem::take(&mut thread.persist_now);
+                        if include_snap {
+                            thread.needs_persist = false;
+                        }
+                        thread.flush(ev_tx, include_snap).await;
                     }
                 }
             }
@@ -839,69 +961,13 @@ async fn run_connected_session(
                             }
                         }
                     }
-                    Some(Err(err)) => {
-                        return SessionEnd::Reconnect(format!("shell stream error: {err}"));
-                    }
-                    None => {
-                        return SessionEnd::Reconnect("shell stream ended".to_string());
-                    }
+                    Some(Err(err)) => return SessionEnd::Reconnect(format!("shell stream error: {err}")),
+                    None => return SessionEnd::Reconnect("shell stream ended".to_string()),
                 }
             }
 
-            maybe_thread = async {
-                match thread_stream.as_mut() {
-                    Some(s) => s.next().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match maybe_thread {
-                    Some(Ok(raw)) => {
-                        match ThreadStreamItem::from_raw(raw) {
-                            Ok(item) => {
-                                let res = {
-                                    let mut guard = active_thread.write().await;
-                                    guard.as_mut().map(|t| t.apply_stream_item(item))
-                                };
-                                match res {
-                                    Some(Ok(outcome)) if outcome.changed || outcome.became_live => {
-                                        thread_dirty = true;
-                                        thread_needs_persist = true;
-                                        if outcome.became_live {
-                                            thread_persist_now = true;
-                                        }
-                                    }
-                                    Some(Err(err)) => {
-                                        tracing::warn!(error = %err, "thread item decode error; reloading full snapshot");
-                                        if let Some(mut old) = thread_stream.take() {
-                                            old.interrupt().await;
-                                        }
-                                        let _ = subscribe_thread_stream(conn, active_thread, true, &mut thread_stream).await;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "thread stream envelope decode error; reloading");
-                                if let Some(mut old) = thread_stream.take() {
-                                    old.interrupt().await;
-                                }
-                                let _ = subscribe_thread_stream(conn, active_thread, true, &mut thread_stream).await;
-                            }
-                        }
-                    }
-                    Some(Err(err)) => {
-                        tracing::warn!(error = %err, "thread stream errored");
-                        thread_stream = None;
-                        if let Some(t) = active_thread.write().await.as_mut() {
-                            t.mark_error(err.to_string());
-                            thread_dirty = true;
-                        }
-                    }
-                    None => {
-                        thread_stream = None;
-                    }
-                }
-            }
+            item = primary.next() => primary.apply(conn, ev_tx, item).await,
+            item = secondary.next() => secondary.apply(conn, ev_tx, item).await,
 
             ctrl = next_control(ctrl_rx, shutdown_rx) => {
                 match ctrl {
@@ -913,21 +979,9 @@ async fn run_connected_session(
                             };
                             let _ = ev_tx.send(SupervisorEvent::ShellUpdated { view, snapshot: snap }).await;
                         }
-                        if thread_needs_persist {
-                            let payload = {
-                                let guard = active_thread.read().await;
-                                guard.as_ref().map(|t| (
-                                    t.thread_id().to_string(),
-                                    t.view_model(),
-                                    build_cached_seed(t),
-                                ))
-                            };
-                            if let Some((thread_id, view, persist)) = payload {
-                                let _ = ev_tx.send(SupervisorEvent::ThreadUpdated {
-                                    thread_id,
-                                    view,
-                                    persist,
-                                }).await;
+                        for thread in [&primary, &secondary] {
+                            if thread.needs_persist {
+                                thread.flush(ev_tx, true).await;
                             }
                         }
                         // Dropping the streams interrupts without waiting for space in the old socket.
@@ -935,22 +989,13 @@ async fn run_connected_session(
                     }
                     Some(ControlMsg::ReconnectNow) => {
                         shell_stream.interrupt().await;
-                        if let Some(mut ts) = thread_stream.take() {
-                            ts.interrupt().await;
-                        }
+                        primary.interrupt().await;
+                        secondary.interrupt().await;
                         return SessionEnd::Reconnect("manual reconnect".to_string());
                     }
-                    Some(ControlMsg::SelectThread { visit, target }) => {
-                        let Some(previous) = apply_selection(active_thread, ev_tx, &visit, target, || thread_stream.take()).await else {
-                            continue;
-                        };
-                        thread_dirty = false;
-                        thread_needs_persist = false;
-                        thread_persist_now = false;
-                        if let Some(mut old) = previous { old.interrupt().await; }
-                        if let Err(err) = subscribe_thread_stream(conn, active_thread, false, &mut thread_stream).await {
-                            tracing::warn!(error = %err, "subscribeThread failed");
-                        }
+                    Some(ControlMsg::SelectThread { slot, visit, target }) => {
+                        let thread = if slot == PRIMARY { &mut primary } else { &mut secondary };
+                        thread.select(conn, ev_tx, &visit, target).await;
                     }
                     Some(ControlMsg::CallRpc { deadline, method, payload, reply }) => {
                         complete_rpc(shutdown_rx, reply, async {
@@ -1001,7 +1046,7 @@ mod shutdown_tests {
             tx, visits: Default::default(), shutdown_tx,
             state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
             shell: Arc::new(RwLock::new(ShellStore::new())),
-            active_thread: Default::default(),
+            threads: Default::default(),
         };
         let (events, mut views) = mpsc::channel(4);
         let first = handle.reserve_thread_visit();
@@ -1012,9 +1057,9 @@ mod shutdown_tests {
 
         let second = handle.reserve_thread_visit();
         handle.select_thread(second.clone(), Some(("B".into(), None))).await.unwrap();
-        let Some(ControlMsg::SelectThread { visit, target }) = queue.recv().await else { panic!() };
+        let Some(ControlMsg::SelectThread { visit, target, .. }) = queue.recv().await else { panic!() };
         let mut subscribed = None;
-        let replaced = apply_selection(&handle.active_thread, &events, &visit, target, || subscribed.take()).await;
+        let replaced = apply_selection(&handle.threads[PRIMARY], &events, &visit, target, || subscribed.take()).await;
         assert!(matches!(replaced, Some(None)));
         let (b_updates, live) = mpsc::channel(1);
         second.commit(|| subscribed = Some(live)).unwrap();
@@ -1022,22 +1067,58 @@ mod shutdown_tests {
         assert_eq!((view.thread_id.as_str(), view.visit_id), ("B", second.id()));
 
         release.send(()).unwrap();
-        let ControlMsg::SelectThread { visit, target } = delayed.await.unwrap() else { panic!() };
-        assert!(apply_selection(&handle.active_thread, &events, &visit, target, || subscribed.take()).await.is_none());
+        let ControlMsg::SelectThread { visit, target, .. } = delayed.await.unwrap() else { panic!() };
+        assert!(apply_selection(&handle.threads[PRIMARY], &events, &visit, target, || subscribed.take()).await.is_none());
         assert!(views.try_recv().is_err());
         b_updates.send("B update after delayed A").await.unwrap();
         assert_eq!(subscribed.as_mut().unwrap().recv().await, Some("B update after delayed A"));
         assert_eq!(handle.active_thread_view().await.unwrap().visit_id, second.id());
 
         let reopened = handle.reserve_thread_visit();
-        assert!(apply_selection(&handle.active_thread, &events, &reopened, Some(("A".into(), None)),
+        assert!(apply_selection(&handle.threads[PRIMARY], &events, &reopened, Some(("A".into(), None)),
             || subscribed.take()).await.unwrap().is_some());
         assert!(first.commit(|| panic!("late first-A stream installed on second A")).is_none());
         assert_eq!(handle.active_thread_view().await.unwrap().visit_id, reopened.id());
         let clear = handle.reserve_thread_visit();
-        assert!(apply_selection(&handle.active_thread, &events, &clear, None, || ()).await.is_some());
-        assert!(apply_selection(&handle.active_thread, &events, &reopened, Some(("A".into(), None)), || ()).await.is_none());
+        assert!(apply_selection(&handle.threads[PRIMARY], &events, &clear, None, || ()).await.is_some());
+        assert!(apply_selection(&handle.threads[PRIMARY], &events, &reopened, Some(("A".into(), None)), || ()).await.is_none());
         assert!(handle.active_thread_view().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_or_replacing_the_secondary_visit_leaves_the_primary_current() {
+        let (tx, mut queue) = mpsc::channel(4);
+        let (shutdown_tx, _) = watch::channel(false);
+        let handle = SupervisorHandle {
+            tx, visits: Default::default(), shutdown_tx,
+            state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
+            shell: Arc::new(RwLock::new(ShellStore::new())),
+            threads: Default::default(),
+        };
+        let (events, mut views) = mpsc::channel(4);
+        let left = handle.reserve_thread_visit();
+        let right = handle.reserve_secondary_visit();
+        assert_ne!(left.id(), right.id());
+        for (visit, name, want) in [(left.clone(), "left", PRIMARY), (right.clone(), "right", SECONDARY)] {
+            handle.select_thread(visit, Some((name.into(), None))).await.unwrap();
+            let Some(ControlMsg::SelectThread { slot, visit, target }) = queue.recv().await else { panic!() };
+            assert_eq!(slot, want);
+            apply_selection(&handle.threads[slot], &events, &visit, target, || ()).await.unwrap();
+            let Some(SupervisorEvent::ThreadUpdated { view, .. }) = views.recv().await else { panic!() };
+            assert_eq!((view.thread_id.as_str(), view.visit_id), (name, visit.id()));
+        }
+        assert_eq!(handle.active_thread_view().await.unwrap().visit_id, left.id());
+        let right_new = handle.reserve_secondary_visit();
+        assert!(handle.reserve_secondary_close(right.id()).is_none());
+        assert!(right_new.is_current());
+        assert!(!right.is_current());
+        let close = handle.reserve_secondary_close(right_new.id()).unwrap();
+        assert!(apply_selection(&handle.threads[SECONDARY], &events, &close, None, || ()).await.is_some());
+        assert!(handle.threads[SECONDARY].read().await.is_none());
+        assert!(left.is_current());
+        assert_eq!(handle.active_thread_view().await.unwrap().thread_id, "left");
+        assert!(apply_selection(&handle.threads[SECONDARY], &events, &right_new, Some(("stale".into(), None)), || ()).await.is_none());
+        assert!(views.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1050,7 +1131,7 @@ mod shutdown_tests {
             shutdown_tx,
             state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
             shell: Arc::new(RwLock::new(ShellStore::new())),
-            active_thread: Default::default(),
+            threads: Default::default(),
         };
         let submit = handle.clone();
         let original = tokio::spawn(async move { submit.call_rpc("test.first", Value::Null).await });

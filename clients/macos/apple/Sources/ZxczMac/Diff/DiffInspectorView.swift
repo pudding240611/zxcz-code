@@ -110,6 +110,77 @@ struct DiffInspectorView: View {
     }
 }
 
+/// The same file identity and hunk reader as the full-size review sheet, with no fixed-width sidebar.
+struct InlineThreadChanges: View {
+    let diff: FfiParsedDiff?
+    let isLoading: Bool
+    let canRefresh: Bool
+    let refresh: () -> Void
+    @Binding var selectedFileID: DiffFileID?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if isLoading {
+                ProgressView("Loading changes…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let diff, !diff.files.isEmpty {
+                let files = DiffFileList(diff.files)
+                if let file = files.selected(selectedFileID) {
+                    VStack(spacing: 0) {
+                        Picker("Changed file", selection: $selectedFileID) {
+                            ForEach(files.files, id: \.diffID) { entry in
+                                let label = files.repositoryLabel(for: entry).map { "\(entry.path) · \($0)" } ?? entry.path
+                                Text(verbatim: label).tag(Optional(entry.diffID))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        Divider()
+                        FileDiffView(file: file).id(file.diffID)
+                    }
+                    .onChange(of: diff.files.map(\.diffID), initial: true) { _, ids in
+                        if !ids.contains(where: { $0 == selectedFileID }) { selectedFileID = ids.first }
+                    }
+                }
+            } else if diff == nil {
+                ContentUnavailableView("Changes Unavailable", systemImage: "doc.text.magnifyingglass",
+                                       description: Text("A checkpoint diff has not loaded for this conversation."))
+            } else {
+                ContentUnavailableView("No Changes", systemImage: "checkmark.circle",
+                                       description: Text("This conversation has no checkpoint diff to show."))
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 7) {
+            if let diff {
+                Text("\(diff.files.count) files")
+                    .foregroundStyle(.secondary)
+                Text("+\(diff.totalAdditions)").foregroundStyle(.green)
+                Text("-\(diff.totalDeletions)").foregroundStyle(.red)
+                if diff.truncated {
+                    Label("Partial", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .help("This checkpoint diff is truncated.")
+                }
+            }
+            Spacer()
+            Button(action: refresh) {
+                Label("Refresh Changes", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+            }
+            .disabled(!canRefresh || isLoading)
+            .help("Refresh Changes")
+        }
+        .font(.caption.monospacedDigit())
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+}
+
 private struct FileDiffView: View {
     let incomingFile: FfiDiffFile
     @State private var review: DiffHunkReview

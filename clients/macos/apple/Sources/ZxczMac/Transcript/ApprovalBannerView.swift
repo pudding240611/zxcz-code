@@ -1,27 +1,30 @@
 import SwiftUI
 
 struct ApprovalBannerView: View {
-    @Environment(ClientStore.self) private var store
     let request: FfiPendingRequestCard
+    let enabled: Bool
+    let respond: (String, String?) -> Void
 
-    @State private var feedbackText: String = ""
+    @State private var feedbackText = ""
+
+    private var isApproval: Bool {
+        switch request.kind {
+        case "command", "file-read", "file-change", "mcp-elicitation", "permission": return true
+        default: return false
+        }
+    }
 
     var body: some View {
-        let generation = store.connectionGeneration
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "hand.raised.fill")
-                    .foregroundStyle(.orange)
-                Text("Approval Required · \(request.kind)")
-                    .font(.callout.weight(.semibold))
-                Spacer()
-            }
+            Label(isApproval ? "Approval Required" : "Input Required", systemImage: "hand.raised.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.orange)
 
             if let prompt = request.prompt, !prompt.isEmpty {
                 Text(prompt)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
-                    .lineLimit(6)
+                    .lineLimit(4)
             }
 
             if let reason = request.reason, !reason.isEmpty {
@@ -30,40 +33,42 @@ struct ApprovalBannerView: View {
                     .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 8) {
-                TextField("Optional feedback...", text: $feedbackText)
-                    .textFieldStyle(.roundedBorder)
-
-                Button("Deny", role: .destructive) {
-                    respond("decline", on: generation)
+            if !isApproval {
+                Text("This request can’t be answered from the native app yet. Open the conversation in the web client.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if request.responseCapability != "live" {
+                Text("This approval is no longer available here. Check the conversation before retrying.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    TextField("Optional feedback", text: $feedbackText)
+                        .textFieldStyle(.roundedBorder)
+                    Menu {
+                        Button("Approve for Session") { reply("acceptForSession") }
+                        Button("Deny", role: .destructive) { reply("decline") }
+                    } label: {
+                        Label("More approval choices", systemImage: "ellipsis.circle")
+                            .labelStyle(.iconOnly)
+                    }
+                    .fixedSize()
+                    Button("Approve Once") { reply("accept") }
+                        .buttonStyle(.borderedProminent)
                 }
-
-                Button("Approve Once") {
-                    respond("accept", on: generation)
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button("Always Allow") {
-                    respond("acceptForSession", on: generation)
-                }
+                .controlSize(.small)
+                .disabled(!enabled)
             }
         }
-        .padding(12)
-        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(.orange.opacity(0.4), lineWidth: 1)
-        )
+        .padding(10)
+        .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.orange.opacity(0.27), lineWidth: 1))
     }
 
-    private func respond(_ decision: String, on generation: UUID) {
-        let fb = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-        store.respondApproval(
-            threadId: request.threadId,
-            requestId: request.requestId,
-            decision: decision,
-            feedback: fb.isEmpty ? nil : fb, on: generation
-        )
+    private func reply(_ decision: String) {
+        guard enabled, isApproval, request.responseCapability == "live" else { return }
+        let feedback = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
+        respond(decision, feedback.isEmpty ? nil : feedback)
         feedbackText = ""
     }
 }

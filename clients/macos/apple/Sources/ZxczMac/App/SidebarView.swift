@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(ClientStore.self) private var store
-    @Binding var sessionWatchPin: SessionWatchPin?
+    let onSelectSecondSession: () -> Void
 
     private var filteredThreads: [FfiThreadRow] {
         let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -23,45 +23,66 @@ struct SidebarView: View {
         @Bindable var bindable = store
         let generation = store.connectionGeneration
         VStack(spacing: 0) {
+            HStack(spacing: 9) {
+                Image(systemName: "server.rack")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Workspace").font(.headline)
+                    Text(verbatim: store.activeProfile?.label ?? "—")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    store.showPairingSheet = true
+                } label: {
+                    Label("Manage Server Connection", systemImage: "link")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .help("Manage Server Connection")
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
+            Divider()
+
             List(selection: Binding(
                 get: { store.selectedThreadId },
-                set: { if store.connectionGeneration == generation { store.selectThread($0) } }
+                set: { id in
+                    guard store.connectionGeneration == generation else { return }
+                    if let id, id == store.secondaryThreadId {
+                        onSelectSecondSession()
+                    } else {
+                        store.selectThread(id)
+                    }
+                }
             )) {
                 ForEach(store.sidebar.projects.filter { !$0.archived }, id: \.id) { project in
                     let projectThreads = threadsByProject[project.id] ?? []
                     if !projectThreads.isEmpty || store.searchQuery.isEmpty {
                         Section {
                             ForEach(projectThreads, id: \.id) { thread in
-                                ThreadSidebarRowView(thread: thread)
+                                ThreadSidebarRowView(thread: thread, isInSecondSession: store.secondaryThreadId == thread.id)
                                     .tag(thread.id)
                                     .contextMenu {
-                                        if let environmentId = store.activeProfile?.environmentId {
-                                            let pin = SessionWatchPin(
-                                                environmentId: environmentId,
-                                                generation: generation,
-                                                threadId: thread.id
-                                            )
-                                            if sessionWatchPin == pin {
-                                                Button("Stop Watching") {
-                                                    guard sessionWatchPin == pin else { return }
-                                                    sessionWatchPin = nil
-                                                }
-                                            } else {
-                                                Button("Watch Alongside") {
-                                                    guard pin.isSecondary(
-                                                        environmentId: store.activeProfile?.environmentId,
-                                                        generation: store.connectionGeneration,
-                                                        selectedThreadId: store.selectedThreadId
-                                                    ),
-                                                       store.sidebar.threads.contains(where: {
-                                                           $0.id == pin.threadId && !$0.archived
-                                                       }) else { return }
-                                                    sessionWatchPin = pin
-                                                }
-                                                .disabled(store.selectedThreadId == thread.id)
+                                        if store.secondaryThreadId == thread.id {
+                                            Button("Close Second Session") {
+                                                guard store.connectionGeneration == generation,
+                                                      store.secondaryThreadId == thread.id else { return }
+                                                store.selectSecondaryThread(nil)
                                             }
-                                            Divider()
+                                        } else {
+                                            Button("Open in Second Session") {
+                                                guard store.connectionGeneration == generation,
+                                                      store.selectedThreadId != thread.id,
+                                                      store.sidebar.threads.contains(where: { $0.id == thread.id && !$0.archived }) else { return }
+                                                store.selectSecondaryThread(thread.id)
+                                                if store.secondaryThreadId == thread.id { onSelectSecondSession() }
+                                            }
+                                            .disabled(store.selectedThreadId == thread.id)
                                         }
+                                        Divider()
                                         Button(thread.pinned ? "Unpin" : "Pin") {
                                             guard store.connectionGeneration == generation else { return }
                                             store.setThreadPinned(thread.id, pinned: !thread.pinned)
@@ -154,17 +175,20 @@ struct SidebarView: View {
 
 private struct ThreadSidebarRowView: View {
     let thread: FfiThreadRow
+    let isInSecondSession: Bool
 
     var body: some View {
         HStack(spacing: 6) {
-            if thread.isLiveRun {
-                ProgressView()
-                    .controlSize(.mini)
-                    .frame(width: 12, height: 12)
-            } else if thread.pendingRequestId != nil {
+            if thread.pendingRequestId != nil {
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundStyle(.orange)
                     .font(.caption)
+                    .accessibilityLabel("Needs attention")
+            } else if thread.isLiveRun {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 12, height: 12)
+                    .accessibilityLabel("Running")
             } else if thread.isUnread {
                 Circle()
                     .fill(.blue)
@@ -187,8 +211,14 @@ private struct ThreadSidebarRowView: View {
                 }
             }
             Spacer(minLength: 0)
+            if isInSecondSession {
+                Image(systemName: "rectangle.split.2x1")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Open in second session")
+            }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 }
 

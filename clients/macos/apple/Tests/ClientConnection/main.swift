@@ -29,6 +29,8 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var pairing: Gate?
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
+    var recordedApprovalTargets: [String] = []
+    var savedDrafts: [String: String] = [:]
     private let recordsLock = NSLock()
     private var dispatchedVisits: [String] = []
     private var startedExchanges = 0
@@ -45,7 +47,15 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         observers.append(observer)
     }
     override func disconnect() {}
-    override func loadDraft(environmentId: String, threadId: String) throws -> String? { nil }
+    override func loadDraft(environmentId: String, threadId: String) throws -> String? {
+        savedDrafts["\(environmentId):\(threadId)"]
+    }
+    override func saveDraft(environmentId: String, threadId: String, text: String) throws {
+        savedDrafts["\(environmentId):\(threadId)"] = text
+    }
+    override func prepareSecondaryThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
+        try prepareThreadOpen(environmentId: environmentId, threadId: threadId)
+    }
     override func prepareThreadEdit(environmentId: String, threadId: String, edit: FfiThreadEdit) throws -> PreparedThreadAction {
         guard case .visit = edit else { preconditionFailure("unexpected fixture edit") }
         let result = Seen(noPointer: .init())
@@ -65,6 +75,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     override func prepareApproval(environmentId: String, threadId: String, requestId: String, decision: String,
                                   feedback: String?) throws -> PreparedThreadAction {
         preparedWrites += 1
+        recordedApprovalTargets.append("\(environmentId):\(threadId):\(requestId)")
         return PreparedThreadAction(noPointer: .init())
     }
     override func prepareThreadArchive(environmentId: String, threadId: String, archived: Bool) throws -> PreparedThreadAction {
@@ -343,6 +354,82 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(stopped.profiles == legacy.catalog && memory.cells[old.credentialSlot!] == keysBefore[old.credentialSlot!])
 }
 
+@MainActor private func checkDualSessions() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let store = try ClientStore(core: core, credentials: vault)
+    let a = try seed("A", in: vault), b = try seed("B", in: vault)
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
+              isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
+              branch: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("left"), row("right")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("left")?.value
+    await store.selectSecondaryThread("right")?.value
+    let left = store.composer.visit!, right = store.secondaryComposer.visit!
+    let rightId = UInt64(core.reserved.count)
+    let generation = store.connectionGeneration
+    store.editDraft("left draft", on: left)
+    store.editSecondaryDraft("right draft", on: right)
+    store.editDraft("must not cross", on: right)
+    store.editSecondaryDraft("must not cross", on: left)
+    precondition(store.composer.text == "left draft" && store.secondaryComposer.text == "right draft")
+    precondition(core.savedDrafts == ["A:left": "left draft", "A:right": "right draft"])
+    precondition(store.selectThread("right") == nil && store.selectSecondaryThread("left") == nil)
+
+    func detail(_ id: String, visit: UInt64) -> FfiThreadDetailViewModel {
+        let request = FfiPendingRequestCard(requestId: "same-request-id", threadId: id,
+            kind: "approval", prompt: nil, reason: nil, responseCapability: "", createdAt: "", options: [])
+        return .init(visitId: visit, threadId: id, title: id, status: .live, sequence: nil,
+            activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+            rows: [], pendingRequests: [request], hasMoreHistory: false, historyCursor: nil)
+    }
+    let leftDetail = detail("left", visit: store.selectedVisitId!)
+    let rightDetail = detail("right", visit: rightId)
+    observer.onThreadUpdated(view: detail("right", visit: leftDetail.visitId))
+    observer.onThreadUpdated(view: leftDetail)
+    await drainObserver()
+    precondition(store.activeThread == leftDetail && store.secondaryThread == nil)
+    observer.onThreadUpdated(view: rightDetail)
+    await drainObserver()
+    precondition(store.activeThread == leftDetail && store.secondaryThread == rightDetail)
+    observer.onConnectionChanged(state: .connecting)
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    await drainObserver()
+    precondition(store.activeThread?.status == .cached && store.secondaryThread?.status == .cached)
+    store.respondSecondaryApproval(threadId: "right", requestId: "same-request-id", decision: "decline", on: generation)
+    precondition(core.recordedApprovalTargets.isEmpty)
+    observer.onSidebarUpdated(view: shell)
+    observer.onThreadUpdated(view: leftDetail)
+    observer.onThreadUpdated(view: rightDetail)
+    await drainObserver()
+    store.respondSecondaryApproval(threadId: "left", requestId: "same-request-id", decision: "decline", on: generation)
+    store.respondSecondaryApproval(threadId: "right", requestId: "same-request-id", decision: "decline", on: generation)
+    precondition(core.recordedApprovalTargets == ["A:right:same-request-id"])
+    await store.selectSecondaryThread(nil)?.value
+    observer.onThreadUpdated(view: rightDetail)
+    await drainObserver()
+    precondition(store.secondaryThread == nil && store.activeThread == leftDetail)
+    await store.selectSecondaryThread("right")?.value
+    precondition(store.secondaryComposer.text == "right draft")
+    store.connectProfile(b)
+    observer.onThreadUpdated(view: rightDetail)
+    await drainObserver()
+    precondition(store.activeProfile == b && store.activeThread == nil && store.secondaryThread == nil)
+    precondition(store.composer.visit == nil && store.secondaryComposer.visit == nil)
+}
+
 try await check()
 try await checkPairing()
+try await checkDualSessions()
 print("Native connection, selection and durable pairing ownership checks passed.")

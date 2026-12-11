@@ -78,9 +78,18 @@ pub struct ThreadVisit {
 
 impl ThreadVisit {
     pub(crate) fn reserve(clock: &Arc<Mutex<u64>>) -> Self {
+        Self::reserve_checked(clock, None).expect("unconditional visit reservation")
+    }
+
+    pub(crate) fn reserve_checked(clock: &Arc<Mutex<u64>>, expected: Option<u64>) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let mut current = clock.lock().unwrap_or_else(|e| e.into_inner());
-        *current += 1;
-        Self { clock: Arc::clone(clock), id: *current }
+        if expected.is_some_and(|expected| expected == 0 || *current != expected) {
+            return None;
+        }
+        *current = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Some(Self { clock: Arc::clone(clock), id: *current })
     }
 
     pub fn id(&self) -> u64 { self.id }

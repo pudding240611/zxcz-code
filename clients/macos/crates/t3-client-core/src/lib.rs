@@ -722,13 +722,25 @@ impl T3ClientCore {
         environment_id: String,
         thread_id: Option<String>,
     ) -> Result<Arc<PreparedThreadOpen>, CoreError> {
-        let (origin, handle) = self.bound_handle(&environment_id)?;
-        let visit = handle.reserve_thread_visit();
-        let target = SessionTicket {
-            origin,
-            payload: Mutex::new(Some((handle, (environment_id, thread_id)))),
+        self.prepare_thread_open_for_pane(environment_id, thread_id, false)
+    }
+
+    pub fn prepare_secondary_thread_open(
+        &self,
+        environment_id: String,
+        thread_id: Option<String>,
+    ) -> Result<Arc<PreparedThreadOpen>, CoreError> {
+        self.prepare_thread_open_for_pane(environment_id, thread_id, true)
+    }
+
+    /// Ignore an old pane's close if its selection has since been replaced.
+    pub fn close_secondary_thread(&self, environment_id: String, visit_id: u64) -> Result<bool, CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let Some(close) = handle.reserve_secondary_close(visit_id) else {
+            return Ok(false);
         };
-        Ok(Arc::new(PreparedThreadOpen { target, visit }))
+        self.runtime.block_on(handle.select_thread(close, None))?;
+        Ok(true)
     }
 
     pub fn open_prepared_thread(&self, open: Arc<PreparedThreadOpen>) -> Result<(), CoreError> {
@@ -1057,6 +1069,21 @@ impl T3ClientCore {
             .as_ref()
             .map(|s| (s.environment_id.clone(), s.handle.clone()))
             .ok_or(CoreError::NotConnected)
+    }
+
+    fn prepare_thread_open_for_pane(
+        &self,
+        environment_id: String,
+        thread_id: Option<String>,
+        secondary: bool,
+    ) -> Result<Arc<PreparedThreadOpen>, CoreError> {
+        let (origin, handle) = self.bound_handle(&environment_id)?;
+        let visit = if secondary { handle.reserve_secondary_visit() } else { handle.reserve_thread_visit() };
+        let target = SessionTicket {
+            origin,
+            payload: Mutex::new(Some((handle, (environment_id, thread_id)))),
+        };
+        Ok(Arc::new(PreparedThreadOpen { target, visit }))
     }
 
     fn bound_handle(&self, environment_id: &str) -> Result<(Arc<()>, SupervisorHandle), CoreError> {

@@ -21,6 +21,8 @@ struct ComposerDraftState {
     private var sending: [Origin: Submission] = [:]
     var isSending: Bool { visit.map { sending[$0.origin] != nil } ?? false }
 
+    func hasPendingSubmission(for origin: Origin) -> Bool { sending[origin] != nil }
+
     mutating func open(_ origin: Origin?, draft: String = "") {
         guard visit?.origin != origin else { return }
         visit = origin.map { Visit(origin: $0) }
