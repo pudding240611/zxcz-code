@@ -4078,47 +4078,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
     const emitEvent = emit(input.events, input.command);
+    const stopScope = yield* DelegatedStopScope;
+    const isTaskUnsettled = (task: (typeof tasks)[number]) =>
+      task.completionDelivery?.state !== "acknowledged" &&
+      task.completionDelivery?.state !== "delivered" &&
+      task.completionDelivery?.state !== "disposed";
+    const isTaskAfterStop = (task: (typeof tasks)[number]) =>
+      stopScope?.stopCommittedAt !== undefined &&
+      task.startedAt !== null &&
+      DateTime.isGreaterThan(task.startedAt, stopScope.stopCommittedAt);
     const wakeTaskIds = input.interruptedWakeTaskIds;
     const keptTaskIds = new Set(
-      wakeTaskIds !== undefined && cohort?.disposition === "open"
-        ? tasks
-            .filter(
-              (task) =>
-                !wakeTaskIds.includes(task.id) &&
-                task.completionDelivery?.state !== "acknowledged" &&
-                task.completionDelivery?.state !== "delivered" &&
-                task.completionDelivery?.state !== "disposed",
-            )
-            .map((task) => task.id)
-        : [],
+      tasks
+        .filter(
+          (task) =>
+            isTaskUnsettled(task) &&
+            (isTaskAfterStop(task) ||
+              (wakeTaskIds !== undefined &&
+                cohort?.disposition === "open" &&
+                !wakeTaskIds.includes(task.id))),
+        )
+        .map((task) => task.id),
     );
     const nextCohort =
       keptTaskIds.size > 0
-        ? cohort!
+        ? cohort
         : ({
             disposition: cohort?.disposition === "disposed" ? "disposed" : input.disposition,
             nextGeneration: cohort?.nextGeneration ?? 1,
             delivery: null,
           } as const);
-    yield* emitEvent({
-      type: "run.updated",
-      threadId: parentRun.threadId,
-      runId: parentRun.id,
-      ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
-      providerInstanceId: parentRun.providerInstanceId,
-      occurredAt: input.now,
-      payload: {
-        ...parentRun,
-        delegatedCompletion: nextCohort,
-      },
-    });
+    if (nextCohort !== undefined) {
+      yield* emitEvent({
+        type: "run.updated",
+        threadId: parentRun.threadId,
+        runId: parentRun.id,
+        ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
+        providerInstanceId: parentRun.providerInstanceId,
+        occurredAt: input.now,
+        payload: {
+          ...parentRun,
+          delegatedCompletion: nextCohort,
+        },
+      });
+    }
     for (const task of tasks) {
-      if (
-        keptTaskIds.has(task.id) ||
-        task.completionDelivery?.state === "acknowledged" ||
-        task.completionDelivery?.state === "delivered" ||
-        task.completionDelivery?.state === "disposed"
-      ) {
+      if (keptTaskIds.has(task.id) || !isTaskUnsettled(task)) {
         continue;
       }
       yield* emitEvent({
@@ -4143,7 +4148,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       keptTaskIds.size === 0 &&
       input.cancelQueuedDelivery !== false &&
-      deliveryRun?.status === "queued"
+      deliveryRun?.status === "queued" &&
+      !isRunExcludedByStopScope(deliveryRun, stopScope)
     ) {
       yield* emitQueuedRunCancellation({
         command: input.command,
