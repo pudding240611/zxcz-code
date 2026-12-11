@@ -15348,16 +15348,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             delegatedTasksStopEffect(command, modeLimit, stopTargetSubagentIds, stopCommittedAt),
           ]);
     const stopScope = yield* DelegatedStopScope;
-    const excludedRunIds = new Set<RunId>();
-    const eligibleRuns: Array<(typeof projection.runs)[number]> = [];
-    for (const run of projection.runs) {
-      if (isRunExcludedByStopScope(run, stopScope)) excludedRunIds.add(run.id);
-      else eligibleRuns.push(run);
-    }
     const isAfterStop = (timestamp: DateTime.Utc | null | undefined): boolean =>
       stopScope?.stopCommittedAt !== undefined &&
       timestamp != null &&
       DateTime.isGreaterThan(timestamp, stopScope.stopCommittedAt);
+    const postCutoffSubagentIds =
+      stopScope?.stopCommittedAt === undefined
+        ? new Set<NodeId>()
+        : new Set(
+            projection.subagents
+              .filter((subagent) => isAfterStop(subagent.startedAt))
+              .map((subagent) => subagent.id),
+          );
+    const preservedWakeMessageIds = new Set(
+      projection.runs.flatMap((run) => {
+        const delivery = run.delegatedCompletion?.delivery;
+        return delivery != null &&
+          delivery.taskIds.some((taskId) => postCutoffSubagentIds.has(taskId))
+          ? [delivery.messageId]
+          : [];
+      }),
+    );
+    const excludedRunIds = new Set<RunId>();
+    const eligibleRuns: Array<(typeof projection.runs)[number]> = [];
+    for (const run of projection.runs) {
+      if (
+        isRunExcludedByStopScope(run, stopScope) ||
+        (run.status !== "queued" && preservedWakeMessageIds.has(run.userMessageId))
+      ) {
+        excludedRunIds.add(run.id);
+      } else {
+        eligibleRuns.push(run);
+      }
+    }
     const eligibleTurnItems = projection.turnItems.filter(
       (item) =>
         (item.runId === null || !excludedRunIds.has(item.runId)) && !isAfterStop(item.startedAt),
@@ -16583,25 +16606,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
 
-    const deliveryAcceptedByProvider =
-      deliveryRun.status === "interrupted"
-        ? yield* projectionStore.getThreadRecords(threadId, ["attempts", "providerTurns"]).pipe(
-            Effect.map((records) => {
-              const runAttemptIds = new Set(
-                records.attempts
-                  .filter((attempt) => attempt.runId === deliveryRun.id)
-                  .map((attempt) => attempt.id),
-              );
-              if (deliveryRun.activeAttemptId !== null) {
-                runAttemptIds.add(deliveryRun.activeAttemptId);
-              }
-              return records.providerTurns.some(
-                (turn) => turn.runAttemptId !== null && runAttemptIds.has(turn.runAttemptId),
-              );
-            }),
-          )
-        : true;
-
     const now = yield* DateTime.now;
     const nextTaskStates = new Map<
       OrchestrationV2Subagent["id"],
@@ -16617,11 +16621,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         continue;
       }
       nextTaskStates.set(task.id, {
-        state:
-          deliveryRun.status === "cancelled" ||
-          (deliveryRun.status === "interrupted" && !deliveryAcceptedByProvider)
-            ? "pending"
-            : "delivered",
+        state: deliveryRun.status === "cancelled" ? "pending" : "delivered",
         observedByRunId: null,
       });
     }

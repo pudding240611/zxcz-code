@@ -3239,8 +3239,8 @@ it.effect(
         payload: { ...latestWakeRun, status: "running", startedAt: atStarting },
       });
 
-      // Delayed scoped Stop interrupts the pre-submission wake; finalization reserves a fresh wake
-      // carrying only startingNewerTask.
+      // Delayed scoped Stop leaves the live mixed wake uninterrupted so the post-cutoff sibling is
+      // never lost or double-delivered across provider start races, while still disposing olderTask.
       yield* threads.stopDelegatedTasks({
         threadId: startingGrandparentId,
         commandId: startingStopId,
@@ -3249,7 +3249,7 @@ it.effect(
       yield* orchestrator.recoverDelegatedTasks;
 
       const startingAfterStop = yield* orchestrator.getThreadProjection(startingChildId);
-      const interruptedWake = startingAfterStop.runs.find((run) => run.id === startingWakeRun.id)!;
+      const survivingWake = startingAfterStop.runs.find((run) => run.id === startingWakeRun.id)!;
       const startingOlderAfter = startingAfterStop.subagents.find(
         (task) => task.childThreadId === startingOlderId,
       )!;
@@ -3260,13 +3260,12 @@ it.effect(
         (run) => run.id === startingChildRun.id,
       )!.delegatedCompletion;
 
-      assert.equal(interruptedWake.status, "interrupted");
-      assert.isNotNull(interruptedWake.startedAt);
+      assert.equal(survivingWake.status, "running");
       assert.equal(startingOlderAfter.completionDelivery?.state, "disposed");
-      assert.notEqual(startingNewerAfter.completionDelivery?.state, "delivered");
+      assert.equal(startingNewerAfter.completionDelivery?.state, "claimed");
       assert.equal(startingCohortAfter?.disposition, "open");
       assert.isNotNull(startingCohortAfter?.delivery);
-      assert.notEqual(startingCohortAfter?.delivery?.messageId, startingDelivery!.messageId);
+      assert.equal(startingCohortAfter?.delivery?.messageId, startingDelivery!.messageId);
       assert.deepEqual(startingCohortAfter?.delivery?.taskIds, [startingNewerTask.id]);
     }).pipe(Effect.provide(layerTest)),
 );
