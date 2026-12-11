@@ -45,7 +45,7 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as TerminalManager from "./terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ServerActivation } from "./serverActivation.ts";
-import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
+import { withWorkspaceLease, withWorktreeBindReservation } from "./workspace/workspaceLease.ts";
 import { describe, expect, it } from "@effect/vitest";
 import {
   CheckpointScopeId,
@@ -4523,6 +4523,75 @@ it.effect(
         ]);
         const report = yield* fixture.service.runNow;
         expect(report.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+);
+
+it.effect(
+  "keeps a worktree when a live thread binds through an internal symlink pointing outside, skips UNC candidates, and waits for concurrent bind reservations",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const path = yield* Path.Path;
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+        });
+        const externalDir = `${fixture.config.baseDir}/external-target`;
+        yield* fixture.fs.makeDirectory(externalDir, { recursive: true });
+        const internalLink = `${fixture.worktree}/ext-link`;
+        yield* fixture.fs.symlink(externalDir, internalLink);
+
+        // 1. Live thread bound through an internal symlink pointing outside protects the worktree,
+        // and a UNC candidate never causes a failure or touches the worktree.
+        fixture.setDeletedThreads([
+          shell({ branch: "feature", worktreePath: fixture.worktree, deletedAt: at(0) }),
+          shell({
+            id: ThreadId.make("thread-deleted-unc"),
+            branch: "unc",
+            worktreePath: "//evil.example/share/wt",
+            deletedAt: at(0),
+          }),
+        ]);
+        fixture.setThreads([
+          shell({
+            id: ThreadId.make("thread-live-internal-symlink"),
+            branch: "feature",
+            worktreePath: internalLink,
+          }),
+        ]);
+        const initialReport = yield* fixture.service.runNow;
+        expect(initialReport.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+        // 2. Automatic cleanup waits on an overlapping withWorktreeBindReservation and rechecks occupancy.
+        fixture.setThreads([]);
+        const bindEntered = yield* Deferred.make<void>();
+        const releaseBind = yield* Deferred.make<void>();
+        const bindFiber = yield* withWorktreeBindReservation(
+          fixture.fs,
+          path,
+          fixture.worktree,
+          Effect.gen(function* () {
+            yield* Deferred.succeed(bindEntered, undefined);
+            yield* Deferred.await(releaseBind);
+            fixture.setThreads([
+              shell({
+                id: ThreadId.make("thread-newly-bound-during-cleanup"),
+                branch: "feature",
+                worktreePath: internalLink,
+              }),
+            ]);
+          }),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(bindEntered);
+        const cleanupFiber = yield* fixture.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.succeed(releaseBind, undefined);
+        yield* Fiber.join(bindFiber);
+        const afterBindReport = yield* Fiber.join(cleanupFiber);
+        expect(afterBindReport.counts.removed).toBe(0);
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
       }),
     ),

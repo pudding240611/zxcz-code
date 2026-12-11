@@ -3596,19 +3596,25 @@ export const layerWsRpc = (
           const targetPath = isNetworkPath(input.path)
             ? input.path
             : path.resolve(input.cwd, input.path);
-          const taskFolder = isNetworkPath(targetPath)
-            ? null
-            : yield* taskFolders.find(targetPath).pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new GitCommandError({
-                      operation: "TaskFolders.remove",
-                      command: "git worktree remove",
-                      cwd: input.cwd,
-                      detail: cause.detail,
-                    }),
-                ),
-              );
+          if (isNetworkPath(input.cwd) || isNetworkPath(targetPath)) {
+            return yield* new GitCommandError({
+              operation: "TaskFolders.remove",
+              command: "git worktree remove",
+              cwd: input.cwd,
+              detail: "Refusing to remove a worktree on a network path.",
+            });
+          }
+          const taskFolder = yield* taskFolders.find(targetPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new GitCommandError({
+                  operation: "TaskFolders.remove",
+                  command: "git worktree remove",
+                  cwd: input.cwd,
+                  detail: cause.detail,
+                }),
+            ),
+          );
           const reservationPath =
             taskFolder !== null &&
             (targetPath === taskFolder.root || targetPath === taskFolder.projectPath)

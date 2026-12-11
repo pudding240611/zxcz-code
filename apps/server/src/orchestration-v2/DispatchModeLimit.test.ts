@@ -9,8 +9,14 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { withWorktreeRemoveReservation } from "../workspace/workspaceLease.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -355,5 +361,57 @@ it.layer(layerWithCeiling)("runtime mode ceiling", (it) => {
       );
       assert.notEqual(started?.status, "queued");
     }),
+  );
+
+  it.effect(
+    "serializes thread.create and thread.metadata.update worktree bindings against withWorktreeRemoveReservation",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-orch-wt-bind-" });
+        const worktree = path.join(tmp, "feature");
+        const alias = path.join(tmp, "feature-alias");
+        yield* fs.makeDirectory(worktree);
+        yield* fs.symlink(worktree, alias);
+
+        const removeEntered = yield* Deferred.make<void>();
+        const releaseRemove = yield* Deferred.make<void>();
+        const removeFiber = yield* withWorktreeRemoveReservation(
+          fs,
+          path,
+          worktree,
+          Deferred.succeed(removeEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseRemove)),
+          ),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(removeEntered);
+
+        const threadId = ThreadId.make("thread:worktree-bind-reserved");
+        const createFiber = yield* orchestrator
+          .dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:dispatch-mode-limit"),
+            title: "Reserved bind",
+            modelSelection: { instanceId, model: "gpt-5" },
+            ...supervised,
+            branch: "feature",
+            worktreePath: alias,
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        assert.isNull(yield* projections.getThreadShell(threadId));
+
+        yield* Deferred.succeed(releaseRemove, undefined);
+        yield* Fiber.join(removeFiber);
+        yield* Fiber.join(createFiber);
+        assert.equal((yield* projections.getThreadShell(threadId))?.worktreePath, alias);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

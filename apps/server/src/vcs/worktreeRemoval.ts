@@ -1,5 +1,6 @@
 import { GitCommandError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isNetworkPath } from "@t3tools/shared/path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -15,6 +16,7 @@ const INDEX_LIST_MAX_BYTES = 64 * 1024 * 1024;
  */
 const annexedAdminDir = Effect.fn("WorktreeRemoval.annexedAdminDir")(
   function* (worktreePath: string) {
+    if (isNetworkPath(worktreePath)) return Option.none<string>();
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const adminDir = path.resolve(
@@ -37,6 +39,7 @@ const annexedAdminDir = Effect.fn("WorktreeRemoval.annexedAdminDir")(
 export const isLinkedWorktree = Effect.fn("WorktreeRemoval.isLinkedWorktree")(function* (
   worktreePath: string,
 ) {
+  if (isNetworkPath(worktreePath)) return false;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   return (
@@ -78,6 +81,9 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       detail: `fatal: ${message}`,
       ...(cause === undefined ? {} : { cause }),
     });
+  if (isNetworkPath(input.cwd) || isNetworkPath(worktreePath)) {
+    return yield* refuse("Refusing to remove a worktree on a network path.");
+  }
   const annexed = yield* annexedAdminDir(worktreePath);
   if (Option.isSome(annexed)) {
     const adminDir = annexed.value;

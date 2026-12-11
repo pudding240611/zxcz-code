@@ -3731,6 +3731,31 @@ it.effect(
       }
       assert.equal(removedCount, 0);
 
+      // Network paths are refused before touching TaskFolders or Git teardown.
+      let touchedForNetwork = false;
+      onFind = Effect.sync(() => {
+        touchedForNetwork = true;
+      });
+      for (const unc of ["//evil.example/share/wt", "\\\\evil.example\\share\\wt"]) {
+        const refusedUnc = yield* client[WS_METHODS.vcsRemoveWorktree]({
+          cwd: tmp,
+          path: unc,
+        }).pipe(
+          Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+          Effect.exit,
+        );
+        assert.isTrue(Exit.isFailure(refusedUnc), `expected UNC removal refusal for ${unc}`);
+        if (Exit.isFailure(refusedUnc)) {
+          assert.equal(
+            (Cause.squash(refusedUnc.cause) as { _tag?: string })._tag,
+            "GitCommandError",
+          );
+        }
+      }
+      onFind = Effect.void;
+      assert.isFalse(touchedForNetwork);
+      assert.equal(removedCount, 0);
+
       // Once no threads occupy the worktree, removal succeeds.
       bindings = [];
       yield* client[WS_METHODS.vcsRemoveWorktree]({
