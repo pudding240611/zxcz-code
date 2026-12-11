@@ -149,6 +149,13 @@ export const PeerLinkThreadItemInput = Schema.Struct({
 });
 export type PeerLinkThreadItemInput = typeof PeerLinkThreadItemInput.Type;
 
+export const PeerLinkThreadControlStateInput = Schema.Struct({
+  ...PeerLinkThreadInput.fields,
+  /** Unused by the server; a client keys its cache on live thread mode/turn changes. */
+  revision: Schema.optional(Schema.String),
+});
+export type PeerLinkThreadControlStateInput = typeof PeerLinkThreadControlStateInput.Type;
+
 /** Why a linked environment's thread could not be read, with the reason in words. */
 export class PeerLinkThreadReadError extends Schema.TaggedError<PeerLinkThreadReadError>()(
   "PeerLinkThreadReadError",

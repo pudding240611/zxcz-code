@@ -434,5 +434,20 @@ describe("linkedThreadControlFailure", () => {
     );
     expect(readOnly?.blocksControl).toBe(true);
     expect(readOnly?.title).toContain("read-only");
+    expect(readOnly?.retryable).toBe(false);
+
+    const unreachable = linkedThreadControlRestrictionNotice(
+      {
+        canSend: false,
+        canInterrupt: false,
+        canApprove: false,
+        canAnswerQuestions: false,
+        reason: "unreachable",
+        label: "Box",
+      },
+      names,
+    );
+    expect(unreachable?.blocksControl).toBe(true);
+    expect(unreachable?.retryable).toBe(true);
   });
 });

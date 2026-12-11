@@ -45,6 +45,7 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
   exceededDispatchModeLimit,
+  narrowToCeiling,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -115,6 +116,7 @@ const admitLinkSession = Effect.gen(function* () {
   return {
     request,
     client: client.value,
+    managedPolicy: settings.managedPolicy,
     /** Completes once the link's session or the beta no longer admits it. */
     revoked: Effect.all([verify, linksEnabled]).pipe(
       Effect.repeat({
@@ -170,13 +172,19 @@ const admitLinkControl = Effect.fn("linkThreadHttp.admitLinkControl")(function* 
   if (modeLimitHeader !== undefined && Option.isNone(narrowedTo)) {
     return refusal(400, "invalid_request", "Malformed T3-Mode-Limit header.");
   }
-  const limits = McpInvocationContext.clientModeCeiling({
+  const rawLimits = McpInvocationContext.clientModeCeiling({
     sessionId: session.client.sessionId,
     label: session.client.label,
     access: session.client.access,
     linked: true,
     ...(Option.isSome(narrowedTo) ? { narrowedTo: narrowedTo.value } : {}),
   });
+  const maxRuntimeMode = session.managedPolicy?.limits?.maxRuntimeMode;
+  const managedCeiling =
+    session.managedPolicy === undefined || maxRuntimeMode === undefined
+      ? undefined
+      : { organization: session.managedPolicy.organization, maxRuntimeMode };
+  const limits = narrowToCeiling(rawLimits, managedCeiling) ?? rawLimits;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const shell = yield* threads
     .getThreadShell(threadId)
@@ -549,13 +557,37 @@ const controlRoute = HttpRouter.add(
         label: session.client.label,
         access: session.client.access,
       };
-      const limits = McpInvocationContext.clientModeCeiling({
+      const rawLimits = McpInvocationContext.clientModeCeiling({
         sessionId: session.client.sessionId,
         label: session.client.label,
         access: session.client.access,
         linked: true,
         ...(Option.isSome(narrowedTo) ? { narrowedTo: narrowedTo.value } : {}),
       });
+      const maxRuntimeMode = session.managedPolicy?.limits?.maxRuntimeMode;
+      const managedCeiling =
+        session.managedPolicy === undefined || maxRuntimeMode === undefined
+          ? undefined
+          : { organization: session.managedPolicy.organization, maxRuntimeMode };
+      const limits = narrowToCeiling(rawLimits, managedCeiling) ?? rawLimits;
+      const activeRunModes = yield* threads
+        .getThreadRecords(shell.value.id, ["runs", "attempts"])
+        .pipe(
+          Effect.map(({ runs, attempts }) => {
+            const activeRun = runs.find(
+              (run) =>
+                run.status === "preparing" ||
+                run.status === "queued" ||
+                run.status === "starting" ||
+                run.status === "running" ||
+                run.status === "waiting",
+            );
+            if (activeRun?.activeAttemptId === undefined) return undefined;
+            return attempts.find((attempt) => attempt.id === activeRun.activeAttemptId)
+              ?.startedModes;
+          }),
+          Effect.orElseSucceed(() => undefined),
+        );
       if (linkOriginIsFenced(origin) && shell.value.linkOrigin?.sessionId !== origin.sessionId) {
         availability = {
           canSend: false,
@@ -569,7 +601,9 @@ const controlRoute = HttpRouter.add(
         exceededDispatchModeLimit(limits, {
           runtimeMode: shell.value.runtimeMode,
           interactionMode: shell.value.interactionMode,
-        }) !== undefined
+        }) !== undefined ||
+        (activeRunModes !== undefined &&
+          exceededDispatchModeLimit(limits, activeRunModes) !== undefined)
       ) {
         availability = {
           canSend: false,

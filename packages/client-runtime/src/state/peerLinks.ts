@@ -125,10 +125,15 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       tag: WS_METHODS.peerLinksLink,
       onSuccess: ({ environmentId }, registry) => refreshLinks(registry, environmentId),
     }),
-    // Leaves the list alone: a batch refreshes it once, when it ends (`runLinkBatch`).
+    // Leaves the list alone: a batch refreshes it once, when it ends (`runLinkBatch`),
+    // while still refreshing mounted linked-thread control availability immediately.
     linkInBatch: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:link-in-batch",
       tag: WS_METHODS.peerLinksLink,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => {
+          registry.update(controlStateVersion(environmentId), (version) => version + 1);
+        }),
     }),
     unlink: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:unlink",

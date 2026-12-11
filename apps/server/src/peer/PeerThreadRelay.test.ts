@@ -47,6 +47,7 @@ const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box", {
   linkThreadStream: true,
   linkThreadControl: true,
+  linkThreadControlState: true,
 });
 const boxThread = ThreadId.make("thread:box");
 const boxLinkedThread = ThreadId.make("thread:box-linked");
@@ -108,6 +109,8 @@ const serveBox = Effect.gen(function* () {
       }),
     getThreadRecords: () =>
       Effect.succeed({
+        runs: [],
+        attempts: [],
         runtimeRequests: [
           {
             id: RuntimeRequestId.make("approval:1"),
@@ -621,6 +624,32 @@ it.effect(
           canApprove: false,
           canAnswerQuestions: false,
           reason: "read_only",
+          label: "Box",
+        });
+        expect(yield* Ref.get(b.bearers)).toEqual([]);
+
+        // Older peer advertising linkThreadControl without linkThreadControlState skips probing /control
+        // (avoiding SPA HTML 200 fallbacks) and derives availability from the link's access level.
+        yield* linkTo(a.links, b, "approval-required");
+        yield* Ref.set(b.bearers, []);
+        yield* Ref.set(
+          b.descriptor,
+          descriptorOf("environment-box", "Box", {
+            linkThreadStream: true,
+            linkThreadControl: true,
+          }),
+        );
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: true,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: true,
+          reason: null,
           label: "Box",
         });
         expect(yield* Ref.get(b.bearers)).toEqual([]);

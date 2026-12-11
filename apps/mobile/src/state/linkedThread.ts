@@ -131,7 +131,11 @@ export function useLinkedThreadView(target: LinkedThreadTarget, active: boolean)
  * approval/question responses), gated by permission on the linking environment and server
  * capability negotiation.
  */
-export function useLinkedThreadControl(target: LinkedThreadTarget, active = true) {
+export function useLinkedThreadControl(
+  target: LinkedThreadTarget,
+  active = true,
+  liveRevision?: string,
+) {
   const m = useMessages();
   const { environments } = useEnvironments();
   const viaEnv = environments.find(
@@ -156,15 +160,29 @@ export function useLinkedThreadControl(target: LinkedThreadTarget, active = true
     active && localEligible && viaSupportsControlState
       ? peerLinkEnvironment.threadControlState({
           environmentId: target.viaEnvironmentId,
-          input: { environmentId: target.environmentId, threadId: target.threadId },
+          input: {
+            environmentId: target.environmentId,
+            threadId: target.threadId,
+            ...(liveRevision === undefined ? {} : { revision: liveRevision }),
+          },
         })
       : null,
   );
   const availability = controlStateQuery.data;
-  const restriction =
-    availability === null
-      ? null
-      : linkedThreadControlRestrictionNotice(availability, { via, label: target.label }, m);
+  const restriction: LinkedThreadControlFailure | null =
+    availability !== null
+      ? linkedThreadControlRestrictionNotice(availability, { via, label: target.label }, m)
+      : viaSupportsControlState && controlStateQuery.failure !== null
+        ? {
+            ...linkedThreadControlFailure(
+              controlStateQuery.failure,
+              { via, label: target.label },
+              m,
+            ),
+            blocksControl: true,
+            retryable: true,
+          }
+        : null;
   const canControl =
     localEligible && (!viaSupportsControlState || (availability !== null && availability.canSend));
   const canApprove = canControl && (availability === null || availability.canApprove);
@@ -176,15 +194,19 @@ export function useLinkedThreadControl(target: LinkedThreadTarget, active = true
   const [sending, setSending] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [respondingRequestId, setRespondingRequestId] = useState<RuntimeRequestId | null>(null);
-  const errorScopeKey = `${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}:${availability?.canSend ?? "pending"}:${availability?.reason ?? "none"}`;
+  const errorScopeKey = `${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}:${liveRevision ?? ""}:${availability?.canSend ?? "pending"}:${availability?.reason ?? "none"}`;
   const [controlErrorState, setControlErrorState] = useState<{
     readonly key: string;
     readonly failure: LinkedThreadControlFailure;
   } | null>(null);
-  const controlError =
+  const rawControlError =
     controlErrorState !== null && controlErrorState.key === errorScopeKey
       ? controlErrorState.failure
       : null;
+  const controlError =
+    rawControlError !== null && availability?.canSend === true
+      ? { ...rawControlError, blocksControl: false }
+      : rawControlError;
 
   const recordFailure = (error: unknown) => {
     const failure = linkedThreadControlFailure(error, { via, label: target.label }, m);
@@ -258,6 +280,7 @@ export function useLinkedThreadControl(target: LinkedThreadTarget, active = true
     canControl,
     canApprove,
     restriction,
+    retryControlState: controlStateQuery.refresh,
     sending,
     interrupting,
     respondingRequestId,

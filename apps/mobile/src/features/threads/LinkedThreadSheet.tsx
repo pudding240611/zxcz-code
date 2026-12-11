@@ -366,6 +366,7 @@ function LinkedThreadComposer(props: {
   readonly interactive: boolean;
   readonly canApprove: boolean;
   readonly restriction: LinkedThreadControlFailure | null;
+  readonly onRetryControlState?: () => void;
   readonly sending: boolean;
   readonly interrupting: boolean;
   readonly respondingRequestId: RuntimeRequestId | null;
@@ -425,6 +426,16 @@ function LinkedThreadComposer(props: {
         >
           <Text className="font-t3-medium text-sm text-foreground">{props.restriction.title}</Text>
           <Text className="text-xs text-foreground-secondary">{props.restriction.detail}</Text>
+          {props.restriction.retryable && props.onRetryControlState ? (
+            <View className="mt-1 self-start">
+              <Button
+                size="compact"
+                tone="secondary"
+                label={gt("Try again")}
+                onPress={props.onRetryControlState}
+              />
+            </View>
+          ) : null}
         </View>
       ) : null}
       {props.interactive && props.pendingApproval ? (
@@ -574,7 +585,15 @@ export function LinkedThreadView(props: {
     view !== null && view.thread.historyCursor !== null && view.history.failed;
   const lastLayoutHadHistoryError = useRef(false);
   const working = projection !== null && isLinkedThreadWorking(projection);
-  const control = useLinkedThreadControl(target, focused && appActive);
+  const controlRevision =
+    projection === null
+      ? undefined
+      : `${projection.thread.runtimeMode}/${projection.thread.interactionMode}/${working ? "working" : "idle"}`;
+  const control = useLinkedThreadControl(
+    target,
+    focused && appActive && projection !== null,
+    controlRevision,
+  );
   const interactive =
     projection !== null && control.canControl && !control.controlError?.blocksControl;
   const pendingRequests = projection === null ? null : derivePendingThreadRequests(projection);
@@ -695,6 +714,7 @@ export function LinkedThreadView(props: {
             interactive={interactive}
             canApprove={control.canApprove}
             restriction={control.restriction}
+            onRetryControlState={control.retryControlState}
             sending={control.sending}
             interrupting={control.interrupting}
             respondingRequestId={control.respondingRequestId}

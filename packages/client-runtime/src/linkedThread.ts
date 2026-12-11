@@ -217,6 +217,8 @@ export interface LinkedThreadControlFailure {
   readonly detail: string;
   /** True when the link itself forbids control on this thread until the user changes access or updates. */
   readonly blocksControl: boolean;
+  /** True when re-checking control availability can recover without changing link settings. */
+  readonly retryable?: boolean;
 }
 
 /**
@@ -365,7 +367,11 @@ export function linkedThreadControlRestrictionNotice(
     { via: names.via, label },
     resolve,
   );
-  return { ...failure, blocksControl: true };
+  return {
+    ...failure,
+    blocksControl: true,
+    retryable: availability.reason === "unreachable",
+  };
 }
 
 const WORKING_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);

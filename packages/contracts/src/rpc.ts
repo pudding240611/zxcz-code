@@ -32,6 +32,7 @@ import {
   PeerLinkSummary,
   PeerLinkThreadControlAvailability,
   PeerLinkThreadControlError,
+  PeerLinkThreadControlStateInput,
   PeerLinkThreadHistoryInput,
   PeerLinkThreadInput,
   PeerLinkThreadInterruptInput,
@@ -1067,7 +1068,7 @@ const WsPeerLinksThreadItemRpc = Rpc.make(WS_METHODS.peerLinksThreadItem, {
 });
 
 const WsPeerLinksThreadControlStateRpc = Rpc.make(WS_METHODS.peerLinksThreadControlState, {
-  payload: PeerLinkThreadInput,
+  payload: PeerLinkThreadControlStateInput,
   success: PeerLinkThreadControlAvailability,
   error: EnvironmentAuthorizationError,
 });

@@ -306,6 +306,7 @@ export const linkedThreadItemSource = (
 export function useLinkedThreadControl(
   surface: Pick<LinkedThreadSurface, "viaEnvironmentId" | "environmentId" | "threadId" | "label">,
   active = true,
+  liveRevision?: string,
 ) {
   const m = useMessages();
   const viaEnv = useEnvironment(surface.viaEnvironmentId);
@@ -328,15 +329,29 @@ export function useLinkedThreadControl(
     active && localEligible && viaSupportsControlState
       ? peerLinkEnvironment.threadControlState({
           environmentId: surface.viaEnvironmentId,
-          input: { environmentId: surface.environmentId, threadId: surface.threadId },
+          input: {
+            environmentId: surface.environmentId,
+            threadId: surface.threadId,
+            ...(liveRevision === undefined ? {} : { revision: liveRevision }),
+          },
         })
       : null,
   );
   const availability = controlStateQuery.data;
-  const restriction =
-    availability === null
-      ? null
-      : linkedThreadControlRestrictionNotice(availability, { via, label: surface.label }, m);
+  const restriction: LinkedThreadControlFailure | null =
+    availability !== null
+      ? linkedThreadControlRestrictionNotice(availability, { via, label: surface.label }, m)
+      : viaSupportsControlState && controlStateQuery.failure !== null
+        ? {
+            ...linkedThreadControlFailure(
+              controlStateQuery.failure,
+              { via, label: surface.label },
+              m,
+            ),
+            blocksControl: true,
+            retryable: true,
+          }
+        : null;
   const canControl =
     localEligible && (!viaSupportsControlState || (availability !== null && availability.canSend));
   const canApprove = canControl && (availability === null || availability.canApprove);
@@ -348,15 +363,19 @@ export function useLinkedThreadControl(
   const [sending, setSending] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [respondingRequestId, setRespondingRequestId] = useState<RuntimeRequestId | null>(null);
-  const errorScopeKey = `${surface.viaEnvironmentId}:${surface.environmentId}:${surface.threadId}:${availability?.canSend ?? "pending"}:${availability?.reason ?? "none"}`;
+  const errorScopeKey = `${surface.viaEnvironmentId}:${surface.environmentId}:${surface.threadId}:${liveRevision ?? ""}:${availability?.canSend ?? "pending"}:${availability?.reason ?? "none"}`;
   const [controlErrorState, setControlErrorState] = useState<{
     readonly key: string;
     readonly failure: LinkedThreadControlFailure;
   } | null>(null);
-  const controlError =
+  const rawControlError =
     controlErrorState !== null && controlErrorState.key === errorScopeKey
       ? controlErrorState.failure
       : null;
+  const controlError =
+    rawControlError !== null && availability?.canSend === true
+      ? { ...rawControlError, blocksControl: false }
+      : rawControlError;
 
   const recordFailure = (error: unknown) => {
     const failure = linkedThreadControlFailure(error, { via, label: surface.label }, m);
@@ -430,6 +449,7 @@ export function useLinkedThreadControl(
     canControl,
     canApprove,
     restriction,
+    retryControlState: controlStateQuery.refresh,
     sending,
     interrupting,
     respondingRequestId,

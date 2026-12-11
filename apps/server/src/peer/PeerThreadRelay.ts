@@ -556,6 +556,18 @@ const make = Effect.gen(function* () {
     if (resolved.capabilities.linkThreadControl !== true) {
       return unavailableControl("incompatible", label);
     }
+    // Older peers with `linkThreadControl` but without `linkThreadControlState` may serve SPA HTML
+    // (HTTP 200) on unknown routes; skip probing `/control` and derive availability from link access.
+    if (resolved.capabilities.linkThreadControlState !== true) {
+      return {
+        canSend: true,
+        canInterrupt: true,
+        canApprove: access === "full-access",
+        canAnswerQuestions: true,
+        reason: null,
+        label,
+      };
+    }
     const timeout = PeerLinks.probeTimeout(resolved.url);
     const query = new URLSearchParams({ thread: input.threadId });
     return yield* Effect.scoped(

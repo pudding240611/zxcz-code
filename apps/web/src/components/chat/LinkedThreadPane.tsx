@@ -207,6 +207,7 @@ function LinkedThreadComposer(props: {
   readonly interactive: boolean;
   readonly canApprove: boolean;
   readonly restriction: LinkedThreadControlFailure | null;
+  readonly onRetryControlState?: () => void;
   readonly sending: boolean;
   readonly interrupting: boolean;
   readonly respondingRequestId: RuntimeRequestId | null;
@@ -256,10 +257,16 @@ function LinkedThreadComposer(props: {
   } else if (!props.interactive && props.restriction) {
     banners.push({
       id: "control-restriction",
-      variant: "info",
+      variant: props.restriction.retryable ? "warning" : "info",
       icon: <PlugIcon />,
       title: props.restriction.title,
       description: props.restriction.detail,
+      actions:
+        props.restriction.retryable && props.onRetryControlState ? (
+          <Button size="xs" variant="ghost" onClick={props.onRetryControlState}>
+            <T>Try again</T>
+          </Button>
+        ) : undefined,
     });
   }
 
@@ -402,10 +409,19 @@ export function LinkedThread(props: {
   const m = useMessages();
   const via = useEnvironment(surface.viaEnvironmentId)?.label ?? gt("this environment");
   const { view, error, retry } = useLinkedThreadView(panelRef, surface, props.visible);
-  const control = useLinkedThreadControl(surface, props.visible);
   const [turnItemSource] = useState(() => linkedThreadItemSource(surface));
   const label = surface.label;
   const projection = view?.thread.projection ?? null;
+  const working = projection !== null && isLinkedThreadWorking(projection);
+  const controlRevision =
+    projection === null
+      ? undefined
+      : `${projection.thread.runtimeMode}/${projection.thread.interactionMode}/${working ? "working" : "idle"}`;
+  const control = useLinkedThreadControl(
+    surface,
+    props.visible && projection !== null,
+    controlRevision,
+  );
   const connection = useConnectLinkedEnvironment(panelRef, surface);
   const connectState = connection.state;
   const connecting = connectState.phase === "connecting";
@@ -486,7 +502,6 @@ export function LinkedThread(props: {
       {gt("Open this thread on {label} to see this visual.", { label })}
     </p>
   ));
-  const working = projection !== null && isLinkedThreadWorking(projection);
   const historyControls: MessagesTimelineHistoryControls | undefined =
     view === null || view.thread.historyCursor === null
       ? undefined
@@ -584,6 +599,7 @@ export function LinkedThread(props: {
                 interactive={interactive}
                 canApprove={control.canApprove}
                 restriction={control.restriction}
+                onRetryControlState={control.retryControlState}
                 sending={control.sending}
                 interrupting={control.interrupting}
                 respondingRequestId={control.respondingRequestId}

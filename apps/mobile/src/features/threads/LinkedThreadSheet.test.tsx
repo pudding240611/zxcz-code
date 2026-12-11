@@ -52,6 +52,7 @@ vi.mock("../../state/linkedThread", () => ({
     canControl: false,
     canApprove: false,
     restriction: null,
+    retryControlState: () => {},
     sending: false,
     interrupting: false,
     respondingRequestId: null,
