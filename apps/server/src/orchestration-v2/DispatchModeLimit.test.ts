@@ -412,6 +412,40 @@ it.layer(layerWithCeiling)("runtime mode ceiling", (it) => {
         yield* Fiber.join(removeFiber);
         yield* Fiber.join(createFiber);
         assert.equal((yield* projections.getThreadShell(threadId))?.worktreePath, alias);
+
+        // thread.fork also waits on withWorktreeRemoveReservation for the source worktree.
+        const removeForkEntered = yield* Deferred.make<void>();
+        const releaseForkRemove = yield* Deferred.make<void>();
+        const removeForkFiber = yield* withWorktreeRemoveReservation(
+          fs,
+          path,
+          worktree,
+          Deferred.succeed(removeForkEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseForkRemove)),
+          ),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(removeForkEntered);
+
+        const forkTargetId = ThreadId.make("thread:worktree-fork-reserved");
+        const forkFiber = yield* orchestrator
+          .dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make(`fork:${forkTargetId}`),
+            sourceThreadId: threadId,
+            targetThreadId: forkTargetId,
+            sourcePoint: { type: "latest_stable" },
+            sideChat: true,
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        assert.isNull(yield* projections.getThreadShell(forkTargetId));
+
+        yield* Deferred.succeed(releaseForkRemove, undefined);
+        yield* Fiber.join(removeForkFiber);
+        yield* Fiber.join(forkFiber);
+        assert.equal((yield* projections.getThreadShell(forkTargetId))?.worktreePath, alias);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

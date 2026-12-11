@@ -30,7 +30,7 @@ export const withWorkspaceLease = <A, E, R>(
 // Kept apart from withWorkspaceLease because that lease is non-reentrant and
 // restores call Git work that leases the project root.
 interface Reservation {
-  readonly cwd: string;
+  readonly cwds: ReadonlyArray<string>;
   readonly kind: "restore" | "turn-start" | "worktree-remove" | "worktree-bind";
 }
 
@@ -53,7 +53,12 @@ const conflicts = (path: Path.Path, a: Reservation, b: Reservation) => {
     b.kind === "worktree-remove" ||
     (a.kind === "restore" && (b.kind === "restore" || b.kind === "turn-start")) ||
     (b.kind === "restore" && a.kind === "turn-start");
-  return excludes && (contains(path, a.cwd, b.cwd) || contains(path, b.cwd, a.cwd));
+  return (
+    excludes &&
+    a.cwds.some((aCwd) =>
+      b.cwds.some((bCwd) => contains(path, aCwd, bCwd) || contains(path, bCwd, aCwd)),
+    )
+  );
 };
 
 const reserve = (path: Path.Path, reservation: Reservation): Effect.Effect<void> =>
@@ -105,6 +110,25 @@ export const canonicalizeExistingAncestor = (
     ? Effect.succeed(target)
     : canonicalizePath(fileSystem, path, target);
 
+const reservationPaths = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  cwd: string,
+) {
+  if (cwd.length === 0 || isNetworkPath(cwd)) return [cwd];
+  const resolved = path.resolve(cwd);
+  const canonical = yield* canonicalizeExistingAncestor(fileSystem, path, resolved);
+  const parent = path.dirname(resolved);
+  const parentCanonical =
+    parent === resolved
+      ? canonical
+      : path.join(
+          yield* canonicalizeExistingAncestor(fileSystem, path, parent),
+          path.basename(resolved),
+        );
+  return [...new Set([resolved, parentCanonical, canonical])];
+});
+
 const withReservation =
   (kind: Reservation["kind"]) =>
   <A, E, R>(
@@ -113,9 +137,9 @@ const withReservation =
     cwd: string,
     effect: Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E, R> =>
-    canonicalizeExistingAncestor(fileSystem, path, cwd).pipe(
-      Effect.flatMap((canonical) => {
-        const reservation: Reservation = { cwd: canonical, kind };
+    reservationPaths(fileSystem, path, cwd).pipe(
+      Effect.flatMap((cwds) => {
+        const reservation: Reservation = { cwds, kind };
         return reserve(path, reservation).pipe(
           Effect.andThen(effect),
           Effect.ensuring(release(reservation)),

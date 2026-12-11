@@ -552,6 +552,7 @@ const make = Effect.gen(function* () {
           pathKey(projectPath) === pathKey(worktreePath) || inside(worktreePath, projectPath),
       );
     for (const project of projects) {
+      if (isNetworkPath(project.workspaceRoot)) continue;
       const projectPath = path.resolve(project.workspaceRoot);
       if (contains(projectPath)) return true;
       const realPath = yield* fs
@@ -576,11 +577,10 @@ const make = Effect.gen(function* () {
     `.pipe(NodeSqliteClient.readOnly);
     const referenced = new Set<string>();
     for (const row of rows) {
+      if (isNetworkPath(row.worktreePath)) continue;
       const resolved = path.resolve(row.worktreePath);
       referenced.add(pathKey(resolved));
-      referenced.add(
-        pathKey(yield* fs.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved))),
-      );
+      referenced.add(pathKey(yield* canonicalizeExistingAncestor(fs, path, resolved)));
     }
     const referencedAncestors = new Set<string>();
     for (let ancestor of referenced) {
@@ -591,7 +591,9 @@ const make = Effect.gen(function* () {
     }
     const projectRoots = (yield* Effect.forEach(
       yield* Effect.filter(projects, (project) =>
-        fs.exists(path.resolve(project.workspaceRoot)).pipe(Effect.orElseSucceed(() => true)),
+        isNetworkPath(project.workspaceRoot)
+          ? Effect.succeed(false)
+          : fs.exists(path.resolve(project.workspaceRoot)).pipe(Effect.orElseSucceed(() => true)),
       ),
       (project) => {
         const resolved = path.resolve(project.workspaceRoot);

@@ -17561,9 +17561,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         source === null ||
         target !== null ||
         (command.sideChat === true && source.lineage.sideChat === true);
-      return yield* skipsSourceLock
-        ? dispatch
-        : threadDispatch.withLock(command.sourceThreadId, dispatch);
+      if (skipsSourceLock) return yield* dispatch;
+      return yield* threadDispatch.withLock(
+        command.sourceThreadId,
+        Effect.gen(function* () {
+          const lockedSource = yield* findThread(command.sourceThreadId);
+          return yield* lockedSource?.worktreePath == null
+            ? dispatch
+            : withWorktreeBindReservation(fileSystem, path, lockedSource.worktreePath, dispatch);
+        }),
+      );
     }
     if (
       command.type === "thread.delete" ||

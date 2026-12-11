@@ -4566,14 +4566,15 @@ it.effect(
         expect(initialReport.counts.removed).toBe(0);
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
 
-        // 2. Automatic cleanup waits on an overlapping withWorktreeBindReservation and rechecks occupancy.
+        // 2. Automatic cleanup waits on an overlapping withWorktreeBindReservation — even when
+        // the binding targets an outbound symlink inside the worktree — and rechecks occupancy.
         fixture.setThreads([]);
         const bindEntered = yield* Deferred.make<void>();
         const releaseBind = yield* Deferred.make<void>();
         const bindFiber = yield* withWorktreeBindReservation(
           fixture.fs,
           path,
-          fixture.worktree,
+          internalLink,
           Effect.gen(function* () {
             yield* Deferred.succeed(bindEntered, undefined);
             yield* Deferred.await(releaseBind);

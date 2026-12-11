@@ -19,16 +19,14 @@ const annexedAdminDir = Effect.fn("WorktreeRemoval.annexedAdminDir")(
     if (isNetworkPath(worktreePath)) return Option.none<string>();
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const adminDir = path.resolve(
-      worktreePath,
-      yield* fileSystem.readLink(path.join(worktreePath, ".git")),
-    );
-    const pointsBackTo = path.dirname(
-      path.resolve(
-        adminDir,
-        (yield* fileSystem.readFileString(path.join(adminDir, "gitdir"))).trim(),
-      ),
-    );
+    const linkTarget = yield* fileSystem.readLink(path.join(worktreePath, ".git"));
+    if (isNetworkPath(linkTarget)) return Option.none<string>();
+    const adminDir = path.resolve(worktreePath, linkTarget);
+    if (isNetworkPath(adminDir)) return Option.none<string>();
+    const gitdirTarget = (yield* fileSystem.readFileString(path.join(adminDir, "gitdir"))).trim();
+    if (isNetworkPath(gitdirTarget)) return Option.none<string>();
+    const pointsBackTo = path.dirname(path.resolve(adminDir, gitdirTarget));
+    if (isNetworkPath(pointsBackTo)) return Option.none<string>();
     return (yield* fileSystem.realPath(pointsBackTo)) === (yield* fileSystem.realPath(worktreePath))
       ? Option.some(adminDir)
       : Option.none();
@@ -42,8 +40,16 @@ export const isLinkedWorktree = Effect.fn("WorktreeRemoval.isLinkedWorktree")(fu
   if (isNetworkPath(worktreePath)) return false;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const gitEntry = path.join(worktreePath, ".git");
+  const entryStat = yield* fileSystem.lstat(gitEntry);
+  if (entryStat.type === "File") return true;
+  if (entryStat.type !== "SymbolicLink") return false;
+  const linkTarget = yield* fileSystem.readLink(gitEntry);
+  if (isNetworkPath(linkTarget) || isNetworkPath(path.resolve(worktreePath, linkTarget))) {
+    return false;
+  }
   return (
-    (yield* fileSystem.stat(path.join(worktreePath, ".git"))).type === "File" ||
+    (yield* fileSystem.stat(gitEntry)).type === "File" ||
     Option.isSome(yield* annexedAdminDir(worktreePath))
   );
 });
