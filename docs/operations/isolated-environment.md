@@ -36,10 +36,14 @@ docker compose exec server t3 auth pairing create --ttl 5m --base-url "$PAIR_BAS
 
 - **本机或有 SSH 的 Mac：** 本机使用已发布端口的 loopback URL。远程 Mac 可用普通 SSH 到宿主机的本地端口转发，再使用 Mac 的 loopback URL。不要使用可能在宿主机另启服务的桌面 SSH 安装流程。
 - **Mac 或 iOS 经 HTTPS 直连：** 设备加入同一 tailnet，启用 MagicDNS 和 HTTPS。在**宿主机**设置 `HOST_PORT` 为已发布端口，按 [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) 执行 `tailscale serve --bg "http://localhost:$HOST_PORT"`。只通过 tailnet 策略授权所需设备，不用 Funnel。以输出的 HTTPS 地址为 `PAIR_BASE`；原生客户端在 **Settings → Environments → Add environment** 填此地址和一次性 `Token`，浏览器使用 `Pair URL`。每台设备签发一个新 token；不要分享可能包含临时配对信息的容器日志。
+- **接入控制中枢（Peer Link）：** 若要由常驻 VPS 中枢跨机委派任务到此隔离环境，在两边开启 **Settings → Labs → Linked environments**，先让中枢通过 tailnet HTTPS（`tailscale serve`）可达此环境，再在隔离环境签发 Peer Link 配对码并在中枢完成链接。高敏环境只授所需最小权限，不要开 `full-access` Peer Link。
 
 ## 在环境内登录 Provider
 
-用 `docker compose exec server bash` 以 `dev` 进入同一容器。在容器内按 [Claude Code 安装指南](https://code.claude.com/docs/en/setup) 或 [Codex 安装指南](https://developers.openai.com/codex/cli) 安装所需 CLI；npm 全局前缀已设为 `/state/.local`，不需要 sudo。Claude 订阅用 `claude auth login`（不加面向 API 计费的 `--console`）；Codex 在账户或工作区允许设备码时可用 `codex login --device-auth`。在自己的浏览器完成 CLI 的官方流程，再用 `claude auth status` 或 `codex login status` 检查。
+用 `docker compose exec server bash` 以 `dev` 进入同一容器。npm 全局前缀已设为 `/state/.local`（位于持久化状态卷且已在 `PATH` 中），不需要 sudo：
+
+- **Claude Code / Codex：** 容器内直接通过 npm 装入 `/state/.local/bin`（兼容受控出口的 `registry.npmjs.org` 白名单），例如 `npm install -g @anthropic-ai/claude-code @openai/codex`，也可按 [Claude Code 安装指南](https://code.claude.com/docs/en/setup) 或 [Codex 安装指南](https://developers.openai.com/codex/cli) 安装。Claude 订阅用 `claude auth login`（不加面向 API 计费的 `--console`）；Codex 在账户或工作区允许设备码时可用 `codex login --device-auth`。在自己的浏览器完成官方流程后，用 `claude auth status` 或 `codex login status` 检查。
+- **Antigravity (`agy`)：** 在宿主机从官方 manifest（`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json`，ARM64 为 `linux_arm64.json`）获取对应 Linux 架构的 `.tar.gz` 归档与 `sha512`，校验 SHA-512 并解压出其中的 `antigravity` 可执行文件后，复制到容器 `/state/.local/bin/agy`（权限 `0755`，并建 `/state/.local/bin/antigravity` 软链）；若启用了受控出口模式，按需将 Antigravity 运行时用到的 Google API 域名加入 `allowed-domains.txt` 并重建 `egress` 容器。
 
 镜像没有预装账号和凭证。不要复制宿主机登录文件、挂载 SSH agent 或借用宿主机 HOME。容器的 HOME、`T3_HOME` 和原生 `T3CODE_HOME` 都是 `/state`，登录态和 `userdata` 保存在同一独立卷。卷与备份按凭证保管；环境内以同一用户运行的程序也能读该卷。
 
