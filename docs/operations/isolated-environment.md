@@ -22,10 +22,14 @@
    bash verify-isolation.sh "$PROJECT_DIR"
    ```
 
-   若宿主机内存较小（例如 2 GiB 无 Swap 的 VPS），可改用基于已签名 Release 归档的 `Dockerfile.release`（跳过源码全量编译并校验固定 SHA-256，适用于基本模式和受控出口模式）：
+   若宿主机内存较小（例如 2 GiB 无 Swap 的 VPS），可改用校验固定 SHA-256 摘要的 `Dockerfile.release` 直接安装 GitHub Release 归档，跳过源码全量编译：
 
    ```sh
-   ZX_DOCKERFILE=Dockerfile.release docker compose up -d --build server
+   # 基本模式首次启动或全栈启动
+   ZX_DOCKERFILE=Dockerfile.release docker compose up -d --build
+   # 受控出口模式首次启动（启动 egress、ingress 与 server）
+   ZX_DOCKERFILE=Dockerfile.release docker compose -f compose.egress.yml --profile egress up -d --build
+   # 仅升级已在运行的 server 容器时，可在末尾追加 server
    ```
 
    配对后在界面添加 `/workspace/project`。可从 Compose 状态和本机浏览器确认服务确实启动。首次源码构建会拉取源码和依赖，可能较慢。`docker compose down` 保留卷；除非明确要删除环境数据和登录态，否则不要加 `-v`。
@@ -50,7 +54,9 @@ docker compose exec server t3 auth pairing create --ttl 5m --base-url "$PAIR_BAS
 
 ```sh
 docker compose exec -T server bash -s -- --claude --codex < install-provider-clis.sh
-# 若已允许 Antigravity 更新域名（或未开启受控出口），可用 --all 同时安装 agy
+# 若未开启受控出口，或已在 allowed-domains.txt 放行
+# antigravity-cli-auto-updater-974169037036.us-central1.run.app 与 storage.googleapis.com，
+# 可用 --all 同时安装并校验 agy
 ```
 
 - **Claude Code / Codex：** 容器内直接通过 npm 装入 `/state/.local/bin`（兼容受控出口的 `registry.npmjs.org` 白名单），例如 `npm install -g @anthropic-ai/claude-code @openai/codex`，也可按 [Claude Code 安装指南](https://code.claude.com/docs/en/setup) 或 [Codex 安装指南](https://developers.openai.com/codex/cli) 安装。Claude 订阅用 `claude auth login`（不加面向 API 计费的 `--console`）；Codex 在账户或工作区允许设备码时可用 `codex login --device-auth`。在自己的浏览器完成官方流程后，用 `claude auth status` 或 `codex login status` 检查。

@@ -68,8 +68,14 @@ fi
 
 if [ "$install_agy" -eq 1 ]; then
   case "$(uname -m)" in
-    x86_64) agy_platform="linux_amd64" ;;
-    aarch64|arm64) agy_platform="linux_arm64" ;;
+    x86_64)
+      agy_platform="linux_amd64"
+      agy_arch="x64"
+      ;;
+    aarch64|arm64)
+      agy_platform="linux_arm64"
+      agy_arch="arm64"
+      ;;
     *)
       echo "Unsupported architecture for agy: $(uname -m)" >&2
       exit 1
@@ -81,16 +87,31 @@ if [ "$install_agy" -eq 1 ]; then
   trap 'rm -rf "$tmp_dir"' EXIT
 
   echo "Fetching Antigravity manifest (${agy_platform})..."
-  if ! manifest_json="$(curl -fsSL "$manifest_url")"; then
-    echo "Failed to fetch ${manifest_url}. If egress allowlist is active, either temporarily allow the updater domain or copy the verified binary from the host." >&2
+  if ! manifest_json="$(curl -fsS "$manifest_url")"; then
+    echo "Failed to fetch ${manifest_url}. Under egress allowlist, allow both antigravity-cli-auto-updater-974169037036.us-central1.run.app and storage.googleapis.com, or copy the verified binary from the host." >&2
     exit 1
   fi
 
+  # Validate manifest fields against the exact official release path and SHA-512 format
+  # (mirrors apps/server/src/provider/antigravityCliRelease.ts).
   read -r agy_ver agy_url agy_sha < <(
-    printf '%s' "$manifest_json" | node -e '
+    printf '%s' "$manifest_json" | AGY_ARCH="$agy_arch" node -e '
       const fs = require("node:fs");
+      const arch = process.env.AGY_ARCH;
       const data = JSON.parse(fs.readFileSync(0, "utf8"));
-      if (typeof data.version !== "string" || typeof data.url !== "string" || typeof data.sha512 !== "string") {
+      if (
+        typeof data.version !== "string" || !/^\d+\.\d+\.\d+$/.test(data.version) ||
+        typeof data.url !== "string" ||
+        typeof data.sha512 !== "string" || !/^[a-fA-F0-9]{128}$/.test(data.sha512)
+      ) {
+        process.stderr.write("Invalid Antigravity manifest fields.\n");
+        process.exit(1);
+      }
+      const folder = arch === "arm64" ? "linux-arm" : "linux-x64";
+      const prefix = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${data.version}-`;
+      const rest = data.url.startsWith(prefix) ? data.url.slice(prefix.length) : "";
+      if (!/^\d+\//.test(rest) || rest.replace(/^\d+\//, "") !== `${folder}/cli_linux_${arch}.tar.gz`) {
+        process.stderr.write(`Unexpected Antigravity release URL: ${data.url}\n`);
         process.exit(1);
       }
       process.stdout.write(`${data.version} ${data.url} ${data.sha512.toLowerCase()}\n`);
@@ -98,25 +119,62 @@ if [ "$install_agy" -eq 1 ]; then
   )
 
   echo "Downloading agy ${agy_ver}..."
-  curl -fsSL "$agy_url" -o "${tmp_dir}/agy.tar.gz"
+  curl -fsS "$agy_url" -o "${tmp_dir}/agy.tar.gz"
   printf '%s  %s\n' "$agy_sha" "${tmp_dir}/agy.tar.gz" | sha512sum -c -
-  tar -xzf "${tmp_dir}/agy.tar.gz" -C "$tmp_dir"
-  agy_bin="$(find "$tmp_dir" -maxdepth 3 -type f \( -name antigravity -o -name agy \) | head -n 1)"
-  if [ -z "$agy_bin" ]; then
-    echo "Could not locate antigravity executable inside downloaded archive." >&2
-    exit 1
-  fi
+
+  # Verify the archive contains a single safe regular `antigravity` executable without
+  # path traversal, absolute paths, or symlink tricks before extracting.
+  agy_member="$(
+    tar -tvzf "${tmp_dir}/agy.tar.gz" | node -e '
+      const fs = require("node:fs");
+      const lines = fs.readFileSync(0, "utf8").split(/\r?\n/).filter(Boolean);
+      const matches = [];
+      for (const line of lines) {
+        const type = line[0];
+        const parts = line.trim().split(/\s+/);
+        const name = parts.slice(5).join(" ");
+        if (!name || name.startsWith("/") || name.split("/").includes("..")) {
+          process.stderr.write(`Unsafe archive entry: ${name}\n`);
+          process.exit(1);
+        }
+        const normalized = name.replace(/^\.\//, "");
+        if (normalized === "antigravity" || normalized.endsWith("/antigravity")) {
+          if (type !== "-") {
+            process.stderr.write(`Expected regular file for antigravity, got: ${line}\n`);
+            process.exit(1);
+          }
+          matches.push(name);
+        }
+      }
+      if (matches.length !== 1) {
+        process.stderr.write(`Expected exactly one antigravity member, found ${matches.length}.\n`);
+        process.exit(1);
+      }
+      process.stdout.write(matches[0]);
+    '
+  )"
+
+  mkdir -p "${tmp_dir}/extract"
+  tar -xzf "${tmp_dir}/agy.tar.gz" -C "${tmp_dir}/extract" -- "$agy_member"
+  agy_bin="${tmp_dir}/extract/${agy_member}"
+  chmod 0755 "$agy_bin"
+  # Validate the staged executable before replacing the installed binary.
+  staged_agy_version="$("$agy_bin" --version)"
+  [ -n "$staged_agy_version" ]
   install -m 0755 "$agy_bin" /state/.local/bin/agy
   ln -sf /state/.local/bin/agy /state/.local/bin/antigravity
 fi
 
 echo "Installed versions:"
 if [ "$install_claude" -eq 1 ]; then
-  printf '  claude: %s\n' "$(claude --version 2>&1 | head -n 1)"
+  claude_version="$(claude --version)"
+  printf '  claude: %s\n' "$(printf '%s\n' "$claude_version" | head -n 1)"
 fi
 if [ "$install_codex" -eq 1 ]; then
-  printf '  codex:  %s\n' "$(codex --version 2>&1 | head -n 1)"
+  codex_version="$(codex --version)"
+  printf '  codex:  %s\n' "$(printf '%s\n' "$codex_version" | head -n 1)"
 fi
 if [ "$install_agy" -eq 1 ]; then
-  printf '  agy:    %s\n' "$(agy --version 2>&1 | head -n 1)"
+  agy_version="$(agy --version)"
+  printf '  agy:    %s\n' "$(printf '%s\n' "$agy_version" | head -n 1)"
 fi
