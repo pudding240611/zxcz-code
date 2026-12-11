@@ -16598,7 +16598,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         continue;
       }
       nextTaskStates.set(task.id, {
-        state: deliveryRun.status === "cancelled" ? "pending" : "delivered",
+        state:
+          deliveryRun.status === "cancelled" ||
+          (deliveryRun.status === "interrupted" && deliveryRun.startedAt === null)
+            ? "pending"
+            : "delivered",
         observedByRunId: null,
       });
     }
