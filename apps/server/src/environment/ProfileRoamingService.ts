@@ -372,7 +372,10 @@ export const layer = Layer.effect(
     const persistManifest = Effect.fn("ProfileRoamingService.persistManifest")(function* (
       bundle: ProfileRoamingBundle,
       sourceRevisions: Readonly<Record<string, number>>,
-      beforeCommit?: Effect.Effect<void, ProfileRoamingCommitRefusedError>,
+      options?: {
+        readonly beforeCommit?: Effect.Effect<void, ProfileRoamingCommitRefusedError>;
+        readonly requireLinkedEnvironments?: boolean;
+      },
     ) {
       const { roamingDir, bundlePath } = pathsForProfile(bundle.profile);
       const token = (yield* random.uuidV4()).slice(0, 8);
@@ -405,15 +408,36 @@ export const layer = Layer.effect(
           yield* fs.writeFileString(tempManifest, `${encoded}\n`, { mode: PRIVATE_FILE_MODE });
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              const latestProfile = yield* activeProfile;
+              // Run async peer authentication first, then verify linked-environments and active
+              // profile from one settings snapshot right before renaming the manifest.
+              if (options?.beforeCommit !== undefined) {
+                yield* options.beforeCommit;
+              }
+              const latestSettings = yield* settings.getSettings.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProfileRoamingError({
+                      message: `Could not read active environment profile: ${String(cause)}`,
+                    }),
+                ),
+              );
+              if (
+                options?.requireLinkedEnvironments === true &&
+                !latestSettings.linkedEnvironmentsEnabled
+              ) {
+                return yield* new ProfileRoamingCommitRefusedError({
+                  status: 403,
+                  code: "linked_environments_off",
+                  detail: "Linked environments is off on the target machine.",
+                });
+              }
+              const latestProfile =
+                latestSettings.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
               if (latestProfile !== bundle.profile) {
                 return yield* new ProfileRoamingProfileMismatchError({
                   activeProfile: latestProfile,
                   requestedProfile: bundle.profile,
                 });
-              }
-              if (beforeCommit !== undefined) {
-                yield* beforeCommit;
               }
               yield* fs.rename(tempManifest, bundlePath);
               committed = true;
@@ -613,7 +637,10 @@ export const layer = Layer.effect(
               ...sourceRevisions,
               [input.source.environmentId]: input.revision,
             },
-            input.beforeCommit,
+            {
+              ...(input.beforeCommit === undefined ? {} : { beforeCommit: input.beforeCommit }),
+              requireLinkedEnvironments: true,
+            },
           );
           return {
             profile: currentProfile,

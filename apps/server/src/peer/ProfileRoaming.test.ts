@@ -1,6 +1,7 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthSessionId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   type EnvironmentProfileId,
@@ -11,17 +12,20 @@ import {
   ProfileRoamingSaveInput,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import { HttpRouter, HttpServerResponse } from "effect/http";
+import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProfileRoamingService from "../environment/ProfileRoamingService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -620,4 +624,109 @@ it.effect("refuses oversized responses from peers cleanly", () =>
       expect(oversizedResult).toMatchObject({ ok: false, reason: "rejected" });
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
+);
+
+it.effect(
+  "returns 409 and leaves manifest unchanged when profile switches during final commit authorization",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const targetHost = yield* makeProfileRoamingHost({
+          descriptor: peerDescriptor,
+          initialProfile: "work",
+        });
+
+        const authCalls = yield* Ref.make(0);
+        const finalAuthPaused = yield* Deferred.make<void>();
+        const releaseFinalAuth = yield* Deferred.make<void>();
+
+        const gatedAuthLayer = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          authenticateMcpClient: () =>
+            Effect.gen(function* () {
+              const call = yield* Ref.updateAndGet(authCalls, (n) => n + 1);
+              if (call === 3) {
+                yield* Deferred.succeed(finalAuthPaused, undefined);
+                yield* Deferred.await(releaseFinalAuth);
+              }
+              return {
+                sessionId: AuthSessionId.make("session-peer-1"),
+                label: "t3-link:Hub",
+                access: "full-access" as const,
+                peerLink: true,
+              };
+            }),
+        });
+
+        const serverLayer = HttpRouter.serve(LinkProfileHttp.layer, {
+          disableLogger: true,
+        }).pipe(
+          Layer.provideMerge(NodeHttpServer.layerTest),
+          Layer.provide(
+            Layer.succeed(ProfileRoamingService.ProfileRoamingService, targetHost.roaming),
+          ),
+          Layer.provide(targetHost.settingsLayer),
+          Layer.provide(gatedAuthLayer),
+        );
+        const serverContext = yield* Layer.build(serverLayer);
+        const server = yield* HttpServer.HttpServer.pipe(Effect.provide(serverContext));
+        const address = server.address as { readonly port: number };
+        const baseUrl = `http://127.0.0.1:${address.port}`;
+
+        const http = yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer));
+        const pushFiber = yield* Effect.forkChild(
+          http
+            .execute(
+              HttpClientRequest.post(`${baseUrl}${PEER_LINK_PROFILE_BUNDLE_ROUTE}`).pipe(
+                HttpClientRequest.setHeaders({
+                  authorization: "Bearer test-peer-token",
+                  "content-type": "application/json",
+                }),
+                HttpClientRequest.bodyText(
+                  JSON.stringify({
+                    profile: "work",
+                    revision: 1,
+                    expectedTargetRevision: 0,
+                    sourceEnvironmentId: hubDescriptor.environmentId,
+                    skills: [
+                      {
+                        slug: "race-skill",
+                        title: "Race Skill",
+                        description: "",
+                        content: "# Should not commit",
+                      },
+                    ],
+                    mcpTemplates: [],
+                  }),
+                  "application/json",
+                ),
+              ),
+            )
+            .pipe(
+              Effect.flatMap((response) =>
+                response.text.pipe(Effect.map((text) => ({ status: response.status, text }))),
+              ),
+            ),
+        );
+
+        // Wait until staging finished and final beforeCommit authorization is paused, then switch
+        // active profile from work -> personal while leaving linkedEnvironmentsEnabled=true.
+        yield* Deferred.await(finalAuthPaused);
+        yield* Ref.set(targetHost.profileRef, "personal");
+        yield* Deferred.succeed(releaseFinalAuth, undefined);
+
+        const response = yield* Fiber.join(pushFiber);
+        expect(response.status).toBe(409);
+        expect(response.text).toContain("profile_mismatch");
+
+        yield* Ref.set(targetHost.profileRef, "work");
+        const workState = yield* targetHost.roaming.get();
+        expect(workState.bundle.revision).toBe(0);
+        expect(workState.bundle.skills).toEqual([]);
+        const staged = yield* findSkillFiles(fs, path, targetHost.stateDir, "work", "race-skill");
+        expect(staged.stagedDirs).toEqual([]);
+        expect(staged.matches).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
