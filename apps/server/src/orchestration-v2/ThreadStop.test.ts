@@ -2984,12 +2984,43 @@ it.effect(
           )!;
         });
 
-      // Part 1: pre-cutoff queued wake carries olderTask while post-cutoff newerTask is still running.
+      // Part 1: pre-cutoff queued wake carries olderTask while post-cutoff newerTask is still running,
+      // alongside an ordinary pre-cutoff queued prompt that Stop puts on hold and an active turn still interrupting.
       const grandparentId = ThreadId.make("thread:stop-cohort-wake-grandparent");
       yield* createWatchingThread(grandparentId, 98);
       yield* send(grandparentId, "grandparent", "start_immediately");
       const childId = yield* delegate(grandparentId, "child with mixed cohort wake");
       const childRun = (yield* orchestrator.getThreadProjection(childId)).runs[0]!;
+      const childStartedAt = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:stop-cohort-wake:child-running"),
+        type: "run.updated",
+        threadId: childId,
+        runId: childRun.id,
+        occurredAt: childStartedAt,
+        payload: { ...childRun, status: "running", startedAt: childStartedAt },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:stop-cohort-wake:child-provider-turn"),
+        type: "provider-turn.updated",
+        threadId: childId,
+        occurredAt: childStartedAt,
+        payload: {
+          id: ProviderTurnId.make("provider-turn:stop-cohort-wake:child"),
+          providerThreadId: childRun.providerThreadId!,
+          nodeId: childRun.rootNodeId!,
+          runAttemptId: childRun.activeAttemptId!,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "running",
+          startedAt: childStartedAt,
+          completedAt: null,
+        },
+      });
+      // Queue an ordinary pre-cutoff user prompt that Stop will hold.
+      yield* send(childId, "ordinary-queued-prompt", "queue_after_active");
+      const ordinaryPromptRun = (yield* orchestrator.getThreadProjection(childId)).runs.at(-1)!;
+      assert.equal(ordinaryPromptRun.status, "queued");
       const olderGrandchildId = yield* delegateOnRun(childId, childRun, "older grandchild");
 
       // Complete olderGrandchildId so Orchestrator reserves and queues a pre-cutoff wake on childId.
@@ -3023,7 +3054,7 @@ it.effect(
         (task) => task.childThreadId === newerGrandchildId,
       )!;
 
-      // Run the delayed Stop walk.
+      // Run the delayed Stop walk while childRun is still running (provider turn still interrupting).
       yield* threads.stopDelegatedTasks({
         threadId: grandparentId,
         commandId: stopCommandId,
@@ -3031,20 +3062,25 @@ it.effect(
       });
 
       const childAfterStop = yield* orchestrator.getThreadProjection(childId);
+      const ordinaryAfterStop = childAfterStop.runs.find((run) => run.id === ordinaryPromptRun.id)!;
       const wakeAfterStop = childAfterStop.runs.find((run) => run.id === preCutoffWakeRun.id)!;
       const childRunAfterStop = childAfterStop.runs.find((run) => run.id === childRun.id)!;
       const olderAfterStop = childAfterStop.subagents.find((task) => task.id === olderTask.id)!;
       const newerAfterStop = childAfterStop.subagents.find((task) => task.id === newerTask.id)!;
 
-      // The pre-cutoff task is disposed and its queued wake is cancelled; the cohort stays open
-      // with delivery cleared so newerTask schedules a fresh unheld wake when it completes.
+      // The ordinary pre-cutoff prompt is held, olderTask is disposed and its queued wake is cancelled,
+      // and the cohort stays open with delivery cleared so newerTask schedules a fresh unheld wake.
+      assert.equal(ordinaryAfterStop.status, "queued");
+      assert.isTrue(ordinaryAfterStop.queueHeld === true);
+      assert.equal(childRunAfterStop.status, "running");
       assert.equal(olderAfterStop.completionDelivery?.state, "disposed");
       assert.equal(wakeAfterStop.status, "cancelled");
       assert.equal(childRunAfterStop.delegatedCompletion?.disposition, "open");
       assert.isNull(childRunAfterStop.delegatedCompletion?.delivery);
       assert.notEqual(newerAfterStop.completionDelivery?.state, "disposed");
 
-      // Completing newerGrandchildId now reserves a fresh wake carrying only newerTask.
+      // Completing newerGrandchildId while childRun is still interrupting and ordinaryPromptRun is held
+      // reserves and queues a fresh replacement wake that does NOT inherit queueHeld.
       yield* completeChild(newerGrandchildId, "stop-cohort-wake:newer", "NEWER_RESULT");
       yield* orchestrator.recoverDelegatedTasks;
 
@@ -3061,7 +3097,7 @@ it.effect(
         "post-cutoff-newer",
       );
       assert.notEqual(freshWakeRun.id, preCutoffWakeRun.id);
-      assert.notEqual(freshWakeRun.status, "cancelled");
+      assert.equal(freshWakeRun.status, "queued");
       assert.isFalse(freshWakeRun.queueHeld === true);
 
       // Part 2: if a post-cutoff sibling already coalesced into a pre-cutoff queued wake before
