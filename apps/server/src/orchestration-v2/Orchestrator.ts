@@ -16583,6 +16583,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
 
+    const deliveryAcceptedByProvider =
+      deliveryRun.status === "interrupted"
+        ? yield* projectionStore.getThreadRecords(threadId, ["attempts", "providerTurns"]).pipe(
+            Effect.map((records) => {
+              const runAttemptIds = new Set(
+                records.attempts
+                  .filter((attempt) => attempt.runId === deliveryRun.id)
+                  .map((attempt) => attempt.id),
+              );
+              if (deliveryRun.activeAttemptId !== null) {
+                runAttemptIds.add(deliveryRun.activeAttemptId);
+              }
+              return records.providerTurns.some(
+                (turn) => turn.runAttemptId !== null && runAttemptIds.has(turn.runAttemptId),
+              );
+            }),
+          )
+        : true;
+
     const now = yield* DateTime.now;
     const nextTaskStates = new Map<
       OrchestrationV2Subagent["id"],
@@ -16600,7 +16619,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       nextTaskStates.set(task.id, {
         state:
           deliveryRun.status === "cancelled" ||
-          (deliveryRun.status === "interrupted" && deliveryRun.startedAt === null)
+          (deliveryRun.status === "interrupted" && !deliveryAcceptedByProvider)
             ? "pending"
             : "delivered",
         observedByRunId: null,

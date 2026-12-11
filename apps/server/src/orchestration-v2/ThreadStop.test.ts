@@ -3231,15 +3231,15 @@ it.effect(
         },
       });
       yield* projections.apply({
-        id: EventId.make("event:stop-starting-wake:wake-starting"),
+        id: EventId.make("event:stop-starting-wake:wake-running-pre-provider"),
         type: "run.updated",
         threadId: startingChildId,
         runId: latestWakeRun.id,
         occurredAt: atStarting,
-        payload: { ...latestWakeRun, status: "starting", startedAt: null },
+        payload: { ...latestWakeRun, status: "running", startedAt: atStarting },
       });
 
-      // Delayed scoped Stop interrupts the pre-start wake; finalization reserves a fresh wake
+      // Delayed scoped Stop interrupts the pre-submission wake; finalization reserves a fresh wake
       // carrying only startingNewerTask.
       yield* threads.stopDelegatedTasks({
         threadId: startingGrandparentId,
@@ -3261,7 +3261,7 @@ it.effect(
       )!.delegatedCompletion;
 
       assert.equal(interruptedWake.status, "interrupted");
-      assert.isNull(interruptedWake.startedAt);
+      assert.isNotNull(interruptedWake.startedAt);
       assert.equal(startingOlderAfter.completionDelivery?.state, "disposed");
       assert.notEqual(startingNewerAfter.completionDelivery?.state, "delivered");
       assert.equal(startingCohortAfter?.disposition, "open");
