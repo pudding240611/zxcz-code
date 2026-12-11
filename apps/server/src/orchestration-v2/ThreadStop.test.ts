@@ -23,6 +23,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -689,21 +690,219 @@ it.effect(
       assert.isTrue(Exit.isFailure(stopExit));
       assert.deepEqual((yield* threadState(allowedChildId)).runs, ["interrupted"]);
       assert.deepEqual((yield* threadState(raisedChildId)).runs, ["starting"]);
-      const [settledRow] = yield* sql<{ readonly status: string }>`
-        SELECT status FROM orchestration_v2_effect_outbox
+      const [settledRow] = yield* sql<{
+        readonly status: string;
+        readonly payload_json: string;
+      }>`
+        SELECT status, payload_json FROM orchestration_v2_effect_outbox
         WHERE command_id = ${stopCommandId} AND effect_type = 'delegated-tasks.stop'
       `;
-      assert.equal(settledRow?.status, "succeeded");
+      assert.equal(settledRow?.status, "failed");
+      const settledRequest = decodeEffectRequestJson(settledRow!.payload_json);
+      if (settledRequest.type !== "delegated-tasks.stop") {
+        assert.fail("Expected delegated-tasks.stop request");
+      }
+      assert.deepEqual(settledRequest.modeRefusal, {
+        threadId: raisedChildId,
+        mode: "runtime",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
 
-      // Retrying the same stop command after settlement does not re-walk the live tree
+      // Retrying the same stop command replays the mode refusal without re-walking the live tree
       // and cannot interrupt new work started on a child afterwards.
       yield* send(allowedChildId, "new-work", "start_immediately");
+      const refusedRef = yield* Ref.make<
+        | {
+            readonly threadId: ThreadId;
+            readonly mode: "runtime" | "interaction";
+            readonly runtimeMode:
+              | "approval-required"
+              | "auto-accept-edits"
+              | "auto"
+              | "full-access";
+            readonly interactionMode: "plan" | "default";
+          }
+        | undefined
+      >(undefined);
+      const retryExit = yield* Effect.exit(
+        threads
+          .stopDelegatedTasks({
+            threadId: parentThreadId,
+            commandId: stopCommandId,
+            settleOutbox: true,
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, {
+              ...request.modeLimit,
+              refused: refusedRef,
+            }),
+          ),
+      );
+      assert.isTrue(Exit.isFailure(retryExit));
+      assert.deepEqual(yield* Ref.get(refusedRef), settledRequest.modeRefusal);
+      assert.deepEqual((yield* threadState(allowedChildId)).runs, ["interrupted", "starting"]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "retrying a failed Stop skips previously-idle children and does not interrupt newer work",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const sql = yield* SqlClient.SqlClient;
+      const parentThreadId = ThreadId.make("thread:stop-retry-idle-parent");
+      yield* createWatchingThread(parentThreadId, 91);
+      yield* send(parentThreadId, "parent", "start_immediately");
+
+      const idleChildId = yield* delegate(parentThreadId, "idle child");
+      const idleRun = (yield* projections.getThreadRecords(idleChildId, ["runs"])).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("stop-retry:finish-idle-child"),
+        threadId: idleChildId,
+        runId: idleRun.id,
+      });
+      yield* sql`UPDATE orchestration_v2_projection_subagents SET status = 'completed' WHERE child_thread_id = ${idleChildId}`;
+
+      const activeChildId = yield* delegate(parentThreadId, "active child");
+      const stopCommandId = CommandId.make("stop-retry:parent-stop");
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: stopCommandId,
+        threadId: parentThreadId,
+      });
+
+      // Simulate a transient failure on the active child on attempt 1 while idleChildId is idle.
+      let failActiveChild = true;
+      const attempt1Exit = yield* Effect.exit(
+        orchestrator.runInlineDelegatedTasksStop(stopCommandId, (progress) =>
+          Effect.gen(function* () {
+            // Mark idle child settled during attempt 1 (as stopDelegatedTasksWalk does).
+            progress.excludedStopThreadIds.add(idleChildId);
+            progress.settledSubtreeThreadIds.add(idleChildId);
+            if (failActiveChild) {
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: stopCommandId,
+                commandType: "thread.stop",
+                cause: "transient failure stopping active child",
+              });
+            }
+          }),
+        ),
+      );
+      assert.isTrue(Exit.isFailure(attempt1Exit));
+
+      // Now idleChildId starts brand-new work after attempt 1 failed.
+      yield* send(idleChildId, "post-stop-work", "start_immediately");
+      assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
+
+      // Retrying Stop with the same commandId stops activeChildId without interrupting idleChildId.
+      failActiveChild = false;
       yield* threads.stopDelegatedTasks({
         threadId: parentThreadId,
         commandId: stopCommandId,
         settleOutbox: true,
       });
-      assert.deepEqual((yield* threadState(allowedChildId)).runs, ["interrupted", "starting"]);
+      assert.deepEqual((yield* threadState(activeChildId)).runs, ["interrupted"]);
+      assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "inline MCP Stop surfaces a modeRefusal persisted by a worker that claimed the row first",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const parentThreadId = ThreadId.make("thread:stop-worker-race-parent");
+      yield* createWatchingThread(parentThreadId, 92);
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("stop-worker-race:parent-mode"),
+        threadId: parentThreadId,
+        runtimeMode: "approval-required",
+      });
+      yield* send(parentThreadId, "parent", "start_immediately");
+      const raisedChildId = yield* delegate(parentThreadId, "raised child");
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("stop-worker-race:child-mode"),
+        threadId: raisedChildId,
+        runtimeMode: "full-access",
+      });
+
+      const stopCommandId = CommandId.make("stop-worker-race:parent-stop");
+      yield* orchestrator
+        .dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId: parentThreadId,
+        })
+        .pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+          }),
+        );
+
+      // Simulate the background EffectWorker claiming the row first and persisting modeRefusal.
+      const effectId = `effect:${stopCommandId}:delegated-tasks.stop`;
+      const claimed = yield* outbox.claimById({ effectId, workerId: "worker:race" });
+      assert.isTrue(claimed._tag === "Some");
+      const modeRefusal = {
+        threadId: raisedChildId,
+        mode: "runtime" as const,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      };
+      assert.isTrue(
+        yield* outbox.fail({
+          effectId,
+          workerId: "worker:race",
+          error: "Descendant above mode limit.",
+          request: {
+            type: "delegated-tasks.stop",
+            modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
+            modeRefusal,
+          },
+        }),
+      );
+
+      // The inline MCP stop now receives the exact mode refusal instead of false success.
+      const refusedRef = yield* Ref.make<
+        | {
+            readonly threadId: ThreadId;
+            readonly mode: "runtime" | "interaction";
+            readonly runtimeMode:
+              | "approval-required"
+              | "auto-accept-edits"
+              | "auto"
+              | "full-access";
+            readonly interactionMode: "plan" | "default";
+          }
+        | undefined
+      >(undefined);
+      const inlineExit = yield* Effect.exit(
+        threads
+          .stopDelegatedTasks({
+            threadId: parentThreadId,
+            commandId: stopCommandId,
+            settleOutbox: true,
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              refused: refusedRef,
+            }),
+          ),
+      );
+      assert.isTrue(Exit.isFailure(inlineExit));
+      assert.deepEqual(yield* Ref.get(refusedRef), modeRefusal);
     }).pipe(Effect.provide(layerTest)),
 );
 

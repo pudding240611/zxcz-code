@@ -420,4 +420,64 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       assert.equal(offered[0]?.threadId, parent.threadId);
     }),
   );
+
+  it.effect(
+    "preserves a cancellation's stopModeLimit when a late follower failure report arrives",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const parent = yield* seedLiveParent("late-failure-keeps-ceiling");
+        const recorded = yield* orchestrator.dispatch({
+          type: "delegated_task.remote.request",
+          commandId: CommandId.make("command:remote-delegate:late-failure"),
+          parentThreadId: parent.threadId,
+          parentRunId: parent.runId,
+          parentNodeId: parent.rootNodeId,
+          task: "Run on linked host.",
+          driver: ProviderDriverKind.make("remote"),
+          modelSelection,
+          remoteChild,
+          completionWake: "always",
+        });
+        const taskEvent = recorded.storedEvents.find(
+          (stored) => stored.event.type === "subagent.updated",
+        );
+        const taskId =
+          taskEvent?.event.type === "subagent.updated" ? taskEvent.event.payload.id : undefined;
+        assert.isDefined(taskId);
+
+        const ceiling = {
+          runtimeMode: "approval-required" as const,
+          interactionMode: "default" as const,
+        };
+        yield* orchestrator.dispatch({
+          type: "delegated_task.remote.complete",
+          commandId: CommandId.make("command:remote-cancel:restricted"),
+          parentThreadId: parent.threadId,
+          taskId: taskId!,
+          status: "cancelled",
+          result: "Cancelled by restricted caller.",
+          stopModeLimit: ceiling,
+        });
+
+        // A follower that read the open task before cancel committed reports failure without a ceiling.
+        const lateFailure = yield* orchestrator
+          .dispatch({
+            type: "delegated_task.remote.complete",
+            commandId: CommandId.make("command:remote-follow-gave-up"),
+            parentThreadId: parent.threadId,
+            taskId: taskId!,
+            status: "failed",
+            result: "Following the thread failed repeatedly.",
+          })
+          .pipe(Effect.flip);
+        assert.equal(lateFailure._tag, "OrchestratorDispatchError");
+
+        const projection = yield* orchestrator.getThreadProjection(parent.threadId);
+        const task = projection.subagents.find((candidate) => candidate.id === taskId);
+        assert.equal(task?.status, "cancelled");
+        assert.deepEqual(task?.remoteChild?.stopModeLimit, ceiling);
+        assert.isUndefined(task?.remoteChild?.stopCount);
+      }),
+  );
 });

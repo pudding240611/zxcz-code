@@ -33,10 +33,12 @@ import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
+const isThreadAboveModeLimitError = Schema.is(Orchestrator.OrchestratorThreadAboveModeLimitError);
 
 export class OrchestrationEffectExecutionError extends Schema.TaggedError<OrchestrationEffectExecutionError>()(
   "OrchestrationEffectExecutionError",
@@ -44,6 +46,8 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
     effectId: Schema.String,
     effectType: Schema.String,
     cause: Schema.optional(Schema.Defect()),
+    updatedRequest: Schema.optional(EffectOutbox.OrchestrationEffectRequestV2),
+    terminalFailure: Schema.optional(Schema.Boolean),
   },
 ) {}
 
@@ -749,31 +753,48 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "delegated-tasks.stop": {
+            const progress: Orchestrator.DelegatedTasksStopProgress = {
+              excludedStopThreadIds: new Set(effect.request.excludedStopThreadIds ?? []),
+              settledSubtreeThreadIds: new Set(effect.request.settledSubtreeThreadIds ?? []),
+            };
             const stop = threads.stopDelegatedTasks({
               threadId: effect.threadId,
               commandId: effect.commandId,
               reason: effect.request.reason,
+              progress,
             });
             return (
               effect.request.modeLimit === undefined
                 ? stop
                 : Effect.provideService(stop, DispatchModeLimit, effect.request.modeLimit)
             ).pipe(
-              Effect.catchTags({
-                OrchestratorThreadAboveModeLimitError: (cause) =>
-                  Effect.logInfo("Skipped stopping descendant thread above caller mode limit", {
-                    effectId: effect.id,
-                    threadId: cause.threadId,
-                  }),
+              Effect.mapError((cause) => {
+                const modeRefusal = isThreadAboveModeLimitError(cause)
+                  ? {
+                      threadId: cause.threadId,
+                      mode: cause.mode,
+                      runtimeMode: cause.runtimeMode,
+                      interactionMode: cause.interactionMode,
+                    }
+                  : undefined;
+                const updatedRequest: EffectOutbox.OrchestrationEffectRequestV2 = {
+                  ...effect.request,
+                  ...(progress.excludedStopThreadIds.size === 0
+                    ? {}
+                    : { excludedStopThreadIds: [...progress.excludedStopThreadIds] }),
+                  ...(progress.settledSubtreeThreadIds.size === 0
+                    ? {}
+                    : { settledSubtreeThreadIds: [...progress.settledSubtreeThreadIds] }),
+                  ...(modeRefusal === undefined ? {} : { modeRefusal }),
+                };
+                return new OrchestrationEffectExecutionError({
+                  effectId: effect.id,
+                  effectType: effect.request.type,
+                  cause,
+                  updatedRequest,
+                  ...(modeRefusal === undefined ? {} : { terminalFailure: true }),
+                });
               }),
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
             );
           }
         }
@@ -1024,22 +1045,36 @@ export const layerWithOptions = (
           }
 
           const error = Cause.pretty(exit.cause);
+          const executionFailure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+          const updatedRequest = isOrchestrationEffectExecutionError(executionFailure)
+            ? executionFailure.updatedRequest
+            : undefined;
+          const terminalFailure =
+            isOrchestrationEffectExecutionError(executionFailure) &&
+            executionFailure.terminalFailure === true;
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
           yield* Effect.logWarning("Orchestration effect execution failed", {
             effectId: effect.id,
             effectType: effect.request.type,
             attemptCount: effect.attemptCount,
             nonRetryable,
+            terminalFailure,
             error,
           });
           const updated = nonRetryable
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : effect.attemptCount >= maxAttempts &&
-                (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause))
+            : terminalFailure ||
+                (effect.attemptCount >= maxAttempts &&
+                  (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause)))
               ? yield* outbox
-                  .fail({ effectId: effect.id, workerId, error })
+                  .fail({
+                    effectId: effect.id,
+                    workerId,
+                    error,
+                    ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
+                  })
                   .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
               : yield* outbox
                   .retry({
@@ -1047,6 +1082,7 @@ export const layerWithOptions = (
                     workerId,
                     error,
                     delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
+                    ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (!updated) {

@@ -151,6 +151,16 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
         interactionMode: ProviderInteractionMode,
       }),
     ),
+    excludedStopThreadIds: Schema.optional(Schema.Array(ThreadId)),
+    settledSubtreeThreadIds: Schema.optional(Schema.Array(ThreadId)),
+    modeRefusal: Schema.optional(
+      Schema.Struct({
+        threadId: ThreadId,
+        mode: Schema.Literals(["runtime", "interaction"]),
+        runtimeMode: RuntimeMode,
+        interactionMode: ProviderInteractionMode,
+      }),
+    ),
   }),
 ]);
 export type OrchestrationEffectRequestV2 = typeof OrchestrationEffectRequestV2.Type;
@@ -270,11 +280,11 @@ export interface EffectOutboxV2Shape {
     readonly excludeRestartContinuations?: boolean;
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
-  /** Claims a specific pending effect by id so an inline caller can settle it without racing the worker. */
+  /** Claims a specific pending or failed effect by id so an inline caller can settle it without racing the worker. */
   readonly claimById: (input: {
     readonly effectId: string;
     readonly workerId: string;
-  }) => Effect.Effect<boolean, EffectOutboxError>;
+  }) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
   readonly nextClaimableAt: (input?: {
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<DateTime.Utc>, EffectOutboxError>;
@@ -287,11 +297,13 @@ export interface EffectOutboxV2Shape {
     readonly workerId: string;
     readonly error: string;
     readonly delayMs: number;
+    readonly request?: OrchestrationEffectRequestV2;
   }) => Effect.Effect<boolean, EffectOutboxError>;
   readonly fail: (input: {
     readonly effectId: string;
     readonly workerId: string;
     readonly error: string;
+    readonly request?: OrchestrationEffectRequestV2;
   }) => Effect.Effect<boolean, EffectOutboxError>;
   readonly pruneSettled: Effect.Effect<number, EffectOutboxError>;
 }
@@ -674,7 +686,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       claimById: Effect.fn("EffectOutbox.claimById")(
         function* ({ effectId, workerId }) {
           const nowIso = DateTime.formatIso(yield* DateTime.now);
-          const rows = yield* sql<{ readonly effect_id: string }>`
+          const rows = yield* sql<EffectRow>`
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'running',
@@ -683,18 +695,20 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               updated_at = ${nowIso}
             WHERE effect_id = ${effectId}
               AND status IN ('pending', 'failed')
-            RETURNING effect_id
+            RETURNING *
           `;
-          if (rows.length === 1) {
-            cancellationSignals.set(effectId, Deferred.makeUnsafe<void>());
-            return true;
-          }
-          return false;
+          const row = rows[0];
+          if (row === undefined) return Option.none();
+          const effect = yield* rowToEffect(row);
+          cancellationSignals.set(effectId, Deferred.makeUnsafe<void>());
+          return Option.some(effect);
         },
         (effect, { effectId }) =>
           effect.pipe(
-            Effect.mapError(
-              (cause) => new EffectOutboxError({ operation: "claim-by-id", effectId, cause }),
+            Effect.mapError((cause) =>
+              isEffectOutboxError(cause)
+                ? cause
+                : new EffectOutboxError({ operation: "claim-by-id", effectId, cause }),
             ),
           ),
       ),
@@ -755,25 +769,41 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       retry: Effect.fn("EffectOutbox.retry")(
-        function* ({ effectId, workerId, error, delayMs }) {
+        function* ({ effectId, workerId, error, delayMs, request }) {
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
           const availableAt = DateTime.formatIso(
             DateTime.add(now, { milliseconds: Math.max(0, delayMs) }),
           );
-          const rows = yield* sql<{ readonly effect_id: string }>`
-            UPDATE orchestration_v2_effect_outbox
-            SET
-              status = 'pending',
-              available_at = ${availableAt},
-              lease_owner = NULL,
-              updated_at = ${nowIso},
-              last_error = ${error}
-            WHERE effect_id = ${effectId}
-              AND status = 'running'
-              AND lease_owner = ${workerId}
-            RETURNING effect_id
-          `;
+          const rows =
+            request === undefined
+              ? yield* sql<{ readonly effect_id: string }>`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET
+                    status = 'pending',
+                    available_at = ${availableAt},
+                    lease_owner = NULL,
+                    updated_at = ${nowIso},
+                    last_error = ${error}
+                  WHERE effect_id = ${effectId}
+                    AND status = 'running'
+                    AND lease_owner = ${workerId}
+                  RETURNING effect_id
+                `
+              : yield* sql<{ readonly effect_id: string }>`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET
+                    status = 'pending',
+                    available_at = ${availableAt},
+                    lease_owner = NULL,
+                    updated_at = ${nowIso},
+                    last_error = ${error},
+                    payload_json = ${encodeRequest(request)}
+                  WHERE effect_id = ${effectId}
+                    AND status = 'running'
+                    AND lease_owner = ${workerId}
+                  RETURNING effect_id
+                `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
             yield* notifyAvailable();
@@ -788,21 +818,37 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       fail: Effect.fn("EffectOutbox.fail")(
-        function* ({ effectId, workerId, error }) {
+        function* ({ effectId, workerId, error, request }) {
           const now = DateTime.formatIso(yield* DateTime.now);
-          const rows = yield* sql<{ readonly effect_id: string }>`
-            UPDATE orchestration_v2_effect_outbox
-            SET
-              status = 'failed',
-              lease_owner = NULL,
-              completed_at = ${now},
-              updated_at = ${now},
-              last_error = ${error}
-            WHERE effect_id = ${effectId}
-              AND status = 'running'
-              AND lease_owner = ${workerId}
-            RETURNING effect_id
-          `;
+          const rows =
+            request === undefined
+              ? yield* sql<{ readonly effect_id: string }>`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET
+                    status = 'failed',
+                    lease_owner = NULL,
+                    completed_at = ${now},
+                    updated_at = ${now},
+                    last_error = ${error}
+                  WHERE effect_id = ${effectId}
+                    AND status = 'running'
+                    AND lease_owner = ${workerId}
+                  RETURNING effect_id
+                `
+              : yield* sql<{ readonly effect_id: string }>`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET
+                    status = 'failed',
+                    lease_owner = NULL,
+                    completed_at = ${now},
+                    updated_at = ${now},
+                    last_error = ${error},
+                    payload_json = ${encodeRequest(request)}
+                  WHERE effect_id = ${effectId}
+                    AND status = 'running'
+                    AND lease_owner = ${workerId}
+                  RETURNING effect_id
+                `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
             yield* signalSettled([effectId]);

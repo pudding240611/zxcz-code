@@ -882,13 +882,29 @@ it.effect("thread-content.purge cleans up provider event logs before purging con
 );
 
 it.effect(
-  "delegated-tasks.stop applies persisted modeLimit and completes cleanly on mode-limit refusals",
+  "delegated-tasks.stop applies persisted modeLimit and terminal-fails with modeRefusal so inline callers see the refusal",
   () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const events = yield* Ref.make<ReadonlyArray<string>>([]);
       const seenLimits = yield* Ref.make<ReadonlyArray<unknown>>([]);
-      const layer = layerExecutorFor({
+      const failedCalls = yield* Ref.make<
+        ReadonlyArray<{
+          readonly effectId: string;
+          readonly request?: EffectOutbox.OrchestrationEffectRequestV2;
+        }>
+      >([]);
+      const succeededCalls = yield* Ref.make<ReadonlyArray<string>>([]);
+      const raisedChildId = ThreadId.make("thread:raised-child");
+      const stopEffect: EffectOutbox.OrchestrationEffectV2 = {
+        ...restartEffect(now, { type: "detach" }),
+        id: "effect:cmd:parent-stop:delegated-tasks.stop",
+        request: {
+          type: "delegated-tasks.stop",
+          modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
+        },
+      };
+      const executorLayer = layerExecutorFor({
         events,
         threads: {
           stopDelegatedTasks: () =>
@@ -897,7 +913,7 @@ it.effect(
               yield* Ref.update(seenLimits, (current) => [...current, limit]);
               return yield* new OrchestratorThreadAboveModeLimitError({
                 commandId: CommandId.make("cmd:stop-child"),
-                threadId: ThreadId.make("thread:raised-child"),
+                threadId: raisedChildId,
                 mode: "runtime",
                 runtimeMode: "full-access",
                 interactionMode: "default",
@@ -905,18 +921,55 @@ it.effect(
             }),
         },
       });
+      let claimedOnce = false;
+      const workerLayer = EffectWorker.layer.pipe(
+        Layer.provide(
+          Layer.merge(
+            executorLayer,
+            Layer.mock(EffectOutbox.EffectOutboxV2)({
+              claimNext: () =>
+                Effect.sync(() => {
+                  if (claimedOnce) return Option.none();
+                  claimedOnce = true;
+                  return Option.some(stopEffect);
+                }),
+              get: () => Effect.succeedSome(stopEffect),
+              awaitCancellation: () => Effect.never,
+              clearCancellation: () => Effect.void,
+              succeed: ({ effectId }) =>
+                Ref.update(succeededCalls, (current) => [...current, effectId]).pipe(
+                  Effect.as(true),
+                ),
+              fail: ({ effectId, request }) =>
+                Ref.update(failedCalls, (current) => [
+                  ...current,
+                  { effectId, ...(request === undefined ? {} : { request }) },
+                ]).pipe(Effect.as(true)),
+              retry: () => Effect.die("mode refusal must not retry"),
+            }),
+          ),
+        ),
+      );
       yield* Effect.gen(function* () {
-        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
-        yield* executor.execute({
-          ...restartEffect(now, { type: "detach" }),
-          request: {
-            type: "delegated-tasks.stop",
-            modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
-          },
-        });
-      }).pipe(Effect.provide(layer));
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        assert.isTrue(yield* worker.runOnce());
+      }).pipe(Effect.provide(workerLayer));
+
       assert.deepEqual(yield* Ref.get(seenLimits), [
         { runtimeMode: "approval-required", interactionMode: "default" },
       ]);
+      assert.deepEqual(yield* Ref.get(succeededCalls), []);
+      const failed = yield* Ref.get(failedCalls);
+      assert.equal(failed.length, 1);
+      assert.deepEqual(failed[0]?.request, {
+        type: "delegated-tasks.stop",
+        modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
+        modeRefusal: {
+          threadId: raisedChildId,
+          mode: "runtime",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        },
+      });
     }),
 );

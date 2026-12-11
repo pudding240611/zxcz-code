@@ -583,6 +583,8 @@ export interface ThreadManagementServiceShape {
     readonly reason?: string | undefined;
     /** Claim and settle the durable `delegated-tasks.stop` outbox row so no delayed second pass runs. */
     readonly settleOutbox?: boolean;
+    /** Tracks already-settled children across retries so previously-idle children are never stopped later. */
+    readonly progress?: Orchestrator.DelegatedTasksStopProgress;
   }) => Effect.Effect<
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -1864,6 +1866,7 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
+    readonly progress?: Orchestrator.DelegatedTasksStopProgress;
   }) => Effect.Effect<
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -1933,39 +1936,47 @@ const make = Effect.gen(function* () {
       // Follow-up tasks reuse a child thread; walk its subtree only once.
       if (stoppedChildThreadIds.has(threadId)) continue;
       stoppedChildThreadIds.add(threadId);
+      if (input.progress?.settledSubtreeThreadIds.has(threadId) === true) continue;
       yield* Effect.gen(function* () {
-        let shouldStop = activeChildThreadIds.has(threadId);
+        const alreadySettledSelf = input.progress?.excludedStopThreadIds.has(threadId) === true;
         let hasAppOwnedChildren = true;
-        if (!shouldStop) {
-          const child = yield* orchestrator.getThreadRecords(
-            threadId,
-            ["runs", "providerThreads", "turnItems", "subagents"],
-            {
-              turnItemTypes: ["command_execution", "dynamic_tool", "subagent", "link_request"],
-              turnItemStatuses: ["pending", "running", "waiting"],
-            },
-          );
-          shouldStop = childNeedsStop(child);
-          hasAppOwnedChildren = child.subagents.some(
-            (childTask) => childTask.origin === "app_owned",
-          );
-        }
-        if (shouldStop) {
-          yield* dispatch({
-            type: "thread.stop",
-            commandId: CommandId.make(`${input.commandId}:stop:${threadId}`),
-            threadId,
-            stopDelegatedTasks: false,
-            ...(input.reason === undefined ? {} : { reason: input.reason }),
-          });
+        if (!alreadySettledSelf) {
+          let shouldStop = activeChildThreadIds.has(threadId);
+          if (!shouldStop) {
+            const child = yield* orchestrator.getThreadRecords(
+              threadId,
+              ["runs", "providerThreads", "turnItems", "subagents"],
+              {
+                turnItemTypes: ["command_execution", "dynamic_tool", "subagent", "link_request"],
+                turnItemStatuses: ["pending", "running", "waiting"],
+              },
+            );
+            shouldStop = childNeedsStop(child);
+            hasAppOwnedChildren = child.subagents.some(
+              (childTask) => childTask.origin === "app_owned",
+            );
+          }
+          if (shouldStop) {
+            yield* dispatch({
+              type: "thread.stop",
+              commandId: CommandId.make(`${input.commandId}:stop:${threadId}`),
+              threadId,
+              stopDelegatedTasks: false,
+              ...(input.reason === undefined ? {} : { reason: input.reason }),
+            });
+          }
+          // Record both idle-skipped and successfully-stopped children so a retry never interrupts new work.
+          input.progress?.excludedStopThreadIds.add(threadId);
         }
         if (hasAppOwnedChildren) {
           yield* stopDelegatedTasksWalk({
             threadId,
             commandId: input.commandId,
             reason: input.reason,
+            ...(input.progress === undefined ? {} : { progress: input.progress }),
           });
         }
+        input.progress?.settledSubtreeThreadIds.add(threadId);
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Unable to stop a delegated task", {
@@ -1985,10 +1996,11 @@ const make = Effect.gen(function* () {
   const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
     "ThreadManagementService.stopDelegatedTasks",
   )(function* (input) {
-    const walk = stopDelegatedTasksWalk(input);
     return yield* input.settleOutbox === true
-      ? orchestrator.runInlineDelegatedTasksStop(input.commandId, walk)
-      : walk;
+      ? orchestrator.runInlineDelegatedTasksStop(input.commandId, (progress) =>
+          stopDelegatedTasksWalk({ ...input, progress }),
+        )
+      : stopDelegatedTasksWalk(input);
   });
 
   return ThreadManagementService.of({
