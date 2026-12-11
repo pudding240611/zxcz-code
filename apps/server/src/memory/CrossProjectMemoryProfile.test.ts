@@ -999,10 +999,14 @@ describe("CrossProjectMemory environment profile isolation", () => {
                 { projectId, proposal: prop, outcome: "reverted" },
                 owner,
               );
-              return yield* lessons.recordLesson(
-                { projectId, proposal: prop, category: "audit-rejected" },
+              return {
+                prop,
                 owner,
-              );
+                result: yield* lessons.recordLesson(
+                  { projectId, proposal: prop, category: "audit-rejected" },
+                  owner,
+                ),
+              };
             });
 
           yield* setProfile("work");
@@ -1027,15 +1031,26 @@ describe("CrossProjectMemory environment profile isolation", () => {
           `;
 
           // Simulate pre-upgrade `personal` report that attached to that legacy `work` promotion,
-          // plus a new pending `personal` report after upgrade.
+          // verify replaying it before fresh reports returns `null` (never invalid distinctDays: 0),
+          // then record a new pending `personal` report after upgrade.
           yield* setProfile("personal");
-          yield* recordAuditFailureDay("legacy-personal-attached");
+          const legacyPersonalAttached = yield* recordAuditFailureDay("legacy-personal-attached");
           yield* sql`
             UPDATE workflow_lesson_observations
             SET promoted_proposal_id = ${legacyWorkPromoId}
             WHERE project_id = ${projectId} AND run_id = 'legacy-personal-attached'
           `;
-          assert.deepEqual(yield* recordAuditFailureDay("personal-audit-1"), {
+          assert.isNull(
+            yield* lessons.recordLesson(
+              {
+                projectId,
+                proposal: legacyPersonalAttached.prop,
+                category: "audit-rejected",
+              },
+              legacyPersonalAttached.owner,
+            ),
+          );
+          assert.deepEqual((yield* recordAuditFailureDay("personal-audit-1")).result, {
             distinctDays: 1,
             promotedProposalId: null,
           });
@@ -1053,11 +1068,11 @@ describe("CrossProjectMemory environment profile isolation", () => {
           `;
           assert.isNull(personalPendingAfterDismiss!.promoted);
 
-          assert.deepEqual(yield* recordAuditFailureDay("personal-audit-2"), {
+          assert.deepEqual((yield* recordAuditFailureDay("personal-audit-2")).result, {
             distinctDays: 2,
             promotedProposalId: null,
           });
-          const personalAuditPromo = yield* recordAuditFailureDay("personal-audit-3");
+          const personalAuditPromo = (yield* recordAuditFailureDay("personal-audit-3")).result;
           assert.equal(personalAuditPromo?.distinctDays, 3);
           assert.isNotNull(personalAuditPromo?.promotedProposalId);
           assert.notEqual(personalAuditPromo?.promotedProposalId, legacyWorkPromoId);

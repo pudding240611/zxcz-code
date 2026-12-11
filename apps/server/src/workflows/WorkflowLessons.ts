@@ -284,6 +284,7 @@ export const layer = Layer.effect(
           `;
           if (history === undefined)
             return yield* new WorkflowLessonError({ reason: "storage_error" });
+          if (history.distinctDays === 0) return null;
           let promotedProposalId: string | null = null;
           if (history.distinctDays >= 3) {
             const refs = yield* sql<{ ref: string }>`
