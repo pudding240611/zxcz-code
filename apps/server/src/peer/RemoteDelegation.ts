@@ -44,6 +44,7 @@ import {
   withoutAgentModePicks,
 } from "../mcp/delegatedTaskModes.ts";
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
+import { type DispatchModes, narrowDispatchModes } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -564,6 +565,7 @@ const make = Effect.gen(function* () {
     stoppedThere: "ran-out" | "stopped" | undefined,
     stopCount?: number,
     executedModel?: string,
+    stopModeLimit?: DispatchModes | undefined,
   ) {
     const attempt = yield* random.uuidV4();
     yield* threads
@@ -577,6 +579,7 @@ const make = Effect.gen(function* () {
         ...(stoppedThere === undefined ? {} : { stoppedThere }),
         ...(stopCount === undefined ? {} : { stopCount }),
         ...(executedModel === undefined ? {} : { executedModel }),
+        ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
       })
       .pipe(
         Effect.catch((error) =>
@@ -1025,6 +1028,19 @@ const make = Effect.gen(function* () {
       }
       // A link that is gone or a machine that is down still cancels the task
       // here; its follower keeps trying to stop it there, across restarts.
+      const callerShell = yield* threads.getThreadShell(scope.thread.threadId).pipe(
+        Effect.provideService(PrivateThreadAudience, false),
+        Effect.orElseSucceed(() => null),
+      );
+      const cancelModeLimit = narrowDispatchModes(
+        callerShell === null
+          ? { runtimeMode: "approval-required", interactionMode: "plan" }
+          : {
+              runtimeMode: callerShell.runtimeMode,
+              interactionMode: callerShell.interactionMode,
+            },
+        remote.stopModeLimit,
+      );
       const unstopped = yield* stopThere(there, remote, key, reason).pipe(
         Effect.as(undefined),
         Effect.catch((error) => Effect.succeed(error.message)),
@@ -1039,6 +1055,8 @@ const make = Effect.gen(function* () {
           : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
         unstopped === undefined ? "stopped" : undefined,
         remote.stopCount,
+        undefined,
+        unstopped === undefined ? undefined : cancelModeLimit,
       ).pipe(
         Effect.tapError((cause) =>
           Effect.logWarning("remote-delegation.cancel-record-failed", { taskId: task.id, cause }),

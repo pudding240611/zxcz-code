@@ -682,7 +682,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               lease_owner = ${workerId},
               updated_at = ${nowIso}
             WHERE effect_id = ${effectId}
-              AND status = 'pending'
+              AND status IN ('pending', 'failed')
             RETURNING effect_id
           `;
           if (rows.length === 1) {

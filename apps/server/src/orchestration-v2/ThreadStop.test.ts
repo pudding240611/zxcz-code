@@ -694,6 +694,16 @@ it.effect(
         WHERE command_id = ${stopCommandId} AND effect_type = 'delegated-tasks.stop'
       `;
       assert.equal(settledRow?.status, "succeeded");
+
+      // Retrying the same stop command after settlement does not re-walk the live tree
+      // and cannot interrupt new work started on a child afterwards.
+      yield* send(allowedChildId, "new-work", "start_immediately");
+      yield* threads.stopDelegatedTasks({
+        threadId: parentThreadId,
+        commandId: stopCommandId,
+        settleOutbox: true,
+      });
+      assert.deepEqual((yield* threadState(allowedChildId)).runs, ["interrupted", "starting"]);
     }).pipe(Effect.provide(layerTest)),
 );
 

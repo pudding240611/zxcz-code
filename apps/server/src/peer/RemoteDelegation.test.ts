@@ -2147,6 +2147,57 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect(
+  "cancelling a remote task while unreachable preserves the caller mode ceiling even if the parent rises before delivery",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const delegated = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const before = yield* makeLaptop(database, offers, linking);
+            yield* linkTo(before.links, b, "full-access");
+            yield* seedParent(before);
+            const task = yield* delegateToBox(before);
+
+            // Lower the parent, make the box fail immediate cancel stop, cancel the task, then raise the parent back to full-access.
+            yield* before.orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("command:lower:laptop-parent-for-cancel"),
+              threadId: parentThreadId,
+              runtimeMode: "approval-required",
+            });
+            yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
+            const cancelled = yield* before.call("task_cancel", { taskId: task.taskId });
+            expect(cancelled.isError).not.toBe(true);
+            yield* before.orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("command:raise:laptop-parent-after-cancel"),
+              threadId: parentThreadId,
+              runtimeMode: "full-access",
+            });
+            return task;
+          }),
+        );
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+
+        yield* Ref.set(b.descriptor, box);
+        const after = yield* makeLaptop(database, offers, linking);
+        yield* after.remote.start();
+        yield* stoppedThere(after, delegated.taskId, null);
+        // The persisted approval-required ceiling prevents the restarted full-access parent from stopping the full-access remote thread.
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+        expect(yield* after.projections.getOpenRemoteDelegatedTasks).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("stopping the parent stops its task there", () =>
   Effect.scoped(
     Effect.gen(function* () {

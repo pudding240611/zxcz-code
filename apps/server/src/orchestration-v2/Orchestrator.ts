@@ -453,10 +453,10 @@ export interface OrchestratorV2Shape {
   /** Declined continuations emit no thread event; this still wakes waiters. */
   readonly awaitRestartContinuation: (run: OrchestrationV2Run) => Effect.Effect<void>;
   /** Claims and settles the durable `delegated-tasks.stop` outbox row for an inline stop pass. */
-  readonly runInlineDelegatedTasksStop: <A, E>(
+  readonly runInlineDelegatedTasksStop: <E>(
     commandId: CommandId,
-    run: Effect.Effect<A, E>,
-  ) => Effect.Effect<A, E>;
+    run: Effect.Effect<void, E>,
+  ) => Effect.Effect<void, E>;
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
@@ -18170,36 +18170,68 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     runInlineDelegatedTasksStop: Effect.fn("OrchestratorV2.runInlineDelegatedTasksStop")(function* <
-      A,
       E,
-    >(commandId: CommandId, run: Effect.Effect<A, E>) {
+    >(commandId: CommandId, run: Effect.Effect<void, E>) {
       const effectId = `effect:${commandId}:delegated-tasks.stop`;
       const workerId = `inline-stop:${commandId}`;
-      const claimed = yield* effectOutbox
-        .claimById({ effectId, workerId })
-        .pipe(Effect.orElseSucceed(() => false));
-      if (!claimed) {
-        yield* effectOutbox.awaitSettled(effectId).pipe(Effect.ignore);
-        return yield* run;
-      }
-      return yield* run.pipe(
-        Effect.onExit((exit) => {
-          const failure = Exit.isFailure(exit)
-            ? Option.getOrUndefined(Cause.findErrorOption(exit.cause))
-            : undefined;
-          const settled =
-            Exit.isSuccess(exit) ||
-            (!Cause.hasInterruptsOnly(exit.cause) && isThreadAboveModeLimitError(failure));
-          return settled
-            ? effectOutbox.succeed({ effectId, workerId }).pipe(Effect.ignore)
-            : effectOutbox
-                .retry({
+      // Keep claim and finalizer installation atomic so cancellation cannot strand a running row.
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          let claimed = yield* effectOutbox
+            .claimById({ effectId, workerId })
+            .pipe(Effect.orElseSucceed(() => false));
+          if (!claimed) {
+            const existing = yield* effectOutbox
+              .get(effectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+            if (Option.isNone(existing)) return;
+            if (existing.value.status === "pending" || existing.value.status === "running") {
+              yield* restore(effectOutbox.awaitSettled(effectId).pipe(Effect.ignore));
+            }
+            const settled = yield* effectOutbox
+              .get(effectId)
+              .pipe(Effect.orElseSucceed(() => existing));
+            if (
+              Option.isNone(settled) ||
+              settled.value.status === "succeeded" ||
+              settled.value.status === "cancelled"
+            ) {
+              return;
+            }
+            claimed = yield* effectOutbox
+              .claimById({ effectId, workerId })
+              .pipe(Effect.orElseSucceed(() => false));
+            if (!claimed) return;
+          }
+          yield* restore(run).pipe(
+            Effect.onExit((exit) => {
+              if (Exit.isSuccess(exit)) {
+                return effectOutbox.succeed({ effectId, workerId }).pipe(Effect.ignore);
+              }
+              if (Cause.hasInterruptsOnly(exit.cause)) {
+                return effectOutbox
+                  .retry({
+                    effectId,
+                    workerId,
+                    error: "Inline delegated-tasks.stop was interrupted.",
+                    delayMs: 0,
+                  })
+                  .pipe(Effect.ignore);
+              }
+              const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+              if (isThreadAboveModeLimitError(failure)) {
+                return effectOutbox.succeed({ effectId, workerId }).pipe(Effect.ignore);
+              }
+              // Fail instead of requeuing: the caller receives this error and may retry explicitly.
+              return effectOutbox
+                .fail({
                   effectId,
                   workerId,
-                  error: "Inline delegated-tasks.stop did not complete.",
-                  delayMs: 0,
+                  error: "Inline delegated-tasks.stop failed.",
                 })
                 .pipe(Effect.ignore);
+            }),
+          );
         }),
       );
     }),
