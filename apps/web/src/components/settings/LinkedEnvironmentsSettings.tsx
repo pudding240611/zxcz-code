@@ -27,6 +27,7 @@ import { requestConfirmDialog } from "~/confirmDialog";
 import { useEnvironment } from "~/state/environments";
 import { mintPairingCodeOn } from "~/state/peerPairingCode";
 import {
+  offersLinkedEnvironmentsAtom,
   peerLinkEnvironment,
   useLinkableMachines,
   useLinkBackOffers,
@@ -99,15 +100,19 @@ export function LinkedEnvironmentsSettings({
     },
   );
   const canLink = useAtomValue(peerLinkEnvironment.link.permissionAtom(environmentId));
+  const offersLinks = useAtomValue(offersLinkedEnvironmentsAtom(environmentId));
   const search = searchableSetting("linked-environments");
   // A batch needs at least two other machines this app has saved.
   const otherMachines = useEnvironments().environments.length - 1;
+  if (!offersLinks && links.data !== null && links.data.links.length === 0) {
+    return null;
+  }
   return (
     <SettingsSection
       {...(isSearchTarget ? { id: search.id } : {})}
       title={environmentLabel === null ? search.title : `${search.title} · ${environmentLabel}`}
       headerAction={
-        canLink ? (
+        canLink && offersLinks ? (
           <div className="flex items-center gap-2">
             {otherMachines > 1 ? (
               <LinkSeveralEnvironmentsAction environmentId={environmentId} />

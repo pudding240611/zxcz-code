@@ -196,16 +196,16 @@ const admitLinkControlSession = Effect.gen(function* () {
 });
 
 /**
- * Authorizes a peer control session against a target thread: enforces `linkOrigin` fencing below
- * full access and checks the thread's runtime/interaction mode ceiling.
+ * Revalidates the peer control session after the body has been read and authorizes the target
+ * thread: enforces `linkOrigin` fencing below full access and checks the thread's mode ceiling.
  */
 const admitLinkControlThread = Effect.fn("linkThreadHttp.admitLinkControlThread")(function* (
-  session: {
-    readonly client: EnvironmentAuth.McpClientSession;
-    readonly limits: ReturnType<typeof McpInvocationContext.clientModeCeiling>;
-  },
   threadId: ThreadId,
 ) {
+  // Re-check session validity and linkedEnvironmentsEnabled after reading the body so a
+  // revocation or setting change during upload cannot dispatch a mutation.
+  const session = yield* admitLinkControlSession;
+  if (HttpServerResponse.isHttpServerResponse(session)) return session;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const shell = yield* threads
     .getThreadShell(threadId)
@@ -364,7 +364,7 @@ const sendRoute = HttpRouter.add(
         "Provider sign-out commands cannot be sent over a peer link.",
       );
     }
-    const admitted = yield* admitLinkControlThread(session, body.threadId);
+    const admitted = yield* admitLinkControlThread(body.threadId);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     const random = yield* SecureRandom.SecureRandom;
     const suffix = body.clientRequestId?.slice(0, 128) ?? (yield* random.uuidV4());
@@ -426,7 +426,7 @@ const interruptRoute = HttpRouter.add(
     if (HttpServerResponse.isHttpServerResponse(session)) return session;
     const body = yield* readJsonBody(decodeInterruptBody);
     if (HttpServerResponse.isHttpServerResponse(body)) return body;
-    const admitted = yield* admitLinkControlThread(session, body.threadId);
+    const admitted = yield* admitLinkControlThread(body.threadId);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     const random = yield* SecureRandom.SecureRandom;
     const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
@@ -487,7 +487,7 @@ const respondRoute = HttpRouter.add(
         "Provide either an approval decision or user-input answers.",
       );
     }
-    const admitted = yield* admitLinkControlThread(session, body.threadId);
+    const admitted = yield* admitLinkControlThread(body.threadId);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     // Links below full access must not self-approve tool prompts or persist approval rules.
     if (hasDecision && admitted.client.access !== "full-access") {

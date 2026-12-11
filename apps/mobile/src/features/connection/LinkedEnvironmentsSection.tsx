@@ -1,6 +1,6 @@
 import { useGT } from "gt-react-native";
 import { RegistryContext } from "@effect/atom-react";
-import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
+import { supportsPeerLinks } from "@t3tools/client-runtime/link-request";
 import { peerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
 import { useFocusEffect } from "@react-navigation/native";
 import { AuthAccessReadScope, type EnvironmentId } from "@t3tools/contracts";
@@ -22,7 +22,7 @@ export function LinkedEnvironmentsSection(props: {
   const gt = useGT();
   const config = useEnvironmentServerConfig(props.environmentId);
   const canRead = useEnvironmentScope(props.environmentId, AuthAccessReadScope);
-  const supported = canRead && offersLinkedEnvironments(config);
+  const supported = canRead && supportsPeerLinks(config);
   const listAtom = supported
     ? peerLinkEnvironment.list({ environmentId: props.environmentId, input: {} })
     : null;

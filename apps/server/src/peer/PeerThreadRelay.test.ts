@@ -944,6 +944,40 @@ it.effect(
           label: "Box",
         });
         expect(redirectModes).toEqual(["manual"]);
+
+        // A peer session revoked or disabled mid-upload is rechecked before dispatching.
+        yield* Ref.set(b.sentMessages, []);
+        const releaseUpload = yield* Deferred.make<void>();
+        const uploadStarted = yield* Deferred.make<void>();
+        const uploadBytes = new TextEncoder().encode(
+          JSON.stringify({ threadId: boxThread, message: "revoked mid-upload" }),
+        );
+        const splitAt = Math.floor(uploadBytes.byteLength / 2);
+        const pausedStream = Stream.concat(
+          Stream.fromEffect(
+            Deferred.succeed(uploadStarted, undefined).pipe(
+              Effect.as(uploadBytes.subarray(0, splitAt)),
+            ),
+          ),
+          Stream.fromEffect(
+            Deferred.await(releaseUpload).pipe(Effect.as(uploadBytes.subarray(splitAt))),
+          ),
+        );
+        const inFlight = yield* Effect.forkScoped(
+          http.execute(
+            HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_SEND_ROUTE}`).pipe(
+              HttpClientRequest.setHeaders({ authorization: `Bearer ${token}` }),
+              HttpClientRequest.bodyStream(pausedStream, { contentType: "application/json" }),
+            ),
+          ),
+        );
+        yield* Deferred.await(uploadStarted);
+        const activeSession = (yield* b.linkedSessions)[0]!;
+        yield* b.auth.revokeSession(activeSession.sessionId);
+        yield* Deferred.succeed(releaseUpload, undefined);
+        const revokedResponse = yield* Fiber.join(inFlight);
+        expect(revokedResponse.status).toBe(401);
+        expect(yield* Ref.get(b.sentMessages)).toEqual([]);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

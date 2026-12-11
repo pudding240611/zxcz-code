@@ -1584,7 +1584,8 @@ describe("OrchestratorMcpService", () => {
       });
       assert.equal(outcome.code, "runtime_mode_escalation_denied");
       assert.isFalse(outcome.stoppedBelow);
-      assert.deepInclude(outcome.dispatched[0], { type: "thread.stop", stopDelegatedTasks: false });
+      assert.deepInclude(outcome.dispatched[0], { type: "thread.stop" });
+      assert.notProperty(outcome.dispatched[0], "stopDelegatedTasks");
     }),
   );
 

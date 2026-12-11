@@ -34,6 +34,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import { OrchestrationEffectRequestV2 } from "./EffectOutbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -47,6 +48,9 @@ import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
+const decodeEffectRequestJson = Schema.decodeUnknownSync(
+  Schema.fromJsonString(OrchestrationEffectRequestV2),
+);
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };
 const adapter = {
@@ -609,6 +613,77 @@ it.effect.each(["run.interrupt", "thread.stop"] as const)(
         walks.map((row) => row.command_id),
         [stopCommandId],
       );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "thread.stop persists caller DispatchModeLimit on delegated-tasks.stop outbox effects and enforces it on replay",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const parentThreadId = ThreadId.make("thread:stop-limit-parent");
+      yield* createWatchingThread(parentThreadId, 90);
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("stop-limit:parent-mode"),
+        threadId: parentThreadId,
+        runtimeMode: "approval-required",
+      });
+      yield* send(parentThreadId, "parent", "start_immediately");
+      const allowedChildId = yield* delegate(parentThreadId, "allowed child");
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("stop-limit:allowed-mode"),
+        threadId: allowedChildId,
+        runtimeMode: "approval-required",
+      });
+      const raisedChildId = yield* delegate(parentThreadId, "raised child");
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("stop-limit:raised-mode"),
+        threadId: raisedChildId,
+        runtimeMode: "full-access",
+      });
+
+      const stopCommandId = CommandId.make("stop-limit:parent-stop");
+      yield* orchestrator
+        .dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId: parentThreadId,
+        })
+        .pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+          }),
+        );
+
+      const [row] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_effect_outbox
+        WHERE command_id = ${stopCommandId} AND effect_type = 'delegated-tasks.stop'
+      `;
+      assert.isDefined(row);
+      const request = decodeEffectRequestJson(row!.payload_json);
+      assert.deepEqual(request, {
+        type: "delegated-tasks.stop",
+        modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
+      });
+      if (request.type !== "delegated-tasks.stop" || request.modeLimit === undefined) {
+        assert.fail("Expected delegated-tasks.stop request with modeLimit");
+      }
+
+      // Replaying the persisted mode ceiling stops the in-ceiling child while refusing the full-access child.
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const stopExit = yield* Effect.exit(
+        threads
+          .stopDelegatedTasks({ threadId: parentThreadId, commandId: stopCommandId })
+          .pipe(Effect.provideService(DispatchModeLimit, request.modeLimit)),
+      );
+      assert.isTrue(Exit.isFailure(stopExit));
+      assert.deepEqual((yield* threadState(allowedChildId)).runs, ["interrupted"]);
+      assert.deepEqual((yield* threadState(raisedChildId)).runs, ["starting"]);
     }).pipe(Effect.provide(layerTest)),
 );
 

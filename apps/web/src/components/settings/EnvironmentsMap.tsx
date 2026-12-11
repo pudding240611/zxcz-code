@@ -330,7 +330,9 @@ function useFleetGraph() {
         list === undefined
           ? { state: connected && !offersLinks ? "off" : "unknown" }
           : list._tag === "Success"
-            ? { state: "loaded", links: list.value.links }
+            ? !offersLinks && list.value.links.length === 0
+              ? { state: "off" }
+              : { state: "loaded", links: list.value.links }
             : list._tag === "Failure"
               ? { state: "error", message: formatEnvironmentQueryError(list.cause, m) }
               : { state: "loading" },

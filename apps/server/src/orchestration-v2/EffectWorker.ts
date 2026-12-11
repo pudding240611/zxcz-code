@@ -26,6 +26,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
+import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
@@ -747,23 +748,34 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
-          case "delegated-tasks.stop":
-            return threads
-              .stopDelegatedTasks({
-                threadId: effect.threadId,
-                commandId: effect.commandId,
-                reason: effect.request.reason,
-              })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
-              );
+          case "delegated-tasks.stop": {
+            const stop = threads.stopDelegatedTasks({
+              threadId: effect.threadId,
+              commandId: effect.commandId,
+              reason: effect.request.reason,
+            });
+            return (
+              effect.request.modeLimit === undefined
+                ? stop
+                : Effect.provideService(stop, DispatchModeLimit, effect.request.modeLimit)
+            ).pipe(
+              Effect.catchTags({
+                OrchestratorThreadAboveModeLimitError: (cause) =>
+                  Effect.logInfo("Skipped stopping descendant thread above caller mode limit", {
+                    effectId: effect.id,
+                    threadId: cause.threadId,
+                  }),
+              }),
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
+          }
         }
       }),
     });

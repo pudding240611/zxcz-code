@@ -4393,8 +4393,6 @@ const make = Effect.gen(function* () {
             type: "thread.stop",
             commandId,
             threadId: input.threadId,
-            // Descendants are stopped below, under the same mode limit, not by the orchestrator.
-            stopDelegatedTasks: false,
             reason,
           });
           // A retry with the same clientRequestId repeats only the stops that failed.

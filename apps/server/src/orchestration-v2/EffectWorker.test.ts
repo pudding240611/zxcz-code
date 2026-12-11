@@ -32,8 +32,10 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
+import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { OrchestratorThreadAboveModeLimitError } from "./Orchestrator.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
@@ -877,4 +879,44 @@ it.effect("thread-content.purge cleans up provider event logs before purging con
     }).pipe(Effect.provide(layer));
     assert.deepEqual(yield* Ref.get(events), [`logs:${threadId}`, `purge:${threadId}`]);
   }),
+);
+
+it.effect(
+  "delegated-tasks.stop applies persisted modeLimit and completes cleanly on mode-limit refusals",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const seenLimits = yield* Ref.make<ReadonlyArray<unknown>>([]);
+      const layer = layerExecutorFor({
+        events,
+        threads: {
+          stopDelegatedTasks: () =>
+            Effect.gen(function* () {
+              const limit = yield* DispatchModeLimit;
+              yield* Ref.update(seenLimits, (current) => [...current, limit]);
+              return yield* new OrchestratorThreadAboveModeLimitError({
+                commandId: CommandId.make("cmd:stop-child"),
+                threadId: ThreadId.make("thread:raised-child"),
+                mode: "runtime",
+                runtimeMode: "full-access",
+                interactionMode: "default",
+              });
+            }),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          request: {
+            type: "delegated-tasks.stop",
+            modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
+          },
+        });
+      }).pipe(Effect.provide(layer));
+      assert.deepEqual(yield* Ref.get(seenLimits), [
+        { runtimeMode: "approval-required", interactionMode: "default" },
+      ]);
+    }),
 );

@@ -1954,7 +1954,10 @@ const make = Effect.gen(function* () {
         ),
       );
     }
-    if (failures[0] !== undefined) return yield* failures[0];
+    const primaryFailure =
+      failures.find((error) => error._tag !== "OrchestratorThreadAboveModeLimitError") ??
+      failures[0];
+    if (primaryFailure !== undefined) return yield* primaryFailure;
   });
 
   return ThreadManagementService.of({
