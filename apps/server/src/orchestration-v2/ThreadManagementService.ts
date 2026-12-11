@@ -987,9 +987,13 @@ const make = Effect.gen(function* () {
     if (!missingSteeringTarget && dispatchMode.type !== "steer_active") {
       const dispatchLimit = yield* DispatchModeLimit;
       const maxRuntimeMode = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
+      const targetRunRestricted =
+        dispatchMode.type === "restart_active" && steerableRun?.projectCommandsRestricted === true;
       const restoreProjectCommands: TaskFolders.ProjectCommandsNow =
-        dispatchLimit !== undefined &&
-        (dispatchLimit.runtimeMode !== "full-access" || dispatchLimit.interactionMode !== "default")
+        targetRunRestricted ||
+        (dispatchLimit !== undefined &&
+          (dispatchLimit.runtimeMode !== "full-access" ||
+            dispatchLimit.interactionMode !== "default"))
           ? "request-not-permitted"
           : input.createdBy === "agent"
             ? Effect.gen(function* () {

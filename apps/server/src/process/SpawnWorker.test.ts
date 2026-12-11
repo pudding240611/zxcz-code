@@ -7,6 +7,7 @@ import { vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
@@ -232,16 +233,64 @@ describe("SpawnWorker", () => {
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 
-  it.live("evaluates withFreshLaunch cleanly when launching processes", () =>
-    Effect.gen(function* () {
-      let evaluations = 0;
-      const result = yield* SpawnWorker.withFreshLaunch(
-        "win32",
-        Effect.sync(() => ++evaluations),
-        (value) => Effect.succeed(value * 10),
-      );
-      expect(evaluations).toBe(1);
-      expect(result).toBe(10);
-    }),
+  it.live(
+    "retries withFreshLaunch when spawnPiped preempts the Windows launch slot during fs.access",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        let preempted = false;
+        let evaluations = 0;
+        const interceptedFs = Layer.succeed(FileSystem.FileSystem, {
+          ...baseFs,
+          access: (path, options) =>
+            Effect.gen(function* () {
+              if (!preempted) {
+                preempted = true;
+                // Simulate an out-of-band `spawnPiped` entering while `NodeChildProcessSpawner` awaits `fs.access`.
+                const intruder = SpawnWorker.spawnPiped(
+                  process.execPath,
+                  ["-e", "process.exit(0)"],
+                  {},
+                );
+                // Wait only until the worker thread has finished spawning (do not block fs.access forever).
+                const spawned = new Promise<void>((resolve) => {
+                  intruder.once("spawn", () => resolve());
+                  intruder.once("error", () => resolve());
+                });
+                // Leave `activeWindowsLaunches > 0` across `fs.access` return so `guardedSpawn` sees stale!
+                yield* Effect.forkDetach(Effect.promise(() => spawned));
+              }
+              return yield* baseFs.access(path, options);
+            }),
+        });
+        const winLayer = SpawnWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              interceptedFs,
+              Layer.succeed(HostProcess.Platform, "win32"),
+            ),
+          ),
+        );
+        const output = yield* Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          return yield* SpawnWorker.withFreshLaunch(
+            "win32",
+            Effect.sync(() => ++evaluations),
+            (attempt) =>
+              spawner
+                .spawn(
+                  node("process.stdout.write(process.argv[1])", [String(attempt)], {
+                    cwd: process.cwd(),
+                  }),
+                )
+                .pipe(Effect.flatMap((child) => text(child.stdout))),
+          );
+        }).pipe(Effect.scoped, Effect.provide(winLayer));
+
+        expect(preempted).toBe(true);
+        expect(evaluations).toBe(2);
+        expect(output).toBe("2");
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

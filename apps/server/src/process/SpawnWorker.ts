@@ -4,9 +4,12 @@ import type * as NodeChildProcess from "node:child_process";
 import * as NodeStream from "node:stream";
 import * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Semaphore from "effect/Semaphore";
 import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
@@ -75,11 +78,34 @@ let activeWindowsLaunches = 0;
 const windowsLaunchWaiters = new Set<() => void>();
 const activeNonWindowsPools = new Set<SpawnWorkerPool>();
 const nonWindowsLaunchWaiters = new Set<() => void>();
-const windowsLaunchGate = Semaphore.makeUnsafe(1);
-const InsideWindowsLaunchGate = Context.Reference<boolean>(
-  "t3/process/SpawnWorker/InsideWindowsLaunchGate",
-  { defaultValue: () => false },
-);
+const launchGate = Semaphore.makeUnsafe(1);
+const InsideLaunchGate = Context.Reference<boolean>("t3/process/SpawnWorker/InsideLaunchGate", {
+  defaultValue: () => false,
+});
+
+class FreshLaunchStaleError extends Schema.TaggedError<FreshLaunchStaleError>()(
+  "FreshLaunchStaleError",
+  {
+    message: Schema.String,
+  },
+) {}
+
+const isFreshLaunchStaleErrorInstance = Schema.is(FreshLaunchStaleError);
+
+const isFreshLaunchStaleError = (error: unknown): boolean => {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== undefined && current !== null; depth += 1) {
+    if (isFreshLaunchStaleErrorInstance(current)) return true;
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { readonly cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+};
+
+let activeFreshLaunchCheck: { readonly platform: NodeJS.Platform; stale: boolean } | undefined;
 
 const isWindowsLaunchIdle = (): boolean =>
   activeWindowsLaunches === 0 && Atomics.load(windowsSpawnLock, 0) === 0;
@@ -102,6 +128,9 @@ const isNonWindowsSlotFree = (): boolean => {
   }
   return true;
 };
+
+const isLaunchReady = (platform: NodeJS.Platform): boolean =>
+  platform === "win32" ? isWindowsLaunchIdle() : isNonWindowsSlotFree();
 
 const notifyNonWindowsSlotFree = (): void => {
   if (!isNonWindowsSlotFree() || nonWindowsLaunchWaiters.size === 0) return;
@@ -130,37 +159,38 @@ const waitUntilLaunchReady = (
   });
 
 /**
- * Evaluates a dynamic launch policy only once the worker launch queue is idle, and re-evaluates
- * if another launch enters before spawning so authorization cannot go stale waiting on a worker lock.
+ * Evaluates a dynamic launch policy only once the worker launch queue is idle, holds the
+ * spawner launch gate through `fs.access` + worker submission, and retries with a fresh
+ * evaluation if an out-of-band launch (such as `spawnPiped` or `taskkill`) preempts the slot.
  */
 export const withFreshLaunch = <A, E1, B, E2, R1, R2>(
   platform: NodeJS.Platform,
   evaluate: Effect.Effect<A, E1, R1>,
   launch: (value: A) => Effect.Effect<B, E2, R2>,
-): Effect.Effect<B, E1 | E2, R1 | R2> => {
-  if (platform === "win32") {
-    return windowsLaunchGate.withPermits(1)(
-      Effect.gen(function* () {
-        while (true) {
-          yield* waitUntilLaunchReady(isWindowsLaunchIdle, windowsLaunchWaiters);
-          const value = yield* evaluate;
-          if (isWindowsLaunchIdle()) {
-            return yield* launch(value);
-          }
-        }
-      }).pipe(Effect.provideService(InsideWindowsLaunchGate, true)),
-    );
-  }
-  return Effect.gen(function* () {
-    while (true) {
-      yield* waitUntilLaunchReady(isNonWindowsSlotFree, nonWindowsLaunchWaiters);
-      const value = yield* evaluate;
-      if (isNonWindowsSlotFree()) {
-        return yield* launch(value);
+): Effect.Effect<B, E1 | E2, R1 | R2> =>
+  launchGate.withPermits(1)(
+    Effect.gen(function* () {
+      const ready = () => isLaunchReady(platform);
+      const waiters = platform === "win32" ? windowsLaunchWaiters : nonWindowsLaunchWaiters;
+      while (true) {
+        yield* waitUntilLaunchReady(ready, waiters);
+        const value = yield* evaluate;
+        if (!ready()) continue;
+        const check = { platform, stale: false };
+        activeFreshLaunchCheck = check;
+        const exit = yield* Effect.exit(launch(value)).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (activeFreshLaunchCheck === check) activeFreshLaunchCheck = undefined;
+            }),
+          ),
+        );
+        if (Exit.isSuccess(exit)) return exit.value;
+        if (isFreshLaunchStaleError(Cause.squash(exit.cause))) continue;
+        return yield* Effect.failCause(exit.cause);
       }
-    }
-  });
-};
+    }).pipe(Effect.provideService(InsideLaunchGate, true)),
+  );
 
 // Inline source runs from bundles, asar archives and single-executable builds without module files.
 const workerSource = `
@@ -452,6 +482,9 @@ class SpawnWorker {
     this.children.set(id, child);
     this.launching++;
     if (this.pool.platform === "win32") activeWindowsLaunches++;
+    if (activeFreshLaunchCheck !== undefined && !isLaunchReady(activeFreshLaunchCheck.platform)) {
+      activeFreshLaunchCheck.stale = true;
+    }
     this.syncRef();
     this.post({
       type: "spawn",
@@ -686,21 +719,34 @@ export const layer = Layer.unwrap(
       Effect.sync(() => new SpawnWorkerPool(platform)),
       (pool) => Effect.sync(() => pool.close()),
     );
-    const baseLayer = NodeChildProcessSpawner.layerWithSpawn(pool.spawn);
-    if (platform !== "win32") return baseLayer;
+    const guardedSpawn: SpawnWorkerPool["spawn"] = (command, args, options) => {
+      const check = activeFreshLaunchCheck;
+      if (check !== undefined) {
+        if (check.stale || !isLaunchReady(check.platform)) {
+          throw new FreshLaunchStaleError({
+            message: "Spawn worker launch slot became busy before process submission.",
+          });
+        }
+        // Clear before incrementing launch counts so this submission does not mark itself stale.
+        activeFreshLaunchCheck = undefined;
+      }
+      return pool.spawn(command, args, options);
+    };
+    const baseLayer = NodeChildProcessSpawner.layerWithSpawn(guardedSpawn);
     return Layer.effect(
       ChildProcessSpawner.ChildProcessSpawner,
       Effect.gen(function* () {
         const base = yield* ChildProcessSpawner.ChildProcessSpawner;
         return ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
-            if (yield* InsideWindowsLaunchGate) {
+            if (yield* InsideLaunchGate) {
               return yield* base.spawn(command);
             }
-            return yield* windowsLaunchGate.withPermits(1)(
-              waitUntilLaunchReady(isWindowsLaunchIdle, windowsLaunchWaiters).pipe(
-                Effect.andThen(base.spawn(command)),
-              ),
+            return yield* launchGate.withPermits(1)(
+              (platform === "win32"
+                ? waitUntilLaunchReady(isWindowsLaunchIdle, windowsLaunchWaiters)
+                : Effect.void
+              ).pipe(Effect.andThen(base.spawn(command))),
             );
           }),
         );

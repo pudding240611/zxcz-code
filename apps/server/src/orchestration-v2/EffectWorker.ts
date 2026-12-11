@@ -465,7 +465,8 @@ export const layerExecutor: Layer.Layer<
                           : { linkedSender: message.linkedSender }),
                       })
                       .pipe(
-                        effect.request.projectCommandsRestricted === true
+                        effect.request.projectCommandsRestricted === true ||
+                          run.projectCommandsRestricted === true
                           ? Effect.provideService(ProjectCommandsRestrictedDispatch, true)
                           : (followUp) => followUp,
                         // A disabled instance cannot retry this completed turn; its result stands.

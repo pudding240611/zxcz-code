@@ -2363,6 +2363,61 @@ it.effect(
           assert.isTrue(requeued?.projectCommandsRestricted);
         }).pipe(Effect.provide(layer));
       }
+
+      // 4. Unrestricted steer into an already-restricted target run preserves projectCommandsRestricted
+      // when declined by the provider.
+      {
+        const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+          "unrestricted-steer-on-restricted-target",
+          false,
+          true,
+          Effect.void,
+          true,
+          undefined,
+          (turn) =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                driver,
+                providerThreadId: turn.providerThread.id,
+                providerTurnId: turn.providerTurnId,
+              }),
+            ),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = yield* startFirstTurn;
+          const initialRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              {
+                id: EventId.make("mark-target-run-restricted"),
+                type: "run.updated",
+                threadId,
+                occurredAt: yield* DateTime.now,
+                payload: { ...initialRun, projectCommandsRestricted: true },
+              },
+            ],
+          });
+          const messageId = MessageId.make("message:unrestricted-steer-declined");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("unrestricted-steer-declined-cmd"),
+            threadId,
+            messageId,
+            text: "unrestricted steer on restricted run",
+            attachments: [],
+            dispatchMode: { type: "steer_active", targetRunId: started[0]!.runId },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const followUp = projection.runs.find((run) => run.userMessageId === messageId);
+          assert.isDefined(followUp);
+          assert.isTrue(followUp?.projectCommandsRestricted);
+        }).pipe(Effect.provide(layer));
+      }
     }),
 );
 

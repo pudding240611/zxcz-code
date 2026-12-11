@@ -315,6 +315,86 @@ it.effect.each([
   }).pipe(Effect.provide(layerTest));
 });
 
+it.effect(
+  "sendToThread mode=restart keeps projectCommands restricted when restarting a restricted run",
+  () => {
+    const projectId = ProjectId.make("project:thread-management:restart-restricted");
+    const threadId = ThreadId.make("thread:thread-management:restart-restricted");
+    const observedProjectCommands: Array<unknown> = [];
+    const layerTest = ThreadManagementService.layerWithLegacyImporter.pipe(
+      Layer.provide(
+        Layer.succeed(ThreadWorktreeRestore, {
+          takeRecreated: () => Effect.undefined,
+          restore: (_thread, options) =>
+            Effect.sync(() => {
+              observedProjectCommands.push(options?.projectCommands);
+            }),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+          ensureTranscript: () =>
+            Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+        }),
+      ),
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: {
+                id: threadId,
+                projectId,
+                deletedAt: null,
+                archivedAt: null,
+                worktreePath: "/worktrees/restricted",
+                branch: "t3/restricted",
+                modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+              },
+              runs: [
+                {
+                  id: RunId.make("run:thread-management:restricted"),
+                  status: "running",
+                  activeAttemptId: "attempt:thread-management:restricted",
+                  projectCommandsRestricted: true,
+                },
+              ],
+              providerTurns: [
+                {
+                  runAttemptId: "attempt:thread-management:restricted",
+                  status: "running",
+                },
+              ],
+              messages: [],
+              turnItems: [],
+            } as unknown as OrchestrationV2ThreadProjection),
+          dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] } as never),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provideMerge(layerReceiptsTest),
+    );
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* Effect.flip(
+        threads.sendToThread({
+          projectId,
+          threadId,
+          commandId: CommandId.make("command:thread-management:restart-restricted"),
+          messageId: MessageId.make("message:thread-management:restart-restricted"),
+          text: "Restart restricted turn",
+          attachments: [],
+          mode: "restart",
+          createdBy: "user",
+          creationSource: "web",
+        }),
+      );
+      expect(observedProjectCommands).toEqual(["request-not-permitted"]);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
 it.effect("waitForThread follows a restart continuation instead of the cut run", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-restart");

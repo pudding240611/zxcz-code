@@ -3706,6 +3706,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* effectOutbox.firstSteer(threadId, message.id),
       )?.request;
       const steer = firstSteer?.type === "provider-turn.steer" ? firstSteer : undefined;
+      const restrictedSteer =
+        run.projectCommandsRestricted === true ||
+        steer?.projectCommandsRestricted === true ||
+        (yield* effectOutbox.hasRestrictedSteer(threadId, message.id));
       const afterRunOrdinal = Math.max(
         0,
         Math.min(
@@ -3716,14 +3720,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         ),
       );
-      placed.push({ item, run, message, steer, afterRunOrdinal });
+      placed.push({ item, run, message, steer, restrictedSteer, afterRunOrdinal });
     }
     // Each requeue starts the queue once it commits, so earlier places go first.
     placed.sort(
       (left, right) =>
         left.afterRunOrdinal - right.afterRunOrdinal || left.item.ordinal - right.item.ordinal,
     );
-    for (const { run, message, steer, afterRunOrdinal } of placed) {
+    for (const { run, message, steer, restrictedSteer, afterRunOrdinal } of placed) {
       yield* dispatchWithReceiptEffect({
         type: "message.dispatch",
         commandId: CommandId.make(`command:unread-steer:${run.id}:${message.id}`),
@@ -3750,7 +3754,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
         ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
       }).pipe(
-        steer?.projectCommandsRestricted === true
+        restrictedSteer
           ? Effect.provideService(ProjectCommandsRestrictedDispatch, true)
           : (effect) => effect,
         Effect.catchCause((cause) =>
@@ -7168,7 +7172,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               0,
               ...input.projection.runs.map((run) => run.ordinal),
             ),
-            ...(steerProjectCommandsRestricted ? { projectCommandsRestricted: true as const } : {}),
+            ...(targetRun.projectCommandsRestricted === true || steerProjectCommandsRestricted
+              ? { projectCommandsRestricted: true as const }
+              : {}),
           },
         } satisfies PendingOrchestrationEffectV2,
       ]);
