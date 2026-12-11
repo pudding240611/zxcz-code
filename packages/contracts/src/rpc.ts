@@ -641,6 +641,7 @@ export const WS_METHODS = {
   profileRoamingSave: "profileRoaming.save",
   profileRoamingClear: "profileRoaming.clear",
   profileRoamingPush: "profileRoaming.push",
+  profileRoamingSubscribeChanges: "profileRoaming.subscribeChanges",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1140,6 +1141,13 @@ const WsProfileRoamingPushRpc = Rpc.make(WS_METHODS.profileRoamingPush, {
   payload: ProfileRoaming.ProfileRoamingPushInput,
   success: ProfileRoaming.ProfileRoamingPushResult,
   error: ProfileRoamingRpcError,
+});
+
+const WsProfileRoamingSubscribeChangesRpc = Rpc.make(WS_METHODS.profileRoamingSubscribeChanges, {
+  payload: Schema.Struct({}),
+  success: NonNegativeInt,
+  error: EnvironmentAuthorizationError,
+  stream: true,
 });
 
 // No in-tree caller; installed Swift TestFlight builds still request it.
@@ -2802,6 +2810,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProfileRoamingSaveRpc,
   WsProfileRoamingClearRpc,
   WsProfileRoamingPushRpc,
+  WsProfileRoamingSubscribeChangesRpc,
   WsPeerLinksThreadSendRpc,
   WsPeerLinksThreadInterruptRpc,
   WsPeerLinksThreadRespondRpc,

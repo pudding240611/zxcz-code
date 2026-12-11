@@ -82,6 +82,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.peerLinksPairClient]: "peerLinks",
   [WS_METHODS.peerLinksPairLink]: "peerLinks",
   [WS_METHODS.profileRoamingGet]: "server",
+  [WS_METHODS.profileRoamingSubscribeChanges]: "server",
   [WS_METHODS.profileRoamingSave]: "server",
   [WS_METHODS.profileRoamingClear]: "server",
   [WS_METHODS.profileRoamingPush]: "peerLinks",

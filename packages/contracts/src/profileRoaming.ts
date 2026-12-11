@@ -20,9 +20,27 @@ const OBVIOUS_SECRET_PATH_PATTERN =
 
 const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).byteLength;
 
+const decodePathnamePasses = (pathname: string): ReadonlyArray<string> | null => {
+  const seen = [pathname];
+  let current = pathname;
+  for (let pass = 0; pass < 3; pass += 1) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (decoded === current) break;
+    seen.push(decoded);
+    current = decoded;
+  }
+  return seen;
+};
+
 export const isValidNonSecretMcpUrl = (raw: string): boolean => {
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed.length > 2048 || trimmed !== raw) return false;
+  if (trimmed.includes("?") || trimmed.includes("#")) return false;
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -35,7 +53,9 @@ export const isValidNonSecretMcpUrl = (raw: string): boolean => {
   if (!allowedProtocol) return false;
   if (parsed.username.length > 0 || parsed.password.length > 0) return false;
   if (parsed.search.length > 0 || parsed.hash.length > 0) return false;
-  if (OBVIOUS_SECRET_PATH_PATTERN.test(parsed.pathname)) return false;
+  const decodedPaths = decodePathnamePasses(parsed.pathname);
+  if (decodedPaths === null) return false;
+  if (decodedPaths.some((candidate) => OBVIOUS_SECRET_PATH_PATTERN.test(candidate))) return false;
   return true;
 };
 
@@ -48,7 +68,13 @@ const hasUniqueSlugs = (items: ReadonlyArray<{ readonly slug: string }>): boolea
 const fitsEncodedBundleBudget = (bundle: {
   readonly skills: ReadonlyArray<unknown>;
   readonly mcpTemplates: ReadonlyArray<unknown>;
-}): boolean => utf8ByteLength(JSON.stringify(bundle)) <= MAX_ROAMING_BUNDLE_JSON_BYTES;
+}): boolean =>
+  utf8ByteLength(
+    JSON.stringify({
+      skills: bundle.skills,
+      mcpTemplates: bundle.mcpTemplates,
+    }),
+  ) <= MAX_ROAMING_BUNDLE_JSON_BYTES;
 
 export const RoamingEntrySlug = Schema.String.check(
   Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,63}$/u),
@@ -162,6 +188,7 @@ export type ProfileRoamingClearInput = typeof ProfileRoamingClearInput.Type;
 
 export const ProfileRoamingPushInput = Schema.Struct({
   profile: EnvironmentProfileId,
+  expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   environmentId: EnvironmentId,
 });
 export type ProfileRoamingPushInput = typeof ProfileRoamingPushInput.Type;
@@ -190,9 +217,16 @@ export const ProfileRoamingPushResult = Schema.Struct({
 });
 export type ProfileRoamingPushResult = typeof ProfileRoamingPushResult.Type;
 
+export const PeerLinkProfileBundleStatusResponse = Schema.Struct({
+  profile: EnvironmentProfileId,
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type PeerLinkProfileBundleStatusResponse = typeof PeerLinkProfileBundleStatusResponse.Type;
+
 export const PeerLinkProfileBundlePushBody = Schema.Struct({
   profile: EnvironmentProfileId,
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  expectedTargetRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   sourceEnvironmentId: EnvironmentId,
   skills: RoamingSkillList,
   mcpTemplates: RoamingMcpTemplateList,

@@ -20,6 +20,7 @@ import { request, subscribe } from "../rpc/client.ts";
 import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
+  createEnvironmentRpcSubscriptionAtomFamily,
   followStreamInEnvironment,
 } from "./runtime.ts";
 
@@ -51,11 +52,23 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     staleTimeMs: 10_000,
   });
   const roamingVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
+  const roamingSignals = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:profile-roaming:changes",
+    tag: WS_METHODS.profileRoamingSubscribeChanges,
+  });
+  const roamingRefreshTrigger = Atom.family((environmentId: EnvironmentId) =>
+    Atom.readable((get) => {
+      const localVersion = get(roamingVersion(environmentId));
+      const remoteSignal = get(roamingSignals({ environmentId, input: {} }));
+      const remoteSeq = AsyncResult.isSuccess(remoteSignal) ? remoteSignal.value : 0;
+      return `${localVersion}:${remoteSeq}`;
+    }),
+  );
   const profileRoamingState = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:profile-roaming:get",
     tag: WS_METHODS.profileRoamingGet,
-    staleTimeMs: 5_000,
-    refreshTrigger: ({ environmentId }) => roamingVersion(environmentId),
+    staleTimeMs: 0,
+    refreshTrigger: ({ environmentId }) => roamingRefreshTrigger(environmentId),
   });
   const controlStateVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
   const refreshLinks = (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>

@@ -95,6 +95,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.peerLinksThreadItem]: AuthOrchestrationReadScope,
   [WS_METHODS.peerLinksThreadControlState]: AuthOrchestrationReadScope,
   [WS_METHODS.profileRoamingGet]: AuthOrchestrationReadScope,
+  [WS_METHODS.profileRoamingSubscribeChanges]: AuthOrchestrationReadScope,
   [WS_METHODS.profileRoamingSave]: AuthSettingsWriteScope,
   [WS_METHODS.profileRoamingClear]: AuthSettingsWriteScope,
   [WS_METHODS.profileRoamingPush]: AuthSettingsWriteScope,

@@ -2,10 +2,12 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   type EnvironmentProfileId,
   isValidNonSecretMcpUrl,
   MAX_ROAMING_BUNDLE_JSON_BYTES,
   PEER_LINK_PROFILE_BUNDLE_ROUTE,
+  PeerLinkProfileBundlePushBody,
   ProfileRoamingSaveInput,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
@@ -23,6 +25,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as ServerConfig from "../config.ts";
 import * as ProfileRoamingService from "../environment/ProfileRoamingService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as LinkProfileHttp from "./linkProfileHttp.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -31,6 +34,7 @@ import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./Peer
 const hubDescriptor = descriptorOf("environment-hub", "Hub", { profileRoaming: true });
 const peerDescriptor = descriptorOf("environment-seattle", "Seattle", { profileRoaming: true });
 const decodeSaveInput = Schema.decodeOption(ProfileRoamingSaveInput);
+const decodePushBody = Schema.decodeOption(PeerLinkProfileBundlePushBody);
 
 const makeServerSettingsLayer = (profileRef: Ref.Ref<EnvironmentProfileId>) =>
   Layer.mock(ServerSettings.ServerSettingsService)({
@@ -107,8 +111,13 @@ it("validates MCP endpoint URLs and shared bundle size budget strictly", () => {
   expect(isValidNonSecretMcpUrl("http://mcp.example.com/sse")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://user:pass@mcp.example.com/sse")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/sse?x=1")).toBe(false);
+  expect(isValidNonSecretMcpUrl("https://mcp.example.com/sse?")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/sse#secret")).toBe(false);
+  expect(isValidNonSecretMcpUrl("https://mcp.example.com/sse#")).toBe(false);
   expect(isValidNonSecretMcpUrl("https://mcp.example.com/sk-1234567890abcdef")).toBe(false);
+  expect(isValidNonSecretMcpUrl("https://mcp.example.com/%73k-1234567890abcdef")).toBe(false);
+  expect(isValidNonSecretMcpUrl("https://mcp.example.com/%2573k-1234567890abcdef")).toBe(false);
+  expect(isValidNonSecretMcpUrl("https://mcp.example.com/%ZZ")).toBe(false);
 
   const duplicate = decodeSaveInput({
     profile: "personal",
@@ -120,6 +129,31 @@ it("validates MCP endpoint URLs and shared bundle size budget strictly", () => {
     mcpTemplates: [],
   });
   expect(duplicate._tag).toBe("None");
+
+  // Save and Push measure the exact same bundle content bytes so a saved bundle never fails push on size.
+  const skillChunk = "a".repeat(64 * 1024);
+  const exactBudgetSkills = Array.from({ length: 32 }, (_, index) => ({
+    slug: `skill-${index}`,
+    title: "T",
+    description: "",
+    content: index === 31 ? "a".repeat(60 * 1024) : skillChunk,
+  }));
+  const saveCandidate = decodeSaveInput({
+    profile: "personal",
+    expectedRevision: 0,
+    skills: exactBudgetSkills,
+    mcpTemplates: [],
+  });
+  expect(saveCandidate._tag).toBe("Some");
+  const pushCandidate = decodePushBody({
+    profile: "personal",
+    revision: 1,
+    expectedTargetRevision: 0,
+    sourceEnvironmentId: EnvironmentId.make("environment-very-long-hub-identifier-0123456789"),
+    skills: exactBudgetSkills,
+    mcpTemplates: [],
+  });
+  expect(pushCandidate._tag).toBe("Some");
 });
 
 it.effect("enforces profile/revision guards and atomically stages skill directories", () =>
@@ -130,10 +164,13 @@ it.effect("enforces profile/revision guards and atomically stages skill director
       const host = yield* makeProfileRoamingHost({ descriptor: hubDescriptor });
 
       const initial = yield* host.roaming.get();
-      expect(initial.bundle.profile).toBe("personal");
-      expect(initial.bundle.revision).toBe(0);
+      expect(initial.bundle).toMatchObject({
+        profile: "personal",
+        revision: 0,
+        skills: [],
+        mcpTemplates: [],
+      });
 
-      // Saving against the wrong profile or stale revision fails cleanly.
       const wrongProfile = yield* host.roaming
         .save({
           profile: "work",
@@ -152,7 +189,7 @@ it.effect("enforces profile/revision guards and atomically stages skill director
             slug: "deploy-check",
             title: "Deploy Check",
             description: "Verify release checksums",
-            content: "# Deploy Check\nAlways verify SHA-256.",
+            content: "# Deploy Check\nVerify SHA-256 digests before rollout.",
           },
         ],
         mcpTemplates: [
@@ -168,14 +205,6 @@ it.effect("enforces profile/revision guards and atomically stages skill director
       });
       expect(saved.bundle.revision).toBe(1);
 
-      const staged = yield* findSkillFiles(fs, path, host.stateDir, "personal", "deploy-check");
-      expect(staged.stagedDirs).toHaveLength(1);
-      expect(staged.matches).toHaveLength(1);
-      const materialized = yield* fs.readFileString(staged.matches[0]!);
-      expect(materialized).toContain('name: "deploy-check"');
-      expect(materialized).toContain("Always verify SHA-256.");
-
-      // Concurrent edit with stale expectedRevision is rejected.
       const staleSave = yield* host.roaming
         .save({
           profile: "personal",
@@ -186,24 +215,27 @@ it.effect("enforces profile/revision guards and atomically stages skill director
         .pipe(Effect.result);
       expect(staleSave._tag).toBe("Failure");
 
-      // Switching profile isolates state and rejects stale mutations for the previous profile.
+      const v1 = yield* findSkillFiles(fs, path, host.stateDir, "personal", "deploy-check");
+      expect(v1.stagedDirs).toHaveLength(1);
+      expect(v1.matches).toHaveLength(1);
+      const materialized = yield* fs.readFileString(v1.matches[0]!);
+      expect(materialized).toContain('name: "deploy-check"');
+      expect(materialized).toContain("Verify SHA-256 digests before rollout.");
+
+      // Switching profiles isolates the bundle completely.
       yield* Ref.set(host.profileRef, "work");
       const workState = yield* host.roaming.get();
       expect(workState.bundle.profile).toBe("work");
+      expect(workState.bundle.revision).toBe(0);
       expect(workState.bundle.skills).toEqual([]);
 
+      // Switching back restores personal bundle; clear enforces revision & removes old staged dir.
+      yield* Ref.set(host.profileRef, "personal");
       const staleClear = yield* host.roaming
-        .clear({ profile: "personal", expectedRevision: 1 })
+        .clear({ profile: "personal", expectedRevision: 0 })
         .pipe(Effect.result);
       expect(staleClear._tag).toBe("Failure");
 
-      const stalePush = yield* host.roaming.push({
-        profile: "personal",
-        environmentId: peerDescriptor.environmentId,
-      });
-      expect(stalePush).toMatchObject({ ok: false, reason: "profile_mismatch" });
-
-      yield* Ref.set(host.profileRef, "personal");
       const cleared = yield* host.roaming.clear({ profile: "personal", expectedRevision: 1 });
       expect(cleared.bundle.revision).toBe(2);
       expect(cleared.bundle.skills).toEqual([]);
@@ -215,7 +247,7 @@ it.effect("enforces profile/revision guards and atomically stages skill director
 );
 
 it.effect(
-  "enforces Hub-push access, profile match, monotonic source revisions, size cap, and no redirects",
+  "enforces Hub-push access, T3-Mode-Limit, profile match, receiver revision guards, and size cap",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -256,18 +288,28 @@ it.effect(
           ],
         });
 
+        // Stale client expectedRevision on Hub is refused before any network call.
+        expect(
+          yield* hub.roaming.push({
+            profile: "work",
+            expectedRevision: 0,
+            environmentId: peerDescriptor.environmentId,
+          }),
+        ).toMatchObject({ ok: false, reason: "stale_revision" });
+
         // Lower-access link is refused on Hub preflight and directly on the peer route.
         yield* linkTo(hub.links, peer, "approval-required");
         expect(
           yield* hub.roaming.push({
             profile: "work",
+            expectedRevision: 1,
             environmentId: peerDescriptor.environmentId,
           }),
         ).toMatchObject({ ok: false, reason: "insufficient_access" });
 
         const http = yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer));
         const restrictedBearer = `Bearer ${(yield* hub.links.resolve(peerDescriptor.environmentId)).token}`;
-        const directStatus = (headers: Record<string, string>, body = "{}") =>
+        const directPostStatus = (headers: Record<string, string>, body = "{}") =>
           http
             .execute(
               HttpClientRequest.post(`${peer.url}${PEER_LINK_PROFILE_BUNDLE_ROUTE}`).pipe(
@@ -276,15 +318,24 @@ it.effect(
               ),
             )
             .pipe(Effect.map((response) => response.status));
+        const directGetStatus = (headers: Record<string, string>) =>
+          http
+            .execute(
+              HttpClientRequest.get(`${peer.url}${PEER_LINK_PROFILE_BUNDLE_ROUTE}`).pipe(
+                HttpClientRequest.setHeaders(headers),
+              ),
+            )
+            .pipe(Effect.map((response) => response.status));
 
-        expect(yield* directStatus({})).toBe(401);
+        expect(yield* directPostStatus({})).toBe(401);
         expect(
-          yield* directStatus({
+          yield* directPostStatus({
             authorization: restrictedBearer,
             origin: "https://app.t3.codes",
           }),
         ).toBe(403);
-        expect(yield* directStatus({ authorization: restrictedBearer })).toBe(403);
+        expect(yield* directPostStatus({ authorization: restrictedBearer })).toBe(403);
+        expect(yield* directGetStatus({ authorization: restrictedBearer })).toBe(403);
 
         const nonLinkAgent = yield* peer.auth.issueMcpClientSession({
           label: "ExternalBot",
@@ -292,14 +343,37 @@ it.effect(
           peerLink: false,
           client: { deviceType: "bot" },
         });
-        expect(yield* directStatus({ authorization: `Bearer ${nonLinkAgent.token}` })).toBe(403);
+        expect(yield* directPostStatus({ authorization: `Bearer ${nonLinkAgent.token}` })).toBe(
+          403,
+        );
 
-        // Full-access link still refuses cross-profile pushes (work -> personal).
+        // Full-access link narrowed by T3-Mode-Limit is rejected on both GET and POST.
         yield* linkTo(hub.links, peer, "full-access");
         const fullBearer = `Bearer ${(yield* hub.links.resolve(peerDescriptor.environmentId)).token}`;
         expect(
+          yield* directGetStatus({
+            authorization: fullBearer,
+            [McpInvocationContext.MODE_LIMIT_HEADER]: "approval-required/plan",
+          }),
+        ).toBe(403);
+        expect(
+          yield* directPostStatus({
+            authorization: fullBearer,
+            [McpInvocationContext.MODE_LIMIT_HEADER]: "approval-required/plan",
+          }),
+        ).toBe(403);
+        expect(
+          yield* directPostStatus({
+            authorization: fullBearer,
+            [McpInvocationContext.MODE_LIMIT_HEADER]: "full-access/plan",
+          }),
+        ).toBe(403);
+
+        // Full-access link still refuses cross-profile pushes (work -> personal).
+        expect(
           yield* hub.roaming.push({
             profile: "work",
+            expectedRevision: 1,
             environmentId: peerDescriptor.environmentId,
           }),
         ).toMatchObject({ ok: false, reason: "profile_mismatch" });
@@ -307,13 +381,14 @@ it.effect(
 
         // Oversized HTTP body is rejected cleanly with 413.
         const oversizedBody = "x".repeat(MAX_ROAMING_BUNDLE_JSON_BYTES + 32 * 1024);
-        expect(yield* directStatus({ authorization: fullBearer }, oversizedBody)).toBe(413);
+        expect(yield* directPostStatus({ authorization: fullBearer }, oversizedBody)).toBe(413);
 
         // Matching profile succeeds, records source revision, and materializes SKILL.md.
         yield* Ref.set(targetHost.profileRef, "work");
         expect(
           yield* hub.roaming.push({
             profile: "work",
+            expectedRevision: 1,
             environmentId: peerDescriptor.environmentId,
           }),
         ).toEqual({
@@ -345,20 +420,49 @@ it.effect(
         expect(
           yield* hub.roaming.push({
             profile: "work",
+            expectedRevision: 1,
             environmentId: peerDescriptor.environmentId,
           }),
         ).toMatchObject({ ok: true, revision: 1 });
 
-        // Once the peer edits locally, a delayed retry of the old Hub revision is rejected as stale.
-        yield* targetHost.roaming.clear({ profile: "work", expectedRevision: 1 });
+        // Once the peer edits locally (rev 1 -> rev 2), a delayed in-flight push of rev 2
+        // carrying stale expectedTargetRevision=1 is rejected with 409 and preserves local state.
+        yield* targetHost.roaming.save({
+          profile: "work",
+          expectedRevision: 1,
+          skills: [
+            {
+              slug: "local-only",
+              title: "Local Skill",
+              description: "",
+              content: "# Local edit",
+            },
+          ],
+          mcpTemplates: [],
+        });
+        const delayedPushBody = JSON.stringify({
+          profile: "work",
+          revision: 2,
+          expectedTargetRevision: 1,
+          sourceEnvironmentId: hubDescriptor.environmentId,
+          skills: [],
+          mcpTemplates: [],
+        });
+        expect(yield* directPostStatus({ authorization: fullBearer }, delayedPushBody)).toBe(409);
+        expect((yield* targetHost.roaming.get()).bundle.skills.map((s) => s.slug)).toEqual([
+          "local-only",
+        ]);
+
+        // Retrying the older Hub rev 1 after a local edit is also rejected as stale.
         expect(
           yield* hub.roaming.push({
             profile: "work",
+            expectedRevision: 1,
             environmentId: peerDescriptor.environmentId,
           }),
         ).toMatchObject({ ok: false, reason: "stale_revision" });
 
-        // A newer Hub revision (rev 2) supersedes the previous source revision and succeeds.
+        // A fresh explicit push of Hub rev 2 probes target's current revision (2) and succeeds.
         yield* hub.roaming.save({
           profile: "work",
           expectedRevision: 1,
@@ -375,6 +479,7 @@ it.effect(
         expect(
           yield* hub.roaming.push({
             profile: "work",
+            expectedRevision: 2,
             environmentId: peerDescriptor.environmentId,
           }),
         ).toMatchObject({ ok: true, profile: "work", skillCount: 1, mcpTemplateCount: 0 });
@@ -390,6 +495,7 @@ it.effect(
         expect(
           yield* hub.roaming.push({
             profile: "work",
+            expectedRevision: 2,
             environmentId: peerDescriptor.environmentId,
           }),
         ).toMatchObject({ ok: false, reason: "incompatible" });
@@ -397,7 +503,7 @@ it.effect(
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
 );
 
-it.effect("refuses HTTP redirects instead of forwarding the bundle to another origin", () =>
+it.effect("refuses HTTP redirects from peers without following or reading body", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const hub = yield* makeProfileRoamingHost({
@@ -405,23 +511,52 @@ it.effect("refuses HTTP redirects instead of forwarding the bundle to another or
         initialProfile: "work",
       });
       const redirectRoute = HttpRouter.add(
-        "POST",
+        "GET",
         PEER_LINK_PROFILE_BUNDLE_ROUTE,
         Effect.succeed(
-          HttpServerResponse.empty({
+          HttpServerResponse.text("x".repeat(256 * 1024), {
             status: 307,
             headers: { location: "https://evil.example.com/steal" },
           }),
         ),
       );
-      const peer = yield* servePeer(peerDescriptor, Layer.empty, redirectRoute);
-      yield* linkTo(hub.links, peer, "full-access");
+      const redirectPeer = yield* servePeer(peerDescriptor, Layer.empty, redirectRoute);
+      yield* linkTo(hub.links, redirectPeer, "full-access");
 
-      const result = yield* hub.roaming.push({
+      const redirectResult = yield* hub.roaming.push({
         profile: "work",
+        expectedRevision: 0,
         environmentId: peerDescriptor.environmentId,
       });
-      expect(result).toMatchObject({ ok: false, reason: "rejected" });
+      expect(redirectResult).toMatchObject({ ok: false, reason: "rejected" });
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
+);
+
+it.effect("refuses oversized responses from peers cleanly", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const hub = yield* makeProfileRoamingHost({
+        descriptor: hubDescriptor,
+        initialProfile: "work",
+      });
+      const oversizedDescriptor = descriptorOf("environment-oversized", "Oversized", {
+        profileRoaming: true,
+      });
+      const oversizedRoute = HttpRouter.add(
+        "GET",
+        PEER_LINK_PROFILE_BUNDLE_ROUTE,
+        Effect.succeed(HttpServerResponse.text("y".repeat(128 * 1024), { status: 200 })),
+      );
+      const oversizedPeer = yield* servePeer(oversizedDescriptor, Layer.empty, oversizedRoute);
+      yield* linkTo(hub.links, oversizedPeer, "full-access");
+
+      const oversizedResult = yield* hub.roaming.push({
+        profile: "work",
+        expectedRevision: 0,
+        environmentId: oversizedDescriptor.environmentId,
+      });
+      expect(oversizedResult).toMatchObject({ ok: false, reason: "rejected" });
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
 );
