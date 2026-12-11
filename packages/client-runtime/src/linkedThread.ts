@@ -375,6 +375,7 @@ export function linkedThreadControlRestrictionNotice(
 }
 
 const WORKING_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+const ACTIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 
 /** Whether the thread has work under way, for the note that stands where its composer would. */
 export function isLinkedThreadWorking(projection: OrchestrationV2ThreadProjection): boolean {
@@ -386,14 +387,20 @@ export function isLinkedThreadWorking(projection: OrchestrationV2ThreadProjectio
 
 /**
  * Cache key capturing every live projection field that can alter linked-thread control
- * availability: thread modes, active run/attempt identity and status, and attempt startedModes.
+ * availability: thread modes, active non-queued run/attempt state, startedModes, and live turn.
  */
 export function linkedThreadControlRevision(projection: OrchestrationV2ThreadProjection): string {
-  const activeRun = projection.runs.find((run) => WORKING_STATUSES.has(run.status));
+  const activeRun = projection.runs.findLast((run) => ACTIVE_RUN_STATUSES.has(run.status));
   const activeAttempt =
     activeRun?.activeAttemptId === undefined
       ? undefined
       : projection.attempts.find((attempt) => attempt.id === activeRun.activeAttemptId);
+  const hasRunningTurn =
+    activeRun?.activeAttemptId !== undefined &&
+    activeRun.activeAttemptId !== null &&
+    projection.providerTurns.some(
+      (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
+    );
   return [
     projection.thread.runtimeMode,
     projection.thread.interactionMode,
@@ -403,6 +410,7 @@ export function linkedThreadControlRevision(projection: OrchestrationV2ThreadPro
     activeAttempt?.status ?? "",
     activeAttempt?.startedModes?.runtimeMode ?? "",
     activeAttempt?.startedModes?.interactionMode ?? "",
+    hasRunningTurn ? "1" : "0",
   ].join("|");
 }
 

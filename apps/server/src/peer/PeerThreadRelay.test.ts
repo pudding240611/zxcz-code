@@ -80,6 +80,11 @@ const serveBox = Effect.gen(function* () {
   const linkedRuntimeMode = yield* Ref.make<"approval-required" | "full-access">(
     "approval-required",
   );
+  const linkedRunRecords = yield* Ref.make<{
+    runs: ReadonlyArray<Record<string, unknown>>;
+    attempts: ReadonlyArray<Record<string, unknown>>;
+    providerTurns: ReadonlyArray<Record<string, unknown>>;
+  }>({ runs: [], attempts: [], providerTurns: [] });
   const sentMessages = yield* Ref.make<ReadonlyArray<{ threadId: ThreadId; text: string }>>([]);
   const interruptedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
   const dispatchedCommands = yield* Ref.make<ReadonlyArray<unknown>>([]);
@@ -108,22 +113,26 @@ const serveBox = Effect.gen(function* () {
         return null;
       }),
     getThreadRecords: () =>
-      Effect.succeed({
-        runs: [],
-        attempts: [],
-        runtimeRequests: [
-          {
-            id: RuntimeRequestId.make("approval:1"),
-            kind: "command",
-            status: "pending",
-          },
-          {
-            id: RuntimeRequestId.make("question:1"),
-            kind: "user_input",
-            status: "pending",
-          },
-        ],
-      } as never),
+      Effect.gen(function* () {
+        const records = yield* Ref.get(linkedRunRecords);
+        return {
+          runs: records.runs,
+          attempts: records.attempts,
+          providerTurns: records.providerTurns,
+          runtimeRequests: [
+            {
+              id: RuntimeRequestId.make("approval:1"),
+              kind: "command",
+              status: "pending",
+            },
+            {
+              id: RuntimeRequestId.make("question:1"),
+              kind: "user_input",
+              status: "pending",
+            },
+          ],
+        } as never;
+      }),
     ensureLegacyTranscript: () => Effect.void,
     getThreadSnapshotWindow: () =>
       Effect.succeed({ snapshotSequence: 7, projection: boxProjection } as never),
@@ -170,6 +179,7 @@ const serveBox = Effect.gen(function* () {
     closed,
     linkedOriginSession,
     linkedRuntimeMode,
+    linkedRunRecords,
     sentMessages,
     interruptedThreads,
     dispatchedCommands,
@@ -603,6 +613,64 @@ it.effect(
           ),
         ).toEqual({ reason: "fenced", label: "Box" });
         yield* Ref.set(b.linkedRuntimeMode, "approval-required");
+
+        // Starting runs without startedModes and waiting runs with ended turns still queue sends cleanly.
+        yield* Ref.set(b.linkedRunRecords, {
+          runs: [{ id: "run:starting", status: "starting", activeAttemptId: "attempt:starting" }],
+          attempts: [{ id: "attempt:starting", status: "starting" }],
+          providerTurns: [],
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toMatchObject({ canSend: true, canInterrupt: true, reason: null });
+
+        yield* Ref.set(b.linkedRunRecords, {
+          runs: [{ id: "run:waiting", status: "waiting", activeAttemptId: "attempt:waiting" }],
+          attempts: [
+            {
+              id: "attempt:waiting",
+              status: "running",
+              startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+            },
+          ],
+          providerTurns: [{ runAttemptId: "attempt:waiting", status: "completed" }],
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toMatchObject({ canSend: true, canInterrupt: true, reason: null });
+
+        // A live running provider turn above the link ceiling blocks Send while keeping Stop available.
+        yield* Ref.set(b.linkedRunRecords, {
+          runs: [{ id: "run:live", status: "running", activeAttemptId: "attempt:live" }],
+          attempts: [
+            {
+              id: "attempt:live",
+              status: "running",
+              startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+            },
+          ],
+          providerTurns: [{ runAttemptId: "attempt:live", status: "running" }],
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: false,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "mode_limited",
+          label: "Box",
+        });
+        yield* Ref.set(b.linkedRunRecords, { runs: [], attempts: [], providerTurns: [] });
 
         // Full-access link allows both sending and approvals upfront.
         yield* linkTo(a.links, b, "full-access");

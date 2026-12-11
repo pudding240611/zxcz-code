@@ -40,7 +40,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
+import { isActiveRun, isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -571,18 +571,24 @@ const controlRoute = HttpRouter.add(
           : { organization: session.managedPolicy.organization, maxRuntimeMode };
       const limits = narrowToCeiling(rawLimits, managedCeiling) ?? rawLimits;
       const activeRunModes = yield* threads
-        .getThreadRecords(shell.value.id, ["runs", "attempts"])
+        .getThreadRecords(shell.value.id, ["runs", "attempts", "providerTurns"])
         .pipe(
-          Effect.map(({ runs, attempts }) => {
-            const activeRun = runs.find(
-              (run) =>
-                (run.status === "starting" ||
-                  run.status === "running" ||
-                  run.status === "waiting") &&
-                run.activeAttemptId !== undefined &&
-                run.activeAttemptId !== null,
-            );
-            if (activeRun === undefined) return undefined;
+          Effect.map(({ runs, attempts, providerTurns }) => {
+            const activeRun = runs.findLast(isActiveRun);
+            // Automatic sends queue while a run is preparing/starting, waiting after its turn,
+            // or has no live running provider turn (see CommandPolicy.resolveDeliveryIntent).
+            if (
+              activeRun === undefined ||
+              activeRun.status !== "running" ||
+              activeRun.activeAttemptId === undefined ||
+              activeRun.activeAttemptId === null ||
+              !providerTurns.some(
+                (turn) =>
+                  turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
+              )
+            ) {
+              return undefined;
+            }
             // Match Orchestrator.turnStartedModes fallback when startedModes is not yet recorded.
             return (
               attempts.find((attempt) => attempt.id === activeRun.activeAttemptId)

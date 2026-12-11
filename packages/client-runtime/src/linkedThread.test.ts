@@ -452,25 +452,51 @@ describe("linkedThreadControlFailure", () => {
     expect(unreachable?.retryable).toBe(true);
   });
 
-  it("changes linkedThreadControlRevision when active attempt or startedModes changes", () => {
-    const base = linkedThreadControlRevision(v2Projection);
-    const withRun = linkedThreadControlRevision({
+  it("changes linkedThreadControlRevision across live run/turn transitions even with an older queued run", () => {
+    const queuedOnly = linkedThreadControlRevision({
       ...v2Projection,
-      runs: [{ id: "run:1", status: "running", activeAttemptId: "attempt:1" } as never],
-      attempts: [{ id: "attempt:1", status: "starting" } as never],
+      runs: [{ id: "run:queued", status: "queued" } as never],
     });
-    const withStartedModes = linkedThreadControlRevision({
+    const newerRunStarting = linkedThreadControlRevision({
       ...v2Projection,
-      runs: [{ id: "run:1", status: "running", activeAttemptId: "attempt:1" } as never],
+      runs: [
+        { id: "run:queued", status: "queued" } as never,
+        { id: "run:live", status: "running", activeAttemptId: "attempt:live" } as never,
+      ],
+      attempts: [{ id: "attempt:live", status: "running" } as never],
+    });
+    const liveTurnRunning = linkedThreadControlRevision({
+      ...v2Projection,
+      runs: [
+        { id: "run:queued", status: "queued" } as never,
+        { id: "run:live", status: "running", activeAttemptId: "attempt:live" } as never,
+      ],
       attempts: [
         {
-          id: "attempt:1",
+          id: "attempt:live",
           status: "running",
           startedModes: { runtimeMode: "full-access", interactionMode: "default" },
         } as never,
       ],
+      providerTurns: [{ runAttemptId: "attempt:live", status: "running" } as never],
     });
-    expect(withRun).not.toBe(base);
-    expect(withStartedModes).not.toBe(withRun);
+    const liveTurnEnded = linkedThreadControlRevision({
+      ...v2Projection,
+      runs: [
+        { id: "run:queued", status: "queued" } as never,
+        { id: "run:live", status: "running", activeAttemptId: "attempt:live" } as never,
+      ],
+      attempts: [
+        {
+          id: "attempt:live",
+          status: "running",
+          startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+        } as never,
+      ],
+      providerTurns: [{ runAttemptId: "attempt:live", status: "completed" } as never],
+    });
+    expect(newerRunStarting).not.toBe(queuedOnly);
+    expect(liveTurnRunning).not.toBe(newerRunStarting);
+    expect(liveTurnEnded).not.toBe(liveTurnRunning);
   });
 });
