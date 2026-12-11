@@ -6,6 +6,7 @@ import {
 } from "@react-navigation/native";
 import {
   isLinkedThreadWorking,
+  linkedThreadControlRevision,
   linkedThreadFailure,
   type LinkedThreadControlFailure,
   type LinkedThreadFailure,
@@ -364,6 +365,12 @@ function LinkedThreadComposer(props: {
   readonly via: string;
   readonly working: boolean;
   readonly interactive: boolean;
+  readonly canInterrupt: boolean;
+  readonly canApprove: boolean;
+  readonly canAnswerQuestions: boolean;
+  readonly questionRestriction: LinkedThreadControlFailure | null;
+  readonly restriction: LinkedThreadControlFailure | null;
+  readonly onRetryControlState?: () => void;
   readonly sending: boolean;
   readonly interrupting: boolean;
   readonly respondingRequestId: RuntimeRequestId | null;
@@ -417,25 +424,70 @@ function LinkedThreadComposer(props: {
           ) : null}
         </View>
       ) : null}
+      {!props.interactive &&
+      props.restriction &&
+      (!props.controlError || props.restriction.retryable) ? (
+        <View
+          accessibilityLiveRegion="polite"
+          className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3"
+        >
+          <Text className="font-t3-medium text-sm text-foreground">{props.restriction.title}</Text>
+          <Text className="text-xs text-foreground-secondary">{props.restriction.detail}</Text>
+          {props.restriction.retryable && props.onRetryControlState ? (
+            <View className="mt-1 self-start">
+              <Button
+                size="compact"
+                tone="secondary"
+                label={gt("Try again")}
+                onPress={props.onRetryControlState}
+              />
+            </View>
+          ) : null}
+        </View>
+      ) : null}
       {props.interactive && props.pendingApproval ? (
-        <MobilePendingApprovalCard
-          key={props.pendingApproval.requestId}
-          approval={props.pendingApproval}
-          busy={props.respondingRequestId === props.pendingApproval.requestId}
-          onRespond={(decision) =>
-            void props.onRespondApproval(props.pendingApproval!.requestId, decision)
-          }
-        />
+        props.canApprove ? (
+          <MobilePendingApprovalCard
+            key={props.pendingApproval.requestId}
+            approval={props.pendingApproval}
+            busy={props.respondingRequestId === props.pendingApproval.requestId}
+            onRespond={(decision) =>
+              void props.onRespondApproval(props.pendingApproval!.requestId, decision)
+            }
+          />
+        ) : (
+          <View className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3">
+            <Text className="font-t3-medium text-sm text-foreground">
+              {gt("Approval requires a full-access link")}
+            </Text>
+            <Text className="text-xs text-foreground-secondary">
+              {gt(
+                "Links below full access cannot approve tool actions. Connect directly or re-link with full access.",
+              )}
+            </Text>
+          </View>
+        )
       ) : null}
       {props.interactive && !props.pendingApproval && props.pendingUserInput ? (
-        <MobilePendingQuestionCard
-          key={props.pendingUserInput.requestId}
-          pending={props.pendingUserInput}
-          busy={props.respondingRequestId === props.pendingUserInput.requestId}
-          onSubmit={(answers) =>
-            void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
-          }
-        />
+        props.canAnswerQuestions ? (
+          <MobilePendingQuestionCard
+            key={props.pendingUserInput.requestId}
+            pending={props.pendingUserInput}
+            busy={props.respondingRequestId === props.pendingUserInput.requestId}
+            onSubmit={(answers) =>
+              void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
+            }
+          />
+        ) : props.questionRestriction ? (
+          <View className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3">
+            <Text className="font-t3-medium text-sm text-foreground">
+              {props.questionRestriction.title}
+            </Text>
+            <Text className="text-xs text-foreground-secondary">
+              {props.questionRestriction.detail}
+            </Text>
+          </View>
+        ) : null
       ) : null}
       {props.interactive ? (
         <View className="gap-2 rounded-2xl border border-border bg-subtle p-2.5">
@@ -491,7 +543,19 @@ function LinkedThreadComposer(props: {
                 : gt("On {label} via {via}", { label, via })}
             </Text>
           </View>
-          {props.action}
+          <View className="flex-row items-center gap-1.5">
+            {props.action}
+            {props.working && props.canInterrupt ? (
+              <Button
+                size="compact"
+                tone="secondary"
+                label={gt("Stop")}
+                loading={props.interrupting}
+                disabled={props.interrupting}
+                onPress={() => void props.onInterrupt()}
+              />
+            ) : null}
+          </View>
         </ReadOnlyComposerBar>
       )}
     </>
@@ -551,7 +615,12 @@ export function LinkedThreadView(props: {
     view !== null && view.thread.historyCursor !== null && view.history.failed;
   const lastLayoutHadHistoryError = useRef(false);
   const working = projection !== null && isLinkedThreadWorking(projection);
-  const control = useLinkedThreadControl(target);
+  const controlRevision = projection === null ? undefined : linkedThreadControlRevision(projection);
+  const control = useLinkedThreadControl(
+    target,
+    focused && appActive && projection !== null,
+    controlRevision,
+  );
   const interactive =
     projection !== null && control.canControl && !control.controlError?.blocksControl;
   const pendingRequests = projection === null ? null : derivePendingThreadRequests(projection);
@@ -670,6 +739,12 @@ export function LinkedThreadView(props: {
             via={via}
             working={working}
             interactive={interactive}
+            canInterrupt={control.canInterrupt}
+            canApprove={control.canApprove}
+            canAnswerQuestions={control.canAnswerQuestions}
+            questionRestriction={control.questionRestriction}
+            restriction={control.restriction}
+            onRetryControlState={control.retryControlState}
             sending={control.sending}
             interrupting={control.interrupting}
             respondingRequestId={control.respondingRequestId}

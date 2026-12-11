@@ -50,10 +50,12 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     tag: WS_METHODS.peerLinksNames,
     staleTimeMs: 10_000,
   });
+  const controlStateVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
   const refreshLinks = (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>
     Effect.sync(() => {
       registry.refresh(list({ environmentId, input: {} }));
       registry.refresh(names({ environmentId, input: {} }));
+      registry.update(controlStateVersion(environmentId), (version) => version + 1);
     });
   /**
    * What a view of the thread last showed. It outlives the subscription for a while, so coming
@@ -123,10 +125,15 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       tag: WS_METHODS.peerLinksLink,
       onSuccess: ({ environmentId }, registry) => refreshLinks(registry, environmentId),
     }),
-    // Leaves the list alone: a batch refreshes it once, when it ends (`runLinkBatch`).
+    // Leaves the list alone: a batch refreshes it once, when it ends (`runLinkBatch`),
+    // while still refreshing mounted linked-thread control availability immediately.
     linkInBatch: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:link-in-batch",
       tag: WS_METHODS.peerLinksLink,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => {
+          registry.update(controlStateVersion(environmentId), (version) => version + 1);
+        }),
     }),
     unlink: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:unlink",
@@ -140,6 +147,14 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       label: "environment-data:peer-links:thread-item",
       tag: WS_METHODS.peerLinksThreadItem,
       idleTtlMs: 0,
+    }),
+    /** Upfront effective control availability for a linked thread, refreshed when links change. */
+    threadControlState: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:peer-links:thread-control-state",
+      tag: WS_METHODS.peerLinksThreadControlState,
+      staleTimeMs: 10_000,
+      idleTtlMs: 0,
+      refreshTrigger: ({ environmentId }) => controlStateVersion(environmentId),
     }),
     /** Sends a follow-up message to a linked environment's thread through the link. */
     threadSend: createEnvironmentRpcCommand(runtime, {

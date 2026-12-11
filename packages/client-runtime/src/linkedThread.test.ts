@@ -21,6 +21,8 @@ import {
   keepLinkedThreadView,
   LINKED_THREAD_RETRY_MS,
   linkedThreadControlFailure,
+  linkedThreadControlRestrictionNotice,
+  linkedThreadControlRevision,
   type LinkedThreadView,
 } from "./linkedThread.ts";
 import { v2MessageRow, v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
@@ -388,5 +390,113 @@ describe("linkedThreadControlFailure", () => {
     );
     expect(unreachable.blocksControl).toBe(false);
     expect(unreachable.detail).toBe("Box did not answer.");
+  });
+
+  it("formats upfront control restrictions and returns null when sending is allowed", () => {
+    const names = { via: "Hub", label: "Box" };
+    expect(
+      linkedThreadControlRestrictionNotice(
+        {
+          canSend: true,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: true,
+          reason: null,
+          label: "Box",
+        },
+        names,
+      ),
+    ).toBeNull();
+
+    const modeLimited = linkedThreadControlRestrictionNotice(
+      {
+        canSend: false,
+        canInterrupt: false,
+        canApprove: false,
+        canAnswerQuestions: false,
+        reason: "mode_limited",
+        label: "Box",
+      },
+      names,
+    );
+    expect(modeLimited?.blocksControl).toBe(true);
+    expect(modeLimited?.detail).toContain("permission mode");
+
+    const readOnly = linkedThreadControlRestrictionNotice(
+      {
+        canSend: false,
+        canInterrupt: false,
+        canApprove: false,
+        canAnswerQuestions: false,
+        reason: "read_only",
+        label: "Box",
+      },
+      names,
+    );
+    expect(readOnly?.blocksControl).toBe(true);
+    expect(readOnly?.title).toContain("read-only");
+    expect(readOnly?.retryable).toBe(false);
+
+    const unreachable = linkedThreadControlRestrictionNotice(
+      {
+        canSend: false,
+        canInterrupt: false,
+        canApprove: false,
+        canAnswerQuestions: false,
+        reason: "unreachable",
+        label: "Box",
+      },
+      names,
+    );
+    expect(unreachable?.blocksControl).toBe(true);
+    expect(unreachable?.retryable).toBe(true);
+  });
+
+  it("changes linkedThreadControlRevision across live run/turn transitions even with an older queued run", () => {
+    const queuedOnly = linkedThreadControlRevision({
+      ...v2Projection,
+      runs: [{ id: "run:queued", status: "queued" } as never],
+    });
+    const newerRunStarting = linkedThreadControlRevision({
+      ...v2Projection,
+      runs: [
+        { id: "run:queued", status: "queued" } as never,
+        { id: "run:live", status: "running", activeAttemptId: "attempt:live" } as never,
+      ],
+      attempts: [{ id: "attempt:live", status: "running" } as never],
+    });
+    const liveTurnRunning = linkedThreadControlRevision({
+      ...v2Projection,
+      runs: [
+        { id: "run:queued", status: "queued" } as never,
+        { id: "run:live", status: "running", activeAttemptId: "attempt:live" } as never,
+      ],
+      attempts: [
+        {
+          id: "attempt:live",
+          status: "running",
+          startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+        } as never,
+      ],
+      providerTurns: [{ runAttemptId: "attempt:live", status: "running" } as never],
+    });
+    const liveTurnEnded = linkedThreadControlRevision({
+      ...v2Projection,
+      runs: [
+        { id: "run:queued", status: "queued" } as never,
+        { id: "run:live", status: "running", activeAttemptId: "attempt:live" } as never,
+      ],
+      attempts: [
+        {
+          id: "attempt:live",
+          status: "running",
+          startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+        } as never,
+      ],
+      providerTurns: [{ runAttemptId: "attempt:live", status: "completed" } as never],
+    });
+    expect(newerRunStarting).not.toBe(queuedOnly);
+    expect(liveTurnRunning).not.toBe(newerRunStarting);
+    expect(liveTurnEnded).not.toBe(liveTurnRunning);
   });
 });

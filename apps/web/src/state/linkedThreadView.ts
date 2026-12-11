@@ -4,6 +4,7 @@ import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import {
   connectLinkedEnvironment,
   linkedThreadControlFailure,
+  linkedThreadControlRestrictionNotice,
   type LinkedThreadControlFailure,
   type LinkedThreadOpen,
   resolveLinkedThreadOpen,
@@ -304,6 +305,8 @@ export const linkedThreadItemSource = (
  */
 export function useLinkedThreadControl(
   surface: Pick<LinkedThreadSurface, "viaEnvironmentId" | "environmentId" | "threadId" | "label">,
+  active = true,
+  liveRevision?: string,
 ) {
   const m = useMessages();
   const viaEnv = useEnvironment(surface.viaEnvironmentId);
@@ -319,6 +322,59 @@ export function useLinkedThreadControl(
   );
   const viaSupportsControl =
     viaEnv?.serverConfig?.environment.capabilities.linkThreadControl === true;
+  const viaSupportsControlState =
+    viaEnv?.serverConfig?.environment.capabilities.linkThreadControlState === true;
+  const localEligible = viaSupportsControl && maySend && mayInterrupt && mayRespond;
+  const controlStateQuery = useEnvironmentQuery(
+    active && localEligible && viaSupportsControlState
+      ? peerLinkEnvironment.threadControlState({
+          environmentId: surface.viaEnvironmentId,
+          input: {
+            environmentId: surface.environmentId,
+            threadId: surface.threadId,
+            ...(liveRevision === undefined ? {} : { revision: liveRevision }),
+          },
+        })
+      : null,
+  );
+  const availability = controlStateQuery.data;
+  const controlStateFailed = viaSupportsControlState && controlStateQuery.failure !== null;
+  const restriction: LinkedThreadControlFailure | null = controlStateFailed
+    ? {
+        ...linkedThreadControlFailure(controlStateQuery.failure, { via, label: surface.label }, m),
+        blocksControl: true,
+        retryable: true,
+      }
+    : availability !== null
+      ? linkedThreadControlRestrictionNotice(availability, { via, label: surface.label }, m)
+      : null;
+  const canControl =
+    localEligible &&
+    !controlStateFailed &&
+    (!viaSupportsControlState || (availability !== null && availability.canSend));
+  const canInterrupt =
+    localEligible &&
+    !controlStateFailed &&
+    (!viaSupportsControlState || (availability !== null && availability.canInterrupt));
+  const canApprove = canControl && (availability === null || availability.canApprove);
+  const canAnswerQuestions =
+    canControl && (availability === null || availability.canAnswerQuestions);
+  const questionRestriction =
+    canControl && !canAnswerQuestions
+      ? linkedThreadControlRestrictionNotice(
+          {
+            canSend: false,
+            canInterrupt,
+            canApprove: false,
+            canAnswerQuestions: false,
+            reason: "mode_limited",
+            label: surface.label,
+          },
+          { via, label: surface.label },
+          m,
+        )
+      : null;
+
   const quiet = { reportFailure: false, reportDefect: false } as const;
   const sendCmd = useAtomCommand(peerLinkEnvironment.threadSend, quiet);
   const interruptCmd = useAtomCommand(peerLinkEnvironment.threadInterrupt, quiet);
@@ -326,18 +382,33 @@ export function useLinkedThreadControl(
   const [sending, setSending] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [respondingRequestId, setRespondingRequestId] = useState<RuntimeRequestId | null>(null);
-  const [controlError, setControlError] = useState<LinkedThreadControlFailure | null>(null);
+  const errorScopeKey = `${surface.viaEnvironmentId}:${surface.environmentId}:${surface.threadId}:${liveRevision ?? ""}:${availability?.canSend ?? "pending"}:${availability?.canAnswerQuestions ?? "pending"}:${availability?.reason ?? "none"}`;
+  const [controlErrorState, setControlErrorState] = useState<{
+    readonly key: string;
+    readonly failure: LinkedThreadControlFailure;
+  } | null>(null);
+  const rawControlError =
+    controlErrorState !== null && controlErrorState.key === errorScopeKey
+      ? controlErrorState.failure
+      : null;
+  const controlError =
+    rawControlError !== null && availability?.canSend === true
+      ? { ...rawControlError, blocksControl: false }
+      : rawControlError;
 
-  const canControl = viaSupportsControl && maySend && mayInterrupt && mayRespond;
   const recordFailure = (error: unknown) => {
-    setControlError(linkedThreadControlFailure(error, { via, label: surface.label }, m));
+    const failure = linkedThreadControlFailure(error, { via, label: surface.label }, m);
+    setControlErrorState({ key: errorScopeKey, failure });
+    if (failure.blocksControl && viaSupportsControlState) {
+      controlStateQuery.refresh();
+    }
   };
 
   const send = async (message: string): Promise<boolean> => {
     const trimmed = message.trim();
     if (!trimmed || !canControl || sending) return false;
     setSending(true);
-    setControlError(null);
+    setControlErrorState(null);
     const result = await sendCmd({
       environmentId: surface.viaEnvironmentId,
       input: {
@@ -352,9 +423,9 @@ export function useLinkedThreadControl(
   };
 
   const interrupt = async (): Promise<boolean> => {
-    if (!canControl || interrupting) return false;
+    if (!canInterrupt || interrupting) return false;
     setInterrupting(true);
-    setControlError(null);
+    setControlErrorState(null);
     const result = await interruptCmd({
       environmentId: surface.viaEnvironmentId,
       input: {
@@ -374,8 +445,10 @@ export function useLinkedThreadControl(
     readonly answers?: ProviderUserInputAnswers;
   }): Promise<boolean> => {
     if (!canControl || respondingRequestId !== null) return false;
+    if (input.decision !== undefined && !canApprove) return false;
+    if (input.answers !== undefined && !canAnswerQuestions) return false;
     setRespondingRequestId(input.requestId);
-    setControlError(null);
+    setControlErrorState(null);
     const result = await respondCmd({
       environmentId: surface.viaEnvironmentId,
       input: {
@@ -394,11 +467,17 @@ export function useLinkedThreadControl(
 
   return {
     canControl,
+    canInterrupt,
+    canApprove,
+    canAnswerQuestions,
+    questionRestriction,
+    restriction,
+    retryControlState: controlStateQuery.refresh,
     sending,
     interrupting,
     respondingRequestId,
     controlError,
-    dismissError: () => setControlError(null),
+    dismissError: () => setControlErrorState(null),
     send,
     interrupt,
     respond,

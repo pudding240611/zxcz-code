@@ -1,5 +1,6 @@
 import {
   isLinkedThreadWorking,
+  linkedThreadControlRevision,
   linkedThreadFailure,
   type LinkedThreadControlFailure,
 } from "@t3tools/client-runtime/linked-thread";
@@ -205,6 +206,12 @@ function LinkedThreadComposer(props: {
   readonly via: string;
   readonly working: boolean;
   readonly interactive: boolean;
+  readonly canInterrupt: boolean;
+  readonly canApprove: boolean;
+  readonly canAnswerQuestions: boolean;
+  readonly questionRestriction: LinkedThreadControlFailure | null;
+  readonly restriction: LinkedThreadControlFailure | null;
+  readonly onRetryControlState?: () => void;
   readonly sending: boolean;
   readonly interrupting: boolean;
   readonly respondingRequestId: RuntimeRequestId | null;
@@ -252,32 +259,72 @@ function LinkedThreadComposer(props: {
       ),
     });
   }
+  if (
+    !props.interactive &&
+    props.restriction &&
+    (!props.controlError || props.restriction.retryable)
+  ) {
+    banners.push({
+      id: "control-restriction",
+      variant: props.restriction.retryable ? "warning" : "info",
+      icon: <PlugIcon />,
+      title: props.restriction.title,
+      description: props.restriction.detail,
+      actions:
+        props.restriction.retryable && props.onRetryControlState ? (
+          <Button size="xs" variant="ghost" onClick={props.onRetryControlState}>
+            <T>Try again</T>
+          </Button>
+        ) : undefined,
+    });
+  }
 
   return (
     <div className="chat-composer-lane flex shrink-0 flex-col gap-1.5 pt-1.5 pb-4 sm:pt-2 sm:pb-5">
       {banners.length > 0 ? <ComposerBannerStack items={banners} detached /> : null}
       {props.interactive && props.pendingApproval ? (
         <div className="chat-content-lane">
-          <LinkedPendingApprovalCard
-            key={props.pendingApproval.requestId}
-            approval={props.pendingApproval}
-            busy={props.respondingRequestId === props.pendingApproval.requestId}
-            onRespond={(decision) =>
-              void props.onRespondApproval(props.pendingApproval!.requestId, decision)
-            }
-          />
+          {props.canApprove ? (
+            <LinkedPendingApprovalCard
+              key={props.pendingApproval.requestId}
+              approval={props.pendingApproval}
+              busy={props.respondingRequestId === props.pendingApproval.requestId}
+              onRespond={(decision) =>
+                void props.onRespondApproval(props.pendingApproval!.requestId, decision)
+              }
+            />
+          ) : (
+            <Alert variant="warning">
+              <AlertTitle>
+                <T>Approval requires a full-access link</T>
+              </AlertTitle>
+              <AlertDescription>
+                <T>
+                  Links below full access cannot approve tool actions. Connect directly or re-link
+                  with full access.
+                </T>
+              </AlertDescription>
+            </Alert>
+          )}
         </div>
       ) : null}
       {props.interactive && !props.pendingApproval && props.pendingUserInput ? (
         <div className="chat-content-lane">
-          <LinkedPendingQuestionCard
-            key={props.pendingUserInput.requestId}
-            pending={props.pendingUserInput}
-            busy={props.respondingRequestId === props.pendingUserInput.requestId}
-            onSubmit={(answers) =>
-              void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
-            }
-          />
+          {props.canAnswerQuestions ? (
+            <LinkedPendingQuestionCard
+              key={props.pendingUserInput.requestId}
+              pending={props.pendingUserInput}
+              busy={props.respondingRequestId === props.pendingUserInput.requestId}
+              onSubmit={(answers) =>
+                void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
+              }
+            />
+          ) : props.questionRestriction ? (
+            <Alert variant="warning">
+              <AlertTitle>{props.questionRestriction.title}</AlertTitle>
+              <AlertDescription>{props.questionRestriction.detail}</AlertDescription>
+            </Alert>
+          ) : null}
         </div>
       ) : null}
       <ComposerSurface.Shell>
@@ -334,7 +381,24 @@ function LinkedThreadComposer(props: {
                 </div>
               </div>
             ) : (
-              <ReadOnlyComposerBar actions={props.action}>
+              <ReadOnlyComposerBar
+                actions={
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {props.action}
+                    {props.working && props.canInterrupt ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={props.interrupting}
+                        onClick={() => void props.onInterrupt()}
+                      >
+                        <SquareIcon aria-hidden />
+                        <T>Stop</T>
+                      </Button>
+                    ) : null}
+                  </div>
+                }
+              >
                 <ReadOnlyComposerLead>
                   <EyeIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 truncate font-medium text-foreground">
@@ -378,10 +442,16 @@ export function LinkedThread(props: {
   const m = useMessages();
   const via = useEnvironment(surface.viaEnvironmentId)?.label ?? gt("this environment");
   const { view, error, retry } = useLinkedThreadView(panelRef, surface, props.visible);
-  const control = useLinkedThreadControl(surface);
   const [turnItemSource] = useState(() => linkedThreadItemSource(surface));
   const label = surface.label;
   const projection = view?.thread.projection ?? null;
+  const working = projection !== null && isLinkedThreadWorking(projection);
+  const controlRevision = projection === null ? undefined : linkedThreadControlRevision(projection);
+  const control = useLinkedThreadControl(
+    surface,
+    props.visible && projection !== null,
+    controlRevision,
+  );
   const connection = useConnectLinkedEnvironment(panelRef, surface);
   const connectState = connection.state;
   const connecting = connectState.phase === "connecting";
@@ -462,7 +532,6 @@ export function LinkedThread(props: {
       {gt("Open this thread on {label} to see this visual.", { label })}
     </p>
   ));
-  const working = projection !== null && isLinkedThreadWorking(projection);
   const historyControls: MessagesTimelineHistoryControls | undefined =
     view === null || view.thread.historyCursor === null
       ? undefined
@@ -509,6 +578,11 @@ export function LinkedThread(props: {
             via={via}
             working={false}
             interactive={false}
+            canInterrupt={false}
+            canApprove={false}
+            canAnswerQuestions={false}
+            questionRestriction={null}
+            restriction={null}
             sending={false}
             interrupting={false}
             respondingRequestId={null}
@@ -556,6 +630,12 @@ export function LinkedThread(props: {
                 via={via}
                 working={working}
                 interactive={interactive}
+                canInterrupt={control.canInterrupt}
+                canApprove={control.canApprove}
+                canAnswerQuestions={control.canAnswerQuestions}
+                questionRestriction={control.questionRestriction}
+                restriction={control.restriction}
+                onRetryControlState={control.retryControlState}
                 sending={control.sending}
                 interrupting={control.interrupting}
                 respondingRequestId={control.respondingRequestId}

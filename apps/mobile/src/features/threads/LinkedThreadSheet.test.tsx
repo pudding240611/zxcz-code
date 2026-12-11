@@ -50,6 +50,10 @@ vi.mock("../../state/linkedThread", () => ({
   useConnectLinkedEnvironment: () => ({ state: { phase: "idle" } }),
   useLinkedThreadControl: () => ({
     canControl: false,
+    canInterrupt: false,
+    canApprove: false,
+    restriction: null,
+    retryControlState: () => {},
     sending: false,
     interrupting: false,
     respondingRequestId: null,

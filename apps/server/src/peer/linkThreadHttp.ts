@@ -5,12 +5,14 @@ import {
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
+  PEER_LINK_THREAD_CONTROL_ROUTE,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_INTERRUPT_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_RESPOND_ROUTE,
   PEER_LINK_THREAD_SEND_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
+  PeerLinkThreadControlAvailability,
   PeerLinkThreadInterruptBody,
   PeerLinkThreadInterruptResult,
   PeerLinkThreadRespondBody,
@@ -38,11 +40,12 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
+import { isActiveRun, isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
   exceededDispatchModeLimit,
+  narrowToCeiling,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -66,6 +69,9 @@ const encodeInterruptResult = Schema.encodeEffect(
   Schema.toCodecJson(PeerLinkThreadInterruptResult),
 );
 const encodeRespondResult = Schema.encodeEffect(Schema.toCodecJson(PeerLinkThreadRespondResult));
+const encodeControlAvailability = Schema.encodeEffect(
+  Schema.toCodecJson(PeerLinkThreadControlAvailability),
+);
 const decodeModeLimit = Schema.decodeUnknownOption(
   Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
 );
@@ -110,6 +116,7 @@ const admitLinkSession = Effect.gen(function* () {
   return {
     request,
     client: client.value,
+    managedPolicy: settings.managedPolicy,
     /** Completes once the link's session or the beta no longer admits it. */
     revoked: Effect.all([verify, linksEnabled]).pipe(
       Effect.repeat({
@@ -165,13 +172,19 @@ const admitLinkControl = Effect.fn("linkThreadHttp.admitLinkControl")(function* 
   if (modeLimitHeader !== undefined && Option.isNone(narrowedTo)) {
     return refusal(400, "invalid_request", "Malformed T3-Mode-Limit header.");
   }
-  const limits = McpInvocationContext.clientModeCeiling({
+  const rawLimits = McpInvocationContext.clientModeCeiling({
     sessionId: session.client.sessionId,
     label: session.client.label,
     access: session.client.access,
     linked: true,
     ...(Option.isSome(narrowedTo) ? { narrowedTo: narrowedTo.value } : {}),
   });
+  const maxRuntimeMode = session.managedPolicy?.limits?.maxRuntimeMode;
+  const managedCeiling =
+    session.managedPolicy === undefined || maxRuntimeMode === undefined
+      ? undefined
+      : { organization: session.managedPolicy.organization, maxRuntimeMode };
+  const limits = narrowToCeiling(rawLimits, managedCeiling) ?? rawLimits;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const shell = yield* threads
     .getThreadShell(threadId)
@@ -504,11 +517,160 @@ const respondRoute = HttpRouter.add(
   }),
 );
 
+const controlRoute = HttpRouter.add(
+  "GET",
+  PEER_LINK_THREAD_CONTROL_ROUTE,
+  Effect.gen(function* () {
+    const session = yield* admitLinkSession;
+    if (HttpServerResponse.isHttpServerResponse(session)) return session;
+    const params = new URLSearchParams(session.request.url.split("?", 2)[1] ?? "");
+    const threadId = params.get("thread");
+    if (!threadId) return refusal(400, "invalid_request");
+    const modeLimitHeader = session.request.headers[McpInvocationContext.MODE_LIMIT_HEADER];
+    const narrowedTo =
+      modeLimitHeader === undefined ? Option.none() : parseModeLimitHeader(modeLimitHeader);
+    if (modeLimitHeader !== undefined && Option.isNone(narrowedTo)) {
+      return refusal(400, "invalid_request", "Malformed T3-Mode-Limit header.");
+    }
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(threadId))
+      .pipe(Effect.provideService(PrivateThreadAudience, false), Effect.option);
+    if (shell._tag === "None") return refusal(500, "thread_read_failed");
+    if (shell.value === null || shell.value.deletedAt !== null) {
+      return refusal(404, "thread_not_found");
+    }
+
+    let availability: PeerLinkThreadControlAvailability;
+    if (session.client.access === "read-only") {
+      availability = {
+        canSend: false,
+        canInterrupt: false,
+        canApprove: false,
+        canAnswerQuestions: false,
+        reason: "read_only",
+        label: null,
+      };
+    } else {
+      const origin = {
+        sessionId: session.client.sessionId,
+        label: session.client.label,
+        access: session.client.access,
+      };
+      const rawLimits = McpInvocationContext.clientModeCeiling({
+        sessionId: session.client.sessionId,
+        label: session.client.label,
+        access: session.client.access,
+        linked: true,
+        ...(Option.isSome(narrowedTo) ? { narrowedTo: narrowedTo.value } : {}),
+      });
+      const maxRuntimeMode = session.managedPolicy?.limits?.maxRuntimeMode;
+      const managedCeiling =
+        session.managedPolicy === undefined || maxRuntimeMode === undefined
+          ? undefined
+          : { organization: session.managedPolicy.organization, maxRuntimeMode };
+      const limits = narrowToCeiling(rawLimits, managedCeiling) ?? rawLimits;
+      const activeRunCheck = yield* threads
+        .getThreadRecords(shell.value.id, [
+          "runs",
+          "attempts",
+          "providerTurns",
+          "providerThreads",
+          "providerSessions",
+        ])
+        .pipe(
+          Effect.map(({ runs, attempts, providerTurns, providerThreads, providerSessions }) => {
+            const activeRun = runs.findLast(isActiveRun);
+            // Automatic sends queue while a run is preparing/starting, waiting after its turn,
+            // or has no live running provider turn (see CommandPolicy.resolveDeliveryIntent).
+            if (
+              activeRun === undefined ||
+              activeRun.status !== "running" ||
+              activeRun.activeAttemptId === undefined ||
+              activeRun.activeAttemptId === null ||
+              !providerTurns.some(
+                (turn) =>
+                  turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
+              )
+            ) {
+              return undefined;
+            }
+            const providerThread = providerThreads.find(
+              (candidate) => candidate.id === activeRun.providerThreadId,
+            );
+            const providerSession =
+              providerThread?.providerSessionId == null
+                ? undefined
+                : providerSessions.find(
+                    (candidate) => candidate.id === providerThread.providerSessionId,
+                  );
+            // Match Orchestrator.turnStartedModes fallback when startedModes is not yet recorded.
+            const modes = attempts.find((attempt) => attempt.id === activeRun.activeAttemptId)
+              ?.startedModes ?? {
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+            };
+            return {
+              modes,
+              steersActiveTurn: providerSession?.capabilities.turns.supportsActiveSteering === true,
+            };
+          }),
+          Effect.orElseSucceed(() => undefined),
+        );
+      const shellModeExceeded =
+        exceededDispatchModeLimit(limits, {
+          runtimeMode: shell.value.runtimeMode,
+          interactionMode: shell.value.interactionMode,
+        }) !== undefined;
+      const activeRunModeExceeded =
+        activeRunCheck !== undefined &&
+        exceededDispatchModeLimit(limits, activeRunCheck.modes) !== undefined;
+      const sendBlockedByActiveTurn = activeRunModeExceeded && activeRunCheck.steersActiveTurn;
+      if (linkOriginIsFenced(origin) && shell.value.linkOrigin?.sessionId !== origin.sessionId) {
+        availability = {
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "fenced",
+          label: null,
+        };
+      } else if (shellModeExceeded || sendBlockedByActiveTurn) {
+        availability = {
+          canSend: false,
+          // Interrupt checks thread shell modes, so Stop stays available when only the active turn exceeds the ceiling.
+          canInterrupt: !shellModeExceeded,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "mode_limited",
+          label: null,
+        };
+      } else {
+        availability = {
+          canSend: true,
+          canInterrupt: true,
+          canApprove: session.client.access === "full-access" && !activeRunModeExceeded,
+          canAnswerQuestions: !activeRunModeExceeded,
+          reason: null,
+          label: null,
+        };
+      }
+    }
+    const payload = yield* encodeControlAvailability(availability).pipe(Effect.option);
+    if (payload._tag === "None") return refusal(500, "thread_read_failed");
+    return withLinkExpiry(
+      HttpServerResponse.jsonUnsafe(payload.value, { headers: NO_STORE }),
+      session.client.linkExpiresAt,
+    );
+  }),
+);
+
 /** What an environment serves of its threads to the environments linked to it. */
 export const layer = Layer.mergeAll(
   streamRoute,
   historyRoute,
   itemRoute,
+  controlRoute,
   sendRoute,
   interruptRoute,
   respondRoute,

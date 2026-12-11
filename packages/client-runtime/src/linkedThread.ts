@@ -5,6 +5,7 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
   PeerLinkClientPairingResult,
+  PeerLinkThreadControlAvailability,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -216,6 +217,8 @@ export interface LinkedThreadControlFailure {
   readonly detail: string;
   /** True when the link itself forbids control on this thread until the user changes access or updates. */
   readonly blocksControl: boolean;
+  /** True when re-checking control availability can recover without changing link settings. */
+  readonly retryable?: boolean;
 }
 
 /**
@@ -332,7 +335,47 @@ export function linkedThreadControlFailure(
   }
 }
 
+/**
+ * Explains why a linked thread cannot currently be controlled through the hub,
+ * based on the hub/peer upfront control-availability check. Returns null when sending is allowed.
+ */
+export function linkedThreadControlRestrictionNotice(
+  availability: PeerLinkThreadControlAvailability,
+  names: { readonly via: string; readonly label: string },
+  resolve: MFunctionType = mFallback,
+): LinkedThreadControlFailure | null {
+  if (availability.canSend || availability.reason === null) return null;
+  const label = availability.label ?? names.label;
+  if (availability.reason === "mode_limited") {
+    return {
+      title: resolve(msg("Link to {label} cannot modify this thread", { label })),
+      detail: resolve(
+        msg(
+          "This thread's permission mode is higher than the link allows. Pair with full access or connect directly.",
+        ),
+      ),
+      blocksControl: true,
+    };
+  }
+  const failure = linkedThreadControlFailure(
+    {
+      _tag: "PeerLinkThreadControlError",
+      reason: availability.reason,
+      label,
+      message: "",
+    },
+    { via: names.via, label },
+    resolve,
+  );
+  return {
+    ...failure,
+    blocksControl: true,
+    retryable: availability.reason === "unreachable",
+  };
+}
+
 const WORKING_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+const ACTIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 
 /** Whether the thread has work under way, for the note that stands where its composer would. */
 export function isLinkedThreadWorking(projection: OrchestrationV2ThreadProjection): boolean {
@@ -340,6 +383,35 @@ export function isLinkedThreadWorking(projection: OrchestrationV2ThreadProjectio
     WORKING_STATUSES.has(deriveThreadStructureRuntime(projection)?.status ?? "") ||
     deriveRunlessWorkStartedAt(projection) !== null
   );
+}
+
+/**
+ * Cache key capturing every live projection field that can alter linked-thread control
+ * availability: thread modes, active non-queued run/attempt state, startedModes, and live turn.
+ */
+export function linkedThreadControlRevision(projection: OrchestrationV2ThreadProjection): string {
+  const activeRun = projection.runs.findLast((run) => ACTIVE_RUN_STATUSES.has(run.status));
+  const activeAttempt =
+    activeRun?.activeAttemptId === undefined
+      ? undefined
+      : projection.attempts.find((attempt) => attempt.id === activeRun.activeAttemptId);
+  const hasRunningTurn =
+    activeRun?.activeAttemptId !== undefined &&
+    activeRun.activeAttemptId !== null &&
+    projection.providerTurns.some(
+      (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
+    );
+  return [
+    projection.thread.runtimeMode,
+    projection.thread.interactionMode,
+    activeRun?.id ?? "",
+    activeRun?.status ?? "",
+    activeAttempt?.id ?? "",
+    activeAttempt?.status ?? "",
+    activeAttempt?.startedModes?.runtimeMode ?? "",
+    activeAttempt?.startedModes?.interactionMode ?? "",
+    hasRunningTurn ? "1" : "0",
+  ].join("|");
 }
 
 /** How long a view waits before asking again for a thread whose environment did not answer. */

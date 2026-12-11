@@ -47,6 +47,7 @@ const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box", {
   linkThreadStream: true,
   linkThreadControl: true,
+  linkThreadControlState: true,
 });
 const boxThread = ThreadId.make("thread:box");
 const boxLinkedThread = ThreadId.make("thread:box-linked");
@@ -79,6 +80,13 @@ const serveBox = Effect.gen(function* () {
   const linkedRuntimeMode = yield* Ref.make<"approval-required" | "full-access">(
     "approval-required",
   );
+  const linkedRunRecords = yield* Ref.make<{
+    runs: ReadonlyArray<Record<string, unknown>>;
+    attempts: ReadonlyArray<Record<string, unknown>>;
+    providerTurns: ReadonlyArray<Record<string, unknown>>;
+    providerThreads?: ReadonlyArray<Record<string, unknown>>;
+    providerSessions?: ReadonlyArray<Record<string, unknown>>;
+  }>({ runs: [], attempts: [], providerTurns: [] });
   const sentMessages = yield* Ref.make<ReadonlyArray<{ threadId: ThreadId; text: string }>>([]);
   const interruptedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
   const dispatchedCommands = yield* Ref.make<ReadonlyArray<unknown>>([]);
@@ -107,20 +115,28 @@ const serveBox = Effect.gen(function* () {
         return null;
       }),
     getThreadRecords: () =>
-      Effect.succeed({
-        runtimeRequests: [
-          {
-            id: RuntimeRequestId.make("approval:1"),
-            kind: "command",
-            status: "pending",
-          },
-          {
-            id: RuntimeRequestId.make("question:1"),
-            kind: "user_input",
-            status: "pending",
-          },
-        ],
-      } as never),
+      Effect.gen(function* () {
+        const records = yield* Ref.get(linkedRunRecords);
+        return {
+          runs: records.runs,
+          attempts: records.attempts,
+          providerTurns: records.providerTurns,
+          providerThreads: records.providerThreads ?? [],
+          providerSessions: records.providerSessions ?? [],
+          runtimeRequests: [
+            {
+              id: RuntimeRequestId.make("approval:1"),
+              kind: "command",
+              status: "pending",
+            },
+            {
+              id: RuntimeRequestId.make("question:1"),
+              kind: "user_input",
+              status: "pending",
+            },
+          ],
+        } as never;
+      }),
     ensureLegacyTranscript: () => Effect.void,
     getThreadSnapshotWindow: () =>
       Effect.succeed({ snapshotSequence: 7, projection: boxProjection } as never),
@@ -167,6 +183,7 @@ const serveBox = Effect.gen(function* () {
     closed,
     linkedOriginSession,
     linkedRuntimeMode,
+    linkedRunRecords,
     sentMessages,
     interruptedThreads,
     dispatchedCommands,
@@ -493,6 +510,29 @@ it.effect(
         const supervisedSession = (yield* b.linkedSessions).at(-1)!.sessionId;
         yield* Ref.set(b.linkedOriginSession, supervisedSession);
 
+        // Upfront controlState reports exact availability across user-owned, linked, raised-mode, and full-access links.
+        expect(yield* a.relay.controlState(input)).toEqual({
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "fenced",
+          label: "Box",
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: true,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: true,
+          reason: null,
+          label: "Box",
+        });
+
         expect(yield* controlReason(a.relay.send({ ...input, message: "User thread" }))).toEqual({
           reason: "fenced",
           label: "Box",
@@ -555,6 +595,19 @@ it.effect(
         // If a local user raises the linked thread above the link's mode ceiling, control is refused.
         yield* Ref.set(b.linkedRuntimeMode, "full-access");
         expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "mode_limited",
+          label: "Box",
+        });
+        expect(
           yield* controlReason(
             a.relay.send({
               environmentId: box.environmentId,
@@ -565,12 +618,187 @@ it.effect(
         ).toEqual({ reason: "fenced", label: "Box" });
         yield* Ref.set(b.linkedRuntimeMode, "approval-required");
 
+        // Starting runs without startedModes and waiting runs with ended turns still queue sends cleanly.
+        yield* Ref.set(b.linkedRunRecords, {
+          runs: [{ id: "run:starting", status: "starting", activeAttemptId: "attempt:starting" }],
+          attempts: [{ id: "attempt:starting", status: "starting" }],
+          providerTurns: [],
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toMatchObject({ canSend: true, canInterrupt: true, reason: null });
+
+        yield* Ref.set(b.linkedRunRecords, {
+          runs: [{ id: "run:waiting", status: "waiting", activeAttemptId: "attempt:waiting" }],
+          attempts: [
+            {
+              id: "attempt:waiting",
+              status: "running",
+              startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+            },
+          ],
+          providerTurns: [{ runAttemptId: "attempt:waiting", status: "completed" }],
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toMatchObject({ canSend: true, canInterrupt: true, reason: null });
+
+        // A live running provider turn above the link ceiling blocks Send only when automatic sends steer into it.
+        yield* Ref.set(b.linkedRunRecords, {
+          runs: [
+            {
+              id: "run:live",
+              status: "running",
+              activeAttemptId: "attempt:live",
+              providerThreadId: "pt:steer",
+            },
+          ],
+          attempts: [
+            {
+              id: "attempt:live",
+              status: "running",
+              startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+            },
+          ],
+          providerTurns: [{ runAttemptId: "attempt:live", status: "running" }],
+          providerThreads: [{ id: "pt:steer", providerSessionId: "ps:steer" }],
+          providerSessions: [
+            { id: "ps:steer", capabilities: { turns: { supportsActiveSteering: true } } },
+          ],
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: false,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "mode_limited",
+          label: "Box",
+        });
+
+        // For providers without active steering (e.g. ACP with queued messages), Send still queues behind the turn.
+        yield* Ref.set(b.linkedRunRecords, {
+          runs: [
+            {
+              id: "run:acp",
+              status: "running",
+              activeAttemptId: "attempt:acp",
+              providerThreadId: "pt:acp",
+            },
+          ],
+          attempts: [
+            {
+              id: "attempt:acp",
+              status: "running",
+              startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+            },
+          ],
+          providerTurns: [{ runAttemptId: "attempt:acp", status: "running" }],
+          providerThreads: [{ id: "pt:acp", providerSessionId: "ps:acp" }],
+          providerSessions: [
+            {
+              id: "ps:acp",
+              capabilities: {
+                turns: { supportsActiveSteering: false, supportsQueuedMessages: true },
+              },
+            },
+          ],
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: true,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: null,
+          label: "Box",
+        });
+        yield* Ref.set(b.linkedRunRecords, { runs: [], attempts: [], providerTurns: [] });
+
+        // Full-access link allows both sending and approvals upfront.
+        yield* linkTo(a.links, b, "full-access");
+        expect(yield* a.relay.controlState(input)).toEqual({
+          canSend: true,
+          canInterrupt: true,
+          canApprove: true,
+          canAnswerQuestions: true,
+          reason: null,
+          label: "Box",
+        });
+
+        // Read-only link short-circuits locally without contacting the peer.
+        yield* linkTo(a.links, b, "read-only");
+        yield* Ref.set(b.bearers, []);
+        expect(yield* a.relay.controlState(input)).toEqual({
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "read_only",
+          label: "Box",
+        });
+        expect(yield* Ref.get(b.bearers)).toEqual([]);
+
+        // Older peer advertising linkThreadControl without linkThreadControlState skips probing /control
+        // (avoiding SPA HTML 200 fallbacks) and derives availability from the link's access level.
+        yield* linkTo(a.links, b, "approval-required");
+        yield* Ref.set(b.bearers, []);
+        yield* Ref.set(
+          b.descriptor,
+          descriptorOf("environment-box", "Box", {
+            linkThreadStream: true,
+            linkThreadControl: true,
+          }),
+        );
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: true,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: true,
+          reason: null,
+          label: "Box",
+        });
+        expect(yield* Ref.get(b.bearers)).toEqual([]);
+
         // Older peer without linkThreadControl fails fast without sending a request.
+        yield* linkTo(a.links, b, "approval-required");
         yield* Ref.set(b.bearers, []);
         yield* Ref.set(
           b.descriptor,
           descriptorOf("environment-box", "Box", { linkThreadStream: true }),
         );
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "incompatible",
+          label: "Box",
+        });
         expect(
           yield* controlReason(
             a.relay.send({
