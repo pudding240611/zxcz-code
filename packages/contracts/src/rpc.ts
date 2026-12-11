@@ -30,6 +30,7 @@ import {
   PeerLinkRequestAnswerInput,
   PeerLinkRequestError,
   PeerLinkSummary,
+  PeerLinkThreadControlAvailability,
   PeerLinkThreadControlError,
   PeerLinkThreadHistoryInput,
   PeerLinkThreadInput,
@@ -628,6 +629,7 @@ export const WS_METHODS = {
   peerLinksSubscribeThread: "peerLinks.subscribeThread",
   peerLinksThreadHistoryPage: "peerLinks.threadHistoryPage",
   peerLinksThreadItem: "peerLinks.threadItem",
+  peerLinksThreadControlState: "peerLinks.threadControlState",
   peerLinksThreadSend: "peerLinks.threadSend",
   peerLinksThreadInterrupt: "peerLinks.threadInterrupt",
   peerLinksThreadRespond: "peerLinks.threadRespond",
@@ -1062,6 +1064,12 @@ const WsPeerLinksThreadItemRpc = Rpc.make(WS_METHODS.peerLinksThreadItem, {
   payload: PeerLinkThreadItemInput,
   success: OrchestrationV2RpcSchemas.getTurnItem.output,
   error: Schema.Union([PeerLinkThreadReadError, EnvironmentAuthorizationError]),
+});
+
+const WsPeerLinksThreadControlStateRpc = Rpc.make(WS_METHODS.peerLinksThreadControlState, {
+  payload: PeerLinkThreadInput,
+  success: PeerLinkThreadControlAvailability,
+  error: EnvironmentAuthorizationError,
 });
 
 const WsPeerLinksThreadSendRpc = Rpc.make(WS_METHODS.peerLinksThreadSend, {
@@ -2754,6 +2762,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksSubscribeThreadRpc,
   WsPeerLinksThreadHistoryPageRpc,
   WsPeerLinksThreadItemRpc,
+  WsPeerLinksThreadControlStateRpc,
   WsPeerLinksThreadSendRpc,
   WsPeerLinksThreadInterruptRpc,
   WsPeerLinksThreadRespondRpc,

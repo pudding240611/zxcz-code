@@ -205,6 +205,8 @@ function LinkedThreadComposer(props: {
   readonly via: string;
   readonly working: boolean;
   readonly interactive: boolean;
+  readonly canApprove: boolean;
+  readonly restriction: LinkedThreadControlFailure | null;
   readonly sending: boolean;
   readonly interrupting: boolean;
   readonly respondingRequestId: RuntimeRequestId | null;
@@ -251,6 +253,14 @@ function LinkedThreadComposer(props: {
         </Button>
       ),
     });
+  } else if (!props.interactive && props.restriction) {
+    banners.push({
+      id: "control-restriction",
+      variant: "info",
+      icon: <PlugIcon />,
+      title: props.restriction.title,
+      description: props.restriction.detail,
+    });
   }
 
   return (
@@ -258,14 +268,28 @@ function LinkedThreadComposer(props: {
       {banners.length > 0 ? <ComposerBannerStack items={banners} detached /> : null}
       {props.interactive && props.pendingApproval ? (
         <div className="chat-content-lane">
-          <LinkedPendingApprovalCard
-            key={props.pendingApproval.requestId}
-            approval={props.pendingApproval}
-            busy={props.respondingRequestId === props.pendingApproval.requestId}
-            onRespond={(decision) =>
-              void props.onRespondApproval(props.pendingApproval!.requestId, decision)
-            }
-          />
+          {props.canApprove ? (
+            <LinkedPendingApprovalCard
+              key={props.pendingApproval.requestId}
+              approval={props.pendingApproval}
+              busy={props.respondingRequestId === props.pendingApproval.requestId}
+              onRespond={(decision) =>
+                void props.onRespondApproval(props.pendingApproval!.requestId, decision)
+              }
+            />
+          ) : (
+            <Alert variant="warning">
+              <AlertTitle>
+                <T>Approval requires a full-access link</T>
+              </AlertTitle>
+              <AlertDescription>
+                <T>
+                  Links below full access cannot approve tool actions. Connect directly or re-link
+                  with full access.
+                </T>
+              </AlertDescription>
+            </Alert>
+          )}
         </div>
       ) : null}
       {props.interactive && !props.pendingApproval && props.pendingUserInput ? (
@@ -378,7 +402,7 @@ export function LinkedThread(props: {
   const m = useMessages();
   const via = useEnvironment(surface.viaEnvironmentId)?.label ?? gt("this environment");
   const { view, error, retry } = useLinkedThreadView(panelRef, surface, props.visible);
-  const control = useLinkedThreadControl(surface);
+  const control = useLinkedThreadControl(surface, props.visible);
   const [turnItemSource] = useState(() => linkedThreadItemSource(surface));
   const label = surface.label;
   const projection = view?.thread.projection ?? null;
@@ -509,6 +533,8 @@ export function LinkedThread(props: {
             via={via}
             working={false}
             interactive={false}
+            canApprove={false}
+            restriction={null}
             sending={false}
             interrupting={false}
             respondingRequestId={null}
@@ -556,6 +582,8 @@ export function LinkedThread(props: {
                 via={via}
                 working={working}
                 interactive={interactive}
+                canApprove={control.canApprove}
+                restriction={control.restriction}
                 sending={control.sending}
                 interrupting={control.interrupting}
                 respondingRequestId={control.respondingRequestId}

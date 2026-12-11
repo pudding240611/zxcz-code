@@ -21,6 +21,7 @@ import {
   keepLinkedThreadView,
   LINKED_THREAD_RETRY_MS,
   linkedThreadControlFailure,
+  linkedThreadControlRestrictionNotice,
   type LinkedThreadView,
 } from "./linkedThread.ts";
 import { v2MessageRow, v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
@@ -388,5 +389,50 @@ describe("linkedThreadControlFailure", () => {
     );
     expect(unreachable.blocksControl).toBe(false);
     expect(unreachable.detail).toBe("Box did not answer.");
+  });
+
+  it("formats upfront control restrictions and returns null when sending is allowed", () => {
+    const names = { via: "Hub", label: "Box" };
+    expect(
+      linkedThreadControlRestrictionNotice(
+        {
+          canSend: true,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: true,
+          reason: null,
+          label: "Box",
+        },
+        names,
+      ),
+    ).toBeNull();
+
+    const modeLimited = linkedThreadControlRestrictionNotice(
+      {
+        canSend: false,
+        canInterrupt: false,
+        canApprove: false,
+        canAnswerQuestions: false,
+        reason: "mode_limited",
+        label: "Box",
+      },
+      names,
+    );
+    expect(modeLimited?.blocksControl).toBe(true);
+    expect(modeLimited?.detail).toContain("permission mode");
+
+    const readOnly = linkedThreadControlRestrictionNotice(
+      {
+        canSend: false,
+        canInterrupt: false,
+        canApprove: false,
+        canAnswerQuestions: false,
+        reason: "read_only",
+        label: "Box",
+      },
+      names,
+    );
+    expect(readOnly?.blocksControl).toBe(true);
+    expect(readOnly?.title).toContain("read-only");
   });
 });

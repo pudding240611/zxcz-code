@@ -203,6 +203,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       (`PEER_LINK_THREAD_SEND_ROUTE`, `PEER_LINK_THREAD_INTERRUPT_ROUTE`, `PEER_LINK_THREAD_RESPOND_ROUTE`),
       bounded by link access and `linkOrigin`. */
   linkThreadControl: Schema.optionalKey(Schema.Boolean),
+  /** Reports upfront effective control availability for a linked thread (`peerLinks.threadControlState` / `PEER_LINK_THREAD_CONTROL_ROUTE`). */
+  linkThreadControlState: Schema.optionalKey(Schema.Boolean),
   /** Supports environment profiles and profile-scoped memory isolation. */
   environmentProfile: Schema.optionalKey(Schema.Boolean),
   /** A full-access link can ask this server for a one-time pairing credential for a client

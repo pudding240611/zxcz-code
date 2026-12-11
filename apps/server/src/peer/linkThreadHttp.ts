@@ -5,12 +5,14 @@ import {
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
+  PEER_LINK_THREAD_CONTROL_ROUTE,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_INTERRUPT_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_RESPOND_ROUTE,
   PEER_LINK_THREAD_SEND_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
+  PeerLinkThreadControlAvailability,
   PeerLinkThreadInterruptBody,
   PeerLinkThreadInterruptResult,
   PeerLinkThreadRespondBody,
@@ -66,6 +68,9 @@ const encodeInterruptResult = Schema.encodeEffect(
   Schema.toCodecJson(PeerLinkThreadInterruptResult),
 );
 const encodeRespondResult = Schema.encodeEffect(Schema.toCodecJson(PeerLinkThreadRespondResult));
+const encodeControlAvailability = Schema.encodeEffect(
+  Schema.toCodecJson(PeerLinkThreadControlAvailability),
+);
 const decodeModeLimit = Schema.decodeUnknownOption(
   Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
 );
@@ -504,11 +509,102 @@ const respondRoute = HttpRouter.add(
   }),
 );
 
+const controlRoute = HttpRouter.add(
+  "GET",
+  PEER_LINK_THREAD_CONTROL_ROUTE,
+  Effect.gen(function* () {
+    const session = yield* admitLinkSession;
+    if (HttpServerResponse.isHttpServerResponse(session)) return session;
+    const params = new URLSearchParams(session.request.url.split("?", 2)[1] ?? "");
+    const threadId = params.get("thread");
+    if (!threadId) return refusal(400, "invalid_request");
+    const modeLimitHeader = session.request.headers[McpInvocationContext.MODE_LIMIT_HEADER];
+    const narrowedTo =
+      modeLimitHeader === undefined ? Option.none() : parseModeLimitHeader(modeLimitHeader);
+    if (modeLimitHeader !== undefined && Option.isNone(narrowedTo)) {
+      return refusal(400, "invalid_request", "Malformed T3-Mode-Limit header.");
+    }
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const shell = yield* threads
+      .getThreadShell(ThreadId.make(threadId))
+      .pipe(Effect.provideService(PrivateThreadAudience, false), Effect.option);
+    if (shell._tag === "None") return refusal(500, "thread_read_failed");
+    if (shell.value === null || shell.value.deletedAt !== null) {
+      return refusal(404, "thread_not_found");
+    }
+
+    let availability: PeerLinkThreadControlAvailability;
+    if (session.client.access === "read-only") {
+      availability = {
+        canSend: false,
+        canInterrupt: false,
+        canApprove: false,
+        canAnswerQuestions: false,
+        reason: "read_only",
+        label: null,
+      };
+    } else {
+      const origin = {
+        sessionId: session.client.sessionId,
+        label: session.client.label,
+        access: session.client.access,
+      };
+      const limits = McpInvocationContext.clientModeCeiling({
+        sessionId: session.client.sessionId,
+        label: session.client.label,
+        access: session.client.access,
+        linked: true,
+        ...(Option.isSome(narrowedTo) ? { narrowedTo: narrowedTo.value } : {}),
+      });
+      if (linkOriginIsFenced(origin) && shell.value.linkOrigin?.sessionId !== origin.sessionId) {
+        availability = {
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "fenced",
+          label: null,
+        };
+      } else if (
+        exceededDispatchModeLimit(limits, {
+          runtimeMode: shell.value.runtimeMode,
+          interactionMode: shell.value.interactionMode,
+        }) !== undefined
+      ) {
+        availability = {
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "mode_limited",
+          label: null,
+        };
+      } else {
+        availability = {
+          canSend: true,
+          canInterrupt: true,
+          canApprove: session.client.access === "full-access",
+          canAnswerQuestions: true,
+          reason: null,
+          label: null,
+        };
+      }
+    }
+    const payload = yield* encodeControlAvailability(availability).pipe(Effect.option);
+    if (payload._tag === "None") return refusal(500, "thread_read_failed");
+    return withLinkExpiry(
+      HttpServerResponse.jsonUnsafe(payload.value, { headers: NO_STORE }),
+      session.client.linkExpiresAt,
+    );
+  }),
+);
+
 /** What an environment serves of its threads to the environments linked to it. */
 export const layer = Layer.mergeAll(
   streamRoute,
   historyRoute,
   itemRoute,
+  controlRoute,
   sendRoute,
   interruptRoute,
   respondRoute,

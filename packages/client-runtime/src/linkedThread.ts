@@ -5,6 +5,7 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
   PeerLinkClientPairingResult,
+  PeerLinkThreadControlAvailability,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -330,6 +331,41 @@ export function linkedThreadControlFailure(
         blocksControl: false,
       };
   }
+}
+
+/**
+ * Explains why a linked thread cannot currently be controlled through the hub,
+ * based on the hub/peer upfront control-availability check. Returns null when sending is allowed.
+ */
+export function linkedThreadControlRestrictionNotice(
+  availability: PeerLinkThreadControlAvailability,
+  names: { readonly via: string; readonly label: string },
+  resolve: MFunctionType = mFallback,
+): LinkedThreadControlFailure | null {
+  if (availability.canSend || availability.reason === null) return null;
+  const label = availability.label ?? names.label;
+  if (availability.reason === "mode_limited") {
+    return {
+      title: resolve(msg("Link to {label} cannot modify this thread", { label })),
+      detail: resolve(
+        msg(
+          "This thread's permission mode is higher than the link allows. Pair with full access or connect directly.",
+        ),
+      ),
+      blocksControl: true,
+    };
+  }
+  const failure = linkedThreadControlFailure(
+    {
+      _tag: "PeerLinkThreadControlError",
+      reason: availability.reason,
+      label,
+      message: "",
+    },
+    { via: names.via, label },
+    resolve,
+  );
+  return { ...failure, blocksControl: true };
 }
 
 const WORKING_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);

@@ -364,6 +364,8 @@ function LinkedThreadComposer(props: {
   readonly via: string;
   readonly working: boolean;
   readonly interactive: boolean;
+  readonly canApprove: boolean;
+  readonly restriction: LinkedThreadControlFailure | null;
   readonly sending: boolean;
   readonly interrupting: boolean;
   readonly respondingRequestId: RuntimeRequestId | null;
@@ -416,16 +418,37 @@ function LinkedThreadComposer(props: {
             </View>
           ) : null}
         </View>
+      ) : !props.interactive && props.restriction ? (
+        <View
+          accessibilityLiveRegion="polite"
+          className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3"
+        >
+          <Text className="font-t3-medium text-sm text-foreground">{props.restriction.title}</Text>
+          <Text className="text-xs text-foreground-secondary">{props.restriction.detail}</Text>
+        </View>
       ) : null}
       {props.interactive && props.pendingApproval ? (
-        <MobilePendingApprovalCard
-          key={props.pendingApproval.requestId}
-          approval={props.pendingApproval}
-          busy={props.respondingRequestId === props.pendingApproval.requestId}
-          onRespond={(decision) =>
-            void props.onRespondApproval(props.pendingApproval!.requestId, decision)
-          }
-        />
+        props.canApprove ? (
+          <MobilePendingApprovalCard
+            key={props.pendingApproval.requestId}
+            approval={props.pendingApproval}
+            busy={props.respondingRequestId === props.pendingApproval.requestId}
+            onRespond={(decision) =>
+              void props.onRespondApproval(props.pendingApproval!.requestId, decision)
+            }
+          />
+        ) : (
+          <View className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3">
+            <Text className="font-t3-medium text-sm text-foreground">
+              {gt("Approval requires a full-access link")}
+            </Text>
+            <Text className="text-xs text-foreground-secondary">
+              {gt(
+                "Links below full access cannot approve tool actions. Connect directly or re-link with full access.",
+              )}
+            </Text>
+          </View>
+        )
       ) : null}
       {props.interactive && !props.pendingApproval && props.pendingUserInput ? (
         <MobilePendingQuestionCard
@@ -551,7 +574,7 @@ export function LinkedThreadView(props: {
     view !== null && view.thread.historyCursor !== null && view.history.failed;
   const lastLayoutHadHistoryError = useRef(false);
   const working = projection !== null && isLinkedThreadWorking(projection);
-  const control = useLinkedThreadControl(target);
+  const control = useLinkedThreadControl(target, focused && appActive);
   const interactive =
     projection !== null && control.canControl && !control.controlError?.blocksControl;
   const pendingRequests = projection === null ? null : derivePendingThreadRequests(projection);
@@ -670,6 +693,8 @@ export function LinkedThreadView(props: {
             via={via}
             working={working}
             interactive={interactive}
+            canApprove={control.canApprove}
+            restriction={control.restriction}
             sending={control.sending}
             interrupting={control.interrupting}
             respondingRequestId={control.respondingRequestId}

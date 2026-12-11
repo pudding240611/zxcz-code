@@ -493,6 +493,29 @@ it.effect(
         const supervisedSession = (yield* b.linkedSessions).at(-1)!.sessionId;
         yield* Ref.set(b.linkedOriginSession, supervisedSession);
 
+        // Upfront controlState reports exact availability across user-owned, linked, raised-mode, and full-access links.
+        expect(yield* a.relay.controlState(input)).toEqual({
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "fenced",
+          label: "Box",
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: true,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: true,
+          reason: null,
+          label: "Box",
+        });
+
         expect(yield* controlReason(a.relay.send({ ...input, message: "User thread" }))).toEqual({
           reason: "fenced",
           label: "Box",
@@ -555,6 +578,19 @@ it.effect(
         // If a local user raises the linked thread above the link's mode ceiling, control is refused.
         yield* Ref.set(b.linkedRuntimeMode, "full-access");
         expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "mode_limited",
+          label: "Box",
+        });
+        expect(
           yield* controlReason(
             a.relay.send({
               environmentId: box.environmentId,
@@ -565,12 +601,50 @@ it.effect(
         ).toEqual({ reason: "fenced", label: "Box" });
         yield* Ref.set(b.linkedRuntimeMode, "approval-required");
 
+        // Full-access link allows both sending and approvals upfront.
+        yield* linkTo(a.links, b, "full-access");
+        expect(yield* a.relay.controlState(input)).toEqual({
+          canSend: true,
+          canInterrupt: true,
+          canApprove: true,
+          canAnswerQuestions: true,
+          reason: null,
+          label: "Box",
+        });
+
+        // Read-only link short-circuits locally without contacting the peer.
+        yield* linkTo(a.links, b, "read-only");
+        yield* Ref.set(b.bearers, []);
+        expect(yield* a.relay.controlState(input)).toEqual({
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "read_only",
+          label: "Box",
+        });
+        expect(yield* Ref.get(b.bearers)).toEqual([]);
+
         // Older peer without linkThreadControl fails fast without sending a request.
+        yield* linkTo(a.links, b, "approval-required");
         yield* Ref.set(b.bearers, []);
         yield* Ref.set(
           b.descriptor,
           descriptorOf("environment-box", "Box", { linkThreadStream: true }),
         );
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: false,
+          canInterrupt: false,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: "incompatible",
+          label: "Box",
+        });
         expect(
           yield* controlReason(
             a.relay.send({

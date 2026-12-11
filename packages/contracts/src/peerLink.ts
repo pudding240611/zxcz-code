@@ -121,6 +121,7 @@ const PEER_LINK_THREAD_ROUTE_PREFIX = "/api/links/thread";
 export const PEER_LINK_THREAD_STREAM_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/stream`;
 export const PEER_LINK_THREAD_HISTORY_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/history`;
 export const PEER_LINK_THREAD_ITEM_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/item`;
+export const PEER_LINK_THREAD_CONTROL_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/control`;
 export const PEER_LINK_THREAD_SEND_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/send`;
 export const PEER_LINK_THREAD_INTERRUPT_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/interrupt`;
 export const PEER_LINK_THREAD_RESPOND_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/respond`;
@@ -239,6 +240,32 @@ export const PeerLinkThreadRespondResult = Schema.Struct({
   sequence: Schema.Number,
 });
 export type PeerLinkThreadRespondResult = typeof PeerLinkThreadRespondResult.Type;
+
+export const PeerLinkThreadControlRestriction = Schema.Literals([
+  "disabled",
+  "unknown_link",
+  "expired",
+  "read_only",
+  "fenced",
+  "mode_limited",
+  "incompatible",
+  "rejected",
+  "unreachable",
+  "thread_not_found",
+]);
+export type PeerLinkThreadControlRestriction = typeof PeerLinkThreadControlRestriction.Type;
+
+/** Upfront control availability for a linked thread, evaluated by the hub and receiving peer. */
+export const PeerLinkThreadControlAvailability = Schema.Struct({
+  canSend: Schema.Boolean,
+  canInterrupt: Schema.Boolean,
+  /** True only for full-access links (fenced links may answer user-input questions, not approve). */
+  canApprove: Schema.Boolean,
+  canAnswerQuestions: Schema.Boolean,
+  reason: Schema.NullOr(PeerLinkThreadControlRestriction),
+  label: Schema.NullOr(Schema.String),
+});
+export type PeerLinkThreadControlAvailability = typeof PeerLinkThreadControlAvailability.Type;
 
 /** Why a control action on a linked environment's thread was refused or failed. */
 export class PeerLinkThreadControlError extends Schema.TaggedError<PeerLinkThreadControlError>()(

@@ -2,6 +2,7 @@ import {
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
+  PEER_LINK_THREAD_CONTROL_ROUTE,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_INTERRUPT_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
@@ -9,7 +10,9 @@ import {
   PEER_LINK_THREAD_SEND_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
   type PeerLinkError,
+  PeerLinkThreadControlAvailability,
   PeerLinkThreadControlError,
+  type PeerLinkThreadControlRestriction,
   type PeerLinkThreadHistoryInput,
   type PeerLinkThreadInput,
   type PeerLinkThreadInterruptInput,
@@ -70,6 +73,10 @@ export class PeerThreadRelay extends Context.Service<
     readonly item: (
       input: PeerLinkThreadItemInput,
     ) => Effect.Effect<OrchestrationV2GetTurnItemResult, PeerLinkThreadReadError>;
+    /** Effective control availability for a linked thread, evaluated upfront by hub and peer. */
+    readonly controlState: (
+      input: PeerLinkThreadInput,
+    ) => Effect.Effect<PeerLinkThreadControlAvailability>;
     /** Sends a follow-up message to a linked environment's thread. */
     readonly send: (
       input: PeerLinkThreadSendInput,
@@ -99,6 +106,21 @@ const decodeInterruptResult = Schema.decodeUnknownEffect(
 const decodeRespondResult = Schema.decodeUnknownEffect(
   Schema.toCodecJson(PeerLinkThreadRespondResult),
 );
+const decodeControlAvailability = Schema.decodeUnknownEffect(
+  Schema.toCodecJson(PeerLinkThreadControlAvailability),
+);
+
+const unavailableControl = (
+  reason: PeerLinkThreadControlRestriction,
+  label: string | null,
+): PeerLinkThreadControlAvailability => ({
+  canSend: false,
+  canInterrupt: false,
+  canApprove: false,
+  canAnswerQuestions: false,
+  reason,
+  label,
+});
 const decodeRefusal = Schema.decodeUnknownOption(
   Schema.Struct({
     error: Schema.String,
@@ -510,6 +532,91 @@ const make = Effect.gen(function* () {
       ),
     ).pipe(Stream.withSpan("PeerThreadRelay.subscribe"));
 
+  const controlState: PeerThreadRelay["Service"]["controlState"] = Effect.fn(
+    "PeerThreadRelay.controlState",
+  )(function* (input) {
+    if (!(yield* links.enabled)) return unavailableControl("disabled", null);
+    const link = yield* links.get(input.environmentId).pipe(Effect.option);
+    if (Option.isNone(link) || Option.isNone(link.value)) {
+      return unavailableControl("unknown_link", null);
+    }
+    const { label, access } = link.value.value;
+    if (access === "read-only") return unavailableControl("read_only", label);
+    const resolvedResult = yield* links.resolve(input.environmentId).pipe(Effect.result);
+    if (Result.isFailure(resolvedResult)) {
+      const reason = resolvedResult.failure.reason;
+      return unavailableControl(
+        reason === "unknown_link" || reason === "expired" || reason === "incompatible"
+          ? reason
+          : "unreachable",
+        label,
+      );
+    }
+    const resolved = resolvedResult.success;
+    if (resolved.capabilities.linkThreadControl !== true) {
+      return unavailableControl("incompatible", label);
+    }
+    const timeout = PeerLinks.probeTimeout(resolved.url);
+    const query = new URLSearchParams({ thread: input.threadId });
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const responseResult = yield* HttpClient.withScope(httpClient)
+          .execute(
+            HttpClientRequest.get(`${resolved.url}${PEER_LINK_THREAD_CONTROL_ROUTE}?${query}`).pipe(
+              HttpClientRequest.setHeaders({ authorization: `Bearer ${resolved.token}` }),
+            ),
+          )
+          .pipe(Effect.timeout(timeout), Effect.result);
+        if (Result.isFailure(responseResult)) {
+          return unavailableControl("unreachable", label);
+        }
+        const response = responseResult.success;
+        if (response.status === 200) {
+          const renewed = Option.flatMap(
+            Option.fromNullishOr(response.headers[McpInvocationContext.LINK_EXPIRES_AT_HEADER]),
+            DateTime.make,
+          );
+          if (Option.isSome(renewed)) yield* links.recordExpiry(input.environmentId, renewed.value);
+          const decoded = yield* response.json.pipe(
+            Effect.timeout(timeout),
+            Effect.flatMap(decodeControlAvailability),
+            Effect.option,
+          );
+          return Option.isSome(decoded)
+            ? { ...decoded.value, label }
+            : unavailableControl("unreachable", label);
+        }
+        const refusal = yield* response.json.pipe(
+          Effect.timeout(timeout),
+          Effect.map(decodeRefusal),
+          Effect.orElseSucceed(() => Option.none()),
+        );
+        const code = Option.isSome(refusal) ? refusal.value.error : undefined;
+        if (response.status === 404 && code === "thread_not_found") {
+          return unavailableControl("thread_not_found", label);
+        }
+        // Older peers with `linkThreadControl` predating `/control` still accept control actions.
+        if (response.status === 404) {
+          return {
+            canSend: true,
+            canInterrupt: true,
+            canApprove: access === "full-access",
+            canAnswerQuestions: true,
+            reason: null,
+            label,
+          };
+        }
+        if (response.status === 401 || response.status === 403) {
+          return unavailableControl(
+            code === "linked_environments_off" ? "disabled" : "rejected",
+            label,
+          );
+        }
+        return unavailableControl("unreachable", label);
+      }),
+    );
+  });
+
   return PeerThreadRelay.of({
     subscribe,
     historyPage: Effect.fn("PeerThreadRelay.historyPage")((input) =>
@@ -521,6 +628,7 @@ const make = Effect.gen(function* () {
     item: Effect.fn("PeerThreadRelay.item")((input) =>
       readJson(open(input, PEER_LINK_THREAD_ITEM_ROUTE, { item: input.itemId }), decodeItem),
     ),
+    controlState,
     send: Effect.fn("PeerThreadRelay.send")(function* (input) {
       if (isProviderSignOutPrompt({ text: input.message, attachments: [] })) {
         return yield* new PeerLinkThreadControlError({
