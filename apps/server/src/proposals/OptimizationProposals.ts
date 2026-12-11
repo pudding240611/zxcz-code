@@ -494,6 +494,12 @@ const make = Effect.gen(function* () {
                           1,
                           length('lesson-promotion/v1/' || workflow_lesson_observations.class_key || '/cycle-')
                         ) = 'lesson-promotion/v1/' || workflow_lesson_observations.class_key || '/cycle-'
+                        OR prov.external_id = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key
+                        OR substr(
+                          prov.external_id,
+                          1,
+                          length('lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key || '/cycle-')
+                        ) = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key || '/cycle-'
                       ELSE
                         prov.external_id = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key
                         OR substr(

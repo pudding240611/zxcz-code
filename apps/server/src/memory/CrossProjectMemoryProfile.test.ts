@@ -972,6 +972,81 @@ describe("CrossProjectMemory environment profile isolation", () => {
           assert.equal(wPending3?.distinctDays, 3);
           assert.isNotNull(wPending3?.promotedProposalId);
           assert.notEqual(wPending3?.promotedProposalId, legacyPromoId);
+
+          // Reverse direction: a legacy unscoped proposal created from `work` observations alone
+          // must NOT be reused when `personal` later promotes the same failure class.
+          yield* setProfile("work");
+          const legacyWorkPromo = yield* proposals.submit(
+            {
+              projectId,
+              title: "Resolve independent audit blockers before committing a candidate.",
+              body: "This workflow lesson was observed on three distinct UTC reporting days.\nClass: audit-rejected",
+              externalId: "lesson-promotion/v1/audit-rejected",
+              evidence: [{ kind: "note", reference: "workflow-run/legacy-work-only" }],
+            },
+            { kind: "workflow", identity: "lesson-promotion/v1" },
+          );
+          const legacyWorkPromoId = legacyWorkPromo.proposal.id;
+          yield* proposals.triage({
+            projectId,
+            proposalId: legacyWorkPromoId,
+            expectedRevision: 1,
+            disposition: "dismissed",
+          });
+
+          const recordAuditFailureDay = (tag: string) =>
+            Effect.gen(function* () {
+              yield* TestClock.adjust("24 hours");
+              const owner = { runId: tag, workflow: "autonomous-iteration", version: 1 };
+              const submitted = yield* proposals.submit(
+                { projectId, title: `Audit ${tag}`, body: `Body ${tag}` },
+                { kind: "workflow", identity: "test" },
+              );
+              const triaged = yield* proposals.triage({
+                projectId,
+                proposalId: submitted.proposal.id,
+                expectedRevision: 1,
+                disposition: "accepted",
+              });
+              const prop = { id: submitted.proposal.id, revision: triaged.revision };
+              yield* proposals.claimNextAccepted(
+                { projectId, proposal: prop, baseRevision },
+                owner,
+              );
+              yield* proposals.finishClaim(
+                { projectId, proposal: prop, outcome: "reverted" },
+                owner,
+              );
+              return yield* lessons.recordLesson(
+                { projectId, proposal: prop, category: "audit-rejected" },
+                owner,
+              );
+            });
+
+          yield* setProfile("personal");
+          assert.deepEqual(yield* recordAuditFailureDay("personal-audit-1"), {
+            distinctDays: 1,
+            promotedProposalId: null,
+          });
+          assert.deepEqual(yield* recordAuditFailureDay("personal-audit-2"), {
+            distinctDays: 2,
+            promotedProposalId: null,
+          });
+          const personalAuditPromo = yield* recordAuditFailureDay("personal-audit-3");
+          assert.equal(personalAuditPromo?.distinctDays, 3);
+          assert.isNotNull(personalAuditPromo?.promotedProposalId);
+          assert.notEqual(personalAuditPromo?.promotedProposalId, legacyWorkPromoId);
+
+          const [personalAuditRow] = yield* sql<{
+            evidence_json: string;
+            disposition: string;
+          }>`
+            SELECT evidence_json, disposition FROM optimization_proposals
+            WHERE project_id = ${projectId} AND proposal_id = ${personalAuditPromo!.promotedProposalId!}
+          `;
+          assert.equal(personalAuditRow!.disposition, "new");
+          assert.include(personalAuditRow!.evidence_json, "personal-audit-1");
+          assert.notInclude(personalAuditRow!.evidence_json, "legacy-work-only");
         }),
       ),
   );

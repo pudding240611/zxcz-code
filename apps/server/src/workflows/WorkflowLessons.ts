@@ -168,11 +168,51 @@ export const layer = Layer.effect(
           return yield* new WorkflowLessonError({ reason: "invalid_observation" });
         }
 
-        const promotionKey =
-          profile === DEFAULT_ENVIRONMENT_PROFILE ? classKey : `${profile}/${classKey}`;
-        const promotionExternalId = `lesson-promotion/v1/${promotionKey}`;
-        const promotionCyclePrefix = `${promotionExternalId}/cycle-`;
-        const profileLine = profile === DEFAULT_ENVIRONMENT_PROFILE ? "" : `\nProfile: ${profile}`;
+        const legacyExternalId = `lesson-promotion/v1/${classKey}`;
+        const legacyCyclePrefix = `${legacyExternalId}/cycle-`;
+        const scopedExternalId = `lesson-promotion/v1/${profile}/${classKey}`;
+        const scopedCyclePrefix = `${scopedExternalId}/cycle-`;
+        const legacyOccupiedByOther =
+          profile === DEFAULT_ENVIRONMENT_PROFILE &&
+          (yield* sql`
+            SELECT 1
+            FROM optimization_proposal_provenance prov
+            WHERE prov.project_id = ${projectId}
+              AND prov.source_kind = 'workflow'
+              AND (
+                prov.external_id = ${legacyExternalId}
+                OR substr(prov.external_id, 1, ${legacyCyclePrefix.length}) = ${legacyCyclePrefix}
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM workflow_lesson_observations o
+                JOIN cross_project_memories m ON m.memory_id = o.memory_id
+                WHERE o.project_id = prov.project_id
+                  AND o.promoted_proposal_id = prov.proposal_id
+                  AND m.profile = ${DEFAULT_ENVIRONMENT_PROFILE}
+              )
+            LIMIT 1
+          `).length > 0;
+        const submitExternalId =
+          profile === DEFAULT_ENVIRONMENT_PROFILE && !legacyOccupiedByOther
+            ? legacyExternalId
+            : scopedExternalId;
+        const profileLine =
+          profile === DEFAULT_ENVIRONMENT_PROFILE && !legacyOccupiedByOther
+            ? ""
+            : `\nProfile: ${profile}`;
+        const matchesPromotionExternalId = (column: string) =>
+          profile === DEFAULT_ENVIRONMENT_PROFILE
+            ? sql`(
+                ${sql(column)} = ${legacyExternalId}
+                OR substr(${sql(column)}, 1, ${legacyCyclePrefix.length}) = ${legacyCyclePrefix}
+                OR ${sql(column)} = ${scopedExternalId}
+                OR substr(${sql(column)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
+              )`
+            : sql`(
+                ${sql(column)} = ${scopedExternalId}
+                OR substr(${sql(column)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
+              )`;
 
         const [latestPromoted] = yield* sql<{
           proposalId: string;
@@ -192,10 +232,7 @@ export const layer = Layer.effect(
                  WHERE prov2.project_id = o2.project_id
                    AND prov2.proposal_id = o2.promoted_proposal_id
                    AND prov2.source_kind = 'workflow'
-                   AND (
-                     prov2.external_id = ${promotionExternalId}
-                     OR substr(prov2.external_id, 1, ${promotionCyclePrefix.length}) = ${promotionCyclePrefix}
-                   )
+                   AND ${matchesPromotionExternalId("prov2.external_id")}
                )) AS cycleCount
           FROM workflow_lesson_observations o
           JOIN cross_project_memories m ON m.memory_id = o.memory_id
@@ -209,10 +246,7 @@ export const layer = Layer.effect(
               WHERE prov.project_id = o.project_id
                 AND prov.proposal_id = o.promoted_proposal_id
                 AND prov.source_kind = 'workflow'
-                AND (
-                  prov.external_id = ${promotionExternalId}
-                  OR substr(prov.external_id, 1, ${promotionCyclePrefix.length}) = ${promotionCyclePrefix}
-                )
+                AND ${matchesPromotionExternalId("prov.external_id")}
             )
           ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1
         `;
@@ -243,7 +277,7 @@ export const layer = Layer.effect(
                 projectId,
                 title: lessonTitle,
                 body: `This workflow lesson was observed on three distinct UTC reporting days.\nClass: ${classKey}${profileLine}`,
-                externalId: promotionExternalId,
+                externalId: submitExternalId,
                 evidence: refs.map(({ ref }) => ({ kind: "note" as const, reference: ref })),
               },
               { kind: "workflow", identity: "lesson-promotion/v1" },
@@ -319,7 +353,7 @@ export const layer = Layer.effect(
             projectId,
             title: lessonTitle,
             body: `This workflow lesson recurred on three distinct UTC reporting days after a prior promotion was dismissed (cycle ${cycle}).\nClass: ${classKey}${profileLine}`,
-            externalId: `lesson-promotion/v1/${promotionKey}/cycle-${cycle}`,
+            externalId: `${submitExternalId}/cycle-${cycle}`,
             evidence: refs.map(({ ref }) => ({ kind: "note" as const, reference: ref })),
           },
           { kind: "workflow", identity: "lesson-promotion/v1" },
