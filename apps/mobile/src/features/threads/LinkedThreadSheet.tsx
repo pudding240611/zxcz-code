@@ -6,6 +6,7 @@ import {
 } from "@react-navigation/native";
 import {
   isLinkedThreadWorking,
+  linkedThreadControlRevision,
   linkedThreadFailure,
   type LinkedThreadControlFailure,
   type LinkedThreadFailure,
@@ -364,6 +365,7 @@ function LinkedThreadComposer(props: {
   readonly via: string;
   readonly working: boolean;
   readonly interactive: boolean;
+  readonly canInterrupt: boolean;
   readonly canApprove: boolean;
   readonly restriction: LinkedThreadControlFailure | null;
   readonly onRetryControlState?: () => void;
@@ -525,7 +527,19 @@ function LinkedThreadComposer(props: {
                 : gt("On {label} via {via}", { label, via })}
             </Text>
           </View>
-          {props.action}
+          <View className="flex-row items-center gap-1.5">
+            {props.action}
+            {props.working && props.canInterrupt ? (
+              <Button
+                size="compact"
+                tone="secondary"
+                label={gt("Stop")}
+                loading={props.interrupting}
+                disabled={props.interrupting}
+                onPress={() => void props.onInterrupt()}
+              />
+            ) : null}
+          </View>
         </ReadOnlyComposerBar>
       )}
     </>
@@ -585,10 +599,7 @@ export function LinkedThreadView(props: {
     view !== null && view.thread.historyCursor !== null && view.history.failed;
   const lastLayoutHadHistoryError = useRef(false);
   const working = projection !== null && isLinkedThreadWorking(projection);
-  const controlRevision =
-    projection === null
-      ? undefined
-      : `${projection.thread.runtimeMode}/${projection.thread.interactionMode}/${working ? "working" : "idle"}`;
+  const controlRevision = projection === null ? undefined : linkedThreadControlRevision(projection);
   const control = useLinkedThreadControl(
     target,
     focused && appActive && projection !== null,
@@ -712,6 +723,7 @@ export function LinkedThreadView(props: {
             via={via}
             working={working}
             interactive={interactive}
+            canInterrupt={control.canInterrupt}
             canApprove={control.canApprove}
             restriction={control.restriction}
             onRetryControlState={control.retryControlState}

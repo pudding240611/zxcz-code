@@ -338,22 +338,24 @@ export function useLinkedThreadControl(
       : null,
   );
   const availability = controlStateQuery.data;
-  const restriction: LinkedThreadControlFailure | null =
-    availability !== null
+  const controlStateFailed = viaSupportsControlState && controlStateQuery.failure !== null;
+  const restriction: LinkedThreadControlFailure | null = controlStateFailed
+    ? {
+        ...linkedThreadControlFailure(controlStateQuery.failure, { via, label: surface.label }, m),
+        blocksControl: true,
+        retryable: true,
+      }
+    : availability !== null
       ? linkedThreadControlRestrictionNotice(availability, { via, label: surface.label }, m)
-      : viaSupportsControlState && controlStateQuery.failure !== null
-        ? {
-            ...linkedThreadControlFailure(
-              controlStateQuery.failure,
-              { via, label: surface.label },
-              m,
-            ),
-            blocksControl: true,
-            retryable: true,
-          }
-        : null;
+      : null;
   const canControl =
-    localEligible && (!viaSupportsControlState || (availability !== null && availability.canSend));
+    localEligible &&
+    !controlStateFailed &&
+    (!viaSupportsControlState || (availability !== null && availability.canSend));
+  const canInterrupt =
+    localEligible &&
+    !controlStateFailed &&
+    (!viaSupportsControlState || (availability !== null && availability.canInterrupt));
   const canApprove = canControl && (availability === null || availability.canApprove);
 
   const quiet = { reportFailure: false, reportDefect: false } as const;
@@ -404,7 +406,7 @@ export function useLinkedThreadControl(
   };
 
   const interrupt = async (): Promise<boolean> => {
-    if (!canControl || interrupting) return false;
+    if (!canInterrupt || interrupting) return false;
     setInterrupting(true);
     setControlErrorState(null);
     const result = await interruptCmd({
@@ -447,6 +449,7 @@ export function useLinkedThreadControl(
 
   return {
     canControl,
+    canInterrupt,
     canApprove,
     restriction,
     retryControlState: controlStateQuery.refresh,

@@ -22,6 +22,7 @@ import {
   LINKED_THREAD_RETRY_MS,
   linkedThreadControlFailure,
   linkedThreadControlRestrictionNotice,
+  linkedThreadControlRevision,
   type LinkedThreadView,
 } from "./linkedThread.ts";
 import { v2MessageRow, v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
@@ -449,5 +450,27 @@ describe("linkedThreadControlFailure", () => {
     );
     expect(unreachable?.blocksControl).toBe(true);
     expect(unreachable?.retryable).toBe(true);
+  });
+
+  it("changes linkedThreadControlRevision when active attempt or startedModes changes", () => {
+    const base = linkedThreadControlRevision(v2Projection);
+    const withRun = linkedThreadControlRevision({
+      ...v2Projection,
+      runs: [{ id: "run:1", status: "running", activeAttemptId: "attempt:1" } as never],
+      attempts: [{ id: "attempt:1", status: "starting" } as never],
+    });
+    const withStartedModes = linkedThreadControlRevision({
+      ...v2Projection,
+      runs: [{ id: "run:1", status: "running", activeAttemptId: "attempt:1" } as never],
+      attempts: [
+        {
+          id: "attempt:1",
+          status: "running",
+          startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+        } as never,
+      ],
+    });
+    expect(withRun).not.toBe(base);
+    expect(withStartedModes).not.toBe(withRun);
   });
 });

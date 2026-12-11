@@ -582,12 +582,26 @@ const controlRoute = HttpRouter.add(
                 run.status === "running" ||
                 run.status === "waiting",
             );
-            if (activeRun?.activeAttemptId === undefined) return undefined;
-            return attempts.find((attempt) => attempt.id === activeRun.activeAttemptId)
-              ?.startedModes;
+            if (activeRun === undefined) return undefined;
+            // Match Orchestrator.turnStartedModes fallback when startedModes is not yet recorded.
+            return (
+              attempts.find((attempt) => attempt.id === activeRun.activeAttemptId)
+                ?.startedModes ?? {
+                runtimeMode: "full-access" as const,
+                interactionMode: "default" as const,
+              }
+            );
           }),
           Effect.orElseSucceed(() => undefined),
         );
+      const shellModeExceeded =
+        exceededDispatchModeLimit(limits, {
+          runtimeMode: shell.value.runtimeMode,
+          interactionMode: shell.value.interactionMode,
+        }) !== undefined;
+      const activeRunModeExceeded =
+        activeRunModes !== undefined &&
+        exceededDispatchModeLimit(limits, activeRunModes) !== undefined;
       if (linkOriginIsFenced(origin) && shell.value.linkOrigin?.sessionId !== origin.sessionId) {
         availability = {
           canSend: false,
@@ -597,17 +611,11 @@ const controlRoute = HttpRouter.add(
           reason: "fenced",
           label: null,
         };
-      } else if (
-        exceededDispatchModeLimit(limits, {
-          runtimeMode: shell.value.runtimeMode,
-          interactionMode: shell.value.interactionMode,
-        }) !== undefined ||
-        (activeRunModes !== undefined &&
-          exceededDispatchModeLimit(limits, activeRunModes) !== undefined)
-      ) {
+      } else if (shellModeExceeded || activeRunModeExceeded) {
         availability = {
           canSend: false,
-          canInterrupt: false,
+          // Interrupt checks thread shell modes, so Stop stays available when only the active turn exceeds the ceiling.
+          canInterrupt: !shellModeExceeded,
           canApprove: false,
           canAnswerQuestions: false,
           reason: "mode_limited",

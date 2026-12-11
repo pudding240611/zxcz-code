@@ -1,5 +1,6 @@
 import {
   isLinkedThreadWorking,
+  linkedThreadControlRevision,
   linkedThreadFailure,
   type LinkedThreadControlFailure,
 } from "@t3tools/client-runtime/linked-thread";
@@ -205,6 +206,7 @@ function LinkedThreadComposer(props: {
   readonly via: string;
   readonly working: boolean;
   readonly interactive: boolean;
+  readonly canInterrupt: boolean;
   readonly canApprove: boolean;
   readonly restriction: LinkedThreadControlFailure | null;
   readonly onRetryControlState?: () => void;
@@ -365,7 +367,24 @@ function LinkedThreadComposer(props: {
                 </div>
               </div>
             ) : (
-              <ReadOnlyComposerBar actions={props.action}>
+              <ReadOnlyComposerBar
+                actions={
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {props.action}
+                    {props.working && props.canInterrupt ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={props.interrupting}
+                        onClick={() => void props.onInterrupt()}
+                      >
+                        <SquareIcon aria-hidden />
+                        <T>Stop</T>
+                      </Button>
+                    ) : null}
+                  </div>
+                }
+              >
                 <ReadOnlyComposerLead>
                   <EyeIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 truncate font-medium text-foreground">
@@ -413,10 +432,7 @@ export function LinkedThread(props: {
   const label = surface.label;
   const projection = view?.thread.projection ?? null;
   const working = projection !== null && isLinkedThreadWorking(projection);
-  const controlRevision =
-    projection === null
-      ? undefined
-      : `${projection.thread.runtimeMode}/${projection.thread.interactionMode}/${working ? "working" : "idle"}`;
+  const controlRevision = projection === null ? undefined : linkedThreadControlRevision(projection);
   const control = useLinkedThreadControl(
     surface,
     props.visible && projection !== null,
@@ -548,6 +564,7 @@ export function LinkedThread(props: {
             via={via}
             working={false}
             interactive={false}
+            canInterrupt={false}
             canApprove={false}
             restriction={null}
             sending={false}
@@ -597,6 +614,7 @@ export function LinkedThread(props: {
                 via={via}
                 working={working}
                 interactive={interactive}
+                canInterrupt={control.canInterrupt}
                 canApprove={control.canApprove}
                 restriction={control.restriction}
                 onRetryControlState={control.retryControlState}

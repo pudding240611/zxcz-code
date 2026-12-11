@@ -384,6 +384,28 @@ export function isLinkedThreadWorking(projection: OrchestrationV2ThreadProjectio
   );
 }
 
+/**
+ * Cache key capturing every live projection field that can alter linked-thread control
+ * availability: thread modes, active run/attempt identity and status, and attempt startedModes.
+ */
+export function linkedThreadControlRevision(projection: OrchestrationV2ThreadProjection): string {
+  const activeRun = projection.runs.find((run) => WORKING_STATUSES.has(run.status));
+  const activeAttempt =
+    activeRun?.activeAttemptId === undefined
+      ? undefined
+      : projection.attempts.find((attempt) => attempt.id === activeRun.activeAttemptId);
+  return [
+    projection.thread.runtimeMode,
+    projection.thread.interactionMode,
+    activeRun?.id ?? "",
+    activeRun?.status ?? "",
+    activeAttempt?.id ?? "",
+    activeAttempt?.status ?? "",
+    activeAttempt?.startedModes?.runtimeMode ?? "",
+    activeAttempt?.startedModes?.interactionMode ?? "",
+  ].join("|");
+}
+
 /** How long a view waits before asking again for a thread whose environment did not answer. */
 export const LINKED_THREAD_RETRY_MS = 15_000;
 
