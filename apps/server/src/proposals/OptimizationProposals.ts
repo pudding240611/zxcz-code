@@ -488,18 +488,31 @@ const make = Effect.gen(function* () {
                   AND (
                     CASE
                       WHEN target_memory.profile = ${DEFAULT_ENVIRONMENT_PROFILE} THEN
-                        prov.external_id = 'lesson-promotion/v1/' || workflow_lesson_observations.class_key
-                        OR substr(
-                          prov.external_id,
-                          1,
-                          length('lesson-promotion/v1/' || workflow_lesson_observations.class_key || '/cycle-')
-                        ) = 'lesson-promotion/v1/' || workflow_lesson_observations.class_key || '/cycle-'
-                        OR prov.external_id = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key
+                        prov.external_id = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key
                         OR substr(
                           prov.external_id,
                           1,
                           length('lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key || '/cycle-')
                         ) = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key || '/cycle-'
+                        OR (
+                          (
+                            prov.external_id = 'lesson-promotion/v1/' || workflow_lesson_observations.class_key
+                            OR substr(
+                              prov.external_id,
+                              1,
+                              length('lesson-promotion/v1/' || workflow_lesson_observations.class_key || '/cycle-')
+                            ) = 'lesson-promotion/v1/' || workflow_lesson_observations.class_key || '/cycle-'
+                          )
+                          AND NOT EXISTS (
+                            SELECT 1
+                            FROM workflow_lesson_observations foreign_obs
+                            JOIN cross_project_memories foreign_mem
+                              ON foreign_mem.memory_id = foreign_obs.memory_id
+                            WHERE foreign_obs.project_id = ${projectId}
+                              AND foreign_obs.promoted_proposal_id = ${proposalId}
+                              AND foreign_mem.profile <> ${DEFAULT_ENVIRONMENT_PROFILE}
+                          )
+                        )
                       ELSE
                         prov.external_id = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key
                         OR substr(

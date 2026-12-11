@@ -973,27 +973,9 @@ describe("CrossProjectMemory environment profile isolation", () => {
           assert.isNotNull(wPending3?.promotedProposalId);
           assert.notEqual(wPending3?.promotedProposalId, legacyPromoId);
 
-          // Reverse direction: a legacy unscoped proposal created from `work` observations alone
-          // must NOT be reused when `personal` later promotes the same failure class.
-          yield* setProfile("work");
-          const legacyWorkPromo = yield* proposals.submit(
-            {
-              projectId,
-              title: "Resolve independent audit blockers before committing a candidate.",
-              body: "This workflow lesson was observed on three distinct UTC reporting days.\nClass: audit-rejected",
-              externalId: "lesson-promotion/v1/audit-rejected",
-              evidence: [{ kind: "note", reference: "workflow-run/legacy-work-only" }],
-            },
-            { kind: "workflow", identity: "lesson-promotion/v1" },
-          );
-          const legacyWorkPromoId = legacyWorkPromo.proposal.id;
-          yield* proposals.triage({
-            projectId,
-            proposalId: legacyWorkPromoId,
-            expectedRevision: 1,
-            disposition: "dismissed",
-          });
-
+          // Reverse direction: a legacy unscoped proposal created from `work` observations with a
+          // legacy `personal` observation also linked to it must NOT capture subsequent `personal`
+          // reports, stamp pending `personal` reports on dismissal, or be reused on promotion.
           const recordAuditFailureDay = (tag: string) =>
             Effect.gen(function* () {
               yield* TestClock.adjust("24 hours");
@@ -1023,11 +1005,54 @@ describe("CrossProjectMemory environment profile isolation", () => {
               );
             });
 
+          yield* setProfile("work");
+          yield* recordAuditFailureDay("legacy-work-audit-1");
+          yield* recordAuditFailureDay("legacy-work-audit-2");
+          const legacyWorkPromo = yield* proposals.submit(
+            {
+              projectId,
+              title: "Resolve independent audit blockers before committing a candidate.",
+              body: "This workflow lesson was observed on three distinct UTC reporting days.\nClass: audit-rejected",
+              externalId: "lesson-promotion/v1/audit-rejected",
+              evidence: [{ kind: "note", reference: "workflow-run/legacy-work-only" }],
+            },
+            { kind: "workflow", identity: "lesson-promotion/v1" },
+          );
+          const legacyWorkPromoId = legacyWorkPromo.proposal.id;
+          yield* sql`
+            UPDATE workflow_lesson_observations
+            SET promoted_proposal_id = ${legacyWorkPromoId}
+            WHERE project_id = ${projectId}
+              AND run_id IN ('legacy-work-audit-1', 'legacy-work-audit-2')
+          `;
+
+          // Simulate pre-upgrade `personal` report that attached to that legacy `work` promotion,
+          // plus a new pending `personal` report after upgrade.
           yield* setProfile("personal");
+          yield* recordAuditFailureDay("legacy-personal-attached");
+          yield* sql`
+            UPDATE workflow_lesson_observations
+            SET promoted_proposal_id = ${legacyWorkPromoId}
+            WHERE project_id = ${projectId} AND run_id = 'legacy-personal-attached'
+          `;
           assert.deepEqual(yield* recordAuditFailureDay("personal-audit-1"), {
             distinctDays: 1,
             promotedProposalId: null,
           });
+
+          // Dismissing the legacy mixed proposal must NOT stamp pending `personal-audit-1`.
+          yield* proposals.triage({
+            projectId,
+            proposalId: legacyWorkPromoId,
+            expectedRevision: 1,
+            disposition: "dismissed",
+          });
+          const [personalPendingAfterDismiss] = yield* sql<{ promoted: string | null }>`
+            SELECT promoted_proposal_id AS promoted FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND run_id = 'personal-audit-1'
+          `;
+          assert.isNull(personalPendingAfterDismiss!.promoted);
+
           assert.deepEqual(yield* recordAuditFailureDay("personal-audit-2"), {
             distinctDays: 2,
             promotedProposalId: null,

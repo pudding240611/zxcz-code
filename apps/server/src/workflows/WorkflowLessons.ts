@@ -183,13 +183,23 @@ export const layer = Layer.effect(
                 prov.external_id = ${legacyExternalId}
                 OR substr(prov.external_id, 1, ${legacyCyclePrefix.length}) = ${legacyCyclePrefix}
               )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM workflow_lesson_observations o
-                JOIN cross_project_memories m ON m.memory_id = o.memory_id
-                WHERE o.project_id = prov.project_id
-                  AND o.promoted_proposal_id = prov.proposal_id
-                  AND m.profile = ${DEFAULT_ENVIRONMENT_PROFILE}
+              AND (
+                EXISTS (
+                  SELECT 1
+                  FROM workflow_lesson_observations o
+                  JOIN cross_project_memories m ON m.memory_id = o.memory_id
+                  WHERE o.project_id = prov.project_id
+                    AND o.promoted_proposal_id = prov.proposal_id
+                    AND m.profile <> ${DEFAULT_ENVIRONMENT_PROFILE}
+                )
+                OR NOT EXISTS (
+                  SELECT 1
+                  FROM workflow_lesson_observations o
+                  JOIN cross_project_memories m ON m.memory_id = o.memory_id
+                  WHERE o.project_id = prov.project_id
+                    AND o.promoted_proposal_id = prov.proposal_id
+                    AND m.profile = ${DEFAULT_ENVIRONMENT_PROFILE}
+                )
               )
             LIMIT 1
           `).length > 0;
@@ -201,17 +211,30 @@ export const layer = Layer.effect(
           profile === DEFAULT_ENVIRONMENT_PROFILE && !legacyOccupiedByOther
             ? ""
             : `\nProfile: ${profile}`;
-        const matchesPromotionExternalId = (column: string) =>
+        const matchesPromotion = (provAlias: "prov" | "prov2") =>
           profile === DEFAULT_ENVIRONMENT_PROFILE
             ? sql`(
-                ${sql(column)} = ${legacyExternalId}
-                OR substr(${sql(column)}, 1, ${legacyCyclePrefix.length}) = ${legacyCyclePrefix}
-                OR ${sql(column)} = ${scopedExternalId}
-                OR substr(${sql(column)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
+                ${sql(`${provAlias}.external_id`)} = ${scopedExternalId}
+                OR substr(${sql(`${provAlias}.external_id`)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
+                OR (
+                  (
+                    ${sql(`${provAlias}.external_id`)} = ${legacyExternalId}
+                    OR substr(${sql(`${provAlias}.external_id`)}, 1, ${legacyCyclePrefix.length}) = ${legacyCyclePrefix}
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM workflow_lesson_observations foreign_obs
+                    JOIN cross_project_memories foreign_mem
+                      ON foreign_mem.memory_id = foreign_obs.memory_id
+                    WHERE foreign_obs.project_id = ${sql(`${provAlias}.project_id`)}
+                      AND foreign_obs.promoted_proposal_id = ${sql(`${provAlias}.proposal_id`)}
+                      AND foreign_mem.profile <> ${DEFAULT_ENVIRONMENT_PROFILE}
+                  )
+                )
               )`
             : sql`(
-                ${sql(column)} = ${scopedExternalId}
-                OR substr(${sql(column)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
+                ${sql(`${provAlias}.external_id`)} = ${scopedExternalId}
+                OR substr(${sql(`${provAlias}.external_id`)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
               )`;
 
         const [latestPromoted] = yield* sql<{
@@ -232,7 +255,7 @@ export const layer = Layer.effect(
                  WHERE prov2.project_id = o2.project_id
                    AND prov2.proposal_id = o2.promoted_proposal_id
                    AND prov2.source_kind = 'workflow'
-                   AND ${matchesPromotionExternalId("prov2.external_id")}
+                   AND ${matchesPromotion("prov2")}
                )) AS cycleCount
           FROM workflow_lesson_observations o
           JOIN cross_project_memories m ON m.memory_id = o.memory_id
@@ -246,7 +269,7 @@ export const layer = Layer.effect(
               WHERE prov.project_id = o.project_id
                 AND prov.proposal_id = o.promoted_proposal_id
                 AND prov.source_kind = 'workflow'
-                AND ${matchesPromotionExternalId("prov.external_id")}
+                AND ${matchesPromotion("prov")}
             )
           ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1
         `;
