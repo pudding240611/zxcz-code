@@ -282,6 +282,14 @@ it.effect(
       expect((yield* AtomRegistry.getResult(registry, list, settled)).memories[0]?.revision).toBe(
         3,
       );
+      revision = 4;
+      registry.set(configs(environmentId), {
+        ...config,
+        settings: { environmentProfile: { profile: "work" } },
+      } as ServerConfig);
+      expect((yield* AtomRegistry.getResult(registry, list, settled)).memories[0]?.revision).toBe(
+        4,
+      );
       expect(registry.get(other)._tag).toBe("Initial");
       revokedOnHost = true;
       registry.refresh(list);

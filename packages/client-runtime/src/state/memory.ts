@@ -1,5 +1,7 @@
 import {
   type EnvironmentId,
+  DEFAULT_ENVIRONMENT_PROFILE,
+  type EnvironmentProfileId,
   EnvironmentAuthorizationError,
   AuthMemoryReadScope,
   MemoryRpcError,
@@ -142,6 +144,12 @@ export function createMemoryEnvironmentAtoms<R, E>(
   const canRead = Atom.family((id: EnvironmentId | null) =>
     Atom.make((get) => get(access(id)) !== null),
   );
+  const activeProfile = Atom.family((id: EnvironmentId) =>
+    Atom.make(
+      (get) =>
+        get(configAtom(id))?.settings?.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE,
+    ),
+  );
   const scheduler = createAtomCommandScheduler();
   const concurrency = {
     mode: "serial" as const,
@@ -151,7 +159,12 @@ export function createMemoryEnvironmentAtoms<R, E>(
     registry.update(refreshTrigger(id), (value) => value + 1);
 
   const read = <Tag extends ReadMethod>(tag: Tag) => {
-    type QueryInput = { id: EnvironmentId; input: EnvironmentRpcInput<Tag>; epoch: number };
+    type QueryInput = {
+      id: EnvironmentId;
+      profile: EnvironmentProfileId;
+      input: EnvironmentRpcInput<Tag>;
+      epoch: number;
+    };
     const query = createEnvironmentQueryAtomFamily<
       R,
       E,
@@ -192,12 +205,12 @@ export function createMemoryEnvironmentAtoms<R, E>(
     const family = Atom.family((key: string) => {
       const [id, input] = JSON.parse(key) as [EnvironmentId, EnvironmentRpcInput<Tag>];
       let nextEpoch = 0;
-      // A new access period must start with an empty cache, even on the same transport session.
-      const mountedQuery = Atom.make((get) =>
-        get(access(id)) === null
-          ? null
-          : query({ environmentId: id, input: { id, input, epoch: nextEpoch++ } }),
-      );
+      // A new access period or active profile switch starts with an empty cache.
+      const mountedQuery = Atom.make((get) => {
+        if (get(access(id)) === null) return null;
+        const profile = get(activeProfile(id));
+        return query({ environmentId: id, input: { id, profile, input, epoch: nextEpoch++ } });
+      });
       return Atom.readable(
         (get) => {
           const mounted = get(mountedQuery);

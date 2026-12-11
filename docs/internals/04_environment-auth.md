@@ -47,6 +47,8 @@ model.
 
 Private memory threads retain their audience fence after recall is disabled or memory is archived. Reads require a first-party environment session with orchestration and memory read permission. Guest, peer and outside-agent views are excluded. Recheck current permission and effective policy before provider delivery and native resume. A thread that could recall global memory needs a fresh private thread before work can continue under project-only recall. See [PrivateMemoryThreads](../../apps/server/src/memory/PrivateMemoryThreads.ts).
 
+Memory records and private-thread fences are tagged with the active environment profile (`personal` by default). Every recall, list, search, consolidation, and workflow-lesson query filters by the active profile, and switching profiles refuses continuation or active-run recall on private threads created under another profile so memories never cross profiles implicitly.
+
 ## Non-standard principals
 
 - **Guest links are not sessions.** [GuestShareService](../../apps/server/src/guest/GuestShareService.ts)

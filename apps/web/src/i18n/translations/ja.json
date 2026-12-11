@@ -8860,6 +8860,15 @@
   "fff2176c30964955": "検出",
   "9fc93d9c91b2853d": "デフォルト",
   "9eb4c2de6252d332": "アイコン",
+  "6b8a9facd3ffdf70": "Could not update environment profile.",
+  "9d95053cf567836c": "Environment profile",
+  "87a58ec85b4a6a51": "Memory storage, search, and private recall stay isolated to the active profile. Switching profiles hides memories from other profiles without deleting them.",
+  "acbf0b4710755dc1": "個人",
+  "48cbd77fffac4713": "Work",
+  "e3bb0701ebd80011": "Custom profile slug (e.g. client-a)",
+  "ffd266630904235c": "Custom profile slug",
+  "29e2caad38dbab14": "Active profile",
+  "0c77d8a2c5b103d6": "Switch profile",
   "ff1bcfdccab3d837": "ルート {route} を削除しますか？",
   "bd788c3bdf99d29e": "ルート {route} を削除しますか？\n{address}",
   "2d22ff842ebd95f5": "{environment} へのルート (優先順)",
@@ -10389,7 +10398,6 @@
   "fe6fc15c3bb8022e": "この名前のシークレットプロバイダーはすでに存在します。",
   "0c816bce39329beb": "{label} を編集",
   "02f531b974fc3dd5": "1Password プロバイダーを追加",
-  "acbf0b4710755dc1": "個人",
   "bc714daca44e1826": "変更を保存",
   "787b3fff435313e4": [
     {

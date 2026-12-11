@@ -4,6 +4,7 @@ import {
   AuthOrchestrationReadScope,
   type AuthEnvironmentScope,
   type AuthSessionId,
+  type EnvironmentProfileId,
   type MemoryRecallMode,
   type MemoryRecallScope,
   type ProjectId,
@@ -159,8 +160,12 @@ const make = Effect.gen(function* () {
   const sessions = yield* SessionStore.SessionStore;
 
   const fence = Effect.fn("PrivateMemoryThreads.fence")(function* (threadId: ThreadId) {
-    const [row] = yield* sql<{ projectId: ProjectId; combined: number }>`
-      SELECT project_id AS projectId, admitted_combined AS combined
+    const [row] = yield* sql<{
+      projectId: ProjectId;
+      combined: number;
+      profile: EnvironmentProfileId;
+    }>`
+      SELECT project_id AS projectId, admitted_combined AS combined, profile
       FROM cross_project_memory_private_threads WHERE thread_id = ${threadId}
     `;
     return row;
@@ -253,9 +258,10 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new PrivateMemoryThreadError({ reason: "policy-changed" });
     }
+    const profile = yield* memory.currentProfile;
     yield* sql`
-      INSERT INTO cross_project_memory_private_threads (thread_id, project_id, created_at, attachment_segment)
-      VALUES (${threadId}, ${projectId}, ${DateTime.formatIso(at)}, ${toSafeThreadAttachmentSegment(threadId)})
+      INSERT INTO cross_project_memory_private_threads (thread_id, project_id, profile, created_at, attachment_segment)
+      VALUES (${threadId}, ${projectId}, ${profile}, ${DateTime.formatIso(at)}, ${toSafeThreadAttachmentSegment(threadId)})
     `;
   }, storage);
 
@@ -267,8 +273,8 @@ const make = Effect.gen(function* () {
   ) {
     yield* sql`
       INSERT INTO cross_project_memory_private_threads
-        (thread_id, project_id, admitted_combined, created_at, attachment_segment)
-      SELECT ${threadId}, ${projectId}, admitted_combined, ${DateTime.formatIso(at)}, ${toSafeThreadAttachmentSegment(threadId)}
+        (thread_id, project_id, admitted_combined, profile, created_at, attachment_segment)
+      SELECT ${threadId}, ${projectId}, admitted_combined, profile, ${DateTime.formatIso(at)}, ${toSafeThreadAttachmentSegment(threadId)}
       FROM cross_project_memory_private_threads WHERE thread_id = ${parentId}
       ON CONFLICT(thread_id) DO NOTHING
     `;
@@ -279,9 +285,11 @@ const make = Effect.gen(function* () {
   ) {
     const row = yield* fence(threadId);
     if (row === undefined) return false;
+    const activeProfile = yield* memory.currentProfile;
     if (
-      row.combined === 1 &&
-      (yield* policy(row.projectId)).effectiveRecallMode !== "project-and-global"
+      row.profile !== activeProfile ||
+      (row.combined === 1 &&
+        (yield* policy(row.projectId)).effectiveRecallMode !== "project-and-global")
     ) {
       return yield* new PrivateMemoryThreadError({ reason: "policy-tightened" });
     }
@@ -293,6 +301,8 @@ const make = Effect.gen(function* () {
   )(function* ({ threadId, runId, sessionId, at }) {
     const row = yield* fence(threadId);
     if (row === undefined || !canReadPrivateThreads(yield* scopes(sessionId))) return;
+    const activeProfile = yield* memory.currentProfile;
+    if (row.profile !== activeProfile) return;
     if ((yield* policy(row.projectId)).effectiveRecallMode === "off") return;
     yield* sql`
       INSERT INTO cross_project_memory_run_grants (run_id, thread_id, project_id, session_id, created_at)
@@ -325,9 +335,10 @@ const make = Effect.gen(function* () {
       interaction: string | null;
       runtime: string | null;
       combined: number;
+      profile: EnvironmentProfileId;
       initialRecallScope: MemoryRecallScope | null;
     }>`
-      SELECT g.session_id AS sessionId, f.admitted_combined AS combined,
+      SELECT g.session_id AS sessionId, f.admitted_combined AS combined, f.profile AS profile,
         t.interaction_mode AS interaction, t.runtime_mode AS runtime,
         CASE WHEN r.ordinal = 1 THEN json_extract(t.payload_json, '$.initialMemoryRecallScope') END AS initialRecallScope
       FROM cross_project_memory_run_grants g
@@ -345,6 +356,8 @@ const make = Effect.gen(function* () {
         AND t.deleted_at IS NULL AND t.archived_at IS NULL
     `;
     if (grant === undefined) return yield* denied();
+    const activeProfile = yield* memory.currentProfile;
+    if (grant.profile !== activeProfile) return yield* denied();
     const current = yield* policy(run.projectId);
     if (
       current.effectiveRecallMode === "off" ||

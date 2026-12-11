@@ -1,4 +1,6 @@
 import {
+  DEFAULT_ENVIRONMENT_PROFILE,
+  type EnvironmentProfileId,
   MemoryId,
   MemoryRpcError,
   type MemoryArchiveInput,
@@ -43,6 +45,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type { PrivateMemoryThreadError } from "./PrivateMemoryThreads.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
 import {
@@ -141,6 +144,7 @@ export class CrossProjectMemory extends Context.Service<
       authority: RecallAuthority,
       input: { readonly query: string; readonly byteBudget: number },
     ) => Effect.Effect<{ readonly text: string; readonly bytes: number }, MemoryError>;
+    readonly currentProfile: Effect.Effect<EnvironmentProfileId>;
   }
 >()("t3/memory/CrossProjectMemory") {}
 
@@ -236,7 +240,15 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const signer = yield* PayloadSigner.fromSecret(yield* random.randomBytes(32));
+
+  const currentProfile: Effect.Effect<EnvironmentProfileId> = Option.isNone(serverSettings)
+    ? Effect.succeed(DEFAULT_ENVIRONMENT_PROFILE)
+    : serverSettings.value.getSettings.pipe(
+        Effect.map((settings) => settings.environmentProfile.profile),
+        Effect.orElseSucceed(() => DEFAULT_ENVIRONMENT_PROFILE),
+      );
 
   const hashContent = Effect.fn("CrossProjectMemory.hashContent")(function* (content: string) {
     const bytes = utf8(content.replace(/\s+/gu, " "));
@@ -316,10 +328,12 @@ const make = Effect.gen(function* () {
 
   const readRow = Effect.fn("CrossProjectMemory.readRow")(function* (
     id: MemoryId,
+    profile: EnvironmentProfileId,
     target?: MemoryTarget,
   ) {
     const [row] = yield* sql<MemoryRow>`
-      SELECT ${columns("full")} FROM cross_project_memories m WHERE m.memory_id = ${id} AND ${visible}
+      SELECT ${columns("full")} FROM cross_project_memories m
+      WHERE m.memory_id = ${id} AND m.profile = ${profile} AND ${visible}
         ${target === undefined ? sql`` : sql`AND ${targetClause(target)}`}
     `;
     if (row === undefined) return yield* new MemoryError({ reason: "not_found" });
@@ -328,12 +342,13 @@ const make = Effect.gen(function* () {
 
   const findActiveDuplicate = Effect.fn("CrossProjectMemory.findActiveDuplicate")(function* (
     target: MemoryTarget,
+    profile: EnvironmentProfileId,
     fingerprint: string,
     excluding?: MemoryId,
   ) {
     const [row] = yield* sql<{ id: MemoryId }>`
       SELECT m.memory_id AS id FROM cross_project_memories m
-      WHERE ${targetClause(target)} AND m.status = 'active' AND m.fingerprint = ${fingerprint}
+      WHERE ${targetClause(target)} AND m.profile = ${profile} AND m.status = 'active' AND m.fingerprint = ${fingerprint}
         ${excluding === undefined ? sql`` : sql`AND m.memory_id <> ${excluding}`}
     `;
     return row;
@@ -390,21 +405,24 @@ const make = Effect.gen(function* () {
     ) {
       const prepared = prepareMemoryContent({ ...input, topics: input.topics ?? [] });
       if ("error" in prepared) return yield* new MemoryError({ reason: prepared.error });
+      const profile = yield* currentProfile;
       const fingerprint = yield* hashContent(prepared.content);
       if (input.scope === "project") yield* checkProject(input.projectId);
       const predecessor =
-        input.supersedes === undefined ? undefined : yield* readRow(input.supersedes.id, input);
+        input.supersedes === undefined
+          ? undefined
+          : yield* readRow(input.supersedes.id, profile, input);
       if (predecessor !== undefined && input.supersedes !== undefined) {
         yield* verifyRevision(predecessor, input.supersedes.expectedRevision);
         if (predecessor.status !== "active")
           return yield* new MemoryError({ reason: "replacement_active" });
       }
-      const duplicate = yield* findActiveDuplicate(input, fingerprint, predecessor?.id);
+      const duplicate = yield* findActiveDuplicate(input, profile, fingerprint, predecessor?.id);
       if (duplicate !== undefined) {
         if (predecessor !== undefined)
           return yield* new MemoryError({ reason: "replacement_active" });
         return {
-          memory: rowDetail(yield* readRow(duplicate.id, input)),
+          memory: rowDetail(yield* readRow(duplicate.id, profile, input)),
           outcome: "duplicate",
         } as const;
       }
@@ -418,6 +436,7 @@ const make = Effect.gen(function* () {
       yield* sql`
       INSERT INTO cross_project_memories ${sql.insert({
         memory_id: id,
+        profile,
         scope: input.scope,
         project_id: projectId,
         kind: input.kind,
@@ -442,7 +461,7 @@ const make = Effect.gen(function* () {
       })}
     `;
       yield* writeIndex(id, input, prepared);
-      return { memory: rowDetail(yield* readRow(id, input)), outcome: "created" } as const;
+      return { memory: rowDetail(yield* readRow(id, profile, input)), outcome: "created" } as const;
     },
     sql.withTransaction,
     mapStorage,
@@ -468,14 +487,15 @@ const make = Effect.gen(function* () {
   )(
     function* (projectId, threadId, { id, expectedRevision }, authorize) {
       yield* authorize.pipe(Effect.mapError(() => new MemoryError({ reason: "denied" })));
+      const profile = yield* currentProfile;
       const [owned] = yield* sql`
       SELECT 1 FROM cross_project_memories
-      WHERE memory_id = ${id} AND project_id = ${projectId}
+      WHERE memory_id = ${id} AND profile = ${profile} AND project_id = ${projectId}
         AND source_kind = 'mcp' AND author_thread_id = ${threadId}
         AND pinned = 0 AND owner_edited = 0 AND status = 'active'
     `;
       if (owned === undefined) return yield* new MemoryError({ reason: "not_found" });
-      const row = yield* readRow(id, { scope: "project", projectId });
+      const row = yield* readRow(id, profile, { scope: "project", projectId });
       yield* verifyRevision(row, expectedRevision);
       yield* changeStatus(row, "archived", expectedRevision, yield* now);
     },
@@ -485,7 +505,8 @@ const make = Effect.gen(function* () {
 
   const get = Effect.fn("CrossProjectMemory.get")(
     function* ({ id }: MemoryGetInput) {
-      const detail = rowDetail(yield* readRow(id));
+      const profile = yield* currentProfile;
+      const detail = rowDetail(yield* readRow(id, profile));
       const [fromRows, intoRows] = yield* Effect.all([
         sql<{ id: MemoryId }>`
           SELECT source_memory_id AS id
@@ -516,7 +537,8 @@ const make = Effect.gen(function* () {
 
   const update = Effect.fn("CrossProjectMemory.update")(
     function* ({ id, expectedRevision, patch }: MemoryUpdateInput) {
-      const row = yield* readRow(id);
+      const profile = yield* currentProfile;
+      const row = yield* readRow(id, profile);
       yield* verifyRevision(row, expectedRevision);
       if (row.status !== "active" || Object.keys(patch).length === 0) {
         return yield* new MemoryError({ reason: "invalid_input" });
@@ -530,7 +552,7 @@ const make = Effect.gen(function* () {
       });
       if ("error" in prepared) return yield* new MemoryError({ reason: prepared.error });
       const fingerprint = yield* hashContent(prepared.content);
-      if (yield* findActiveDuplicate(detail, fingerprint, id)) {
+      if (yield* findActiveDuplicate(detail, profile, fingerprint, id)) {
         return yield* new MemoryError({ reason: "replacement_active" });
       }
       const at = yield* now;
@@ -547,7 +569,7 @@ const make = Effect.gen(function* () {
       yield* sql`DELETE FROM cross_project_memory_terms WHERE memory_id = ${id}`;
       yield* sql`DELETE FROM cross_project_memory_topics WHERE memory_id = ${id}`;
       yield* writeIndex(id, detail, prepared);
-      return rowDetail(yield* readRow(id));
+      return rowDetail(yield* readRow(id, profile));
     },
     sql.withTransaction,
     mapStorage,
@@ -555,11 +577,12 @@ const make = Effect.gen(function* () {
 
   const archive = Effect.fn("CrossProjectMemory.archive")(
     function* ({ id, expectedRevision }: MemoryArchiveInput) {
-      const row = yield* readRow(id);
+      const profile = yield* currentProfile;
+      const row = yield* readRow(id, profile);
       yield* verifyRevision(row, expectedRevision);
       if (row.status === "archived") return rowDetail(row);
       yield* changeStatus(row, "archived", expectedRevision, yield* now);
-      return rowDetail(yield* readRow(id));
+      return rowDetail(yield* readRow(id, profile));
     },
     sql.withTransaction,
     mapStorage,
@@ -567,20 +590,22 @@ const make = Effect.gen(function* () {
 
   const restore = Effect.fn("CrossProjectMemory.restore")(
     function* ({ id, expectedRevision }: MemoryRestoreInput) {
-      const row = yield* readRow(id);
+      const profile = yield* currentProfile;
+      const row = yield* readRow(id, profile);
       yield* verifyRevision(row, expectedRevision);
       if (row.status === "active") return rowDetail(row);
       const [active] = yield* sql`
-      SELECT 1 FROM cross_project_memories WHERE lineage_id = ${row.lineageId} AND status = 'active'
+      SELECT 1 FROM cross_project_memories
+      WHERE lineage_id = ${row.lineageId} AND profile = ${profile} AND status = 'active'
     `;
       if (
         active !== undefined ||
-        (yield* findActiveDuplicate(rowTarget(row.projectId), row.fingerprint))
+        (yield* findActiveDuplicate(rowTarget(row.projectId), profile, row.fingerprint))
       ) {
         return yield* new MemoryError({ reason: "replacement_active" });
       }
       yield* changeStatus(row, "active", expectedRevision, yield* now);
-      return rowDetail(yield* readRow(id));
+      return rowDetail(yield* readRow(id, profile));
     },
     sql.withTransaction,
     mapStorage,
@@ -627,6 +652,7 @@ const make = Effect.gen(function* () {
         }
       }
       const dryRun = input.dryRun === true;
+      const profile = yield* currentProfile;
       const rows = yield* sql<MemoryRow>`
         SELECT m.memory_id AS id, m.project_id AS projectId, m.kind, m.title, m.content,
           m.status, m.pinned, m.confidence, m.revision, m.lineage_id AS lineageId,
@@ -636,7 +662,7 @@ const make = Effect.gen(function* () {
           (SELECT json_group_array(topic ORDER BY topic) FROM cross_project_memory_topics
             WHERE memory_id = m.memory_id) AS topicsJson
         FROM cross_project_memories m
-        WHERE ${targetClause(target)} AND m.status = 'active'
+        WHERE ${targetClause(target)} AND m.profile = ${profile} AND m.status = 'active'
           AND m.pinned = 0 AND m.owner_edited = 0
           ${input.kind === undefined ? sql`` : sql`AND m.kind = ${input.kind}`}
         ORDER BY m.updated_at DESC, m.memory_id ASC LIMIT 200
@@ -735,7 +761,7 @@ const make = Effect.gen(function* () {
         if ("error" in prepared) continue;
         const fingerprint = yield* hashContent(prepared.content);
         if (seenFingerprints.has(fingerprint)) continue;
-        const duplicate = yield* findActiveDuplicate(target, fingerprint);
+        const duplicate = yield* findActiveDuplicate(target, profile, fingerprint);
         if (duplicate !== undefined && !members.some((member) => member.id === duplicate.id)) {
           continue;
         }
@@ -795,7 +821,7 @@ const make = Effect.gen(function* () {
           yield* changeStatus(member, "archived", member.revision, at);
           archivedCount++;
         }
-        const existingActive = yield* findActiveDuplicate(target, cluster.fingerprint);
+        const existingActive = yield* findActiveDuplicate(target, profile, cluster.fingerprint);
         let consolidatedId: MemoryId;
         if (existingActive !== undefined) {
           consolidatedId = existingActive.id;
@@ -804,6 +830,7 @@ const make = Effect.gen(function* () {
           yield* sql`
             INSERT INTO cross_project_memories ${sql.insert({
               memory_id: consolidatedId,
+              profile,
               scope: target.scope,
               project_id: scopeProjectId,
               kind: cluster.kind,
@@ -880,11 +907,19 @@ const make = Effect.gen(function* () {
       const topic = yield* checkedTopic(input.topic);
       const filters = { ...input, ...(topic === undefined ? {} : { topic }) };
       const limit = input.limit ?? 20;
-      const binding = ["list", scopeKey(input), input.kind, input.status ?? "active", topic];
+      const profile = yield* currentProfile;
+      const binding = [
+        "list",
+        profile,
+        scopeKey(input),
+        input.kind,
+        input.status ?? "active",
+        topic,
+      ];
       const cursor: CursorPosition | undefined = yield* readCursor(input.cursor, binding);
       const rows = yield* sql<MemoryRow>`
         SELECT ${columns("excerpt")} FROM cross_project_memories m
-        WHERE ${targetClause(input)} AND ${visible} ${filterClause(filters)}
+        WHERE ${targetClause(input)} AND m.profile = ${profile} AND ${visible} ${filterClause(filters)}
         ${
           cursor === undefined
             ? sql``
@@ -909,6 +944,7 @@ const make = Effect.gen(function* () {
 
   const matchRows = Effect.fn("CrossProjectMemory.matchRows")(function* (
     target: MemoryTarget,
+    profile: EnvironmentProfileId,
     filter: Filter,
     terms: readonly string[],
     forRecall = false,
@@ -921,6 +957,7 @@ const make = Effect.gen(function* () {
         FROM cross_project_memory_terms t INDEXED BY cross_project_memory_term_lookup
         JOIN cross_project_memories m ON m.memory_id = t.memory_id
         WHERE t.scope_key = ${scopeKey(target)} AND t.status = ${filter.status ?? "active"}
+          AND m.profile = ${profile}
           AND t.term IN ${sql.in(terms)} AND ${targetClause(target)} AND ${visible}
           ${filterClause(filter)}
           ${forRecall ? sql`AND m.confidence IN ('medium', 'high')` : sql``}
@@ -950,13 +987,16 @@ const make = Effect.gen(function* () {
       if (terms === undefined) return yield* new MemoryError({ reason: "invalid_input" });
       if (input.scope === "project") yield* checkProject(input.projectId);
       const topic = yield* checkedTopic(input.topic);
+      const profile = yield* currentProfile;
       const rows = yield* matchRows(
         input,
+        profile,
         { ...input, ...(topic === undefined ? {} : { topic }) },
         terms,
       );
       const binding = [
         "search",
+        profile,
         scopeKey(input),
         input.kind,
         input.status ?? "active",
@@ -1074,10 +1114,18 @@ const make = Effect.gen(function* () {
     function* ({ projectId, recallMode }, query) {
       const terms = memoryQueryTerms(query);
       if (terms === undefined) return yield* new MemoryError({ reason: "invalid_input" });
-      const project = yield* matchRows({ scope: "project", projectId }, {}, terms, false, false);
+      const profile = yield* currentProfile;
+      const project = yield* matchRows(
+        { scope: "project", projectId },
+        profile,
+        {},
+        terms,
+        false,
+        false,
+      );
       const global =
         recallMode === "project-and-global"
-          ? yield* matchRows({ scope: "global" }, {}, terms, false, false)
+          ? yield* matchRows({ scope: "global" }, profile, {}, terms, false, false)
           : [];
       return takeCleanRows([...project, ...global], 5).map(
         ({ id, kind, title, content, revision, projectId }) => ({
@@ -1097,10 +1145,11 @@ const make = Effect.gen(function* () {
 
   const pinnedReferences = Effect.fn("CrossProjectMemory.pinnedReferences")(function* (
     target: MemoryTarget,
+    profile: EnvironmentProfileId,
   ) {
     return yield* sql<MemoryRow>`
       SELECT ${columns("full")} FROM cross_project_memories m
-      WHERE ${targetClause(target)} AND ${visible} AND m.status = 'active' AND m.pinned = 1
+      WHERE ${targetClause(target)} AND m.profile = ${profile} AND ${visible} AND m.status = 'active' AND m.pinned = 1
         AND m.kind IN ('preference', 'convention') AND m.confidence IN ('medium', 'high')
       ORDER BY m.updated_at DESC, m.memory_id LIMIT 2
     `;
@@ -1135,11 +1184,12 @@ const make = Effect.gen(function* () {
       const target = { scope: "project", projectId } as const;
       const { effectiveRecallMode } = yield* readPolicy(target);
       if (effectiveRecallMode === "off") return { memoryIds: [], count: 0, effectiveRecallMode };
+      const profile = yield* currentProfile;
       const terms = memoryQueryTerms(memoryExcerpt(query)) ?? [];
-      const matches = yield* matchRows(target, { kind: "lesson" }, terms, true, false);
+      const matches = yield* matchRows(target, profile, { kind: "lesson" }, terms, true, false);
       const global =
         effectiveRecallMode === "project-and-global"
-          ? yield* matchRows({ scope: "global" }, { kind: "lesson" }, terms, true, false)
+          ? yield* matchRows({ scope: "global" }, profile, { kind: "lesson" }, terms, true, false)
           : [];
       const memoryIds = takeCleanRows([...matches, ...global], 5).map((entry) => entry.id);
       return { memoryIds, count: memoryIds.length, effectiveRecallMode };
@@ -1163,20 +1213,21 @@ const make = Effect.gen(function* () {
         }),
       );
       if (policy === undefined || policy.effectiveRecallMode === "off") return emptyDigest;
+      const profile = yield* currentProfile;
       const global = { scope: "global" } as const;
       const includeGlobal =
         recallMode === "project-and-global" && policy.effectiveRecallMode === "project-and-global";
       // The provider's prompt may be much longer than the explicit search API permits.
       const terms = memoryQueryTerms(memoryExcerpt(query)) ?? [];
-      const projectMatches = yield* matchRows(target, {}, terms, true);
-      const globalMatches = includeGlobal ? yield* matchRows(global, {}, terms, true) : [];
+      const projectMatches = yield* matchRows(target, profile, {}, terms, true);
+      const globalMatches = includeGlobal ? yield* matchRows(global, profile, {}, terms, true) : [];
       if (projectMatches.length + globalMatches.length > 0) {
         const matched = renderMemoryDigest(digestRows(projectMatches, globalMatches), byteBudget);
         if (matched.bytes > 0) return matched;
       }
-      const projectPins = yield* pinnedReferences(target);
+      const projectPins = yield* pinnedReferences(target, profile);
       const globalPins =
-        includeGlobal && projectPins.length < 2 ? yield* pinnedReferences(global) : [];
+        includeGlobal && projectPins.length < 2 ? yield* pinnedReferences(global, profile) : [];
       return renderMemoryDigest(
         [...projectPins, ...globalPins].slice(0, 2).map(rowDetail),
         byteBudget,
@@ -1204,6 +1255,7 @@ const make = Effect.gen(function* () {
     getPolicy,
     setPolicy,
     buildPromptDigest,
+    currentProfile,
   });
 });
 

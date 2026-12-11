@@ -8863,6 +8863,15 @@
   "fff2176c30964955": "감지됨",
   "9fc93d9c91b2853d": "기본값",
   "9eb4c2de6252d332": "아이콘",
+  "6b8a9facd3ffdf70": "Could not update environment profile.",
+  "9d95053cf567836c": "Environment profile",
+  "87a58ec85b4a6a51": "Memory storage, search, and private recall stay isolated to the active profile. Switching profiles hides memories from other profiles without deleting them.",
+  "acbf0b4710755dc1": "개인",
+  "48cbd77fffac4713": "Work",
+  "e3bb0701ebd80011": "Custom profile slug (e.g. client-a)",
+  "ffd266630904235c": "Custom profile slug",
+  "29e2caad38dbab14": "Active profile",
+  "0c77d8a2c5b103d6": "Switch profile",
   "ff1bcfdccab3d837": "{route} 경로를 제거할까요?",
   "bd788c3bdf99d29e": "{route} 경로를 제거할까요?\n{address}",
   "2d22ff842ebd95f5": "{environment}(으)로 가는 경로, 우선순위 순",
@@ -10391,7 +10400,6 @@
   "fe6fc15c3bb8022e": "이 이름의 시크릿 제공자가 이미 있습니다.",
   "0c816bce39329beb": "{label} 편집",
   "02f531b974fc3dd5": "1Password 제공자 추가",
-  "acbf0b4710755dc1": "개인",
   "bc714daca44e1826": "변경 사항 저장",
   "787b3fff435313e4": [
     {
