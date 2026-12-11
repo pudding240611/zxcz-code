@@ -2661,6 +2661,29 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
+                  ...(providerMessage.delegatedCompletion === undefined
+                    ? {}
+                    : {
+                        resolveLatestMessageText: () =>
+                          isCurrentAttemptInStatus("running").pipe(
+                            Effect.orElseSucceed(() => false),
+                            Effect.flatMap((running) =>
+                              running
+                                ? refreshDelegatedCompletionUserText.pipe(
+                                    Effect.map((latest) => {
+                                      const latestRequest =
+                                        turnInput.resume && prompted && latest === ""
+                                          ? RESUME_PROMPT
+                                          : latest;
+                                      return slashCommand
+                                        ? latest
+                                        : withInlineContext(context, latestRequest);
+                                    }),
+                                  )
+                                : Effect.succeed(null),
+                            ),
+                          ),
+                      }),
                   ...(text === turnUserText
                     ? {}
                     : { inlineContextLength: text.length - turnUserText.length }),
@@ -2749,15 +2772,31 @@ export const layer: Layer.Layer<
             ? {
                 ...session,
                 startTurn: (turnInput: Parameters<typeof session.startTurn>[0]) =>
-                  refreshDelegatedCompletionUserText.pipe(
-                    Effect.flatMap((latestText) =>
-                      session.startTurn({
-                        ...turnInput,
-                        message: {
-                          ...turnInput.message,
-                          text: latestText,
-                        },
-                      }),
+                  isCurrentAttemptInStatus("running").pipe(
+                    Effect.orElseSucceed(() => false),
+                    Effect.flatMap((running) =>
+                      running
+                        ? refreshDelegatedCompletionUserText.pipe(
+                            Effect.flatMap((latestText) =>
+                              session.startTurn({
+                                ...turnInput,
+                                message: {
+                                  ...turnInput.message,
+                                  text: latestText,
+                                },
+                                resolveLatestMessageText: () =>
+                                  isCurrentAttemptInStatus("running").pipe(
+                                    Effect.orElseSucceed(() => false),
+                                    Effect.flatMap((stillRunning) =>
+                                      stillRunning
+                                        ? refreshDelegatedCompletionUserText
+                                        : Effect.succeed(null),
+                                    ),
+                                  ),
+                              }),
+                            ),
+                          )
+                        : Effect.void,
                     ),
                   ),
               }

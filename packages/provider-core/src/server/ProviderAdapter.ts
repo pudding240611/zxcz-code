@@ -606,6 +606,8 @@ export interface ProviderAdapterV2TurnInput {
   readonly rootNodeId: NodeId;
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly message: ProviderAdapterV2TurnMessage;
+  /** Re-reads the latest prompt text immediately before transmission, or returns `null` if the attempt is no longer running. */
+  readonly resolveLatestMessageText?: () => Effect.Effect<string | null>;
   /** Leading characters of `message.text` that are inline handoff context, not the user's words. */
   readonly inlineContextLength?: number;
   readonly modelSelection: ModelSelection;

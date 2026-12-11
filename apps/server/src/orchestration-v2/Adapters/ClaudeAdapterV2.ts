@@ -14642,7 +14642,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const appContext = turnInput.appContext ?? [];
             const delivered = deliveredAppContext.get(nativeThreadId);
             let appContextSent = false;
-            const userMessage =
+            let userMessage =
               promptUuid === null
                 ? null
                 : turnInput.resume
@@ -14689,6 +14689,48 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               turnInput.modelSelection,
               querySession.launchArgSettings,
             );
+            if (
+              promptUuid !== null &&
+              !turnInput.resume &&
+              turnInput.resolveLatestMessageText !== undefined
+            ) {
+              const latestText = yield* turnInput.resolveLatestMessageText();
+              if (latestText === null) return;
+              if (latestText !== turnInput.message.text) {
+                const latestPromptText = applyClaudePromptEffortPrefix(
+                  latestText,
+                  compileClaudeModelSelection(turnInput.modelSelection, modelCatalog).promptEffort,
+                );
+                userMessage = yield* makeClaudeUserMessageWithAttachments({
+                  text: latestPromptText,
+                  ...(turnInput.inlineContextLength === undefined
+                    ? {}
+                    : {
+                        skillMentionsFrom:
+                          latestPromptText.length -
+                          latestText.slice(turnInput.inlineContextLength).trimEnd().length,
+                      }),
+                  attachments: turnInput.message.attachments,
+                  attachmentsDir,
+                  fileSystem,
+                  pdfReservation,
+                  ...(skills === undefined ? {} : { skills }),
+                  uuid: promptUuid,
+                }).pipe(
+                  Effect.map((message) => {
+                    const withContext = withClaudeAppContext(
+                      message,
+                      unseenClaudeAppContext(appContext, delivered),
+                      pdfReservation,
+                    );
+                    appContextSent = withContext !== message;
+                    return withContext;
+                  }),
+                  Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                  Effect.provideService(Path.Path, path),
+                );
+              }
+            }
             const context: ActiveClaudeTurnContext = {
               input: turnInput,
               autoCompactWindow,

@@ -8178,10 +8178,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 workspaceConfig !== undefined && routesToNativeOpenai(workspaceConfig);
               if (!workspaceQuotaIsNative) yield* Ref.set(rateLimitSnapshot, undefined);
             }
+            let effectiveCodexInput = codexInput;
+            if (codexInput.length > 0 && turnInput.resolveLatestMessageText !== undefined) {
+              const latestText = yield* turnInput.resolveLatestMessageText();
+              if (latestText === null) return;
+              if (latestText !== turnInput.message.text) {
+                effectiveCodexInput = yield* toCodexInput({
+                  ...turnInput,
+                  message: { ...turnInput.message, text: latestText },
+                });
+              }
+            }
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,
-              codexInput,
+              codexInput: effectiveCodexInput,
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,

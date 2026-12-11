@@ -11451,13 +11451,48 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     sequence: ++context.appContextSequence,
                   }
                 : undefined;
+            let latestSubmittedText = turnInput.message.text;
+            let activePrompt = promptParts?.prompt;
             yield* followPrompt(
               context,
               (superseded) =>
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () =>
+                        (turnInput.resolveLatestMessageText === undefined
+                          ? Effect.succeed(activePrompt!)
+                          : turnInput.resolveLatestMessageText().pipe(
+                              Effect.flatMap((latestText) => {
+                                if (latestText === null) return Effect.succeed(null);
+                                if (latestText === latestSubmittedText) {
+                                  return Effect.succeed(activePrompt!);
+                                }
+                                latestSubmittedText = latestText;
+                                return resolvePromptParts(
+                                  {
+                                    ...turnInput,
+                                    message: { ...turnInput.message, text: latestText },
+                                  },
+                                  requestedSessionId,
+                                ).pipe(
+                                  Effect.map((rebuilt) => {
+                                    activePrompt = rebuilt.prompt;
+                                    return rebuilt.prompt;
+                                  }),
+                                  Effect.orElseSucceed(() => activePrompt!),
+                                );
+                              }),
+                            )
+                        ).pipe(
+                          Effect.flatMap((prompt) =>
+                            prompt === null
+                              ? Effect.succeed({
+                                  stopReason: "cancelled",
+                                } satisfies EffectAcpSchema.PromptResponse)
+                              : runtime.prompt({ prompt }, promptOptions),
+                          ),
+                        ),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(

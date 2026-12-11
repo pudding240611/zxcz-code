@@ -1829,10 +1829,30 @@ const make = Effect.gen(function* () {
       stopScope?.stopCommittedAt !== undefined &&
       timestamp != null &&
       DateTime.isGreaterThan(timestamp, stopScope.stopCommittedAt);
+    const postCutoffSubagentIds =
+      stopScope?.stopCommittedAt === undefined
+        ? new Set<NodeId>()
+        : new Set(
+            child.subagents
+              .filter((subagent) => isAfterStop(subagent.startedAt))
+              .map((subagent) => subagent.id),
+          );
+    const preCutoffOnlyWakeMessageIds = new Set(
+      child.runs.flatMap((run) => {
+        const delivery = run.delegatedCompletion?.delivery;
+        return delivery != null &&
+          !delivery.taskIds.some((taskId) => postCutoffSubagentIds.has(taskId))
+          ? [delivery.messageId]
+          : [];
+      }),
+    );
     const excludedRunIds = new Set<RunId>();
     const eligibleRuns: Array<(typeof child.runs)[number]> = [];
     for (const run of child.runs) {
-      if (isRunExcludedByStopScope(run, stopScope)) {
+      if (
+        isRunExcludedByStopScope(run, stopScope) &&
+        !preCutoffOnlyWakeMessageIds.has(run.userMessageId)
+      ) {
         excludedRunIds.add(run.id);
       } else {
         eligibleRuns.push(run);

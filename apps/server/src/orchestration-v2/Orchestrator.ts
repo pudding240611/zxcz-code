@@ -4118,10 +4118,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       deliveryRun?.status === "queued" &&
       (keptTaskIds.size === 0 || (prunedDelivery && remainingDeliveryTaskIds.length === 0));
     const clearDelivery =
-      keptTaskIds.size === 0 ||
-      (prunedDelivery &&
-        remainingDeliveryTaskIds.length === 0 &&
-        (deliveryRun === undefined || cancelQueuedWake));
+      keptTaskIds.size === 0 || (prunedDelivery && remainingDeliveryTaskIds.length === 0);
     const nextCohort =
       keptTaskIds.size === 0
         ? ({
@@ -4199,6 +4196,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       const message = completionDeliveryMessage(input.projection, delivery);
       if (message !== undefined) {
+        const nextText = delegatedCompletionWakeDetail(
+          remainingDeliveryTaskIds,
+          input.projection.subagents,
+        );
+        const updatedMessage = {
+          ...message,
+          text: nextText,
+          delegatedCompletion: {
+            parentRunId: parentRun.id,
+            generation: delivery.generation,
+            taskIds: remainingDeliveryTaskIds,
+          },
+          updatedAt: input.now,
+        };
         yield* emitEvent({
           type: "message.updated",
           threadId: parentRun.threadId,
@@ -4206,20 +4217,73 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(deliveryRun.rootNodeId === null ? {} : { nodeId: deliveryRun.rootNodeId }),
           providerInstanceId: deliveryRun.providerInstanceId,
           occurredAt: input.now,
-          payload: {
-            ...message,
-            text: delegatedCompletionWakeDetail(
-              remainingDeliveryTaskIds,
-              input.projection.subagents,
-            ),
-            delegatedCompletion: {
-              parentRunId: parentRun.id,
-              generation: delivery.generation,
-              taskIds: remainingDeliveryTaskIds,
-            },
-            updatedAt: input.now,
-          },
+          payload: updatedMessage,
         });
+        const expectedTurnItemId = idAllocator.derive.userTurnItem({ messageId: message.id });
+        const { turnItems } = yield* projectionStore
+          .getThreadRecords(parentRun.threadId, ["turnItems"], {
+            turnItemRunIds: [deliveryRun.id],
+            turnItemTypes: ["user_message", "notification"],
+          })
+          .pipe(
+            Effect.orElseSucceed(() => ({
+              turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
+            })),
+          );
+        const existingTurnItem = turnItems.find(
+          (item) =>
+            item.id === expectedTurnItemId ||
+            (item.type === "user_message" && item.messageId === message.id),
+        );
+        if (existingTurnItem !== undefined) {
+          const updatedTurnItem: OrchestrationV2TurnItem =
+            existingTurnItem.type === "user_message"
+              ? {
+                  ...existingTurnItem,
+                  text: nextText,
+                  updatedAt: input.now,
+                }
+              : notificationTurnItem(
+                  {
+                    id: existingTurnItem.id,
+                    threadId: existingTurnItem.threadId,
+                    runId: existingTurnItem.runId,
+                    nodeId: existingTurnItem.nodeId,
+                    providerThreadId: existingTurnItem.providerThreadId ?? null,
+                    providerTurnId: existingTurnItem.providerTurnId ?? null,
+                    nativeItemRef: existingTurnItem.nativeItemRef ?? null,
+                    parentItemId: existingTurnItem.parentItemId ?? null,
+                    ordinal: existingTurnItem.ordinal,
+                    status: existingTurnItem.status,
+                    title: existingTurnItem.title,
+                    startedAt: existingTurnItem.startedAt,
+                    completedAt: existingTurnItem.completedAt,
+                    updatedAt: input.now,
+                    type: "user_message",
+                    messageId: message.id,
+                    inputIntent: "turn_start",
+                    text: nextText,
+                    attachments: message.attachments,
+                    createdBy: message.createdBy,
+                    creationSource: message.creationSource,
+                  },
+                  updatedMessage,
+                  yield* notificationTasks(
+                    parentRun.threadId,
+                    updatedMessage,
+                    input.projection.subagents,
+                  ),
+                );
+          yield* emitEvent({
+            type: "turn-item.updated",
+            threadId: parentRun.threadId,
+            runId: deliveryRun.id,
+            ...(deliveryRun.rootNodeId === null ? {} : { nodeId: deliveryRun.rootNodeId }),
+            providerInstanceId: deliveryRun.providerInstanceId,
+            occurredAt: input.now,
+            payload: updatedTurnItem,
+          });
+        }
       }
     }
   });
@@ -14240,13 +14304,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
             )).messages;
     const stopScope = yield* DelegatedStopScope;
-    const excludedRunIds = new Set<RunId>();
-    for (const run of runs) {
-      if (isRunExcludedByStopScope(run, stopScope)) excludedRunIds.add(run.id);
-    }
-    const bufferedMessageIds = new Set(
-      queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
-    );
     const postCutoffSubagentIds =
       stopScope?.stopCommittedAt === undefined
         ? new Set<NodeId>()
@@ -14259,6 +14316,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               )
               .map((task) => task.id),
           );
+    const preCutoffOnlyWakeMessageIds = new Set(
+      runs.flatMap((run) => {
+        const delivery = run.delegatedCompletion?.delivery;
+        return delivery != null &&
+          !delivery.taskIds.some((taskId) => postCutoffSubagentIds.has(taskId))
+          ? [delivery.messageId]
+          : [];
+      }),
+    );
+    const excludedRunIds = new Set<RunId>();
+    for (const run of runs) {
+      if (
+        isRunExcludedByStopScope(run, stopScope) &&
+        !preCutoffOnlyWakeMessageIds.has(run.userMessageId)
+      ) {
+        excludedRunIds.add(run.id);
+      }
+    }
+    const bufferedMessageIds = new Set(
+      queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
+    );
     const preservedWakeMessageIds = new Set(
       queuedMessages
         .filter((message) =>
@@ -15363,6 +15441,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               .filter((subagent) => isAfterStop(subagent.startedAt))
               .map((subagent) => subagent.id),
           );
+    const preCutoffOnlyWakeMessageIds = new Set(
+      projection.runs.flatMap((run) => {
+        const delivery = run.delegatedCompletion?.delivery;
+        return delivery != null &&
+          !delivery.taskIds.some((taskId) => postCutoffSubagentIds.has(taskId))
+          ? [delivery.messageId]
+          : [];
+      }),
+    );
     const preservedWakeMessageIds = new Set(
       projection.runs.flatMap((run) => {
         const delivery = run.delegatedCompletion?.delivery;
@@ -15376,7 +15463,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const eligibleRuns: Array<(typeof projection.runs)[number]> = [];
     for (const run of projection.runs) {
       if (
-        isRunExcludedByStopScope(run, stopScope) ||
+        (isRunExcludedByStopScope(run, stopScope) &&
+          !preCutoffOnlyWakeMessageIds.has(run.userMessageId)) ||
         (run.status !== "queued" && preservedWakeMessageIds.has(run.userMessageId))
       ) {
         excludedRunIds.add(run.id);
