@@ -76,6 +76,9 @@ const serveBox = Effect.gen(function* () {
   const live = yield* Queue.unbounded<OrchestrationV2StoredEvent, Cause.Done>();
   const closed = yield* Deferred.make<void>();
   const linkedOriginSession = yield* Ref.make<string | null>(null);
+  const linkedRuntimeMode = yield* Ref.make<"approval-required" | "full-access">(
+    "approval-required",
+  );
   const sentMessages = yield* Ref.make<ReadonlyArray<{ threadId: ThreadId; text: string }>>([]);
   const interruptedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
   const dispatchedCommands = yield* Ref.make<ReadonlyArray<unknown>>([]);
@@ -85,9 +88,11 @@ const serveBox = Effect.gen(function* () {
         if (threadId === boxThread) return boxShell;
         if (threadId === boxLinkedThread) {
           const originSessionId = yield* Ref.get(linkedOriginSession);
+          const runtimeMode = yield* Ref.get(linkedRuntimeMode);
           return {
             ...liveThreadShell(boxLinkedThread, { activeRunId: null }),
             title: "Started via link",
+            runtimeMode,
             ...(originSessionId === null
               ? {}
               : {
@@ -101,6 +106,21 @@ const serveBox = Effect.gen(function* () {
         }
         return null;
       }),
+    getThreadRecords: () =>
+      Effect.succeed({
+        runtimeRequests: [
+          {
+            id: RuntimeRequestId.make("approval:1"),
+            kind: "command",
+            status: "pending",
+          },
+          {
+            id: RuntimeRequestId.make("question:1"),
+            kind: "user_input",
+            status: "pending",
+          },
+        ],
+      } as never),
     ensureLegacyTranscript: () => Effect.void,
     getThreadSnapshotWindow: () =>
       Effect.succeed({ snapshotSequence: 7, projection: boxProjection } as never),
@@ -146,6 +166,7 @@ const serveBox = Effect.gen(function* () {
     live,
     closed,
     linkedOriginSession,
+    linkedRuntimeMode,
     sentMessages,
     interruptedThreads,
     dispatchedCommands,
@@ -490,6 +511,59 @@ it.effect(
         expect(yield* Ref.get(b.sentMessages)).toEqual([
           { threadId: boxLinkedThread, text: "Continue linked task" },
         ]);
+
+        // Supervised link can answer user-input questions, but must NOT self-approve permission prompts.
+        expect(
+          yield* controlReason(
+            a.relay.respond({
+              environmentId: box.environmentId,
+              threadId: boxLinkedThread,
+              requestId: RuntimeRequestId.make("approval:1"),
+              decision: "acceptAlways",
+            }),
+          ),
+        ).toEqual({ reason: "fenced", label: "Box" });
+        const answeredQuestion = yield* a.relay.respond({
+          environmentId: box.environmentId,
+          threadId: boxLinkedThread,
+          requestId: RuntimeRequestId.make("question:1"),
+          answers: { q1: "Yes" },
+        });
+        expect(answeredQuestion).toEqual({ sequence: 13 });
+
+        // Provider sign-out prompt (`/logout`) is refused on both hub and receiving peer HTTP route.
+        expect(
+          yield* controlReason(
+            a.relay.send({
+              environmentId: box.environmentId,
+              threadId: boxLinkedThread,
+              message: "/logout",
+            }),
+          ),
+        ).toEqual({ reason: "rejected", label: null });
+        const supervisedBearer = `Bearer ${(yield* a.links.resolve(box.environmentId)).token}`;
+        const directLogoutStatus = yield* http
+          .execute(
+            HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_SEND_ROUTE}`).pipe(
+              HttpClientRequest.setHeaders({ authorization: supervisedBearer }),
+              HttpClientRequest.bodyJsonUnsafe({ threadId: boxLinkedThread, message: "/logout" }),
+            ),
+          )
+          .pipe(Effect.map((response) => response.status));
+        expect(directLogoutStatus).toBe(403);
+
+        // If a local user raises the linked thread above the link's mode ceiling, control is refused.
+        yield* Ref.set(b.linkedRuntimeMode, "full-access");
+        expect(
+          yield* controlReason(
+            a.relay.send({
+              environmentId: box.environmentId,
+              threadId: boxLinkedThread,
+              message: "After mode elevation",
+            }),
+          ),
+        ).toEqual({ reason: "fenced", label: "Box" });
+        yield* Ref.set(b.linkedRuntimeMode, "approval-required");
 
         // Older peer without linkThreadControl fails fast without sending a request.
         yield* Ref.set(b.bearers, []);

@@ -31,13 +31,18 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
 import * as Sse from "effect/encoding/Sse";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+
+const textEncoder = new TextEncoder();
 
 /**
  * The linked environment sends a heartbeat every 20 seconds, so a stream this quiet has lost its
@@ -208,6 +213,32 @@ const controlFromStatus = (
       message: `The link to ${label} is below full access, so it can only control threads started through this link.`,
     });
   }
+  if (status === 403 && code === "approval_requires_full_access") {
+    return new PeerLinkThreadControlError({
+      reason: "fenced",
+      label,
+      message:
+        refusal?.message ??
+        `Answering permission approvals on ${label} over a link requires a full-access link.`,
+    });
+  }
+  if (status === 403 && code === "mode_limit_exceeded") {
+    return new PeerLinkThreadControlError({
+      reason: "fenced",
+      label,
+      message:
+        refusal?.message ??
+        `This thread's mode on ${label} exceeds the link's allowed mode ceiling.`,
+    });
+  }
+  if (status === 403 && code === "provider_sign_out_not_allowed") {
+    return new PeerLinkThreadControlError({
+      reason: "rejected",
+      label,
+      message:
+        refusal?.message ?? `Provider sign-out commands cannot be sent to ${label} over a link.`,
+    });
+  }
   if (status === 401 || status === 403) {
     return new PeerLinkThreadControlError({
       reason: "rejected",
@@ -239,6 +270,21 @@ const controlFromStatus = (
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const httpClient = yield* HttpClient.HttpClient;
+  const digest = yield* Effect.serviceOption(Digest.Digest);
+
+  const namespaceClientRequestId = Effect.fn("PeerThreadRelay.namespaceClientRequestId")(function* (
+    input: Pick<PeerLinkThreadSendInput, "environmentId" | "threadId" | "clientRequestId">,
+  ) {
+    if (input.clientRequestId === undefined) return undefined;
+    const raw = `peer-link-relay:${input.environmentId}:${input.threadId}:${input.clientRequestId}`;
+    if (Option.isNone(digest)) return input.clientRequestId.slice(0, 64);
+    const hashed = yield* digest.value
+      .digest(Digest.sha256, textEncoder.encode(raw))
+      .pipe(Effect.option);
+    return Option.isSome(hashed)
+      ? Hex.encode(hashed.value).slice(0, 32)
+      : input.clientRequestId.slice(0, 64);
+  });
 
   /**
    * Asks the linked environment for `route` of the thread. The response stays open until the
@@ -475,8 +521,16 @@ const make = Effect.gen(function* () {
     item: Effect.fn("PeerThreadRelay.item")((input) =>
       readJson(open(input, PEER_LINK_THREAD_ITEM_ROUTE, { item: input.itemId }), decodeItem),
     ),
-    send: Effect.fn("PeerThreadRelay.send")((input) =>
-      postControl(
+    send: Effect.fn("PeerThreadRelay.send")(function* (input) {
+      if (isProviderSignOutPrompt({ text: input.message, attachments: [] })) {
+        return yield* new PeerLinkThreadControlError({
+          reason: "rejected",
+          label: null,
+          message: "Provider sign-out commands cannot be sent over a peer link.",
+        });
+      }
+      const namespacedRequestId = yield* namespaceClientRequestId(input);
+      return yield* postControl(
         input,
         PEER_LINK_THREAD_SEND_ROUTE,
         {
@@ -484,13 +538,11 @@ const make = Effect.gen(function* () {
           message: input.message,
           ...(input.mode === undefined ? {} : { mode: input.mode }),
           ...(input.freshContext === undefined ? {} : { freshContext: input.freshContext }),
-          ...(input.clientRequestId === undefined
-            ? {}
-            : { clientRequestId: input.clientRequestId }),
+          ...(namespacedRequestId === undefined ? {} : { clientRequestId: namespacedRequestId }),
         },
         decodeSendResult,
-      ),
-    ),
+      );
+    }),
     interrupt: Effect.fn("PeerThreadRelay.interrupt")((input) =>
       postControl(
         input,

@@ -243,6 +243,12 @@ const decodeSecretRequestAnswer = Schema.decodeUnknownSync(SecretRequestAnswerIn
  * ThreadMessageIntake.dispatchCommand decides that case.
  */
 const sendsProviderSignOutPrompt = (method: string, payload: unknown): boolean => {
+  if (method === WS_METHODS.peerLinksThreadSend) {
+    const message = (payload as { readonly message?: unknown } | null)?.message;
+    return (
+      typeof message === "string" && isProviderSignOutPrompt({ text: message, attachments: [] })
+    );
+  }
   if (method === ORCHESTRATION_V2_WS_METHODS.launchThread) {
     const message = (payload as OrchestrationV2ThreadLaunchInput).initialMessage;
     return message !== undefined && isProviderSignOutPrompt(message);

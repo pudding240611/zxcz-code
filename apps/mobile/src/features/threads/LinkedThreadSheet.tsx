@@ -12,6 +12,13 @@ import {
   type LinkedThreadTarget,
 } from "@t3tools/client-runtime/linked-thread";
 import {
+  buildPendingUserInputAnswers,
+  isPendingUserInputOptionSelected,
+  setPendingUserInputCustomAnswer,
+  togglePendingUserInputOptionSelection,
+  type PendingUserInputDraftAnswer,
+} from "@t3tools/client-runtime/state/pending-user-input";
+import {
   derivePendingThreadRequests,
   type ThreadPendingApproval,
   type ThreadPendingUserInput,
@@ -265,37 +272,69 @@ function MobilePendingQuestionCard(props: {
 }) {
   const { pending, busy, onSubmit } = props;
   const gt = useGT();
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const allAnswered = pending.questions.every((question) => (answers[question.id] ?? "").trim());
+  const [drafts, setDrafts] = useState<Record<string, PendingUserInputDraftAnswer>>(() =>
+    Object.fromEntries(
+      pending.questions.flatMap((question) =>
+        question.initialAnswer === undefined
+          ? []
+          : [[question.id, { customAnswer: question.initialAnswer }]],
+      ),
+    ),
+  );
+  const builtAnswers = buildPendingUserInputAnswers(pending.questions, drafts);
   return (
     <View className="gap-2 rounded-2xl border border-border bg-subtle px-3.5 py-3">
       <Text className="font-t3-medium text-sm text-foreground">{gt("Input needed")}</Text>
       {pending.questions.map((question) => {
-        const value = answers[question.id] ?? "";
+        const draft = drafts[question.id];
         return (
           <View key={question.id} className="gap-1.5">
             <Text className="text-xs text-foreground">{question.question}</Text>
             {question.options && question.options.length > 0 ? (
               <View className="flex-row flex-wrap gap-1.5">
-                {question.options.map((option) => (
-                  <Button
-                    key={option.label}
-                    size="compact"
-                    tone={value === option.label ? "primary" : "secondary"}
-                    label={option.label}
-                    disabled={busy}
-                    onPress={() => setAnswers((prev) => ({ ...prev, [question.id]: option.label }))}
-                  />
-                ))}
+                {question.options.map((option) => {
+                  const optionValue = option.value ?? option.label;
+                  const selected = isPendingUserInputOptionSelected(question, draft, optionValue);
+                  return (
+                    <Button
+                      key={optionValue}
+                      size="compact"
+                      tone={selected ? "primary" : "secondary"}
+                      label={option.label}
+                      disabled={busy}
+                      onPress={() =>
+                        setDrafts((prev) => ({
+                          ...prev,
+                          [question.id]: togglePendingUserInputOptionSelection(
+                            question,
+                            prev[question.id],
+                            optionValue,
+                          ),
+                        }))
+                      }
+                    />
+                  );
+                })}
               </View>
             ) : null}
-            <TextInput
-              editable={!busy}
-              placeholder={gt("Type an answer…")}
-              value={value}
-              onChangeText={(next) => setAnswers((prev) => ({ ...prev, [question.id]: next }))}
-              className="rounded-xl border border-border bg-screen px-3 py-2 text-sm text-foreground"
-            />
+            {question.allowCustomAnswer !== false ? (
+              <TextInput
+                editable={!busy}
+                placeholder={gt("Type an answer…")}
+                value={draft?.customAnswer ?? ""}
+                onChangeText={(next) =>
+                  setDrafts((prev) => ({
+                    ...prev,
+                    [question.id]: setPendingUserInputCustomAnswer(
+                      question,
+                      prev[question.id],
+                      next,
+                    ),
+                  }))
+                }
+                className="rounded-xl border border-border bg-screen px-3 py-2 text-sm text-foreground"
+              />
+            ) : null}
           </View>
         );
       })}
@@ -304,13 +343,9 @@ function MobilePendingQuestionCard(props: {
           size="compact"
           tone="primary"
           label={gt("Send answers")}
-          disabled={busy || !allAnswered}
+          disabled={busy || builtAnswers === null}
           onPress={() => {
-            const payload: Record<string, string> = {};
-            for (const question of pending.questions) {
-              payload[question.id] = (answers[question.id] ?? "").trim();
-            }
-            onSubmit(payload);
+            if (builtAnswers !== null) onSubmit(builtAnswers);
           }}
         />
       </View>

@@ -4,6 +4,13 @@ import {
   type LinkedThreadControlFailure,
 } from "@t3tools/client-runtime/linked-thread";
 import {
+  buildPendingUserInputAnswers,
+  isPendingUserInputOptionSelected,
+  setPendingUserInputCustomAnswer,
+  togglePendingUserInputOptionSelection,
+  type PendingUserInputDraftAnswer,
+} from "@t3tools/client-runtime/state/pending-user-input";
+import {
   derivePendingThreadRequests,
   type ThreadPendingApproval,
   type ThreadPendingUserInput,
@@ -95,58 +102,86 @@ function LinkedPendingQuestionCard(props: {
 }) {
   const { pending, busy, onSubmit } = props;
   const gt = useGT();
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const allAnswered = pending.questions.every((question) => (answers[question.id] ?? "").trim());
+  const [drafts, setDrafts] = useState<Record<string, PendingUserInputDraftAnswer>>(() =>
+    Object.fromEntries(
+      pending.questions.flatMap((question) =>
+        question.initialAnswer === undefined
+          ? []
+          : [[question.id, { customAnswer: question.initialAnswer }]],
+      ),
+    ),
+  );
+  const builtAnswers = buildPendingUserInputAnswers(pending.questions, drafts);
   return (
     <Alert variant="info">
       <AlertTitle>{gt("Input needed")}</AlertTitle>
       <AlertDescription>
         <div className="flex flex-col gap-2.5">
           {pending.questions.map((question) => {
-            const value = answers[question.id] ?? "";
+            const draft = drafts[question.id];
             return (
               <div key={question.id} className="flex flex-col gap-1.5">
                 <p className="font-medium text-foreground">{question.question}</p>
                 {question.options && question.options.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5">
-                    {question.options.map((option) => (
-                      <Button
-                        key={option.label}
-                        size="xs"
-                        variant={value === option.label ? "default" : "outline"}
-                        disabled={busy}
-                        onClick={() =>
-                          setAnswers((prev) => ({ ...prev, [question.id]: option.label }))
-                        }
-                      >
-                        {option.label}
-                      </Button>
-                    ))}
+                    {question.options.map((option) => {
+                      const optionValue = option.value ?? option.label;
+                      const selected = isPendingUserInputOptionSelected(
+                        question,
+                        draft,
+                        optionValue,
+                      );
+                      return (
+                        <Button
+                          key={optionValue}
+                          size="xs"
+                          variant={selected ? "default" : "outline"}
+                          disabled={busy}
+                          onClick={() =>
+                            setDrafts((prev) => ({
+                              ...prev,
+                              [question.id]: togglePendingUserInputOptionSelection(
+                                question,
+                                prev[question.id],
+                                optionValue,
+                              ),
+                            }))
+                          }
+                        >
+                          {option.label}
+                        </Button>
+                      );
+                    })}
                   </div>
                 ) : null}
-                <Textarea
-                  rows={1}
-                  size="sm"
-                  disabled={busy}
-                  placeholder={gt("Type an answer…")}
-                  value={value}
-                  onChange={(event) =>
-                    setAnswers((prev) => ({ ...prev, [question.id]: event.target.value }))
-                  }
-                />
+                {question.allowCustomAnswer !== false ? (
+                  <Textarea
+                    rows={1}
+                    size="sm"
+                    disabled={busy}
+                    placeholder={gt("Type an answer…")}
+                    value={draft?.customAnswer ?? ""}
+                    onChange={(event) =>
+                      setDrafts((prev) => ({
+                        ...prev,
+                        [question.id]: setPendingUserInputCustomAnswer(
+                          question,
+                          prev[question.id],
+                          event.target.value,
+                        ),
+                      }))
+                    }
+                  />
+                ) : null}
               </div>
             );
           })}
           <div className="flex justify-end">
             <Button
               size="xs"
-              disabled={busy || !allAnswered}
+              disabled={busy || builtAnswers === null}
               onClick={() => {
-                const payload: Record<string, string> = {};
-                for (const question of pending.questions) {
-                  payload[question.id] = (answers[question.id] ?? "").trim();
-                }
-                onSubmit(payload);
+                if (builtAnswers !== null) onSubmit(builtAnswers);
               }}
             >
               {gt("Send answers")}

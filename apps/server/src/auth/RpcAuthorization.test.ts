@@ -1202,6 +1202,47 @@ it.effect("requires provider management to send /logout through chat", () =>
   }).pipe(Effect.scoped),
 );
 
+it.effect("requires provider management to send /logout to a linked thread", () =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          typeof WS_METHODS.peerLinksThreadSend
+        > => tag !== WS_METHODS.peerLinksThreadSend,
+      ),
+    );
+    const handled: string[] = [];
+    const handler = group.toLayerHandler(WS_METHODS.peerLinksThreadSend, ({ message }) =>
+      Effect.sync(() => {
+        handled.push(message);
+        return {
+          runId: RunId.make("run:1"),
+          messageId: MessageId.make("msg:1"),
+          delivery: "started" as const,
+        };
+      }),
+    );
+    const operator = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationOperateScope]))),
+    );
+    const send = (message: string) => ({
+      environmentId: EnvironmentId.make("environment-box"),
+      threadId: ThreadId.make("thread:box"),
+      message,
+    });
+    yield* operator[WS_METHODS.peerLinksThreadSend](send("hello"));
+    expect(
+      yield* operator[WS_METHODS.peerLinksThreadSend](send(" /LOGOUT ")).pipe(Effect.flip),
+    ).toMatchObject({
+      requiredPermission: AuthProvidersManageScope,
+    });
+    expect(handled).toEqual(["hello"]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("permits ingest-only proposal receipts and guards shell-backed destinations", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("example-project");
