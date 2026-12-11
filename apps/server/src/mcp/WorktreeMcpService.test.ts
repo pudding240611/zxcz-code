@@ -59,6 +59,8 @@ const makeScope = (
 });
 
 interface ThreadFixture {
+  readonly linkOrigin?: OrchestrationV2ThreadProjection["thread"]["linkOrigin"];
+  readonly runtimeMode?: OrchestrationV2ThreadProjection["thread"]["runtimeMode"];
   readonly branch?: string | null;
   readonly worktreePath?: string | null;
   readonly archivedAt?: string | null;
@@ -598,6 +600,83 @@ describe("t3_worktree_handoff", () => {
       });
     });
   });
+
+  it.effect("skips the setup script when the handoff lacks project command permission", () => {
+    const harness = makeHarness({
+      thread: {
+        linkOrigin: {
+          sessionId: "mcp-session:linked",
+          label: "Linked laptop",
+          access: "auto-accept-edits",
+        },
+      },
+    });
+    return Effect.gen(function* () {
+      const result = yield* runHandoff(harness, { branch: "feature/linked" });
+      expect(result.setupScript).toEqual({ status: "skipped" });
+      expect(harness.runForThread).not.toHaveBeenCalled();
+    });
+  });
+
+  it.effect(
+    "disables Git repository hooks below full access and never widens an enclosing none policy",
+    () =>
+      Effect.gen(function* () {
+        const seenPolicies: Array<GitVcsDriver.RepositoryHooksPolicy["_tag"]> = [];
+        const recordHookPolicy = Effect.flatMap(GitVcsDriver.RepositoryHooks, (policy) =>
+          Effect.sync(() => {
+            seenPolicies.push(policy._tag);
+          }),
+        );
+
+        const belowFullHarness = makeHarness({
+          thread: { runtimeMode: "auto" },
+          git: {
+            fetchWorktreeBaseCommit: () =>
+              recordHookPolicy.pipe(
+                Effect.as({
+                  commitSha: "abc123",
+                  remoteRefName: "origin/main",
+                }),
+              ),
+            createWorktree: (input) =>
+              recordHookPolicy.pipe(
+                Effect.as({
+                  worktree: {
+                    path: `/worktrees/project/${input.newRefName ?? "detached"}`,
+                    refName: input.newRefName ?? "detached",
+                  },
+                }),
+              ),
+          },
+        });
+        yield* runHandoff(belowFullHarness, {
+          branch: "feature/no-hooks",
+          startFromOrigin: true,
+        });
+        expect(seenPolicies).toEqual(["none", "none"]);
+
+        seenPolicies.length = 0;
+        const fullAccessHarness = makeHarness({
+          thread: { runtimeMode: "full-access" },
+          git: {
+            createWorktree: (input) =>
+              recordHookPolicy.pipe(
+                Effect.as({
+                  worktree: {
+                    path: `/worktrees/project/${input.newRefName ?? "detached"}`,
+                    refName: input.newRefName ?? "detached",
+                  },
+                }),
+              ),
+          },
+        });
+        yield* runHandoff(fullAccessHarness, { branch: "feature/enclosing-none" }).pipe(
+          Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
+        );
+        expect(seenPolicies).toEqual(["none"]);
+      }),
+  );
 
   it.effect("runs the setup script even when interrupted during the binding dispatch", () =>
     Effect.gen(function* () {
