@@ -81,8 +81,11 @@ const nonWindowsLaunchWaiters = new Set<() => void>();
 const windowsLaunchGate = Semaphore.makeUnsafe(1);
 let freshCheckBusy = false;
 const freshCheckWaiters = new Set<() => void>();
-const acquireFreshCheck = (): Effect.Effect<() => void> =>
-  Effect.callback<() => void>((resume) => {
+const acquireFreshCheck = (): Effect.Effect<{
+  readonly releaseCheckGate: () => void;
+  readonly waited: boolean;
+}> =>
+  Effect.callback<{ readonly releaseCheckGate: () => void; readonly waited: boolean }>((resume) => {
     let released = false;
     const releaseOnce = () => {
       if (released) return;
@@ -96,22 +99,26 @@ const acquireFreshCheck = (): Effect.Effect<() => void> =>
     };
     if (!freshCheckBusy) {
       freshCheckBusy = true;
-      resume(Effect.succeed(releaseOnce));
+      resume(Effect.succeed({ releaseCheckGate: releaseOnce, waited: false }));
       return;
     }
     const wake = () => {
       freshCheckWaiters.delete(wake);
       freshCheckBusy = true;
-      resume(Effect.succeed(releaseOnce));
+      resume(Effect.succeed({ releaseCheckGate: releaseOnce, waited: true }));
     };
     freshCheckWaiters.add(wake);
     return Effect.sync(() => {
       freshCheckWaiters.delete(wake);
     });
   });
-const InsideFreshLaunch = Context.Reference<boolean>("t3/process/SpawnWorker/InsideFreshLaunch", {
+const InsideWindowsGate = Context.Reference<boolean>("t3/process/SpawnWorker/InsideWindowsGate", {
   defaultValue: () => false,
 });
+const InsideFreshSubmission = Context.Reference<boolean>(
+  "t3/process/SpawnWorker/InsideFreshSubmission",
+  { defaultValue: () => false },
+);
 
 class FreshLaunchStaleError extends Schema.TaggedError<FreshLaunchStaleError>()(
   "FreshLaunchStaleError",
@@ -208,18 +215,22 @@ export const withFreshLaunch = <A, E1, B, E2, R1, R2>(
   const waiters = platform === "win32" ? windowsLaunchWaiters : nonWindowsLaunchWaiters;
   const runLoop = Effect.gen(function* () {
     while (true) {
+      yield* waitUntilLaunchReady(ready, waiters);
+      // Evaluate without holding `freshCheck` so helper Git reads cannot block other fresh launches.
+      const value = yield* evaluate.pipe(Effect.provideService(InsideFreshSubmission, false));
+      if (!ready()) continue;
       const attempt = yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const releaseCheckGate = yield* restore(acquireFreshCheck());
+          const { releaseCheckGate, waited } = yield* restore(acquireFreshCheck());
           return yield* Effect.gen(function* () {
-            yield* restore(waitUntilLaunchReady(ready, waiters));
-            const value = yield* restore(evaluate);
-            if (!ready()) {
+            if (waited || !ready()) {
               return { retry: true as const };
             }
             const check = { platform, releaseCheckGate, stale: false };
             activeFreshLaunchCheck = check;
-            const exit = yield* Effect.exit(restore(launch(value))).pipe(
+            const exit = yield* Effect.exit(
+              restore(launch(value).pipe(Effect.provideService(InsideFreshSubmission, true))),
+            ).pipe(
               Effect.ensuring(
                 Effect.sync(() => {
                   if (activeFreshLaunchCheck === check) activeFreshLaunchCheck = undefined;
@@ -234,8 +245,10 @@ export const withFreshLaunch = <A, E1, B, E2, R1, R2>(
       );
       if (!attempt.retry) return attempt.value;
     }
-  }).pipe(Effect.provideService(InsideFreshLaunch, true));
-  return platform === "win32" ? windowsLaunchGate.withPermits(1)(runLoop) : runLoop;
+  });
+  return platform === "win32"
+    ? windowsLaunchGate.withPermits(1)(runLoop.pipe(Effect.provideService(InsideWindowsGate, true)))
+    : runLoop;
 };
 
 // Inline source runs from bundles, asar archives and single-executable builds without module files.
@@ -791,10 +804,14 @@ export const layer = Layer.unwrap(
             message: "Spawn worker launch slot became busy before process submission.",
           });
         }
-        // Clear and release before worker submission so this launch neither marks itself stale
-        // nor holds the non-Windows check gate while the worker waits in chdir/exec.
+        // Clear before worker submission so this launch does not mark itself stale, and release
+        // the check gate AFTER `pool.spawn` has already claimed its worker slot.
         activeFreshLaunchCheck = undefined;
-        check.releaseCheckGate();
+        try {
+          return pool.spawn(command, args, options);
+        } finally {
+          check.releaseCheckGate();
+        }
       }
       return pool.spawn(command, args, options);
     };
@@ -813,10 +830,10 @@ export const layer = Layer.unwrap(
         );
         return ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
-            if (yield* InsideFreshLaunch) {
+            if (yield* InsideFreshSubmission) {
               return yield* freshSpawner.spawn(command);
             }
-            if (platform !== "win32") {
+            if (platform !== "win32" || (yield* InsideWindowsGate)) {
               // Non-Windows workers run independently so one stalled launch never blocks the pool.
               return yield* normalSpawner.spawn(command);
             }

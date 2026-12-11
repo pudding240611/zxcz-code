@@ -321,21 +321,44 @@ describe("SpawnWorker", () => {
       );
       const output = yield* Effect.gen(function* () {
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        // A stalled policy evaluation (such as reading Git hook config on a slow mount)
+        // must not block another `withFreshLaunch` call on Linux.
+        const stalledEvalReached = yield* Deferred.make<void>();
+        const releaseStalledEval = yield* Deferred.make<void>();
+        const stalledFreshFiber = yield* SpawnWorker.withFreshLaunch(
+          "linux",
+          Deferred.succeed(stalledEvalReached, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseStalledEval)),
+            Effect.as("slow-fresh"),
+          ),
+          (label) =>
+            spawner
+              .spawn(node("process.stdout.write(process.argv[1])", [label], { cwd: process.cwd() }))
+              .pipe(Effect.flatMap((child) => text(child.stdout))),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(stalledEvalReached);
+
         const stalledFiber = yield* spawner
           .spawn(node("process.stdout.write('slow')", [], { cwd: stalledDir }))
           .pipe(Effect.forkChild);
         yield* Deferred.await(stalledReached);
-        const fast = yield* spawner.spawn(
-          node("process.stdout.write('fast')", [], { cwd: process.cwd() }),
+        const fastFresh = yield* SpawnWorker.withFreshLaunch(
+          "linux",
+          Effect.succeed("fast-fresh"),
+          (label) =>
+            spawner
+              .spawn(node("process.stdout.write(process.argv[1])", [label], { cwd: process.cwd() }))
+              .pipe(Effect.flatMap((child) => text(child.stdout))),
         );
-        const fastOut = yield* text(fast.stdout);
         yield* Deferred.succeed(releaseStalled, undefined);
+        yield* Deferred.succeed(releaseStalledEval, undefined);
         const slow = yield* Fiber.join(stalledFiber);
         const slowOut = yield* text(slow.stdout);
-        return `${fastOut}:${slowOut}`;
+        const slowFresh = yield* Fiber.join(stalledFreshFiber);
+        return `${fastFresh}:${slowOut}:${slowFresh}`;
       }).pipe(Effect.scoped, Effect.provide(linuxLayer));
 
-      expect(output).toBe("fast:slow");
+      expect(output).toBe("fast-fresh:slow:slow-fresh");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
