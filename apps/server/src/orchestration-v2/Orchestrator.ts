@@ -4100,14 +4100,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         )
         .map((task) => task.id),
     );
+    const disposedTaskIds = new Set(
+      tasks
+        .filter((task) => !keptTaskIds.has(task.id) && isTaskUnsettled(task))
+        .map((task) => task.id),
+    );
+    const delivery = cohort?.delivery ?? null;
+    const deliveryRun = completionDeliveryRun(input.projection, delivery);
+    const remainingDeliveryTaskIds =
+      delivery === null ? [] : delivery.taskIds.filter((taskId) => !disposedTaskIds.has(taskId));
+    const prunedDelivery =
+      wakeTaskIds === undefined &&
+      delivery !== null &&
+      remainingDeliveryTaskIds.length !== delivery.taskIds.length;
+    const cancelQueuedWake =
+      input.cancelQueuedDelivery !== false &&
+      deliveryRun?.status === "queued" &&
+      (keptTaskIds.size === 0 || (prunedDelivery && remainingDeliveryTaskIds.length === 0));
+    const clearDelivery =
+      keptTaskIds.size === 0 ||
+      (prunedDelivery &&
+        remainingDeliveryTaskIds.length === 0 &&
+        (deliveryRun === undefined || cancelQueuedWake));
     const nextCohort =
-      keptTaskIds.size > 0
-        ? cohort
-        : ({
+      keptTaskIds.size === 0
+        ? ({
             disposition: cohort?.disposition === "disposed" ? "disposed" : input.disposition,
             nextGeneration: cohort?.nextGeneration ?? 1,
             delivery: null,
-          } as const);
+          } as const)
+        : cohort === undefined
+          ? undefined
+          : clearDelivery
+            ? ({
+                ...cohort,
+                delivery: null,
+              } as const)
+            : prunedDelivery
+              ? ({
+                  ...cohort,
+                  delivery: {
+                    ...delivery,
+                    taskIds: remainingDeliveryTaskIds,
+                  },
+                } as const)
+              : cohort;
     if (nextCohort !== undefined) {
       yield* emitEvent({
         type: "run.updated",
@@ -4144,13 +4181,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       });
     }
-    const deliveryRun = completionDeliveryRun(input.projection, cohort?.delivery ?? null);
-    if (
-      keptTaskIds.size === 0 &&
-      input.cancelQueuedDelivery !== false &&
-      deliveryRun?.status === "queued" &&
-      !isRunExcludedByStopScope(deliveryRun, stopScope)
-    ) {
+    if (cancelQueuedWake) {
       yield* emitQueuedRunCancellation({
         command: input.command,
         events: input.events,
@@ -4158,6 +4189,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         run: deliveryRun,
         now: input.now,
       });
+    } else if (
+      prunedDelivery &&
+      deliveryRun?.status === "queued" &&
+      remainingDeliveryTaskIds.length > 0
+    ) {
+      const message = completionDeliveryMessage(input.projection, delivery);
+      if (message !== undefined) {
+        yield* emitEvent({
+          type: "message.updated",
+          threadId: parentRun.threadId,
+          runId: deliveryRun.id,
+          ...(deliveryRun.rootNodeId === null ? {} : { nodeId: deliveryRun.rootNodeId }),
+          providerInstanceId: deliveryRun.providerInstanceId,
+          occurredAt: input.now,
+          payload: {
+            ...message,
+            text: delegatedCompletionWakeDetail(
+              remainingDeliveryTaskIds,
+              input.projection.subagents,
+            ),
+            delegatedCompletion: {
+              parentRunId: parentRun.id,
+              generation: delivery.generation,
+              taskIds: remainingDeliveryTaskIds,
+            },
+            updatedAt: input.now,
+          },
+        });
+      }
     }
   });
 
@@ -14183,6 +14243,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const bufferedMessageIds = new Set(
       queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
     );
+    const postCutoffSubagentIds =
+      stopScope?.stopCommittedAt === undefined
+        ? new Set<NodeId>()
+        : new Set(
+            subagents
+              .filter(
+                (task) =>
+                  task.startedAt !== null &&
+                  DateTime.isGreaterThan(task.startedAt, stopScope.stopCommittedAt!),
+              )
+              .map((task) => task.id),
+          );
+    const preservedWakeMessageIds = new Set(
+      queuedMessages
+        .filter((message) =>
+          message.delegatedCompletion?.taskIds.some((taskId) => postCutoffSubagentIds.has(taskId)),
+        )
+        .map((message) => message.id),
+    );
     for (const run of runs) {
       if (excludedRunIds.has(run.id)) continue;
       // A resumed queue can have a lower ordinal than a pending continuation source.
@@ -14207,7 +14286,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         continue;
       }
-      if (run.queueHeld === true) continue;
+      if (run.queueHeld === true || preservedWakeMessageIds.has(run.userMessageId)) continue;
       yield* emitEvent({
         type: "run.updated",
         threadId: thread.id,

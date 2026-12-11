@@ -12,6 +12,7 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  type RunId,
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
@@ -2882,5 +2883,245 @@ it.effect(
         }).map((task) => task.id),
         [childTask.id],
       );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a delayed scoped Stop cancels a pre-cutoff queued wake when a post-cutoff sibling stays open, and strips disposed tasks without holding a mixed wake",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const delegateOnRun = (
+        parentThreadId: ThreadId,
+        parentRun: { readonly id: RunId; readonly rootNodeId: NodeId | null },
+        task: string,
+      ) =>
+        Effect.gen(function* () {
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make(`delegate:${task}`),
+            parentThreadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const projection = yield* orchestrator.getThreadProjection(parentThreadId);
+          return projection.subagents.find((candidate) => candidate.prompt === task)!
+            .childThreadId!;
+        });
+      const completeChild = (childThreadId: ThreadId, tag: string, answer: string) =>
+        Effect.gen(function* () {
+          const at = yield* DateTime.now;
+          const run = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+          yield* projections.apply({
+            id: EventId.make(`event:${tag}:answer`),
+            type: "message.updated",
+            threadId: childThreadId,
+            runId: run.id,
+            occurredAt: at,
+            payload: {
+              id: MessageId.make(`message:${tag}:answer`),
+              threadId: childThreadId,
+              runId: run.id,
+              nodeId: null,
+              role: "assistant",
+              text: answer,
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "server",
+              createdAt: at,
+              updatedAt: at,
+            },
+          });
+          yield* projections.apply({
+            id: EventId.make(`event:${tag}:done`),
+            type: "run.updated",
+            threadId: childThreadId,
+            runId: run.id,
+            occurredAt: at,
+            payload: { ...run, status: "completed", startedAt: at, completedAt: at },
+          });
+        });
+
+      const dispatchReservedWake = (
+        threadId: ThreadId,
+        parentRunId: RunId,
+        delivery: {
+          readonly generation: number;
+          readonly messageId: MessageId;
+          readonly taskIds: ReadonlyArray<NodeId>;
+        },
+        commandTag: string,
+      ) =>
+        Effect.gen(function* () {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`wake:${commandTag}`),
+            threadId,
+            messageId: delivery.messageId,
+            text: `Wake for ${commandTag}`,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            delegatedCompletion: {
+              parentRunId,
+              generation: delivery.generation,
+              taskIds: delivery.taskIds,
+            },
+          });
+          return (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.userMessageId === delivery.messageId,
+          )!;
+        });
+
+      // Part 1: pre-cutoff queued wake carries olderTask while post-cutoff newerTask is still running.
+      const grandparentId = ThreadId.make("thread:stop-cohort-wake-grandparent");
+      yield* createWatchingThread(grandparentId, 98);
+      yield* send(grandparentId, "grandparent", "start_immediately");
+      const childId = yield* delegate(grandparentId, "child with mixed cohort wake");
+      const childRun = (yield* orchestrator.getThreadProjection(childId)).runs[0]!;
+      const olderGrandchildId = yield* delegateOnRun(childId, childRun, "older grandchild");
+
+      // Complete olderGrandchildId so Orchestrator reserves and queues a pre-cutoff wake on childId.
+      yield* completeChild(olderGrandchildId, "stop-cohort-wake:older", "OLDER_RESULT");
+      yield* orchestrator.recoverDelegatedTasks;
+      const childAfterOlder = yield* orchestrator.getThreadProjection(childId);
+      const olderTask = childAfterOlder.subagents[0]!;
+      const preCutoffDelivery = childAfterOlder.runs.find((run) => run.id === childRun.id)!
+        .delegatedCompletion?.delivery;
+      assert.isNotNull(preCutoffDelivery);
+      const preCutoffWakeRun = yield* dispatchReservedWake(
+        childId,
+        childRun.id,
+        preCutoffDelivery!,
+        "pre-cutoff-older",
+      );
+      assert.equal(preCutoffWakeRun.status, "queued");
+
+      // Commit grandparent Stop before newerGrandchild starts.
+      const stopCommandId = CommandId.make("stop-cohort-wake:grandparent-stop");
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: stopCommandId,
+        threadId: grandparentId,
+      });
+
+      // Advance clock past stopCommittedAt and spawn a post-cutoff sibling in the same cohort.
+      yield* TestClock.adjust("1 second");
+      const newerGrandchildId = yield* delegateOnRun(childId, childRun, "newer grandchild");
+      const newerTask = (yield* orchestrator.getThreadProjection(childId)).subagents.find(
+        (task) => task.childThreadId === newerGrandchildId,
+      )!;
+
+      // Run the delayed Stop walk.
+      yield* threads.stopDelegatedTasks({
+        threadId: grandparentId,
+        commandId: stopCommandId,
+        settleOutbox: true,
+      });
+
+      const childAfterStop = yield* orchestrator.getThreadProjection(childId);
+      const wakeAfterStop = childAfterStop.runs.find((run) => run.id === preCutoffWakeRun.id)!;
+      const childRunAfterStop = childAfterStop.runs.find((run) => run.id === childRun.id)!;
+      const olderAfterStop = childAfterStop.subagents.find((task) => task.id === olderTask.id)!;
+      const newerAfterStop = childAfterStop.subagents.find((task) => task.id === newerTask.id)!;
+
+      // The pre-cutoff task is disposed and its queued wake is cancelled; the cohort stays open
+      // with delivery cleared so newerTask schedules a fresh unheld wake when it completes.
+      assert.equal(olderAfterStop.completionDelivery?.state, "disposed");
+      assert.equal(wakeAfterStop.status, "cancelled");
+      assert.equal(childRunAfterStop.delegatedCompletion?.disposition, "open");
+      assert.isNull(childRunAfterStop.delegatedCompletion?.delivery);
+      assert.notEqual(newerAfterStop.completionDelivery?.state, "disposed");
+
+      // Completing newerGrandchildId now reserves a fresh wake carrying only newerTask.
+      yield* completeChild(newerGrandchildId, "stop-cohort-wake:newer", "NEWER_RESULT");
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const childAfterNewer = yield* orchestrator.getThreadProjection(childId);
+      const newerDelivery = childAfterNewer.runs.find((run) => run.id === childRun.id)!
+        .delegatedCompletion?.delivery;
+      assert.isNotNull(newerDelivery);
+      assert.notEqual(newerDelivery!.messageId, preCutoffDelivery!.messageId);
+      assert.deepEqual(newerDelivery!.taskIds, [newerTask.id]);
+      const freshWakeRun = yield* dispatchReservedWake(
+        childId,
+        childRun.id,
+        newerDelivery!,
+        "post-cutoff-newer",
+      );
+      assert.notEqual(freshWakeRun.id, preCutoffWakeRun.id);
+      assert.notEqual(freshWakeRun.status, "cancelled");
+      assert.isFalse(freshWakeRun.queueHeld === true);
+
+      // Part 2: if a post-cutoff sibling already coalesced into a pre-cutoff queued wake before
+      // the delayed Stop ran, Stop strips the disposed pre-cutoff task and leaves the wake unheld.
+      const mixedGrandparentId = ThreadId.make("thread:stop-mixed-wake-grandparent");
+      yield* createWatchingThread(mixedGrandparentId, 99);
+      yield* send(mixedGrandparentId, "mixed grandparent", "start_immediately");
+      const mixedChildId = yield* delegate(mixedGrandparentId, "mixed child");
+      const mixedChildRun = (yield* orchestrator.getThreadProjection(mixedChildId)).runs[0]!;
+      const mixedOlderId = yield* delegateOnRun(mixedChildId, mixedChildRun, "mixed older");
+      yield* completeChild(mixedOlderId, "stop-mixed-wake:older", "MIXED_OLDER");
+      yield* orchestrator.recoverDelegatedTasks;
+      const mixedAfterOlder = yield* orchestrator.getThreadProjection(mixedChildId);
+      const mixedDelivery = mixedAfterOlder.runs.find((run) => run.id === mixedChildRun.id)!
+        .delegatedCompletion?.delivery;
+      assert.isNotNull(mixedDelivery);
+      const mixedWakeMsgId = mixedDelivery!.messageId;
+      const mixedWakeRun = yield* dispatchReservedWake(
+        mixedChildId,
+        mixedChildRun.id,
+        mixedDelivery!,
+        "mixed-older",
+      );
+      assert.equal(mixedWakeRun.status, "queued");
+
+      const mixedStopId = CommandId.make("stop-mixed-wake:grandparent-stop");
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: mixedStopId,
+        threadId: mixedGrandparentId,
+      });
+
+      // Spawn a post-cutoff sibling and coalesce it into the queued pre-cutoff wake before Stop walks.
+      yield* TestClock.adjust("1 second");
+      const mixedNewerId = yield* delegateOnRun(mixedChildId, mixedChildRun, "mixed newer");
+      const mixedNewerTask = (yield* orchestrator.getThreadProjection(mixedChildId)).subagents.find(
+        (task) => task.childThreadId === mixedNewerId,
+      )!;
+      yield* completeChild(mixedNewerId, "stop-mixed-wake:newer", "MIXED_NEWER");
+      yield* orchestrator.recoverDelegatedTasks;
+
+      yield* threads.stopDelegatedTasks({
+        threadId: mixedGrandparentId,
+        commandId: mixedStopId,
+        settleOutbox: true,
+      });
+
+      const mixedAfterStop = yield* orchestrator.getThreadProjection(mixedChildId);
+      const mixedWakeAfterStop = mixedAfterStop.runs.find((run) => run.id === mixedWakeRun.id)!;
+      const mixedWakeMsgAfterStop = mixedAfterStop.messages.find(
+        (msg) => msg.id === mixedWakeMsgId,
+      )!;
+      const mixedRunAfterStop = mixedAfterStop.runs.find((run) => run.id === mixedChildRun.id)!;
+      assert.equal(mixedWakeAfterStop.status, "queued");
+      assert.isFalse(mixedWakeAfterStop.queueHeld === true);
+      assert.deepEqual(mixedRunAfterStop.delegatedCompletion?.delivery?.taskIds, [
+        mixedNewerTask.id,
+      ]);
+      assert.deepEqual(mixedWakeMsgAfterStop.delegatedCompletion?.taskIds, [mixedNewerTask.id]);
+      assert.notInclude(mixedWakeMsgAfterStop.text, "MIXED_OLDER");
+      assert.include(mixedWakeMsgAfterStop.text, "MIXED_NEWER");
     }).pipe(Effect.provide(layerTest)),
 );
