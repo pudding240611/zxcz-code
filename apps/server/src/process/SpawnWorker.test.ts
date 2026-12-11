@@ -293,4 +293,49 @@ describe("SpawnWorker", () => {
         expect(output).toBe("2");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.live("does not let a stalled Linux launch block unrelated worker launches", () =>
+    Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem;
+      const stalledReached = yield* Deferred.make<void>();
+      const releaseStalled = yield* Deferred.make<void>();
+      const stalledDir = NodeOS.tmpdir();
+      const interceptedFs = Layer.succeed(FileSystem.FileSystem, {
+        ...baseFs,
+        access: (path, options) =>
+          path === stalledDir
+            ? Deferred.succeed(stalledReached, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseStalled)),
+                Effect.andThen(baseFs.access(path, options)),
+              )
+            : baseFs.access(path, options),
+      });
+      const linuxLayer = SpawnWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            interceptedFs,
+            Layer.succeed(HostProcess.Platform, "linux"),
+          ),
+        ),
+      );
+      const output = yield* Effect.gen(function* () {
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const stalledFiber = yield* spawner
+          .spawn(node("process.stdout.write('slow')", [], { cwd: stalledDir }))
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(stalledReached);
+        const fast = yield* spawner.spawn(
+          node("process.stdout.write('fast')", [], { cwd: process.cwd() }),
+        );
+        const fastOut = yield* text(fast.stdout);
+        yield* Deferred.succeed(releaseStalled, undefined);
+        const slow = yield* Fiber.join(stalledFiber);
+        const slowOut = yield* text(slow.stdout);
+        return `${fastOut}:${slowOut}`;
+      }).pipe(Effect.scoped, Effect.provide(linuxLayer));
+
+      expect(output).toBe("fast:slow");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

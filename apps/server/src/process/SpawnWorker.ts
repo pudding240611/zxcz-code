@@ -78,8 +78,38 @@ let activeWindowsLaunches = 0;
 const windowsLaunchWaiters = new Set<() => void>();
 const activeNonWindowsPools = new Set<SpawnWorkerPool>();
 const nonWindowsLaunchWaiters = new Set<() => void>();
-const launchGate = Semaphore.makeUnsafe(1);
-const InsideLaunchGate = Context.Reference<boolean>("t3/process/SpawnWorker/InsideLaunchGate", {
+const windowsLaunchGate = Semaphore.makeUnsafe(1);
+let freshCheckBusy = false;
+const freshCheckWaiters = new Set<() => void>();
+const acquireFreshCheck = (): Effect.Effect<() => void> =>
+  Effect.callback<() => void>((resume) => {
+    let released = false;
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      freshCheckBusy = false;
+      const next = freshCheckWaiters.values().next().value;
+      if (next !== undefined) {
+        freshCheckWaiters.delete(next);
+        next();
+      }
+    };
+    if (!freshCheckBusy) {
+      freshCheckBusy = true;
+      resume(Effect.succeed(releaseOnce));
+      return;
+    }
+    const wake = () => {
+      freshCheckWaiters.delete(wake);
+      freshCheckBusy = true;
+      resume(Effect.succeed(releaseOnce));
+    };
+    freshCheckWaiters.add(wake);
+    return Effect.sync(() => {
+      freshCheckWaiters.delete(wake);
+    });
+  });
+const InsideFreshLaunch = Context.Reference<boolean>("t3/process/SpawnWorker/InsideFreshLaunch", {
   defaultValue: () => false,
 });
 
@@ -105,7 +135,13 @@ const isFreshLaunchStaleError = (error: unknown): boolean => {
   return false;
 };
 
-let activeFreshLaunchCheck: { readonly platform: NodeJS.Platform; stale: boolean } | undefined;
+let activeFreshLaunchCheck:
+  | {
+      readonly platform: NodeJS.Platform;
+      readonly releaseCheckGate: () => void;
+      stale: boolean;
+    }
+  | undefined;
 
 const isWindowsLaunchIdle = (): boolean =>
   activeWindowsLaunches === 0 && Atomics.load(windowsSpawnLock, 0) === 0;
@@ -167,30 +203,40 @@ export const withFreshLaunch = <A, E1, B, E2, R1, R2>(
   platform: NodeJS.Platform,
   evaluate: Effect.Effect<A, E1, R1>,
   launch: (value: A) => Effect.Effect<B, E2, R2>,
-): Effect.Effect<B, E1 | E2, R1 | R2> =>
-  launchGate.withPermits(1)(
-    Effect.gen(function* () {
-      const ready = () => isLaunchReady(platform);
-      const waiters = platform === "win32" ? windowsLaunchWaiters : nonWindowsLaunchWaiters;
-      while (true) {
-        yield* waitUntilLaunchReady(ready, waiters);
-        const value = yield* evaluate;
-        if (!ready()) continue;
-        const check = { platform, stale: false };
-        activeFreshLaunchCheck = check;
-        const exit = yield* Effect.exit(launch(value)).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              if (activeFreshLaunchCheck === check) activeFreshLaunchCheck = undefined;
-            }),
-          ),
-        );
-        if (Exit.isSuccess(exit)) return exit.value;
-        if (isFreshLaunchStaleError(Cause.squash(exit.cause))) continue;
-        return yield* Effect.failCause(exit.cause);
-      }
-    }).pipe(Effect.provideService(InsideLaunchGate, true)),
-  );
+): Effect.Effect<B, E1 | E2, R1 | R2> => {
+  const ready = () => isLaunchReady(platform);
+  const waiters = platform === "win32" ? windowsLaunchWaiters : nonWindowsLaunchWaiters;
+  const runLoop = Effect.gen(function* () {
+    while (true) {
+      const attempt = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const releaseCheckGate = yield* restore(acquireFreshCheck());
+          return yield* Effect.gen(function* () {
+            yield* restore(waitUntilLaunchReady(ready, waiters));
+            const value = yield* restore(evaluate);
+            if (!ready()) {
+              return { retry: true as const };
+            }
+            const check = { platform, releaseCheckGate, stale: false };
+            activeFreshLaunchCheck = check;
+            const exit = yield* Effect.exit(restore(launch(value))).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (activeFreshLaunchCheck === check) activeFreshLaunchCheck = undefined;
+                }),
+              ),
+            );
+            if (Exit.isSuccess(exit)) return { retry: false as const, value: exit.value };
+            if (isFreshLaunchStaleError(Cause.squash(exit.cause))) return { retry: true as const };
+            return yield* Effect.failCause(exit.cause);
+          }).pipe(Effect.ensuring(Effect.sync(releaseCheckGate)));
+        }),
+      );
+      if (!attempt.retry) return attempt.value;
+    }
+  }).pipe(Effect.provideService(InsideFreshLaunch, true));
+  return platform === "win32" ? windowsLaunchGate.withPermits(1)(runLoop) : runLoop;
+};
 
 // Inline source runs from bundles, asar archives and single-executable builds without module files.
 const workerSource = `
@@ -719,7 +765,25 @@ export const layer = Layer.unwrap(
       Effect.sync(() => new SpawnWorkerPool(platform)),
       (pool) => Effect.sync(() => pool.close()),
     );
+    const isTaskkillCleanup = (
+      command: string,
+      args: ReadonlyArray<string>,
+      options: NodeChildProcess.SpawnOptions,
+    ): boolean =>
+      command === "taskkill" &&
+      options.stdio === "ignore" &&
+      options.windowsHide === true &&
+      args.length === 4 &&
+      args[0] === "/pid" &&
+      args[2] === "/T" &&
+      args[3] === "/F";
     const guardedSpawn: SpawnWorkerPool["spawn"] = (command, args, options) => {
+      // Patched NodeChildProcessSpawner uses the injected spawner for Windows `taskkill` cleanup;
+      // route cleanup directly to the pool so it marks any pending fresh launch stale instead of
+      // consuming or failing on the fresh-launch check.
+      if (isTaskkillCleanup(command, args, options)) {
+        return pool.spawn(command, args, options);
+      }
       const check = activeFreshLaunchCheck;
       if (check !== undefined) {
         if (check.stale || !isLaunchReady(check.platform)) {
@@ -727,31 +791,44 @@ export const layer = Layer.unwrap(
             message: "Spawn worker launch slot became busy before process submission.",
           });
         }
-        // Clear before incrementing launch counts so this submission does not mark itself stale.
+        // Clear and release before worker submission so this launch neither marks itself stale
+        // nor holds the non-Windows check gate while the worker waits in chdir/exec.
         activeFreshLaunchCheck = undefined;
+        check.releaseCheckGate();
       }
       return pool.spawn(command, args, options);
     };
-    const baseLayer = NodeChildProcessSpawner.layerWithSpawn(guardedSpawn);
+    const normalLayer = NodeChildProcessSpawner.layerWithSpawn(pool.spawn);
+    const freshLayer = NodeChildProcessSpawner.layerWithSpawn(guardedSpawn);
     return Layer.effect(
       ChildProcessSpawner.ChildProcessSpawner,
       Effect.gen(function* () {
-        const base = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const normalSpawner = Context.get(
+          yield* Layer.build(normalLayer),
+          ChildProcessSpawner.ChildProcessSpawner,
+        );
+        const freshSpawner = Context.get(
+          yield* Layer.build(freshLayer),
+          ChildProcessSpawner.ChildProcessSpawner,
+        );
         return ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
-            if (yield* InsideLaunchGate) {
-              return yield* base.spawn(command);
+            if (yield* InsideFreshLaunch) {
+              return yield* freshSpawner.spawn(command);
             }
-            return yield* launchGate.withPermits(1)(
-              (platform === "win32"
-                ? waitUntilLaunchReady(isWindowsLaunchIdle, windowsLaunchWaiters)
-                : Effect.void
-              ).pipe(Effect.andThen(base.spawn(command))),
+            if (platform !== "win32") {
+              // Non-Windows workers run independently so one stalled launch never blocks the pool.
+              return yield* normalSpawner.spawn(command);
+            }
+            return yield* windowsLaunchGate.withPermits(1)(
+              waitUntilLaunchReady(isWindowsLaunchIdle, windowsLaunchWaiters).pipe(
+                Effect.andThen(normalSpawner.spawn(command)),
+              ),
             );
           }),
         );
       }),
-    ).pipe(Layer.provide(baseLayer));
+    );
   }),
 );
 
