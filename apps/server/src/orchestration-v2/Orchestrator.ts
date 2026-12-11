@@ -17558,9 +17558,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const source = yield* findThread(command.sourceThreadId);
       const target = yield* findThread(command.targetThreadId);
       const skipsSourceLock =
-        source === null ||
         target !== null ||
-        (command.sideChat === true && source.lineage.sideChat === true);
+        (source !== null && command.sideChat === true && source.lineage.sideChat === true);
       if (skipsSourceLock) return yield* dispatch;
       return yield* threadDispatch.withLock(
         command.sourceThreadId,

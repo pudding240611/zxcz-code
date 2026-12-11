@@ -110,23 +110,37 @@ export const canonicalizeExistingAncestor = (
     ? Effect.succeed(target)
     : canonicalizePath(fileSystem, path, target);
 
+/**
+ * Returns every prefix-canonicalized spelling of `target` so multi-hop symlink
+ * chains (e.g. a worktree alias followed by an outbound symlink and its
+ * descendants) still overlap the real worktree root during occupancy and lease checks.
+ */
+export const allPathSpellings = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  target: string,
+) {
+  if (target.length === 0 || isNetworkPath(target)) return [target];
+  const resolved = path.resolve(target);
+  const spellings = new Set<string>([resolved]);
+  let prefix = resolved;
+  while (true) {
+    const canonicalPrefix = yield* canonicalizeExistingAncestor(fileSystem, path, prefix);
+    const suffix = path.relative(prefix, resolved);
+    spellings.add(suffix.length === 0 ? canonicalPrefix : path.join(canonicalPrefix, suffix));
+    const parent = path.dirname(prefix);
+    if (parent === prefix) break;
+    prefix = parent;
+  }
+  return [...spellings];
+});
+
 const reservationPaths = Effect.fnUntraced(function* (
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
   cwd: string,
 ) {
-  if (cwd.length === 0 || isNetworkPath(cwd)) return [cwd];
-  const resolved = path.resolve(cwd);
-  const canonical = yield* canonicalizeExistingAncestor(fileSystem, path, resolved);
-  const parent = path.dirname(resolved);
-  const parentCanonical =
-    parent === resolved
-      ? canonical
-      : path.join(
-          yield* canonicalizeExistingAncestor(fileSystem, path, parent),
-          path.basename(resolved),
-        );
-  return [...new Set([resolved, parentCanonical, canonical])];
+  return yield* allPathSpellings(fileSystem, path, cwd);
 });
 
 const withReservation =

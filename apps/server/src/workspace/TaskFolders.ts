@@ -57,7 +57,7 @@ import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
-import { canonicalizeExistingAncestor, withWorkspaceLease } from "./workspaceLease.ts";
+import { allPathSpellings, withWorkspaceLease } from "./workspaceLease.ts";
 
 // Each worktree is a checkout: enough at once to finish four repositories together, few enough
 // to leave Git's server-wide process slots to running threads.
@@ -288,23 +288,22 @@ export const findWorktreeThreadIds = Effect.fn("TaskFolders.findWorktreeThreadId
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const realPath = (target: string) => canonicalizeExistingAncestor(fileSystem, path, target);
-  const worktreeRealPath = yield* realPath(worktreePath);
+  const worktreeSpellings = yield* allPathSpellings(fileSystem, path, worktreePath);
   const storedPaths = [...new Set(bindings.map((binding) => binding.worktreePath))];
-  const realPaths = new Map(
+  const bindingSpellings = new Map(
     yield* Effect.forEach(storedPaths, (storedPath) =>
-      realPath(storedPath).pipe(Effect.map((real) => [storedPath, real] as const)),
+      allPathSpellings(fileSystem, path, storedPath).pipe(
+        Effect.map((spellings) => [storedPath, spellings] as const),
+      ),
     ),
   );
   return bindings
-    .filter(
-      (binding) =>
-        isSameOrInsideProjectPath(worktreePath, binding.worktreePath) ||
-        isSameOrInsideProjectPath(
-          worktreeRealPath,
-          realPaths.get(binding.worktreePath) ?? binding.worktreePath,
-        ),
-    )
+    .filter((binding) => {
+      const spellings = bindingSpellings.get(binding.worktreePath) ?? [binding.worktreePath];
+      return worktreeSpellings.some((wt) =>
+        spellings.some((bp) => isSameOrInsideProjectPath(wt, bp)),
+      );
+    })
     .map((binding) => binding.threadId);
 });
 

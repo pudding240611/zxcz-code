@@ -24,6 +24,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
+import { withWorktreeBindReservation, withWorktreeRemoveReservation } from "./workspaceLease.ts";
 import {
   approveLayoutCommands,
   layerTaskFoldersWithGit,
@@ -1544,4 +1545,58 @@ it.effect(
       assert.isNull(yield* store.findContaining("\\\\evil.example\\share\\wt"));
       assert.deepEqual(probed, []);
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "detects occupancy and serializes reservations across worktree alias, outbound symlink, and descendants",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-multihop-lease-" });
+        const realWorktree = path.join(root, "real-wt");
+        const outside = path.join(root, "outside");
+        const outsideSub = path.join(outside, "sub", "leaf");
+        const aliasWorktree = path.join(root, "alias-wt");
+        yield* fs.makeDirectory(realWorktree, { recursive: true });
+        yield* fs.makeDirectory(outsideSub, { recursive: true });
+        yield* fs.symlink(realWorktree, aliasWorktree);
+        yield* fs.symlink(outside, path.join(realWorktree, "out"));
+
+        const boundPath = path.join(aliasWorktree, "out", "sub", "leaf");
+        const occupied = yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: boundPath }],
+          realWorktree,
+        );
+        assert.deepEqual(occupied, [threadId]);
+
+        const removeEntered = yield* Deferred.make<void>();
+        const releaseRemove = yield* Deferred.make<void>();
+        const bindEntered = yield* Deferred.make<void>();
+        const removeFiber = yield* withWorktreeRemoveReservation(
+          fs,
+          path,
+          realWorktree,
+          Deferred.succeed(removeEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseRemove)),
+          ),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(removeEntered);
+
+        const bindFiber = yield* withWorktreeBindReservation(
+          fs,
+          path,
+          boundPath,
+          Deferred.succeed(bindEntered, undefined),
+        ).pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+        assert.isFalse(yield* Deferred.isDone(bindEntered));
+
+        yield* Deferred.succeed(releaseRemove, undefined);
+        yield* Fiber.join(removeFiber);
+        yield* Fiber.join(bindFiber);
+        assert.isTrue(yield* Deferred.isDone(bindEntered));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

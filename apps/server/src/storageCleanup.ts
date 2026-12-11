@@ -65,6 +65,7 @@ import { isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
 import { isLinkedWorktree, removeLinkedWorktree } from "./vcs/worktreeRemoval.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import {
+  allPathSpellings,
   canonicalizeExistingAncestor,
   withWorkspaceLease,
   withWorktreeRemoveReservation,
@@ -578,9 +579,9 @@ const make = Effect.gen(function* () {
     const referenced = new Set<string>();
     for (const row of rows) {
       if (isNetworkPath(row.worktreePath)) continue;
-      const resolved = path.resolve(row.worktreePath);
-      referenced.add(pathKey(resolved));
-      referenced.add(pathKey(yield* canonicalizeExistingAncestor(fs, path, resolved)));
+      for (const spelling of yield* allPathSpellings(fs, path, row.worktreePath)) {
+        referenced.add(pathKey(spelling));
+      }
     }
     const referencedAncestors = new Set<string>();
     for (let ancestor of referenced) {
@@ -617,8 +618,8 @@ const make = Effect.gen(function* () {
         const target = path.join(parent, name);
         if (!inside(parent, target) || skipped(target)) continue;
         const directory = yield* Effect.gen(function* () {
-          if (pathKey(yield* fs.realPath(target)) !== pathKey(target)) return false;
-          return (yield* fs.stat(target)).type === "Directory";
+          if ((yield* fs.lstat(target)).type !== "Directory") return false;
+          return pathKey(yield* fs.realPath(target)) === pathKey(target);
         }).pipe(Effect.orElseSucceed(() => false));
         if (directory) result.push(target);
       }
@@ -639,7 +640,11 @@ const make = Effect.gen(function* () {
         const modified = Option.getOrNull((yield* fs.stat(worktreePath)).mtime);
         if (modified !== null && modified.getTime() > now - ORPHAN_WORKTREE_GRACE_MS) return;
         const gitPath = path.join(worktreePath, ".git");
-        const linked = (yield* fs.exists(gitPath)) && (yield* isLinkedWorktree(worktreePath));
+        const hasGitEntry = yield* fs.lstat(gitPath).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+        const linked = hasGitEntry && (yield* isLinkedWorktree(worktreePath));
         reported.set(key, {
           path: worktreePath,
           reason: linked
@@ -655,7 +660,11 @@ const make = Effect.gen(function* () {
     // the projects' Git for them rather than walking folders that may hold large non-git trees.
     let registered: ReadonlyArray<string> | undefined;
     const nestedWorktrees = Effect.fnUntraced(function* (folder: string, managedRoot: string) {
-      if (yield* fs.exists(path.join(folder, ".git"))) return [];
+      const hasGitEntry = yield* fs.lstat(path.join(folder, ".git")).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (hasGitEntry) return [];
       registered ??= (yield* Effect.forEach(new Set(projectRoots), (root) =>
         git.listWorktreePaths(root).pipe(Effect.orElseSucceed((): string[] => [])),
       )).flat();
@@ -666,6 +675,8 @@ const make = Effect.gen(function* () {
         ),
         (worktree) =>
           Effect.gen(function* () {
+            if (isNetworkPath(worktree)) return false;
+            if ((yield* fs.lstat(worktree)).type !== "Directory") return false;
             if (pathKey(yield* fs.realPath(worktree)) !== pathKey(worktree)) return false;
             return yield* isLinkedWorktree(worktree);
           }).pipe(Effect.orElseSucceed(() => false)),
@@ -677,7 +688,11 @@ const make = Effect.gen(function* () {
         yield* Effect.gen(function* () {
           if (referenced.has(pathKey(projectDirectory))) return;
           const gitPath = path.join(projectDirectory, ".git");
-          if (yield* fs.exists(gitPath)) {
+          const hasGitEntry = yield* fs.lstat(gitPath).pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+          if (hasGitEntry) {
             if (yield* isLinkedWorktree(projectDirectory)) yield* report(projectDirectory);
             return;
           }
@@ -1357,7 +1372,8 @@ const make = Effect.gen(function* () {
       worktreePaths: ReadonlyArray<string>,
       target: string,
     ) {
-      const targets = [path.resolve(target), yield* canonical(target)];
+      if (isNetworkPath(target)) return false;
+      const targets = yield* allPathSpellings(fs, path, target);
       return worktreePaths.some((worktree) =>
         targets.some((cwd) => pathKey(cwd) === pathKey(worktree) || inside(worktree, cwd)),
       );
@@ -1397,7 +1413,9 @@ const make = Effect.gen(function* () {
       }
     };
     for (let index = 0; index < liveThreads.length; index++) {
-      indexLiveAncestors(index, liveThreads[index]!.worktreePath!);
+      for (const spelling of yield* allPathSpellings(fs, path, liveThreads[index]!.worktreePath!)) {
+        indexLiveAncestors(index, spelling);
+      }
       indexLiveAncestors(index, liveKeys[index]!);
     }
     const groups = Map.groupBy(liveThreads, (_thread, index) => liveKeys[index]!);
@@ -1470,8 +1488,7 @@ const make = Effect.gen(function* () {
         // Terminals, sessions and project folders anywhere in a task folder protect all of it.
         const guardedPath = taskFolder?.root ?? worktreePath;
         if (isNetworkPath(guardedPath)) return;
-        const guardedPaths =
-          taskFolder === null ? worktreePaths : [guardedPath, yield* canonical(guardedPath)];
+        const guardedPaths = yield* allPathSpellings(fs, path, guardedPath);
         const exists = yield* fs.exists(guardedPath).pipe(
           // A stored path under a regular file cannot exist, but access() fails with ENOTDIR.
           Effect.catchIf(
@@ -1567,12 +1584,15 @@ const make = Effect.gen(function* () {
           const bindingKeys = yield* Effect.forEach(bindings, (binding) =>
             canonical(binding.worktreePath),
           );
+          const bindingSpellings = yield* Effect.forEach(bindings, (binding) =>
+            allPathSpellings(fs, path, binding.worktreePath),
+          );
           const latest = bindings.filter((_binding, index) => bindingKeys[index] === worktreeKey);
           const elsewhereInFolder = bindings.some((binding, index) => {
             if (bindingKeys[index] === worktreeKey || isNetworkPath(binding.worktreePath)) {
               return false;
             }
-            const targets = [path.resolve(binding.worktreePath), bindingKeys[index]!];
+            const targets = bindingSpellings[index]!;
             return guardedPaths.some((guarded) =>
               targets.some((cwd) => pathKey(cwd) === pathKey(guarded) || inside(guarded, cwd)),
             );

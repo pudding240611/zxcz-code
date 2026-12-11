@@ -90,6 +90,15 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   if (isNetworkPath(input.cwd) || isNetworkPath(worktreePath)) {
     return yield* refuse("Refusing to remove a worktree on a network path.");
   }
+  const gitEntryInfo = yield* fileSystem.lstat(gitFile).pipe(Effect.option);
+  if (Option.isSome(gitEntryInfo) && gitEntryInfo.value.type === "SymbolicLink") {
+    const linkTarget = yield* fileSystem
+      .readLink(gitFile)
+      .pipe(Effect.mapError((cause) => refuse(`failed to read '${gitFile}'`, cause)));
+    if (isNetworkPath(linkTarget) || isNetworkPath(path.resolve(worktreePath, linkTarget))) {
+      return yield* refuse("Refusing to remove a worktree with a network .git link.");
+    }
+  }
   const annexed = yield* annexedAdminDir(worktreePath);
   if (Option.isSome(annexed)) {
     const adminDir = annexed.value;
@@ -116,7 +125,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   }
   const linked =
     (yield* HostProcess.isWindows) &&
-    (yield* fileSystem.stat(gitFile).pipe(
+    (yield* fileSystem.lstat(gitFile).pipe(
       Effect.map((info) => info.type === "File"),
       Effect.orElseSucceed(() => false),
     ));
@@ -160,8 +169,17 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
     input.cwd,
     (yield* gitOutput(input.cwd, ["rev-parse", "--git-common-dir"])).replace(/\n$/, ""),
   );
+  if (isNetworkPath(adminDir) || isNetworkPath(commonDir)) {
+    return yield* refuse("Refusing to remove a worktree with network git metadata.");
+  }
   const pointsBack = yield* fileSystem.readFileString(path.join(adminDir, "gitdir")).pipe(
-    Effect.flatMap((gitdir) => samePath(path.resolve(adminDir, gitdir.trim()), gitFile)),
+    Effect.flatMap((gitdir) => {
+      const target = gitdir.trim();
+      if (isNetworkPath(target)) return Effect.succeed(false);
+      const resolved = path.resolve(adminDir, target);
+      if (isNetworkPath(resolved)) return Effect.succeed(false);
+      return samePath(resolved, gitFile);
+    }),
     Effect.orElseSucceed(() => false),
   );
   if (!pointsBack || !(yield* samePath(path.dirname(adminDir), path.join(commonDir, "worktrees"))))
