@@ -1119,7 +1119,7 @@ const ProfileRoamingRpcError = Schema.Union([
 ]);
 
 const WsProfileRoamingGetRpc = Rpc.make(WS_METHODS.profileRoamingGet, {
-  payload: Schema.Struct({}),
+  payload: ProfileRoaming.ProfileRoamingGetInput,
   success: ProfileRoaming.ProfileRoamingState,
   error: ProfileRoamingRpcError,
 });
@@ -1131,7 +1131,7 @@ const WsProfileRoamingSaveRpc = Rpc.make(WS_METHODS.profileRoamingSave, {
 });
 
 const WsProfileRoamingClearRpc = Rpc.make(WS_METHODS.profileRoamingClear, {
-  payload: Schema.Struct({}),
+  payload: ProfileRoaming.ProfileRoamingClearInput,
   success: ProfileRoaming.ProfileRoamingState,
   error: ProfileRoamingRpcError,
 });

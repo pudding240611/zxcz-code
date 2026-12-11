@@ -44,6 +44,20 @@ const parseEnvVarList = (raw: string): ReadonlyArray<string> | null => {
   return unique;
 };
 
+const mcpTemplateSnippet = (template: RoamingMcpTemplate): string =>
+  JSON.stringify(
+    {
+      mcpServers: {
+        [template.slug]: {
+          type: template.transport,
+          url: template.url,
+        },
+      },
+    },
+    null,
+    2,
+  );
+
 export function EnvironmentProfileSection({
   environmentId,
 }: {
@@ -74,7 +88,12 @@ export function EnvironmentProfileSection({
   const pushRoaming = useAtomCommand(peerLinkEnvironment.pushProfileRoaming, commandOptions);
 
   const roamingQuery = useEnvironmentQuery(
-    supportsRoaming ? peerLinkEnvironment.profileRoamingState({ environmentId, input: {} }) : null,
+    supportsRoaming
+      ? peerLinkEnvironment.profileRoamingState({
+          environmentId,
+          input: { profile: current.profile },
+        })
+      : null,
   );
   const linksQuery = useEnvironmentQuery(
     supportsRoaming && offersLinks ? peerLinkEnvironment.list({ environmentId, input: {} }) : null,
@@ -84,6 +103,7 @@ export function EnvironmentProfileSection({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [expandedSkillSlug, setExpandedSkillSlug] = useState<string | null>(null);
   const [skillSlug, setSkillSlug] = useState("");
   const [skillTitle, setSkillTitle] = useState("");
   const [skillDescription, setSkillDescription] = useState("");
@@ -103,8 +123,9 @@ export function EnvironmentProfileSection({
   } | null>(null);
 
   const bundle = roamingQuery.data?.bundle ?? null;
-  const skills = bundle?.skills ?? [];
-  const mcpTemplates = bundle?.mcpTemplates ?? [];
+  const bundleMatchesActive = bundle !== null && bundle.profile === current.profile;
+  const skills = bundleMatchesActive ? bundle.skills : [];
+  const mcpTemplates = bundleMatchesActive ? bundle.mcpTemplates : [];
   const peerLinks = linksQuery.data?.links ?? [];
 
   const saveProfile = async (profile: EnvironmentProfileIdType) => {
@@ -121,8 +142,8 @@ export function EnvironmentProfileSection({
       return;
     }
     setCustomProfile("");
+    setExpandedSkillSlug(null);
     setRoamingMessage(null);
-    if (supportsRoaming) roamingQuery.refresh();
   };
 
   const persistBundle = async (
@@ -130,18 +151,24 @@ export function EnvironmentProfileSection({
     nextMcpTemplates: ReadonlyArray<RoamingMcpTemplate>,
     successText: string,
   ): Promise<boolean> => {
-    if (!canSaveRoaming || roamingBusy) return false;
+    if (!canSaveRoaming || roamingBusy || !bundleMatchesActive) return false;
     setRoamingBusy(true);
     setRoamingMessage(null);
     const result = await saveRoaming({
       environmentId,
-      input: { skills: [...nextSkills], mcpTemplates: [...nextMcpTemplates] },
+      input: {
+        profile: bundle.profile,
+        expectedRevision: bundle.revision,
+        skills: [...nextSkills],
+        mcpTemplates: [...nextMcpTemplates],
+      },
     });
     setRoamingBusy(false);
     if (result._tag === "Failure") {
+      roamingQuery.refresh();
       setRoamingMessage({
         tone: "error",
-        text: gt("Could not save roaming bundle for this profile."),
+        text: gt("Could not save roaming bundle for this profile. Reload and try again."),
       });
       return false;
     }
@@ -153,6 +180,8 @@ export function EnvironmentProfileSection({
     switch (outcome.reason) {
       case "profile_mismatch":
         return gt("{label} is on a different environment profile.", { label: peerLabel });
+      case "stale_revision":
+        return gt("{label} already has this or a newer revision.", { label: peerLabel });
       case "insufficient_access":
         return gt("Pushing roaming bundles requires a full-access link to {label}.", {
           label: peerLabel,
@@ -174,12 +203,23 @@ export function EnvironmentProfileSection({
     }
   };
 
+  const copyText = async (text: string, confirmation: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setRoamingMessage({ tone: "success", text: confirmation });
+    } catch {
+      setRoamingMessage({ tone: "error", text: gt("Could not copy to clipboard.") });
+    }
+  };
+
   const handleAddSkill = async () => {
     const slug = skillSlug.trim().toLowerCase();
     const title = skillTitle.trim();
     const description = skillDescription.trim();
     const content = skillContent.trim();
-    if (!isEntrySlug(slug) || title.length === 0 || content.length === 0) return;
+    if (!isEntrySlug(slug) || title.length === 0 || content.length === 0 || !bundleMatchesActive) {
+      return;
+    }
     const nextSkills = [
       ...skills.filter((item) => item.slug !== slug),
       { slug, title, description, content },
@@ -189,7 +229,7 @@ export function EnvironmentProfileSection({
       mcpTemplates,
       gt("Saved approved skill '{slug}' to profile '{profile}'.", {
         slug,
-        profile: current.profile,
+        profile: bundle.profile,
       }),
     );
     if (ok) {
@@ -218,7 +258,8 @@ export function EnvironmentProfileSection({
       !isEntrySlug(slug) ||
       name.length === 0 ||
       !isValidNonSecretMcpUrl(url) ||
-      envVars === null
+      envVars === null ||
+      !bundleMatchesActive
     ) {
       return;
     }
@@ -238,7 +279,7 @@ export function EnvironmentProfileSection({
       nextTemplates,
       gt("Saved MCP template '{slug}' to profile '{profile}'.", {
         slug,
-        profile: current.profile,
+        profile: bundle.profile,
       }),
     );
     if (ok) {
@@ -259,31 +300,36 @@ export function EnvironmentProfileSection({
   };
 
   const handleClearBundle = async () => {
-    if (!canClearRoaming || roamingBusy) return;
+    if (!canClearRoaming || roamingBusy || !bundleMatchesActive) return;
     setRoamingBusy(true);
     setRoamingMessage(null);
-    const result = await clearRoaming({ environmentId, input: {} });
+    const result = await clearRoaming({
+      environmentId,
+      input: { profile: bundle.profile, expectedRevision: bundle.revision },
+    });
     setRoamingBusy(false);
     if (result._tag === "Failure") {
+      roamingQuery.refresh();
       setRoamingMessage({
         tone: "error",
-        text: gt("Could not clear roaming bundle for this profile."),
+        text: gt("Could not clear roaming bundle for this profile. Reload and try again."),
       });
       return;
     }
+    setExpandedSkillSlug(null);
     setRoamingMessage({
       tone: "success",
-      text: gt("Cleared roaming bundle for profile '{profile}'.", { profile: current.profile }),
+      text: gt("Cleared roaming bundle for profile '{profile}'.", { profile: bundle.profile }),
     });
   };
 
   const handlePushToPeer = async (targetEnvironmentId: EnvironmentId, peerLabel: string) => {
-    if (!canPushRoaming || pushingTargetId !== null) return;
+    if (!canPushRoaming || pushingTargetId !== null || !bundleMatchesActive) return;
     setPushingTargetId(targetEnvironmentId);
     setRoamingMessage(null);
     const result = await pushRoaming({
       environmentId,
-      input: { environmentId: targetEnvironmentId },
+      input: { profile: bundle.profile, environmentId: targetEnvironmentId },
     });
     setPushingTargetId(null);
     if (result._tag === "Failure") {
@@ -311,6 +357,7 @@ export function EnvironmentProfileSection({
   const trimmedCustom = customProfile.trim().toLowerCase();
   const customValid = trimmedCustom.length > 0 && isProfileId(trimmedCustom);
   const skillFormValid =
+    bundleMatchesActive &&
     isEntrySlug(skillSlug.trim().toLowerCase()) &&
     skillTitle.trim().length > 0 &&
     skillContent.trim().length > 0;
@@ -318,6 +365,7 @@ export function EnvironmentProfileSection({
   const mcpUrlTrimmed = mcpUrl.trim();
   const mcpUrlValid = mcpUrlTrimmed.length > 0 && isValidNonSecretMcpUrl(mcpUrlTrimmed);
   const mcpFormValid =
+    bundleMatchesActive &&
     isEntrySlug(mcpSlug.trim().toLowerCase()) &&
     mcpName.trim().length > 0 &&
     mcpUrlValid &&
@@ -396,22 +444,24 @@ export function EnvironmentProfileSection({
                 </span>
                 <p className="text-xs text-muted-foreground">
                   {gt(
-                    "Carry approved Markdown skills and non-secret HTTPS/loopback MCP templates between environments on the same profile via explicit Hub push.",
+                    "Carry approved Markdown skills and HTTPS/loopback MCP endpoint templates (keep credentials local per environment) between machines on the same profile via explicit Hub push.",
                   )}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {bundle ? (
+                {bundleMatchesActive ? (
                   <Badge variant="outline">
                     {gt("Rev {revision}", { revision: String(bundle.revision) })}
                   </Badge>
                 ) : null}
-                {bundle?.source ? (
+                {bundleMatchesActive && bundle.source ? (
                   <Badge variant="secondary">
                     {gt("Synced from {label}", { label: bundle.source.label })}
                   </Badge>
                 ) : null}
-                {canClearRoaming && (skills.length > 0 || mcpTemplates.length > 0) ? (
+                {canClearRoaming &&
+                bundleMatchesActive &&
+                (skills.length > 0 || mcpTemplates.length > 0) ? (
                   <Button
                     size="xs"
                     variant="outline"
@@ -437,44 +487,71 @@ export function EnvironmentProfileSection({
               </p>
             ) : null}
 
-            {roamingQuery.data?.skillsDirectory ? (
-              <p className="truncate font-mono text-xs text-muted-foreground">
-                {gt("Skills path: {path}", { path: roamingQuery.data.skillsDirectory })}
-              </p>
-            ) : null}
-
             <div className="grid gap-2">
               <span className="text-xs font-medium text-muted-foreground">
                 {gt("Approved skills ({count})", { count: String(skills.length) })}
               </span>
               {skills.length > 0 ? (
                 <div className="grid gap-1.5">
-                  {skills.map((skill) => (
-                    <div
-                      key={skill.slug}
-                      className="flex items-start justify-between gap-2 rounded-md border border-border px-3 py-2"
-                    >
-                      <div className="grid min-w-0 gap-0.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-xs font-medium">{skill.title}</span>
-                          <Badge variant="outline">{skill.slug}</Badge>
+                  {skills.map((skill) => {
+                    const expanded = expandedSkillSlug === skill.slug;
+                    return (
+                      <div
+                        key={skill.slug}
+                        className="grid gap-2 rounded-md border border-border px-3 py-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="grid min-w-0 gap-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-medium">{skill.title}</span>
+                              <Badge variant="outline">{skill.slug}</Badge>
+                            </div>
+                            {skill.description ? (
+                              <span className="text-xs text-muted-foreground">
+                                {skill.description}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="flex shrink-0 flex-wrap items-center gap-1">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => setExpandedSkillSlug(expanded ? null : skill.slug)}
+                            >
+                              {expanded ? <T>Hide</T> : <T>Inspect</T>}
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() =>
+                                void copyText(
+                                  skill.content,
+                                  gt("Copied skill '{slug}' instructions.", { slug: skill.slug }),
+                                )
+                              }
+                            >
+                              <T>Copy</T>
+                            </Button>
+                            {canSaveRoaming ? (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                disabled={roamingBusy}
+                                onClick={() => void handleRemoveSkill(skill.slug)}
+                              >
+                                <T>Remove</T>
+                              </Button>
+                            ) : null}
+                          </div>
                         </div>
-                        {skill.description ? (
-                          <span className="text-xs text-muted-foreground">{skill.description}</span>
+                        {expanded ? (
+                          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded bg-muted/40 p-2 font-mono text-xs text-foreground">
+                            {skill.content}
+                          </pre>
                         ) : null}
                       </div>
-                      {canSaveRoaming ? (
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={roamingBusy}
-                          onClick={() => void handleRemoveSkill(skill.slug)}
-                        >
-                          <T>Remove</T>
-                        </Button>
-                      ) : null}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : null}
 
@@ -491,7 +568,7 @@ export function EnvironmentProfileSection({
                     <Input
                       size="sm"
                       value={skillSlug}
-                      disabled={roamingBusy}
+                      disabled={roamingBusy || !bundleMatchesActive}
                       onChange={(event) => setSkillSlug(event.target.value)}
                       placeholder={gt("Skill slug (e.g. release-check)")}
                       aria-label={gt("Skill slug")}
@@ -499,7 +576,7 @@ export function EnvironmentProfileSection({
                     <Input
                       size="sm"
                       value={skillTitle}
-                      disabled={roamingBusy}
+                      disabled={roamingBusy || !bundleMatchesActive}
                       onChange={(event) => setSkillTitle(event.target.value)}
                       placeholder={gt("Skill title")}
                       aria-label={gt("Skill title")}
@@ -508,7 +585,7 @@ export function EnvironmentProfileSection({
                   <Input
                     size="sm"
                     value={skillDescription}
-                    disabled={roamingBusy}
+                    disabled={roamingBusy || !bundleMatchesActive}
                     onChange={(event) => setSkillDescription(event.target.value)}
                     placeholder={gt("Short description (optional)")}
                     aria-label={gt("Skill description")}
@@ -517,7 +594,7 @@ export function EnvironmentProfileSection({
                     rows={3}
                     size="sm"
                     value={skillContent}
-                    disabled={roamingBusy}
+                    disabled={roamingBusy || !bundleMatchesActive}
                     onChange={(event) => setSkillContent(event.target.value)}
                     placeholder={gt("Approved Markdown instructions…")}
                     aria-label={gt("Skill Markdown content")}
@@ -538,7 +615,7 @@ export function EnvironmentProfileSection({
 
             <div className="grid gap-2">
               <span className="text-xs font-medium text-muted-foreground">
-                {gt("Non-secret MCP templates ({count})", { count: String(mcpTemplates.length) })}
+                {gt("MCP endpoint templates ({count})", { count: String(mcpTemplates.length) })}
               </span>
               {mcpTemplates.length > 0 ? (
                 <div className="grid gap-1.5">
@@ -555,6 +632,11 @@ export function EnvironmentProfileSection({
                         <span className="truncate font-mono text-xs text-muted-foreground">
                           {template.url}
                         </span>
+                        {template.description ? (
+                          <span className="text-xs text-muted-foreground">
+                            {template.description}
+                          </span>
+                        ) : null}
                         {template.requiredEnvVars.length > 0 ? (
                           <span className="text-xs text-muted-foreground">
                             {gt("Local env vars: {vars}", {
@@ -563,16 +645,32 @@ export function EnvironmentProfileSection({
                           </span>
                         ) : null}
                       </div>
-                      {canSaveRoaming ? (
+                      <div className="flex shrink-0 flex-wrap items-center gap-1">
                         <Button
                           size="xs"
                           variant="ghost"
-                          disabled={roamingBusy}
-                          onClick={() => void handleRemoveMcpTemplate(template.slug)}
+                          onClick={() =>
+                            void copyText(
+                              mcpTemplateSnippet(template),
+                              gt("Copied MCP config snippet for '{slug}'.", {
+                                slug: template.slug,
+                              }),
+                            )
+                          }
                         >
-                          <T>Remove</T>
+                          <T>Copy config</T>
                         </Button>
-                      ) : null}
+                        {canSaveRoaming ? (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={roamingBusy}
+                            onClick={() => void handleRemoveMcpTemplate(template.slug)}
+                          >
+                            <T>Remove</T>
+                          </Button>
+                        ) : null}
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -591,7 +689,7 @@ export function EnvironmentProfileSection({
                     <Input
                       size="sm"
                       value={mcpSlug}
-                      disabled={roamingBusy}
+                      disabled={roamingBusy || !bundleMatchesActive}
                       onChange={(event) => setMcpSlug(event.target.value)}
                       placeholder={gt("Template slug (e.g. docs-mcp)")}
                       aria-label={gt("MCP template slug")}
@@ -599,7 +697,7 @@ export function EnvironmentProfileSection({
                     <Input
                       size="sm"
                       value={mcpName}
-                      disabled={roamingBusy}
+                      disabled={roamingBusy || !bundleMatchesActive}
                       onChange={(event) => setMcpName(event.target.value)}
                       placeholder={gt("Template name")}
                       aria-label={gt("MCP template name")}
@@ -608,16 +706,16 @@ export function EnvironmentProfileSection({
                   <Input
                     size="sm"
                     value={mcpUrl}
-                    disabled={roamingBusy}
+                    disabled={roamingBusy || !bundleMatchesActive}
                     onChange={(event) => setMcpUrl(event.target.value)}
-                    placeholder={gt("https://mcp.example.com/sse (no tokens or credentials)")}
+                    placeholder={gt("https://mcp.example.com/sse (avoid embedded secrets)")}
                     aria-label={gt("MCP template URL")}
                   />
                   <div className="grid gap-2 sm:grid-cols-2">
                     <Input
                       size="sm"
                       value={mcpDescription}
-                      disabled={roamingBusy}
+                      disabled={roamingBusy || !bundleMatchesActive}
                       onChange={(event) => setMcpDescription(event.target.value)}
                       placeholder={gt("Short description (optional)")}
                       aria-label={gt("MCP template description")}
@@ -625,7 +723,7 @@ export function EnvironmentProfileSection({
                     <Input
                       size="sm"
                       value={mcpEnvVars}
-                      disabled={roamingBusy}
+                      disabled={roamingBusy || !bundleMatchesActive}
                       onChange={(event) => setMcpEnvVars(event.target.value)}
                       placeholder={gt("Required env var names (e.g. DOCS_TOKEN)")}
                       aria-label={gt("Required environment variable names")}
@@ -634,7 +732,7 @@ export function EnvironmentProfileSection({
                   {mcpUrlTrimmed.length > 0 && !mcpUrlValid ? (
                     <p className="text-xs text-destructive">
                       {gt(
-                        "Use an https:// or loopback http:// URL without credentials, fragments, or secret query params.",
+                        "Use an https:// or loopback http:// endpoint URL without credentials, query strings, or fragments.",
                       )}
                     </p>
                   ) : null}
@@ -664,7 +762,8 @@ export function EnvironmentProfileSection({
                 </span>
                 <div className="grid gap-1.5">
                   {peerLinks.map((peer) => {
-                    const eligible = peer.access === "full-access" && canPushRoaming;
+                    const eligible =
+                      bundleMatchesActive && peer.access === "full-access" && canPushRoaming;
                     return (
                       <div
                         key={peer.environmentId}

@@ -6,17 +6,18 @@ import {
   PeerLinkProfileBundlePushBody,
   PeerLinkProfileBundlePushResponse,
   ProfileRoamingBundle,
+  type ProfileRoamingClearInput,
   ProfileRoamingError,
   type ProfileRoamingPushInput,
   type ProfileRoamingPushRefusalReason,
   type ProfileRoamingPushResult,
   type ProfileRoamingSaveInput,
-  type ProfileRoamingSource,
   type ProfileRoamingState,
   type RoamingMcpTemplate,
   type RoamingSkill,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -25,6 +26,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { HttpClient, HttpClientRequest } from "effect/http";
 
 import * as ServerConfig from "../config.ts";
@@ -35,12 +37,20 @@ import * as ServerEnvironment from "./ServerEnvironment.ts";
 
 const LINK_EXPIRY_HEADER = "x-t3-link-expires-at";
 const FRONTMATTER_PREFIX = /^---\r?\n/;
+const STAGED_SKILLS_DIR_PREFIX = "skills-v";
 
-const decodeBundleJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.toCodecJson(ProfileRoamingBundle)),
+const StoredRoamingManifest = Schema.Struct({
+  bundle: ProfileRoamingBundle,
+  activeSkillsDir: Schema.optionalKey(Schema.String),
+  sourceRevisions: Schema.optionalKey(Schema.Record(Schema.String, Schema.Int)),
+});
+type StoredRoamingManifest = typeof StoredRoamingManifest.Type;
+
+const decodeStoredManifestJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.toCodecJson(StoredRoamingManifest)),
 );
-const encodeBundleJson = Schema.encodeEffect(
-  Schema.fromJsonString(Schema.toCodecJson(ProfileRoamingBundle)),
+const encodeStoredManifestJson = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.toCodecJson(StoredRoamingManifest)),
 );
 const encodePushBody = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(PeerLinkProfileBundlePushBody)),
@@ -69,10 +79,26 @@ export class ProfileRoamingProfileMismatchError extends Schema.TaggedError<Profi
   }
 }
 
+export class ProfileRoamingStalePushError extends Schema.TaggedError<ProfileRoamingStalePushError>()(
+  "ProfileRoamingStalePushError",
+  {
+    sourceEnvironmentId: EnvironmentId,
+    incomingRevision: Schema.Int,
+    latestAppliedRevision: Schema.Int,
+  },
+) {
+  override get message(): string {
+    return `Ignoring stale roaming revision ${this.incomingRevision}; revision ${this.latestAppliedRevision} or newer has already been applied from this source.`;
+  }
+}
+
 export interface ProfileRoamingApplyInput {
   readonly profile: EnvironmentProfileId;
   readonly revision: number;
-  readonly source: ProfileRoamingSource;
+  readonly source: {
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+  };
   readonly skills: ReadonlyArray<RoamingSkill>;
   readonly mcpTemplates: ReadonlyArray<RoamingMcpTemplate>;
 }
@@ -101,13 +127,16 @@ const renderMaterializedSkill = (skill: RoamingSkill): string => {
   return `${header}${body}`;
 };
 
-const emptyBundle = (profile: EnvironmentProfileId): ProfileRoamingBundle => ({
-  profile,
-  revision: 0,
-  updatedAt: null,
-  source: null,
-  skills: [],
-  mcpTemplates: [],
+const emptyStoredManifest = (profile: EnvironmentProfileId): StoredRoamingManifest => ({
+  bundle: {
+    profile,
+    revision: 0,
+    updatedAt: null,
+    source: null,
+    skills: [],
+    mcpTemplates: [],
+  },
+  sourceRevisions: {},
 });
 
 const parseExpiryHeader = (value: string | undefined): Option.Option<DateTime.Utc> => {
@@ -123,6 +152,8 @@ const mapRemoteRefusalReason = (
   switch (errorCode) {
     case "profile_mismatch":
       return "profile_mismatch";
+    case "stale_revision":
+      return "stale_revision";
     case "insufficient_access":
       return "insufficient_access";
     case "mode_limit_exceeded":
@@ -141,12 +172,14 @@ export interface ProfileRoamingServiceShape {
   readonly save: (
     input: ProfileRoamingSaveInput,
   ) => Effect.Effect<ProfileRoamingState, ProfileRoamingError>;
-  readonly clear: () => Effect.Effect<ProfileRoamingState, ProfileRoamingError>;
+  readonly clear: (
+    input: ProfileRoamingClearInput,
+  ) => Effect.Effect<ProfileRoamingState, ProfileRoamingError>;
   readonly applyReceivedBundle: (
     input: ProfileRoamingApplyInput,
   ) => Effect.Effect<
     ProfileRoamingApplyResult,
-    ProfileRoamingProfileMismatchError | ProfileRoamingError
+    ProfileRoamingProfileMismatchError | ProfileRoamingStalePushError | ProfileRoamingError
   >;
   readonly push: (
     input: ProfileRoamingPushInput,
@@ -168,7 +201,13 @@ export const layer = Layer.effect(
     const http = yield* HttpClient.HttpClient;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const random = yield* SecureRandom.SecureRandom;
     const lock = Semaphore.makeUnsafe(1);
+
+    // Only the verified peer origin may receive the bearer token and roaming bundle.
+    const peerHttpClient = HttpClient.transform(http, (response) =>
+      Effect.provideService(response, FetchHttpClient.RequestInit, { redirect: "manual" }),
+    );
 
     const activeProfile = settings.getSettings.pipe(
       Effect.map((current) => current.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE),
@@ -185,43 +224,42 @@ export const layer = Layer.effect(
       return {
         roamingDir,
         bundlePath: path.join(roamingDir, "bundle.json"),
-        skillsDir: path.join(roamingDir, "skills"),
       };
     };
 
-    const readBundleForProfile = Effect.fn("ProfileRoamingService.readBundleForProfile")(function* (
-      profile: EnvironmentProfileId,
-    ) {
-      const { bundlePath } = pathsForProfile(profile);
-      const raw = yield* fs.readFileString(bundlePath).pipe(
-        Effect.asSome,
-        Effect.catchIf(
-          (cause) => cause._tag === "PlatformError" && cause.reason._tag === "NotFound",
-          () => Effect.succeed(Option.none<string>()),
-        ),
-        Effect.mapError(
-          (cause) =>
-            new ProfileRoamingError({
-              message: `Could not read roaming bundle for profile '${profile}': ${String(cause)}`,
-            }),
-        ),
-      );
-      if (Option.isNone(raw)) return emptyBundle(profile);
-      const decoded = yield* decodeBundleJson(raw.value).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProfileRoamingError({
-              message: `Could not parse roaming bundle for profile '${profile}': ${String(cause)}`,
-            }),
-        ),
-      );
-      if (decoded.profile !== profile) {
-        return yield* new ProfileRoamingError({
-          message: `Roaming bundle at '${bundlePath}' belongs to profile '${decoded.profile}', expected '${profile}'.`,
-        });
-      }
-      return decoded;
-    });
+    const readManifestForProfile = Effect.fn("ProfileRoamingService.readManifestForProfile")(
+      function* (profile: EnvironmentProfileId) {
+        const { bundlePath } = pathsForProfile(profile);
+        const raw = yield* fs.readFileString(bundlePath).pipe(
+          Effect.asSome,
+          Effect.catchIf(
+            (cause) => cause._tag === "PlatformError" && cause.reason._tag === "NotFound",
+            () => Effect.succeed(Option.none<string>()),
+          ),
+          Effect.mapError(
+            (cause) =>
+              new ProfileRoamingError({
+                message: `Could not read roaming bundle for profile '${profile}': ${String(cause)}`,
+              }),
+          ),
+        );
+        if (Option.isNone(raw)) return emptyStoredManifest(profile);
+        const decoded = yield* decodeStoredManifestJson(raw.value).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProfileRoamingError({
+                message: `Could not parse roaming bundle for profile '${profile}': ${String(cause)}`,
+              }),
+          ),
+        );
+        if (decoded.bundle.profile !== profile) {
+          return yield* new ProfileRoamingError({
+            message: `Roaming bundle at '${bundlePath}' belongs to profile '${decoded.bundle.profile}', expected '${profile}'.`,
+          });
+        }
+        return decoded;
+      },
+    );
 
     const writeAtomicFile = (directory: string, targetPath: string, content: string) =>
       Effect.scoped(
@@ -236,75 +274,63 @@ export const layer = Layer.effect(
         }),
       );
 
-    const persistBundle = Effect.fn("ProfileRoamingService.persistBundle")(function* (
+    // Stage the complete skill snapshot into a versioned directory, atomically commit
+    // bundle.json pointing at it, and only then prune superseded revision directories.
+    const persistManifest = Effect.fn("ProfileRoamingService.persistManifest")(function* (
       bundle: ProfileRoamingBundle,
+      sourceRevisions: Readonly<Record<string, number>>,
     ) {
-      const { roamingDir, bundlePath, skillsDir } = pathsForProfile(bundle.profile);
-      yield* fs.makeDirectory(skillsDir, { recursive: true, mode: PRIVATE_DIR_MODE }).pipe(
+      const { roamingDir, bundlePath } = pathsForProfile(bundle.profile);
+      const token = (yield* random.uuidV4()).slice(0, 8);
+      const skillsDirName = `${STAGED_SKILLS_DIR_PREFIX}${bundle.revision}-${token}`;
+      const stagedSkillsDir = path.join(roamingDir, skillsDirName);
+
+      const cleanupStaged = fs
+        .remove(stagedSkillsDir, { recursive: true, force: true })
+        .pipe(Effect.ignore);
+
+      yield* Effect.gen(function* () {
+        yield* fs.makeDirectory(stagedSkillsDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+        for (const skill of bundle.skills) {
+          const skillDir = path.join(stagedSkillsDir, skill.slug);
+          const skillFile = path.join(skillDir, "SKILL.md");
+          yield* writeAtomicFile(skillDir, skillFile, renderMaterializedSkill(skill));
+        }
+
+        const encoded = yield* encodeStoredManifestJson({
+          bundle,
+          activeSkillsDir: skillsDirName,
+          sourceRevisions,
+        });
+        yield* writeAtomicFile(roamingDir, bundlePath, `${encoded}\n`);
+      }).pipe(
+        Effect.onError(() => cleanupStaged),
         Effect.mapError(
           (cause) =>
             new ProfileRoamingError({
-              message: `Could not create roaming skills directory: ${String(cause)}`,
+              message: `Could not persist roaming bundle for profile '${bundle.profile}': ${String(cause)}`,
             }),
         ),
       );
 
-      const desiredSlugs = new Set<string>(bundle.skills.map((skill) => skill.slug));
-      for (const skill of bundle.skills) {
-        const skillDir = path.join(skillsDir, skill.slug);
-        const skillFile = path.join(skillDir, "SKILL.md");
-        yield* writeAtomicFile(skillDir, skillFile, renderMaterializedSkill(skill)).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProfileRoamingError({
-                message: `Could not write roaming skill '${skill.slug}': ${String(cause)}`,
-              }),
-          ),
-        );
-      }
-
-      const existingEntries = yield* fs
-        .readDirectory(skillsDir)
+      const entries = yield* fs
+        .readDirectory(roamingDir)
         .pipe(Effect.orElseSucceed(() => [] as Array<string>));
-      for (const entry of existingEntries) {
-        if (desiredSlugs.has(entry)) continue;
-        yield* fs.remove(path.join(skillsDir, entry), { recursive: true, force: true }).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProfileRoamingError({
-                message: `Could not clean up removed roaming skill '${entry}': ${String(cause)}`,
-              }),
-          ),
-        );
+      for (const entry of entries) {
+        if (entry === skillsDirName) continue;
+        if (!entry.startsWith(STAGED_SKILLS_DIR_PREFIX) && entry !== "skills") continue;
+        yield* fs
+          .remove(path.join(roamingDir, entry), { recursive: true, force: true })
+          .pipe(Effect.ignore);
       }
 
-      const encoded = yield* encodeBundleJson(bundle).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProfileRoamingError({
-              message: `Could not encode roaming bundle: ${String(cause)}`,
-            }),
-        ),
-      );
-      yield* writeAtomicFile(roamingDir, bundlePath, `${encoded}\n`).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProfileRoamingError({
-              message: `Could not write roaming bundle manifest: ${String(cause)}`,
-            }),
-        ),
-      );
-
-      return { bundle, skillsDirectory: skillsDir } satisfies ProfileRoamingState;
+      return { bundle } satisfies ProfileRoamingState;
     });
 
     const get = Effect.fn("ProfileRoamingService.get")(function* () {
       const profile = yield* activeProfile;
-      const bundle = yield* readBundleForProfile(profile);
-      return {
-        bundle,
-        skillsDirectory: pathsForProfile(profile).skillsDir,
-      } satisfies ProfileRoamingState;
+      const stored = yield* readManifestForProfile(profile);
+      return { bundle: stored.bundle } satisfies ProfileRoamingState;
     });
 
     const save = Effect.fn("ProfileRoamingService.save")(function* (
@@ -312,37 +338,59 @@ export const layer = Layer.effect(
     ) {
       return yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const profile = yield* activeProfile;
-          const current = yield* readBundleForProfile(profile);
+          const currentProfile = yield* activeProfile;
+          if (currentProfile !== input.profile) {
+            return yield* new ProfileRoamingError({
+              message: `Active profile changed to '${currentProfile}'; reload before saving changes for '${input.profile}'.`,
+            });
+          }
+          const stored = yield* readManifestForProfile(currentProfile);
+          if (stored.bundle.revision !== input.expectedRevision) {
+            return yield* new ProfileRoamingError({
+              message: `Profile '${currentProfile}' changed to revision ${stored.bundle.revision}; reload before saving.`,
+            });
+          }
           const now = yield* DateTime.now;
           const next: ProfileRoamingBundle = {
-            profile,
-            revision: current.revision + 1,
+            profile: currentProfile,
+            revision: stored.bundle.revision + 1,
             updatedAt: now,
             source: null,
             skills: input.skills,
             mcpTemplates: input.mcpTemplates,
           };
-          return yield* persistBundle(next);
+          return yield* persistManifest(next, stored.sourceRevisions ?? {});
         }),
       );
     });
 
-    const clear = Effect.fn("ProfileRoamingService.clear")(function* () {
+    const clear = Effect.fn("ProfileRoamingService.clear")(function* (
+      input: ProfileRoamingClearInput,
+    ) {
       return yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const profile = yield* activeProfile;
-          const current = yield* readBundleForProfile(profile);
+          const currentProfile = yield* activeProfile;
+          if (currentProfile !== input.profile) {
+            return yield* new ProfileRoamingError({
+              message: `Active profile changed to '${currentProfile}'; reload before clearing '${input.profile}'.`,
+            });
+          }
+          const stored = yield* readManifestForProfile(currentProfile);
+          if (stored.bundle.revision !== input.expectedRevision) {
+            return yield* new ProfileRoamingError({
+              message: `Profile '${currentProfile}' changed to revision ${stored.bundle.revision}; reload before clearing.`,
+            });
+          }
           const now = yield* DateTime.now;
           const next: ProfileRoamingBundle = {
-            profile,
-            revision: current.revision + 1,
+            profile: currentProfile,
+            revision: stored.bundle.revision + 1,
             updatedAt: now,
             source: null,
             skills: [],
             mcpTemplates: [],
           };
-          return yield* persistBundle(next);
+          return yield* persistManifest(next, stored.sourceRevisions ?? {});
         }),
       );
     });
@@ -359,18 +407,51 @@ export const layer = Layer.effect(
               requestedProfile: input.profile,
             });
           }
-          const current = yield* readBundleForProfile(currentProfile);
+          const stored = yield* readManifestForProfile(currentProfile);
+          const sourceRevisions = stored.sourceRevisions ?? {};
+          const prevSourceRevision = sourceRevisions[input.source.environmentId];
+          if (prevSourceRevision !== undefined) {
+            const isIdempotentRetry =
+              input.revision === prevSourceRevision &&
+              stored.bundle.source?.environmentId === input.source.environmentId &&
+              stored.bundle.source.revision === input.revision;
+            if (isIdempotentRetry) {
+              const appliedAt = stored.bundle.updatedAt ?? (yield* DateTime.now);
+              return {
+                profile: currentProfile,
+                revision: stored.bundle.revision,
+                appliedAt,
+                skillCount: stored.bundle.skills.length,
+                mcpTemplateCount: stored.bundle.mcpTemplates.length,
+              } satisfies ProfileRoamingApplyResult;
+            }
+            if (input.revision <= prevSourceRevision) {
+              return yield* new ProfileRoamingStalePushError({
+                sourceEnvironmentId: input.source.environmentId,
+                incomingRevision: input.revision,
+                latestAppliedRevision: prevSourceRevision,
+              });
+            }
+          }
+
           const now = yield* DateTime.now;
-          const nextRevision = Math.max(current.revision + 1, input.revision);
+          const nextRevision = stored.bundle.revision + 1;
           const next: ProfileRoamingBundle = {
             profile: currentProfile,
             revision: nextRevision,
             updatedAt: now,
-            source: input.source,
+            source: {
+              environmentId: input.source.environmentId,
+              label: input.source.label,
+              revision: input.revision,
+            },
             skills: input.skills,
             mcpTemplates: input.mcpTemplates,
           };
-          yield* persistBundle(next);
+          yield* persistManifest(next, {
+            ...sourceRevisions,
+            [input.source.environmentId]: input.revision,
+          });
           return {
             profile: currentProfile,
             revision: nextRevision,
@@ -399,6 +480,13 @@ export const layer = Layer.effect(
         reason,
         message,
       });
+
+      if (bundle.profile !== input.profile) {
+        return refusal(
+          "profile_mismatch",
+          `Active profile changed to '${bundle.profile}'; reload before pushing '${input.profile}'.`,
+        );
+      }
 
       if (!(yield* peerLinks.enabled)) {
         return refusal("disabled", PeerLinks.LINKED_ENVIRONMENTS_OFF);
@@ -453,7 +541,7 @@ export const layer = Layer.effect(
         ),
       );
 
-      const responseResult = yield* http
+      const responseResult = yield* peerHttpClient
         .execute(
           HttpClientRequest.post(`${resolved.url}${PEER_LINK_PROFILE_BUNDLE_ROUTE}`).pipe(
             HttpClientRequest.setHeaders({
@@ -463,7 +551,16 @@ export const layer = Layer.effect(
             HttpClientRequest.bodyText(bodyJson, "application/json"),
           ),
         )
-        .pipe(Effect.timeout(PeerLinks.probeTimeout(resolved.url)), Effect.result);
+        .pipe(
+          Effect.flatMap((response) =>
+            response.text.pipe(
+              Effect.orElseSucceed(() => ""),
+              Effect.map((text) => ({ response, text })),
+            ),
+          ),
+          Effect.timeout(PeerLinks.probeTimeout(resolved.url)),
+          Effect.result,
+        );
 
       if (responseResult._tag === "Failure") {
         const message = `Could not reach ${resolved.link.label} to push profile '${bundle.profile}'.`;
@@ -471,12 +568,18 @@ export const layer = Layer.effect(
         return refusal("unreachable", message);
       }
 
-      const response = responseResult.success;
+      const { response, text: responseText } = responseResult.success;
       const expiry = parseExpiryHeader(response.headers[LINK_EXPIRY_HEADER]);
       if (Option.isSome(expiry)) {
         yield* peerLinks.recordExpiry(input.environmentId, expiry.value);
       }
-      const responseText = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
+
+      if (response.status >= 300 && response.status < 400) {
+        return refusal(
+          "rejected",
+          `${resolved.link.label} attempted a redirect on the profile roaming endpoint.`,
+        );
+      }
 
       if (response.status !== 200) {
         const parsed = decodeRefusalJson(responseText);

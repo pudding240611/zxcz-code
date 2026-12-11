@@ -11,9 +11,12 @@ const MAX_ROAMING_SKILL_CONTENT_BYTES = 64 * 1024;
 const MAX_ROAMING_MCP_TEMPLATES = 16;
 const MAX_ROAMING_REQUIRED_ENV_VARS = 8;
 
+/** Shared UTF-8 JSON budget enforced on both local save and Hub-to-peer HTTP push. */
+export const MAX_ROAMING_BUNDLE_JSON_BYTES = 2 * 1024 * 1024;
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const SECRET_QUERY_KEY_PATTERN =
-  /(?:token|secret|key|auth|password|passwd|pwd|sig|signature|credential|bearer|cookie|session)/iu;
+const OBVIOUS_SECRET_PATH_PATTERN =
+  /(?:^|\/)(?:sk-[a-z0-9_-]{8,}|gh[po]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|xox[bp]-[a-z0-9-]{10,}|AIza[a-z0-9_-]{12,})(?:\/|$)/iu;
 
 const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).byteLength;
 
@@ -31,10 +34,8 @@ export const isValidNonSecretMcpUrl = (raw: string): boolean => {
     (parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()));
   if (!allowedProtocol) return false;
   if (parsed.username.length > 0 || parsed.password.length > 0) return false;
-  if (parsed.hash.length > 0) return false;
-  for (const [key] of parsed.searchParams) {
-    if (SECRET_QUERY_KEY_PATTERN.test(key)) return false;
-  }
+  if (parsed.search.length > 0 || parsed.hash.length > 0) return false;
+  if (OBVIOUS_SECRET_PATH_PATTERN.test(parsed.pathname)) return false;
   return true;
 };
 
@@ -43,6 +44,11 @@ const hasUniqueStrings = (values: ReadonlyArray<string>): boolean =>
 
 const hasUniqueSlugs = (items: ReadonlyArray<{ readonly slug: string }>): boolean =>
   new Set(items.map((item) => item.slug)).size === items.length;
+
+const fitsEncodedBundleBudget = (bundle: {
+  readonly skills: ReadonlyArray<unknown>;
+  readonly mcpTemplates: ReadonlyArray<unknown>;
+}): boolean => utf8ByteLength(JSON.stringify(bundle)) <= MAX_ROAMING_BUNDLE_JSON_BYTES;
 
 export const RoamingEntrySlug = Schema.String.check(
   Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,63}$/u),
@@ -54,9 +60,9 @@ export type RoamingEnvVarName = typeof RoamingEnvVarName.Type;
 
 export const RoamingNonSecretMcpUrl = Schema.String.check(
   Schema.makeFilter(isValidNonSecretMcpUrl, {
-    title: "Non-secret HTTPS or loopback MCP URL",
+    title: "HTTPS or loopback MCP endpoint URL",
     description:
-      "Must be an https:// (or loopback http://) URL without embedded credentials, fragments, or secret-named query parameters.",
+      "Must be an https:// (or loopback http://) endpoint URL without credentials, query strings, or fragments.",
   }),
 );
 export type RoamingNonSecretMcpUrl = typeof RoamingNonSecretMcpUrl.Type;
@@ -110,6 +116,7 @@ export const RoamingMcpTemplateList = Schema.Array(RoamingMcpTemplate).check(
 export const ProfileRoamingSource = Schema.Struct({
   environmentId: EnvironmentId,
   label: TrimmedNonEmptyString,
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
 });
 export type ProfileRoamingSource = typeof ProfileRoamingSource.Type;
 
@@ -125,17 +132,36 @@ export type ProfileRoamingBundle = typeof ProfileRoamingBundle.Type;
 
 export const ProfileRoamingState = Schema.Struct({
   bundle: ProfileRoamingBundle,
-  skillsDirectory: TrimmedNonEmptyString,
 });
 export type ProfileRoamingState = typeof ProfileRoamingState.Type;
 
+export const ProfileRoamingGetInput = Schema.Struct({
+  /** Client-only cache key so switching active profiles on any device triggers a fresh query. */
+  profile: Schema.optionalKey(EnvironmentProfileId),
+});
+export type ProfileRoamingGetInput = typeof ProfileRoamingGetInput.Type;
+
 export const ProfileRoamingSaveInput = Schema.Struct({
+  profile: EnvironmentProfileId,
+  expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   skills: RoamingSkillList,
   mcpTemplates: RoamingMcpTemplateList,
-});
+}).check(
+  Schema.makeFilter(fitsEncodedBundleBudget, {
+    title: "Profile roaming bundle size limit",
+    description: `Encoded bundle must not exceed ${MAX_ROAMING_BUNDLE_JSON_BYTES} bytes.`,
+  }),
+);
 export type ProfileRoamingSaveInput = typeof ProfileRoamingSaveInput.Type;
 
+export const ProfileRoamingClearInput = Schema.Struct({
+  profile: EnvironmentProfileId,
+  expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type ProfileRoamingClearInput = typeof ProfileRoamingClearInput.Type;
+
 export const ProfileRoamingPushInput = Schema.Struct({
+  profile: EnvironmentProfileId,
   environmentId: EnvironmentId,
 });
 export type ProfileRoamingPushInput = typeof ProfileRoamingPushInput.Type;
@@ -146,6 +172,7 @@ export const ProfileRoamingPushRefusalReason = Schema.Literals([
   "insufficient_access",
   "incompatible",
   "profile_mismatch",
+  "stale_revision",
   "mode_limit_exceeded",
   "unreachable",
   "rejected",
@@ -169,7 +196,12 @@ export const PeerLinkProfileBundlePushBody = Schema.Struct({
   sourceEnvironmentId: EnvironmentId,
   skills: RoamingSkillList,
   mcpTemplates: RoamingMcpTemplateList,
-});
+}).check(
+  Schema.makeFilter(fitsEncodedBundleBudget, {
+    title: "Profile roaming push payload size limit",
+    description: `Encoded bundle must not exceed ${MAX_ROAMING_BUNDLE_JSON_BYTES} bytes.`,
+  }),
+);
 export type PeerLinkProfileBundlePushBody = typeof PeerLinkProfileBundlePushBody.Type;
 
 export const PeerLinkProfileBundlePushResponse = Schema.Struct({

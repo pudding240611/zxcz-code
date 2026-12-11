@@ -3025,7 +3025,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.profileRoamingGet]: () => profileRoaming.get(),
         [WS_METHODS.profileRoamingSave]: (input) => profileRoaming.save(input),
-        [WS_METHODS.profileRoamingClear]: () => profileRoaming.clear(),
+        [WS_METHODS.profileRoamingClear]: (input) => profileRoaming.clear(input),
         [WS_METHODS.profileRoamingPush]: (input) => profileRoaming.push(input),
         [WS_METHODS.serverGetSettings]: (_input) =>
           Effect.map(serverSettings.getSettings, (settings) =>

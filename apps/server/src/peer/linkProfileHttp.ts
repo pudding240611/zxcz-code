@@ -1,4 +1,5 @@
 import {
+  MAX_ROAMING_BUNDLE_JSON_BYTES,
   PEER_LINK_PROFILE_BUNDLE_ROUTE,
   PeerLinkProfileBundlePushBody,
   PeerLinkProfileBundlePushResponse,
@@ -7,16 +8,18 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ProfileRoamingService from "../environment/ProfileRoamingService.ts";
-import * as PeerLinks from "./PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as PeerLinks from "./PeerLinks.ts";
 
 const NO_STORE = { "cache-control": "no-store" };
 const LINK_EXPIRY_HEADER = "x-t3-link-expires-at";
-const MAX_PROFILE_BUNDLE_BODY_BYTES = 3 * 1024 * 1024;
+// Allow small envelope overhead (profile, revision, sourceEnvironmentId) above the bundle cap.
+const MAX_HTTP_BODY_BYTES = MAX_ROAMING_BUNDLE_JSON_BYTES + 16 * 1024;
 
 const decodePushBody = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.toCodecJson(PeerLinkProfileBundlePushBody)),
@@ -35,6 +38,42 @@ const withLinkExpiry = (
   expiresAt === undefined
     ? response
     : HttpServerResponse.setHeader(response, LINK_EXPIRY_HEADER, DateTime.formatIso(expiresAt));
+
+const readBoundedBodyText = (
+  request: HttpServerRequest.HttpServerRequest,
+  maxBytes: number,
+): Effect.Effect<string, "too_large" | "read_failed"> => {
+  const declaredLength = request.headers["content-length"];
+  if (declaredLength !== undefined) {
+    const parsedLength = Number.parseInt(declaredLength, 10);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      return Effect.fail("too_large");
+    }
+  }
+  const chunks: Array<Uint8Array> = [];
+  let totalBytes = 0;
+  return request.stream.pipe(
+    Stream.mapError(() => "read_failed" as const),
+    Stream.runForEach((chunk) => {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        return Effect.fail("too_large" as const);
+      }
+      chunks.push(chunk);
+      return Effect.void;
+    }),
+    Effect.map(() => {
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return new TextDecoder("utf-8", { fatal: true }).decode(merged);
+    }),
+    Effect.catchDefect(() => Effect.fail("read_failed" as const)),
+  );
+};
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -100,20 +139,21 @@ export const layer = Layer.unwrap(
           );
         }
 
-        const rawBody = yield* request.text.pipe(Effect.option);
-        if (rawBody._tag === "None") {
-          return refusal(400, "invalid_request", "Could not read roaming bundle request body.");
-        }
-        if (new TextEncoder().encode(rawBody.value).byteLength > MAX_PROFILE_BUNDLE_BODY_BYTES) {
-          return refusal(413, "payload_too_large", "Roaming bundle exceeds maximum allowed size.");
+        const rawBody = yield* readBoundedBodyText(request, MAX_HTTP_BODY_BYTES).pipe(
+          Effect.result,
+        );
+        if (rawBody._tag === "Failure") {
+          return rawBody.failure === "too_large"
+            ? refusal(413, "payload_too_large", "Roaming bundle exceeds maximum allowed size.")
+            : refusal(400, "invalid_request", "Could not read roaming bundle request body.");
         }
 
-        const body = yield* decodePushBody(rawBody.value).pipe(Effect.option);
+        const body = yield* decodePushBody(rawBody.success).pipe(Effect.option);
         if (body._tag === "None") {
           return refusal(
             400,
             "invalid_request",
-            "Roaming bundle failed validation (check skill slugs, non-secret HTTPS/loopback MCP URLs, and limits).",
+            "Roaming bundle failed validation (check skill slugs, HTTPS/loopback MCP URLs, and size limits).",
           );
         }
 
@@ -134,6 +174,9 @@ export const layer = Layer.unwrap(
         if (applied._tag === "Failure") {
           if (applied.failure._tag === "ProfileRoamingProfileMismatchError") {
             return refusal(409, "profile_mismatch", applied.failure.message);
+          }
+          if (applied.failure._tag === "ProfileRoamingStalePushError") {
+            return refusal(409, "stale_revision", applied.failure.message);
           }
           return refusal(500, "profile_roaming_failed", applied.failure.message);
         }

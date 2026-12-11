@@ -50,10 +50,12 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     tag: WS_METHODS.peerLinksNames,
     staleTimeMs: 10_000,
   });
+  const roamingVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
   const profileRoamingState = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:profile-roaming:get",
     tag: WS_METHODS.profileRoamingGet,
     staleTimeMs: 5_000,
+    refreshTrigger: ({ environmentId }) => roamingVersion(environmentId),
   });
   const controlStateVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
   const refreshLinks = (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>
@@ -217,7 +219,7 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       tag: WS_METHODS.profileRoamingSave,
       onSuccess: ({ environmentId }, registry) =>
         Effect.sync(() => {
-          registry.refresh(profileRoamingState({ environmentId, input: {} }));
+          registry.update(roamingVersion(environmentId), (version) => version + 1);
         }),
     }),
     clearProfileRoaming: createEnvironmentRpcCommand(runtime, {
@@ -225,7 +227,7 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       tag: WS_METHODS.profileRoamingClear,
       onSuccess: ({ environmentId }, registry) =>
         Effect.sync(() => {
-          registry.refresh(profileRoamingState({ environmentId, input: {} }));
+          registry.update(roamingVersion(environmentId), (version) => version + 1);
         }),
     }),
     pushProfileRoaming: createEnvironmentRpcCommand(runtime, {
@@ -237,7 +239,7 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       },
       onSuccess: ({ environmentId, input }, registry) =>
         Effect.sync(() => {
-          registry.refresh(profileRoamingState({ environmentId: input.environmentId, input: {} }));
+          registry.update(roamingVersion(input.environmentId), (version) => version + 1);
           registry.refresh(list({ environmentId, input: {} }));
         }),
     }),
