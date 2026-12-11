@@ -1012,6 +1012,8 @@ it.live(
           `${ORIGIN}/mcp?`,
           `${ORIGIN}/mcp?extra=1`,
           "https://user:pass@box.example.ts.net/mcp",
+          "https://@box.example.ts.net/mcp",
+          "https://:@box.example.ts.net/mcp",
         ]) {
           const res = yield* handler(
             postJson("/oauth/mcp/approval", {

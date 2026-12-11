@@ -136,10 +136,23 @@ export const redirectMatches = (registered: string, presented: string): boolean 
 const PEER_LINKS_DISABLED_MESSAGE =
   'Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its zxcz Code home (~/.t3 by default).';
 
+const hasAuthorityUserinfo = (raw: string): boolean => {
+  const schemeEnd = raw.indexOf(":");
+  if (schemeEnd <= 0) return false;
+  const afterScheme = raw.slice(schemeEnd + 1);
+  const withoutSlashes = afterScheme.replace(/^[/\\]+/u, "");
+  if (withoutSlashes.length === afterScheme.length) return false;
+  const authorityEnd = withoutSlashes.search(/[/\\?#]/u);
+  const authority = authorityEnd === -1 ? withoutSlashes : withoutSlashes.slice(0, authorityEnd);
+  return authority.includes("@");
+};
+
 const sameResource = (urls: McpOAuthUrls, presented: string | undefined): boolean => {
   if (presented === undefined) return true;
-  // URL.hash and URL.search miss empty fragments/queries; RFC 8707 §2 forbids fragments and our resource URI has no query or userinfo.
-  if (presented.includes("#") || presented.includes("?")) return false;
+  // URL.hash, URL.search, and URL.username miss empty delimiters (`#`, `?`, `@`); RFC 8707 §2 forbids fragments and our resource URI has no query or userinfo.
+  if (presented.includes("#") || presented.includes("?") || hasAuthorityUserinfo(presented)) {
+    return false;
+  }
   try {
     const url = new URL(presented);
     if (url.search !== "" || url.username !== "" || url.password !== "") return false;

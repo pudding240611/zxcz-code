@@ -7,7 +7,9 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
@@ -1211,10 +1213,34 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
     );
 
     it.effect(
-      "refuses approving a revoked connect request and consumes proof on renewable pairing exchange",
+      "serializes concurrent connect approval against revocation and leaves pairing link unspent on rejected DPoP proof",
       () =>
         Effect.gen(function* () {
-          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const pairingLinks = yield* PairingGrantStore.PairingGrantStore;
+          const revokeEntered = yield* Deferred.make<void>();
+          const releaseRevoke = yield* Deferred.make<void>();
+          let approveEntered = false;
+          const serverAuth = yield* EnvironmentAuth.make.pipe(
+            Effect.provideService(PairingGrantStore.PairingGrantStore, {
+              ...pairingLinks,
+              revoke: (id) =>
+                Deferred.succeed(revokeEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseRevoke)),
+                  Effect.andThen(pairingLinks.revoke(id)),
+                ),
+              approveConnectRequest: (id) =>
+                Effect.sync(() => {
+                  approveEntered = true;
+                }).pipe(Effect.andThen(pairingLinks.approveConnectRequest(id))),
+            }),
+            Effect.provide(
+              Layer.merge(
+                ManagedPolicy.layerTest(),
+                ServerSecretStore.layer.pipe(Layer.provideMerge(layerServerConfig())),
+              ),
+            ),
+          );
+
           const key = makeDpopKey();
           yield* serverAuth.issueConnectCredential({
             proofKeyThumbprint: key.thumbprint,
@@ -1223,11 +1249,27 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           const activeLinks = yield* serverAuth.listPairingLinks();
           const connectLink = activeLinks.find((link) => link.connectDeviceRequest !== undefined);
           expect(connectLink).toBeDefined();
-          expect(yield* serverAuth.revokePairingLink(connectLink!.id)).toBe(true);
-          expect(yield* serverAuth.approveConnectDevice(connectLink!.id)).toBe(false);
+
+          const revokeFiber = yield* Effect.forkChild(
+            serverAuth.revokePairingLink(connectLink!.id),
+          );
+          yield* Deferred.await(revokeEntered);
+
+          // Starting approval while revocation is in flight must wait behind connectTrustLock
+          // and then observe the revoked request instead of trusting the device.
+          const approveFiber = yield* Effect.forkChild(
+            serverAuth.approveConnectDevice(connectLink!.id),
+          );
+          yield* Effect.yieldNow;
+          expect(approveEntered).toBe(false);
+
+          yield* Deferred.succeed(releaseRevoke, undefined);
+          expect(yield* Fiber.join(revokeFiber)).toBe(true);
+          expect(yield* Fiber.join(approveFiber)).toBe(false);
           expect(yield* serverAuth.listConnectDevices()).toEqual([]);
 
-          // Renewable pairing-link exchange invokes consumeProof so a replayed proof is rejected.
+          // Renewable pairing-link exchange rolls back link consumption when consumeProof rejects,
+          // so a subsequent attempt with a fresh proof can still redeem the same pairing link.
           const firstPairing = yield* serverAuth.issuePairingCredential();
           const secondPairing = yield* serverAuth.issuePairingCredential();
           let consumed = 0;
@@ -1258,6 +1300,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           if (replay._tag === "ServerAuthInvalidCredentialError") {
             expect(replay.dpopFailureReason).toBe("replay");
           }
+
+          // Retrying the same pairing link with a fresh proof succeeds because the replay did not spend it.
+          const retried = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            secondPairing.credential,
+            undefined,
+            requestMetadata,
+            { proofKeyThumbprint: key.thumbprint, consumeProof: Effect.void },
+          );
+          expect(retried.token_type).toBe("DPoP");
         }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
   },

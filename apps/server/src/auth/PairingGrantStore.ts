@@ -295,7 +295,7 @@ export class PairingGrantStore extends Context.Service<
     >;
     readonly streamChanges: Stream.Stream<BootstrapCredentialChange>;
     readonly revoke: (id: string) => Effect.Effect<boolean, BootstrapCredentialInternalError>;
-    readonly consume: (
+    readonly consume: <E = never>(
       credential: string,
       input?: {
         readonly proofKeyThumbprint?: string;
@@ -303,8 +303,10 @@ export class PairingGrantStore extends Context.Service<
         /** All scopes must be granted; requestedScopes only requires an overlap for OAuth. */
         readonly requiredScopes?: ReadonlyArray<AuthEnvironmentScope>;
         readonly allowedSubject?: string;
+        /** Runs inside the consumption transaction so a rejection leaves the link unspent. */
+        readonly beforeCommit?: (grant: BootstrapGrant) => Effect.Effect<void, E>;
       },
-    ) => Effect.Effect<BootstrapGrant, BootstrapCredentialError>;
+    ) => Effect.Effect<BootstrapGrant, BootstrapCredentialError | E>;
   }
 >()("t3/auth/PairingGrantStore") {}
 
@@ -322,6 +324,23 @@ type ConsumeResult =
       readonly _tag: "success";
       readonly grant: BootstrapGrant;
     };
+
+const toBootstrapGrant = (row: AuthPairingLinks.AuthPairingLinkRecord): BootstrapGrant => ({
+  method: row.method,
+  scopes: row.scopes,
+  subject: row.subject,
+  ...(row.label ? { label: row.label } : {}),
+  ...(row.proofKeyThumbprint ? { proofKeyThumbprint: row.proofKeyThumbprint } : {}),
+  expiresAt: row.expiresAt,
+});
+
+class BeforeCommitRejection<E> {
+  readonly _tag = "BeforeCommitRejection" as const;
+  readonly error: E;
+  constructor(error: E) {
+    this.error = error;
+  }
+}
 
 const DEFAULT_ONE_TIME_TOKEN_TTL_MINUTES = Duration.minutes(5);
 
@@ -531,7 +550,16 @@ const make = Effect.gen(function* () {
   });
 
   const consume: PairingGrantStore["Service"]["consume"] = Effect.fn("PairingGrantStore.consume")(
-    function* (credential, input) {
+    function* <E = never>(
+      credential: string,
+      input?: {
+        readonly proofKeyThumbprint?: string;
+        readonly requestedScopes?: ReadonlyArray<AuthEnvironmentScope>;
+        readonly requiredScopes?: ReadonlyArray<AuthEnvironmentScope>;
+        readonly allowedSubject?: string;
+        readonly beforeCommit?: (grant: BootstrapGrant) => Effect.Effect<void, E>;
+      },
+    ) {
       const now = yield* DateTime.now;
       if (yield* consumeRotatingDesktopToken(credential, now.epochMilliseconds)) {
         return {
@@ -644,34 +672,42 @@ const make = Effect.gen(function* () {
         : (parseMcpApprovalCode(credential)?.code ?? credential);
 
       // Check scopes in the UPDATE so rejected requests cannot spend one-time links.
+      const beforeCommit = input?.beforeCommit;
       const consumed = yield* pairingLinks
-        .consumeAvailable({
-          credential: pairingCredential,
-          proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
-          ...(input?.requestedScopes !== undefined
-            ? { requestedScopes: input.requestedScopes }
-            : {}),
-          ...(input?.requiredScopes !== undefined ? { requiredScopes: input.requiredScopes } : {}),
-          ...(input?.allowedSubject ? { allowedSubject: input.allowedSubject } : {}),
-          consumedAt: now,
-          now,
-        })
-        .pipe(Effect.mapError((cause) => new BootstrapCredentialConsumeAvailableError({ cause })));
+        .consumeAvailable(
+          {
+            credential: pairingCredential,
+            proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
+            ...(input?.requestedScopes !== undefined
+              ? { requestedScopes: input.requestedScopes }
+              : {}),
+            ...(input?.requiredScopes !== undefined
+              ? { requiredScopes: input.requiredScopes }
+              : {}),
+            ...(input?.allowedSubject ? { allowedSubject: input.allowedSubject } : {}),
+            consumedAt: now,
+            now,
+          },
+          beforeCommit
+            ? (row) =>
+                beforeCommit(toBootstrapGrant(row)).pipe(
+                  Effect.mapError((error) => new BeforeCommitRejection(error)),
+                )
+            : undefined,
+        )
+        .pipe(
+          Effect.mapError((cause): BootstrapCredentialError | E =>
+            cause instanceof BeforeCommitRejection
+              ? cause.error
+              : new BootstrapCredentialConsumeAvailableError({ cause }),
+          ),
+        );
 
       if (Option.isSome(consumed)) {
         if (!consumed.value.subject.startsWith(AuthPairingLinks.MCP_APPROVAL_SUBJECT_PREFIX)) {
           yield* emitRemoved(consumed.value.id);
         }
-        return {
-          method: consumed.value.method,
-          scopes: consumed.value.scopes,
-          subject: consumed.value.subject,
-          ...(consumed.value.label ? { label: consumed.value.label } : {}),
-          ...(consumed.value.proofKeyThumbprint
-            ? { proofKeyThumbprint: consumed.value.proofKeyThumbprint }
-            : {}),
-          expiresAt: consumed.value.expiresAt,
-        } satisfies BootstrapGrant;
+        return toBootstrapGrant(consumed.value);
       }
 
       const matching = yield* pairingLinks

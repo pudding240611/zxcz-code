@@ -334,7 +334,7 @@ describe("verifyDpopProof", () => {
     assert.equal(result.reason, "Invalid DPoP JWT header.");
   });
 
-  it("rejects non-canonical base64url encodings in JWK coordinates and signatures", () => {
+  it("rejects non-canonical base64url encodings in JWT segments, JWK coordinates, and signatures", () => {
     const [headerB64, payloadB64, signatureB64] = proof.split(".");
     const paddedSignature = verifyDpopProof({
       proof: `${headerB64}.${payloadB64}.${signatureB64}==`,
@@ -343,6 +343,30 @@ describe("verifyDpopProof", () => {
       nowEpochSeconds: 101,
     });
     assert.equal(paddedSignature.ok, false);
+
+    const signSegments = (header: string, payload: string) => {
+      const signingInput = `${header}.${payload}`;
+      const sig = NodeCrypto.sign("sha256", Buffer.from(signingInput, "utf8"), {
+        key: privateKey,
+        dsaEncoding: "ieee-p1363",
+      });
+      return `${signingInput}.${sig.toString("base64url")}`;
+    };
+    const paddedHeader = verifyDpopProof({
+      proof: signSegments(`${headerB64}=`, payloadB64!),
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      nowEpochSeconds: 101,
+    });
+    assert.equal(paddedHeader.ok, false);
+
+    const paddedPayload = verifyDpopProof({
+      proof: signSegments(headerB64!, `${payloadB64}=`),
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      nowEpochSeconds: 101,
+    });
+    assert.equal(paddedPayload.ok, false);
 
     const paddedJwkProof = signDpopProof({
       method: "POST",
