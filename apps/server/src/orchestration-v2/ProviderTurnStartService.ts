@@ -2503,6 +2503,74 @@ export const layer: Layer.Layer<
         }
         return null;
       });
+      let abortedBeforeStart = false;
+      const abortUnstartedDelegatedWake = Effect.gen(function* () {
+        abortedBeforeStart = true;
+        if (!(yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))) {
+          return;
+        }
+        const abortedAt = yield* DateTime.now;
+        const written = yield* eventSink
+          .writeIfRunCurrent({
+            threadId: projection.thread.id,
+            runId: run.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "running",
+            events: [
+              {
+                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                type: "run-attempt.updated",
+                threadId: projection.thread.id,
+                runId: run.id,
+                nodeId: rootNode.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: abortedAt,
+                payload: {
+                  ...runningAttempt,
+                  status: "interrupted",
+                  completedAt: abortedAt,
+                },
+              },
+              {
+                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                type: "node.updated",
+                threadId: projection.thread.id,
+                runId: run.id,
+                nodeId: rootNode.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: abortedAt,
+                payload: {
+                  ...runningRootNode,
+                  status: "interrupted",
+                  completedAt: abortedAt,
+                },
+              },
+              {
+                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                type: "run.updated",
+                threadId: projection.thread.id,
+                runId: run.id,
+                nodeId: rootNode.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: abortedAt,
+                payload: {
+                  ...runningRun,
+                  status: "interrupted",
+                  completedAt: abortedAt,
+                },
+              },
+            ],
+          })
+          .pipe(Effect.orElseSucceed(() => ({ committed: false })));
+        if (written.committed) {
+          yield* turnAnalytics.runSettled({
+            runId: run.id,
+            status: "interrupted",
+            completedAt: abortedAt,
+            childrenRunning: false,
+          });
+        }
+      }).pipe(Effect.ignore);
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
         (subagent) =>
@@ -2688,6 +2756,7 @@ export const layer: Layer.Layer<
             const latestTurnUserText = yield* resolveActiveDelegatedCompletionUserText;
             if (latestTurnUserText === null) {
               yield* delivery.unsent.pipe(Effect.ignore);
+              yield* abortUnstartedDelegatedWake;
               return;
             }
             if (latestTurnUserText !== requestText) {
@@ -2836,7 +2905,7 @@ export const layer: Layer.Layer<
                             resolveLatestMessageText: () =>
                               resolveActiveDelegatedCompletionUserText,
                           })
-                        : Effect.void,
+                        : abortUnstartedDelegatedWake,
                     ),
                   ),
               }
@@ -2873,7 +2942,26 @@ export const layer: Layer.Layer<
           (legacyInputRunIds.size > 0 &&
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
-        shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+        shouldStartProviderTurn:
+          providerMessage.delegatedCompletion === undefined
+            ? runControls.shouldStartProviderTurn
+            : () =>
+                runControls
+                  .shouldStartProviderTurn()
+                  .pipe(
+                    Effect.flatMap((shouldStart) =>
+                      !shouldStart
+                        ? Effect.succeed(false)
+                        : resolveActiveDelegatedCompletionUserText.pipe(
+                            Effect.flatMap((latestText) =>
+                              latestText !== null
+                                ? Effect.succeed(true)
+                                : abortUnstartedDelegatedWake.pipe(Effect.as(false)),
+                            ),
+                          ),
+                    ),
+                  ),
+        wasAbortedBeforeStart: () => abortedBeforeStart,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,

@@ -3998,27 +3998,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     });
 
-    if (deliveryRun?.status === "queued") {
-      if (remainingTaskIds.length === 0) {
-        const rootNodeFilter = {
-          nodeIds: deliveryRun.rootNodeId === null ? [] : [deliveryRun.rootNodeId],
-        };
-        yield* emitQueuedRunCancellation({
-          command,
-          events,
-          // Attempts have no id filter; a wake that never started has no attempt to cancel.
-          projection:
-            deliveryRun.activeAttemptId === null
-              ? {
-                  attempts: [],
-                  ...(yield* loadProjectionForCommand(command, ["nodes"], rootNodeFilter)),
-                }
-              : yield* loadProjectionForCommand(command, ["nodes", "attempts"], rootNodeFilter),
-          run: deliveryRun,
-          now,
-        });
-        return parentRun.id;
-      }
+    if (deliveryRun?.status === "queued" && remainingTaskIds.length === 0) {
+      const rootNodeFilter = {
+        nodeIds: deliveryRun.rootNodeId === null ? [] : [deliveryRun.rootNodeId],
+      };
+      yield* emitQueuedRunCancellation({
+        command,
+        events,
+        // Attempts have no id filter; a wake that never started has no attempt to cancel.
+        projection:
+          deliveryRun.activeAttemptId === null
+            ? {
+                attempts: [],
+                ...(yield* loadProjectionForCommand(command, ["nodes"], rootNodeFilter)),
+              }
+            : yield* loadProjectionForCommand(command, ["nodes", "attempts"], rootNodeFilter),
+        run: deliveryRun,
+        now,
+      });
+      return parentRun.id;
+    }
+    if (
+      remainingTaskIds.length > 0 &&
+      (deliveryRun?.status === "queued" ||
+        deliveryRun?.status === "preparing" ||
+        deliveryRun?.status === "starting" ||
+        deliveryRun?.status === "running")
+    ) {
       const message = completionDeliveryMessage(deliveryProjection, delivery);
       if (message !== undefined) {
         const { subagents: remainingTasks } = yield* loadProjectionForCommand(
@@ -4026,27 +4032,119 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ["subagents"],
           { subagentIds: remainingTaskIds },
         );
-        yield* emitEvent({
-          type: "message.updated",
+        yield* rewriteDelegatedCompletionWakeMessage({
+          command,
+          events,
           threadId: command.parentThreadId,
-          runId: deliveryRun.id,
-          ...(deliveryRun.rootNodeId === null ? {} : { nodeId: deliveryRun.rootNodeId }),
-          providerInstanceId: deliveryRun.providerInstanceId,
-          occurredAt: now,
-          payload: {
-            ...message,
-            text: delegatedCompletionWakeDetail(remainingTaskIds, remainingTasks),
-            delegatedCompletion: {
-              parentRunId: parentRun.id,
-              generation: delivery.generation,
-              taskIds: remainingTaskIds,
-            },
-            updatedAt: now,
-          },
+          parentRunId: parentRun.id,
+          delivery,
+          deliveryRun,
+          message,
+          remainingTaskIds,
+          subagents: remainingTasks,
+          now,
         });
       }
     }
     return parentRun.id;
+  });
+
+  const rewriteDelegatedCompletionWakeMessage = Effect.fn(
+    "Orchestrator.rewriteDelegatedCompletionWakeMessage",
+  )(function* (input: {
+    readonly command: OrchestrationV2ServerCommand;
+    readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
+    readonly threadId: ThreadId;
+    readonly parentRunId: RunId;
+    readonly delivery: OrchestrationV2DelegatedCompletionDelivery;
+    readonly deliveryRun: OrchestrationV2Run;
+    readonly message: OrchestrationV2ThreadProjection["messages"][number];
+    readonly remainingTaskIds: ReadonlyArray<NodeId>;
+    readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+    readonly now: DateTime.Utc;
+  }) {
+    const emitEvent = emit(input.events, input.command);
+    const nextText = delegatedCompletionWakeDetail(input.remainingTaskIds, input.subagents);
+    const updatedMessage = {
+      ...input.message,
+      text: nextText,
+      delegatedCompletion: {
+        parentRunId: input.parentRunId,
+        generation: input.delivery.generation,
+        taskIds: input.remainingTaskIds,
+      },
+      updatedAt: input.now,
+    };
+    yield* emitEvent({
+      type: "message.updated",
+      threadId: input.threadId,
+      runId: input.deliveryRun.id,
+      ...(input.deliveryRun.rootNodeId === null ? {} : { nodeId: input.deliveryRun.rootNodeId }),
+      providerInstanceId: input.deliveryRun.providerInstanceId,
+      occurredAt: input.now,
+      payload: updatedMessage,
+    });
+    const expectedTurnItemId = idAllocator.derive.userTurnItem({ messageId: input.message.id });
+    const { turnItems } = yield* projectionStore
+      .getThreadRecords(input.threadId, ["turnItems"], {
+        turnItemRunIds: [input.deliveryRun.id],
+        turnItemTypes: ["user_message", "notification"],
+      })
+      .pipe(
+        Effect.orElseSucceed(() => ({
+          turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
+        })),
+      );
+    const existingTurnItem = turnItems.find(
+      (item) =>
+        item.id === expectedTurnItemId ||
+        (item.type === "user_message" && item.messageId === input.message.id),
+    );
+    if (existingTurnItem !== undefined) {
+      const updatedTurnItem: OrchestrationV2TurnItem =
+        existingTurnItem.type === "user_message"
+          ? {
+              ...existingTurnItem,
+              text: nextText,
+              updatedAt: input.now,
+            }
+          : notificationTurnItem(
+              {
+                id: existingTurnItem.id,
+                threadId: existingTurnItem.threadId,
+                runId: existingTurnItem.runId,
+                nodeId: existingTurnItem.nodeId,
+                providerThreadId: existingTurnItem.providerThreadId ?? null,
+                providerTurnId: existingTurnItem.providerTurnId ?? null,
+                nativeItemRef: existingTurnItem.nativeItemRef ?? null,
+                parentItemId: existingTurnItem.parentItemId ?? null,
+                ordinal: existingTurnItem.ordinal,
+                status: existingTurnItem.status,
+                title: existingTurnItem.title,
+                startedAt: existingTurnItem.startedAt,
+                completedAt: existingTurnItem.completedAt,
+                updatedAt: input.now,
+                type: "user_message",
+                messageId: input.message.id,
+                inputIntent: "turn_start",
+                text: nextText,
+                attachments: input.message.attachments,
+                createdBy: input.message.createdBy,
+                creationSource: input.message.creationSource,
+              },
+              updatedMessage,
+              yield* notificationTasks(input.threadId, updatedMessage, input.subagents),
+            );
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: input.threadId,
+        runId: input.deliveryRun.id,
+        ...(input.deliveryRun.rootNodeId === null ? {} : { nodeId: input.deliveryRun.rootNodeId }),
+        providerInstanceId: input.deliveryRun.providerInstanceId,
+        occurredAt: input.now,
+        payload: updatedTurnItem,
+      });
+    }
   });
 
   const disposeDelegatedCompletionCohort = Effect.fn(
@@ -4196,94 +4294,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       const message = completionDeliveryMessage(input.projection, delivery);
       if (message !== undefined) {
-        const nextText = delegatedCompletionWakeDetail(
-          remainingDeliveryTaskIds,
-          input.projection.subagents,
-        );
-        const updatedMessage = {
-          ...message,
-          text: nextText,
-          delegatedCompletion: {
-            parentRunId: parentRun.id,
-            generation: delivery.generation,
-            taskIds: remainingDeliveryTaskIds,
-          },
-          updatedAt: input.now,
-        };
-        yield* emitEvent({
-          type: "message.updated",
+        yield* rewriteDelegatedCompletionWakeMessage({
+          command: input.command,
+          events: input.events,
           threadId: parentRun.threadId,
-          runId: deliveryRun.id,
-          ...(deliveryRun.rootNodeId === null ? {} : { nodeId: deliveryRun.rootNodeId }),
-          providerInstanceId: deliveryRun.providerInstanceId,
-          occurredAt: input.now,
-          payload: updatedMessage,
+          parentRunId: parentRun.id,
+          delivery,
+          deliveryRun,
+          message,
+          remainingTaskIds: remainingDeliveryTaskIds,
+          subagents: input.projection.subagents,
+          now: input.now,
         });
-        const expectedTurnItemId = idAllocator.derive.userTurnItem({ messageId: message.id });
-        const { turnItems } = yield* projectionStore
-          .getThreadRecords(parentRun.threadId, ["turnItems"], {
-            turnItemRunIds: [deliveryRun.id],
-            turnItemTypes: ["user_message", "notification"],
-          })
-          .pipe(
-            Effect.orElseSucceed(() => ({
-              turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
-            })),
-          );
-        const existingTurnItem = turnItems.find(
-          (item) =>
-            item.id === expectedTurnItemId ||
-            (item.type === "user_message" && item.messageId === message.id),
-        );
-        if (existingTurnItem !== undefined) {
-          const updatedTurnItem: OrchestrationV2TurnItem =
-            existingTurnItem.type === "user_message"
-              ? {
-                  ...existingTurnItem,
-                  text: nextText,
-                  updatedAt: input.now,
-                }
-              : notificationTurnItem(
-                  {
-                    id: existingTurnItem.id,
-                    threadId: existingTurnItem.threadId,
-                    runId: existingTurnItem.runId,
-                    nodeId: existingTurnItem.nodeId,
-                    providerThreadId: existingTurnItem.providerThreadId ?? null,
-                    providerTurnId: existingTurnItem.providerTurnId ?? null,
-                    nativeItemRef: existingTurnItem.nativeItemRef ?? null,
-                    parentItemId: existingTurnItem.parentItemId ?? null,
-                    ordinal: existingTurnItem.ordinal,
-                    status: existingTurnItem.status,
-                    title: existingTurnItem.title,
-                    startedAt: existingTurnItem.startedAt,
-                    completedAt: existingTurnItem.completedAt,
-                    updatedAt: input.now,
-                    type: "user_message",
-                    messageId: message.id,
-                    inputIntent: "turn_start",
-                    text: nextText,
-                    attachments: message.attachments,
-                    createdBy: message.createdBy,
-                    creationSource: message.creationSource,
-                  },
-                  updatedMessage,
-                  yield* notificationTasks(
-                    parentRun.threadId,
-                    updatedMessage,
-                    input.projection.subagents,
-                  ),
-                );
-          yield* emitEvent({
-            type: "turn-item.updated",
-            threadId: parentRun.threadId,
-            runId: deliveryRun.id,
-            ...(deliveryRun.rootNodeId === null ? {} : { nodeId: deliveryRun.rootNodeId }),
-            providerInstanceId: deliveryRun.providerInstanceId,
-            occurredAt: input.now,
-            payload: updatedTurnItem,
-          });
-        }
       }
     }
   });
@@ -11357,7 +11379,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (
-      command.stoppedThere === "stopped" &&
+      (command.stoppedThere === "stopped" || command.stoppedThere === "refused") &&
       (command.stopCount ?? 0) !== (task.remoteChild?.stopCount ?? 0)
     )
       return;
@@ -11365,14 +11387,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling),
       command.stopModeLimit,
     );
-    const { stopModeLimit: _previousStopModeLimit, ...baseRemoteChild } = task.remoteChild!;
+    const {
+      stopModeLimit: _previousStopModeLimit,
+      stopCommittedAt: _previousStopCommittedAt,
+      stopRefused: _previousStopRefused,
+      ...baseRemoteChild
+    } = task.remoteChild!;
+    const { stoppedThere: _previousStoppedThere, ...baseRemoteChildWithoutStoppedThere } =
+      baseRemoteChild;
     const remoteChild =
       command.stoppedThere === undefined
         ? {
             ...baseRemoteChild,
             ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
+            ...(command.stopCommittedAt === undefined
+              ? {}
+              : { stopCommittedAt: command.stopCommittedAt }),
           }
-        : { ...baseRemoteChild, stoppedThere: true };
+        : command.stoppedThere === "refused"
+          ? {
+              ...baseRemoteChildWithoutStoppedThere,
+              stopRefused: true,
+            }
+          : { ...baseRemoteChild, stoppedThere: true };
     // The first result stands; a repeated follower report records nothing, which
     // the dispatcher refuses. A stop there after the result is still recorded, but
     // a run that ended by itself does not settle a stop the task here still owes.
@@ -11381,7 +11418,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // a late follower failure report (`status: "failed"`) must not overwrite an existing stop or ceiling.
       if (command.stoppedThere === undefined) {
         if (command.status === "cancelled" || command.status === "interrupted") {
-          return yield* emitRemoteStopOwed(events, command, task, task.remoteChild!, stopModeLimit);
+          return yield* emitRemoteStopOwed(
+            events,
+            command,
+            task,
+            task.remoteChild!,
+            stopModeLimit,
+            command.stopCommittedAt,
+          );
         }
         return;
       }
@@ -11391,7 +11435,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.remoteChild?.stoppedThere === false;
       if (
         task.remoteChild?.stoppedThere === true ||
-        (owesStop && command.stoppedThere !== "stopped")
+        task.remoteChild?.stopRefused === true ||
+        (owesStop && command.stoppedThere !== "stopped" && command.stoppedThere !== "refused")
       )
         return;
       const now = yield* DateTime.now;
@@ -11521,7 +11566,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling),
       command.stopModeLimit,
     );
-    yield* emitRemoteStopOwed(events, command, task, task.remoteChild, stopModeLimit);
+    yield* emitRemoteStopOwed(
+      events,
+      command,
+      task,
+      task.remoteChild,
+      stopModeLimit,
+      command.stopCommittedAt,
+    );
   });
 
   const emitRemoteStopOwed = Effect.fn("orchestrationV2.dispatch.remoteStopOwed")(function* (
@@ -11533,9 +11585,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     task: OrchestrationV2Subagent,
     remoteChild: OrchestrationV2RemoteTaskChild,
     stopModeLimit: DispatchModes | undefined,
+    stopCommittedAt: DateTime.Utc | undefined,
   ) {
     const now = yield* DateTime.now;
-    const { stopModeLimit: _previousStopModeLimit, ...baseRemoteChild } = remoteChild;
+    const {
+      stopModeLimit: _previousStopModeLimit,
+      stopCommittedAt: _previousStopCommittedAt,
+      stopRefused: _previousStopRefused,
+      ...baseRemoteChild
+    } = remoteChild;
     yield* emit(
       events,
       command,
@@ -11553,6 +11611,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           stoppedThere: false,
           stopCount: (remoteChild.stopCount ?? 0) + 1,
           ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
+          ...(stopCommittedAt === undefined ? {} : { stopCommittedAt }),
         },
         updatedAt: now,
       },

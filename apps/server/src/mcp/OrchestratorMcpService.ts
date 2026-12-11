@@ -4437,6 +4437,7 @@ const make = Effect.gen(function* () {
           status: interrupted === undefined ? "no_active_run" : "interrupt_requested",
         } satisfies OrchestratorMcpThreadInterruptResult;
       }
+      const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
       const result = yield* threadManagement
         .interruptThread({
           projectId: target.thread.projectId,
@@ -4450,13 +4451,27 @@ const make = Effect.gen(function* () {
           reason: agentStopReason(input.reason),
         })
         .pipe(
-          Effect.mapError((error) =>
-            isThreadManagementError(error)
-              ? threadManagementFailure(error)
-              : failure(
-                  "orchestration_error",
-                  `Unable to interrupt thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                ),
+          Effect.provideService(DispatchModeLimit, { ...limits, refused }),
+          Effect.catch((error) =>
+            Effect.flatMap(Ref.get(refused), (refusal) =>
+              refusal !== undefined
+                ? Effect.fail(
+                    failure(
+                      refusal.mode === "runtime"
+                        ? "runtime_mode_escalation_denied"
+                        : "interaction_mode_escalation_denied",
+                      `Thread ${refusal.threadId} now runs in ${refusal.runtimeMode}/${refusal.interactionMode} mode, above this caller's.`,
+                    ),
+                  )
+                : Effect.fail(
+                    isThreadManagementError(error)
+                      ? threadManagementFailure(error)
+                      : failure(
+                          "orchestration_error",
+                          `Unable to interrupt thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                        ),
+                  ),
+            ),
           ),
         );
       if (result.type === "no_active_run") {

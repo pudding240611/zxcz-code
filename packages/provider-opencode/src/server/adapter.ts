@@ -1180,13 +1180,32 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           method: string,
           payload: unknown,
           call: (signal: AbortSignal) => Promise<A>,
-        ): Effect.Effect<A, OpenCodeRuntime.OpenCodeRuntimeError> =>
-          logProtocolEvent({
+          callOptions?: { readonly deferOutgoingLog?: boolean },
+        ): Effect.Effect<A, OpenCodeRuntime.OpenCodeRuntimeError> => {
+          const logOutgoing = logProtocolEvent({
             direction: "outgoing",
             messageKind: "request",
             method,
             payload,
-          }).pipe(
+          });
+          if (callOptions?.deferOutgoingLog === true) {
+            return OpenCodeRuntime.runOpenCodeSdk(method, call).pipe(
+              Effect.tapError(() => logOutgoing),
+              Effect.tap((response) =>
+                logOutgoing.pipe(
+                  Effect.andThen(
+                    logProtocolEvent({
+                      direction: "incoming",
+                      messageKind: "response",
+                      method,
+                      payload: sdkResponseForRawLog(response),
+                    }),
+                  ),
+                ),
+              ),
+            );
+          }
+          return logOutgoing.pipe(
             Effect.andThen(OpenCodeRuntime.runOpenCodeSdk(method, call)),
             Effect.tap((response) =>
               logProtocolEvent({
@@ -1197,6 +1216,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               }),
             ),
           );
+        };
 
         const abortDescendants = Effect.fn("OpencodeAdapter.abortDescendants")(function* (
           rootId: string,
@@ -3596,21 +3616,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             effectiveMessageText = refreshed.text;
             payload = { ...payload, parts: refreshed.parts };
           }
-          const match = effectiveMessageText.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
+          let match = effectiveMessageText.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
           const command = match
             ? (yield* OpenCodeRuntime.loadOpenCodeCommands(client, abortController.signal).pipe(
                 Effect.timeout("10 seconds"),
                 Effect.orElseSucceed(() => []),
-              )).find((entry) => entry.name === match[1])
+              )).find((entry) => entry.name === match?.[1])
             : undefined;
-          if (!command) {
-            return yield* sdkCall(
-              "session.promptAsync",
-              payload,
-              sendIfLive((signal) => client.session.promptAsync(payload, { signal })),
-            ).pipe(Effect.asVoid);
-          }
-          if (refreshBeforeSend !== undefined) {
+          if (match && refreshBeforeSend !== undefined) {
             const refreshed = yield* refreshBeforeSend();
             if (refreshed === null || !turnIsLive(state, turn)) {
               if (turnIsLive(state, turn)) {
@@ -3618,7 +3631,18 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               }
               return;
             }
+            effectiveMessageText = refreshed.text;
             payload = { ...payload, parts: refreshed.parts };
+            match = effectiveMessageText.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
+          }
+          const deferOutgoingLog = refreshBeforeSend !== undefined;
+          if (!command || match?.[1] !== command.name) {
+            return yield* sdkCall(
+              "session.promptAsync",
+              payload,
+              sendIfLive((signal) => client.session.promptAsync(payload, { signal })),
+              { deferOutgoingLog },
+            ).pipe(Effect.asVoid);
           }
           const receipt = Deferred.makeUnsafe<void>();
           commandReceipts.set(payload.messageID, receipt);
@@ -3631,7 +3655,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             sessionID: payload.sessionID,
             messageID: payload.messageID,
             command: command.name,
-            arguments: match?.[2] ?? "",
+            arguments: match[2] ?? "",
             ...(payload.model
               ? { model: `${payload.model.providerID}/${payload.model.modelID}` }
               : {}),
@@ -3643,6 +3667,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             "session.command",
             commandPayload,
             sendIfLive((signal) => client.session.command(commandPayload, { signal })),
+            { deferOutgoingLog },
           ).pipe(
             Effect.asVoid,
             // OpenCode answers only when generation ends; once admitted, the event stream owns the outcome.
@@ -3663,7 +3688,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 if (controllers.size === 0) commandControllers.delete(payload.sessionID);
               }),
             ),
-            Effect.forkIn(scope),
+            Effect.forkIn(scope, { startImmediately: true }),
           );
           yield* Effect.raceFirst(Fiber.join(request), Deferred.await(receipt)).pipe(
             Effect.timeout("10 seconds"),

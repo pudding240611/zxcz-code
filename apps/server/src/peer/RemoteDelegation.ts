@@ -562,7 +562,7 @@ const make = Effect.gen(function* () {
     taskId: NodeId,
     status: "completed" | "failed" | "cancelled" | "interrupted",
     result: string,
-    stoppedThere: "ran-out" | "stopped" | undefined,
+    stoppedThere: "ran-out" | "stopped" | "refused" | undefined,
     stopCount?: number,
     executedModel?: string,
     stopModeLimit?: DispatchModes | undefined,
@@ -621,17 +621,25 @@ const make = Effect.gen(function* () {
     remote: OrchestrationV2RemoteTaskChild,
     key: string,
     reason?: string,
+    runOnly = false,
   ) =>
     forwarding
       .interruptThread(
         scope,
         remote.environmentId,
-        {
-          threadId: remote.threadId,
-          stop: true,
-          ...(reason === undefined ? {} : { reason }),
-          clientRequestId: `${key}:${remote.threadId}`,
-        },
+        runOnly && remote.runId !== undefined
+          ? {
+              threadId: remote.threadId,
+              runId: remote.runId,
+              ...(reason === undefined ? {} : { reason }),
+              clientRequestId: `${key}:run:${remote.runId}`,
+            }
+          : {
+              threadId: remote.threadId,
+              stop: true,
+              ...(reason === undefined ? {} : { reason }),
+              clientRequestId: `${key}:${remote.threadId}`,
+            },
         remote.stopModeLimit,
       )
       .pipe(Effect.asVoid);
@@ -821,6 +829,9 @@ const make = Effect.gen(function* () {
     // machine or before a restart: it still has to be stopped there. So
     // does one its parent here was stopped after, for what followed there.
     if (task.result !== null) {
+      if (remote.stopRefused === true) {
+        return true;
+      }
       if (
         remote.stoppedThere === false ||
         ((task.status === "cancelled" || task.status === "interrupted") &&
@@ -829,22 +840,64 @@ const make = Effect.gen(function* () {
         const count = remote.stopCount === undefined ? "stop" : `stop-${remote.stopCount}`;
         // Named for its run too: a follow-up task shares the thread there and counts its own stops.
         const key = remote.runId === undefined ? count : `${count}:${remote.runId}`;
-        yield* stopThere(scope, remote, key).pipe(
-          // Its thread there now runs above what this side may touch, say
-          // because the parent here was lowered since; no retry changes that.
-          Effect.catchIf(isModeRefusal, (error) =>
-            Effect.logWarning("A linked environment refused to stop a delegated task", {
-              taskId,
-              reason: error.message,
+        const stopCommittedAt = remote.stopCommittedAt;
+        const postCutoffSibling =
+          stopCommittedAt === undefined
+            ? undefined
+            : yield* threads.getThreadRecords(parentThreadId, ["subagents"]).pipe(
+                Effect.map(({ subagents }) =>
+                  subagents.find(
+                    (sibling) =>
+                      sibling.id !== taskId &&
+                      sibling.origin === "app_owned" &&
+                      sibling.remoteChild?.environmentId === remote.environmentId &&
+                      sibling.remoteChild.threadId === remote.threadId &&
+                      sibling.startedAt !== null &&
+                      DateTime.isGreaterThan(sibling.startedAt, stopCommittedAt),
+                  ),
+                ),
+                Effect.orElseSucceed(() => undefined),
+              );
+        let refused = false;
+        if (postCutoffSibling !== undefined) {
+          const canInterruptOwnRun =
+            (task.status === "cancelled" || task.status === "interrupted") &&
+            remote.runId !== undefined &&
+            postCutoffSibling.remoteChild?.runId !== remote.runId;
+          if (canInterruptOwnRun) {
+            yield* stopThere(scope, remote, key, undefined, true).pipe(
+              Effect.catchIf(isModeRefusal, (error) => {
+                refused = true;
+                return Effect.logWarning("A linked environment refused to stop a delegated task", {
+                  taskId,
+                  reason: error.message,
+                });
+              }),
+              Effect.catchIf(
+                (error) => error.code === "thread_not_interruptible",
+                () => Effect.void,
+              ),
+            );
+          }
+        } else {
+          yield* stopThere(scope, remote, key).pipe(
+            // Its thread there now runs above what this side may touch, say
+            // because the parent here was lowered since; no retry changes that.
+            Effect.catchIf(isModeRefusal, (error) => {
+              refused = true;
+              return Effect.logWarning("A linked environment refused to stop a delegated task", {
+                taskId,
+                reason: error.message,
+              });
             }),
-          ),
-        );
+          );
+        }
         yield* complete(
           parentThreadId,
           taskId,
           terminalStatus(task.status),
           task.result,
-          "stopped",
+          refused ? "refused" : "stopped",
           remote.stopCount,
         );
         return yield* settled(parentThreadId, taskId);
@@ -949,7 +1002,10 @@ const make = Effect.gen(function* () {
    */
   const settled = (parentThreadId: ThreadId, taskId: NodeId) =>
     readTask(parentThreadId, taskId).pipe(
-      Effect.map(({ task }) => task?.remoteChild?.stoppedThere === true),
+      Effect.map(
+        ({ task }) =>
+          task?.remoteChild?.stoppedThere === true || task?.remoteChild?.stopRefused === true,
+      ),
     );
 
   const following = new Map<NodeId, { again: boolean }>();
@@ -1043,8 +1099,9 @@ const make = Effect.gen(function* () {
       );
       const unstopped = yield* stopThere(there, remote, key, reason).pipe(
         Effect.as(undefined),
-        Effect.catch((error) => Effect.succeed(error.message)),
+        Effect.catch((error) => Effect.succeed(error)),
       );
+      const stopRefused = unstopped !== undefined && isModeRefusal(unstopped);
       const cancelled = reason === undefined ? "Cancelled." : `Cancelled: ${reason}`;
       yield* complete(
         task.threadId,
@@ -1052,11 +1109,11 @@ const make = Effect.gen(function* () {
         "cancelled",
         unstopped === undefined
           ? cancelled
-          : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
-        unstopped === undefined ? "stopped" : undefined,
+          : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped.message}`,
+        unstopped === undefined ? "stopped" : stopRefused ? "refused" : undefined,
         remote.stopCount,
         undefined,
-        unstopped === undefined ? undefined : cancelModeLimit,
+        unstopped === undefined || stopRefused ? undefined : cancelModeLimit,
       ).pipe(
         Effect.tapError((cause) =>
           Effect.logWarning("remote-delegation.cancel-record-failed", { taskId: task.id, cause }),
@@ -1097,7 +1154,9 @@ const make = Effect.gen(function* () {
         // thread there a stop starts it again. Started before the scan below;
         // a Stop that slips between the two stays owed for the next start.
         yield* Stream.runForEach(threads.streamDomainEvents, (event) =>
-          event.type === "subagent.updated" && event.payload.remoteChild?.stoppedThere === false
+          event.type === "subagent.updated" &&
+          event.payload.remoteChild?.stoppedThere === false &&
+          event.payload.remoteChild.stopRefused !== true
             ? followOne(event.threadId, event.payload.id).pipe(Effect.forkIn(followers))
             : Effect.void,
         ).pipe(

@@ -1070,12 +1070,17 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
   /** The run there that carries the task; absent on tasks recorded before it was kept. */
   runId: Schema.optional(RunId),
   /**
-   * Nothing is left to stop there: a stop reached it, was refused for good, or the thread
-   * or link is gone. A run ending there by itself sets it too, unless the task here was
-   * cancelled or stopped and still owes a stop, which its follower keeps sending across
-   * restarts. `false`: a Stop here owes one to a task that already had its result.
+   * Nothing is left to stop there: a stop reached it or the thread or link is gone.
+   * A run ending there by itself sets it too, unless the task here was cancelled or
+   * stopped and still owes a stop, which its follower keeps sending across restarts.
+   * `false`: a Stop here owes one to a task that already had its result.
    */
   stoppedThere: Schema.optional(Schema.Boolean),
+  /**
+   * The linked environment refused the owed stop for good (e.g. mode ceiling), so
+   * the follower stopped retrying while work there may continue.
+   */
+  stopRefused: Schema.optional(Schema.Boolean),
   /**
    * Stops asked for here once the task had its result. The count names the
    * one owed, so each reaches the thread there once however often it is sent.
@@ -1088,6 +1093,8 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
       interactionMode: ProviderInteractionMode,
     }),
   ),
+  /** Parent Stop commit timestamp captured with an owed stop so delayed delivery does not interrupt newer follow-ups. */
+  stopCommittedAt: Schema.optional(Schema.DateTimeUtc),
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
@@ -4066,12 +4073,11 @@ const OrchestrationV2InternalCommand = Schema.Union([
     result: Schema.String,
     executedModel: Schema.optional(Schema.String),
     /**
-     * `ran-out`: the run there ended by itself; `stopped`: a stop from here reached it. Either
-     * sets `remoteChild.stoppedThere` on a task this report completes. On a task already
-     * cancelled or stopped here only `stopped` does, since a run that ended by itself leaves
-     * the stop owed for whatever follows it.
+     * `ran-out`: the run there ended by itself; `stopped`: a stop from here reached it;
+     * `refused`: the peer refused the owed stop for good (e.g. mode ceiling). On a task
+     * already cancelled or stopped here only `stopped` or `refused` settles the owed stop.
      */
-    stoppedThere: Schema.optional(Schema.Literals(["ran-out", "stopped"])),
+    stoppedThere: Schema.optional(Schema.Literals(["ran-out", "stopped", "refused"])),
     /** The stop generation this report acknowledges; absent for the original unnumbered stop. */
     stopCount: Schema.optional(NonNegativeInt),
     /** Caller mode ceiling for the owed remote stop when `stoppedThere` is absent. */
@@ -4081,6 +4087,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
         interactionMode: ProviderInteractionMode,
       }),
     ),
+    /** Parent Stop commit timestamp for the owed remote stop when `stoppedThere` is absent. */
+    stopCommittedAt: Schema.optional(Schema.DateTimeUtc),
   }),
   /**
    * Owes a stop to the thread there of a remote task that already has its result, as Stop on
@@ -4098,6 +4106,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
         interactionMode: ProviderInteractionMode,
       }),
     ),
+    stopCommittedAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({
     type: Schema.Literal("checkpoint.rollback.fail"),

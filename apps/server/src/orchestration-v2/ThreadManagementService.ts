@@ -1967,6 +1967,29 @@ const make = Effect.gen(function* () {
       }
       return true;
     });
+    const targetSubagentIdSet = new Set(targetSubagents.map((task) => task.id));
+    const postCutoffRemoteThreads = new Set(
+      subagents.flatMap((task) => {
+        if (
+          task.origin !== "app_owned" ||
+          task.childThreadId !== null ||
+          task.remoteChild === undefined ||
+          targetSubagentIdSet.has(task.id)
+        ) {
+          return [];
+        }
+        const isPostCutoff =
+          (stopCommittedAt !== undefined &&
+            task.startedAt !== null &&
+            DateTime.isGreaterThan(task.startedAt, stopCommittedAt)) ||
+          (input.excludedSourceRunIds !== undefined &&
+            task.runId !== null &&
+            input.excludedSourceRunIds.has(task.runId));
+        return isPostCutoff
+          ? [`${task.remoteChild.environmentId}\0${task.remoteChild.threadId}`]
+          : [];
+      }),
+    );
     const activeChildThreadIds = new Set(
       targetSubagents.flatMap((task) =>
         task.origin === "app_owned" &&
@@ -1983,6 +2006,9 @@ const make = Effect.gen(function* () {
         // A task in a linked environment ends here; its follower then stops it there.
         // One with its result keeps it, but its thread there may run follow-up work.
         if (task.remoteChild === undefined) continue;
+        const remoteThreadKey = `${task.remoteChild.environmentId}\0${task.remoteChild.threadId}`;
+        // Skip stopping a finished remote task if a post-cutoff follow-up now owns that remote thread.
+        if (task.result !== null && postCutoffRemoteThreads.has(remoteThreadKey)) continue;
         const commandId = CommandId.make(`${input.commandId}:stop:${task.id}`);
         yield* (input.remoteDispatch ?? dispatch)(
           task.result === null
@@ -1997,6 +2023,7 @@ const make = Effect.gen(function* () {
                     ? "Stopped with its parent."
                     : `Stopped with its parent: ${input.reason}`,
                 ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
+                ...(stopCommittedAt === undefined ? {} : { stopCommittedAt }),
               }
             : {
                 type: "delegated_task.remote.stop",
@@ -2004,6 +2031,7 @@ const make = Effect.gen(function* () {
                 parentThreadId: input.threadId,
                 taskId: task.id,
                 ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
+                ...(stopCommittedAt === undefined ? {} : { stopCommittedAt }),
               },
         ).pipe(
           Effect.catch((error) =>
