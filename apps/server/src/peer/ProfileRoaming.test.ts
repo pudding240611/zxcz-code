@@ -40,16 +40,19 @@ const peerDescriptor = descriptorOf("environment-seattle", "Seattle", { profileR
 const decodeSaveInput = Schema.decodeOption(ProfileRoamingSaveInput);
 const decodePushBody = Schema.decodeOption(PeerLinkProfileBundlePushBody);
 
-const makeServerSettingsLayer = (profileRef: Ref.Ref<EnvironmentProfileId>) =>
-  Layer.mock(ServerSettings.ServerSettingsService)({
-    getSettings: Ref.get(profileRef).pipe(
-      Effect.map((profile) => ({
-        ...DEFAULT_SERVER_SETTINGS,
-        linkedEnvironmentsEnabled: true,
-        environmentProfile: { profile },
-      })),
-    ),
+const makeServerSettingsLayer = (profileRef: Ref.Ref<EnvironmentProfileId>) => {
+  const getSettings = Ref.get(profileRef).pipe(
+    Effect.map((profile) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      linkedEnvironmentsEnabled: true,
+      environmentProfile: { profile },
+    })),
+  );
+  return Layer.mock(ServerSettings.ServerSettingsService)({
+    getSettings,
+    withSettingsSnapshot: (use) => getSettings.pipe(Effect.flatMap(use)),
   });
+};
 
 const makeProfileRoamingHost = (input: {
   readonly descriptor: typeof hubDescriptor;

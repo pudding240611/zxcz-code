@@ -408,39 +408,36 @@ export const layer = Layer.effect(
           yield* fs.writeFileString(tempManifest, `${encoded}\n`, { mode: PRIVATE_FILE_MODE });
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              // Run async peer authentication first, then verify linked-environments and active
-              // profile from one settings snapshot right before renaming the manifest.
+              // Run async peer authentication first, then hold the settings write lock across
+              // both settings checks and the atomic manifest rename so no concurrent profile
+              // switch or linked-environments toggle can race with publication.
               if (options?.beforeCommit !== undefined) {
                 yield* options.beforeCommit;
               }
-              const latestSettings = yield* settings.getSettings.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProfileRoamingError({
-                      message: `Could not read active environment profile: ${String(cause)}`,
-                    }),
-                ),
+              yield* settings.withSettingsSnapshot((latestSettings) =>
+                Effect.gen(function* () {
+                  if (
+                    options?.requireLinkedEnvironments === true &&
+                    !latestSettings.linkedEnvironmentsEnabled
+                  ) {
+                    return yield* new ProfileRoamingCommitRefusedError({
+                      status: 403,
+                      code: "linked_environments_off",
+                      detail: "Linked environments is off on the target machine.",
+                    });
+                  }
+                  const latestProfile =
+                    latestSettings.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
+                  if (latestProfile !== bundle.profile) {
+                    return yield* new ProfileRoamingProfileMismatchError({
+                      activeProfile: latestProfile,
+                      requestedProfile: bundle.profile,
+                    });
+                  }
+                  yield* fs.rename(tempManifest, bundlePath);
+                  committed = true;
+                }),
               );
-              if (
-                options?.requireLinkedEnvironments === true &&
-                !latestSettings.linkedEnvironmentsEnabled
-              ) {
-                return yield* new ProfileRoamingCommitRefusedError({
-                  status: 403,
-                  code: "linked_environments_off",
-                  detail: "Linked environments is off on the target machine.",
-                });
-              }
-              const latestProfile =
-                latestSettings.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
-              if (latestProfile !== bundle.profile) {
-                return yield* new ProfileRoamingProfileMismatchError({
-                  activeProfile: latestProfile,
-                  requestedProfile: bundle.profile,
-                });
-              }
-              yield* fs.rename(tempManifest, bundlePath);
-              committed = true;
               yield* notifyChange;
               const entries = yield* fs
                 .readDirectory(roamingDir)
