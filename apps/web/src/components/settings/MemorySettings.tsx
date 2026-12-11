@@ -15,6 +15,7 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  DEFAULT_ENVIRONMENT_PROFILE,
   MemoryConfidence,
   MemoryKind,
   MemoryRecallMode,
@@ -32,6 +33,7 @@ import { useRef, useState } from "react";
 
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { memoryEnvironment } from "../../state/memory";
+import { serverEnvironment } from "../../state/server";
 import { useEnvironmentQuery } from "../../state/query";
 import { useProjects } from "../../state/entities";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -42,6 +44,7 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 import { SettingsScopeNotice } from "./SettingsScopeNotice";
+import { EnvironmentProfileSection } from "./EnvironmentProfileSection";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
 
@@ -800,6 +803,10 @@ export function EnvironmentMemorySettings() {
   const { scope, environment } = useSettingsScope();
   const environmentId = scope.kind === "environment" ? scope.environmentId : null;
   const canRead = useAtomValue(memoryEnvironment.canRead(environmentId));
+  const supportsEnvironmentProfile =
+    environment?.serverConfig?.environment.capabilities.environmentProfile === true;
+  const activeProfile =
+    environment?.serverConfig?.settings.environmentProfile.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
   if (environmentId === null)
     return (
       <SettingsScopeNotice target="environment">
@@ -808,9 +815,12 @@ export function EnvironmentMemorySettings() {
     );
   return (
     <SettingsPageContainer>
+      {supportsEnvironmentProfile ? (
+        <EnvironmentProfileSection key={`profile:${environmentId}`} environmentId={environmentId} />
+      ) : null}
       {canRead ? (
         <EnvironmentMemory
-          key={environmentId}
+          key={`${environmentId}:${activeProfile}`}
           environmentId={environmentId}
           label={environment?.label ?? environmentId}
         />
@@ -832,6 +842,13 @@ export function ProjectMemorySettings({
   const project =
     checkouts.find((checkout) => checkout.physicalProjectKey === selectedCheckout) ?? checkouts[0];
   const canRead = useAtomValue(memoryEnvironment.canRead(project?.environmentId ?? null));
+  const environmentConfig = useAtomValue(
+    project
+      ? serverEnvironment.configValueAtom(project.environmentId)
+      : serverEnvironment.configValueAtom(null),
+  );
+  const activeProfile =
+    environmentConfig?.settings.environmentProfile.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
   if (!project) return null;
   const { environmentId, id: projectId } = project;
   const target = { scope: "project" as const, projectId };
@@ -851,7 +868,7 @@ export function ProjectMemorySettings({
         </div>
       ) : null}
       {canRead ? (
-        <div key={project.physicalProjectKey}>
+        <div key={`${project.physicalProjectKey}:${activeProfile}`}>
           <p className="px-4 pt-3 text-sm text-muted-foreground">
             {project.environmentLabel ?? environmentId}
           </p>

@@ -111,12 +111,13 @@ export const layer = Layer.effect(
           `;
           if (projectRow === undefined || projectRow.archivedAt !== null) return null;
 
+          const profile = yield* memory.currentProfile;
           const [activeMemory] = yield* sql<{ memoryId: MemoryId }>`
             SELECT o.memory_id AS memoryId
             FROM workflow_lesson_observations o
             JOIN cross_project_memories m ON m.memory_id = o.memory_id
             WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
-              AND m.status = 'active'
+              AND m.profile = ${profile} AND m.status = 'active'
             ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1
           `;
           let memoryId: MemoryId | null = activeMemory?.memoryId ?? null;

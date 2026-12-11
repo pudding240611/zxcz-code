@@ -1,0 +1,418 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  AuthMemoryReadScope,
+  AuthMemoryWriteScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  DEFAULT_ENVIRONMENT_PROFILE,
+  DEFAULT_SERVER_SETTINGS,
+  ProjectId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+  type EnvironmentProfileId,
+} from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import * as SessionStore from "../auth/SessionStore.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as WorkflowLessons from "../workflows/WorkflowLessons.ts";
+import * as CrossProjectMemory from "./CrossProjectMemory.ts";
+import * as PrivateMemoryThreads from "./PrivateMemoryThreads.ts";
+
+const projectId = ProjectId.make("profile-memory-project");
+const threadId = ThreadId.make("profile-memory-thread");
+const childThreadId = ThreadId.make("profile-memory-child-thread");
+const runId = RunId.make("profile-memory-run");
+const attemptId = RunAttemptId.make("profile-memory-attempt");
+const sessionId = AuthSessionId.make("profile-memory-owner");
+
+const withProfileMemory = <A, E, R>(
+  program: (
+    setProfile: (profile: EnvironmentProfileId) => Effect.Effect<void>,
+  ) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const profileRef = yield* Ref.make<EnvironmentProfileId>(DEFAULT_ENVIRONMENT_PROFILE);
+    const setProfile = (profile: EnvironmentProfileId) => Ref.set(profileRef, profile);
+
+    const settingsLayer = Layer.mock(ServerSettings.ServerSettingsService)({
+      getSettings: Ref.get(profileRef).pipe(
+        Effect.map((profile) => ({
+          ...DEFAULT_SERVER_SETTINGS,
+          environmentProfile: { profile },
+        })),
+      ),
+    });
+
+    const database = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA foreign_keys = ON`;
+        yield* runMigrations();
+        yield* sql`
+          INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+          VALUES (${projectId}, 'Demo', '/repo', '[]', '', '')
+        `;
+      }),
+    ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })));
+
+    const memoryLayer = CrossProjectMemory.layer.pipe(
+      Layer.provideMerge(database),
+      Layer.provideMerge(settingsLayer),
+      Layer.provide(NodeCrypto.layer),
+    );
+    const sessionsLayer = Layer.mock(SessionStore.SessionStore)({
+      cookieName: "profile-memory-test",
+      legacyCookieName: undefined,
+      firstPartyScopes: () =>
+        Effect.succeed([AuthOrchestrationReadScope, AuthMemoryReadScope, AuthMemoryWriteScope]),
+    });
+    const privateThreadsLayer = PrivateMemoryThreads.layer.pipe(
+      Layer.provideMerge(memoryLayer),
+      Layer.provide(sessionsLayer),
+    );
+    const proposalsLayer = OptimizationProposals.layer.pipe(
+      Layer.provideMerge(memoryLayer),
+      Layer.provide(NodeCrypto.layer),
+    );
+    const lessonsLayer = WorkflowLessons.layer.pipe(
+      Layer.provideMerge(proposalsLayer),
+      Layer.provideMerge(memoryLayer),
+    );
+
+    return yield* program(setProfile).pipe(
+      Effect.provide(Layer.mergeAll(privateThreadsLayer, lessonsLayer)),
+    );
+  });
+
+describe("CrossProjectMemory environment profile isolation", () => {
+  it.effect(
+    "isolates global and project memories, deduplication, cursors, and recall across profiles",
+    () =>
+      withProfileMemory((setProfile) =>
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+
+          // Enable recall on the environment and project so prompt digests work.
+          const envPolicy = yield* bank.getPolicy({ scope: "environment" });
+          yield* bank.setPolicy({
+            scope: "environment",
+            expectedRevision: envPolicy.environment.revision,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-and-global", allowAgentWrites: true },
+          });
+
+          const personalGlobal = yield* bank.save(
+            {
+              scope: "global",
+              kind: "convention",
+              title: "Personal convention",
+              content: "Use incremental builds with local cache.",
+              pinned: true,
+            },
+            "user",
+          );
+          const personalProject = yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Personal deploy note",
+              content: "Always check staging health before switching traffic.",
+            },
+            "user",
+          );
+
+          // Switch to `work`: personal memories vanish and identical content does not collide.
+          yield* setProfile("work");
+          assert.equal((yield* bank.list({ scope: "global" })).memories.length, 0);
+          assert.equal((yield* bank.list({ scope: "project", projectId })).memories.length, 0);
+
+          const hiddenGet = yield* bank.get({ id: personalGlobal.memory.id }).pipe(Effect.result);
+          assert.isTrue(Result.isFailure(hiddenGet));
+          if (Result.isFailure(hiddenGet)) {
+            assert.equal(hiddenGet.failure.reason, "not_found");
+          }
+
+          const workGlobal = yield* bank.save(
+            {
+              scope: "global",
+              kind: "convention",
+              title: "Work convention",
+              content: "Use incremental builds with local cache.",
+              pinned: true,
+            },
+            "user",
+          );
+          assert.equal(workGlobal.outcome, "created");
+          assert.notEqual(workGlobal.memory.id, personalGlobal.memory.id);
+
+          // Recall & agent search under `work` only return `work` memories.
+          const workSearch = yield* bank.searchForAgent(
+            { projectId, recallMode: "project-and-global" },
+            "incremental staging",
+          );
+          assert.deepEqual(
+            workSearch.map((entry) => entry.id),
+            [workGlobal.memory.id],
+          );
+
+          const workDigest = yield* bank.buildPromptDigest(
+            { projectId, recallMode: "project-and-global" },
+            { query: "staging incremental", byteBudget: 4000 },
+          );
+          assert.include(workDigest.text, "Work convention");
+          assert.notInclude(workDigest.text, "Personal convention");
+          assert.notInclude(workDigest.text, "Personal deploy note");
+
+          // Cursor created in `personal` cannot be replayed in `work`.
+          yield* setProfile("personal");
+          yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "lesson",
+              title: "Second personal note",
+              content: "Verify migrations on staging before release.",
+            },
+            "user",
+          );
+          const page1 = yield* bank.list({ scope: "project", projectId, limit: 1 });
+          assert.isNotNull(page1.nextCursor);
+          const searchPage1 = yield* bank.search({
+            scope: "project",
+            projectId,
+            query: "staging",
+            limit: 1,
+          });
+          assert.isNotNull(searchPage1.nextCursor);
+
+          yield* setProfile("work");
+          const crossList = yield* bank
+            .list({ scope: "project", projectId, limit: 1, cursor: page1.nextCursor! })
+            .pipe(Effect.result);
+          assert.isTrue(Result.isFailure(crossList));
+          if (Result.isFailure(crossList)) {
+            assert.equal(crossList.failure.reason, "invalid_input");
+          }
+          const crossSearch = yield* bank
+            .search({
+              scope: "project",
+              projectId,
+              query: "staging",
+              limit: 1,
+              cursor: searchPage1.nextCursor!,
+            })
+            .pipe(Effect.result);
+          assert.isTrue(Result.isFailure(crossSearch));
+          if (Result.isFailure(crossSearch)) {
+            assert.equal(crossSearch.failure.reason, "invalid_input");
+          }
+
+          // Switching back to `personal` reveals original records untouched.
+          yield* setProfile("personal");
+          const personalDetail = yield* bank.get({ id: personalProject.memory.id });
+          assert.equal(personalDetail.title, "Personal deploy note");
+        }),
+      ),
+  );
+
+  it.effect(
+    "pins private memory thread fences to their creation profile and denies recall after switching",
+    () =>
+      withProfileMemory((setProfile) =>
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const privateThreads = yield* PrivateMemoryThreads.PrivateMemoryThreads;
+          const sql = yield* SqlClient.SqlClient;
+          const now = DateTime.makeUnsafe("2026-12-10T00:00:00Z");
+
+          const envPolicy = yield* bank.getPolicy({ scope: "environment" });
+          yield* bank.setPolicy({
+            scope: "environment",
+            expectedRevision: envPolicy.environment.revision,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-and-global", allowAgentWrites: true },
+          });
+
+          yield* privateThreads.createFence(threadId, projectId, sessionId, now);
+          yield* privateThreads.inheritFence(childThreadId, threadId, projectId, now);
+
+          // Seed a running thread, run, and attempt so authorizeRun can evaluate the grant.
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            VALUES
+              (${threadId}, ${projectId}, 'Private thread', 'codex', 'full-access', 'default', '', '', '{}')
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            VALUES
+              (${runId}, ${threadId}, 1, 'codex', 'running', '', json_object('activeAttemptId', ${attemptId}))
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_run_attempts
+              (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+            VALUES
+              (${attemptId}, ${threadId}, ${runId}, 1, 'root', 'codex', 'provider-thread', 'running', '{}')
+          `;
+
+          yield* privateThreads.recordRun({ threadId, runId, sessionId, at: now });
+          assert.isTrue(yield* privateThreads.checkContinuation(threadId));
+          assert.isTrue(yield* privateThreads.checkContinuation(childThreadId));
+          assert.equal(
+            yield* privateThreads.authorizeRun({ threadId, projectId, runId, attemptId }),
+            "project-and-global",
+          );
+
+          // Switching to `work` blocks continuation and revokes active-run recall authorization.
+          yield* setProfile("work");
+          const contParent = yield* privateThreads.checkContinuation(threadId).pipe(Effect.result);
+          assert.isTrue(Result.isFailure(contParent));
+          if (Result.isFailure(contParent)) {
+            assert.equal(contParent.failure.reason, "policy-tightened");
+          }
+          const contChild = yield* privateThreads
+            .checkContinuation(childThreadId)
+            .pipe(Effect.result);
+          assert.isTrue(Result.isFailure(contChild));
+          if (Result.isFailure(contChild)) {
+            assert.equal(contChild.failure.reason, "policy-tightened");
+          }
+          const authAfterSwitch = yield* privateThreads
+            .authorizeRun({ threadId, projectId, runId, attemptId })
+            .pipe(Effect.result);
+          assert.isTrue(Result.isFailure(authAfterSwitch));
+          if (Result.isFailure(authAfterSwitch)) {
+            assert.equal(authAfterSwitch.failure.reason, "denied");
+          }
+
+          // New runs recorded while on a different profile do not receive a grant.
+          const crossRunId = RunId.make("profile-memory-cross-run");
+          yield* privateThreads.recordRun({ threadId, runId: crossRunId, sessionId, at: now });
+          assert.isFalse(yield* privateThreads.hasRunGrant(crossRunId));
+
+          // Switching back to `personal` restores access.
+          yield* setProfile("personal");
+          assert.isTrue(yield* privateThreads.checkContinuation(threadId));
+          assert.equal(
+            yield* privateThreads.authorizeRun({ threadId, projectId, runId, attemptId }),
+            "project-and-global",
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "does not reuse another profile's memory when recording workflow lesson observations",
+    () =>
+      withProfileMemory((setProfile) =>
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const proposals = yield* OptimizationProposals.OptimizationProposals;
+          const lessons = yield* WorkflowLessons.WorkflowLessons;
+          const sql = yield* SqlClient.SqlClient;
+
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-only", allowAgentWrites: true },
+          });
+
+          const baseRevision = "0123456789012345678901234567890123456789";
+          const owner1 = { runId: "wf-run-1", workflow: "autonomous-iteration", version: 1 };
+          const submitted = yield* proposals.submit(
+            { projectId, title: "Stabilize check", body: "Fix flaky verification." },
+            { kind: "workflow", identity: "test" },
+          );
+          const triaged1 = yield* proposals.triage({
+            projectId,
+            proposalId: submitted.proposal.id,
+            expectedRevision: 1,
+            disposition: "accepted",
+          });
+          const prop1 = { id: submitted.proposal.id, revision: triaged1.revision };
+          yield* proposals.claimNextAccepted({ projectId, proposal: prop1, baseRevision }, owner1);
+          yield* proposals.finishClaim({ projectId, proposal: prop1, outcome: "reverted" }, owner1);
+
+          yield* lessons.recordLesson(
+            {
+              projectId,
+              proposal: prop1,
+              category: "verification-failed",
+              failedCheckKey: "typecheck",
+            },
+            owner1,
+          );
+          const personalList = yield* bank.list({ scope: "project", projectId });
+          assert.equal(personalList.memories.length, 1);
+
+          // Switch to `work` and record a second reverted run for the same failure class.
+          yield* setProfile("work");
+          const owner2 = { runId: "wf-run-2", workflow: "autonomous-iteration", version: 1 };
+          const submitted2 = yield* proposals.submit(
+            { projectId, title: "Stabilize check 2", body: "Fix flaky verification again." },
+            { kind: "workflow", identity: "test" },
+          );
+          const triaged2 = yield* proposals.triage({
+            projectId,
+            proposalId: submitted2.proposal.id,
+            expectedRevision: 1,
+            disposition: "accepted",
+          });
+          const prop2 = { id: submitted2.proposal.id, revision: triaged2.revision };
+          yield* proposals.claimNextAccepted({ projectId, proposal: prop2, baseRevision }, owner2);
+          yield* proposals.finishClaim({ projectId, proposal: prop2, outcome: "reverted" }, owner2);
+
+          yield* lessons.recordLesson(
+            {
+              projectId,
+              proposal: prop2,
+              category: "verification-failed",
+              failedCheckKey: "typecheck",
+            },
+            owner2,
+          );
+
+          const workList = yield* bank.list({ scope: "project", projectId });
+          assert.equal(workList.memories.length, 1);
+          assert.notEqual(workList.memories[0]!.id, personalList.memories[0]!.id);
+
+          const obsRows = yield* sql<{ runId: string; memoryId: string }>`
+            SELECT run_id AS runId, memory_id AS memoryId
+            FROM workflow_lesson_observations
+            WHERE project_id = ${projectId}
+            ORDER BY run_id ASC
+          `;
+          assert.equal(obsRows.length, 2);
+          assert.equal(obsRows[0]!.memoryId, personalList.memories[0]!.id);
+          assert.equal(obsRows[1]!.memoryId, workList.memories[0]!.id);
+        }),
+      ),
+  );
+});

@@ -218,6 +218,7 @@ describe("runMigrations", () => {
         [128, "MemoryConsolidationProvenance"],
         [129, "UpstreamRadarCursors"],
         [130, "UpstreamRadarScanWindow"],
+        [131, "EnvironmentProfileMemoryScope"],
       ]);
       for (const table of [
         "cross_project_memories",
@@ -234,7 +235,7 @@ describe("runMigrations", () => {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [130, "UpstreamRadarScanWindow"]);
+      assert.deepEqual((yield* history).at(-1), [131, "EnvironmentProfileMemoryScope"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
