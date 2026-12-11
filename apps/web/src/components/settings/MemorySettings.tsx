@@ -806,7 +806,7 @@ export function EnvironmentMemorySettings() {
   const supportsEnvironmentProfile =
     environment?.serverConfig?.environment.capabilities.environmentProfile === true;
   const activeProfile =
-    environment?.serverConfig?.settings.environmentProfile.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
+    environment?.serverConfig?.settings?.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
   if (environmentId === null)
     return (
       <SettingsScopeNotice target="environment">
@@ -848,7 +848,7 @@ export function ProjectMemorySettings({
       : serverEnvironment.configValueAtom(null),
   );
   const activeProfile =
-    environmentConfig?.settings.environmentProfile.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
+    environmentConfig?.settings?.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
   if (!project) return null;
   const { environmentId, id: projectId } = project;
   const target = { scope: "project" as const, projectId };

@@ -147,7 +147,7 @@ export function createMemoryEnvironmentAtoms<R, E>(
   const activeProfile = Atom.family((id: EnvironmentId) =>
     Atom.make(
       (get) =>
-        get(configAtom(id))?.settings.environmentProfile.profile ?? DEFAULT_ENVIRONMENT_PROFILE,
+        get(configAtom(id))?.settings?.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE,
     ),
   );
   const scheduler = createAtomCommandScheduler();

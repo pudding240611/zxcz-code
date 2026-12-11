@@ -26,7 +26,7 @@ export function EnvironmentProfileSection({
 }) {
   const gt = useGT();
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
-  const current = config?.settings.environmentProfile ?? DEFAULT_ENVIRONMENT_PROFILE_SETTINGS;
+  const current = config?.settings?.environmentProfile ?? DEFAULT_ENVIRONMENT_PROFILE_SETTINGS;
   const canUpdateSettings = useAtomValue(
     serverEnvironment.updateSettings.permissionAtom(environmentId),
   );
