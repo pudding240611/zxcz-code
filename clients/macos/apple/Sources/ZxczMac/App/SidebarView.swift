@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(ClientStore.self) private var store
+    @Binding var sessionWatchPin: SessionWatchPin?
 
     private var filteredThreads: [FfiThreadRow] {
         let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -34,6 +35,33 @@ struct SidebarView: View {
                                 ThreadSidebarRowView(thread: thread)
                                     .tag(thread.id)
                                     .contextMenu {
+                                        if let environmentId = store.activeProfile?.environmentId {
+                                            let pin = SessionWatchPin(
+                                                environmentId: environmentId,
+                                                generation: generation,
+                                                threadId: thread.id
+                                            )
+                                            if sessionWatchPin == pin {
+                                                Button("Stop Watching") {
+                                                    guard sessionWatchPin == pin else { return }
+                                                    sessionWatchPin = nil
+                                                }
+                                            } else {
+                                                Button("Watch Alongside") {
+                                                    guard pin.isSecondary(
+                                                        environmentId: store.activeProfile?.environmentId,
+                                                        generation: store.connectionGeneration,
+                                                        selectedThreadId: store.selectedThreadId
+                                                    ),
+                                                       store.sidebar.threads.contains(where: {
+                                                           $0.id == pin.threadId && !$0.archived
+                                                       }) else { return }
+                                                    sessionWatchPin = pin
+                                                }
+                                                .disabled(store.selectedThreadId == thread.id)
+                                            }
+                                            Divider()
+                                        }
                                         Button(thread.pinned ? "Unpin" : "Pin") {
                                             guard store.connectionGeneration == generation else { return }
                                             store.setThreadPinned(thread.id, pinned: !thread.pinned)

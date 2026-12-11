@@ -34,10 +34,6 @@ struct CommandPaletteView: View {
                 dismiss()
                 store.openControlCenter(.dispatch)
             },
-            ResultItem(id: .command("webcodex"), title: "Open WebCodex Hub & Mac Runners", subtitle: "Remote Workspace", icon: "laptopcomputer.and.iphone") {
-                dismiss()
-                store.openControlCenter(.webcodex)
-            },
             ResultItem(id: .command("browser", threadID: store.selectedThreadId), title: "Open Current Thread in Browser", subtitle: "⌘⇧O", icon: "safari") {
                 dismiss()
                 store.openSelectedThreadInBrowser()

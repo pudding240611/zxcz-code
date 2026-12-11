@@ -211,10 +211,6 @@ fn live_client_core_pair_sync_cache_and_resume() {
         );
     }
 
-    let read = core.prepare_webcodex_read(paired.environment_id.clone())
-        .expect("prepare WebCodex overview");
-    core.get_webcodex_overview(read).expect("get_webcodex_overview");
-
     core.disconnect();
     drop(core);
 

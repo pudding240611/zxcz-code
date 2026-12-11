@@ -32,10 +32,6 @@ pub mod methods {
     pub const SUBSCRIBE_VCS_STATUS: &str = "subscribeVcsStatus";
     pub const ATTACHMENTS_CREATE_UPLOAD_URL: &str = "attachments.createUploadUrl";
     pub const ASSETS_CREATE_URL: &str = "assets.createUrl";
-    pub const REMOTE_WORKSPACE_GET_STATUS: &str = "remoteWorkspace.getStatus";
-    pub const REMOTE_WORKSPACE_HUB_STATUS: &str = "remoteWorkspace.hubStatus";
-    pub const REMOTE_WORKSPACE_HUB_LIST_RUNNERS: &str =
-        "remoteWorkspace.hubListRunnersAndProjects";
     pub const OPTIMIZATION_PROPOSALS_LIST: &str = "optimizationProposals.list";
     pub const OPTIMIZATION_PROPOSALS_TRIAGE: &str = "optimizationProposals.triage";
     pub const SUBSCRIBE_RESOURCE_TELEMETRY: &str = "subscribeResourceTelemetry";

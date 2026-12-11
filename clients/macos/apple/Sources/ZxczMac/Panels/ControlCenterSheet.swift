@@ -22,7 +22,6 @@ struct ControlCenterSheet: View {
                 .onChange(of: store.controlCenterTab) { _, tab in
                     guard store.connectionGeneration == generation else { return }
                     if tab == .dispatch { store.refreshProposals() }
-                    if tab == .webcodex { store.refreshWebCodex() }
                 }
 
                 Spacer()
@@ -39,8 +38,6 @@ struct ControlCenterSheet: View {
                     QuotaAndHostTabView()
                 case .dispatch:
                     DispatchProposalsTabView()
-                case .webcodex:
-                    WebCodexTabView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -235,103 +232,6 @@ private struct DispatchProposalsTabView: View {
                     }
                     .padding(.vertical, 4)
                 }
-            }
-        }
-    }
-}
-
-private struct WebCodexTabView: View {
-    @Environment(ClientStore.self) private var store
-
-    var body: some View {
-        let generation = store.connectionGeneration
-        VStack(spacing: 0) {
-            HStack {
-                Text("WebCodex Hub & Mac Runners")
-                    .font(.headline)
-                Spacer()
-                Button("Refresh") { if store.connectionGeneration == generation { store.refreshWebCodex() } }
-                    .disabled(store.isLoadingWebCodex)
-            }
-            .padding(12)
-
-            Divider()
-
-            if store.isLoadingWebCodex {
-                ProgressView("Querying WebCodex...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let wc = store.webCodex {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        GroupBox("Hub Status") {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Circle()
-                                        .fill(wc.hubState == "running" ? .green : .orange)
-                                        .frame(width: 8, height: 8)
-                                    Text("State: \(wc.hubState)")
-                                        .font(.callout.weight(.semibold))
-                                    if let ver = wc.hubVersion {
-                                        Text("v\(ver)")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if let pid = wc.hubPid {
-                                        Text("PID \(pid)")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                }
-                                if let ep = wc.endpoint {
-                                    Text("Endpoint: \(ep)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                if let err = wc.lastError {
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                }
-                            }
-                            .padding(8)
-                        }
-
-                        GroupBox("Connected Runners (\(wc.runners.count))") {
-                            if wc.runners.isEmpty {
-                                Text("No runners reported.")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .padding(8)
-                            } else {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    ForEach(wc.runners, id: \.runnerId) { r in
-                                        HStack {
-                                            Circle()
-                                                .fill(r.online ? .green : .gray)
-                                                .frame(width: 8, height: 8)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(r.runnerId)
-                                                    .font(.callout.monospaced())
-                                                Text("\(r.platform ?? "unknown") · \(r.version ?? "") · \(r.projectCount) projects")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                            Text(r.online ? "Online" : "Offline")
-                                                .font(.caption.weight(.medium))
-                                                .foregroundStyle(r.online ? .green : .secondary)
-                                        }
-                                        .padding(6)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(16)
-                }
-            } else {
-                ContentUnavailableView("WebCodex Unavailable", systemImage: "network.slash")
             }
         }
     }

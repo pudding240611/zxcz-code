@@ -70,6 +70,13 @@ jobs:
             Tests/ThreadArchiveBrowser/main.swift -o "$RUNNER_TEMP/thread-archive-check"
           "$RUNNER_TEMP/thread-archive-check"
 
+      - name: Test secondary session watch ownership
+        working-directory: clients/macos/apple
+        run: |
+          swiftc -swift-version 5 Sources/ZxczMac/App/SessionWatchPin.swift \
+            Tests/SessionWatchPin/main.swift -o "$RUNNER_TEMP/session-watch-pin-check"
+          "$RUNNER_TEMP/session-watch-pin-check"
+
       - name: Test cache startup and retry
         working-directory: clients/macos/apple
         run: |

@@ -14,7 +14,7 @@ struct FfiThreadRow {
 struct FixtureSidebar { let threads: [FfiThreadRow] }
 struct FixtureThread { let threadId, title, interactionMode: String }
 struct FixtureProfile { let environmentId = "fixture" }
-enum ControlCenterTab { case quota, dispatch, webcodex }
+enum ControlCenterTab { case quota, dispatch }
 
 @Observable @MainActor final class ClientStore {
     let connectionGeneration = UUID()

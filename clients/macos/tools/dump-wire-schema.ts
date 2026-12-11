@@ -13,7 +13,7 @@ const { ORCHESTRATION_V2_WS_METHODS, WS_METHODS, WsRpcGroup } = await import(
 );
 
 /**
- * Curated 48-method wire surface used by the native macOS client (Phases 0–3).
+ * Curated wire surface used by the native macOS client (Phases 0–3).
  * Keep this list intentional so upstream churn outside our surface produces zero drift noise.
  */
 const MACOS_CLIENT_METHODS = new Set<string>([
@@ -46,7 +46,7 @@ const MACOS_CLIENT_METHODS = new Set<string>([
   WS_METHODS.reviewGetDiffPreview,
   WS_METHODS.reviewGetDiffFileContents,
   WS_METHODS.gitRunStackedAction,
-  // T5: personal ops (Dispatch, WebCodex, Quota, Host telemetry)
+  // T5: personal ops (Dispatch, Quota, Host telemetry)
   WS_METHODS.optimizationProposalsList,
   WS_METHODS.optimizationProposalsGet,
   WS_METHODS.optimizationProposalsTriage,
@@ -56,13 +56,6 @@ const MACOS_CLIENT_METHODS = new Set<string>([
   WS_METHODS.upstreamRadarListSources,
   WS_METHODS.upstreamRadarScan,
   WS_METHODS.memoryConsolidate,
-  WS_METHODS.remoteWorkspaceGetStatus,
-  WS_METHODS.remoteWorkspaceListProjectJobs,
-  WS_METHODS.remoteWorkspaceHubStatus,
-  WS_METHODS.remoteWorkspaceHubListRunnersAndProjects,
-  WS_METHODS.remoteWorkspaceHubStart,
-  WS_METHODS.remoteWorkspaceHubStop,
-  WS_METHODS.remoteWorkspaceHubRestart,
   WS_METHODS.serverGetUsageSummary,
   WS_METHODS.subscribeResourceTelemetry,
   WS_METHODS.serverGetHostResources,

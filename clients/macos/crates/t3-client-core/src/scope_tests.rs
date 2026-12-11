@@ -76,7 +76,6 @@ fn replaced_connection_rejects_queued_edits_open_launch_and_control_center_queri
     let launch = core.prepare_thread_launch("A".into(), "project".into(), "title".into(),
         "instance".into(), "driver".into(), "model".into(), "default".into(), "default".into(), None).unwrap();
     let proposals = core.prepare_proposal_read("A".into(), "project".into(), None).unwrap();
-    let overview = core.prepare_webcodex_read("A".into()).unwrap();
     select_fixture(&core, "B");
     assert!(matches!(core.open_prepared_thread(open), Err(CoreError::NotConnected)));
     select_fixture(&core, "A");
@@ -85,7 +84,6 @@ fn replaced_connection_rejects_queued_edits_open_launch_and_control_center_queri
     }
     assert!(matches!(core.launch_prepared_thread(launch), Err(CoreError::NotConnected)));
     assert!(matches!(core.list_optimization_proposals(proposals), Err(CoreError::NotConnected)));
-    assert!(matches!(core.get_webcodex_overview(overview), Err(CoreError::NotConnected)));
 }
 
 #[test]

@@ -293,25 +293,3 @@ pub struct FfiOptimizationProposal {
     pub updated_at: String,
     pub latest_source_kind: Option<String>,
 }
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiWebCodexRunner {
-    pub runner_id: String,
-    pub online: bool,
-    pub platform: Option<String>,
-    pub version: Option<String>,
-    pub last_seen_at: Option<String>,
-    pub project_count: u32,
-}
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiWebCodexOverview {
-    pub configured: bool,
-    pub endpoint: Option<String>,
-    pub pat_configured: bool,
-    pub hub_state: String,
-    pub hub_version: Option<String>,
-    pub hub_pid: Option<i64>,
-    pub last_error: Option<String>,
-    pub runners: Vec<FfiWebCodexRunner>,
-}

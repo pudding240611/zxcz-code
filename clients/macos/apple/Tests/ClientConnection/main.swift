@@ -25,7 +25,7 @@ private enum CommitFault { case none, before, after }
 
 private final class Core: T3ClientCore, @unchecked Sendable {
     var observers: [ClientObserver] = []
-    let proposal = Gate(), web = Gate(), slowOpen = Gate()
+    let proposal = Gate(), slowOpen = Gate()
     var pairing: Gate?
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
@@ -105,14 +105,6 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         return [.init(id: "old", projectId: "same", title: "old", disposition: "new", priority: nil,
                       revision: 1, updatedAt: "", latestSourceKind: nil)]
     }
-    override func prepareWebcodexRead(environmentId: String) throws -> PreparedWebcodexRead {
-        precondition(environmentId == "A")
-        return PreparedWebcodexRead(noPointer: .init())
-    }
-    override func getWebcodexOverview(read: PreparedWebcodexRead) throws -> FfiWebCodexOverview {
-        web.hold()
-        throw CocoaError(.fileReadUnknown)
-    }
 }
 
 private func profile(_ id: String, url: String = "https://fixture.invalid", slot: String? = nil) -> FfiServerProfile {
@@ -170,7 +162,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         precondition(store.sidebar.projects.isEmpty && store.sidebar.hud.unreadThreadCount == 0)
         precondition(store.providers.isEmpty && store.quotaAccounts.isEmpty && store.hostTelemetry == nil)
         precondition(store.activeThread == nil && store.proposals.isEmpty && !store.isLoadingProposals)
-        precondition(store.webCodex == nil && !store.isLoadingWebCodex && store.proposalsProjectId == nil)
+        precondition(store.proposalsProjectId == nil)
         precondition(store.errorBanner == nil && store.threadArchive == nil)
     }
 
@@ -180,8 +172,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.providers == [config] && store.quotaAccounts == [quota])
     precondition(vault.load(binding)?.accessToken == "current" && memory.updates.count == 1)
 
-    let oldList = store.refreshProposals(projectId: "same")!, oldWeb = store.refreshWebCodex()!
-    await core.proposal.waitUntilStarted(); await core.web.waitUntilStarted()
+    let oldList = store.refreshProposals(projectId: "same")!
+    await core.proposal.waitUntilStarted()
     store.searchQuery = "A secret filter"
     store.showDiffInspector = true
     queue(first, token: "late")
@@ -198,8 +190,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     second.onConnectionChanged(state: .authRequired(reason: "old B"))
     store.connectProfile(a)
     await store.selectThread("same")?.value
-    core.proposal.finish(); core.web.finish()
-    await oldList.value; await oldWeb.value; await drainObserver()
+    core.proposal.finish()
+    await oldList.value; await drainObserver()
     empty()
     precondition(a1 != store.connectionGeneration && store.connectionState == .connecting)
     precondition(vault.load(binding)?.accessToken == "current" && memory.updates.count == 1)

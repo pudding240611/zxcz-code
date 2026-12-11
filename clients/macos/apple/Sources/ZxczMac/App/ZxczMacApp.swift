@@ -56,7 +56,7 @@ struct ZxczMacApp: App {
                 .keyboardShortcut("d", modifiers: .command)
                 .disabled(store?.selectedThreadId == nil)
 
-                Button("Personal Command Center (Quota / Dispatch / WebCodex)") {
+                Button("Personal Command Center (Quota / Dispatch)") {
                     store?.openControlCenter(.quota)
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
@@ -120,14 +120,17 @@ struct ZxczMacApp: App {
 
 private struct MainContentView: View {
     @Environment(ClientStore.self) private var store
+    @State private var sessionWatchPin: SessionWatchPin?
 
     var body: some View {
         @Bindable var bindable = store
         NavigationSplitView {
-            SidebarView()
+            SidebarView(sessionWatchPin: $sessionWatchPin)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 265, max: 360)
         } detail: {
-            ThreadDetailView()
+            SessionWatchSplitView(pin: $sessionWatchPin) {
+                ThreadDetailView()
+            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -150,7 +153,7 @@ private struct MainContentView: View {
                 } label: {
                     Label("Command Center", systemImage: "gauge.with.dots.needle.50percent")
                 }
-                .help("Quota, Dispatch & WebCodex (⌘⇧D)")
+                .help("Quota & Dispatch (⌘⇧D)")
 
                 Button {
                     store.showDiffInspector = true
@@ -377,7 +380,7 @@ private struct MenuBarHudView: View {
 
         Divider()
         Button("View Releases…") { store.openReleases() }
-        Button("Command Center (Quota / Dispatch / WebCodex)") {
+        Button("Command Center (Quota / Dispatch)") {
             store.openControlCenter(.quota)
         }
         Button("Reconnect Now") { store.reconnectNow() }

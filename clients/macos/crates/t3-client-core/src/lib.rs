@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use phase2::{
     FfiDiffFile, FfiDiffHunk, FfiDiffLine, FfiDiffLineKind, FfiDiffRepository, FfiHostTelemetry,
     FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel, FfiQuotaAccount,
-    FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan, FfiWebCodexOverview, FfiWebCodexRunner,
+    FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan,
 };
 use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
@@ -484,9 +484,6 @@ impl PreparedThreadOpen {
 
 #[derive(uniffi::Object)]
 pub struct PreparedProposalRead(BoundOperation<Value>);
-
-#[derive(uniffi::Object)]
-pub struct PreparedWebcodexRead(BoundOperation<()>);
 
 #[derive(uniffi::Object)]
 pub struct T3ClientCore {
@@ -1024,100 +1021,6 @@ impl T3ClientCore {
         );
         let bound = self.bind(&environment_id, (methods::OPTIMIZATION_PROPOSALS_TRIAGE, payload))?;
         Ok(Arc::new(PreparedThreadAction(bound)))
-    }
-
-    pub fn prepare_webcodex_read(
-        &self,
-        environment_id: String,
-    ) -> Result<Arc<PreparedWebcodexRead>, CoreError> {
-        Ok(Arc::new(PreparedWebcodexRead(self.bind(&environment_id, ())?)))
-    }
-
-    pub fn get_webcodex_overview(
-        &self,
-        read: Arc<PreparedWebcodexRead>,
-    ) -> Result<FfiWebCodexOverview, CoreError> {
-        let (handle, ()) = self.claim(&read.0)?;
-        let status = self
-            .runtime
-            .block_on(handle.call_rpc(methods::REMOTE_WORKSPACE_GET_STATUS, serde_json::json!({})))?;
-        let hub = self
-            .runtime
-            .block_on(handle.call_rpc(methods::REMOTE_WORKSPACE_HUB_STATUS, serde_json::json!({})))
-            .ok();
-        let runners_val = self
-            .runtime
-            .block_on(handle.call_rpc(
-                methods::REMOTE_WORKSPACE_HUB_LIST_RUNNERS,
-                serde_json::json!({}),
-            ))
-            .ok();
-
-        let runners = runners_val
-            .as_ref()
-            .and_then(|v| v.get("runners"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|r| {
-                        Some(FfiWebCodexRunner {
-                            runner_id: r.get("runnerId")?.as_str()?.to_string(),
-                            online: r.get("online").and_then(Value::as_bool).unwrap_or(false),
-                            platform: r
-                                .get("platform")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string),
-                            version: r
-                                .get("version")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string),
-                            last_seen_at: r
-                                .get("lastSeenAt")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string),
-                            project_count: r
-                                .get("projects")
-                                .and_then(Value::as_array)
-                                .map_or(0, |p| p.len() as u32),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(FfiWebCodexOverview {
-            configured: status
-                .get("configured")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            endpoint: status
-                .get("endpoint")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            pat_configured: status
-                .get("patConfigured")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            hub_state: hub
-                .as_ref()
-                .and_then(|h| h.get("state"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            hub_version: hub
-                .as_ref()
-                .and_then(|h| h.get("installedVersion"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            hub_pid: hub.as_ref().and_then(|h| h.get("pid")).and_then(Value::as_i64),
-            last_error: hub
-                .as_ref()
-                .and_then(|h| h.get("lastError"))
-                .and_then(Value::as_str)
-                .or_else(|| status.get("configIssue").and_then(Value::as_str))
-                .map(ToString::to_string),
-            runners,
-        })
     }
 }
 

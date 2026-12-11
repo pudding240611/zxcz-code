@@ -5,7 +5,6 @@ import Observation
 enum ControlCenterTab: String, CaseIterable, Identifiable {
     case quota = "Quota & Host"
     case dispatch = "Dispatch"
-    case webcodex = "WebCodex"
     var id: String { rawValue }
 }
 
@@ -79,10 +78,6 @@ final class ClientStore {
     private var proposalsRequest: UUID?
     private var proposalDisposition: String?
     var isLoadingProposals: Bool { proposalsRequest != nil }
-
-    var webCodex: FfiWebCodexOverview?
-    private var webRequest: UUID?
-    var isLoadingWebCodex: Bool { webRequest != nil }
 
     var threadArchive: ThreadArchiveBrowser<FfiArchivedThread>? {
         willSet { threadArchive?.close() }
@@ -231,8 +226,6 @@ final class ClientStore {
         proposalsProjectId = nil
         proposalDisposition = nil
         proposalsRequest = nil
-        webCodex = nil
-        webRequest = nil
         threadArchive = nil
         showNewThreadSheet = false
         showCommandPalette = false
@@ -396,30 +389,11 @@ final class ClientStore {
         }
     }
 
-    @discardableResult
-    func refreshWebCodex() -> Task<Void, Never>? {
-        guard let environment = activeProfile?.environmentId else { return nil }
-        let request = UUID()
-        webRequest = request
-        let read: PreparedWebcodexRead
-        do { read = try core.prepareWebcodexRead(environmentId: environment) }
-        catch { webRequest = nil; errorBanner = error.localizedDescription; return nil }
-        return perform(on: connectionGeneration, { [core] in try core.getWebcodexOverview(read: read) }) { result in
-            guard self.webRequest == request else { return }
-            self.webRequest = nil
-            switch result {
-            case .success(let overview): self.webCodex = overview
-            case .failure(let error): self.errorBanner = error.localizedDescription
-            }
-        }
-    }
-
     func openControlCenter(_ tab: ControlCenterTab) {
         controlCenterTab = tab
         showControlCenter = true
         switch tab {
         case .dispatch: refreshProposals()
-        case .webcodex: refreshWebCodex()
         case .quota: break
         }
     }

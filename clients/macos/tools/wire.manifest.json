@@ -1,7 +1,7 @@
 {
   "openrpc": "1.3.2",
   "protocolVersion": 2,
-  "methodCount": 48,
+  "methodCount": 41,
   "methods": [
     {
       "name": "assets.createUrl",
@@ -135,7 +135,7 @@
       "name": "orchestration.launchThread",
       "stream": false,
       "paramsHash": "a5962f575d8704f7",
-      "resultHash": "377eaff0cc6f99fa",
+      "resultHash": "40c5fde2ce8ac6a7",
       "streamHash": null,
       "errorsHash": "74234e98afe7498f"
     },
@@ -177,62 +177,6 @@
       "paramsHash": "d696529e547a5df3",
       "resultHash": "98001f6127416f77",
       "streamHash": "07494efd7e9e9c26",
-      "errorsHash": "74234e98afe7498f"
-    },
-    {
-      "name": "remoteWorkspace.getStatus",
-      "stream": false,
-      "paramsHash": "4f53cda18c2baa0c",
-      "resultHash": "28cf9632901f3acc",
-      "streamHash": null,
-      "errorsHash": "74234e98afe7498f"
-    },
-    {
-      "name": "remoteWorkspace.hubListRunnersAndProjects",
-      "stream": false,
-      "paramsHash": "4f53cda18c2baa0c",
-      "resultHash": "7784599161ae636c",
-      "streamHash": null,
-      "errorsHash": "74234e98afe7498f"
-    },
-    {
-      "name": "remoteWorkspace.hubRestart",
-      "stream": false,
-      "paramsHash": "4f53cda18c2baa0c",
-      "resultHash": "a9fde5854a83facb",
-      "streamHash": null,
-      "errorsHash": "74234e98afe7498f"
-    },
-    {
-      "name": "remoteWorkspace.hubStart",
-      "stream": false,
-      "paramsHash": "4f53cda18c2baa0c",
-      "resultHash": "a9fde5854a83facb",
-      "streamHash": null,
-      "errorsHash": "74234e98afe7498f"
-    },
-    {
-      "name": "remoteWorkspace.hubStatus",
-      "stream": false,
-      "paramsHash": "4f53cda18c2baa0c",
-      "resultHash": "a9fde5854a83facb",
-      "streamHash": null,
-      "errorsHash": "74234e98afe7498f"
-    },
-    {
-      "name": "remoteWorkspace.hubStop",
-      "stream": false,
-      "paramsHash": "4f53cda18c2baa0c",
-      "resultHash": "a9fde5854a83facb",
-      "streamHash": null,
-      "errorsHash": "74234e98afe7498f"
-    },
-    {
-      "name": "remoteWorkspace.listProjectJobs",
-      "stream": false,
-      "paramsHash": "40957669ecfe5fdd",
-      "resultHash": "acbf935773b1b843",
-      "streamHash": null,
       "errorsHash": "74234e98afe7498f"
     },
     {
