@@ -2300,7 +2300,6 @@ export const layer: Layer.Layer<
         resourceBudget === undefined
           ? resolvedRuntimePolicy
           : { ...resolvedRuntimePolicy, resourceBudget };
-      const turnUserText = userText;
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
@@ -2422,6 +2421,25 @@ export const layer: Layer.Layer<
       });
       if (!runningWrite.committed) {
         return;
+      }
+      let turnUserText = userText;
+      if (providerMessage.delegatedCompletion !== undefined) {
+        const currentMessage = yield* projectionStore
+          .getRunMessage(projection.thread.id, run.id)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (currentMessage !== undefined && currentMessage.text !== providerMessage.text) {
+          const refreshedMessageText = withMessageSenderNote(
+            currentMessage,
+            projectComposerContextForProvider({
+              text: currentMessage.text,
+              records: currentMessage.context?.records ?? [],
+            }),
+          );
+          turnUserText =
+            run.outputSchema === undefined || goalCommand || isProviderCommand(currentMessage)
+              ? refreshedMessageText
+              : `${refreshedMessageText}\n\n${outputInstructions(run.outputSchema)}`;
+        }
       }
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(

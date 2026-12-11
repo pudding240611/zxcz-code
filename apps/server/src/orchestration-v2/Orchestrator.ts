@@ -4191,7 +4191,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     } else if (
       prunedDelivery &&
-      deliveryRun?.status === "queued" &&
+      (deliveryRun?.status === "queued" ||
+        deliveryRun?.status === "preparing" ||
+        deliveryRun?.status === "starting") &&
       remainingDeliveryTaskIds.length > 0
     ) {
       const message = completionDeliveryMessage(input.projection, delivery);

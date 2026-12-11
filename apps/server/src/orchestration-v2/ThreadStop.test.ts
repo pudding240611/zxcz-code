@@ -3231,16 +3231,16 @@ it.effect(
         },
       });
       yield* projections.apply({
-        id: EventId.make("event:stop-starting-wake:wake-running-pre-provider"),
+        id: EventId.make("event:stop-starting-wake:wake-starting"),
         type: "run.updated",
         threadId: startingChildId,
         runId: latestWakeRun.id,
         occurredAt: atStarting,
-        payload: { ...latestWakeRun, status: "running", startedAt: atStarting },
+        payload: { ...latestWakeRun, status: "starting", startedAt: null },
       });
 
-      // Delayed scoped Stop leaves the live mixed wake uninterrupted so the post-cutoff sibling is
-      // never lost or double-delivered across provider start races, while still disposing olderTask.
+      // Delayed scoped Stop leaves the starting mixed wake uninterrupted, disposes olderTask,
+      // and rewrites the stored wake prompt so provider turn start sends only startingNewerTask.
       yield* threads.stopDelegatedTasks({
         threadId: startingGrandparentId,
         commandId: startingStopId,
@@ -3250,6 +3250,9 @@ it.effect(
 
       const startingAfterStop = yield* orchestrator.getThreadProjection(startingChildId);
       const survivingWake = startingAfterStop.runs.find((run) => run.id === startingWakeRun.id)!;
+      const survivingWakeMessage = startingAfterStop.messages.find(
+        (msg) => msg.id === startingDelivery!.messageId,
+      )!;
       const startingOlderAfter = startingAfterStop.subagents.find(
         (task) => task.childThreadId === startingOlderId,
       )!;
@@ -3260,12 +3263,15 @@ it.effect(
         (run) => run.id === startingChildRun.id,
       )!.delegatedCompletion;
 
-      assert.equal(survivingWake.status, "running");
+      assert.equal(survivingWake.status, "starting");
       assert.equal(startingOlderAfter.completionDelivery?.state, "disposed");
       assert.equal(startingNewerAfter.completionDelivery?.state, "claimed");
       assert.equal(startingCohortAfter?.disposition, "open");
       assert.isNotNull(startingCohortAfter?.delivery);
       assert.equal(startingCohortAfter?.delivery?.messageId, startingDelivery!.messageId);
       assert.deepEqual(startingCohortAfter?.delivery?.taskIds, [startingNewerTask.id]);
+      assert.deepEqual(survivingWakeMessage.delegatedCompletion?.taskIds, [startingNewerTask.id]);
+      assert.notInclude(survivingWakeMessage.text, "STARTING_OLDER");
+      assert.include(survivingWakeMessage.text, "STARTING_NEWER");
     }).pipe(Effect.provide(layerTest)),
 );
