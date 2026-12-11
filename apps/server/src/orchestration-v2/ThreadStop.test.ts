@@ -667,13 +667,14 @@ it.effect(
       `;
       assert.isDefined(row);
       const request = decodeEffectRequestJson(row!.payload_json);
-      assert.deepEqual(request, {
-        type: "delegated-tasks.stop",
-        modeLimit: { runtimeMode: "approval-required", interactionMode: "default" },
-      });
       if (request.type !== "delegated-tasks.stop" || request.modeLimit === undefined) {
         assert.fail("Expected delegated-tasks.stop request with modeLimit");
       }
+      assert.deepEqual(request.modeLimit, {
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+      });
+      assert.equal(request.targetSubagentIds?.length, 2);
 
       // Replaying the persisted mode ceiling with settleOutbox stops the in-ceiling child,
       // refuses the full-access child, and settles the outbox row so no delayed second pass runs.
@@ -795,11 +796,15 @@ it.effect(
       );
       assert.isTrue(Exit.isFailure(attempt1Exit));
 
-      // Now idleChildId starts brand-new work after attempt 1 failed.
+      // Now idleChildId starts brand-new work AND parent starts a new run delegating a brand-new child.
       yield* send(idleChildId, "post-stop-work", "start_immediately");
       assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
+      yield* send(parentThreadId, "post-stop-parent-run", "start_immediately");
+      const newlyDelegatedChildId = yield* delegate(parentThreadId, "newly delegated child");
+      assert.deepEqual((yield* threadState(newlyDelegatedChildId)).runs, ["starting"]);
 
-      // Retrying Stop with the same commandId stops activeChildId without interrupting idleChildId.
+      // Retrying Stop with the same commandId stops activeChildId without interrupting idleChildId
+      // or the brand-new child delegated after the original Stop.
       failActiveChild = false;
       yield* threads.stopDelegatedTasks({
         threadId: parentThreadId,
@@ -808,6 +813,7 @@ it.effect(
       });
       assert.deepEqual((yield* threadState(activeChildId)).runs, ["interrupted"]);
       assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
+      assert.deepEqual((yield* threadState(newlyDelegatedChildId)).runs, ["starting"]);
     }).pipe(Effect.provide(layerTest)),
 );
 

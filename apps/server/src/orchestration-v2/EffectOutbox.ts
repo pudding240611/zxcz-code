@@ -151,6 +151,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
         interactionMode: ProviderInteractionMode,
       }),
     ),
+    targetSubagentIds: Schema.optional(Schema.Array(NodeId)),
     excludedStopThreadIds: Schema.optional(Schema.Array(ThreadId)),
     settledSubtreeThreadIds: Schema.optional(Schema.Array(ThreadId)),
     modeRefusal: Schema.optional(

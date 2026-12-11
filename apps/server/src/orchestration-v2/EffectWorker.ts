@@ -754,9 +754,29 @@ export const layerExecutor: Layer.Layer<
               );
           case "delegated-tasks.stop": {
             const progress: Orchestrator.DelegatedTasksStopProgress = {
+              ...(effect.request.targetSubagentIds === undefined
+                ? {}
+                : { targetSubagentIds: new Set(effect.request.targetSubagentIds) }),
               excludedStopThreadIds: new Set(effect.request.excludedStopThreadIds ?? []),
               settledSubtreeThreadIds: new Set(effect.request.settledSubtreeThreadIds ?? []),
             };
+            const buildUpdatedRequest = (
+              modeRefusal?: NonNullable<
+                Extract<
+                  EffectOutbox.OrchestrationEffectRequestV2,
+                  { readonly type: "delegated-tasks.stop" }
+                >["modeRefusal"]
+              >,
+            ): EffectOutbox.OrchestrationEffectRequestV2 => ({
+              ...effect.request,
+              ...(progress.excludedStopThreadIds.size === 0
+                ? {}
+                : { excludedStopThreadIds: [...progress.excludedStopThreadIds] }),
+              ...(progress.settledSubtreeThreadIds.size === 0
+                ? {}
+                : { settledSubtreeThreadIds: [...progress.settledSubtreeThreadIds] }),
+              ...(modeRefusal === undefined ? {} : { modeRefusal }),
+            });
             const stop = threads.stopDelegatedTasks({
               threadId: effect.threadId,
               commandId: effect.commandId,
@@ -777,23 +797,26 @@ export const layerExecutor: Layer.Layer<
                       interactionMode: cause.interactionMode,
                     }
                   : undefined;
-                const updatedRequest: EffectOutbox.OrchestrationEffectRequestV2 = {
-                  ...effect.request,
-                  ...(progress.excludedStopThreadIds.size === 0
-                    ? {}
-                    : { excludedStopThreadIds: [...progress.excludedStopThreadIds] }),
-                  ...(progress.settledSubtreeThreadIds.size === 0
-                    ? {}
-                    : { settledSubtreeThreadIds: [...progress.settledSubtreeThreadIds] }),
-                  ...(modeRefusal === undefined ? {} : { modeRefusal }),
-                };
                 return new OrchestrationEffectExecutionError({
                   effectId: effect.id,
                   effectType: effect.request.type,
                   cause,
-                  updatedRequest,
+                  updatedRequest: buildUpdatedRequest(modeRefusal),
                   ...(modeRefusal === undefined ? {} : { terminalFailure: true }),
                 });
+              }),
+              // Bound inside the executor so timeouts preserve accumulated stop progress on retry.
+              Effect.timeoutOrElse({
+                duration: DELEGATED_TASKS_STOP_TIMEOUT,
+                orElse: () =>
+                  Effect.fail(
+                    new OrchestrationEffectExecutionError({
+                      effectId: effect.id,
+                      effectType: effect.request.type,
+                      cause: `Timed out after ${Duration.format(DELEGATED_TASKS_STOP_TIMEOUT)}.`,
+                      updatedRequest: buildUpdatedRequest(),
+                    }),
+                  ),
               }),
             );
           }
@@ -897,6 +920,7 @@ export const layerWithOptions = (
       const requeueClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
+        updatedRequest?: EffectOutbox.OrchestrationEffectRequestV2,
       ) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.void
@@ -906,6 +930,7 @@ export const layerWithOptions = (
                 workerId,
                 error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
                 delayMs: 0,
+                ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
               })
               .pipe(
                 retryWhileLocked,
@@ -931,6 +956,7 @@ export const layerWithOptions = (
       const terminalizeClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
+        updatedRequest?: EffectOutbox.OrchestrationEffectRequestV2,
       ) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.void;
         return outbox
@@ -938,6 +964,7 @@ export const layerWithOptions = (
             effectId: effect.id,
             workerId,
             error: `Worker failed to settle a process-bound effect after execution started: ${Cause.pretty(cause)}`,
+            ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
           })
           .pipe(
             retryWhileLocked,
@@ -1075,7 +1102,7 @@ export const layerWithOptions = (
                     error,
                     ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
                   })
-                  .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
+                  .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause, updatedRequest)))
               : yield* outbox
                   .retry({
                     effectId: effect.id,
@@ -1084,7 +1111,7 @@ export const layerWithOptions = (
                     delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
                     ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
                   })
-                  .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
+                  .pipe(Effect.onError((cause) => requeueClaim(effect, cause, updatedRequest)));
           if (!updated) {
             if (yield* wasCancelled(effect.id)) return true;
             return yield* new OrchestrationEffectWorkerError({

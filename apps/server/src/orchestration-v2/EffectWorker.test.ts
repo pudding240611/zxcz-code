@@ -973,3 +973,88 @@ it.effect(
       });
     }),
 );
+
+it.effect(
+  "delegated-tasks.stop preserves accumulated progress on 30s timeout and retains updatedRequest in fail recovery",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const idleChildId = ThreadId.make("thread:timeout-idle-child");
+      const stopEffect: EffectOutbox.OrchestrationEffectV2 = {
+        ...restartEffect(now, { type: "detach" }),
+        id: "effect:cmd:timeout-stop:delegated-tasks.stop",
+        request: {
+          type: "delegated-tasks.stop",
+        },
+      };
+      const executorLayer = layerExecutorFor({
+        events,
+        threads: {
+          stopDelegatedTasks: (input) =>
+            Effect.sync(() => {
+              input.progress?.excludedStopThreadIds.add(idleChildId);
+              input.progress?.settledSubtreeThreadIds.add(idleChildId);
+            }).pipe(Effect.andThen(Effect.never)),
+        },
+      });
+      const retriedRequests = yield* Ref.make<
+        ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2 | undefined>
+      >([]);
+      let claimedOnce = false;
+      let retryAttempts = 0;
+      const workerLayer = EffectWorker.layer.pipe(
+        Layer.provide(
+          Layer.merge(
+            executorLayer,
+            Layer.mock(EffectOutbox.EffectOutboxV2)({
+              claimNext: () =>
+                Effect.sync(() => {
+                  if (claimedOnce) return Option.none();
+                  claimedOnce = true;
+                  return Option.some(stopEffect);
+                }),
+              get: () => Effect.succeedSome(stopEffect),
+              awaitCancellation: () => Effect.never,
+              clearCancellation: () => Effect.void,
+              succeed: () => Effect.succeed(true),
+              fail: () => Effect.succeed(true),
+              retry: ({ request }) =>
+                Effect.suspend(() => {
+                  retryAttempts += 1;
+                  if (retryAttempts === 1) {
+                    // Force requeueClaim recovery path on the first retry write failure.
+                    return Effect.fail(
+                      new EffectOutbox.EffectOutboxError({
+                        operation: "retry",
+                        effectId: stopEffect.id,
+                        cause: new Error("transient retry write error"),
+                      }),
+                    );
+                  }
+                  return Ref.update(retriedRequests, (current) => [...current, request]).pipe(
+                    Effect.as(true),
+                  );
+                }),
+            }),
+          ),
+        ),
+      );
+
+      const fiber = yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        return yield* Effect.exit(worker.runOnce());
+      }).pipe(Effect.provide(workerLayer), Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust("30 seconds");
+      yield* Fiber.join(fiber);
+
+      const saved = yield* Ref.get(retriedRequests);
+      assert.equal(saved.length, 1);
+      assert.deepEqual(saved[0], {
+        type: "delegated-tasks.stop",
+        excludedStopThreadIds: [idleChildId],
+        settledSubtreeThreadIds: [idleChildId],
+      });
+    }),
+);

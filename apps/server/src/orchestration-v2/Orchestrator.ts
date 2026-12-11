@@ -133,6 +133,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
@@ -430,6 +431,7 @@ export interface OrchestratorV2DispatchResult {
 }
 
 export interface DelegatedTasksStopProgress {
+  readonly targetSubagentIds?: ReadonlySet<NodeId>;
   readonly excludedStopThreadIds: Set<ThreadId>;
   readonly settledSubtreeThreadIds: Set<ThreadId>;
 }
@@ -812,6 +814,7 @@ function delegatedTasksStopEffect(
     readonly reason?: string | undefined;
   },
   modeLimit?: DispatchModes | undefined,
+  targetSubagentIds?: ReadonlyArray<NodeId>,
 ): PendingOrchestrationEffectV2 {
   return {
     id: `effect:${command.commandId}:delegated-tasks.stop`,
@@ -828,6 +831,7 @@ function delegatedTasksStopEffect(
               interactionMode: modeLimit.interactionMode,
             },
           }),
+      ...(targetSubagentIds === undefined ? {} : { targetSubagentIds }),
     },
   };
 }
@@ -15195,17 +15199,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (projection.thread.deletedAt !== null) return undefined;
     const modeLimit = narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling);
     // Queued after the interrupt, since a thread's effects run in order.
-    const stopDelegatedTasks =
-      command.stopDelegatedTasks === false ||
-      !projection.subagents.some(
+    const stopTargetSubagentIds = projection.subagents
+      .filter(
         (task) =>
           task.origin === "app_owned" &&
           (task.childThreadId !== null || task.remoteChild !== undefined),
       )
+      .map((task) => task.id);
+    const stopDelegatedTasks =
+      command.stopDelegatedTasks === false || stopTargetSubagentIds.length === 0
         ? Effect.void
         : Ref.update(effects, (existing) => [
             ...existing,
-            delegatedTasksStopEffect(command, modeLimit),
+            delegatedTasksStopEffect(command, modeLimit, stopTargetSubagentIds),
           ]);
     const latestRun = projection.runs.findLast((run) => run.status !== "queued");
     const target =
@@ -16836,14 +16842,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // Stop must still commit when a child can't be read, so a failed repair's
           // partial events are dropped.
           const repairEvents = yield* Ref.make(yield* Ref.get(events));
+          let stopTargetSubagentIds: ReadonlyArray<NodeId> | undefined;
           const repaired = yield* Effect.exit(
             loadProjectionForCommand(command, ["subagents", "turnItems"], {
               turnItemTypes: ["subagent"],
               turnItemStatuses: ["pending", "running", "waiting"],
             }).pipe(
-              Effect.flatMap((projection) =>
-                cancelIdleOrphans({ command, events: repairEvents, projection }),
-              ),
+              Effect.flatMap((projection) => {
+                stopTargetSubagentIds = projection.subagents
+                  .filter(
+                    (task) =>
+                      task.origin === "app_owned" &&
+                      (task.childThreadId !== null || task.remoteChild !== undefined),
+                  )
+                  .map((task) => task.id);
+                return cancelIdleOrphans({ command, events: repairEvents, projection });
+              }),
             ),
           );
           if (Exit.isSuccess(repaired)) yield* Ref.set(events, yield* Ref.get(repairEvents));
@@ -16855,7 +16869,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const modeLimit = narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling);
           yield* Ref.update(effects, (existing) => [
             ...existing,
-            delegatedTasksStopEffect(command, modeLimit),
+            delegatedTasksStopEffect(command, modeLimit, stopTargetSubagentIds),
           ]);
         }
         break;
@@ -18183,7 +18197,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >(commandId: CommandId, run: (progress: DelegatedTasksStopProgress) => Effect.Effect<void, E>) {
       const effectId = `effect:${commandId}:delegated-tasks.stop`;
       const workerId = `inline-stop:${commandId}`;
+      const isLockTimeout = (error: EffectOutbox.EffectOutboxError) =>
+        SqlError.isSqlError(error.cause) && error.cause.reason._tag === "LockTimeoutError";
       const settleRetry = { schedule: Schedule.exponential("25 millis"), times: 4 } as const;
+      const withLockAndTransientRetry = <A>(
+        settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>,
+      ) =>
+        settlement.pipe(
+          Effect.retry({ schedule: Schedule.spaced("100 millis"), while: isLockTimeout }),
+          Effect.retry(settleRetry),
+        );
+      const mapOutboxError = (cause: EffectOutbox.EffectOutboxError) =>
+        new OrchestratorDispatchError({
+          commandId,
+          commandType: "thread.stop",
+          cause,
+        });
+      // If both inline settlement and its immediate fallback fail during a DB outage, keep trying
+      // in the background so this running lease cannot permanently block later thread effects.
+      const forkLeaseRelease = (release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>) =>
+        release.pipe(
+          Effect.retry(
+            Schedule.exponential("200 millis").pipe(
+              Schedule.upTo({ duration: Duration.minutes(5) }),
+            ),
+          ),
+          Effect.catchCause((releaseCause) =>
+            Effect.logError("Failed to release inline delegated-tasks.stop lease in background", {
+              effectId,
+              cause: Cause.pretty(releaseCause),
+            }),
+          ),
+          Effect.asVoid,
+          Effect.forkDetach,
+          Effect.asVoid,
+        );
       const rethrowModeRefusal = Effect.fnUntraced(function* (
         refusal: NonNullable<
           Extract<
@@ -18227,70 +18275,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Keep claim and settlement atomic so cancellation cannot strand a running row.
       yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const existingBefore = yield* effectOutbox
-            .get(effectId)
-            .pipe(Effect.orElseSucceed(() => Option.none()));
-          if (Option.isNone(existingBefore)) return;
-          if (
-            existingBefore.value.request.type === "delegated-tasks.stop" &&
-            existingBefore.value.request.modeRefusal !== undefined
-          ) {
-            return yield* rethrowModeRefusal(existingBefore.value.request.modeRefusal);
-          }
-          if (
-            existingBefore.value.status === "succeeded" ||
-            existingBefore.value.status === "cancelled"
-          ) {
-            return;
-          }
-
-          let claimed = yield* effectOutbox
-            .claimById({ effectId, workerId })
-            .pipe(Effect.orElseSucceed(() => Option.none()));
-          if (Option.isNone(claimed)) {
+          let claimedEffect: EffectOutbox.OrchestrationEffectV2 | undefined;
+          while (claimedEffect === undefined) {
             const existing = yield* effectOutbox
               .get(effectId)
-              .pipe(Effect.orElseSucceed(() => existingBefore));
+              .pipe(Effect.mapError(mapOutboxError));
             if (Option.isNone(existing)) return;
-            if (existing.value.status === "pending" || existing.value.status === "running") {
-              yield* restore(effectOutbox.awaitSettled(effectId).pipe(Effect.ignore));
-            }
-            const settled = yield* effectOutbox
-              .get(effectId)
-              .pipe(Effect.orElseSucceed(() => existing));
-            if (Option.isNone(settled)) return;
             if (
-              settled.value.request.type === "delegated-tasks.stop" &&
-              settled.value.request.modeRefusal !== undefined
+              existing.value.request.type === "delegated-tasks.stop" &&
+              existing.value.request.modeRefusal !== undefined
             ) {
-              return yield* rethrowModeRefusal(settled.value.request.modeRefusal);
+              return yield* rethrowModeRefusal(existing.value.request.modeRefusal);
             }
-            if (settled.value.status === "succeeded" || settled.value.status === "cancelled") {
+            if (existing.value.status === "succeeded" || existing.value.status === "cancelled") {
               return;
             }
-            claimed = yield* effectOutbox
+            if (existing.value.status === "running") {
+              yield* restore(
+                effectOutbox.awaitSettled(effectId).pipe(Effect.mapError(mapOutboxError)),
+              );
+              continue;
+            }
+            const claimed = yield* effectOutbox
               .claimById({ effectId, workerId })
-              .pipe(Effect.orElseSucceed(() => Option.none()));
-            if (Option.isNone(claimed)) return;
+              .pipe(Effect.mapError(mapOutboxError));
+            if (Option.isSome(claimed)) {
+              claimedEffect = claimed.value;
+            }
           }
 
-          const claimedEffect = claimed.value;
           if (
             claimedEffect.request.type === "delegated-tasks.stop" &&
             claimedEffect.request.modeRefusal !== undefined
           ) {
-            yield* effectOutbox
-              .fail({
-                effectId,
-                workerId,
-                error: claimedEffect.lastError ?? "Mode limit refused stopping delegated tasks.",
-                request: claimedEffect.request,
-              })
-              .pipe(Effect.retry(settleRetry), Effect.ignoreCause({ log: true }));
+            const releaseModeRefusal = effectOutbox.fail({
+              effectId,
+              workerId,
+              error: claimedEffect.lastError ?? "Mode limit refused stopping delegated tasks.",
+              request: claimedEffect.request,
+            });
+            yield* withLockAndTransientRetry(releaseModeRefusal).pipe(
+              Effect.catchCause(() => forkLeaseRelease(releaseModeRefusal)),
+            );
             return yield* rethrowModeRefusal(claimedEffect.request.modeRefusal);
           }
 
           const progress: DelegatedTasksStopProgress = {
+            ...(claimedEffect.request.type === "delegated-tasks.stop" &&
+            claimedEffect.request.targetSubagentIds !== undefined
+              ? { targetSubagentIds: new Set(claimedEffect.request.targetSubagentIds) }
+              : {}),
             excludedStopThreadIds: new Set(
               claimedEffect.request.type === "delegated-tasks.stop"
                 ? (claimedEffect.request.excludedStopThreadIds ?? [])
@@ -18305,65 +18339,54 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const exit = yield* Effect.exit(restore(run(progress)));
 
           if (Exit.isSuccess(exit)) {
-            const settled = yield* effectOutbox
-              .succeed({ effectId, workerId })
-              .pipe(Effect.retry(settleRetry), Effect.result);
+            const settled = yield* withLockAndTransientRetry(
+              effectOutbox.succeed({ effectId, workerId }),
+            ).pipe(Effect.result);
             if (settled._tag === "Failure") {
-              yield* effectOutbox
-                .retry({
-                  effectId,
-                  workerId,
-                  error: "Inline delegated-tasks.stop succeed write failed.",
-                  delayMs: 0,
-                  request: updatedRequestFor(claimedEffect.request, progress),
-                })
-                .pipe(
-                  Effect.retry(settleRetry),
-                  Effect.catchCause((fallbackCause) =>
-                    Effect.logError("Failed to release inline delegated-tasks.stop lease", {
-                      effectId,
-                      cause: Cause.pretty(fallbackCause),
-                    }),
-                  ),
-                );
-              return yield* new OrchestratorDispatchError({
-                commandId,
-                commandType: "thread.stop",
-                cause: settled.failure,
+              const release = effectOutbox.retry({
+                effectId,
+                workerId,
+                error: "Inline delegated-tasks.stop succeed write failed.",
+                delayMs: 0,
+                request: updatedRequestFor(claimedEffect.request, progress),
               });
+              yield* withLockAndTransientRetry(release).pipe(
+                Effect.catchCause((fallbackCause) =>
+                  Effect.logError("Failed to release inline delegated-tasks.stop lease", {
+                    effectId,
+                    cause: Cause.pretty(fallbackCause),
+                  }).pipe(Effect.andThen(forkLeaseRelease(release))),
+                ),
+              );
+              return yield* mapOutboxError(settled.failure);
             }
             return;
           }
 
           if (Cause.hasInterruptsOnly(exit.cause)) {
             const request = updatedRequestFor(claimedEffect.request, progress);
-            yield* effectOutbox
-              .retry({
-                effectId,
-                workerId,
-                error: "Inline delegated-tasks.stop was interrupted.",
-                delayMs: 0,
-                request,
-              })
-              .pipe(
-                Effect.retry(settleRetry),
-                Effect.catchCause(() =>
-                  effectOutbox
-                    .fail({
-                      effectId,
-                      workerId,
-                      error: "Inline delegated-tasks.stop was interrupted.",
-                      request,
-                    })
-                    .pipe(Effect.retry(settleRetry)),
-                ),
-                Effect.catchCause((settleCause) =>
-                  Effect.logError("Failed to settle interrupted inline delegated-tasks.stop", {
-                    effectId,
-                    cause: Cause.pretty(settleCause),
-                  }),
-                ),
-              );
+            const requeue = effectOutbox.retry({
+              effectId,
+              workerId,
+              error: "Inline delegated-tasks.stop was interrupted.",
+              delayMs: 0,
+              request,
+            });
+            const failFallback = effectOutbox.fail({
+              effectId,
+              workerId,
+              error: "Inline delegated-tasks.stop was interrupted.",
+              request,
+            });
+            yield* withLockAndTransientRetry(requeue).pipe(
+              Effect.catchCause(() => withLockAndTransientRetry(failFallback)),
+              Effect.catchCause((settleCause) =>
+                Effect.logError("Failed to settle interrupted inline delegated-tasks.stop", {
+                  effectId,
+                  cause: Cause.pretty(settleCause),
+                }).pipe(Effect.andThen(forkLeaseRelease(requeue))),
+              ),
+            );
             return yield* Effect.failCause(exit.cause);
           }
 
@@ -18381,33 +18404,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             modeRefusal !== undefined
               ? (failure as OrchestratorThreadAboveModeLimitError).message
               : "Inline delegated-tasks.stop failed.";
-          yield* effectOutbox
-            .fail({
-              effectId,
-              workerId,
-              error: errorMessage,
-              request,
-            })
-            .pipe(
-              Effect.retry(settleRetry),
-              Effect.catchCause(() =>
-                effectOutbox
-                  .retry({
-                    effectId,
-                    workerId,
-                    error: errorMessage,
-                    delayMs: 0,
-                    request,
-                  })
-                  .pipe(Effect.retry(settleRetry)),
+          const failWrite = effectOutbox.fail({
+            effectId,
+            workerId,
+            error: errorMessage,
+            request,
+          });
+          const retryFallback = effectOutbox.retry({
+            effectId,
+            workerId,
+            error: errorMessage,
+            delayMs: 0,
+            request,
+          });
+          yield* withLockAndTransientRetry(failWrite).pipe(
+            Effect.asVoid,
+            Effect.catchCause(() =>
+              modeRefusal !== undefined
+                ? forkLeaseRelease(failWrite)
+                : withLockAndTransientRetry(retryFallback).pipe(Effect.asVoid),
+            ),
+            Effect.catchCause((settleCause) =>
+              Effect.logError("Failed to settle failed inline delegated-tasks.stop", {
+                effectId,
+                cause: Cause.pretty(settleCause),
+              }).pipe(
+                Effect.andThen(
+                  forkLeaseRelease(modeRefusal !== undefined ? failWrite : retryFallback),
+                ),
               ),
-              Effect.catchCause((settleCause) =>
-                Effect.logError("Failed to settle failed inline delegated-tasks.stop", {
-                  effectId,
-                  cause: Cause.pretty(settleCause),
-                }),
-              ),
-            );
+            ),
+          );
           return yield* Effect.failCause(exit.cause);
         }),
       );

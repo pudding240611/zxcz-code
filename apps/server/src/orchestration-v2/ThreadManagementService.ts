@@ -1883,8 +1883,13 @@ const make = Effect.gen(function* () {
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
     > = [];
+    const targetSubagentIds = input.progress?.targetSubagentIds;
+    const targetSubagents =
+      targetSubagentIds === undefined
+        ? subagents
+        : subagents.filter((task) => targetSubagentIds.has(task.id));
     const activeChildThreadIds = new Set(
-      subagents.flatMap((task) =>
+      targetSubagents.flatMap((task) =>
         task.origin === "app_owned" &&
         task.childThreadId !== null &&
         isOrchestrationV2WorkActive(task.status)
@@ -1893,7 +1898,7 @@ const make = Effect.gen(function* () {
       ),
     );
     const stoppedChildThreadIds = new Set<ThreadId>();
-    for (const task of subagents) {
+    for (const task of targetSubagents) {
       if (task.origin !== "app_owned") continue;
       if (task.childThreadId === null) {
         // A task in a linked environment ends here; its follower then stops it there.
@@ -1973,7 +1978,15 @@ const make = Effect.gen(function* () {
             threadId,
             commandId: input.commandId,
             reason: input.reason,
-            ...(input.progress === undefined ? {} : { progress: input.progress }),
+            // targetSubagentIds scopes only the root parent; descendants of targeted children walk normally.
+            ...(input.progress === undefined
+              ? {}
+              : {
+                  progress: {
+                    excludedStopThreadIds: input.progress.excludedStopThreadIds,
+                    settledSubtreeThreadIds: input.progress.settledSubtreeThreadIds,
+                  },
+                }),
           });
         }
         input.progress?.settledSubtreeThreadIds.add(threadId);
