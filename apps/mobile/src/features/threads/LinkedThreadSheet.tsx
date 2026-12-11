@@ -367,6 +367,8 @@ function LinkedThreadComposer(props: {
   readonly interactive: boolean;
   readonly canInterrupt: boolean;
   readonly canApprove: boolean;
+  readonly canAnswerQuestions: boolean;
+  readonly questionRestriction: LinkedThreadControlFailure | null;
   readonly restriction: LinkedThreadControlFailure | null;
   readonly onRetryControlState?: () => void;
   readonly sending: boolean;
@@ -467,14 +469,25 @@ function LinkedThreadComposer(props: {
         )
       ) : null}
       {props.interactive && !props.pendingApproval && props.pendingUserInput ? (
-        <MobilePendingQuestionCard
-          key={props.pendingUserInput.requestId}
-          pending={props.pendingUserInput}
-          busy={props.respondingRequestId === props.pendingUserInput.requestId}
-          onSubmit={(answers) =>
-            void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
-          }
-        />
+        props.canAnswerQuestions ? (
+          <MobilePendingQuestionCard
+            key={props.pendingUserInput.requestId}
+            pending={props.pendingUserInput}
+            busy={props.respondingRequestId === props.pendingUserInput.requestId}
+            onSubmit={(answers) =>
+              void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
+            }
+          />
+        ) : props.questionRestriction ? (
+          <View className="gap-1 rounded-2xl border border-border bg-subtle px-3.5 py-3">
+            <Text className="font-t3-medium text-sm text-foreground">
+              {props.questionRestriction.title}
+            </Text>
+            <Text className="text-xs text-foreground-secondary">
+              {props.questionRestriction.detail}
+            </Text>
+          </View>
+        ) : null
       ) : null}
       {props.interactive ? (
         <View className="gap-2 rounded-2xl border border-border bg-subtle p-2.5">
@@ -728,6 +741,8 @@ export function LinkedThreadView(props: {
             interactive={interactive}
             canInterrupt={control.canInterrupt}
             canApprove={control.canApprove}
+            canAnswerQuestions={control.canAnswerQuestions}
+            questionRestriction={control.questionRestriction}
             restriction={control.restriction}
             onRetryControlState={control.retryControlState}
             sending={control.sending}

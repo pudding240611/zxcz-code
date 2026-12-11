@@ -188,6 +188,23 @@ export function useLinkedThreadControl(
     !controlStateFailed &&
     (!viaSupportsControlState || (availability !== null && availability.canInterrupt));
   const canApprove = canControl && (availability === null || availability.canApprove);
+  const canAnswerQuestions =
+    canControl && (availability === null || availability.canAnswerQuestions);
+  const questionRestriction =
+    canControl && !canAnswerQuestions
+      ? linkedThreadControlRestrictionNotice(
+          {
+            canSend: false,
+            canInterrupt,
+            canApprove: false,
+            canAnswerQuestions: false,
+            reason: "mode_limited",
+            label: target.label,
+          },
+          { via, label: target.label },
+          m,
+        )
+      : null;
 
   const quiet = { reportFailure: false, reportDefect: false } as const;
   const sendCmd = useAtomCommand(peerLinkEnvironment.threadSend, quiet);
@@ -196,7 +213,7 @@ export function useLinkedThreadControl(
   const [sending, setSending] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [respondingRequestId, setRespondingRequestId] = useState<RuntimeRequestId | null>(null);
-  const errorScopeKey = `${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}:${liveRevision ?? ""}:${availability?.canSend ?? "pending"}:${availability?.reason ?? "none"}`;
+  const errorScopeKey = `${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}:${liveRevision ?? ""}:${availability?.canSend ?? "pending"}:${availability?.canAnswerQuestions ?? "pending"}:${availability?.reason ?? "none"}`;
   const [controlErrorState, setControlErrorState] = useState<{
     readonly key: string;
     readonly failure: LinkedThreadControlFailure;
@@ -260,6 +277,7 @@ export function useLinkedThreadControl(
   }): Promise<boolean> => {
     if (!canControl || respondingRequestId !== null) return false;
     if (input.decision !== undefined && !canApprove) return false;
+    if (input.answers !== undefined && !canAnswerQuestions) return false;
     setRespondingRequestId(input.requestId);
     setControlErrorState(null);
     const result = await respondCmd({
@@ -282,6 +300,8 @@ export function useLinkedThreadControl(
     canControl,
     canInterrupt,
     canApprove,
+    canAnswerQuestions,
+    questionRestriction,
     restriction,
     retryControlState: controlStateQuery.refresh,
     sending,

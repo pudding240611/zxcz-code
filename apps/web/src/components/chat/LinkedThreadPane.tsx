@@ -208,6 +208,8 @@ function LinkedThreadComposer(props: {
   readonly interactive: boolean;
   readonly canInterrupt: boolean;
   readonly canApprove: boolean;
+  readonly canAnswerQuestions: boolean;
+  readonly questionRestriction: LinkedThreadControlFailure | null;
   readonly restriction: LinkedThreadControlFailure | null;
   readonly onRetryControlState?: () => void;
   readonly sending: boolean;
@@ -308,14 +310,21 @@ function LinkedThreadComposer(props: {
       ) : null}
       {props.interactive && !props.pendingApproval && props.pendingUserInput ? (
         <div className="chat-content-lane">
-          <LinkedPendingQuestionCard
-            key={props.pendingUserInput.requestId}
-            pending={props.pendingUserInput}
-            busy={props.respondingRequestId === props.pendingUserInput.requestId}
-            onSubmit={(answers) =>
-              void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
-            }
-          />
+          {props.canAnswerQuestions ? (
+            <LinkedPendingQuestionCard
+              key={props.pendingUserInput.requestId}
+              pending={props.pendingUserInput}
+              busy={props.respondingRequestId === props.pendingUserInput.requestId}
+              onSubmit={(answers) =>
+                void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
+              }
+            />
+          ) : props.questionRestriction ? (
+            <Alert variant="warning">
+              <AlertTitle>{props.questionRestriction.title}</AlertTitle>
+              <AlertDescription>{props.questionRestriction.detail}</AlertDescription>
+            </Alert>
+          ) : null}
         </div>
       ) : null}
       <ComposerSurface.Shell>
@@ -571,6 +580,8 @@ export function LinkedThread(props: {
             interactive={false}
             canInterrupt={false}
             canApprove={false}
+            canAnswerQuestions={false}
+            questionRestriction={null}
             restriction={null}
             sending={false}
             interrupting={false}
@@ -621,6 +632,8 @@ export function LinkedThread(props: {
                 interactive={interactive}
                 canInterrupt={control.canInterrupt}
                 canApprove={control.canApprove}
+                canAnswerQuestions={control.canAnswerQuestions}
+                questionRestriction={control.questionRestriction}
                 restriction={control.restriction}
                 onRetryControlState={control.retryControlState}
                 sending={control.sending}
