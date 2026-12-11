@@ -454,3 +454,65 @@ it.effect.each([
     assert.equal(result, isolated);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "resolves symlinked parents of deleted worktrees when checking checkpoint restore isolation",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-checkpoint-safety-symlink-",
+      });
+      const realParent = path.join(root, "real-parent");
+      const linkParent = path.join(root, "link-parent");
+      yield* fileSystem.makeDirectory(realParent);
+      yield* fileSystem.symlink(realParent, linkParent);
+      // Both paths point to the same deleted worktree through different parent spellings.
+      const realWorktree = path.join(realParent, "deleted-feature");
+      const linkWorktree = path.join(linkParent, "deleted-feature");
+
+      const threadId = ThreadId.make("thread:deleted-symlink-owner");
+      const otherThreadId = ThreadId.make("thread:deleted-symlink-other");
+      const projections = (otherThreads: ReadonlyArray<Record<string, unknown>>) => ({
+        getShellSnapshot: () => Effect.succeed({ threads: otherThreads, archivedThreads: [] }),
+        getCheckpointContext: () =>
+          Effect.succeed({ runs: [], checkpointScopes: [{ cwd: linkWorktree }] }),
+        getThreadProviderContext: () => Effect.succeed({ providerSessions: [] }),
+      });
+
+      const alone = yield* isCheckpointRestoreIsolated(
+        { id: threadId, worktreePath: linkWorktree },
+        { cwd: realWorktree },
+        null,
+        { fileSystem, path, projections: projections([]) as never, projects: {} as never },
+      );
+      assert.isTrue(alone);
+
+      const shared = yield* isCheckpointRestoreIsolated(
+        { id: threadId, worktreePath: realWorktree },
+        { cwd: realWorktree },
+        null,
+        {
+          fileSystem,
+          path,
+          projections: projections([
+            {
+              id: otherThreadId,
+              deletedAt: null,
+              worktreePath: linkWorktree,
+              status: "completed",
+              activeRunId: null,
+              lineage: {
+                rootThreadId: otherThreadId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+            },
+          ]) as never,
+          projects: {} as never,
+        },
+      );
+      assert.isFalse(shared);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

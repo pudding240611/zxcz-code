@@ -1453,8 +1453,15 @@ const make = Effect.gen(function* () {
             () => Effect.succeed(false),
           ),
         );
+        // Threads bound to another checkout or a subdirectory inside the removed folder share it.
+        const threadsElsewhereInFolder = (keys: ReadonlyArray<string>) =>
+          Effect.filter(keys, (key) =>
+            key === worktreeKey ? Effect.succeed(false) : occupies(guardedPaths, key),
+          ).pipe(Effect.map((nested) => nested.length));
         if (!exists) return;
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
+        const elsewhere = yield* threadsElsewhereInFolder(liveKeys);
+        if (elsewhere > 0) return keep(`shared by ${members.length + elsewhere} threads`);
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
@@ -1528,6 +1535,8 @@ const make = Effect.gen(function* () {
             canonical(binding.worktreePath),
           );
           const latest = bindings.filter((_binding, index) => bindingKeys[index] === worktreeKey);
+          if ((yield* threadsElsewhereInFolder(bindingKeys)) > 0)
+            return waitForStop("thread activity or shared worktree changed since check");
           if (yield* hasTerminal(guardedPaths)) return waitForStop("open terminal");
           if (deleted) {
             if (

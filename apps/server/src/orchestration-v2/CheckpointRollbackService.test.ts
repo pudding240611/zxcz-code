@@ -1021,5 +1021,31 @@ it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMe
         assert.deepEqual(history.committed, []);
       }),
     );
+
+    it.effect("rejects rollback when the thread has an active run", () =>
+      Effect.gen(function* () {
+        const history = yield* seedRollbackHistory;
+        const records = yield* history.store.getThreadRecords(history.threadId, ["runs"]);
+        const latestRun = records.runs.at(-1)!;
+        yield* history.store.apply({
+          id: EventId.make("rollback-history-active-run"),
+          type: "run.updated",
+          threadId: history.threadId,
+          runId: latestRun.id,
+          providerInstanceId: latestRun.providerInstanceId,
+          occurredAt: history.now,
+          payload: { ...latestRun, status: "running", completedAt: null },
+        });
+
+        const error = yield* Effect.flip(history.rollback(2));
+        assert.equal(error._tag, "CheckpointRollbackExecutionError");
+        if (error._tag === "CheckpointRollbackExecutionError") {
+          assert.equal(error.reason, "rollback-target-invalid");
+        }
+        assert.deepEqual(history.rollbackCounts, []);
+        assert.deepEqual(history.restored, []);
+        assert.deepEqual(history.committed, []);
+      }),
+    );
   },
 );

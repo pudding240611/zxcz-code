@@ -782,22 +782,32 @@ export const layer = Layer.effect(
           ),
         );
 
-    const markRunning = (id: ScheduledTaskId, startedAtIso: string, webhookDeliveryId?: string) =>
+    const markRunning = (
+      id: ScheduledTaskId,
+      startedAtIso: string,
+      options?: {
+        readonly webhookDeliveryId?: string;
+        readonly expectedUpdatedAt?: string;
+        readonly expectedNextRunAt?: string | null;
+        readonly requireEnabled?: boolean;
+      },
+    ) =>
       sql<{ task_id: string }>`
         UPDATE scheduled_tasks
         SET updated_at = ${startedAtIso},
             last_run_at = ${startedAtIso},
-            last_run_webhook_delivery_id = ${webhookDeliveryId ?? null},
+            last_run_webhook_delivery_id = ${options?.webhookDeliveryId ?? null},
             last_run_status = 'running',
             last_run_error = NULL
         WHERE task_id = ${id}
+          ${options?.expectedUpdatedAt === undefined ? sql`` : sql`AND updated_at = ${options.expectedUpdatedAt}`}
+          ${options?.expectedNextRunAt === undefined ? sql`` : sql`AND next_run_at IS ${options.expectedNextRunAt}`}
+          ${options?.requireEnabled === true ? sql`AND enabled = 1` : sql``}
         RETURNING task_id
       `.pipe(
+        Effect.map((rows) => rows.length > 0),
         Effect.mapError((cause) =>
           taskError("Could not mark schedule task as running.", { taskId: id, cause }),
-        ),
-        Effect.flatMap((rows) =>
-          rows.length > 0 ? Effect.void : taskError("Schedule task not found.", { taskId: id }),
         ),
       );
 
@@ -1025,11 +1035,9 @@ export const layer = Layer.effect(
         }
         // A thread that stays busy would otherwise collect one copy of the
         // prompt per interval. A failed read falls through to the normal send.
-        if (
-          trigger === "scheduled" &&
-          active.schedule.type !== "once" &&
-          active.threadId !== null
-        ) {
+        const checksQueuedRun =
+          trigger === "scheduled" && active.schedule.type !== "once" && active.threadId !== null;
+        if (checksQueuedRun && active.threadId !== null) {
           const occurrence = yield* queuedOccurrence(
             active.id,
             ThreadId.make(active.threadId),
@@ -1059,19 +1067,44 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
-        if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
-        else
+        if (webhook === undefined) {
+          // A pause, reschedule or edit while the checks above awaited wins; the next poll reads the saved task.
+          const started = yield* markRunning(
+            active.id,
+            startedAtIso,
+            trigger === "scheduled"
+              ? {
+                  expectedUpdatedAt: active.updatedAt,
+                  expectedNextRunAt: active.nextRunAt,
+                  requireEnabled: true,
+                }
+              : undefined,
+          );
+          if (!started) {
+            if (trigger === "scheduled") {
+              return { task: active, threadId: null, dispatchFailed: false };
+            }
+            return yield* taskError("Schedule task not found.", { taskId: active.id });
+          }
+        } else
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
-                yield* markRunning(active.id, startedAtIso, webhook.deliveryId);
+                const started = yield* markRunning(active.id, startedAtIso, {
+                  webhookDeliveryId: webhook.deliveryId,
+                });
+                if (!started) {
+                  return yield* taskError("Schedule task not found.", { taskId: active.id });
+                }
                 // Recovery must distinguish this delivery from other windows waiting on the same task.
                 yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId}`;
               }),
             )
             .pipe(
               Effect.mapError((cause) =>
-                taskError("Could not start webhook run.", { taskId: task.id, cause }),
+                isScheduledTaskError(cause)
+                  ? cause
+                  : taskError("Could not start webhook run.", { taskId: task.id, cause }),
               ),
             );
 
@@ -1302,6 +1335,7 @@ export const layer = Layer.effect(
         WHERE task_id = ${task.id}
           AND next_run_at IS ${task.nextRunAt}
           AND last_run_at IS ${task.lastRunAt}
+          AND updated_at = ${task.updatedAt}
         RETURNING task_id
       `.pipe(
         Effect.mapError((cause) =>
@@ -1358,8 +1392,11 @@ export const layer = Layer.effect(
               Effect.catch((cause) =>
                 Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
               ),
+              // Not awaited: a dispatch that never returns would hold the scheduler's
+              // permit and stop every other task. activeRuns keeps a task to one run.
+              Effect.forkIn(serviceScope, { startImmediately: true }),
             ),
-          { concurrency: 1, discard: true },
+          { discard: true },
         );
       },
     );

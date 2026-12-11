@@ -20,6 +20,7 @@ import {
   type WorktreeLayoutCommandKind,
   T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
+import { isNetworkPath, isSameOrInsideProjectPath } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -185,6 +186,13 @@ export class TaskFolders extends Context.Service<
       readonly force: boolean;
       readonly projectCommands: ProjectCommandsNow;
     }) => Effect.Effect<boolean, TaskFolderError>;
+    /**
+     * Threads using the worktree at `worktreePath`, archived ones included: at it or in a folder
+     * inside it, as written or once symbolic links are resolved.
+     */
+    readonly worktreeThreadIds: (
+      worktreePath: string,
+    ) => Effect.Effect<ReadonlyArray<ThreadId>, TaskFolderError>;
     /** Renames the branch in every checkout to one name free in all of them. */
     readonly renameBranch: (input: {
       readonly root: string;
@@ -269,6 +277,39 @@ interface ClearedLayoutCommand {
 
 const layoutRefusedDetail = (refusal: string) =>
   `This project lays out its worktrees with its own command (worktreeLayout in ${T3_PROJECT_FILE_NAME}), ${refusal}`;
+
+/**
+ * The bindings whose path is `worktreePath` or inside it, as written or once both sides are
+ * resolved: a thread can store the worktree through a symbolic link.
+ */
+export const findWorktreeThreadIds = Effect.fn("TaskFolders.findWorktreeThreadIds")(function* (
+  bindings: ReadonlyArray<{ readonly threadId: ThreadId; readonly worktreePath: string }>,
+  worktreePath: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  // Touching a network path from Windows signs in to its host, so those stay as written.
+  const realPath = (target: string) =>
+    isNetworkPath(target)
+      ? Effect.succeed(target)
+      : fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
+  const worktreeRealPath = yield* realPath(worktreePath);
+  const storedPaths = [...new Set(bindings.map((binding) => binding.worktreePath))];
+  const realPaths = new Map(
+    yield* Effect.forEach(storedPaths, (storedPath) =>
+      realPath(storedPath).pipe(Effect.map((real) => [storedPath, real] as const)),
+    ),
+  );
+  return bindings
+    .filter(
+      (binding) =>
+        isSameOrInsideProjectPath(worktreePath, binding.worktreePath) ||
+        isSameOrInsideProjectPath(
+          worktreeRealPath,
+          realPaths.get(binding.worktreePath) ?? binding.worktreePath,
+        ),
+    )
+    .map((binding) => binding.threadId);
+});
 
 const failureDetail = (cause: unknown) =>
   typeof cause === "object" &&
@@ -1716,6 +1757,29 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const worktreeThreadIds: TaskFolders["Service"]["worktreeThreadIds"] = Effect.fn(
+    "TaskFolders.worktreeThreadIds",
+  )(function* (worktreePath) {
+    const bindings = yield* projections
+      .getThreadWorktreePaths({ includeArchived: true })
+      .pipe(Effect.mapError(fail("read", "Could not list the threads' worktrees")));
+    const taskFolder = yield* store
+      .findContaining(worktreePath)
+      .pipe(Effect.mapError(fail("read", "Could not inspect task folders")));
+    const resolvedTarget = path.resolve(worktreePath);
+    const removesWholeTaskFolder =
+      taskFolder !== null &&
+      (resolvedTarget === taskFolder.root || resolvedTarget === taskFolder.projectPath);
+    const direct = yield* findWorktreeThreadIds(bindings, worktreePath).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+    );
+    if (!removesWholeTaskFolder) return direct;
+    const folderMatches = yield* findWorktreeThreadIds(bindings, taskFolder.root).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+    );
+    return [...new Set([...direct, ...folderMatches])];
+  });
+
   return TaskFolders.of({
     plan,
     create,
@@ -1724,6 +1788,7 @@ const make = Effect.gen(function* () {
     find: store.findContaining,
     remove,
     removeIfTaskFolder,
+    worktreeThreadIds,
     renameBranch,
     restore,
     layoutCommands,

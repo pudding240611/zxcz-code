@@ -39,6 +39,7 @@ import {
   RunId,
   SourceControlRepositoryError,
   WS_METHODS,
+  ORCHESTRATION_V2_WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
   WsSubscribeServerConfigRpc,
@@ -2039,6 +2040,7 @@ it.effect(
               ),
             removeIfTaskFolder: (input) =>
               Effect.sync(() => seen.push(input.projectCommands)).pipe(Effect.as(true)),
+            worktreeThreadIds: () => Effect.succeed([]),
           }),
           Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
             refreshStatus: () => Effect.die("unused"),
@@ -3532,4 +3534,121 @@ it.effect("routes memory intake through the shared service and returns safe type
       ),
     ),
   ),
+);
+
+it.effect(
+  "getWorktreeThreadIds resolves symlinks, filters private threads by audience, and vcsRemoveWorktree protects private occupants",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const tmp = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ws-worktree-symlink-" });
+      const worktree = `${tmp}/feature`;
+      const alias = `${tmp}/feature-alias`;
+      yield* fileSystem.makeDirectory(worktree);
+      yield* fileSystem.symlink(worktree, alias);
+
+      const publicThreadId = ThreadId.make("thread:worktree-public-alias");
+      const privateThreadId = ThreadId.make("thread:worktree-private-alias");
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+            | typeof ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds
+            | typeof WS_METHODS.vcsRemoveWorktree
+          > =>
+            tag !== ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds &&
+            tag !== WS_METHODS.vcsRemoveWorktree,
+        ),
+      );
+      let bindings: ReadonlyArray<{ readonly threadId: ThreadId; readonly worktreePath: string }> =
+        [
+          { threadId: publicThreadId, worktreePath: alias },
+          { threadId: privateThreadId, worktreePath: alias },
+        ];
+      let removedCount = 0;
+      const scopes = [AuthOrchestrationReadScope, AuthSourceControlWriteScope];
+      const services = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(TaskFolders.TaskFolders)({
+          worktreeThreadIds: (worktreePath) =>
+            TaskFolders.findWorktreeThreadIds(bindings, worktreePath).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            ),
+          removeIfTaskFolder: () =>
+            Effect.sync(() => {
+              removedCount += 1;
+              return true;
+            }),
+        }),
+        Layer.mock(PrivateMemoryThreads.PrivateMemoryThreads)({
+          filterVisible: (ids) =>
+            Effect.succeed(new Set(ids.filter((id) => id !== privateThreadId))),
+        }),
+        Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
+          refreshLocalStatus: () => Effect.succeed({ isRepo: false } as never),
+        }),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      );
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("worktree-privacy-test"),
+              subject: "worktree-privacy",
+              method: "bearer-access-token",
+              scopes,
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+
+      // Without memory:read audience, symlink lookup returns only the visible thread.
+      const hidden = yield* client[ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]({
+        worktreePath: worktree,
+      }).pipe(Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false));
+      assert.deepEqual(hidden.threadIds, [publicThreadId]);
+
+      // With memory:read audience, symlink lookup returns both threads.
+      const visible = yield* client[ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]({
+        worktreePath: worktree,
+      }).pipe(Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, true));
+      assert.deepEqual(visible.threadIds, [publicThreadId, privateThreadId]);
+
+      // Even after the public thread is deleted, vcsRemoveWorktree refuses while the private thread remains.
+      bindings = [{ threadId: privateThreadId, worktreePath: alias }];
+      const refused = yield* client[WS_METHODS.vcsRemoveWorktree]({
+        cwd: tmp,
+        path: worktree,
+      }).pipe(
+        Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+        Effect.flip,
+      );
+      assert.equal(refused._tag, "GitCommandError");
+      if (refused._tag === "GitCommandError") {
+        assert.notInclude(refused.detail, privateThreadId);
+      }
+      assert.equal(removedCount, 0);
+
+      // Once no threads occupy the worktree, removal succeeds.
+      bindings = [];
+      yield* client[WS_METHODS.vcsRemoveWorktree]({
+        cwd: tmp,
+        path: worktree,
+      }).pipe(Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false));
+      assert.equal(removedCount, 1);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerWorkflowRpcTest, NodeServices.layer))),
 );
