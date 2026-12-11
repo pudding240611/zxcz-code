@@ -3,12 +3,24 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import {
   connectLinkedEnvironment,
+  linkedThreadControlFailure,
+  type LinkedThreadControlFailure,
   type LinkedThreadOpen,
   resolveLinkedThreadOpen,
 } from "@t3tools/client-runtime/linked-thread";
-import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ProviderApprovalDecision,
+  ProviderUserInputAnswers,
+  RuntimeRequestId,
+  ScopedThreadRef,
+  ThreadId,
+} from "@t3tools/contracts";
 import { useNavigate, useRouter } from "@tanstack/react-router";
+import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { useMessages } from "gt-react";
+import { useState } from "react";
 
 import type { TurnItemSource } from "../components/chat/timelineRowContext";
 import { selectThreadRightPanelState, useRightPanelStore } from "../rightPanelStore";
@@ -284,3 +296,111 @@ export const linkedThreadItemSource = (
       input: { environmentId: target.environmentId, ...input },
     }),
 });
+
+/**
+ * Interactive control over a linked environment's thread (send, stop, and pending
+ * approval/question responses), gated by permission on the linking environment and server
+ * capability negotiation.
+ */
+export function useLinkedThreadControl(
+  surface: Pick<LinkedThreadSurface, "viaEnvironmentId" | "environmentId" | "threadId" | "label">,
+) {
+  const m = useMessages();
+  const viaEnv = useEnvironment(surface.viaEnvironmentId);
+  const via = viaEnv?.label ?? "this environment";
+  const maySend = useAtomValue(
+    peerLinkEnvironment.threadSend.permissionAtom(surface.viaEnvironmentId),
+  );
+  const mayInterrupt = useAtomValue(
+    peerLinkEnvironment.threadInterrupt.permissionAtom(surface.viaEnvironmentId),
+  );
+  const mayRespond = useAtomValue(
+    peerLinkEnvironment.threadRespond.permissionAtom(surface.viaEnvironmentId),
+  );
+  const viaSupportsControl =
+    viaEnv?.serverConfig?.environment.capabilities.linkThreadControl === true;
+  const quiet = { reportFailure: false, reportDefect: false } as const;
+  const sendCmd = useAtomCommand(peerLinkEnvironment.threadSend, quiet);
+  const interruptCmd = useAtomCommand(peerLinkEnvironment.threadInterrupt, quiet);
+  const respondCmd = useAtomCommand(peerLinkEnvironment.threadRespond, quiet);
+  const [sending, setSending] = useState(false);
+  const [interrupting, setInterrupting] = useState(false);
+  const [respondingRequestId, setRespondingRequestId] = useState<RuntimeRequestId | null>(null);
+  const [controlError, setControlError] = useState<LinkedThreadControlFailure | null>(null);
+
+  const canControl = viaSupportsControl && maySend && mayInterrupt && mayRespond;
+  const recordFailure = (error: unknown) => {
+    setControlError(linkedThreadControlFailure(error, { via, label: surface.label }, m));
+  };
+
+  const send = async (message: string): Promise<boolean> => {
+    const trimmed = message.trim();
+    if (!trimmed || !canControl || sending) return false;
+    setSending(true);
+    setControlError(null);
+    const result = await sendCmd({
+      environmentId: surface.viaEnvironmentId,
+      input: {
+        environmentId: surface.environmentId,
+        threadId: surface.threadId,
+        message: trimmed,
+      },
+    }).finally(() => setSending(false));
+    if (result._tag === "Success") return true;
+    recordFailure(Cause.squash(result.cause));
+    return false;
+  };
+
+  const interrupt = async (): Promise<boolean> => {
+    if (!canControl || interrupting) return false;
+    setInterrupting(true);
+    setControlError(null);
+    const result = await interruptCmd({
+      environmentId: surface.viaEnvironmentId,
+      input: {
+        environmentId: surface.environmentId,
+        threadId: surface.threadId,
+      },
+    }).finally(() => setInterrupting(false));
+    if (result._tag === "Success") return true;
+    recordFailure(Cause.squash(result.cause));
+    return false;
+  };
+
+  const respond = async (input: {
+    readonly requestId: RuntimeRequestId;
+    readonly decision?: ProviderApprovalDecision;
+    readonly feedback?: string;
+    readonly answers?: ProviderUserInputAnswers;
+  }): Promise<boolean> => {
+    if (!canControl || respondingRequestId !== null) return false;
+    setRespondingRequestId(input.requestId);
+    setControlError(null);
+    const result = await respondCmd({
+      environmentId: surface.viaEnvironmentId,
+      input: {
+        environmentId: surface.environmentId,
+        threadId: surface.threadId,
+        requestId: input.requestId,
+        ...(input.decision === undefined ? {} : { decision: input.decision }),
+        ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
+        ...(input.answers === undefined ? {} : { answers: input.answers }),
+      },
+    }).finally(() => setRespondingRequestId(null));
+    if (result._tag === "Success") return true;
+    recordFailure(Cause.squash(result.cause));
+    return false;
+  };
+
+  return {
+    canControl,
+    sending,
+    interrupting,
+    respondingRequestId,
+    controlError,
+    dismissError: () => setControlError(null),
+    send,
+    interrupt,
+    respond,
+  };
+}

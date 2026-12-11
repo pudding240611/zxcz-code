@@ -87,9 +87,9 @@ Link two zxcz Code machines (beta) so agents on one can launch, message, delegat
 - **Access boundary**: Agents never get more permissions on the target than the link's access level or their own thread mode. Below Full access, linked agents can only modify threads they started and skip project setup scripts.
 - **Delegation**: Agents can target a linked machine with `delegate_task`, or ask you to link an unlinked machine via an in-thread approval card.
 
-### Read a linked machine's threads
+### View and control a linked machine's threads
 
-Open a delegated task or thread link on a linked machine to follow it live (read-only) in the right panel without pairing your client directly. Click **Connect to interact** to pair and take action (one-click if the link has Full access and you can manage access). Files, images, and HTML renders stay on the remote machine until you connect directly.
+Open a delegated task or thread link on a linked machine to follow it live in the right panel without pairing your client directly. When the link permits control (above Read-only, and within `linkOrigin` and mode limits), you can send follow-up messages, stop active runs, answer user-input questions, and (over a Full access link) answer permission approvals directly through the hub. Click **Connect directly** / **Connect to interact** to pair your client for local files, images, terminals, and HTML renders.
 
 ## Manage or revoke access
 

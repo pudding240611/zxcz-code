@@ -353,6 +353,102 @@ it.effect("reads a linked environment's thread only for a client that may read t
   }).pipe(Effect.scoped),
 );
 
+it.effect(
+  "controls a linked environment's thread only for a client with orchestration operate scope",
+  () =>
+    Effect.gen(function* () {
+      const controlTags = [
+        WS_METHODS.peerLinksThreadSend,
+        WS_METHODS.peerLinksThreadInterrupt,
+        WS_METHODS.peerLinksThreadRespond,
+      ] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof controlTags)[number]> =>
+            !(controlTags as ReadonlyArray<string>).includes(tag),
+        ),
+      );
+      const controlled: string[] = [];
+      const base = {
+        environmentId: EnvironmentId.make("environment-box"),
+        threadId: ThreadId.make("thread:box"),
+      };
+      const handlers = group.toLayer({
+        [WS_METHODS.peerLinksThreadSend]: ({ threadId }) =>
+          Effect.sync(() => {
+            controlled.push(`send:${threadId}`);
+            return {
+              runId: "run:1" as never,
+              messageId: "msg:1" as never,
+              delivery: "started" as const,
+            };
+          }),
+        [WS_METHODS.peerLinksThreadInterrupt]: ({ threadId }) =>
+          Effect.sync(() => {
+            controlled.push(`interrupt:${threadId}`);
+            return { status: "interrupt_requested" as const };
+          }),
+        [WS_METHODS.peerLinksThreadRespond]: ({ threadId }) =>
+          Effect.sync(() => {
+            controlled.push(`respond:${threadId}`);
+            return { sequence: 1 };
+          }),
+      });
+      const readerOnly = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer([AuthOrchestrationReadScope, AuthAccessWriteScope]),
+          ),
+        ),
+      );
+      const refused = {
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthOrchestrationOperateScope,
+      };
+      expect(
+        yield* readerOnly[WS_METHODS.peerLinksThreadSend]({ ...base, message: "Hi" }).pipe(
+          Effect.flip,
+        ),
+      ).toMatchObject(refused);
+      expect(
+        yield* readerOnly[WS_METHODS.peerLinksThreadInterrupt](base).pipe(Effect.flip),
+      ).toMatchObject(refused);
+      expect(
+        yield* readerOnly[WS_METHODS.peerLinksThreadRespond]({
+          ...base,
+          requestId: "req:1" as never,
+          decision: "accept",
+        }).pipe(Effect.flip),
+      ).toMatchObject(refused);
+      expect(controlled).toEqual([]);
+
+      const operator = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationOperateScope])),
+        ),
+      );
+      expect(
+        yield* operator[WS_METHODS.peerLinksThreadSend]({ ...base, message: "Hi" }),
+      ).toMatchObject({ delivery: "started" });
+      expect(yield* operator[WS_METHODS.peerLinksThreadInterrupt](base)).toEqual({
+        status: "interrupt_requested",
+      });
+      expect(
+        yield* operator[WS_METHODS.peerLinksThreadRespond]({
+          ...base,
+          requestId: "req:1" as never,
+          decision: "accept",
+        }),
+      ).toEqual({ sequence: 1 });
+      expect(controlled).toEqual([
+        `send:${base.threadId}`,
+        `interrupt:${base.threadId}`,
+        `respond:${base.threadId}`,
+      ]);
+    }).pipe(Effect.scoped),
+);
+
 it.effect("pairs a client with a linked environment only for one that may hand out access", () =>
   Effect.gen(function* () {
     const group = WsRpcGroup.omit(
@@ -1103,6 +1199,47 @@ it.effect("requires provider management to send /logout through chat", () =>
       "kept-attachments-edit",
       "manager",
     ]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("requires provider management to send /logout to a linked thread", () =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          typeof WS_METHODS.peerLinksThreadSend
+        > => tag !== WS_METHODS.peerLinksThreadSend,
+      ),
+    );
+    const handled: string[] = [];
+    const handler = group.toLayerHandler(WS_METHODS.peerLinksThreadSend, ({ message }) =>
+      Effect.sync(() => {
+        handled.push(message);
+        return {
+          runId: RunId.make("run:1"),
+          messageId: MessageId.make("msg:1"),
+          delivery: "started" as const,
+        };
+      }),
+    );
+    const operator = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationOperateScope]))),
+    );
+    const send = (message: string) => ({
+      environmentId: EnvironmentId.make("environment-box"),
+      threadId: ThreadId.make("thread:box"),
+      message,
+    });
+    yield* operator[WS_METHODS.peerLinksThreadSend](send("hello"));
+    expect(
+      yield* operator[WS_METHODS.peerLinksThreadSend](send(" /LOGOUT ")).pipe(Effect.flip),
+    ).toMatchObject({
+      requiredPermission: AuthProvidersManageScope,
+    });
+    expect(handled).toEqual(["hello"]);
   }).pipe(Effect.scoped),
 );
 

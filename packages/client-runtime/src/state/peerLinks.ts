@@ -141,6 +141,31 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       tag: WS_METHODS.peerLinksThreadItem,
       idleTtlMs: 0,
     }),
+    /** Sends a follow-up message to a linked environment's thread through the link. */
+    threadSend: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:peer-links:thread-send",
+      tag: WS_METHODS.peerLinksThreadSend,
+    }),
+    /** Requests interrupting the active run on a linked environment's thread through the link. */
+    threadInterrupt: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:peer-links:thread-interrupt",
+      tag: WS_METHODS.peerLinksThreadInterrupt,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.environmentId, input.threadId]),
+      },
+    }),
+    /** Responds to a pending approval or user-input request on a linked environment's thread. */
+    threadRespond: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:peer-links:thread-respond",
+      tag: WS_METHODS.peerLinksThreadRespond,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.environmentId, input.threadId, input.requestId]),
+      },
+    }),
     /** Asks for a one-time pairing with a linked environment. Its answer is a credential: never cached. */
     pairClient: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:pair-client",

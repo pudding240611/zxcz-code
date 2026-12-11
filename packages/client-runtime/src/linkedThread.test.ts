@@ -20,6 +20,7 @@ import {
   followLinkedThread,
   keepLinkedThreadView,
   LINKED_THREAD_RETRY_MS,
+  linkedThreadControlFailure,
   type LinkedThreadView,
 } from "./linkedThread.ts";
 import { v2MessageRow, v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
@@ -351,5 +352,41 @@ describe("connectLinkedEnvironment", () => {
       label: "VM",
       host: lan,
     });
+  });
+});
+
+describe("linkedThreadControlFailure", () => {
+  it("distinguishes permanent link restrictions from transient failures", () => {
+    const names = { via: "Hub", label: "Box" };
+    const readOnly = linkedThreadControlFailure(
+      { _tag: "PeerLinkThreadControlError", reason: "read_only", label: "Box", message: "" },
+      names,
+    );
+    expect(readOnly.blocksControl).toBe(true);
+    expect(readOnly.title).toContain("read-only");
+
+    const fenced = linkedThreadControlFailure(
+      { _tag: "PeerLinkThreadControlError", reason: "fenced", label: "Box", message: "" },
+      names,
+    );
+    expect(fenced.blocksControl).toBe(true);
+
+    const incompatible = linkedThreadControlFailure(
+      { _tag: "PeerLinkThreadControlError", reason: "incompatible", label: "Box", message: "" },
+      names,
+    );
+    expect(incompatible.blocksControl).toBe(true);
+
+    const unreachable = linkedThreadControlFailure(
+      {
+        _tag: "PeerLinkThreadControlError",
+        reason: "unreachable",
+        label: "Box",
+        message: "Box did not answer.",
+      },
+      names,
+    );
+    expect(unreachable.blocksControl).toBe(false);
+    expect(unreachable.detail).toBe("Box did not answer.");
   });
 });
