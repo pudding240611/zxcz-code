@@ -469,9 +469,17 @@ const make = Effect.gen(function* () {
             SET promoted_proposal_id = ${proposalId}
             WHERE project_id = ${projectId}
               AND promoted_proposal_id IS NULL
-              AND class_key IN (
-                SELECT DISTINCT class_key FROM workflow_lesson_observations
-                WHERE project_id = ${projectId} AND promoted_proposal_id = ${proposalId}
+              AND EXISTS (
+                SELECT 1
+                FROM workflow_lesson_observations promoted
+                JOIN cross_project_memories promoted_memory
+                  ON promoted_memory.memory_id = promoted.memory_id
+                JOIN cross_project_memories target_memory
+                  ON target_memory.memory_id = workflow_lesson_observations.memory_id
+                WHERE promoted.project_id = ${projectId}
+                  AND promoted.promoted_proposal_id = ${proposalId}
+                  AND promoted.class_key = workflow_lesson_observations.class_key
+                  AND target_memory.profile = promoted_memory.profile
               )
           `;
         }

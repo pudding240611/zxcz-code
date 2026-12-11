@@ -4712,7 +4712,10 @@ it.effect(
       yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE run_id = ${run.id}`;
       yield* sql`UPDATE orchestration_v2_projection_run_attempts SET status = 'running' WHERE attempt_id = ${attemptId}`;
       const running = { threadId: request.threadId, projectId, runId: run.id, attemptId };
-      assert.equal(yield* privateThreads.authorizeRun(running), "project-only");
+      assert.deepEqual(yield* privateThreads.authorizeRun(running), {
+        recallMode: "project-only",
+        profile: "personal",
+      });
       assert.equal(
         (yield* Effect.flip(privateThreads.admitRecall(running, "project-and-global"))).reason,
         "denied",
