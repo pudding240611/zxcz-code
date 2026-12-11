@@ -1,11 +1,14 @@
 import {
   isRuntimeModeAbove,
+  type NodeId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
   type ProviderInteractionMode,
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import type * as Ref from "effect/Ref";
 
 export interface DispatchModes {
@@ -27,6 +30,28 @@ export const DispatchModeLimit = Context.Reference<DispatchModeLimitValue | unde
   "t3/orchestration-v2/DispatchModeLimit",
   { defaultValue: () => undefined },
 );
+
+/** Bounds a delegated child Stop under the child's dispatch lock so delayed Stops skip newer work. */
+export interface DelegatedStopScopeValue {
+  readonly stopCommittedAt?: DateTime.Utc | undefined;
+  readonly targetSubagentIds?: ReadonlySet<NodeId> | undefined;
+}
+
+export const DelegatedStopScope = Context.Reference<DelegatedStopScopeValue | undefined>(
+  "t3/orchestration-v2/DelegatedStopScope",
+  { defaultValue: () => undefined },
+);
+
+export const isRunExcludedByStopScope = (
+  run: Pick<OrchestrationV2Run, "delegatedTaskId" | "requestedAt">,
+  scope: DelegatedStopScopeValue | undefined,
+): boolean =>
+  scope !== undefined &&
+  ((scope.targetSubagentIds !== undefined &&
+    run.delegatedTaskId !== undefined &&
+    !scope.targetSubagentIds.has(run.delegatedTaskId)) ||
+    (scope.stopCommittedAt !== undefined &&
+      DateTime.isGreaterThan(run.requestedAt, scope.stopCommittedAt)));
 
 const interactionModeRank: Record<ProviderInteractionMode, number> = { plan: 0, default: 1 };
 

@@ -73,7 +73,12 @@ import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
+import {
+  DelegatedStopScope,
+  DispatchModeLimit,
+  exceededDispatchModeLimit,
+  isRunExcludedByStopScope,
+} from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
 import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
@@ -1827,11 +1832,7 @@ const make = Effect.gen(function* () {
     const excludedRunIds = new Set<RunId>();
     const eligibleRuns: Array<(typeof child.runs)[number]> = [];
     for (const run of child.runs) {
-      const createdByUntargetedFollowUp =
-        stopScope?.targetSubagentIds !== undefined &&
-        run.delegatedTaskId !== undefined &&
-        !stopScope.targetSubagentIds.has(run.delegatedTaskId);
-      if (createdByUntargetedFollowUp || isAfterStop(run.requestedAt)) {
+      if (isRunExcludedByStopScope(run, stopScope)) {
         excludedRunIds.add(run.id);
       } else {
         eligibleRuns.push(run);
@@ -2024,13 +2025,19 @@ const make = Effect.gen(function* () {
             );
           }
           if (shouldStop) {
-            yield* dispatch({
+            const childStop = dispatch({
               type: "thread.stop",
               commandId: CommandId.make(`${input.commandId}:stop:${threadId}`),
               threadId,
               stopDelegatedTasks: false,
               ...(input.reason === undefined ? {} : { reason: input.reason }),
             });
+            yield* stopCommittedAt !== undefined || targetSubagentIds !== undefined
+              ? Effect.provideService(childStop, DelegatedStopScope, {
+                  stopCommittedAt,
+                  targetSubagentIds,
+                })
+              : childStop;
           }
           // Record both idle-skipped and successfully-stopped children so a retry never interrupts new work.
           input.progress?.excludedStopThreadIds.add(threadId);

@@ -809,28 +809,95 @@ it.effect(
       assert.isTrue(Exit.isFailure(attempt1Exit));
 
       // Advance clock past stopCommittedAt, then start brand-new work on idleChildId,
-      // reusedIdleChildId (which attempt 1 never reached), and a brand-new delegated child.
+      // reusedIdleChildId (which attempt 1 never reached), queue newer work on activeChildId,
+      // and delegate a brand-new child.
       yield* TestClock.adjust("1 second");
       yield* send(idleChildId, "post-stop-work", "start_immediately");
       yield* send(reusedIdleChildId, "post-stop-reused-work", "start_immediately");
+      yield* send(activeChildId, "post-stop-queued-on-active", "queue_after_active");
       assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
       assert.deepEqual((yield* threadState(reusedIdleChildId)).runs, ["interrupted", "starting"]);
+      assert.deepEqual((yield* threadState(activeChildId)).runs, ["starting", "queued"]);
       yield* send(parentThreadId, "post-stop-parent-run", "start_immediately");
       const newlyDelegatedChildId = yield* delegate(parentThreadId, "newly delegated child");
       assert.deepEqual((yield* threadState(newlyDelegatedChildId)).runs, ["starting"]);
 
-      // Retrying Stop with the same commandId stops activeChildId without interrupting idleChildId,
-      // reusedIdleChildId, or the brand-new child delegated after the original Stop.
+      // Retrying Stop with the same commandId stops activeChildId's targeted run without holding
+      // its newer post-stop queued run, and leaves idleChildId, reusedIdleChildId, and the new child untouched.
       failActiveChild = false;
       yield* threads.stopDelegatedTasks({
         threadId: parentThreadId,
         commandId: stopCommandId,
         settleOutbox: true,
       });
-      assert.deepEqual((yield* threadState(activeChildId)).runs, ["interrupted"]);
+      const activeAfter = yield* projections.getThreadRecords(activeChildId, ["runs"]);
+      assert.deepEqual(
+        activeAfter.runs.map((run) => [run.status, run.queueHeld === true]),
+        [
+          ["interrupted", false],
+          ["queued", false],
+        ],
+      );
       assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
       assert.deepEqual((yield* threadState(reusedIdleChildId)).runs, ["interrupted", "starting"]);
       assert.deepEqual((yield* threadState(newlyDelegatedChildId)).runs, ["starting"]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "inline retry narrows caller DispatchModeLimit against persisted modeLimit on the claimed Stop row",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const parentThreadId = ThreadId.make("thread:stop-inline-narrow-parent");
+      yield* createWatchingThread(parentThreadId, 94);
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("stop-inline-narrow:parent-mode"),
+        threadId: parentThreadId,
+        runtimeMode: "approval-required",
+      });
+      yield* send(parentThreadId, "parent", "start_immediately");
+      const raisedChildId = yield* delegate(parentThreadId, "raised child");
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("stop-inline-narrow:child-mode"),
+        threadId: raisedChildId,
+        runtimeMode: "full-access",
+      });
+
+      const stopCommandId = CommandId.make("stop-inline-narrow:parent-stop");
+      yield* orchestrator
+        .dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId: parentThreadId,
+        })
+        .pipe(
+          Effect.provideService(DispatchModeLimit, {
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+          }),
+        );
+
+      // Replaying inline under a wider (full-access) caller limit must still honor the persisted supervised ceiling.
+      const failure = yield* Effect.flip(
+        threads
+          .stopDelegatedTasks({
+            threadId: parentThreadId,
+            commandId: stopCommandId,
+            settleOutbox: true,
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            }),
+          ),
+      );
+      assert.equal(failure._tag, "OrchestratorThreadAboveModeLimitError");
+      assert.deepEqual((yield* threadState(raisedChildId)).runs, ["starting"]);
     }).pipe(Effect.provide(layerTest)),
 );
 

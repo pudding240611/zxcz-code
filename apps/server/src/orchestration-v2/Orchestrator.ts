@@ -193,9 +193,11 @@ import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
+  DelegatedStopScope,
   DispatchModeLimit,
   type DispatchModes,
   exceededDispatchModeLimit,
+  isRunExcludedByStopScope,
   narrowDispatchModes,
   narrowToCeiling,
   type RuntimeModeCeiling,
@@ -14157,10 +14159,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (cause) => new OrchestratorProjectionError({ threadId: thread.id, cause }),
               ),
             )).messages;
+    const stopScope = yield* DelegatedStopScope;
     const bufferedMessageIds = new Set(
       queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
     );
     for (const run of runs) {
+      if (isRunExcludedByStopScope(run, stopScope)) continue;
       // A resumed queue can have a lower ordinal than a pending continuation source.
       // Stop must reach those sources even when interrupting the resumed run succeeds.
       if (
@@ -15232,21 +15236,62 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...existing,
             delegatedTasksStopEffect(command, modeLimit, stopTargetSubagentIds, stopCommittedAt),
           ]);
-    const latestRun = projection.runs.findLast((run) => run.status !== "queued");
+    const stopScope = yield* DelegatedStopScope;
+    const excludedRunIds = new Set<RunId>();
+    const eligibleRuns: Array<(typeof projection.runs)[number]> = [];
+    for (const run of projection.runs) {
+      if (isRunExcludedByStopScope(run, stopScope)) excludedRunIds.add(run.id);
+      else eligibleRuns.push(run);
+    }
+    const isAfterStop = (timestamp: DateTime.Utc | null | undefined): boolean =>
+      stopScope?.stopCommittedAt !== undefined &&
+      timestamp != null &&
+      DateTime.isGreaterThan(timestamp, stopScope.stopCommittedAt);
+    const eligibleTurnItems = projection.turnItems.filter(
+      (item) =>
+        (item.runId === null || !excludedRunIds.has(item.runId)) && !isAfterStop(item.startedAt),
+    );
+    const eligibleSubagents = projection.subagents.filter(
+      (subagent) =>
+        (subagent.runId === null || !excludedRunIds.has(subagent.runId)) &&
+        !isAfterStop(subagent.startedAt),
+    );
+    const latestRun = eligibleRuns.findLast((run) => run.status !== "queued");
     const target =
-      projection.runs.findLast(
+      eligibleRuns.findLast(
         (run) =>
           run.status === "preparing" || run.status === "starting" || run.status === "running",
       ) ??
       (derivePendingBackgroundWork({
         latestRun,
         providerThreads: projection.providerThreads,
-        turnItems: projection.turnItems,
+        turnItems: eligibleTurnItems,
         activeProviderThreadId: projection.thread.activeProviderThreadId,
-        runs: projection.runs,
+        runs: eligibleRuns,
       }).length > 0
         ? latestRun
         : undefined);
+    if (
+      stopScope !== undefined &&
+      target === undefined &&
+      !eligibleRuns.some(
+        (run) => run.status === "queued" || run.delegatedCompletion?.delivery != null,
+      ) &&
+      latestRun?.status !== "cancelled" &&
+      !(latestRun?.status === "failed" && latestRun.restartContinuationOfRunId !== undefined) &&
+      !eligibleSubagents.some(
+        (subagent) =>
+          subagent.origin === "provider_native" &&
+          subagent.runId !== null &&
+          isOrchestrationV2WorkActive(subagent.status),
+      ) &&
+      (projection.thread.pullRequests ?? []).every((link) => link.watch === undefined) &&
+      (projection.thread.threadWatches ?? []).length === 0 &&
+      projection.thread.limitRecovery?.autoResume !== true
+    ) {
+      yield* stopDelegatedTasks;
+      return undefined;
+    }
     if (target !== undefined) {
       const interruptEvents = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
       const interruptEffects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
@@ -15283,7 +15328,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     // Record that Stop reached the turn it could not interrupt and the thread's last executed
     // run, so a late tool call from their agent starts nothing.
-    const executed = latestExecutedRun(projection.runs);
+    const executed = latestExecutedRun(eligibleRuns);
     const reached = new Map<RunId, OrchestrationV2Run>();
     if (target !== undefined) reached.set(target.id, target);
     if (executed !== null && !hasLiveRun({ runs: [executed] })) reached.set(executed.id, executed);
@@ -15291,12 +15336,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* markStoppedRun({ command, events, thread: projection.thread, run, now });
     }
     // Record and item are written together, so an active record without a live item lost its end.
-    const staleNative = (target === undefined ? projection.subagents : []).filter(
+    const staleNative = (target === undefined ? eligibleSubagents : []).filter(
       (subagent) =>
         subagent.origin === "provider_native" &&
         subagent.runId !== null &&
         isOrchestrationV2WorkActive(subagent.status) &&
-        !projection.turnItems.some(
+        !eligibleTurnItems.some(
           (item) => item.type === "subagent" && item.subagentId === subagent.id,
         ),
     );
@@ -18373,7 +18418,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : [],
             ),
           };
-          const exit = yield* Effect.exit(restore(run(progress)));
+          const currentLimit = yield* DispatchModeLimit;
+          const persistedLimit =
+            claimedEffect.request.type === "delegated-tasks.stop"
+              ? claimedEffect.request.modeLimit
+              : undefined;
+          const narrowedModes = narrowDispatchModes(currentLimit, persistedLimit);
+          const effectiveLimit =
+            narrowedModes === undefined
+              ? undefined
+              : {
+                  ...narrowedModes,
+                  ...(currentLimit?.refused === undefined ? {} : { refused: currentLimit.refused }),
+                };
+          const exit = yield* Effect.exit(
+            restore(
+              effectiveLimit === undefined
+                ? run(progress)
+                : Effect.provideService(run(progress), DispatchModeLimit, effectiveLimit),
+            ),
+          );
 
           if (Exit.isSuccess(exit)) {
             const settled = yield* withLockAndTransientRetry(

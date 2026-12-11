@@ -901,10 +901,33 @@ export const layerWithOptions = (
   Layer.effect(
     OrchestrationEffectWorkerV2,
     Effect.gen(function* () {
+      const workerScope = yield* Effect.scope;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+      const forkLeaseRelease = (
+        effect: EffectOutbox.OrchestrationEffectV2,
+        operation: "requeue" | "terminalize",
+        release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>,
+      ) =>
+        release.pipe(
+          Effect.retry(
+            Schedule.min([Schedule.exponential("200 millis"), Schedule.spaced("30 seconds")]),
+          ),
+          Effect.catchCause((releaseCause) =>
+            Cause.hasInterruptsOnly(releaseCause)
+              ? Effect.void
+              : Effect.logError(`Failed to ${operation} worker-owned effect lease in background`, {
+                  effectId: effect.id,
+                  effectType: effect.request.type,
+                  error: Cause.pretty(releaseCause),
+                }),
+          ),
+          Effect.asVoid,
+          Effect.forkIn(workerScope),
+          Effect.asVoid,
+        );
       const wasCancelled = (effectId: string) =>
         outbox.get(effectId).pipe(
           Effect.map(
@@ -918,78 +941,80 @@ export const layerWithOptions = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
         updatedRequest?: EffectOutbox.OrchestrationEffectRequestV2,
-      ) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.void
-          : outbox
-              .retry({
-                effectId: effect.id,
-                workerId,
-                error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
-                delayMs: 0,
-                ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
-              })
-              .pipe(
-                retryWhileLocked,
-                Effect.flatMap((requeued) =>
-                  requeued
-                    ? Effect.logWarning("Requeued effect after unexpected worker failure", {
-                        effectId: effect.id,
-                        effectType: effect.request.type,
-                      })
-                    : Effect.logWarning("Could not requeue effect after worker lost its lease", {
-                        effectId: effect.id,
-                        effectType: effect.request.type,
-                      }),
-                ),
-                Effect.catchCause((requeueCause) =>
-                  Effect.logError("Failed to requeue effect after unexpected worker failure", {
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    error: Cause.pretty(requeueCause),
-                  }),
-                ),
-              );
+      ) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+        const retryWrite = outbox.retry({
+          effectId: effect.id,
+          workerId,
+          error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
+          delayMs: 0,
+          ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
+        });
+        return retryWrite.pipe(
+          retryWhileLocked,
+          Effect.flatMap((requeued) =>
+            requeued
+              ? Effect.logWarning("Requeued effect after unexpected worker failure", {
+                  effectId: effect.id,
+                  effectType: effect.request.type,
+                })
+              : Effect.logWarning("Could not requeue effect after worker lost its lease", {
+                  effectId: effect.id,
+                  effectType: effect.request.type,
+                }),
+          ),
+          Effect.catchCause((requeueCause) =>
+            Cause.hasInterruptsOnly(requeueCause)
+              ? Effect.void
+              : Effect.logError("Failed to requeue effect after unexpected worker failure", {
+                  effectId: effect.id,
+                  effectType: effect.request.type,
+                  error: Cause.pretty(requeueCause),
+                }).pipe(Effect.andThen(forkLeaseRelease(effect, "requeue", retryWrite))),
+          ),
+        );
+      };
       const terminalizeClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
         updatedRequest?: EffectOutbox.OrchestrationEffectRequestV2,
       ) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.void;
-        return outbox
-          .fail({
-            effectId: effect.id,
-            workerId,
-            error: `Worker failed to settle a process-bound effect after execution started: ${Cause.pretty(cause)}`,
-            ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
-          })
-          .pipe(
-            retryWhileLocked,
-            Effect.flatMap((failed) =>
-              failed
-                ? Effect.logError("Terminalized process-bound effect after settlement failure", {
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                  })
-                : Effect.logWarning(
-                    "Could not terminalize process-bound effect after worker lost its lease",
-                    {
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                    },
-                  ),
-            ),
-            Effect.catchCause((failCause) =>
-              Effect.logError(
-                "Failed to terminalize process-bound effect after settlement failure",
-                {
+        const failWrite = outbox.fail({
+          effectId: effect.id,
+          workerId,
+          error: `Worker failed to settle a process-bound effect after execution started: ${Cause.pretty(cause)}`,
+          ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
+        });
+        return failWrite.pipe(
+          retryWhileLocked,
+          Effect.flatMap((failed) =>
+            failed
+              ? Effect.logError("Terminalized process-bound effect after settlement failure", {
                   effectId: effect.id,
                   effectType: effect.request.type,
-                  error: Cause.pretty(failCause),
-                },
-              ),
-            ),
-          );
+                })
+              : Effect.logWarning(
+                  "Could not terminalize process-bound effect after worker lost its lease",
+                  {
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                  },
+                ),
+          ),
+          Effect.catchCause((failCause) =>
+            Cause.hasInterruptsOnly(failCause)
+              ? Effect.void
+              : Effect.logError(
+                  "Failed to terminalize process-bound effect after settlement failure",
+                  {
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    error: Cause.pretty(failCause),
+                  },
+                ).pipe(Effect.andThen(forkLeaseRelease(effect, "terminalize", failWrite))),
+          ),
+        );
       };
       const recoverPostSuccessSettlement = (
         effect: EffectOutbox.OrchestrationEffectV2,

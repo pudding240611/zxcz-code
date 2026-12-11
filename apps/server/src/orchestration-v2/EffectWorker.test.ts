@@ -35,7 +35,10 @@ import * as CheckpointService from "./CheckpointService.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
-import { OrchestratorThreadAboveModeLimitError } from "./Orchestrator.ts";
+import {
+  OrchestratorDispatchError,
+  OrchestratorThreadAboveModeLimitError,
+} from "./Orchestrator.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
@@ -1222,6 +1225,92 @@ it.effect(
             },
           },
         ]);
+      }
+
+      // 3. When both initial retry and immediate requeueClaim fail with non-lock DB errors,
+      // background lease recovery keeps retrying until the DB recovers and releases the lease.
+      {
+        const stopEffect: EffectOutbox.OrchestrationEffectV2 = {
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:cmd:worker-bg-lease-recovery:delegated-tasks.stop",
+          request: { type: "delegated-tasks.stop" },
+        };
+        const recoveredRequests = yield* Ref.make<
+          ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2 | undefined>
+        >([]);
+        let claimedOnce = false;
+        let retryAttempts = 0;
+        const workerLayer = EffectWorker.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              layerExecutorFor({
+                events,
+                threads: {
+                  stopDelegatedTasks: (input) =>
+                    Effect.sync(() => {
+                      input.progress?.excludedStopThreadIds.add(idleChildId);
+                    }).pipe(
+                      Effect.andThen(
+                        Effect.fail(
+                          new OrchestratorDispatchError({
+                            commandId: stopEffect.commandId,
+                            commandType: "thread.stop",
+                            cause: "transient stop error",
+                          }),
+                        ),
+                      ),
+                    ),
+                },
+              }),
+              Layer.mock(EffectOutbox.EffectOutboxV2)({
+                claimNext: () =>
+                  Effect.sync(() => {
+                    if (claimedOnce) return Option.none();
+                    claimedOnce = true;
+                    return Option.some(stopEffect);
+                  }),
+                get: () => Effect.succeedSome(stopEffect),
+                awaitCancellation: () => Effect.never,
+                clearCancellation: () => Effect.void,
+                succeed: () => Effect.succeed(true),
+                fail: () => Effect.succeed(true),
+                retry: ({ request }) =>
+                  Effect.suspend(() => {
+                    retryAttempts += 1;
+                    // Attempts 1 (initial retry) and 2 (immediate requeueClaim) fail with non-lock errors;
+                    // attempt 3 (background lease recovery) succeeds once DB recovers.
+                    if (retryAttempts <= 2) {
+                      return Effect.fail(
+                        new EffectOutbox.EffectOutboxError({
+                          operation: "retry",
+                          effectId: stopEffect.id,
+                          cause: new Error("temporary non-lock DB outage"),
+                        }),
+                      );
+                    }
+                    return Ref.update(recoveredRequests, (current) => [...current, request]).pipe(
+                      Effect.as(true),
+                    );
+                  }),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const exit = yield* Effect.exit(worker.runOnce());
+          assert.isTrue(Exit.isFailure(exit));
+          assert.equal(retryAttempts, 2);
+          yield* TestClock.adjust("200 millis");
+          yield* Effect.yieldNow;
+          const saved = yield* Ref.get(recoveredRequests);
+          assert.deepEqual(saved, [
+            {
+              type: "delegated-tasks.stop",
+              excludedStopThreadIds: [idleChildId],
+            },
+          ]);
+        }).pipe(Effect.provide(workerLayer));
       }
     }),
 );
