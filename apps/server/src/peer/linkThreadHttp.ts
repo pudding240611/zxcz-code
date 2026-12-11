@@ -1,15 +1,28 @@
 import {
+  CommandId,
+  linkOriginIsFenced,
+  MessageId,
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
   PEER_LINK_THREAD_HISTORY_ROUTE,
+  PEER_LINK_THREAD_INTERRUPT_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
+  PEER_LINK_THREAD_RESPOND_ROUTE,
+  PEER_LINK_THREAD_SEND_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
+  PeerLinkThreadInterruptBody,
+  PeerLinkThreadInterruptResult,
+  PeerLinkThreadRespondBody,
+  PeerLinkThreadRespondResult,
+  PeerLinkThreadSendBody,
+  PeerLinkThreadSendResult,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -35,15 +48,33 @@ const encodeStreamItem = Schema.encodeEffect(
 );
 const encodeHistoryPage = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2ThreadHistoryPage));
 const encodeItem = Schema.encodeEffect(Schema.toCodecJson(OrchestrationV2GetTurnItemResult));
+const decodeSendBody = Schema.decodeUnknownEffect(PeerLinkThreadSendBody);
+const decodeInterruptBody = Schema.decodeUnknownEffect(PeerLinkThreadInterruptBody);
+const decodeRespondBody = Schema.decodeUnknownEffect(PeerLinkThreadRespondBody);
+const encodeSendResult = Schema.encodeEffect(Schema.toCodecJson(PeerLinkThreadSendResult));
+const encodeInterruptResult = Schema.encodeEffect(
+  Schema.toCodecJson(PeerLinkThreadInterruptResult),
+);
+const encodeRespondResult = Schema.encodeEffect(Schema.toCodecJson(PeerLinkThreadRespondResult));
 
-const refusal = (status: number, error: string) =>
-  HttpServerResponse.jsonUnsafe({ error }, { status, headers: NO_STORE });
+const refusal = (status: number, error: string, message?: string) =>
+  HttpServerResponse.jsonUnsafe(message === undefined ? { error } : { error, message }, {
+    status,
+    headers: NO_STORE,
+  });
 
-/**
- * Admits a peer link's session, as `/mcp` does: no browser origin, the link's own bearer, and the
- * Linked environments beta on here. Every access level may read, as each reads through `/mcp`.
- */
-const admitLink = Effect.gen(function* () {
+const errorMessage = (error: unknown): string =>
+  error instanceof Error
+    ? error.message
+    : typeof error === "object" &&
+        error !== null &&
+        "message" in error &&
+        typeof (error as { readonly message?: unknown }).message === "string"
+      ? (error as { readonly message: string }).message
+      : String(error);
+
+/** Authenticates a peer link session without requiring a query string thread ID. */
+const admitLinkSession = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -58,7 +89,27 @@ const admitLink = Effect.gen(function* () {
   if (client._tag === "None") return refusal(401, "unauthorized");
   if (!client.value.peerLink) return refusal(403, "not_a_link_session");
   if (!(yield* linksEnabled)) return refusal(403, "linked_environments_off");
-  const params = new URLSearchParams(request.url.split("?", 2)[1] ?? "");
+  return {
+    request,
+    client: client.value,
+    /** Completes once the link's session or the beta no longer admits it. */
+    revoked: Effect.all([verify, linksEnabled]).pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced(ACCESS_RECHECK_INTERVAL),
+        until: ([current, enabled]) => current._tag === "None" || !enabled,
+      }),
+    ),
+  };
+});
+
+/**
+ * Admits a peer link's session for reads, as `/mcp` does: no browser origin, the link's own
+ * bearer, and the Linked environments beta on here. Every access level may read.
+ */
+const admitLink = Effect.gen(function* () {
+  const session = yield* admitLinkSession;
+  if (HttpServerResponse.isHttpServerResponse(session)) return session;
+  const params = new URLSearchParams(session.request.url.split("?", 2)[1] ?? "");
   const threadId = params.get("thread");
   if (!threadId) return refusal(400, "invalid_request");
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -72,14 +123,43 @@ const admitLink = Effect.gen(function* () {
   return {
     threadId: shell.value.id,
     params,
-    linkExpiresAt: client.value.linkExpiresAt,
-    /** Completes once the link's session or the beta no longer admits it. */
-    revoked: Effect.all([verify, linksEnabled]).pipe(
-      Effect.repeat({
-        schedule: Schedule.spaced(ACCESS_RECHECK_INTERVAL),
-        until: ([current, enabled]) => current._tag === "None" || !enabled,
-      }),
-    ),
+    linkExpiresAt: session.client.linkExpiresAt,
+    revoked: session.revoked,
+  };
+});
+
+/**
+ * Admits a peer link's session for control mutations (`send`, `interrupt`, `respond`): refuses
+ * read-only links and enforces `linkOrigin` fencing for any link below full access.
+ */
+const admitLinkControl = Effect.fn("linkThreadHttp.admitLinkControl")(function* (
+  threadId: ThreadId,
+) {
+  const session = yield* admitLinkSession;
+  if (HttpServerResponse.isHttpServerResponse(session)) return session;
+  if (session.client.access === "read-only") {
+    return refusal(403, "read_only_link");
+  }
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const shell = yield* threads
+    .getThreadShell(threadId)
+    .pipe(Effect.provideService(PrivateThreadAudience, false), Effect.option);
+  if (shell._tag === "None") return refusal(500, "thread_read_failed");
+  if (shell.value === null || shell.value.deletedAt !== null) {
+    return refusal(404, "thread_not_found");
+  }
+  const origin = {
+    sessionId: session.client.sessionId,
+    label: session.client.label,
+    access: session.client.access,
+  };
+  if (linkOriginIsFenced(origin) && shell.value.linkOrigin?.sessionId !== origin.sessionId) {
+    return refusal(403, "link_fenced");
+  }
+  return {
+    shell: shell.value,
+    client: session.client,
+    threads,
   };
 });
 
@@ -94,6 +174,17 @@ const withLinkExpiry = (
         McpInvocationContext.LINK_EXPIRES_AT_HEADER,
         DateTime.formatIso(linkExpiresAt),
       );
+
+const readJsonBody = Effect.fn("linkThreadHttp.readJsonBody")(function* <A>(
+  decode: (value: unknown) => Effect.Effect<A, Schema.SchemaError>,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const raw = yield* request.json.pipe(Effect.option);
+  if (raw._tag === "None") return refusal(400, "invalid_request");
+  const decoded = yield* decode(raw.value).pipe(Effect.option);
+  if (decoded._tag === "None") return refusal(400, "invalid_request");
+  return decoded.value;
+});
 
 // The owner's thread subscription with a bounded snapshot: the same items, in the same order.
 const streamRoute = HttpRouter.add(
@@ -161,5 +252,142 @@ const itemRoute = HttpRouter.add(
   }),
 );
 
+const sendRoute = HttpRouter.add(
+  "POST",
+  PEER_LINK_THREAD_SEND_ROUTE,
+  Effect.gen(function* () {
+    const body = yield* readJsonBody(decodeSendBody);
+    if (HttpServerResponse.isHttpServerResponse(body)) return body;
+    const admitted = yield* admitLinkControl(body.threadId);
+    if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    const random = yield* SecureRandom.SecureRandom;
+    const suffix = body.clientRequestId ?? (yield* random.uuidV4());
+    const sent = yield* admitted.threads
+      .sendToThread({
+        projectId: admitted.shell.projectId,
+        commandId: CommandId.make(`peer-link:${admitted.client.sessionId}:send:${suffix}`),
+        threadId: admitted.shell.id,
+        messageId: MessageId.make(`peer-link:${admitted.client.sessionId}:msg:${suffix}`),
+        text: body.message,
+        attachments: [],
+        mode: body.mode ?? "auto",
+        ...(body.freshContext === undefined ? {} : { freshContext: body.freshContext }),
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(Effect.result);
+    if (sent._tag === "Failure") {
+      if (sent.failure._tag === "ThreadManagementThreadNotFoundError") {
+        return refusal(404, "thread_not_found");
+      }
+      if (
+        sent.failure._tag === "OrchestratorDispatchError" ||
+        sent.failure._tag === "ThreadManagementProviderInstanceDisabledError"
+      ) {
+        return refusal(400, "invalid_request", errorMessage(sent.failure));
+      }
+      return refusal(500, "thread_control_failed", errorMessage(sent.failure));
+    }
+    const payload = yield* encodeSendResult({
+      runId: sent.success.run.id,
+      messageId: sent.success.message.id,
+      delivery: sent.success.delivery,
+    }).pipe(Effect.option);
+    if (payload._tag === "None") return refusal(500, "thread_control_failed");
+    return withLinkExpiry(
+      HttpServerResponse.jsonUnsafe(payload.value, { headers: NO_STORE }),
+      admitted.client.linkExpiresAt,
+    );
+  }),
+);
+
+const interruptRoute = HttpRouter.add(
+  "POST",
+  PEER_LINK_THREAD_INTERRUPT_ROUTE,
+  Effect.gen(function* () {
+    const body = yield* readJsonBody(decodeInterruptBody);
+    if (HttpServerResponse.isHttpServerResponse(body)) return body;
+    const admitted = yield* admitLinkControl(body.threadId);
+    if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    const random = yield* SecureRandom.SecureRandom;
+    const interrupted = yield* admitted.threads
+      .interruptThread({
+        projectId: admitted.shell.projectId,
+        commandId: CommandId.make(
+          `peer-link:${admitted.client.sessionId}:interrupt:${yield* random.uuidV4()}`,
+        ),
+        threadId: admitted.shell.id,
+        ...(body.runId === undefined ? {} : { runId: body.runId }),
+      })
+      .pipe(Effect.result);
+    if (interrupted._tag === "Failure") {
+      if (interrupted.failure._tag === "ThreadManagementThreadNotFoundError") {
+        return refusal(404, "thread_not_found");
+      }
+      if (interrupted.failure._tag === "OrchestratorDispatchError") {
+        return refusal(400, "invalid_request", errorMessage(interrupted.failure));
+      }
+      return refusal(500, "thread_control_failed", errorMessage(interrupted.failure));
+    }
+    const payload = yield* encodeInterruptResult({
+      status: interrupted.success.type,
+    }).pipe(Effect.option);
+    if (payload._tag === "None") return refusal(500, "thread_control_failed");
+    return withLinkExpiry(
+      HttpServerResponse.jsonUnsafe(payload.value, { headers: NO_STORE }),
+      admitted.client.linkExpiresAt,
+    );
+  }),
+);
+
+const respondRoute = HttpRouter.add(
+  "POST",
+  PEER_LINK_THREAD_RESPOND_ROUTE,
+  Effect.gen(function* () {
+    const body = yield* readJsonBody(decodeRespondBody);
+    if (HttpServerResponse.isHttpServerResponse(body)) return body;
+    if (body.decision === undefined && body.answers === undefined) {
+      return refusal(400, "invalid_request", "A decision or answers are required.");
+    }
+    const admitted = yield* admitLinkControl(body.threadId);
+    if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    const random = yield* SecureRandom.SecureRandom;
+    const responded = yield* admitted.threads
+      .dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make(
+          `peer-link:${admitted.client.sessionId}:respond:${body.requestId}:${yield* random.uuidV4()}`,
+        ),
+        threadId: admitted.shell.id,
+        requestId: body.requestId,
+        ...(body.decision === undefined ? {} : { decision: body.decision }),
+        ...(body.feedback === undefined ? {} : { feedback: body.feedback }),
+        ...(body.answers === undefined ? {} : { answers: body.answers }),
+      })
+      .pipe(Effect.result);
+    if (responded._tag === "Failure") {
+      if (responded.failure._tag === "OrchestratorDispatchError") {
+        return refusal(400, "invalid_request", errorMessage(responded.failure));
+      }
+      return refusal(500, "thread_control_failed", errorMessage(responded.failure));
+    }
+    const payload = yield* encodeRespondResult({
+      sequence: responded.success.sequence,
+    }).pipe(Effect.option);
+    if (payload._tag === "None") return refusal(500, "thread_control_failed");
+    return withLinkExpiry(
+      HttpServerResponse.jsonUnsafe(payload.value, { headers: NO_STORE }),
+      admitted.client.linkExpiresAt,
+    );
+  }),
+);
+
 /** What an environment serves of its threads to the environments linked to it. */
-export const layer = Layer.mergeAll(streamRoute, historyRoute, itemRoute);
+export const layer = Layer.mergeAll(
+  streamRoute,
+  historyRoute,
+  itemRoute,
+  sendRoute,
+  interruptRoute,
+  respondRoute,
+);

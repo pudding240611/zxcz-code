@@ -7,19 +7,31 @@ import {
 import {
   isLinkedThreadWorking,
   linkedThreadFailure,
+  type LinkedThreadControlFailure,
   type LinkedThreadFailure,
   type LinkedThreadTarget,
 } from "@t3tools/client-runtime/linked-thread";
+import {
+  derivePendingThreadRequests,
+  type ThreadPendingApproval,
+  type ThreadPendingUserInput,
+} from "@t3tools/client-runtime/state/thread-requests";
 import {
   toolCallLines,
   turnItemDetailRevision,
   turnItemOutputText,
 } from "@t3tools/client-runtime/work-log/item-detail";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  type ProviderApprovalDecision,
+  type ProviderUserInputAnswers,
+  type RuntimeRequestId,
+} from "@t3tools/contracts";
 import { T, useGT, useLocale, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type * as React from "react";
-import { AppState, Pressable, ScrollView, View } from "react-native";
+import { AppState, Pressable, ScrollView, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -35,7 +47,11 @@ import {
   type ThreadFeedActivity,
   type ThreadFeedEntry,
 } from "../../lib/threadActivity";
-import { useConnectLinkedEnvironment, useLinkedThreadView } from "../../state/linkedThread";
+import {
+  useConnectLinkedEnvironment,
+  useLinkedThreadControl,
+  useLinkedThreadView,
+} from "../../state/linkedThread";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
@@ -202,9 +218,109 @@ function FailureCard(props: {
   );
 }
 
+function MobilePendingApprovalCard(props: {
+  readonly approval: ThreadPendingApproval;
+  readonly busy: boolean;
+  readonly onRespond: (decision: ProviderApprovalDecision) => void;
+}) {
+  const { approval, busy, onRespond } = props;
+  const gt = useGT();
+  const options =
+    approval.options && approval.options.length > 0
+      ? approval.options
+      : [
+          { decision: "accept" as const, label: gt("Approve") },
+          { decision: "decline" as const, label: gt("Decline") },
+        ];
+  return (
+    <View className="gap-2 rounded-2xl border border-border bg-subtle px-3.5 py-3">
+      <Text className="font-t3-medium text-sm text-foreground">{gt("Approval required")}</Text>
+      {approval.detail ? (
+        <Text className="text-xs text-foreground-secondary">{approval.detail}</Text>
+      ) : null}
+      <View className="flex-row flex-wrap gap-2">
+        {options.map((option) => (
+          <Button
+            key={option.decision}
+            size="compact"
+            tone={
+              option.decision === "decline" || option.decision === "cancel"
+                ? "secondary"
+                : "primary"
+            }
+            label={option.label}
+            disabled={busy}
+            onPress={() => onRespond(option.decision)}
+          />
+        ))}
+      </View>
+    </View>
+  );
+}
+
+function MobilePendingQuestionCard(props: {
+  readonly pending: ThreadPendingUserInput;
+  readonly busy: boolean;
+  readonly onSubmit: (answers: ProviderUserInputAnswers) => void;
+}) {
+  const { pending, busy, onSubmit } = props;
+  const gt = useGT();
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const allAnswered = pending.questions.every((question) => (answers[question.id] ?? "").trim());
+  return (
+    <View className="gap-2 rounded-2xl border border-border bg-subtle px-3.5 py-3">
+      <Text className="font-t3-medium text-sm text-foreground">{gt("Input needed")}</Text>
+      {pending.questions.map((question) => {
+        const value = answers[question.id] ?? "";
+        return (
+          <View key={question.id} className="gap-1.5">
+            <Text className="text-xs text-foreground">{question.question}</Text>
+            {question.options && question.options.length > 0 ? (
+              <View className="flex-row flex-wrap gap-1.5">
+                {question.options.map((option) => (
+                  <Button
+                    key={option.label}
+                    size="compact"
+                    tone={value === option.label ? "primary" : "secondary"}
+                    label={option.label}
+                    disabled={busy}
+                    onPress={() => setAnswers((prev) => ({ ...prev, [question.id]: option.label }))}
+                  />
+                ))}
+              </View>
+            ) : null}
+            <TextInput
+              editable={!busy}
+              placeholder={gt("Type an answer…")}
+              value={value}
+              onChangeText={(next) => setAnswers((prev) => ({ ...prev, [question.id]: next }))}
+              className="rounded-xl border border-border bg-screen px-3 py-2 text-sm text-foreground"
+            />
+          </View>
+        );
+      })}
+      <View className="self-end">
+        <Button
+          size="compact"
+          tone="primary"
+          label={gt("Send answers")}
+          disabled={busy || !allAnswered}
+          onPress={() => {
+            const payload: Record<string, string> = {};
+            for (const question of pending.questions) {
+              payload[question.id] = (answers[question.id] ?? "").trim();
+            }
+            onSubmit(payload);
+          }}
+        />
+      </View>
+    </View>
+  );
+}
+
 /**
- * Stands where a composer would: the thread takes no messages from here. `action` is the one way
- * forward it offers, and `notice` what came of it.
+ * Composer area for a linked thread on mobile. Sends messages, stops active runs, and answers
+ * pending requests over the link when allowed; otherwise renders the read-only bar.
  */
 function LinkedThreadComposer(props: {
   /** The linked environment the thread is on. */
@@ -212,27 +328,137 @@ function LinkedThreadComposer(props: {
   /** The environment that reads it. */
   readonly via: string;
   readonly working: boolean;
+  readonly interactive: boolean;
+  readonly sending: boolean;
+  readonly interrupting: boolean;
+  readonly respondingRequestId: RuntimeRequestId | null;
+  readonly pendingApproval: ThreadPendingApproval | null;
+  readonly pendingUserInput: ThreadPendingUserInput | null;
+  readonly controlError: LinkedThreadControlFailure | null;
+  readonly onDismissControlError: () => void;
+  readonly onSend: (message: string) => Promise<boolean>;
+  readonly onInterrupt: () => Promise<boolean>;
+  readonly onRespondApproval: (
+    requestId: RuntimeRequestId,
+    decision: ProviderApprovalDecision,
+  ) => Promise<boolean>;
+  readonly onRespondUserInput: (
+    requestId: RuntimeRequestId,
+    answers: ProviderUserInputAnswers,
+  ) => Promise<boolean>;
   readonly action?: React.ReactNode;
   readonly notice?: React.ReactNode;
 }) {
   const { label, via } = props;
   const gt = useGT();
+  const [draft, setDraft] = useState("");
+  const submit = async () => {
+    const trimmed = draft.trim();
+    if (!trimmed || props.sending) return;
+    const ok = await props.onSend(trimmed);
+    if (ok) setDraft("");
+  };
   return (
     <>
       {props.notice}
-      <ReadOnlyComposerBar>
-        <View accessible className="min-w-0 flex-1 gap-0.5">
-          <Text numberOfLines={1} className="font-t3-bold text-sm text-foreground">
-            <T>Read-only</T>
+      {props.controlError ? (
+        <View
+          accessibilityLiveRegion="polite"
+          className="gap-1 rounded-2xl border border-danger-border bg-danger px-3.5 py-3"
+        >
+          <Text className="font-t3-medium text-sm text-danger-foreground">
+            {props.controlError.title}
           </Text>
-          <Text numberOfLines={1} className="font-sans text-xs text-foreground-secondary">
-            {props.working
-              ? gt("On {label} via {via} · Working", { label, via })
-              : gt("On {label} via {via}", { label, via })}
-          </Text>
+          <Text className="text-xs text-danger-foreground">{props.controlError.detail}</Text>
+          {!props.controlError.blocksControl ? (
+            <View className="mt-1 self-start">
+              <Button
+                size="compact"
+                tone="secondary"
+                label={gt("Dismiss")}
+                onPress={props.onDismissControlError}
+              />
+            </View>
+          ) : null}
         </View>
-        {props.action}
-      </ReadOnlyComposerBar>
+      ) : null}
+      {props.interactive && props.pendingApproval ? (
+        <MobilePendingApprovalCard
+          key={props.pendingApproval.requestId}
+          approval={props.pendingApproval}
+          busy={props.respondingRequestId === props.pendingApproval.requestId}
+          onRespond={(decision) =>
+            void props.onRespondApproval(props.pendingApproval!.requestId, decision)
+          }
+        />
+      ) : null}
+      {props.interactive && !props.pendingApproval && props.pendingUserInput ? (
+        <MobilePendingQuestionCard
+          key={props.pendingUserInput.requestId}
+          pending={props.pendingUserInput}
+          busy={props.respondingRequestId === props.pendingUserInput.requestId}
+          onSubmit={(answers) =>
+            void props.onRespondUserInput(props.pendingUserInput!.requestId, answers)
+          }
+        />
+      ) : null}
+      {props.interactive ? (
+        <View className="gap-2 rounded-2xl border border-border bg-subtle p-2.5">
+          <TextInput
+            multiline
+            editable={!props.sending}
+            placeholder={gt("Message {label} via {via}…", { label, via })}
+            value={draft}
+            onChangeText={setDraft}
+            className="max-h-28 px-1.5 py-1 text-sm text-foreground"
+          />
+          <View className="flex-row items-center justify-between gap-2">
+            <Text
+              numberOfLines={1}
+              className="min-w-0 flex-1 font-sans text-xs text-foreground-secondary"
+            >
+              {props.working
+                ? gt("On {label} via {via} · Working", { label, via })
+                : gt("On {label} via {via}", { label, via })}
+            </Text>
+            <View className="flex-row items-center gap-1.5">
+              {props.action}
+              {props.working ? (
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  label={gt("Stop")}
+                  loading={props.interrupting}
+                  disabled={props.interrupting}
+                  onPress={() => void props.onInterrupt()}
+                />
+              ) : null}
+              <Button
+                size="compact"
+                tone="primary"
+                label={gt("Send")}
+                loading={props.sending}
+                disabled={props.sending || !draft.trim()}
+                onPress={() => void submit()}
+              />
+            </View>
+          </View>
+        </View>
+      ) : (
+        <ReadOnlyComposerBar>
+          <View accessible className="min-w-0 flex-1 gap-0.5">
+            <Text numberOfLines={1} className="font-t3-bold text-sm text-foreground">
+              <T>Read-only</T>
+            </Text>
+            <Text numberOfLines={1} className="font-sans text-xs text-foreground-secondary">
+              {props.working
+                ? gt("On {label} via {via} · Working", { label, via })
+                : gt("On {label} via {via}", { label, via })}
+            </Text>
+          </View>
+          {props.action}
+        </ReadOnlyComposerBar>
+      )}
     </>
   );
 }
@@ -290,6 +516,15 @@ export function LinkedThreadView(props: {
     view !== null && view.thread.historyCursor !== null && view.history.failed;
   const lastLayoutHadHistoryError = useRef(false);
   const working = projection !== null && isLinkedThreadWorking(projection);
+  const control = useLinkedThreadControl(target);
+  const interactive =
+    projection !== null && control.canControl && !control.controlError?.blocksControl;
+  const pendingRequests = projection === null ? null : derivePendingThreadRequests(projection);
+  const pendingApproval =
+    pendingRequests?.approvals.find((approval) => approval.responseCapability === "live") ?? null;
+  const pendingUserInput =
+    pendingRequests?.userInputs.find((pending) => pending.responseCapability !== "not_resumable") ??
+    null;
   const connection = useConnectLinkedEnvironment(target);
   const connectState = connection.state;
   const openThread = useOpenLinkedThread();
@@ -399,10 +634,23 @@ export function LinkedThreadView(props: {
             label={label}
             via={via}
             working={working}
+            interactive={interactive}
+            sending={control.sending}
+            interrupting={control.interrupting}
+            respondingRequestId={control.respondingRequestId}
+            pendingApproval={pendingApproval}
+            pendingUserInput={pendingUserInput}
+            controlError={control.controlError}
+            onDismissControlError={control.dismissError}
+            onSend={control.send}
+            onInterrupt={control.interrupt}
+            onRespondApproval={(requestId, decision) => control.respond({ requestId, decision })}
+            onRespondUserInput={(requestId, answers) => control.respond({ requestId, answers })}
             action={
               <Button
+                size={interactive ? "compact" : undefined}
                 tone="secondary"
-                label={gt("Connect to interact")}
+                label={interactive ? gt("Connect") : gt("Connect to interact")}
                 loading={connectState.phase === "connecting"}
                 onPress={() => void connect()}
               />

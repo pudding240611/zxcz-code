@@ -3,13 +3,23 @@ import {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
   PEER_LINK_THREAD_HISTORY_ROUTE,
+  PEER_LINK_THREAD_INTERRUPT_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
+  PEER_LINK_THREAD_RESPOND_ROUTE,
+  PEER_LINK_THREAD_SEND_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
   type PeerLinkError,
+  PeerLinkThreadControlError,
   type PeerLinkThreadHistoryInput,
   type PeerLinkThreadInput,
+  type PeerLinkThreadInterruptInput,
+  PeerLinkThreadInterruptResult,
   type PeerLinkThreadItemInput,
   PeerLinkThreadReadError,
+  type PeerLinkThreadRespondInput,
+  PeerLinkThreadRespondResult,
+  type PeerLinkThreadSendInput,
+  PeerLinkThreadSendResult,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -37,8 +47,8 @@ const SILENT_STREAM_TIMEOUT = Duration.seconds(75);
 
 /**
  * Relays a linked environment's thread to a client of this environment, over the link this
- * environment already holds. The stream is the linked environment's own thread subscription,
- * passed on item by item; nothing is held here once the client stops listening.
+ * environment already holds. Reads stream the peer's own subscription; control actions (`send`,
+ * `interrupt`, `respond`) forward bounded by the link's access level and `linkOrigin` fencing.
  */
 export class PeerThreadRelay extends Context.Service<
   PeerThreadRelay,
@@ -55,6 +65,18 @@ export class PeerThreadRelay extends Context.Service<
     readonly item: (
       input: PeerLinkThreadItemInput,
     ) => Effect.Effect<OrchestrationV2GetTurnItemResult, PeerLinkThreadReadError>;
+    /** Sends a follow-up message to a linked environment's thread. */
+    readonly send: (
+      input: PeerLinkThreadSendInput,
+    ) => Effect.Effect<PeerLinkThreadSendResult, PeerLinkThreadControlError>;
+    /** Requests interrupting the active run on a linked environment's thread. */
+    readonly interrupt: (
+      input: PeerLinkThreadInterruptInput,
+    ) => Effect.Effect<PeerLinkThreadInterruptResult, PeerLinkThreadControlError>;
+    /** Responds to a pending approval or user-input request on a linked environment's thread. */
+    readonly respond: (
+      input: PeerLinkThreadRespondInput,
+    ) => Effect.Effect<PeerLinkThreadRespondResult, PeerLinkThreadControlError>;
   }
 >()("t3/peer/PeerThreadRelay") {}
 
@@ -65,7 +87,19 @@ const decodeHistoryPage = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ThreadHistoryPage),
 );
 const decodeItem = Schema.decodeUnknownEffect(Schema.toCodecJson(OrchestrationV2GetTurnItemResult));
-const decodeRefusal = Schema.decodeUnknownOption(Schema.Struct({ error: Schema.String }));
+const decodeSendResult = Schema.decodeUnknownEffect(Schema.toCodecJson(PeerLinkThreadSendResult));
+const decodeInterruptResult = Schema.decodeUnknownEffect(
+  Schema.toCodecJson(PeerLinkThreadInterruptResult),
+);
+const decodeRespondResult = Schema.decodeUnknownEffect(
+  Schema.toCodecJson(PeerLinkThreadRespondResult),
+);
+const decodeRefusal = Schema.decodeUnknownOption(
+  Schema.Struct({
+    error: Schema.String,
+    message: Schema.optionalKey(Schema.String),
+  }),
+);
 
 const unreachable = (label: string, cause?: unknown) =>
   new PeerLinkThreadReadError({
@@ -75,9 +109,30 @@ const unreachable = (label: string, cause?: unknown) =>
     ...(cause === undefined ? {} : { cause }),
   });
 
+const controlUnreachable = (label: string, cause?: unknown) =>
+  new PeerLinkThreadControlError({
+    reason: "unreachable",
+    label,
+    message: `${label} did not answer.`,
+    ...(cause === undefined ? {} : { cause }),
+  });
+
 /** A link that cannot be used, as the client that asked hears it. */
 const fromLinkError = (error: PeerLinkError, label: string) =>
   new PeerLinkThreadReadError({
+    reason:
+      error.reason === "unknown_link" ||
+      error.reason === "expired" ||
+      error.reason === "incompatible"
+        ? error.reason
+        : "unreachable",
+    label,
+    message: error.message,
+    cause: error,
+  });
+
+const controlFromLinkError = (error: PeerLinkError, label: string) =>
+  new PeerLinkThreadControlError({
     reason:
       error.reason === "unknown_link" ||
       error.reason === "expired" ||
@@ -117,6 +172,68 @@ const fromStatus = (status: number, code: string | undefined, label: string) => 
     });
   }
   return unreachable(label, `HTTP ${status}`);
+};
+
+const controlFromStatus = (
+  status: number,
+  refusal: { readonly error: string; readonly message?: string } | undefined,
+  label: string,
+) => {
+  const code = refusal?.error;
+  if (status === 404 && code === "thread_not_found") {
+    return new PeerLinkThreadControlError({
+      reason: "thread_not_found",
+      label,
+      message: `That thread is no longer on ${label}.`,
+    });
+  }
+  if (status === 404) {
+    return new PeerLinkThreadControlError({
+      reason: "incompatible",
+      label,
+      message: `${label} runs a zxcz Code version that does not accept thread control over a link. Update it to interact with its threads from here.`,
+    });
+  }
+  if (status === 403 && code === "read_only_link") {
+    return new PeerLinkThreadControlError({
+      reason: "read_only",
+      label,
+      message: `The link to ${label} is read-only. Re-link with higher access to control its threads from here.`,
+    });
+  }
+  if (status === 403 && code === "link_fenced") {
+    return new PeerLinkThreadControlError({
+      reason: "fenced",
+      label,
+      message: `The link to ${label} is below full access, so it can only control threads started through this link.`,
+    });
+  }
+  if (status === 401 || status === 403) {
+    return new PeerLinkThreadControlError({
+      reason: "rejected",
+      label,
+      message:
+        code === "linked_environments_off"
+          ? `${label} has Linked environments turned off. Turn it on in its Settings → Labs.`
+          : `${label} refused the action. Its link may have been revoked there; link it again.`,
+    });
+  }
+  if (status === 400) {
+    return new PeerLinkThreadControlError({
+      reason: "invalid_request",
+      label,
+      message: refusal?.message ?? `${label} rejected the request.`,
+    });
+  }
+  if (status >= 500) {
+    return new PeerLinkThreadControlError({
+      reason: "failed",
+      label,
+      message: refusal?.message ?? `${label} failed to apply the thread action.`,
+      cause: `HTTP ${status}`,
+    });
+  }
+  return controlUnreachable(label, `HTTP ${status}`);
 };
 
 const make = Effect.gen(function* () {
@@ -213,6 +330,95 @@ const make = Effect.gen(function* () {
     return { label, response, timeout };
   });
 
+  const postControl = <A>(
+    input: PeerLinkThreadInput,
+    route: string,
+    payload: unknown,
+    decode: (body: unknown) => Effect.Effect<A, Schema.SchemaError>,
+  ): Effect.Effect<A, PeerLinkThreadControlError> =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        if (!(yield* links.enabled)) {
+          return yield* new PeerLinkThreadControlError({
+            reason: "disabled",
+            label: null,
+            message: PeerLinks.LINKED_ENVIRONMENTS_OFF,
+          });
+        }
+        const link = yield* links.get(input.environmentId).pipe(
+          Effect.mapError(
+            (error) =>
+              new PeerLinkThreadControlError({
+                reason: "unreachable",
+                label: null,
+                message: "This environment could not read its links.",
+                cause: error,
+              }),
+          ),
+        );
+        if (Option.isNone(link)) {
+          return yield* new PeerLinkThreadControlError({
+            reason: "unknown_link",
+            label: null,
+            message: "This environment is no longer linked to the one this thread is on.",
+          });
+        }
+        const { label, access } = link.value;
+        if (access === "read-only") {
+          return yield* controlFromStatus(403, { error: "read_only_link" }, label);
+        }
+        const resolved = yield* links
+          .resolve(input.environmentId)
+          .pipe(Effect.mapError((error) => controlFromLinkError(error, label)));
+        if (resolved.capabilities.linkThreadControl !== true) {
+          return yield* controlFromStatus(404, undefined, label);
+        }
+        const timeout = PeerLinks.probeTimeout(resolved.url);
+        const response = yield* HttpClient.withScope(httpClient)
+          .execute(
+            HttpClientRequest.post(`${resolved.url}${route}`).pipe(
+              HttpClientRequest.setHeaders({ authorization: `Bearer ${resolved.token}` }),
+              HttpClientRequest.bodyJsonUnsafe(payload),
+            ),
+          )
+          .pipe(
+            Effect.timeout(timeout),
+            Effect.mapError((error) => controlUnreachable(label, error)),
+            Effect.tapError((error) =>
+              links.recordOutcome(input.environmentId, { error: error.message }),
+            ),
+          );
+        if (response.status !== 200) {
+          const refusal = yield* response.json.pipe(
+            Effect.timeout(timeout),
+            Effect.map(decodeRefusal),
+            Effect.orElseSucceed(() => Option.none()),
+          );
+          const failure = controlFromStatus(response.status, Option.getOrUndefined(refusal), label);
+          const linkStillHealthy =
+            failure.reason === "thread_not_found" ||
+            failure.reason === "fenced" ||
+            failure.reason === "read_only" ||
+            failure.reason === "invalid_request";
+          yield* links.recordOutcome(input.environmentId, {
+            error: linkStillHealthy ? null : failure.message,
+          });
+          return yield* failure;
+        }
+        yield* links.recordOutcome(input.environmentId, { error: null });
+        const renewed = Option.flatMap(
+          Option.fromNullishOr(response.headers[McpInvocationContext.LINK_EXPIRES_AT_HEADER]),
+          DateTime.make,
+        );
+        if (Option.isSome(renewed)) yield* links.recordExpiry(input.environmentId, renewed.value);
+        return yield* response.json.pipe(
+          Effect.timeout(timeout),
+          Effect.flatMap(decode),
+          Effect.mapError((error) => controlUnreachable(label, error)),
+        );
+      }),
+    );
+
   const readJson = <A>(
     opened: ReturnType<typeof open>,
     decode: (body: unknown) => Effect.Effect<A, Schema.SchemaError>,
@@ -268,6 +474,47 @@ const make = Effect.gen(function* () {
     ),
     item: Effect.fn("PeerThreadRelay.item")((input) =>
       readJson(open(input, PEER_LINK_THREAD_ITEM_ROUTE, { item: input.itemId }), decodeItem),
+    ),
+    send: Effect.fn("PeerThreadRelay.send")((input) =>
+      postControl(
+        input,
+        PEER_LINK_THREAD_SEND_ROUTE,
+        {
+          threadId: input.threadId,
+          message: input.message,
+          ...(input.mode === undefined ? {} : { mode: input.mode }),
+          ...(input.freshContext === undefined ? {} : { freshContext: input.freshContext }),
+          ...(input.clientRequestId === undefined
+            ? {}
+            : { clientRequestId: input.clientRequestId }),
+        },
+        decodeSendResult,
+      ),
+    ),
+    interrupt: Effect.fn("PeerThreadRelay.interrupt")((input) =>
+      postControl(
+        input,
+        PEER_LINK_THREAD_INTERRUPT_ROUTE,
+        {
+          threadId: input.threadId,
+          ...(input.runId === undefined ? {} : { runId: input.runId }),
+        },
+        decodeInterruptResult,
+      ),
+    ),
+    respond: Effect.fn("PeerThreadRelay.respond")((input) =>
+      postControl(
+        input,
+        PEER_LINK_THREAD_RESPOND_ROUTE,
+        {
+          threadId: input.threadId,
+          requestId: input.requestId,
+          ...(input.decision === undefined ? {} : { decision: input.decision }),
+          ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
+          ...(input.answers === undefined ? {} : { answers: input.answers }),
+        },
+        decodeRespondResult,
+      ),
     ),
   });
 });

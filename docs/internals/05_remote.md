@@ -41,9 +41,11 @@ side lists and revokes it in Sharing & access like any other session, and owns i
   [`TaskFolders`](../../apps/server/src/workspace/TaskFolders.ts) at every run.
 - **Namespace idempotency keys.** All callers on the linking side share one session on the receiving
   side, so idempotency keys must be hashed with the caller's namespace before forwarding.
-- **Clients read linked threads as standard thread streams.**
+- **Clients read and control linked threads over standard thread streams.**
   [`PeerThreadRelay`](../../apps/server/src/peer/PeerThreadRelay.ts) proxies the same stream format
-  read-only so there is no second transcript schema to maintain.
+  so there is no second transcript schema to maintain, and forwards `send`, `interrupt`, and
+  pending runtime-request responses bounded by the link's access level (`read-only` refused) and
+  `linkOrigin` fencing.
 
 ## Hosted web is a client
 

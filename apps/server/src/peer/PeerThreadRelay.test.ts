@@ -4,10 +4,14 @@ import {
   EventId,
   type OrchestrationV2StoredEvent,
   OrchestrationV2ThreadStreamItem,
+  type PeerLinkThreadControlError,
   type PeerLinkThreadReadError,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
+  PEER_LINK_THREAD_SEND_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
+  RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -40,8 +44,12 @@ import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./Peer
 import * as PeerThreadRelay from "./PeerThreadRelay.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
-const box = descriptorOf("environment-box", "Box", { linkThreadStream: true });
+const box = descriptorOf("environment-box", "Box", {
+  linkThreadStream: true,
+  linkThreadControl: true,
+});
 const boxThread = ThreadId.make("thread:box");
+const boxLinkedThread = ThreadId.make("thread:box-linked");
 const boxItem = TurnItemId.make("item:box");
 const input = { environmentId: box.environmentId, threadId: boxThread };
 
@@ -67,8 +75,32 @@ const archived = (sequence: number): OrchestrationV2StoredEvent => ({
 const serveBox = Effect.gen(function* () {
   const live = yield* Queue.unbounded<OrchestrationV2StoredEvent, Cause.Done>();
   const closed = yield* Deferred.make<void>();
+  const linkedOriginSession = yield* Ref.make<string | null>(null);
+  const sentMessages = yield* Ref.make<ReadonlyArray<{ threadId: ThreadId; text: string }>>([]);
+  const interruptedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
+  const dispatchedCommands = yield* Ref.make<ReadonlyArray<unknown>>([]);
   const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
-    getThreadShell: (threadId) => Effect.succeed(threadId === boxThread ? boxShell : null),
+    getThreadShell: (threadId) =>
+      Effect.gen(function* () {
+        if (threadId === boxThread) return boxShell;
+        if (threadId === boxLinkedThread) {
+          const originSessionId = yield* Ref.get(linkedOriginSession);
+          return {
+            ...liveThreadShell(boxLinkedThread, { activeRunId: null }),
+            title: "Started via link",
+            ...(originSessionId === null
+              ? {}
+              : {
+                  linkOrigin: {
+                    sessionId: originSessionId,
+                    label: "Laptop",
+                    access: "approval-required" as const,
+                  },
+                }),
+          };
+        }
+        return null;
+      }),
     ensureLegacyTranscript: () => Effect.void,
     getThreadSnapshotWindow: () =>
       Effect.succeed({ snapshotSequence: 7, projection: boxProjection } as never),
@@ -77,13 +109,47 @@ const serveBox = Effect.gen(function* () {
     getThreadHistoryPage: (_threadId, cursor) =>
       Effect.succeed({ snapshotSequence: 7, items: [], hasMoreHistory: false, nextCursor: cursor }),
     getTurnItem: () => Effect.succeed({ item: null }),
+    sendToThread: (sendInput) =>
+      Ref.update(sentMessages, (prev) => [
+        ...prev,
+        { threadId: sendInput.threadId, text: sendInput.text },
+      ]).pipe(
+        Effect.as({
+          dispatch: { sequence: 11 },
+          projection: boxProjection,
+          message: { id: sendInput.messageId },
+          run: { id: RunId.make("run:relayed-1") },
+          turnItem: null,
+          delivery: "started" as const,
+        } as never),
+      ),
+    interruptThread: (interruptInput) =>
+      Ref.update(interruptedThreads, (prev) => [...prev, interruptInput.threadId]).pipe(
+        Effect.as({
+          type: "interrupt_requested" as const,
+          run: { id: RunId.make("run:relayed-1") },
+          dispatch: { sequence: 12 },
+        } as never),
+      ),
+    dispatch: (command) =>
+      Ref.update(dispatchedCommands, (prev) => [...prev, command]).pipe(
+        Effect.as({ sequence: 13 } as never),
+      ),
   });
   const peer = yield* servePeer(box, Layer.empty, LinkThreadHttp.layer).pipe(
     Effect.provide(
       Layer.merge(threads, Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({})),
     ),
   );
-  return { ...peer, live, closed };
+  return {
+    ...peer,
+    live,
+    closed,
+    linkedOriginSession,
+    sentMessages,
+    interruptedThreads,
+    dispatchedCommands,
+  };
 });
 
 /** A, holding the link and relaying B's threads to its own clients. */
@@ -327,4 +393,120 @@ it.effect("gives up on an answer whose body never arrives", () =>
       expect(yield* Fiber.join(page)).toMatchObject({ reason: "rejected", label: "Box" });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("relays send, interrupt, and pending request responses over a full-access link", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox;
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+
+      const sent = yield* a.relay.send({
+        ...input,
+        message: "Run the unit tests",
+        clientRequestId: "req-1",
+      });
+      expect(sent.delivery).toBe("started");
+      expect(sent.runId).toBe(RunId.make("run:relayed-1"));
+      expect(yield* Ref.get(b.sentMessages)).toEqual([
+        { threadId: boxThread, text: "Run the unit tests" },
+      ]);
+
+      const interrupted = yield* a.relay.interrupt(input);
+      expect(interrupted).toEqual({ status: "interrupt_requested" });
+      expect(yield* Ref.get(b.interruptedThreads)).toEqual([boxThread]);
+
+      const responded = yield* a.relay.respond({
+        ...input,
+        requestId: RuntimeRequestId.make("approval:1"),
+        decision: "accept",
+      });
+      expect(responded).toEqual({ sequence: 13 });
+      expect(yield* Ref.get(b.dispatchedCommands)).toMatchObject([
+        {
+          type: "runtime-request.respond",
+          threadId: boxThread,
+          requestId: RuntimeRequestId.make("approval:1"),
+          decision: "accept",
+        },
+      ]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "refuses thread control on read-only links and fences non-full-access links by linkOrigin",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptop;
+        const controlReason = <A>(effect: Effect.Effect<A, PeerLinkThreadControlError>) =>
+          effect.pipe(
+            Effect.flip,
+            Effect.map(({ reason, label }) => ({ reason, label })),
+          );
+
+        // Read-only link is refused both on hub and directly at the peer HTTP route.
+        yield* linkTo(a.links, b, "read-only");
+        expect(yield* controlReason(a.relay.send({ ...input, message: "Blocked" }))).toEqual({
+          reason: "read_only",
+          label: "Box",
+        });
+        const readOnlyBearer = `Bearer ${(yield* a.links.resolve(box.environmentId)).token}`;
+        const http = yield* HttpClient.HttpClient;
+        const directStatus = yield* http
+          .execute(
+            HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_SEND_ROUTE}`).pipe(
+              HttpClientRequest.setHeaders({ authorization: readOnlyBearer }),
+              HttpClientRequest.bodyJsonUnsafe({ threadId: boxThread, message: "Direct attempt" }),
+            ),
+          )
+          .pipe(Effect.map((response) => response.status));
+        expect(directStatus).toBe(403);
+        yield* a.links.unlink(box.environmentId);
+
+        // Approval-required (non-full-access) link is fenced: refuses local user threads, allows its own.
+        yield* linkTo(a.links, b, "approval-required");
+        const supervisedSession = (yield* b.linkedSessions).at(-1)!.sessionId;
+        yield* Ref.set(b.linkedOriginSession, supervisedSession);
+
+        expect(yield* controlReason(a.relay.send({ ...input, message: "User thread" }))).toEqual({
+          reason: "fenced",
+          label: "Box",
+        });
+        expect(yield* controlReason(a.relay.interrupt(input))).toEqual({
+          reason: "fenced",
+          label: "Box",
+        });
+
+        const allowed = yield* a.relay.send({
+          environmentId: box.environmentId,
+          threadId: boxLinkedThread,
+          message: "Continue linked task",
+        });
+        expect(allowed.delivery).toBe("started");
+        expect(yield* Ref.get(b.sentMessages)).toEqual([
+          { threadId: boxLinkedThread, text: "Continue linked task" },
+        ]);
+
+        // Older peer without linkThreadControl fails fast without sending a request.
+        yield* Ref.set(b.bearers, []);
+        yield* Ref.set(
+          b.descriptor,
+          descriptorOf("environment-box", "Box", { linkThreadStream: true }),
+        );
+        expect(
+          yield* controlReason(
+            a.relay.send({
+              environmentId: box.environmentId,
+              threadId: boxLinkedThread,
+              message: "Older peer",
+            }),
+          ),
+        ).toEqual({ reason: "incompatible", label: "Box" });
+        expect(yield* Ref.get(b.bearers)).toEqual([]);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

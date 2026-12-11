@@ -28,6 +28,7 @@ vi.mock("react-native", () => {
     Pressable: Container,
     ScrollView: Container,
     Text: Container,
+    TextInput: () => null,
     View: Container,
   };
 });
@@ -47,6 +48,17 @@ vi.mock("../../native/SelectableMarkdownText", () => ({ SelectableMarkdownText: 
 vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
 vi.mock("../../state/linkedThread", () => ({
   useConnectLinkedEnvironment: () => ({ state: { phase: "idle" } }),
+  useLinkedThreadControl: () => ({
+    canControl: false,
+    sending: false,
+    interrupting: false,
+    respondingRequestId: null,
+    controlError: null,
+    dismissError: () => {},
+    send: async () => false,
+    interrupt: async () => false,
+    respond: async () => false,
+  }),
   useLinkedThreadView: vi.fn(),
 }));
 vi.mock("../../state/peerLinks", () => ({ peerLinkEnvironment: {} }));

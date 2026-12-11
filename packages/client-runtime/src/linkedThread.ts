@@ -211,6 +211,127 @@ export function linkedThreadFailure(
   }
 }
 
+export interface LinkedThreadControlFailure {
+  readonly title: string;
+  readonly detail: string;
+  /** True when the link itself forbids control on this thread until the user changes access or updates. */
+  readonly blocksControl: boolean;
+}
+
+/**
+ * A failed send, stop, or approval/question response on a linked thread, in the user's words.
+ */
+export function linkedThreadControlFailure(
+  error: unknown,
+  names: { readonly via: string; readonly label: string },
+  resolve: MFunctionType = mFallback,
+): LinkedThreadControlFailure {
+  const via = names.via;
+  const serverMessage = hasStringField(error, "message") ? error.message : "";
+  if (!hasStringField(error, "_tag") || error._tag !== "PeerLinkThreadControlError") {
+    return {
+      title: resolve(msg("Could not control this thread through {via}", { via })),
+      detail:
+        serverMessage ||
+        resolve(msg("{via} may need an update before it can control linked threads.", { via })),
+      blocksControl: false,
+    };
+  }
+  const label = hasStringField(error, "label") ? error.label : names.label;
+  const reason = hasStringField(error, "reason") ? error.reason : "";
+  switch (reason) {
+    case "read_only":
+      return {
+        title: resolve(msg("Link to {label} is read-only", { label })),
+        detail: resolve(
+          msg(
+            "Re-link {label} in {via}'s Settings → Connections with higher access to send messages from here.",
+            { label, via },
+          ),
+        ),
+        blocksControl: true,
+      };
+    case "fenced":
+      return {
+        title: resolve(msg("Link to {label} cannot modify this thread", { label })),
+        detail: resolve(
+          msg(
+            "Links below full access can only control threads started through that link. Pair with full access or connect directly.",
+          ),
+        ),
+        blocksControl: true,
+      };
+    case "incompatible":
+      return {
+        title: resolve(msg("{label} needs an update", { label })),
+        detail:
+          serverMessage ||
+          resolve(
+            msg("{label} needs a newer zxcz Code version to accept thread control over a link.", {
+              label,
+            }),
+          ),
+        blocksControl: true,
+      };
+    case "disabled":
+      return {
+        title: resolve(msg("Linked environments is off on {via}", { via })),
+        detail: resolve(
+          msg("Turn it on in {via}'s Settings → Labs to control linked threads.", { via }),
+        ),
+        blocksControl: true,
+      };
+    case "unknown_link":
+      return {
+        title: resolve(msg("{via} is no longer linked to {label}", { via, label })),
+        detail: resolve(
+          msg("Link it again in {via}'s Settings → Connections to interact with its threads.", {
+            via,
+          }),
+        ),
+        blocksControl: true,
+      };
+    case "expired":
+      return {
+        title: resolve(msg("The link from {via} to {label} expired", { via, label })),
+        detail: resolve(
+          msg("Link it again in {via}'s Settings → Connections with a new pairing code.", { via }),
+        ),
+        blocksControl: true,
+      };
+    case "thread_not_found":
+      return {
+        title: resolve(msg("This thread is no longer on {label}", { label })),
+        detail: resolve(msg("It may have been deleted there.")),
+        blocksControl: true,
+      };
+    case "rejected":
+      return {
+        title: resolve(msg("{label} refused the action", { label })),
+        detail: serverMessage,
+        blocksControl: false,
+      };
+    case "invalid_request":
+      return {
+        title: resolve(msg("{label} could not apply that action", { label })),
+        detail: serverMessage,
+        blocksControl: false,
+      };
+    case "unreachable":
+      return {
+        title: resolve(msg("{label} is not answering {via}", { label, via })),
+        detail: serverMessage,
+        blocksControl: false,
+      };
+    default:
+      return {
+        title: resolve(msg("Action failed on {label}", { label })),
+        detail: serverMessage,
+        blocksControl: false,
+      };
+  }
+}
+
 const WORKING_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 
 /** Whether the thread has work under way, for the note that stands where its composer would. */

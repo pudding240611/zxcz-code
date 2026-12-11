@@ -1,7 +1,16 @@
 import * as Schema from "effect/Schema";
 
 import { AuthEnvironmentScope, AuthMcpClientAccess } from "./auth.ts";
-import { EnvironmentId, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  MessageId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+} from "./baseSchemas.ts";
+import { ProviderApprovalDecision, ProviderUserInputAnswers } from "./providerPolicy.ts";
 
 /**
  * A link from this environment to another one (the peer). This environment
@@ -112,6 +121,9 @@ const PEER_LINK_THREAD_ROUTE_PREFIX = "/api/links/thread";
 export const PEER_LINK_THREAD_STREAM_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/stream`;
 export const PEER_LINK_THREAD_HISTORY_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/history`;
 export const PEER_LINK_THREAD_ITEM_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/item`;
+export const PEER_LINK_THREAD_SEND_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/send`;
+export const PEER_LINK_THREAD_INTERRUPT_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/interrupt`;
+export const PEER_LINK_THREAD_RESPOND_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/respond`;
 
 /** A thread on a linked environment, as a client of this environment names it. */
 export const PeerLinkThreadInput = Schema.Struct({
@@ -156,6 +168,99 @@ export class PeerLinkThreadReadError extends Schema.TaggedError<PeerLinkThreadRe
     label: Schema.NullOr(Schema.String),
     message: Schema.String,
     /** The failure underneath, when the read got as far as the link or the linked environment. */
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {}
+
+export const PeerLinkThreadSendMode = Schema.Literals(["auto", "queue", "steer", "restart"]);
+export type PeerLinkThreadSendMode = typeof PeerLinkThreadSendMode.Type;
+
+export const PeerLinkThreadSendBody = Schema.Struct({
+  threadId: ThreadId,
+  message: TrimmedNonEmptyString,
+  mode: Schema.optionalKey(PeerLinkThreadSendMode),
+  freshContext: Schema.optionalKey(Schema.Boolean),
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type PeerLinkThreadSendBody = typeof PeerLinkThreadSendBody.Type;
+
+export const PeerLinkThreadSendInput = Schema.Struct({
+  ...PeerLinkThreadInput.fields,
+  message: TrimmedNonEmptyString,
+  mode: Schema.optionalKey(PeerLinkThreadSendMode),
+  freshContext: Schema.optionalKey(Schema.Boolean),
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type PeerLinkThreadSendInput = typeof PeerLinkThreadSendInput.Type;
+
+export const PeerLinkThreadSendResult = Schema.Struct({
+  runId: RunId,
+  messageId: MessageId,
+  delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
+});
+export type PeerLinkThreadSendResult = typeof PeerLinkThreadSendResult.Type;
+
+export const PeerLinkThreadInterruptBody = Schema.Struct({
+  threadId: ThreadId,
+  runId: Schema.optionalKey(RunId),
+});
+export type PeerLinkThreadInterruptBody = typeof PeerLinkThreadInterruptBody.Type;
+
+export const PeerLinkThreadInterruptInput = Schema.Struct({
+  ...PeerLinkThreadInput.fields,
+  runId: Schema.optionalKey(RunId),
+});
+export type PeerLinkThreadInterruptInput = typeof PeerLinkThreadInterruptInput.Type;
+
+export const PeerLinkThreadInterruptResult = Schema.Struct({
+  status: Schema.Literals(["interrupt_requested", "no_active_run", "already_terminal"]),
+});
+export type PeerLinkThreadInterruptResult = typeof PeerLinkThreadInterruptResult.Type;
+
+export const PeerLinkThreadRespondBody = Schema.Struct({
+  threadId: ThreadId,
+  requestId: RuntimeRequestId,
+  decision: Schema.optionalKey(ProviderApprovalDecision),
+  feedback: Schema.optionalKey(Schema.String),
+  answers: Schema.optionalKey(ProviderUserInputAnswers),
+});
+export type PeerLinkThreadRespondBody = typeof PeerLinkThreadRespondBody.Type;
+
+export const PeerLinkThreadRespondInput = Schema.Struct({
+  ...PeerLinkThreadInput.fields,
+  requestId: RuntimeRequestId,
+  decision: Schema.optionalKey(ProviderApprovalDecision),
+  feedback: Schema.optionalKey(Schema.String),
+  answers: Schema.optionalKey(ProviderUserInputAnswers),
+});
+export type PeerLinkThreadRespondInput = typeof PeerLinkThreadRespondInput.Type;
+
+export const PeerLinkThreadRespondResult = Schema.Struct({
+  sequence: Schema.Number,
+});
+export type PeerLinkThreadRespondResult = typeof PeerLinkThreadRespondResult.Type;
+
+/** Why a control action on a linked environment's thread was refused or failed. */
+export class PeerLinkThreadControlError extends Schema.TaggedError<PeerLinkThreadControlError>()(
+  "PeerLinkThreadControlError",
+  {
+    reason: Schema.Literals([
+      "disabled",
+      "unknown_link",
+      "expired",
+      /** The link is read-only, so it cannot mutate threads on the peer. */
+      "read_only",
+      /** The link is below full access and may only control threads started by the same link. */
+      "fenced",
+      "rejected",
+      "unreachable",
+      "thread_not_found",
+      "incompatible",
+      "invalid_request",
+      "failed",
+    ]),
+    label: Schema.NullOr(Schema.String),
+    message: Schema.String,
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {}
