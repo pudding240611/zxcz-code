@@ -2169,6 +2169,203 @@ it.effect("refuses a limited caller's answer to a turn started above its limit",
   }),
 );
 
+it.effect(
+  "preserves projectCommandsRestricted across active-turn restarts, declined steers, and unread steers",
+  () =>
+    Effect.gen(function* () {
+      const supervised = {
+        runtimeMode: "approval-required" as const,
+        interactionMode: "default" as const,
+      };
+      // 1. Active-turn restart under a restricted DispatchModeLimit stamps projectCommandsRestricted.
+      {
+        const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+          "restricted-restart",
+          true,
+          true,
+          Effect.void,
+          true,
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = yield* startFirstTurn;
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("restricted-restart-lower"),
+            threadId,
+            runtimeMode: "approval-required",
+          });
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          assert.isUndefined(
+            before.runs.find((run) => run.id === started[0]!.runId)?.projectCommandsRestricted,
+          );
+          yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("restricted-restart-cmd"),
+              threadId,
+              messageId: MessageId.make("message:restricted-restart"),
+              text: "restart restricted",
+              attachments: [],
+              dispatchMode: { type: "restart_active", targetRunId: started[0]!.runId },
+              createdBy: "user",
+              creationSource: "web",
+            })
+            .pipe(Effect.provideService(DispatchModeLimit, supervised));
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.isTrue(
+            after.runs.find((run) => run.id === started[0]!.runId)?.projectCommandsRestricted,
+          );
+        }).pipe(Effect.provide(layer));
+      }
+
+      // 2. Declined steer under a restricted DispatchModeLimit preserves projectCommandsRestricted on its follow-up run.
+      {
+        const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+          "restricted-declined-steer",
+          false,
+          true,
+          Effect.void,
+          true,
+          undefined,
+          (turn) =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                driver,
+                providerThreadId: turn.providerThread.id,
+                providerTurnId: turn.providerTurnId,
+              }),
+            ),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = yield* startFirstTurn;
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("restricted-declined-lower"),
+            threadId,
+            runtimeMode: "approval-required",
+          });
+          const attempt = (yield* orchestrator.getThreadProjection(threadId)).attempts[0]!;
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              {
+                id: EventId.make("restricted-declined-started-supervised"),
+                type: "run-attempt.updated",
+                threadId,
+                occurredAt: yield* DateTime.now,
+                payload: { ...attempt, startedModes: supervised },
+              },
+            ],
+          });
+          const messageId = MessageId.make("message:restricted-declined");
+          yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("restricted-declined-cmd"),
+              threadId,
+              messageId,
+              text: "declined restricted steer",
+              attachments: [],
+              dispatchMode: { type: "steer_active", targetRunId: started[0]!.runId },
+              createdBy: "user",
+              creationSource: "web",
+            })
+            .pipe(Effect.provideService(DispatchModeLimit, supervised));
+          yield* worker.drain();
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const followUp = projection.runs.find((run) => run.userMessageId === messageId);
+          assert.isDefined(followUp);
+          assert.isTrue(followUp?.projectCommandsRestricted);
+        }).pipe(Effect.provide(layer));
+      }
+
+      // 3. Unread steer under a restricted DispatchModeLimit preserves projectCommandsRestricted when requeued on turn completion.
+      {
+        const { events, started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+          "restricted-unread-steer",
+          false,
+          true,
+          Effect.void,
+          true,
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = yield* startFirstTurn;
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("restricted-unread-lower"),
+            threadId,
+            runtimeMode: "approval-required",
+          });
+          const attempt = (yield* orchestrator.getThreadProjection(threadId)).attempts[0]!;
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              {
+                id: EventId.make("restricted-unread-started-supervised"),
+                type: "run-attempt.updated",
+                threadId,
+                occurredAt: yield* DateTime.now,
+                payload: { ...attempt, startedModes: supervised },
+              },
+            ],
+          });
+          const messageId = MessageId.make("message:restricted-unread");
+          yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("restricted-unread-cmd"),
+              threadId,
+              messageId,
+              text: "unread restricted steer",
+              attachments: [],
+              dispatchMode: { type: "steer_active", targetRunId: started[0]!.runId },
+              createdBy: "user",
+              creationSource: "web",
+            })
+            .pipe(Effect.provideService(DispatchModeLimit, supervised));
+          const settled = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.payload.id === started[0]!.runId &&
+                event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+          yield* Queue.offer(events, {
+            type: "provider_turn.updated",
+            driver,
+            providerTurn: { ...turn, status: "completed", completedAt: yield* DateTime.now },
+          });
+          yield* Queue.offer(events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: turn.providerThreadId,
+            providerTurnId: turn.id,
+            runOrdinal: started[0]!.runOrdinal,
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+          yield* Fiber.join(settled);
+          yield* worker.drain();
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const requeued = projection.runs.find(
+            (run) => run.userMessageId === messageId && run.id !== started[0]!.runId,
+          );
+          assert.isDefined(requeued);
+          assert.isTrue(requeued?.projectCommandsRestricted);
+        }).pipe(Effect.provide(layer));
+      }
+    }),
+);
+
 // regression: #39404 a later agent message steers ahead of one queued behind /compact
 it.effect("delivers agent messages queued behind /compact before a later one steers", () =>
   Effect.gen(function* () {

@@ -40,6 +40,7 @@ import {
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { dedupeRemoteBranchesWithLocalMatches } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
@@ -1421,19 +1422,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...trace2Monitor.env,
         };
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
-        const limits = yield* hookLimits(input);
-        // Git reads these from the environment since 2.31, well before it had configured hooks.
-        const env = { ...serverEnv };
-        for (const name of limits?.off ?? []) {
-          Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
-        }
-        // On the command line, which every Git reads and which wins over all other configuration.
-        const spawnArgs =
-          limits === undefined
-            ? commandInput.args
-            : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
-        const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
-        const resolved = yield* resolveSpawnCommand("git", [], { env: spawnEnv });
+        const resolved = yield* resolveSpawnCommand("git", [], { env: serverEnv });
         const spawnError = (cause: unknown) =>
           new GitCommandError({
             ...gitCommandContext(commandInput),
@@ -1442,23 +1431,41 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
         const executable = resolved.shell ? "git" : resolved.command;
-        const child = yield* commandSpawner
-          .spawn(
-            ChildProcess.make(executable, spawnArgs, {
-              cwd: commandInput.cwd,
-              env: spawnEnv,
-              // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
-              forceKillAfter: "1 second",
-              ...(runsGitWithoutConsole(hostPlatform, executable, commandInput.args)
-                ? { detached: true, windowsHide: true }
-                : {}),
-            }),
-          )
-          .pipe(
-            Effect.mapError(spawnError),
-            // Synchronous spawn throws (such as E2BIG) arrive as defects.
-            Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
-          );
+        const spawnWithLimits = (limits: Effect.Success<ReturnType<typeof hookLimits>>) => {
+          // Git reads these from the environment since 2.31, well before it had configured hooks.
+          const env = { ...serverEnv };
+          for (const name of limits?.off ?? []) {
+            Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
+          }
+          // On the command line, which every Git reads and which wins over all other configuration.
+          const spawnArgs =
+            limits === undefined
+              ? commandInput.args
+              : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
+          const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
+          return commandSpawner
+            .spawn(
+              ChildProcess.make(executable, spawnArgs, {
+                cwd: commandInput.cwd,
+                env: spawnEnv,
+                // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
+                forceKillAfter: "1 second",
+                ...(runsGitWithoutConsole(hostPlatform, executable, commandInput.args)
+                  ? { detached: true, windowsHide: true }
+                  : {}),
+              }),
+            )
+            .pipe(
+              Effect.mapError(spawnError),
+              // Synchronous spawn throws (such as E2BIG) arrive as defects.
+              Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
+            );
+        };
+        const hookPolicy = yield* GitVcsDriver.RepositoryHooks;
+        const child =
+          hookPolicy._tag === "dynamic"
+            ? yield* SpawnWorker.withFreshLaunch(hostPlatform, hookLimits(input), spawnWithLimits)
+            : yield* hookLimits(input).pipe(Effect.flatMap(spawnWithLimits));
 
         const [stdout, stderr, exitCode] = yield* Effect.all(
           [

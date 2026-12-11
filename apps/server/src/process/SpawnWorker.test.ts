@@ -231,4 +231,17 @@ describe("SpawnWorker", () => {
       }
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
+
+  it.live("evaluates withFreshLaunch cleanly when launching processes", () =>
+    Effect.gen(function* () {
+      let evaluations = 0;
+      const result = yield* SpawnWorker.withFreshLaunch(
+        "win32",
+        Effect.sync(() => ++evaluations),
+        (value) => Effect.succeed(value * 10),
+      );
+      expect(evaluations).toBe(1);
+      expect(result).toBe(10);
+    }),
+  );
 });

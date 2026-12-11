@@ -20,6 +20,8 @@ import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -1564,6 +1566,53 @@ it.live("re-evaluates repository hook policy per repository when permission drop
 
       assert.isTrue(yield* fileSystem.exists(projectMarker));
       assert.isFalse(yield* fileSystem.exists(libMarker));
+    }),
+  ),
+);
+
+it.live("evaluates dynamic repository hook policy after async executable resolution", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const project = yield* repository("p");
+      const hooks = path.join(tmp, "hooks-after-resolve");
+      const marker = path.join(tmp, "hook-ran-after-resolve");
+      yield* fileSystem.makeDirectory(hooks);
+      yield* fileSystem.writeFileString(
+        path.join(hooks, "post-checkout"),
+        `#!/bin/sh\ntouch "${marker}"\n`,
+        { mode: 0o755 },
+      );
+      yield* run(project, "config", "core.hooksPath", hooks);
+      state.workspaceRoot = project;
+
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const worktreePath = path.join(tmp, "wt-after-resolve");
+      let permission: TaskFolders.ProjectCommands = "permitted";
+      yield* driver
+        .createWorktree({
+          cwd: project,
+          refName: "main",
+          newRefName: "feature/hook-after-resolve",
+          baseRefName: "main",
+          path: worktreePath,
+        })
+        .pipe(
+          Effect.provideService(GitVcsDriver.RepositoryHooks, {
+            _tag: "dynamic",
+            evaluate: Effect.sync(() =>
+              permission === "permitted" ? ({ _tag: "all" } as const) : ({ _tag: "none" } as const),
+            ),
+          }),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(SpawnExecutableResolution, async () => {
+            // Simulate a permission downgrade while macOS/Windows executable lookup awaits.
+            permission = "agent-below-full-access";
+            return "/usr/bin/git";
+          }),
+        );
+
+      assert.isFalse(yield* fileSystem.exists(marker));
     }),
   ),
 );

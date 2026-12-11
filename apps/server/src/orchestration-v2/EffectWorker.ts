@@ -21,6 +21,7 @@ import {
   orchestrationEffectQueueWait,
 } from "../observability/Metrics.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
+import { ProjectCommandsRestrictedDispatch } from "./DispatchModeLimit.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
@@ -464,6 +465,9 @@ export const layerExecutor: Layer.Layer<
                           : { linkedSender: message.linkedSender }),
                       })
                       .pipe(
+                        effect.request.projectCommandsRestricted === true
+                          ? Effect.provideService(ProjectCommandsRestrictedDispatch, true)
+                          : (followUp) => followUp,
                         // A disabled instance cannot retry this completed turn; its result stands.
                         Effect.catchTags({
                           ThreadManagementProviderInstanceDisabledError: (disabledError) =>

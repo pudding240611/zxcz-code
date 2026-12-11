@@ -837,23 +837,37 @@ export function openCodeChildPermissionRules(
       pushUniqueDeny(childRule);
     }
   } else {
-    // Only strip inherited parent rules evidenced by the stored prior policy or the child's stored prefix.
+    // Only strip inherited parent rules evidenced by the stored prior policy or a legacy seed-deny
+    // block (which `origin/main` could also persist after Full-access rules across restarts).
     // Never subtract the *new* parent policy's seed denies against an unmarked Full-access child.
     let remainder: PermissionRuleset = childRules;
     const priorInheritedPrefix = previousParentRules.filter(
       (rule) => rule.permission === "external_directory" || rule.action === "deny",
     );
-    if (startsWithPermissionRules(childRules, previousParentRules)) {
-      remainder = childRules.slice(previousParentRules.length);
-    } else if (startsWithPermissionRules(childRules, priorInheritedPrefix)) {
-      remainder = childRules.slice(priorInheritedPrefix.length);
-    } else if (startsWithPermissionRules(childRules, OPENCODE_SEED_DENIES)) {
-      remainder = childRules.slice(OPENCODE_SEED_DENIES.length);
-      if (startsWithPermissionRules(remainder, OPENCODE_ENV_DENIES)) {
-        remainder = remainder.slice(OPENCODE_ENV_DENIES.length);
+    if (startsWithPermissionRules(remainder, previousParentRules)) {
+      remainder = remainder.slice(previousParentRules.length);
+    } else if (startsWithPermissionRules(remainder, priorInheritedPrefix)) {
+      remainder = remainder.slice(priorInheritedPrefix.length);
+    }
+    while (true) {
+      const seedIndex = remainder.findIndex((_, index) =>
+        startsWithPermissionRules(remainder, OPENCODE_SEED_DENIES, index),
+      );
+      if (seedIndex === -1) break;
+      remainder = [
+        ...remainder.slice(0, seedIndex),
+        ...remainder.slice(seedIndex + OPENCODE_SEED_DENIES.length),
+      ];
+      if (startsWithPermissionRules(remainder, OPENCODE_ENV_DENIES, seedIndex)) {
+        remainder = [
+          ...remainder.slice(0, seedIndex),
+          ...remainder.slice(seedIndex + OPENCODE_ENV_DENIES.length),
+        ];
       } else {
-        const envTripleIndex = remainder.findIndex((_, index) =>
-          startsWithPermissionRules(remainder, OPENCODE_LEGACY_ENV_TRIPLE, index),
+        const envTripleIndex = remainder.findIndex(
+          (_, index) =>
+            index >= seedIndex &&
+            startsWithPermissionRules(remainder, OPENCODE_LEGACY_ENV_TRIPLE, index),
         );
         if (envTripleIndex !== -1) {
           remainder = [

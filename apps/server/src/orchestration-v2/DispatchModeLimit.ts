@@ -28,6 +28,16 @@ export const DispatchModeLimit = Context.Reference<DispatchModeLimitValue | unde
   { defaultValue: () => undefined },
 );
 
+/** Preserves a steer's narrowed request ceiling across server-side follow-up dispatches. */
+export const ProjectCommandsRestrictedDispatch = Context.Reference<boolean>(
+  "t3/orchestration-v2/ProjectCommandsRestrictedDispatch",
+  { defaultValue: () => false },
+);
+
+export const isDispatchModeLimitRestricted = (limit: DispatchModes | undefined): boolean =>
+  limit !== undefined &&
+  (limit.runtimeMode !== "full-access" || limit.interactionMode !== "default");
+
 const interactionModeRank: Record<ProviderInteractionMode, number> = { plan: 0, default: 1 };
 
 export const exceededDispatchModeLimit = (

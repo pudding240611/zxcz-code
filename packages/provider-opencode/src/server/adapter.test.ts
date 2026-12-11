@@ -5535,6 +5535,7 @@ describe("OpenCodeAdapterV2", () => {
     // Legacy unmarked child created under Full access with a single child-owned bash deny keeps it
     // when the parent switches to Supervised (even though Supervised seeds bash:deny) and back.
     const fullAccessRules = openCodePermissionRules(fullAccess);
+    const supervisedRules = openCodePermissionRules(supervised);
     for (const stored of [
       [...fullAccessRules, bashDeny, taskDeny],
       [bashDeny, taskDeny],
@@ -5548,6 +5549,28 @@ describe("OpenCodeAdapterV2", () => {
         assert.equal(permissionAction(backToFull, "bash"), "deny");
         assert.equal(permissionAction(backToFull, "edit"), "allow");
       }
+    }
+
+    // Legacy unmarked child resumed by `origin/main` in Full access after an earlier Supervised turn:
+    // Full-access rules precede the old Supervised block, followed by the child's own denies.
+    for (const prior of [[], fullAccessRules]) {
+      const migratedToFull = openCodeChildPermissionRules(
+        fullAccess,
+        [...fullAccessRules, ...supervisedRules, taskDeny],
+        prior,
+      );
+      assert.equal(permissionAction(migratedToFull, "bash"), "allow");
+      assert.equal(permissionAction(migratedToFull, "edit"), "allow");
+      assert.equal(permissionAction(migratedToFull, "task"), "deny");
+
+      const migratedKeepingOwnBashDeny = openCodeChildPermissionRules(
+        fullAccess,
+        [...fullAccessRules, ...supervisedRules, bashDeny, taskDeny],
+        prior,
+      );
+      assert.equal(permissionAction(migratedKeepingOwnBashDeny, "bash"), "deny");
+      assert.equal(permissionAction(migratedKeepingOwnBashDeny, "edit"), "allow");
+      assert.equal(permissionAction(migratedKeepingOwnBashDeny, "task"), "deny");
     }
   });
 
