@@ -1209,5 +1209,56 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),
     );
+
+    it.effect(
+      "refuses approving a revoked connect request and consumes proof on renewable pairing exchange",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const key = makeDpopKey();
+          yield* serverAuth.issueConnectCredential({
+            proofKeyThumbprint: key.thumbprint,
+            requireApproval: true,
+          });
+          const activeLinks = yield* serverAuth.listPairingLinks();
+          const connectLink = activeLinks.find((link) => link.connectDeviceRequest !== undefined);
+          expect(connectLink).toBeDefined();
+          expect(yield* serverAuth.revokePairingLink(connectLink!.id)).toBe(true);
+          expect(yield* serverAuth.approveConnectDevice(connectLink!.id)).toBe(false);
+          expect(yield* serverAuth.listConnectDevices()).toEqual([]);
+
+          // Renewable pairing-link exchange invokes consumeProof so a replayed proof is rejected.
+          const firstPairing = yield* serverAuth.issuePairingCredential();
+          const secondPairing = yield* serverAuth.issuePairingCredential();
+          let consumed = 0;
+          const consumeProof = Effect.suspend(() =>
+            consumed++ === 0
+              ? Effect.void
+              : Effect.fail(
+                  new EnvironmentAuth.ServerAuthInvalidCredentialError({
+                    dpopFailureReason: "replay",
+                  }),
+                ),
+          );
+          yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            firstPairing.credential,
+            undefined,
+            requestMetadata,
+            { proofKeyThumbprint: key.thumbprint, consumeProof },
+          );
+          const replay = yield* Effect.flip(
+            serverAuth.exchangeBootstrapCredentialForAccessToken(
+              secondPairing.credential,
+              undefined,
+              requestMetadata,
+              { proofKeyThumbprint: key.thumbprint, consumeProof },
+            ),
+          );
+          expect(replay._tag).toBe("ServerAuthInvalidCredentialError");
+          if (replay._tag === "ServerAuthInvalidCredentialError") {
+            expect(replay.dpopFailureReason).toBe("replay");
+          }
+        }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
   },
 );

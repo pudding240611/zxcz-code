@@ -333,4 +333,30 @@ describe("verifyDpopProof", () => {
     }
     assert.equal(result.reason, "Invalid DPoP JWT header.");
   });
+
+  it("rejects non-canonical base64url encodings in JWK coordinates and signatures", () => {
+    const [headerB64, payloadB64, signatureB64] = proof.split(".");
+    const paddedSignature = verifyDpopProof({
+      proof: `${headerB64}.${payloadB64}.${signatureB64}==`,
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      nowEpochSeconds: 101,
+    });
+    assert.equal(paddedSignature.ok, false);
+
+    const paddedJwkProof = signDpopProof({
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      iat: 100,
+      privateKey,
+      publicJwk: { ...publicJwk, x: `${publicJwk.x}=` },
+    });
+    const paddedCoordinate = verifyDpopProof({
+      proof: paddedJwkProof,
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      nowEpochSeconds: 101,
+    });
+    assert.equal(paddedCoordinate.ok, false);
+  });
 });
