@@ -1162,6 +1162,41 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
       }),
   );
 
+  // process.env enumeration costs O(N) getenv scans per key, so each copy is O(N²) in its size.
+  it.effect.skipIf(hostPlatform === "win32")(
+    "does not copy the process environment once per PATH entry when resolving PATH agy",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs
+          .makeTempDirectoryScoped({ prefix: "t3-agy-env-test-" })
+          .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+        const emptyDirectories = ["a", "b", "c", "d", "e"].map((name) => path.join(baseDir, name));
+        for (const directory of emptyDirectories) yield* fs.makeDirectory(directory);
+        const agyDirectory = path.join(baseDir, "bin");
+        yield* fs.makeDirectory(agyDirectory);
+        const agyPath = path.join(agyDirectory, "agy");
+        yield* fs.writeFileString(agyPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        let enumerations = 0;
+        const environment = new Proxy<NodeJS.ProcessEnv>(
+          { PATH: [...emptyDirectories, agyDirectory].join(":"), HOME: baseDir },
+          {
+            ownKeys: (target) => {
+              enumerations += 1;
+              return Reflect.ownKeys(target);
+            },
+          },
+        );
+        const { installation } = yield* makeHarness({ baseDir });
+        expect(yield* installation.resolve(undefined, environment)).toMatchObject({
+          source: "path",
+          executablePath: agyPath,
+        });
+        expect(enumerations).toBe(0);
+      }),
+  );
+
   it.effect(
     "blocks removal of custom managed paths and leaves external executables and profiles intact",
     () =>
