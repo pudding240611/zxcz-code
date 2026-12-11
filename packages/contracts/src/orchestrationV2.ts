@@ -1081,6 +1081,13 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
    * one owed, so each reaches the thread there once however often it is sent.
    */
   stopCount: Schema.optional(NonNegativeInt),
+  /** Caller mode ceiling captured when a stop was recorded, so a later parent mode rise cannot widen it. */
+  stopModeLimit: Schema.optional(
+    Schema.Struct({
+      runtimeMode: RuntimeMode,
+      interactionMode: ProviderInteractionMode,
+    }),
+  ),
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
@@ -4067,6 +4074,13 @@ const OrchestrationV2InternalCommand = Schema.Union([
     stoppedThere: Schema.optional(Schema.Literals(["ran-out", "stopped"])),
     /** The stop generation this report acknowledges; absent for the original unnumbered stop. */
     stopCount: Schema.optional(NonNegativeInt),
+    /** Caller mode ceiling for the owed remote stop when `stoppedThere` is absent. */
+    stopModeLimit: Schema.optional(
+      Schema.Struct({
+        runtimeMode: RuntimeMode,
+        interactionMode: ProviderInteractionMode,
+      }),
+    ),
   }),
   /**
    * Owes a stop to the thread there of a remote task that already has its result, as Stop on
@@ -4078,6 +4092,12 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     parentThreadId: ThreadId,
     taskId: NodeId,
+    stopModeLimit: Schema.optional(
+      Schema.Struct({
+        runtimeMode: RuntimeMode,
+        interactionMode: ProviderInteractionMode,
+      }),
+    ),
   }),
   Schema.Struct({
     type: Schema.Literal("checkpoint.rollback.fail"),

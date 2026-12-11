@@ -45,6 +45,7 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -2083,6 +2084,67 @@ it.effect("a stop the box refuses because the parent was lowered ends instead of
       expect(yield* a.projections.getOpenRemoteDelegatedTasks).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "stopping a remote task preserves a narrower caller DispatchModeLimit even if the parent rises to full-access before delivery",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const delegated = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const before = yield* makeLaptop(database, offers, linking);
+            yield* linkTo(before.links, b, "full-access");
+            yield* seedParent(before);
+            const task = yield* delegateToBox(before);
+            yield* Ref.set(thread.status, "completed");
+            yield* Deferred.succeed(thread.finished, undefined);
+            yield* taskResult(before, task.taskId);
+
+            // Lower the parent, record the stop under an approval-required caller ceiling, then raise the parent back to full-access.
+            yield* before.orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("command:lower:laptop-parent-for-caller-limit"),
+              threadId: parentThreadId,
+              runtimeMode: "approval-required",
+            });
+            yield* before.threads
+              .stopDelegatedTasks({
+                threadId: parentThreadId,
+                commandId: CommandId.make("command:stop:laptop-parent-narrow-caller"),
+              })
+              .pipe(
+                Effect.provideService(DispatchModeLimit, {
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                }),
+              );
+            yield* before.orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("command:raise:laptop-parent-after-stop"),
+              threadId: parentThreadId,
+              runtimeMode: "full-access",
+            });
+            return task;
+          }),
+        );
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+
+        const after = yield* makeLaptop(database, offers, linking);
+        yield* after.remote.start();
+        yield* stoppedThere(after, delegated.taskId);
+        // Even though the parent is now full-access, the persisted caller ceiling stops the box from interrupting the full-access remote thread.
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+        expect(yield* after.projections.getOpenRemoteDelegatedTasks).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("stopping the parent stops its task there", () =>

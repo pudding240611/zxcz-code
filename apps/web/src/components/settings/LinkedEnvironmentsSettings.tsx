@@ -8,7 +8,7 @@ import { ANOTHER_ADDRESS, linkRequestFailureMessage } from "@t3tools/client-runt
 import {
   AuthAccessWriteScope,
   type AuthMcpClientAccess,
-  type EnvironmentId,
+  EnvironmentId,
   type PeerLinkSummary,
 } from "@t3tools/contracts";
 import {
@@ -19,6 +19,7 @@ import { peerLinkHealth, type PeerLinkHealth } from "@t3tools/client-runtime/sta
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { PlusIcon } from "lucide-react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { type ReactNode, useId, useRef, useState } from "react";
@@ -70,6 +71,58 @@ const LINK_COMMAND_LABEL = "link environment";
 
 const failureToast = (title: string, description: string) =>
   toastManager.add(stackedThreadToast({ type: "error", title, description }));
+
+const hostLinkVisibilityAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get) => {
+    const offersLinks = get(offersLinkedEnvironmentsAtom(environmentId));
+    const listResult = get(peerLinkEnvironment.list({ environmentId, input: {} }));
+    const data = AsyncResult.getOrElse(listResult, () => null);
+    return {
+      visible: offersLinks || data === null || data.links.length > 0,
+      preferSearchTarget: offersLinks || (data !== null && data.links.length > 0),
+    };
+  }),
+);
+
+const linkedEnvironmentsSearchTargetAtom = Atom.family((hostIdsKey: string) =>
+  Atom.make((get) => {
+    if (hostIdsKey === "") return null;
+    let fallback: EnvironmentId | null = null;
+    for (const rawId of hostIdsKey.split("\0")) {
+      const environmentId = EnvironmentId.make(rawId);
+      const state = get(hostLinkVisibilityAtom(environmentId));
+      if (!state.visible) continue;
+      if (state.preferSearchTarget) return environmentId;
+      fallback ??= environmentId;
+    }
+    return fallback;
+  }),
+);
+
+/** Keeps the Linked environments search anchor on the first host whose section actually renders. */
+export function LinkedEnvironmentsSections({
+  hosts,
+}: {
+  readonly hosts: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+  }>;
+}) {
+  const hostIdsKey = hosts.map((host) => host.environmentId).join("\0");
+  const searchTargetId = useAtomValue(linkedEnvironmentsSearchTargetAtom(hostIdsKey));
+  return (
+    <>
+      {hosts.map((environment) => (
+        <LinkedEnvironmentsSettings
+          key={environment.environmentId}
+          environmentId={environment.environmentId}
+          environmentLabel={hosts.length > 1 ? environment.label : null}
+          isSearchTarget={environment.environmentId === searchTargetId}
+        />
+      ))}
+    </>
+  );
+}
 
 export function LinkedEnvironmentsSettings({
   environmentId,

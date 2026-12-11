@@ -46,6 +46,29 @@ export interface RuntimeModeCeiling {
   readonly maxRuntimeMode: RuntimeMode;
 }
 
+export const narrowDispatchModes = (
+  left: DispatchModes | undefined,
+  right: DispatchModes | undefined,
+): DispatchModes | undefined => {
+  if (left === undefined) {
+    return right === undefined
+      ? undefined
+      : { runtimeMode: right.runtimeMode, interactionMode: right.interactionMode };
+  }
+  if (right === undefined) {
+    return { runtimeMode: left.runtimeMode, interactionMode: left.interactionMode };
+  }
+  return {
+    runtimeMode: isRuntimeModeAbove(left.runtimeMode, right.runtimeMode)
+      ? right.runtimeMode
+      : left.runtimeMode,
+    interactionMode:
+      interactionModeRank[left.interactionMode] > interactionModeRank[right.interactionMode]
+        ? right.interactionMode
+        : left.interactionMode,
+  };
+};
+
 /** A caller's limit, lowered to the ceiling when the caller may otherwise go above it. */
 export const narrowToCeiling = <Limit extends DispatchModes>(
   limit: Limit | undefined,

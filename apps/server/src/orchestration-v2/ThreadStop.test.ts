@@ -674,16 +674,26 @@ it.effect(
         assert.fail("Expected delegated-tasks.stop request with modeLimit");
       }
 
-      // Replaying the persisted mode ceiling stops the in-ceiling child while refusing the full-access child.
+      // Replaying the persisted mode ceiling with settleOutbox stops the in-ceiling child,
+      // refuses the full-access child, and settles the outbox row so no delayed second pass runs.
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const stopExit = yield* Effect.exit(
         threads
-          .stopDelegatedTasks({ threadId: parentThreadId, commandId: stopCommandId })
+          .stopDelegatedTasks({
+            threadId: parentThreadId,
+            commandId: stopCommandId,
+            settleOutbox: true,
+          })
           .pipe(Effect.provideService(DispatchModeLimit, request.modeLimit)),
       );
       assert.isTrue(Exit.isFailure(stopExit));
       assert.deepEqual((yield* threadState(allowedChildId)).runs, ["interrupted"]);
       assert.deepEqual((yield* threadState(raisedChildId)).runs, ["starting"]);
+      const [settledRow] = yield* sql<{ readonly status: string }>`
+        SELECT status FROM orchestration_v2_effect_outbox
+        WHERE command_id = ${stopCommandId} AND effect_type = 'delegated-tasks.stop'
+      `;
+      assert.equal(settledRow?.status, "succeeded");
     }).pipe(Effect.provide(layerTest)),
 );
 

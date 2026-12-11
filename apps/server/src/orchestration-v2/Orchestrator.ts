@@ -117,6 +117,7 @@ import {
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -193,6 +194,7 @@ import {
   DispatchModeLimit,
   type DispatchModes,
   exceededDispatchModeLimit,
+  narrowDispatchModes,
   narrowToCeiling,
   type RuntimeModeCeiling,
   runtimeModeCeilingRefusal,
@@ -351,6 +353,7 @@ export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<O
 }
 
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
+const isThreadAboveModeLimitError = Schema.is(OrchestratorThreadAboveModeLimitError);
 
 /** The ceiling refusal under however many dispatch errors wrapped it on the way out. */
 function runtimePolicyCeilingCause(error: unknown) {
@@ -449,6 +452,11 @@ export interface OrchestratorV2Shape {
   readonly restartContinuationPending: (run: OrchestrationV2Run) => Effect.Effect<boolean>;
   /** Declined continuations emit no thread event; this still wakes waiters. */
   readonly awaitRestartContinuation: (run: OrchestrationV2Run) => Effect.Effect<void>;
+  /** Claims and settles the durable `delegated-tasks.stop` outbox row for an inline stop pass. */
+  readonly runInlineDelegatedTasksStop: <A, E>(
+    commandId: CommandId,
+    run: Effect.Effect<A, E>,
+  ) => Effect.Effect<A, E>;
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
@@ -11203,17 +11211,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (command.stopCount ?? 0) !== (task.remoteChild?.stopCount ?? 0)
     )
       return;
+    const stopModeLimit = narrowDispatchModes(
+      narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling),
+      command.stopModeLimit,
+    );
+    const { stopModeLimit: _previousStopModeLimit, ...baseRemoteChild } = task.remoteChild!;
     const remoteChild =
       command.stoppedThere === undefined
-        ? task.remoteChild
-        : { ...task.remoteChild!, stoppedThere: true };
+        ? {
+            ...baseRemoteChild,
+            ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
+          }
+        : { ...baseRemoteChild, stoppedThere: true };
     // The first result stands; a repeated follower report records nothing, which
     // the dispatcher refuses. A stop there after the result is still recorded, but
     // a run that ended by itself does not settle a stop the task here still owes.
     if (task.result !== null) {
       // A Stop or cancel here that lost the race to the result still owes its stop.
       if (command.stoppedThere === undefined) {
-        return yield* emitRemoteStopOwed(events, command, task, task.remoteChild!);
+        return yield* emitRemoteStopOwed(events, command, task, task.remoteChild!, stopModeLimit);
       }
       const owesStop =
         task.status === "cancelled" ||
@@ -11347,7 +11363,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Delegated task ${command.taskId} is not a finished remote task of thread ${command.parentThreadId}.`,
       });
     }
-    yield* emitRemoteStopOwed(events, command, task, task.remoteChild);
+    const stopModeLimit = narrowDispatchModes(
+      narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling),
+      command.stopModeLimit,
+    );
+    yield* emitRemoteStopOwed(events, command, task, task.remoteChild, stopModeLimit);
   });
 
   const emitRemoteStopOwed = Effect.fn("orchestrationV2.dispatch.remoteStopOwed")(function* (
@@ -11358,8 +11378,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >,
     task: OrchestrationV2Subagent,
     remoteChild: OrchestrationV2RemoteTaskChild,
+    stopModeLimit: DispatchModes | undefined,
   ) {
     const now = yield* DateTime.now;
+    const { stopModeLimit: _previousStopModeLimit, ...baseRemoteChild } = remoteChild;
     yield* emit(
       events,
       command,
@@ -11373,9 +11395,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: {
         ...task,
         remoteChild: {
-          ...remoteChild,
+          ...baseRemoteChild,
           stoppedThere: false,
           stopCount: (remoteChild.stopCount ?? 0) + 1,
+          ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
         },
         updatedAt: now,
       },
@@ -18145,6 +18168,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ),
     awaitRestartContinuation: Effect.fn("OrchestratorV2.awaitRestartContinuation")(function (run) {
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
+    }),
+    runInlineDelegatedTasksStop: Effect.fn("OrchestratorV2.runInlineDelegatedTasksStop")(function* <
+      A,
+      E,
+    >(commandId: CommandId, run: Effect.Effect<A, E>) {
+      const effectId = `effect:${commandId}:delegated-tasks.stop`;
+      const workerId = `inline-stop:${commandId}`;
+      const claimed = yield* effectOutbox
+        .claimById({ effectId, workerId })
+        .pipe(Effect.orElseSucceed(() => false));
+      if (!claimed) {
+        yield* effectOutbox.awaitSettled(effectId).pipe(Effect.ignore);
+        return yield* run;
+      }
+      return yield* run.pipe(
+        Effect.onExit((exit) => {
+          const failure = Exit.isFailure(exit)
+            ? Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+            : undefined;
+          const settled =
+            Exit.isSuccess(exit) ||
+            (!Cause.hasInterruptsOnly(exit.cause) && isThreadAboveModeLimitError(failure));
+          return settled
+            ? effectOutbox.succeed({ effectId, workerId }).pipe(Effect.ignore)
+            : effectOutbox
+                .retry({
+                  effectId,
+                  workerId,
+                  error: "Inline delegated-tasks.stop did not complete.",
+                  delayMs: 0,
+                })
+                .pipe(Effect.ignore);
+        }),
+      );
     }),
     dispatch: Effect.fn("OrchestratorV2.admitDispatch")((command) =>
       withUpdateAdmission(dispatchWithReceipt(command)),

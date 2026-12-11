@@ -270,6 +270,11 @@ export interface EffectOutboxV2Shape {
     readonly excludeRestartContinuations?: boolean;
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
+  /** Claims a specific pending effect by id so an inline caller can settle it without racing the worker. */
+  readonly claimById: (input: {
+    readonly effectId: string;
+    readonly workerId: string;
+  }) => Effect.Effect<boolean, EffectOutboxError>;
   readonly nextClaimableAt: (input?: {
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<DateTime.Utc>, EffectOutboxError>;
@@ -665,6 +670,33 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.mapError((cause) =>
           isEffectOutboxError(cause) ? cause : new EffectOutboxError({ operation: "claim", cause }),
         ),
+      ),
+      claimById: Effect.fn("EffectOutbox.claimById")(
+        function* ({ effectId, workerId }) {
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          const rows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET
+              status = 'running',
+              attempt_count = attempt_count + 1,
+              lease_owner = ${workerId},
+              updated_at = ${nowIso}
+            WHERE effect_id = ${effectId}
+              AND status = 'pending'
+            RETURNING effect_id
+          `;
+          if (rows.length === 1) {
+            cancellationSignals.set(effectId, Deferred.makeUnsafe<void>());
+            return true;
+          }
+          return false;
+        },
+        (effect, { effectId }) =>
+          effect.pipe(
+            Effect.mapError(
+              (cause) => new EffectOutboxError({ operation: "claim-by-id", effectId, cause }),
+            ),
+          ),
       ),
       nextClaimableAt: Effect.fnUntraced(
         function* ({

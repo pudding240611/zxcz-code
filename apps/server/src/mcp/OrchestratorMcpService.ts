@@ -4400,6 +4400,7 @@ const make = Effect.gen(function* () {
             threadId: input.threadId,
             commandId,
             reason,
+            settleOutbox: true,
           });
           return stopped;
         }).pipe(

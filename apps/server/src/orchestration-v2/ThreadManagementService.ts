@@ -581,6 +581,8 @@ export interface ThreadManagementServiceShape {
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
+    /** Claim and settle the durable `delegated-tasks.stop` outbox row so no delayed second pass runs. */
+    readonly settleOutbox?: boolean;
   }) => Effect.Effect<
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -1857,10 +1859,24 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
-    "ThreadManagementService.stopDelegatedTasks",
-  )(function* (input) {
+  const stopDelegatedTasksWalk: (input: {
+    readonly remoteDispatch?: Orchestrator.OrchestratorV2["Service"]["dispatch"];
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly reason?: string | undefined;
+  }) => Effect.Effect<
+    void,
+    Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
+  > = Effect.fn("ThreadManagementService.stopDelegatedTasksWalk")(function* (input) {
     const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
+    const modeLimit = yield* DispatchModeLimit;
+    const stopModeLimit =
+      modeLimit === undefined
+        ? undefined
+        : {
+            runtimeMode: modeLimit.runtimeMode,
+            interactionMode: modeLimit.interactionMode,
+          };
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
     > = [];
@@ -1893,12 +1909,14 @@ const make = Effect.gen(function* () {
                   input.reason === undefined
                     ? "Stopped with its parent."
                     : `Stopped with its parent: ${input.reason}`,
+                ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
               }
             : {
                 type: "delegated_task.remote.stop",
                 commandId,
                 parentThreadId: input.threadId,
                 taskId: task.id,
+                ...(stopModeLimit === undefined ? {} : { stopModeLimit }),
               },
         ).pipe(
           Effect.catch((error) =>
@@ -1942,7 +1960,11 @@ const make = Effect.gen(function* () {
           });
         }
         if (hasAppOwnedChildren) {
-          yield* stopDelegatedTasks({ threadId, commandId: input.commandId, reason: input.reason });
+          yield* stopDelegatedTasksWalk({
+            threadId,
+            commandId: input.commandId,
+            reason: input.reason,
+          });
         }
       }).pipe(
         Effect.catch((error) =>
@@ -1958,6 +1980,15 @@ const make = Effect.gen(function* () {
       failures.find((error) => error._tag !== "OrchestratorThreadAboveModeLimitError") ??
       failures[0];
     if (primaryFailure !== undefined) return yield* primaryFailure;
+  });
+
+  const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
+    "ThreadManagementService.stopDelegatedTasks",
+  )(function* (input) {
+    const walk = stopDelegatedTasksWalk(input);
+    return yield* input.settleOutbox === true
+      ? orchestrator.runInlineDelegatedTasksStop(input.commandId, walk)
+      : walk;
   });
 
   return ThreadManagementService.of({
