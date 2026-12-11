@@ -22,7 +22,13 @@
    bash verify-isolation.sh "$PROJECT_DIR"
    ```
 
-   配对后在界面添加 `/workspace/project`。可从 Compose 状态和本机浏览器确认服务确实启动。首次构建会拉取源码和依赖，可能较慢。`docker compose down` 保留卷；除非明确要删除环境数据和登录态，否则不要加 `-v`。
+   若宿主机内存较小（例如 2 GiB 无 Swap 的 VPS），可改用基于已签名 Release 归档的 `Dockerfile.release`（跳过源码全量编译并校验固定 SHA-256，适用于基本模式和受控出口模式）：
+
+   ```sh
+   ZX_DOCKERFILE=Dockerfile.release docker compose up -d --build server
+   ```
+
+   配对后在界面添加 `/workspace/project`。可从 Compose 状态和本机浏览器确认服务确实启动。首次源码构建会拉取源码和依赖，可能较慢。`docker compose down` 保留卷；除非明确要删除环境数据和登录态，否则不要加 `-v`。
 
 若试跑过使用全局 `zxcz-isolated-state` 卷的早期草稿，新配置不会迁移或删除旧卷。需要保留数据或登录态时，先停旧组合并确认旧卷只属于该环境，再决定如何备份；不要给多个环境复用旧卷。
 
@@ -40,7 +46,12 @@ docker compose exec server t3 auth pairing create --ttl 5m --base-url "$PAIR_BAS
 
 ## 在环境内登录 Provider
 
-用 `docker compose exec server bash` 以 `dev` 进入同一容器。npm 全局前缀已设为 `/state/.local`（位于持久化状态卷且已在 `PATH` 中），不需要 sudo：
+用 `docker compose exec server bash` 以 `dev` 进入同一容器。npm 全局前缀已设为 `/state/.local`（位于持久化状态卷且已在 `PATH` 中），不需要 sudo。也可直接用配套脚本一次性安装/更新 `claude`、`codex`、`agy`：
+
+```sh
+docker compose exec -T server bash -s -- --claude --codex < install-provider-clis.sh
+# 若已允许 Antigravity 更新域名（或未开启受控出口），可用 --all 同时安装 agy
+```
 
 - **Claude Code / Codex：** 容器内直接通过 npm 装入 `/state/.local/bin`（兼容受控出口的 `registry.npmjs.org` 白名单），例如 `npm install -g @anthropic-ai/claude-code @openai/codex`，也可按 [Claude Code 安装指南](https://code.claude.com/docs/en/setup) 或 [Codex 安装指南](https://developers.openai.com/codex/cli) 安装。Claude 订阅用 `claude auth login`（不加面向 API 计费的 `--console`）；Codex 在账户或工作区允许设备码时可用 `codex login --device-auth`。在自己的浏览器完成官方流程后，用 `claude auth status` 或 `codex login status` 检查。
 - **Antigravity (`agy`)：** 在宿主机从官方 manifest（`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json`，ARM64 为 `linux_arm64.json`）获取对应 Linux 架构的 `.tar.gz` 归档与 `sha512`，校验 SHA-512 并解压出其中的 `antigravity` 可执行文件后，复制到容器 `/state/.local/bin/agy`（权限 `0755`，并建 `/state/.local/bin/antigravity` 软链）；若启用了受控出口模式，按需将 Antigravity 运行时用到的 Google API 域名加入 `allowed-domains.txt` 并重建 `egress` 容器。
