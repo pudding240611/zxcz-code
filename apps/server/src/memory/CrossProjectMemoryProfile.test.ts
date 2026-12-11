@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   AuthMemoryReadScope,
@@ -18,14 +19,18 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as ServerConfig from "../config.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkflowLessons from "../workflows/WorkflowLessons.ts";
@@ -813,6 +818,160 @@ describe("CrossProjectMemory environment profile isolation", () => {
           `;
           assert.include(workPromo!.evidence_json, "w-day-1");
           assert.notInclude(workPromo!.evidence_json, "p-day-1");
+        }),
+      ),
+  );
+
+  it.effect(
+    "fails closed through the real production ServerSettings loader when settings.json fails to decode",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const bank = yield* CrossProjectMemory.CrossProjectMemory;
+
+        // Write invalid JSON to settings.json before reading: the production loader falls back
+        // to safe defaults in getSettings, but CrossProjectMemory must NOT fall back to `personal`.
+        yield* fs.writeFileString(config.settingsPath, "{not valid json");
+
+        assert.equal((yield* Effect.flip(bank.currentProfile)).reason, "unavailable");
+        assert.equal((yield* Effect.flip(bank.list({ scope: "global" }))).reason, "unavailable");
+        assert.equal(
+          (yield* Effect.flip(
+            bank.save(
+              {
+                scope: "global",
+                kind: "convention",
+                title: "Corrupt settings write",
+                content: "Must be rejected when settings.json cannot be decoded.",
+              },
+              "user",
+            ),
+          )).reason,
+          "unavailable",
+        );
+      }).pipe(
+        Effect.provide(
+          CrossProjectMemory.layer.pipe(
+            Layer.provideMerge(
+              ServerSettings.layer.pipe(
+                Layer.provide(ServerSecretStore.layer),
+                Layer.provide(ManagedPolicy.layerTest()),
+              ),
+            ),
+            Layer.provideMerge(
+              Layer.effectDiscard(
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  yield* sql`PRAGMA foreign_keys = ON`;
+                  yield* runMigrations();
+                }),
+              ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
+            ),
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "t3code-profile-corrupt-settings-",
+              }),
+            ),
+            Layer.provide(NodeCrypto.layer),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "does not let legacy mixed-profile promotions leak dismissals or state into work observations",
+    () =>
+      withProfileMemory(({ setProfile }) =>
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const proposals = yield* OptimizationProposals.OptimizationProposals;
+          const lessons = yield* WorkflowLessons.WorkflowLessons;
+          const sql = yield* SqlClient.SqlClient;
+
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-only", allowAgentWrites: true },
+          });
+
+          const baseRevision = "0123456789012345678901234567890123456789";
+          const recordFailureDay = (tag: string, dayOffsetHours: number) =>
+            Effect.gen(function* () {
+              if (dayOffsetHours > 0) yield* TestClock.adjust(`${dayOffsetHours} hours`);
+              const owner = { runId: tag, workflow: "autonomous-iteration", version: 1 };
+              const submitted = yield* proposals.submit(
+                { projectId, title: `Legacy ${tag}`, body: `Body ${tag}` },
+                { kind: "workflow", identity: "test" },
+              );
+              const triaged = yield* proposals.triage({
+                projectId,
+                proposalId: submitted.proposal.id,
+                expectedRevision: 1,
+                disposition: "accepted",
+              });
+              const prop = { id: submitted.proposal.id, revision: triaged.revision };
+              yield* proposals.claimNextAccepted(
+                { projectId, proposal: prop, baseRevision },
+                owner,
+              );
+              yield* proposals.finishClaim(
+                { projectId, proposal: prop, outcome: "reverted" },
+                owner,
+              );
+              return yield* lessons.recordLesson(
+                {
+                  projectId,
+                  proposal: prop,
+                  category: "verification-failed",
+                  failedCheckKey: "typecheck",
+                },
+                owner,
+              );
+            });
+
+          // Create a legacy `personal` promotion (3 days), then simulate pre-upgrade DB state where
+          // an older `work` observation was also stamped with that same legacy proposal ID, plus
+          // a newer pending `work` observation.
+          yield* setProfile("personal");
+          yield* recordFailureDay("legacy-p-1", 0);
+          yield* recordFailureDay("legacy-p-2", 24);
+          const legacyPromo = yield* recordFailureDay("legacy-p-3", 24);
+          const legacyPromoId = legacyPromo!.promotedProposalId!;
+
+          yield* setProfile("work");
+          yield* recordFailureDay("legacy-w-mixed", 24);
+          yield* sql`
+            UPDATE workflow_lesson_observations
+            SET promoted_proposal_id = ${legacyPromoId}
+            WHERE project_id = ${projectId} AND run_id = 'legacy-w-mixed'
+          `;
+          const wPending1 = yield* recordFailureDay("legacy-w-pending-1", 24);
+          assert.deepEqual(wPending1, { distinctDays: 1, promotedProposalId: null });
+
+          // Dismissing the legacy mixed proposal must NOT stamp `legacy-w-pending-1`.
+          yield* proposals.triage({
+            projectId,
+            proposalId: OptimizationProposalId.make(legacyPromoId),
+            expectedRevision: 1,
+            disposition: "dismissed",
+          });
+          const [pendingAfterDismiss] = yield* sql<{ promoted: string | null }>`
+            SELECT promoted_proposal_id AS promoted FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND run_id = 'legacy-w-pending-1'
+          `;
+          assert.isNull(pendingAfterDismiss!.promoted);
+
+          // Two more `work` days promote a brand-new `work`-scoped proposal independent of legacyPromoId.
+          const wPending2 = yield* recordFailureDay("legacy-w-pending-2", 24);
+          assert.deepEqual(wPending2, { distinctDays: 2, promotedProposalId: null });
+          const wPending3 = yield* recordFailureDay("legacy-w-pending-3", 24);
+          assert.equal(wPending3?.distinctDays, 3);
+          assert.isNotNull(wPending3?.promotedProposalId);
+          assert.notEqual(wPending3?.promotedProposalId, legacyPromoId);
         }),
       ),
   );

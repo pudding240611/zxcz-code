@@ -1,5 +1,6 @@
 import {
   CommandId,
+  DEFAULT_ENVIRONMENT_PROFILE,
   OptimizationProposalEvidenceRef,
   OptimizationProposalId,
   OptimizationProposalRpcError,
@@ -476,10 +477,32 @@ const make = Effect.gen(function* () {
                   ON promoted_memory.memory_id = promoted.memory_id
                 JOIN cross_project_memories target_memory
                   ON target_memory.memory_id = workflow_lesson_observations.memory_id
+                JOIN optimization_proposal_provenance prov
+                  ON prov.project_id = promoted.project_id
+                  AND prov.proposal_id = promoted.promoted_proposal_id
+                  AND prov.source_kind = 'workflow'
                 WHERE promoted.project_id = ${projectId}
                   AND promoted.promoted_proposal_id = ${proposalId}
                   AND promoted.class_key = workflow_lesson_observations.class_key
                   AND target_memory.profile = promoted_memory.profile
+                  AND (
+                    CASE
+                      WHEN target_memory.profile = ${DEFAULT_ENVIRONMENT_PROFILE} THEN
+                        prov.external_id = 'lesson-promotion/v1/' || workflow_lesson_observations.class_key
+                        OR substr(
+                          prov.external_id,
+                          1,
+                          length('lesson-promotion/v1/' || workflow_lesson_observations.class_key || '/cycle-')
+                        ) = 'lesson-promotion/v1/' || workflow_lesson_observations.class_key || '/cycle-'
+                      ELSE
+                        prov.external_id = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key
+                        OR substr(
+                          prov.external_id,
+                          1,
+                          length('lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key || '/cycle-')
+                        ) = 'lesson-promotion/v1/' || target_memory.profile || '/' || workflow_lesson_observations.class_key || '/cycle-'
+                    END
+                  )
               )
           `;
         }

@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  type EnvironmentProfileId,
   ModelSelection,
   ProjectId,
   ProjectScript,
@@ -446,6 +447,10 @@ export class ServerSettingsService extends Context.Service<
     readonly managedPolicy?: ManagedPolicySummary | undefined;
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
+    readonly getTrustedEnvironmentProfile?: Effect.Effect<
+      EnvironmentProfileId,
+      ServerSettingsError
+    >;
     readonly getQuotaSettings: Effect.Effect<QuotaSettings, ServerSettingsError>;
     readonly withQuotaSettingsSnapshot: <A, E, R>(
       use: (snapshot: QuotaSettings) => Effect.Effect<A, E, R>,
@@ -562,6 +567,9 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    getTrustedEnvironmentProfile: getSettings.pipe(
+      Effect.map((settings) => settings.environmentProfile.profile),
+    ),
     getQuotaSettings,
     withQuotaSettingsSnapshot: (use) =>
       writeSemaphore.withPermit(getQuotaSettings.pipe(Effect.flatMap(use))),
@@ -1211,6 +1219,20 @@ const make = Effect.gen(function* () {
   const getSettingsFromCache = Cache.get(settingsCache, cacheKey).pipe(
     Effect.map((loaded) => loaded.settings),
   );
+  const getTrustedEnvironmentProfile: Effect.Effect<EnvironmentProfileId, ServerSettingsError> =
+    Cache.get(settingsCache, cacheKey).pipe(
+      Effect.flatMap(({ settings, parseFailure }) =>
+        Option.isSome(parseFailure)
+          ? Effect.fail(
+              new ServerSettingsError({
+                settingsPath,
+                operation: "read-file",
+                cause: parseFailure.value,
+              }),
+            )
+          : Effect.succeed(toEffective(settings).environmentProfile.profile),
+      ),
+    );
   const credentialVersions = new Map<string, number>();
   const getQuotaSettings = getSettingsFromCache.pipe(
     Effect.map((stored) => ({
@@ -1738,6 +1760,7 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    getTrustedEnvironmentProfile,
     getQuotaSettings,
     withQuotaSettingsSnapshot: (use) =>
       writeSemaphore.withPermit(getQuotaSettings.pipe(Effect.flatMap(use))),

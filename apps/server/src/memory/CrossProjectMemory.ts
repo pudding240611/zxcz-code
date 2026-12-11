@@ -249,10 +249,13 @@ const make = Effect.gen(function* () {
     serverSettings,
   )
     ? Effect.succeed(DEFAULT_ENVIRONMENT_PROFILE)
-    : serverSettings.value.getSettings.pipe(
-        Effect.map((settings) => settings.environmentProfile.profile),
-        Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })),
-      );
+    : (Object.hasOwn(serverSettings.value, "getTrustedEnvironmentProfile") &&
+      serverSettings.value.getTrustedEnvironmentProfile !== undefined
+        ? serverSettings.value.getTrustedEnvironmentProfile
+        : serverSettings.value.getSettings.pipe(
+            Effect.map((settings) => settings.environmentProfile.profile),
+          )
+      ).pipe(Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })));
 
   const hashContent = Effect.fn("CrossProjectMemory.hashContent")(function* (content: string) {
     const bytes = utf8(content.replace(/\s+/gu, " "));
