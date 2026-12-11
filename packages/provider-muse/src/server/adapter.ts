@@ -2222,6 +2222,19 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               turnInput.runtimePolicy.workspace?.extraRoots ?? [],
               (root) => museCanonicalPath(root).pipe(Effect.flatMap(museWorkspaceRoot)),
             );
+            let submitText = turnInput.message.text;
+            let submitParts = parts;
+            if (turnInput.resolveLatestMessageText !== undefined) {
+              const latestText = yield* turnInput.resolveLatestMessageText();
+              if (latestText === null) {
+                yield* eventPermit.withPermits(1)(finish(turn, "interrupted"));
+                return;
+              }
+              if (latestText !== submitText) {
+                submitText = latestText;
+                submitParts = yield* prompt({ ...turnInput.message, text: latestText });
+              }
+            }
             const result = yield* request(
               "turn/start",
               {
@@ -2244,9 +2257,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       },
                     }),
                   },
-                  ...parts,
+                  ...submitParts,
                 ],
-                displayText: turnInput.message.text || "Image attachment",
+                displayText: submitText || "Image attachment",
                 // Resumed sessions retain old roots; pin edits to the current checkouts.
                 workspaceRoots: [workspaceRoot, ...extraWorkspaceRoots],
                 ifBusy: "queue",

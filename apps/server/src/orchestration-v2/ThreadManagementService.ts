@@ -1894,12 +1894,19 @@ const make = Effect.gen(function* () {
               task.completionDelivery?.state !== "delivered" &&
               task.completionDelivery?.state !== "disposed"))),
     );
+    const isAfterStopIso = (timestamp: string | null | undefined) =>
+      stopScope?.stopCommittedAt !== undefined &&
+      timestamp != null &&
+      DateTime.isGreaterThan(DateTime.makeUnsafe(timestamp), stopScope.stopCommittedAt);
     const shouldStop =
       hasStoppableRun ||
       hasPendingRecovery ||
-      child.thread.limitRecovery?.autoResume === true ||
-      (child.thread.pullRequests ?? []).some((link) => link.watch !== undefined) ||
-      (child.thread.threadWatches ?? []).length > 0 ||
+      (child.thread.limitRecovery?.autoResume === true &&
+        !excludedRunIds.has(child.thread.limitRecovery.runId)) ||
+      (child.thread.pullRequests ?? []).some(
+        (link) => link.watch !== undefined && !isAfterStopIso(link.watch.startedAt),
+      ) ||
+      (child.thread.threadWatches ?? []).some((watch) => !isAfterStopIso(watch.createdAt)) ||
       derivePendingBackgroundWork({
         latestRun,
         providerThreads: child.providerThreads,

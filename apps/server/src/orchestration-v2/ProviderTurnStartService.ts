@@ -2449,6 +2449,34 @@ export const layer: Layer.Layer<
         return turnUserText;
       });
       yield* refreshDelegatedCompletionUserText;
+      const resolveActiveDelegatedCompletionUserText = Effect.gen(function* () {
+        if (!(yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))) {
+          return null;
+        }
+        if (
+          yield* runControls
+            .hasUnpairedRunInterruptRequest()
+            .pipe(Effect.orElseSucceed(() => false))
+        ) {
+          return null;
+        }
+        const delegated = providerMessage.delegatedCompletion;
+        if (delegated !== undefined) {
+          const parentRun = yield* projectionStore
+            .getRun(projection.thread.id, delegated.parentRunId)
+            .pipe(Effect.orElseSucceed(() => undefined));
+          const cohort = parentRun?.delegatedCompletion;
+          if (
+            cohort !== undefined &&
+            (cohort.delivery == null ||
+              cohort.delivery.messageId !== providerMessage.id ||
+              cohort.delivery.taskIds.length === 0)
+          ) {
+            return null;
+          }
+        }
+        return yield* refreshDelegatedCompletionUserText;
+      });
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
         (subagent) =>
@@ -2631,7 +2659,11 @@ export const layer: Layer.Layer<
           }
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
           if (providerMessage.delegatedCompletion !== undefined) {
-            const latestTurnUserText = yield* refreshDelegatedCompletionUserText;
+            const latestTurnUserText = yield* resolveActiveDelegatedCompletionUserText;
+            if (latestTurnUserText === null) {
+              yield* delivery.unsent.pipe(Effect.ignore);
+              return;
+            }
             if (latestTurnUserText !== requestText) {
               const latestRequestText =
                 turnInput.resume && prompted && latestTurnUserText === ""
@@ -2665,23 +2697,17 @@ export const layer: Layer.Layer<
                     ? {}
                     : {
                         resolveLatestMessageText: () =>
-                          isCurrentAttemptInStatus("running").pipe(
-                            Effect.orElseSucceed(() => false),
-                            Effect.flatMap((running) =>
-                              running
-                                ? refreshDelegatedCompletionUserText.pipe(
-                                    Effect.map((latest) => {
-                                      const latestRequest =
-                                        turnInput.resume && prompted && latest === ""
-                                          ? RESUME_PROMPT
-                                          : latest;
-                                      return slashCommand
-                                        ? latest
-                                        : withInlineContext(context, latestRequest);
-                                    }),
-                                  )
-                                : Effect.succeed(null),
-                            ),
+                          resolveActiveDelegatedCompletionUserText.pipe(
+                            Effect.map((latest) => {
+                              if (latest === null) return null;
+                              const latestRequest =
+                                turnInput.resume && prompted && latest === ""
+                                  ? RESUME_PROMPT
+                                  : latest;
+                              return slashCommand
+                                ? latest
+                                : withInlineContext(context, latestRequest);
+                            }),
                           ),
                       }),
                   ...(text === turnUserText
@@ -2772,30 +2798,18 @@ export const layer: Layer.Layer<
             ? {
                 ...session,
                 startTurn: (turnInput: Parameters<typeof session.startTurn>[0]) =>
-                  isCurrentAttemptInStatus("running").pipe(
-                    Effect.orElseSucceed(() => false),
-                    Effect.flatMap((running) =>
-                      running
-                        ? refreshDelegatedCompletionUserText.pipe(
-                            Effect.flatMap((latestText) =>
-                              session.startTurn({
-                                ...turnInput,
-                                message: {
-                                  ...turnInput.message,
-                                  text: latestText,
-                                },
-                                resolveLatestMessageText: () =>
-                                  isCurrentAttemptInStatus("running").pipe(
-                                    Effect.orElseSucceed(() => false),
-                                    Effect.flatMap((stillRunning) =>
-                                      stillRunning
-                                        ? refreshDelegatedCompletionUserText
-                                        : Effect.succeed(null),
-                                    ),
-                                  ),
-                              }),
-                            ),
-                          )
+                  resolveActiveDelegatedCompletionUserText.pipe(
+                    Effect.flatMap((latestText) =>
+                      latestText !== null
+                        ? session.startTurn({
+                            ...turnInput,
+                            message: {
+                              ...turnInput.message,
+                              text: latestText,
+                            },
+                            resolveLatestMessageText: () =>
+                              resolveActiveDelegatedCompletionUserText,
+                          })
                         : Effect.void,
                     ),
                   ),

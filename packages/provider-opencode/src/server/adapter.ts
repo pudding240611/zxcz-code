@@ -3997,6 +3997,35 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 );
                 return;
               }
+              let submitText = turnInput.message.text;
+              let submitParts = parts;
+              if (turnInput.resolveLatestMessageText !== undefined) {
+                const latestText = yield* turnInput.resolveLatestMessageText();
+                if (latestText === null || !turnIsLive(state, turn)) {
+                  if (turnIsLive(state, turn)) {
+                    yield* finalizeTurn(state, turn, "interrupted");
+                  }
+                  yield* Deferred.succeed(admissionSettled, undefined).pipe(Effect.ignore);
+                  if (turn.admissionAbortController === admissionAbortController) {
+                    turn.admissionAbortController = null;
+                  }
+                  return;
+                }
+                if (latestText !== submitText) {
+                  submitText = latestText;
+                  submitParts = yield* resolvePromptParts({
+                    ...turnInput,
+                    message: { ...turnInput.message, text: latestText },
+                  });
+                  if (!turnIsLive(state, turn)) {
+                    yield* Deferred.succeed(admissionSettled, undefined).pipe(Effect.ignore);
+                    if (turn.admissionAbortController === admissionAbortController) {
+                      turn.admissionAbortController = null;
+                    }
+                    return;
+                  }
+                }
+              }
               yield* submitPrompt(
                 state,
                 turn,
@@ -4005,10 +4034,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   messageID: turn.admissionMessageId!,
                   model: parsedModel,
                   ...turnPromptOptions(turn),
-                  parts,
+                  parts: submitParts,
                 },
                 admissionAbortController!,
-                turnInput.message.text,
+                submitText,
               ).pipe(
                 Effect.tapError((cause) =>
                   admissionAbortController!.signal.aborted

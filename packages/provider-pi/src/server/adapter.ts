@@ -3671,6 +3671,26 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   return yield* protocolError("Pi native wake belongs to a different app thread");
                 }
                 yield* updateWorkspaceInstructions(turnInput.runtimePolicy);
+                let activePayload = payload;
+                if (
+                  compactCommand === null &&
+                  activePayload !== null &&
+                  turnInput.resolveLatestMessageText !== undefined
+                ) {
+                  const latestText = yield* turnInput.resolveLatestMessageText();
+                  if (latestText === null) {
+                    return null;
+                  }
+                  if (latestText !== turnInput.message.text) {
+                    activePayload = yield* resolvePromptPayload(
+                      latestText,
+                      turnInput.message.attachments,
+                    );
+                    activeTurn.promptMayBeCommandOnly = activePayload.message
+                      .trimStart()
+                      .startsWith("/");
+                  }
+                }
                 pendingWake = null;
                 state.providerThread = {
                   ...turnInput.providerThread,
@@ -3684,15 +3704,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     providerTurnId: providerTurn.id,
                     kind: "turn_start",
                   });
-                } else if (payload !== null) {
+                } else if (activePayload !== null) {
                   yield* sendPrompt({
                     providerTurnId: providerTurn.id,
                     kind: "turn_start",
                     record: {
                       type: "prompt",
-                      message: payload.message,
+                      message: activePayload.message,
                       streamingBehavior: "steer",
-                      ...(payload.images.length === 0 ? {} : { images: payload.images }),
+                      ...(activePayload.images.length === 0
+                        ? {}
+                        : { images: activePayload.images }),
                     },
                   });
                 }

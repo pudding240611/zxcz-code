@@ -3054,10 +3054,31 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               ...(yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy)),
               ...mcpServers,
             };
+            let sendMessage = message;
+            if (
+              resume === undefined &&
+              !compacted &&
+              turnInput.resolveLatestMessageText !== undefined
+            ) {
+              const latestText = yield* turnInput.resolveLatestMessageText();
+              if (latestText === null) {
+                return;
+              }
+              if (latestText !== turnInput.message.text) {
+                const refreshed = yield* resolveUserMessage(
+                  { ...turnInput, message: { ...turnInput.message, text: latestText } },
+                  mcpServers,
+                  hasDeviceTools,
+                  delivered,
+                  dropped?.text,
+                );
+                sendMessage = refreshed.message;
+              }
+            }
             let starting = true;
             const sdkRun = yield* agent.session
               .send({
-                message,
+                message: sendMessage,
                 summarize: compacted,
                 resume: resume === "native",
                 options: {

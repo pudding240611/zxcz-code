@@ -14248,8 +14248,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const emitEvent = emit(input.events, input.command);
     const { runs, subagents } = input.projection;
     let { thread } = input.projection;
+    const stopScope = yield* DelegatedStopScope;
+    const stopCommittedAt = stopScope?.stopCommittedAt;
+    const isAfterStop = (timestamp: DateTime.Utc | null | undefined) =>
+      stopCommittedAt !== undefined &&
+      timestamp != null &&
+      DateTime.isGreaterThan(timestamp, stopCommittedAt);
+    const postCutoffSubagentIds =
+      stopCommittedAt === undefined
+        ? new Set<NodeId>()
+        : new Set(subagents.filter((task) => isAfterStop(task.startedAt)).map((task) => task.id));
+    const preCutoffOnlyWakeMessageIds = new Set(
+      runs.flatMap((run) => {
+        const delivery = run.delegatedCompletion?.delivery;
+        return delivery != null &&
+          !delivery.taskIds.some((taskId) => postCutoffSubagentIds.has(taskId))
+          ? [delivery.messageId]
+          : [];
+      }),
+    );
+    const excludedRunIds = new Set<RunId>();
+    for (const run of runs) {
+      if (
+        isRunExcludedByStopScope(run, stopScope) &&
+        !preCutoffOnlyWakeMessageIds.has(run.userMessageId)
+      ) {
+        excludedRunIds.add(run.id);
+      }
+    }
     let recovery = thread.limitRecovery;
-    const latest = latestExecutedRun(runs);
+    const latest = latestExecutedRun(runs.filter((run) => !excludedRunIds.has(run.id)));
     if (latest?.status === "failed") {
       const { turnItems } = yield* projectionStore
         .getThreadRecords(thread.id, ["turnItems"], {
@@ -14272,7 +14300,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         };
       }
     }
-    if (recovery && !recovery.cancelled) {
+    if (recovery && !recovery.cancelled && !excludedRunIds.has(recovery.runId)) {
       thread = {
         ...thread,
         limitRecovery: {
@@ -14303,37 +14331,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (cause) => new OrchestratorProjectionError({ threadId: thread.id, cause }),
               ),
             )).messages;
-    const stopScope = yield* DelegatedStopScope;
-    const postCutoffSubagentIds =
-      stopScope?.stopCommittedAt === undefined
-        ? new Set<NodeId>()
-        : new Set(
-            subagents
-              .filter(
-                (task) =>
-                  task.startedAt !== null &&
-                  DateTime.isGreaterThan(task.startedAt, stopScope.stopCommittedAt!),
-              )
-              .map((task) => task.id),
-          );
-    const preCutoffOnlyWakeMessageIds = new Set(
-      runs.flatMap((run) => {
-        const delivery = run.delegatedCompletion?.delivery;
-        return delivery != null &&
-          !delivery.taskIds.some((taskId) => postCutoffSubagentIds.has(taskId))
-          ? [delivery.messageId]
-          : [];
-      }),
-    );
-    const excludedRunIds = new Set<RunId>();
-    for (const run of runs) {
-      if (
-        isRunExcludedByStopScope(run, stopScope) &&
-        !preCutoffOnlyWakeMessageIds.has(run.userMessageId)
-      ) {
-        excludedRunIds.add(run.id);
-      }
-    }
     const bufferedMessageIds = new Set(
       queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
     );
@@ -14378,12 +14375,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...run, queueHeld: true },
       });
     }
+    const isAfterStopIso = (timestamp: string | null | undefined) =>
+      stopCommittedAt !== undefined &&
+      timestamp != null &&
+      DateTime.isGreaterThan(DateTime.makeUnsafe(timestamp), stopCommittedAt);
     let stoppedThread = thread;
     const pullRequests = stoppedThread.pullRequests ?? [];
-    if (pullRequests.some((link) => link.watch !== undefined)) {
+    if (
+      pullRequests.some((link) => link.watch !== undefined && !isAfterStopIso(link.watch.startedAt))
+    ) {
       stoppedThread = {
         ...stoppedThread,
-        pullRequests: pullRequests.map((link) => withPullRequestWatch(link, undefined)),
+        pullRequests: pullRequests.map((link) =>
+          link.watch !== undefined && !isAfterStopIso(link.watch.startedAt)
+            ? withPullRequestWatch(link, undefined)
+            : link,
+        ),
       };
       yield* emitEvent({
         type: "thread.pull-request-synced",
@@ -14394,10 +14401,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const threadWatches = stoppedThread.threadWatches ?? [];
-    if (threadWatches.length > 0) {
+    const remainingThreadWatches = threadWatches.filter((watch) => isAfterStopIso(watch.createdAt));
+    if (remainingThreadWatches.length < threadWatches.length) {
       stoppedThread = {
         ...stoppedThread,
-        threadWatches: [],
+        threadWatches: remainingThreadWatches,
       };
       yield* emitEvent({
         type: "thread.watch-updated",

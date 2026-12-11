@@ -3980,3 +3980,439 @@ it.effect(
       }).pipe(Effect.provide(layerLive));
     }).pipe(Effect.scoped),
 );
+
+it.effect(
+  "resolveLatestMessageText aborts a disposed wake whose provider turn already emitted running and scoped Stop preserves post-cutoff watches",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("thread-stop-acp-and-watches");
+      const driver = adapter.driver;
+      const submittedPrompts: Array<{ readonly runId: RunId; readonly text: string }> = [];
+      let pauseAfterRunningTurnForRun: RunId | null = null;
+      const emittedRunning = yield* Deferred.make<void>();
+      const releasePrompt = yield* Deferred.make<void>();
+      const promptResolved = yield* Deferred.make<string | null>();
+      const sessionScope = yield* Effect.scope;
+
+      const liveAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+        ...adapter,
+        instanceId,
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        openSession: (input) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+            return {
+              instanceId,
+              driver,
+              providerSessionId: input.providerSessionId,
+              providerSession: {
+                id: input.providerSessionId,
+                driver,
+                providerInstanceId: instanceId,
+                status: "ready",
+                cwd,
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+              events: Stream.fromQueue(events),
+              ensureThread: ({ threadId }) =>
+                Effect.succeed({
+                  id: ProviderThreadId.make(
+                    `provider-thread:${input.providerSessionId}:${threadId}`,
+                  ),
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerSessionId: input.providerSessionId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  nativeThreadRef: { driver, nativeId: `native:${threadId}`, strength: "strong" },
+                  nativeConversationHeadRef: null,
+                  status: "idle",
+                  firstRunOrdinal: null,
+                  lastRunOrdinal: null,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                }),
+              resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+              startTurn: (turn) =>
+                Effect.gen(function* () {
+                  const turnNow = yield* DateTime.now;
+                  const runningTurn = {
+                    id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                    providerThreadId: turn.providerThread.id,
+                    nodeId: turn.rootNodeId,
+                    runAttemptId: turn.attemptId,
+                    nativeTurnRef: {
+                      driver,
+                      nativeId: `native:${turn.attemptId}`,
+                      strength: "strong" as const,
+                    },
+                    ordinal: turn.providerTurnOrdinal,
+                    status: "running" as const,
+                    startedAt: turnNow,
+                    completedAt: null,
+                  };
+                  // Emit provider_turn.updated("running") BEFORE transmitting the prompt, as ACP does.
+                  yield* Queue.offer(events, {
+                    type: "provider_turn.updated",
+                    driver,
+                    providerTurn: runningTurn,
+                  });
+                  if (pauseAfterRunningTurnForRun === turn.runId) {
+                    pauseAfterRunningTurnForRun = null;
+                    yield* Deferred.succeed(emittedRunning, undefined);
+                    // Fork prompt transmission into session scope, matching ACP's followPrompt fiber.
+                    yield* Effect.gen(function* () {
+                      yield* Deferred.await(releasePrompt);
+                      const latest =
+                        turn.resolveLatestMessageText === undefined
+                          ? turn.message.text
+                          : yield* turn.resolveLatestMessageText();
+                      yield* Deferred.succeed(promptResolved, latest);
+                      if (latest === null) {
+                        yield* Queue.offer(events, {
+                          type: "provider_turn.updated",
+                          driver,
+                          providerTurn: {
+                            ...runningTurn,
+                            status: "interrupted",
+                            completedAt: turnNow,
+                          },
+                        });
+                        return;
+                      }
+                      submittedPrompts.push({ runId: turn.runId, text: latest });
+                      yield* Queue.offer(events, {
+                        type: "provider_turn.updated",
+                        driver,
+                        providerTurn: {
+                          ...runningTurn,
+                          status: "completed",
+                          completedAt: turnNow,
+                        },
+                      });
+                    }).pipe(Effect.forkIn(sessionScope));
+                    return;
+                  }
+                  submittedPrompts.push({ runId: turn.runId, text: turn.message.text });
+                  yield* Queue.offer(events, {
+                    type: "provider_turn.updated",
+                    driver,
+                    providerTurn: { ...runningTurn, status: "completed", completedAt: turnNow },
+                  });
+                }),
+              steerTurn: () => Effect.die("unused"),
+              interruptTurn: () => Effect.void,
+              respondToRuntimeRequest: () => Effect.die("unused"),
+              readThreadSnapshot: () => Effect.die("unused"),
+              rollbackThread: () => Effect.die("unused"),
+              forkThread: () => Effect.die("unused"),
+            };
+          }),
+      };
+
+      const layerDatabase = SqlitePersistence.layerMemory;
+      const layerLive = ThreadManagementService.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            layerDatabase,
+            ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+            EventStore.layer.pipe(Layer.provide(layerDatabase)),
+            EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "thread-stop-acp-and-watches" },
+              ProviderAdapterRegistry.layerFromAdapters([liveAdapter]),
+              { databaseLayer: layerDatabase, runEffectWorker: false },
+            ),
+          ),
+        ),
+        Layer.provideMerge(ServerSettings.layerTest()),
+        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+
+        const createThread = (threadId: ThreadId, title: string) =>
+          orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:thread-stop"),
+            title,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+        // Part 1: ACP emits running provider turn before prompt submission; Stop clears cohort delivery
+        // while app run stays running, and resolveLatestMessageText returns null so no prompt is sent.
+        const gp = ThreadId.make("thread:acp-gp");
+        yield* createThread(gp, "GP");
+        yield* send(gp, "gp work", "start_immediately");
+        const child = yield* delegate(gp, "acp child");
+        const childRun = (yield* orchestrator.getThreadProjection(child)).runs[0]!;
+        const older = yield* delegate(child, "acp older");
+        yield* TestClock.adjust("1 second");
+        const stopCmd = CommandId.make("stop:acp-window");
+        yield* orchestrator.dispatch({ type: "thread.stop", commandId: stopCmd, threadId: gp });
+        const delayed = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+        yield* sql`
+          UPDATE orchestration_v2_effect_outbox
+          SET available_at = ${delayed}
+          WHERE effect_type = 'thread.stop-delegated'
+        `;
+        yield* TestClock.adjust("1 second");
+        const nowComplete = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`evt:complete:${childRun.id}`),
+              type: "run.updated",
+              threadId: child,
+              runId: childRun.id,
+              ...(childRun.rootNodeId === null ? {} : { nodeId: childRun.rootNodeId }),
+              providerInstanceId: childRun.providerInstanceId,
+              occurredAt: nowComplete,
+              payload: { ...childRun, status: "completed", completedAt: nowComplete },
+            },
+          ],
+        });
+        const olderRun = (yield* orchestrator.getThreadProjection(older)).runs[0]!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`evt:msg:${older}`),
+              type: "message.updated",
+              threadId: older,
+              runId: olderRun.id,
+              providerInstanceId: olderRun.providerInstanceId,
+              occurredAt: nowComplete,
+              payload: {
+                id: MessageId.make(`msg:reply:${older}`),
+                threadId: older,
+                runId: olderRun.id,
+                nodeId: null,
+                role: "assistant",
+                text: "ACP_DISPOSED_RESULT",
+                attachments: [],
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "server",
+                createdAt: nowComplete,
+                updatedAt: nowComplete,
+              },
+            },
+            {
+              id: EventId.make(`evt:complete:${olderRun.id}`),
+              type: "run.updated",
+              threadId: older,
+              runId: olderRun.id,
+              ...(olderRun.rootNodeId === null ? {} : { nodeId: olderRun.rootNodeId }),
+              providerInstanceId: olderRun.providerInstanceId,
+              occurredAt: nowComplete,
+              payload: { ...olderRun, status: "completed", completedAt: nowComplete },
+            },
+          ],
+        });
+        yield* orchestrator.recoverDelegatedTasks;
+        const projBefore = yield* orchestrator.getThreadProjection(child);
+        const delivery = projBefore.runs.find((run) => run.id === childRun.id)!.delegatedCompletion
+          ?.delivery;
+        assert.isNotNull(delivery);
+        let wakeRun = projBefore.runs.find((run) => run.userMessageId === delivery!.messageId);
+        if (wakeRun === undefined) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("wake:acp-window"),
+            threadId: child,
+            messageId: delivery!.messageId,
+            text: "Delegated task acp older [completed]: ACP_DISPOSED_RESULT",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            delegatedCompletion: {
+              parentRunId: childRun.id,
+              generation: delivery!.generation,
+              taskIds: delivery!.taskIds,
+            },
+          });
+          wakeRun = (yield* orchestrator.getThreadProjection(child)).runs.find(
+            (run) => run.userMessageId === delivery!.messageId,
+          );
+        }
+        assert.isDefined(wakeRun);
+
+        const providerTurnRunningPersisted = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.threadId === child &&
+              event.type === "provider-turn.updated" &&
+              event.payload.status === "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        pauseAfterRunningTurnForRun = wakeRun!.id;
+        yield* worker.drain();
+        yield* Deferred.await(emittedRunning);
+        yield* Fiber.join(providerTurnRunningPersisted);
+        // Verify the provider turn is persisted as running while the app run is still running.
+        const projDuringAcpWindow = yield* orchestrator.getThreadProjection(child);
+        assert.equal(
+          projDuringAcpWindow.runs.find((run) => run.id === wakeRun!.id)?.status,
+          "running",
+        );
+        assert.isTrue(projDuringAcpWindow.providerTurns.some((turn) => turn.status === "running"));
+
+        yield* threads.stopDelegatedTasks({
+          threadId: gp,
+          commandId: stopCmd,
+          settleOutbox: true,
+        });
+        // Stop queued the interrupt and cleared cohort delivery while the app run is still running.
+        const projAfterStop = yield* orchestrator.getThreadProjection(child);
+        assert.equal(projAfterStop.runs.find((run) => run.id === wakeRun!.id)?.status, "running");
+        assert.isNull(
+          projAfterStop.runs.find((run) => run.id === childRun.id)?.delegatedCompletion?.delivery,
+        );
+
+        yield* Deferred.succeed(releasePrompt, undefined);
+        const resolvedAfterStop = yield* Deferred.await(promptResolved);
+        assert.isNull(resolvedAfterStop);
+        assert.isUndefined(submittedPrompts.find((entry) => entry.runId === wakeRun!.id));
+
+        // Part 2: Delayed scoped Stop removes pre-cutoff watches while preserving post-cutoff thread & PR watches.
+        const watchParent = ThreadId.make("thread:watch-parent");
+        const watchTargetPre = ThreadId.make("thread:watch-target-pre");
+        const watchTargetPost = ThreadId.make("thread:watch-target-post");
+        yield* createThread(watchParent, "Watch Parent");
+        yield* createThread(watchTargetPre, "Pre Target");
+        yield* createThread(watchTargetPost, "Post Target");
+        yield* send(watchParent, "parent work", "start_immediately");
+        const watchChild = yield* delegate(watchParent, "watch child");
+        const preWatchAt = yield* DateTime.now;
+        yield* TestClock.adjust("1 second");
+        const stopWatchesCmd = CommandId.make("stop:watches-cutoff");
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: stopWatchesCmd,
+          threadId: watchParent,
+        });
+        const delayedWatch = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+        yield* sql`
+          UPDATE orchestration_v2_effect_outbox
+          SET available_at = ${delayedWatch}
+          WHERE effect_type = 'thread.stop-delegated'
+        `;
+        yield* TestClock.adjust("2 seconds");
+        const postWatchAt = yield* DateTime.now;
+        assert.isTrue(DateTime.isGreaterThan(postWatchAt, preWatchAt));
+        const preWatchIso = DateTime.formatIso(preWatchAt);
+        const postWatchIso = DateTime.formatIso(postWatchAt);
+        const watchChildProj = yield* orchestrator.getThreadProjection(watchChild);
+        const withWatches = {
+          ...watchChildProj.thread,
+          threadWatches: [
+            { targetThreadId: watchTargetPre, mode: "once" as const, createdAt: preWatchIso },
+            { targetThreadId: watchTargetPost, mode: "once" as const, createdAt: postWatchIso },
+          ],
+          pullRequests: [
+            {
+              host: "github",
+              repository: "org/repo",
+              number: 1,
+              url: "https://github.com/org/repo/pull/1",
+              source: "manual" as const,
+              linkedAt: preWatchIso,
+              snapshot: null,
+              stack: null,
+              watch: {
+                startedAt: preWatchIso,
+                headSha: null,
+                failedChecks: [],
+                passed: false,
+                passedChecks: [],
+                remarksThrough: preWatchIso,
+                remarkIds: [],
+                conflicting: false,
+                wakes: 0,
+              },
+            },
+            {
+              host: "github",
+              repository: "org/repo",
+              number: 2,
+              url: "https://github.com/org/repo/pull/2",
+              source: "manual" as const,
+              linkedAt: postWatchIso,
+              snapshot: null,
+              stack: null,
+              watch: {
+                startedAt: postWatchIso,
+                headSha: null,
+                failedChecks: [],
+                passed: false,
+                passedChecks: [],
+                remarksThrough: postWatchIso,
+                remarkIds: [],
+                conflicting: false,
+                wakes: 0,
+              },
+            },
+          ],
+        };
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("evt:thread-watches"),
+              type: "thread.watch-updated",
+              threadId: watchChild,
+              providerInstanceId: watchChildProj.thread.providerInstanceId,
+              occurredAt: postWatchAt,
+              payload: withWatches,
+            },
+            {
+              id: EventId.make("evt:pr-watches"),
+              type: "thread.pull-request-synced",
+              threadId: watchChild,
+              providerInstanceId: watchChildProj.thread.providerInstanceId,
+              occurredAt: postWatchAt,
+              payload: withWatches,
+            },
+          ],
+        });
+
+        yield* threads.stopDelegatedTasks({
+          threadId: watchParent,
+          commandId: stopWatchesCmd,
+          settleOutbox: true,
+        });
+        const watchChildAfter = (yield* orchestrator.getThreadProjection(watchChild)).thread;
+        assert.deepEqual(
+          (watchChildAfter.threadWatches ?? []).map((watch) => watch.targetThreadId),
+          [watchTargetPost],
+        );
+        const pr1 = (watchChildAfter.pullRequests ?? []).find((link) => link.number === 1);
+        const pr2 = (watchChildAfter.pullRequests ?? []).find((link) => link.number === 2);
+        assert.isUndefined(pr1?.watch);
+        assert.isDefined(pr2?.watch);
+      }).pipe(Effect.provide(layerLive));
+    }).pipe(Effect.scoped),
+);
