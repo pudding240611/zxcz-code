@@ -570,10 +570,16 @@ const controlRoute = HttpRouter.add(
           ? undefined
           : { organization: session.managedPolicy.organization, maxRuntimeMode };
       const limits = narrowToCeiling(rawLimits, managedCeiling) ?? rawLimits;
-      const activeRunModes = yield* threads
-        .getThreadRecords(shell.value.id, ["runs", "attempts", "providerTurns"])
+      const activeRunCheck = yield* threads
+        .getThreadRecords(shell.value.id, [
+          "runs",
+          "attempts",
+          "providerTurns",
+          "providerThreads",
+          "providerSessions",
+        ])
         .pipe(
-          Effect.map(({ runs, attempts, providerTurns }) => {
+          Effect.map(({ runs, attempts, providerTurns, providerThreads, providerSessions }) => {
             const activeRun = runs.findLast(isActiveRun);
             // Automatic sends queue while a run is preparing/starting, waiting after its turn,
             // or has no live running provider turn (see CommandPolicy.resolveDeliveryIntent).
@@ -589,14 +595,25 @@ const controlRoute = HttpRouter.add(
             ) {
               return undefined;
             }
-            // Match Orchestrator.turnStartedModes fallback when startedModes is not yet recorded.
-            return (
-              attempts.find((attempt) => attempt.id === activeRun.activeAttemptId)
-                ?.startedModes ?? {
-                runtimeMode: "full-access" as const,
-                interactionMode: "default" as const,
-              }
+            const providerThread = providerThreads.find(
+              (candidate) => candidate.id === activeRun.providerThreadId,
             );
+            const providerSession =
+              providerThread?.providerSessionId == null
+                ? undefined
+                : providerSessions.find(
+                    (candidate) => candidate.id === providerThread.providerSessionId,
+                  );
+            // Match Orchestrator.turnStartedModes fallback when startedModes is not yet recorded.
+            const modes = attempts.find((attempt) => attempt.id === activeRun.activeAttemptId)
+              ?.startedModes ?? {
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+            };
+            return {
+              modes,
+              steersActiveTurn: providerSession?.capabilities.turns.supportsActiveSteering === true,
+            };
           }),
           Effect.orElseSucceed(() => undefined),
         );
@@ -606,8 +623,9 @@ const controlRoute = HttpRouter.add(
           interactionMode: shell.value.interactionMode,
         }) !== undefined;
       const activeRunModeExceeded =
-        activeRunModes !== undefined &&
-        exceededDispatchModeLimit(limits, activeRunModes) !== undefined;
+        activeRunCheck !== undefined &&
+        exceededDispatchModeLimit(limits, activeRunCheck.modes) !== undefined;
+      const sendBlockedByActiveTurn = activeRunModeExceeded && activeRunCheck.steersActiveTurn;
       if (linkOriginIsFenced(origin) && shell.value.linkOrigin?.sessionId !== origin.sessionId) {
         availability = {
           canSend: false,
@@ -617,7 +635,7 @@ const controlRoute = HttpRouter.add(
           reason: "fenced",
           label: null,
         };
-      } else if (shellModeExceeded || activeRunModeExceeded) {
+      } else if (shellModeExceeded || sendBlockedByActiveTurn) {
         availability = {
           canSend: false,
           // Interrupt checks thread shell modes, so Stop stays available when only the active turn exceeds the ceiling.
@@ -631,8 +649,8 @@ const controlRoute = HttpRouter.add(
         availability = {
           canSend: true,
           canInterrupt: true,
-          canApprove: session.client.access === "full-access",
-          canAnswerQuestions: true,
+          canApprove: session.client.access === "full-access" && !activeRunModeExceeded,
+          canAnswerQuestions: !activeRunModeExceeded,
           reason: null,
           label: null,
         };

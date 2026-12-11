@@ -84,6 +84,8 @@ const serveBox = Effect.gen(function* () {
     runs: ReadonlyArray<Record<string, unknown>>;
     attempts: ReadonlyArray<Record<string, unknown>>;
     providerTurns: ReadonlyArray<Record<string, unknown>>;
+    providerThreads?: ReadonlyArray<Record<string, unknown>>;
+    providerSessions?: ReadonlyArray<Record<string, unknown>>;
   }>({ runs: [], attempts: [], providerTurns: [] });
   const sentMessages = yield* Ref.make<ReadonlyArray<{ threadId: ThreadId; text: string }>>([]);
   const interruptedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
@@ -119,6 +121,8 @@ const serveBox = Effect.gen(function* () {
           runs: records.runs,
           attempts: records.attempts,
           providerTurns: records.providerTurns,
+          providerThreads: records.providerThreads ?? [],
+          providerSessions: records.providerSessions ?? [],
           runtimeRequests: [
             {
               id: RuntimeRequestId.make("approval:1"),
@@ -645,9 +649,16 @@ it.effect(
           }),
         ).toMatchObject({ canSend: true, canInterrupt: true, reason: null });
 
-        // A live running provider turn above the link ceiling blocks Send while keeping Stop available.
+        // A live running provider turn above the link ceiling blocks Send only when automatic sends steer into it.
         yield* Ref.set(b.linkedRunRecords, {
-          runs: [{ id: "run:live", status: "running", activeAttemptId: "attempt:live" }],
+          runs: [
+            {
+              id: "run:live",
+              status: "running",
+              activeAttemptId: "attempt:live",
+              providerThreadId: "pt:steer",
+            },
+          ],
           attempts: [
             {
               id: "attempt:live",
@@ -656,6 +667,10 @@ it.effect(
             },
           ],
           providerTurns: [{ runAttemptId: "attempt:live", status: "running" }],
+          providerThreads: [{ id: "pt:steer", providerSessionId: "ps:steer" }],
+          providerSessions: [
+            { id: "ps:steer", capabilities: { turns: { supportsActiveSteering: true } } },
+          ],
         });
         expect(
           yield* a.relay.controlState({
@@ -668,6 +683,48 @@ it.effect(
           canApprove: false,
           canAnswerQuestions: false,
           reason: "mode_limited",
+          label: "Box",
+        });
+
+        // For providers without active steering (e.g. ACP with queued messages), Send still queues behind the turn.
+        yield* Ref.set(b.linkedRunRecords, {
+          runs: [
+            {
+              id: "run:acp",
+              status: "running",
+              activeAttemptId: "attempt:acp",
+              providerThreadId: "pt:acp",
+            },
+          ],
+          attempts: [
+            {
+              id: "attempt:acp",
+              status: "running",
+              startedModes: { runtimeMode: "full-access", interactionMode: "default" },
+            },
+          ],
+          providerTurns: [{ runAttemptId: "attempt:acp", status: "running" }],
+          providerThreads: [{ id: "pt:acp", providerSessionId: "ps:acp" }],
+          providerSessions: [
+            {
+              id: "ps:acp",
+              capabilities: {
+                turns: { supportsActiveSteering: false, supportsQueuedMessages: true },
+              },
+            },
+          ],
+        });
+        expect(
+          yield* a.relay.controlState({
+            environmentId: box.environmentId,
+            threadId: boxLinkedThread,
+          }),
+        ).toEqual({
+          canSend: true,
+          canInterrupt: true,
+          canApprove: false,
+          canAnswerQuestions: false,
+          reason: null,
           label: "Box",
         });
         yield* Ref.set(b.linkedRunRecords, { runs: [], attempts: [], providerTurns: [] });
