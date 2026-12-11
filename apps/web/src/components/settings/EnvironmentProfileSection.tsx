@@ -1,23 +1,48 @@
 import { useAtomValue } from "@effect/atom-react";
+import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
 import {
+  AuthAccessReadScope,
   DEFAULT_ENVIRONMENT_PROFILE_SETTINGS,
   EnvironmentProfileId,
+  isValidNonSecretMcpUrl,
+  RoamingEntrySlug,
+  RoamingEnvVarName,
   type EnvironmentId,
   type EnvironmentProfileId as EnvironmentProfileIdType,
+  type ProfileRoamingPushResult,
+  type RoamingMcpTemplate,
+  type RoamingSkill,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
 
+import { peerLinkEnvironment } from "../../state/peerLinks";
+import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { Textarea } from "../ui/textarea";
 import { SettingsSection } from "./settingsLayout";
 
 const commandOptions = { reportFailure: false, reportDefect: false } as const;
 const isProfileId = Schema.is(EnvironmentProfileId);
+const isEntrySlug = Schema.is(RoamingEntrySlug);
+const isEnvVarName = Schema.is(RoamingEnvVarName);
+
+const parseEnvVarList = (raw: string): ReadonlyArray<string> | null => {
+  const tokens = raw
+    .split(/[\s,]+/u)
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0);
+  const unique = [...new Set(tokens)];
+  if (unique.length > 8) return null;
+  if (!unique.every((token) => isEnvVarName(token))) return null;
+  return unique;
+};
 
 export function EnvironmentProfileSection({
   environmentId,
@@ -27,14 +52,60 @@ export function EnvironmentProfileSection({
   const gt = useGT();
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const current = config?.settings?.environmentProfile ?? DEFAULT_ENVIRONMENT_PROFILE_SETTINGS;
+  const supportsRoaming = config?.environment.capabilities.profileRoaming === true;
   const canUpdateSettings = useAtomValue(
     serverEnvironment.updateSettings.permissionAtom(environmentId),
   );
+  const canSaveRoaming = useAtomValue(
+    peerLinkEnvironment.saveProfileRoaming.permissionAtom(environmentId),
+  );
+  const canClearRoaming = useAtomValue(
+    peerLinkEnvironment.clearProfileRoaming.permissionAtom(environmentId),
+  );
+  const canPushRoaming = useAtomValue(
+    peerLinkEnvironment.pushProfileRoaming.permissionAtom(environmentId),
+  );
+  const canReadAccess = useEnvironmentScope(environmentId, AuthAccessReadScope);
+  const offersLinks = canReadAccess && offersLinkedEnvironments(config);
+
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, commandOptions);
+  const saveRoaming = useAtomCommand(peerLinkEnvironment.saveProfileRoaming, commandOptions);
+  const clearRoaming = useAtomCommand(peerLinkEnvironment.clearProfileRoaming, commandOptions);
+  const pushRoaming = useAtomCommand(peerLinkEnvironment.pushProfileRoaming, commandOptions);
+
+  const roamingQuery = useEnvironmentQuery(
+    supportsRoaming ? peerLinkEnvironment.profileRoamingState({ environmentId, input: {} }) : null,
+  );
+  const linksQuery = useEnvironmentQuery(
+    supportsRoaming && offersLinks ? peerLinkEnvironment.list({ environmentId, input: {} }) : null,
+  );
 
   const [customProfile, setCustomProfile] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [skillSlug, setSkillSlug] = useState("");
+  const [skillTitle, setSkillTitle] = useState("");
+  const [skillDescription, setSkillDescription] = useState("");
+  const [skillContent, setSkillContent] = useState("");
+
+  const [mcpSlug, setMcpSlug] = useState("");
+  const [mcpName, setMcpName] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
+  const [mcpDescription, setMcpDescription] = useState("");
+  const [mcpEnvVars, setMcpEnvVars] = useState("");
+
+  const [roamingBusy, setRoamingBusy] = useState(false);
+  const [pushingTargetId, setPushingTargetId] = useState<EnvironmentId | null>(null);
+  const [roamingMessage, setRoamingMessage] = useState<{
+    readonly tone: "success" | "error";
+    readonly text: string;
+  } | null>(null);
+
+  const bundle = roamingQuery.data?.bundle ?? null;
+  const skills = bundle?.skills ?? [];
+  const mcpTemplates = bundle?.mcpTemplates ?? [];
+  const peerLinks = linksQuery.data?.links ?? [];
 
   const saveProfile = async (profile: EnvironmentProfileIdType) => {
     if (!canUpdateSettings || busy) return;
@@ -50,10 +121,207 @@ export function EnvironmentProfileSection({
       return;
     }
     setCustomProfile("");
+    setRoamingMessage(null);
+    if (supportsRoaming) roamingQuery.refresh();
+  };
+
+  const persistBundle = async (
+    nextSkills: ReadonlyArray<RoamingSkill>,
+    nextMcpTemplates: ReadonlyArray<RoamingMcpTemplate>,
+    successText: string,
+  ): Promise<boolean> => {
+    if (!canSaveRoaming || roamingBusy) return false;
+    setRoamingBusy(true);
+    setRoamingMessage(null);
+    const result = await saveRoaming({
+      environmentId,
+      input: { skills: [...nextSkills], mcpTemplates: [...nextMcpTemplates] },
+    });
+    setRoamingBusy(false);
+    if (result._tag === "Failure") {
+      setRoamingMessage({
+        tone: "error",
+        text: gt("Could not save roaming bundle for this profile."),
+      });
+      return false;
+    }
+    setRoamingMessage({ tone: "success", text: successText });
+    return true;
+  };
+
+  const formatPushFailure = (outcome: ProfileRoamingPushResult, peerLabel: string): string => {
+    switch (outcome.reason) {
+      case "profile_mismatch":
+        return gt("{label} is on a different environment profile.", { label: peerLabel });
+      case "insufficient_access":
+        return gt("Pushing roaming bundles requires a full-access link to {label}.", {
+          label: peerLabel,
+        });
+      case "incompatible":
+        return gt("{label} needs an update before it can receive profile roaming bundles.", {
+          label: peerLabel,
+        });
+      case "mode_limit_exceeded":
+        return gt("Managed policy blocks roaming pushes to {label}.", { label: peerLabel });
+      case "disabled":
+        return gt("Linked environments must be enabled on both machines.");
+      case "unreachable":
+        return gt("Could not reach {label}.", { label: peerLabel });
+      default:
+        return (
+          outcome.message ?? gt("Could not push roaming bundle to {label}.", { label: peerLabel })
+        );
+    }
+  };
+
+  const handleAddSkill = async () => {
+    const slug = skillSlug.trim().toLowerCase();
+    const title = skillTitle.trim();
+    const description = skillDescription.trim();
+    const content = skillContent.trim();
+    if (!isEntrySlug(slug) || title.length === 0 || content.length === 0) return;
+    const nextSkills = [
+      ...skills.filter((item) => item.slug !== slug),
+      { slug, title, description, content },
+    ];
+    const ok = await persistBundle(
+      nextSkills,
+      mcpTemplates,
+      gt("Saved approved skill '{slug}' to profile '{profile}'.", {
+        slug,
+        profile: current.profile,
+      }),
+    );
+    if (ok) {
+      setSkillSlug("");
+      setSkillTitle("");
+      setSkillDescription("");
+      setSkillContent("");
+    }
+  };
+
+  const handleRemoveSkill = async (slug: string) => {
+    await persistBundle(
+      skills.filter((item) => item.slug !== slug),
+      mcpTemplates,
+      gt("Removed skill '{slug}'.", { slug }),
+    );
+  };
+
+  const handleAddMcpTemplate = async () => {
+    const slug = mcpSlug.trim().toLowerCase();
+    const name = mcpName.trim();
+    const url = mcpUrl.trim();
+    const description = mcpDescription.trim();
+    const envVars = parseEnvVarList(mcpEnvVars);
+    if (
+      !isEntrySlug(slug) ||
+      name.length === 0 ||
+      !isValidNonSecretMcpUrl(url) ||
+      envVars === null
+    ) {
+      return;
+    }
+    const nextTemplates: ReadonlyArray<RoamingMcpTemplate> = [
+      ...mcpTemplates.filter((item) => item.slug !== slug),
+      {
+        slug,
+        name,
+        description,
+        transport: "http",
+        url,
+        requiredEnvVars: [...envVars],
+      },
+    ];
+    const ok = await persistBundle(
+      skills,
+      nextTemplates,
+      gt("Saved MCP template '{slug}' to profile '{profile}'.", {
+        slug,
+        profile: current.profile,
+      }),
+    );
+    if (ok) {
+      setMcpSlug("");
+      setMcpName("");
+      setMcpUrl("");
+      setMcpDescription("");
+      setMcpEnvVars("");
+    }
+  };
+
+  const handleRemoveMcpTemplate = async (slug: string) => {
+    await persistBundle(
+      skills,
+      mcpTemplates.filter((item) => item.slug !== slug),
+      gt("Removed MCP template '{slug}'.", { slug }),
+    );
+  };
+
+  const handleClearBundle = async () => {
+    if (!canClearRoaming || roamingBusy) return;
+    setRoamingBusy(true);
+    setRoamingMessage(null);
+    const result = await clearRoaming({ environmentId, input: {} });
+    setRoamingBusy(false);
+    if (result._tag === "Failure") {
+      setRoamingMessage({
+        tone: "error",
+        text: gt("Could not clear roaming bundle for this profile."),
+      });
+      return;
+    }
+    setRoamingMessage({
+      tone: "success",
+      text: gt("Cleared roaming bundle for profile '{profile}'.", { profile: current.profile }),
+    });
+  };
+
+  const handlePushToPeer = async (targetEnvironmentId: EnvironmentId, peerLabel: string) => {
+    if (!canPushRoaming || pushingTargetId !== null) return;
+    setPushingTargetId(targetEnvironmentId);
+    setRoamingMessage(null);
+    const result = await pushRoaming({
+      environmentId,
+      input: { environmentId: targetEnvironmentId },
+    });
+    setPushingTargetId(null);
+    if (result._tag === "Failure") {
+      setRoamingMessage({
+        tone: "error",
+        text: gt("Could not push roaming bundle to {label}.", { label: peerLabel }),
+      });
+      return;
+    }
+    const outcome = result.value;
+    if (!outcome.ok) {
+      setRoamingMessage({ tone: "error", text: formatPushFailure(outcome, peerLabel) });
+      return;
+    }
+    setRoamingMessage({
+      tone: "success",
+      text: gt("Pushed profile '{profile}' (rev {revision}) to {label}.", {
+        profile: outcome.profile,
+        revision: String(outcome.revision),
+        label: peerLabel,
+      }),
+    });
   };
 
   const trimmedCustom = customProfile.trim().toLowerCase();
   const customValid = trimmedCustom.length > 0 && isProfileId(trimmedCustom);
+  const skillFormValid =
+    isEntrySlug(skillSlug.trim().toLowerCase()) &&
+    skillTitle.trim().length > 0 &&
+    skillContent.trim().length > 0;
+  const mcpEnvValid = parseEnvVarList(mcpEnvVars) !== null;
+  const mcpUrlTrimmed = mcpUrl.trim();
+  const mcpUrlValid = mcpUrlTrimmed.length > 0 && isValidNonSecretMcpUrl(mcpUrlTrimmed);
+  const mcpFormValid =
+    isEntrySlug(mcpSlug.trim().toLowerCase()) &&
+    mcpName.trim().length > 0 &&
+    mcpUrlValid &&
+    mcpEnvValid;
 
   return (
     <SettingsSection id="environment-profile" title={gt("Environment profile")}>
@@ -118,6 +386,319 @@ export function EnvironmentProfileSection({
             <T>Switch profile</T>
           </Button>
         </form>
+
+        {supportsRoaming ? (
+          <div className="grid gap-4 border-t border-border pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="grid gap-1">
+                <span className="text-sm font-medium">
+                  <T>Profile roaming bundle</T>
+                </span>
+                <p className="text-xs text-muted-foreground">
+                  {gt(
+                    "Carry approved Markdown skills and non-secret HTTPS/loopback MCP templates between environments on the same profile via explicit Hub push.",
+                  )}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {bundle ? (
+                  <Badge variant="outline">
+                    {gt("Rev {revision}", { revision: String(bundle.revision) })}
+                  </Badge>
+                ) : null}
+                {bundle?.source ? (
+                  <Badge variant="secondary">
+                    {gt("Synced from {label}", { label: bundle.source.label })}
+                  </Badge>
+                ) : null}
+                {canClearRoaming && (skills.length > 0 || mcpTemplates.length > 0) ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={roamingBusy}
+                    onClick={() => void handleClearBundle()}
+                  >
+                    <T>Clear bundle</T>
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+
+            {roamingMessage ? (
+              <p
+                role={roamingMessage.tone === "error" ? "alert" : "status"}
+                className={
+                  roamingMessage.tone === "error"
+                    ? "text-xs text-destructive"
+                    : "text-xs text-muted-foreground"
+                }
+              >
+                {roamingMessage.text}
+              </p>
+            ) : null}
+
+            {roamingQuery.data?.skillsDirectory ? (
+              <p className="truncate font-mono text-xs text-muted-foreground">
+                {gt("Skills path: {path}", { path: roamingQuery.data.skillsDirectory })}
+              </p>
+            ) : null}
+
+            <div className="grid gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {gt("Approved skills ({count})", { count: String(skills.length) })}
+              </span>
+              {skills.length > 0 ? (
+                <div className="grid gap-1.5">
+                  {skills.map((skill) => (
+                    <div
+                      key={skill.slug}
+                      className="flex items-start justify-between gap-2 rounded-md border border-border px-3 py-2"
+                    >
+                      <div className="grid min-w-0 gap-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-medium">{skill.title}</span>
+                          <Badge variant="outline">{skill.slug}</Badge>
+                        </div>
+                        {skill.description ? (
+                          <span className="text-xs text-muted-foreground">{skill.description}</span>
+                        ) : null}
+                      </div>
+                      {canSaveRoaming ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={roamingBusy}
+                          onClick={() => void handleRemoveSkill(skill.slug)}
+                        >
+                          <T>Remove</T>
+                        </Button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {canSaveRoaming ? (
+                <form
+                  className="grid gap-2 rounded-md border border-border p-3"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (!skillFormValid) return;
+                    void handleAddSkill();
+                  }}
+                >
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <Input
+                      size="sm"
+                      value={skillSlug}
+                      disabled={roamingBusy}
+                      onChange={(event) => setSkillSlug(event.target.value)}
+                      placeholder={gt("Skill slug (e.g. release-check)")}
+                      aria-label={gt("Skill slug")}
+                    />
+                    <Input
+                      size="sm"
+                      value={skillTitle}
+                      disabled={roamingBusy}
+                      onChange={(event) => setSkillTitle(event.target.value)}
+                      placeholder={gt("Skill title")}
+                      aria-label={gt("Skill title")}
+                    />
+                  </div>
+                  <Input
+                    size="sm"
+                    value={skillDescription}
+                    disabled={roamingBusy}
+                    onChange={(event) => setSkillDescription(event.target.value)}
+                    placeholder={gt("Short description (optional)")}
+                    aria-label={gt("Skill description")}
+                  />
+                  <Textarea
+                    rows={3}
+                    size="sm"
+                    value={skillContent}
+                    disabled={roamingBusy}
+                    onChange={(event) => setSkillContent(event.target.value)}
+                    placeholder={gt("Approved Markdown instructions…")}
+                    aria-label={gt("Skill Markdown content")}
+                  />
+                  <div className="flex justify-end">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      type="submit"
+                      disabled={roamingBusy || !skillFormValid}
+                    >
+                      <T>Save skill</T>
+                    </Button>
+                  </div>
+                </form>
+              ) : null}
+            </div>
+
+            <div className="grid gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {gt("Non-secret MCP templates ({count})", { count: String(mcpTemplates.length) })}
+              </span>
+              {mcpTemplates.length > 0 ? (
+                <div className="grid gap-1.5">
+                  {mcpTemplates.map((template) => (
+                    <div
+                      key={template.slug}
+                      className="flex items-start justify-between gap-2 rounded-md border border-border px-3 py-2"
+                    >
+                      <div className="grid min-w-0 gap-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-medium">{template.name}</span>
+                          <Badge variant="outline">{template.slug}</Badge>
+                        </div>
+                        <span className="truncate font-mono text-xs text-muted-foreground">
+                          {template.url}
+                        </span>
+                        {template.requiredEnvVars.length > 0 ? (
+                          <span className="text-xs text-muted-foreground">
+                            {gt("Local env vars: {vars}", {
+                              vars: template.requiredEnvVars.join(", "),
+                            })}
+                          </span>
+                        ) : null}
+                      </div>
+                      {canSaveRoaming ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={roamingBusy}
+                          onClick={() => void handleRemoveMcpTemplate(template.slug)}
+                        >
+                          <T>Remove</T>
+                        </Button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {canSaveRoaming ? (
+                <form
+                  className="grid gap-2 rounded-md border border-border p-3"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (!mcpFormValid) return;
+                    void handleAddMcpTemplate();
+                  }}
+                >
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <Input
+                      size="sm"
+                      value={mcpSlug}
+                      disabled={roamingBusy}
+                      onChange={(event) => setMcpSlug(event.target.value)}
+                      placeholder={gt("Template slug (e.g. docs-mcp)")}
+                      aria-label={gt("MCP template slug")}
+                    />
+                    <Input
+                      size="sm"
+                      value={mcpName}
+                      disabled={roamingBusy}
+                      onChange={(event) => setMcpName(event.target.value)}
+                      placeholder={gt("Template name")}
+                      aria-label={gt("MCP template name")}
+                    />
+                  </div>
+                  <Input
+                    size="sm"
+                    value={mcpUrl}
+                    disabled={roamingBusy}
+                    onChange={(event) => setMcpUrl(event.target.value)}
+                    placeholder={gt("https://mcp.example.com/sse (no tokens or credentials)")}
+                    aria-label={gt("MCP template URL")}
+                  />
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <Input
+                      size="sm"
+                      value={mcpDescription}
+                      disabled={roamingBusy}
+                      onChange={(event) => setMcpDescription(event.target.value)}
+                      placeholder={gt("Short description (optional)")}
+                      aria-label={gt("MCP template description")}
+                    />
+                    <Input
+                      size="sm"
+                      value={mcpEnvVars}
+                      disabled={roamingBusy}
+                      onChange={(event) => setMcpEnvVars(event.target.value)}
+                      placeholder={gt("Required env var names (e.g. DOCS_TOKEN)")}
+                      aria-label={gt("Required environment variable names")}
+                    />
+                  </div>
+                  {mcpUrlTrimmed.length > 0 && !mcpUrlValid ? (
+                    <p className="text-xs text-destructive">
+                      {gt(
+                        "Use an https:// or loopback http:// URL without credentials, fragments, or secret query params.",
+                      )}
+                    </p>
+                  ) : null}
+                  {!mcpEnvValid ? (
+                    <p className="text-xs text-destructive">
+                      {gt("Environment variable names must be UPPER_SNAKE_CASE (up to 8).")}
+                    </p>
+                  ) : null}
+                  <div className="flex justify-end">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      type="submit"
+                      disabled={roamingBusy || !mcpFormValid}
+                    >
+                      <T>Save MCP template</T>
+                    </Button>
+                  </div>
+                </form>
+              ) : null}
+            </div>
+
+            {offersLinks && peerLinks.length > 0 ? (
+              <div className="grid gap-2">
+                <span className="text-xs font-medium text-muted-foreground">
+                  <T>Push active profile to linked environment</T>
+                </span>
+                <div className="grid gap-1.5">
+                  {peerLinks.map((peer) => {
+                    const eligible = peer.access === "full-access" && canPushRoaming;
+                    return (
+                      <div
+                        key={peer.environmentId}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-medium">{peer.label}</span>
+                          <Badge variant="outline">{peer.access}</Badge>
+                          {peer.access !== "full-access" ? (
+                            <span className="text-xs text-muted-foreground">
+                              <T>Requires full-access link</T>
+                            </span>
+                          ) : null}
+                        </div>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={!eligible || pushingTargetId !== null}
+                          onClick={() => void handlePushToPeer(peer.environmentId, peer.label)}
+                        >
+                          {pushingTargetId === peer.environmentId ? (
+                            <T>Pushing…</T>
+                          ) : (
+                            <T>Push bundle</T>
+                          )}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </SettingsSection>
   );

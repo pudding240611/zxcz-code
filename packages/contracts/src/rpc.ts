@@ -245,6 +245,7 @@ import {
 } from "./guestShare.ts";
 import { PullRequestReviewGuideResult } from "./pullRequestReviewGuide.ts";
 import * as Memory from "./memory.ts";
+import * as ProfileRoaming from "./profileRoaming.ts";
 import * as OptimizationProposals from "./optimizationProposals.ts";
 import * as UpstreamRadar from "./upstreamRadar.ts";
 import {
@@ -636,6 +637,10 @@ export const WS_METHODS = {
   peerLinksThreadRespond: "peerLinks.threadRespond",
   peerLinksPairClient: "peerLinks.pairClient",
   peerLinksPairLink: "peerLinks.pairLink",
+  profileRoamingGet: "profileRoaming.get",
+  profileRoamingSave: "profileRoaming.save",
+  profileRoamingClear: "profileRoaming.clear",
+  profileRoamingPush: "profileRoaming.push",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1106,6 +1111,35 @@ const WsPeerLinksPairLinkRpc = Rpc.make(WS_METHODS.peerLinksPairLink, {
 const WsPeerLinksAnswerRequestRpc = Rpc.make(WS_METHODS.peerLinksAnswerRequest, {
   payload: PeerLinkRequestAnswerInput,
   error: Schema.Union([PeerLinkRequestError, EnvironmentAuthorizationError]),
+});
+
+const ProfileRoamingRpcError = Schema.Union([
+  ProfileRoaming.ProfileRoamingError,
+  EnvironmentAuthorizationError,
+]);
+
+const WsProfileRoamingGetRpc = Rpc.make(WS_METHODS.profileRoamingGet, {
+  payload: Schema.Struct({}),
+  success: ProfileRoaming.ProfileRoamingState,
+  error: ProfileRoamingRpcError,
+});
+
+const WsProfileRoamingSaveRpc = Rpc.make(WS_METHODS.profileRoamingSave, {
+  payload: ProfileRoaming.ProfileRoamingSaveInput,
+  success: ProfileRoaming.ProfileRoamingState,
+  error: ProfileRoamingRpcError,
+});
+
+const WsProfileRoamingClearRpc = Rpc.make(WS_METHODS.profileRoamingClear, {
+  payload: Schema.Struct({}),
+  success: ProfileRoaming.ProfileRoamingState,
+  error: ProfileRoamingRpcError,
+});
+
+const WsProfileRoamingPushRpc = Rpc.make(WS_METHODS.profileRoamingPush, {
+  payload: ProfileRoaming.ProfileRoamingPushInput,
+  success: ProfileRoaming.ProfileRoamingPushResult,
+  error: ProfileRoamingRpcError,
 });
 
 // No in-tree caller; installed Swift TestFlight builds still request it.
@@ -2764,6 +2798,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksThreadHistoryPageRpc,
   WsPeerLinksThreadItemRpc,
   WsPeerLinksThreadControlStateRpc,
+  WsProfileRoamingGetRpc,
+  WsProfileRoamingSaveRpc,
+  WsProfileRoamingClearRpc,
+  WsProfileRoamingPushRpc,
   WsPeerLinksThreadSendRpc,
   WsPeerLinksThreadInterruptRpc,
   WsPeerLinksThreadRespondRpc,

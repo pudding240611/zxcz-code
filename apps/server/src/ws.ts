@@ -11,6 +11,7 @@ import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
+import * as ProfileRoamingService from "./environment/ProfileRoamingService.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -1610,6 +1611,7 @@ export const layerWsRpc = (
       const peerLinks = yield* PeerLinks.PeerLinks;
       const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
       const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
+      const profileRoaming = yield* ProfileRoamingService.ProfileRoamingService;
       const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
@@ -3021,6 +3023,10 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input)),
           ),
+        [WS_METHODS.profileRoamingGet]: () => profileRoaming.get(),
+        [WS_METHODS.profileRoamingSave]: (input) => profileRoaming.save(input),
+        [WS_METHODS.profileRoamingClear]: () => profileRoaming.clear(),
+        [WS_METHODS.profileRoamingPush]: (input) => profileRoaming.push(input),
         [WS_METHODS.serverGetSettings]: (_input) =>
           Effect.map(serverSettings.getSettings, (settings) =>
             ServerSettings.redactServerSettingsForClient(settings, settingsClient),
@@ -3998,6 +4004,7 @@ export const layer = Layer.unwrap(
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
+    const profileRoaming = yield* ProfileRoamingService.ProfileRoamingService;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const sql = yield* SqlClient.SqlClient;
     const privateMemory = Option.getOrUndefined(
@@ -4213,10 +4220,15 @@ export const layer = Layer.unwrap(
                   reviewGuides,
                 ),
               ),
-              Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
-              Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
-              Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
-              Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+                  Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests),
+                  Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay),
+                  Layer.succeed(ProfileRoamingService.ProfileRoamingService, profileRoaming),
+                  Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

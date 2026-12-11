@@ -50,6 +50,11 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     tag: WS_METHODS.peerLinksNames,
     staleTimeMs: 10_000,
   });
+  const profileRoamingState = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:profile-roaming:get",
+    tag: WS_METHODS.profileRoamingGet,
+    staleTimeMs: 5_000,
+  });
   const controlStateVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
   const refreshLinks = (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>
     Effect.sync(() => {
@@ -205,6 +210,36 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.threadId, input.turnItemId]),
       },
       onSuccess: ({ environmentId }, registry) => refreshLinks(registry, environmentId),
+    }),
+    profileRoamingState,
+    saveProfileRoaming: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:profile-roaming:save",
+      tag: WS_METHODS.profileRoamingSave,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(profileRoamingState({ environmentId, input: {} }));
+        }),
+    }),
+    clearProfileRoaming: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:profile-roaming:clear",
+      tag: WS_METHODS.profileRoamingClear,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(profileRoamingState({ environmentId, input: {} }));
+        }),
+    }),
+    pushProfileRoaming: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:profile-roaming:push",
+      tag: WS_METHODS.profileRoamingPush,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.environmentId]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() => {
+          registry.refresh(profileRoamingState({ environmentId: input.environmentId, input: {} }));
+          registry.refresh(list({ environmentId, input: {} }));
+        }),
     }),
   };
 }
