@@ -1,0 +1,66 @@
+# Fast, low-RAM variant of Dockerfile that installs a verified GitHub Release
+# CLI archive instead of compiling the monorepo from source.
+# Select with: ZX_DOCKERFILE=Dockerfile.release docker compose up -d --build server
+FROM debian:trixie-slim AS package
+ARG ZX_VERSION=0.1.14-fork.30
+ARG ZX_RELEASE_REPO=pudding240611/zxcz-code
+ARG ZX_RELEASE_SHA256_X64=248c6a105a3614f539a9be4238c5097e324961bdd377d1012dfec80def034e0b
+ARG ZX_RELEASE_SHA256_ARM64=53624b03933eb39118ebb9ede00e131b96b639851ce186ebf86de0981f818adb
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) arch="x64"; expected="$ZX_RELEASE_SHA256_X64" ;; \
+      arm64) arch="arm64"; expected="$ZX_RELEASE_SHA256_ARM64" ;; \
+      *) echo "Unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    test -n "$expected"; \
+    archive="t3-${ZX_VERSION}-linux-${arch}.tar.gz"; \
+    url="https://github.com/${ZX_RELEASE_REPO}/releases/download/v${ZX_VERSION}/${archive}"; \
+    curl -fsSL "$url" -o "/tmp/${archive}"; \
+    printf '%s  %s\n' "$expected" "/tmp/${archive}" | sha256sum -c -; \
+    mkdir -p /opt/zxcz; \
+    tar -xzf "/tmp/${archive}" --strip-components=1 -C /opt/zxcz; \
+    rm -f "/tmp/${archive}"
+
+FROM debian:trixie-slim AS egress
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates squid \
+    && rm -rf /var/lib/apt/lists/*
+USER proxy
+CMD ["squid", "-N", "-f", "/etc/squid/isolated.conf"]
+
+FROM debian:trixie-slim AS ingress
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends socat \
+    && rm -rf /var/lib/apt/lists/*
+USER 65534:65534
+# A fixed local port forward, not a general-purpose proxy.
+CMD ["socat", "TCP4-LISTEN:3773,reuseaddr,fork", "TCP4:server:3773"]
+
+FROM node:26.13.1-trixie-slim AS server
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git libatomic1 openssh-client pkg-config python3 ripgrep tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && usermod --login dev --home /state node \
+    && groupmod --new-name dev node \
+    && install -d -o dev -g dev -m 0700 /state \
+    && install -o dev -g dev -m 0600 /dev/null /state/.volume-initialized \
+    && install -d -o dev -g dev /workspace/project
+COPY --from=package /opt/zxcz /opt/zxcz
+ENV HOME=/state \
+    T3_HOME=/state \
+    T3CODE_HOME=/state \
+    TZ=UTC \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    DO_NOT_TRACK=1 \
+    T3CODE_TELEMETRY_ENABLED=false \
+    NPM_CONFIG_PREFIX=/state/.local \
+    PATH="/opt/zxcz:/state/.local/bin:${PATH}"
+USER dev
+WORKDIR /workspace
+EXPOSE 3773
+CMD ["t3", "serve", "--host", "0.0.0.0", "--port", "3773"]
