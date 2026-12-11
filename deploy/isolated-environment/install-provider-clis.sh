@@ -84,10 +84,11 @@ if [ "$install_agy" -eq 1 ]; then
 
   manifest_url="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${agy_platform}.json"
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
+  staged_target=""
+  trap 'rm -rf "$tmp_dir" ${staged_target:+"$staged_target"}' EXIT
 
   echo "Fetching Antigravity manifest (${agy_platform})..."
-  if ! manifest_json="$(curl -fsS "$manifest_url")"; then
+  if ! manifest_json="$(curl -q -fsS --max-redirs 0 "$manifest_url")"; then
     echo "Failed to fetch ${manifest_url}. Under egress allowlist, allow both antigravity-cli-auto-updater-974169037036.us-central1.run.app and storage.googleapis.com, or copy the verified binary from the host." >&2
     exit 1
   fi
@@ -119,49 +120,63 @@ if [ "$install_agy" -eq 1 ]; then
   )
 
   echo "Downloading agy ${agy_ver}..."
-  curl -fsS "$agy_url" -o "${tmp_dir}/agy.tar.gz"
+  curl -q -fsS --max-redirs 0 "$agy_url" -o "${tmp_dir}/agy.tar.gz"
   printf '%s  %s\n' "$agy_sha" "${tmp_dir}/agy.tar.gz" | sha512sum -c -
 
   # Verify the archive contains a single safe regular `antigravity` executable without
-  # path traversal, absolute paths, or symlink tricks before extracting.
+  # path traversal, absolute paths, symlinks, or conflicting directory entries before extracting.
   agy_member="$(
     tar -tvzf "${tmp_dir}/agy.tar.gz" | node -e '
       const fs = require("node:fs");
       const lines = fs.readFileSync(0, "utf8").split(/\r?\n/).filter(Boolean);
-      const matches = [];
+      const regularFiles = [];
       for (const line of lines) {
         const type = line[0];
+        if (type !== "-" && type !== "d") {
+          process.stderr.write(`Disallowed archive entry type: ${line}\n`);
+          process.exit(1);
+        }
         const parts = line.trim().split(/\s+/);
         const name = parts.slice(5).join(" ");
         if (!name || name.startsWith("/") || name.split("/").includes("..")) {
           process.stderr.write(`Unsafe archive entry: ${name}\n`);
           process.exit(1);
         }
-        const normalized = name.replace(/^\.\//, "");
-        if (normalized === "antigravity" || normalized.endsWith("/antigravity")) {
-          if (type !== "-") {
-            process.stderr.write(`Expected regular file for antigravity, got: ${line}\n`);
-            process.exit(1);
-          }
-          matches.push(name);
+        const normalized = name.replace(/^\.\//, "").replace(/\/+$/, "");
+        if (type === "d" && (normalized === "antigravity" || normalized.endsWith("/antigravity"))) {
+          process.stderr.write(`Unexpected directory named antigravity: ${name}\n`);
+          process.exit(1);
+        }
+        if (type === "-") {
+          regularFiles.push({ name, normalized });
         }
       }
-      if (matches.length !== 1) {
-        process.stderr.write(`Expected exactly one antigravity member, found ${matches.length}.\n`);
+      if (regularFiles.length !== 1) {
+        process.stderr.write(`Expected exactly one regular archive member, found ${regularFiles.length}.\n`);
         process.exit(1);
       }
-      process.stdout.write(matches[0]);
+      const only = regularFiles[0];
+      if (only.normalized !== "antigravity" && !only.normalized.endsWith("/antigravity")) {
+        process.stderr.write(`Unexpected executable member name: ${only.name}\n`);
+        process.exit(1);
+      }
+      process.stdout.write(only.name);
     '
   )"
 
   mkdir -p "${tmp_dir}/extract"
-  tar -xzf "${tmp_dir}/agy.tar.gz" -C "${tmp_dir}/extract" -- "$agy_member"
+  tar -xzf "${tmp_dir}/agy.tar.gz" -C "${tmp_dir}/extract" --no-recursion -- "$agy_member"
   agy_bin="${tmp_dir}/extract/${agy_member}"
+  test -f "$agy_bin" && test ! -L "$agy_bin"
   chmod 0755 "$agy_bin"
-  # Validate the staged executable before replacing the installed binary.
-  staged_agy_version="$("$agy_bin" --version)"
+  # Stage on /state, validate the staged executable, then atomically rename into place so a
+  # full disk or interrupted copy never leaves /state/.local/bin/agy missing.
+  staged_target="/state/.local/bin/.agy.tmp.$$"
+  install -m 0755 "$agy_bin" "$staged_target"
+  staged_agy_version="$("$staged_target" --version)"
   [ -n "$staged_agy_version" ]
-  install -m 0755 "$agy_bin" /state/.local/bin/agy
+  mv -f "$staged_target" /state/.local/bin/agy
+  staged_target=""
   ln -sf /state/.local/bin/agy /state/.local/bin/antigravity
 fi
 
