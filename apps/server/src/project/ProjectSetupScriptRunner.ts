@@ -27,6 +27,8 @@ export interface ProjectSetupScriptRunnerResultNoScript {
   readonly status: "no-script";
 }
 
+export type ProjectSetupScriptWriteOutcome = "written" | "skipped" | "failed";
+
 export interface ProjectSetupScriptRunnerResultStarted {
   readonly status: "started";
   readonly scriptId: string;
@@ -35,6 +37,8 @@ export interface ProjectSetupScriptRunnerResultStarted {
   readonly terminalId: string;
   readonly cwd: string;
   readonly async: boolean;
+  /** Resolves once the setup command is either written to the shell, skipped by policy, or failed. */
+  readonly commandWriteOutcome?: Effect.Effect<ProjectSetupScriptWriteOutcome>;
   /** Null exit code means the terminal exited or closed before the sentinel. */
   readonly completion?: Effect.Effect<ProjectSetupScriptCompletion>;
 }
@@ -618,7 +622,7 @@ export const make = Effect.gen(function* () {
     ).pipe(
       Effect.flatMap(
         Effect.fnUntraced(function* (shell) {
-          if (shell === "exited" || commandLine === null) return;
+          if (shell === "exited" || commandLine === null) return "failed" as const;
           const writeInput = {
             threadId: input.threadId,
             terminalId,
@@ -631,10 +635,17 @@ export const make = Effect.gen(function* () {
           };
           if (input.canWriteCommand === undefined) {
             yield* terminalManager.write(writeInput);
-            return;
+            return "written" as const;
           }
           const written = yield* terminalManager.writeAuthorized(writeInput, input.canWriteCommand);
-          if (!written) yield* observed?.abandon(true) ?? Effect.void;
+          if (!written) {
+            yield* observed?.abandon(true) ?? Effect.void;
+            yield* terminalManager
+              .closeIdle({ threadId: input.threadId, terminalId })
+              .pipe(Effect.ignore);
+            return "skipped" as const;
+          }
+          return "written" as const;
         }),
       ),
       Effect.catchCause((cause) =>
@@ -642,7 +653,7 @@ export const make = Effect.gen(function* () {
           ...errorContext,
           terminalId,
           cause,
-        }).pipe(Effect.andThen(observed?.abandon() ?? Effect.void)),
+        }).pipe(Effect.andThen(observed?.abandon() ?? Effect.void), Effect.as("failed" as const)),
       ),
       Effect.ensuring(Effect.sync(() => readiness.unsubscribe())),
       Effect.forkIn(serviceScope),
@@ -671,6 +682,7 @@ export const make = Effect.gen(function* () {
       terminalId,
       cwd,
       async: script.async !== false,
+      commandWriteOutcome: Fiber.join(commandWriter),
       ...(completion ? { completion } : {}),
     } as const;
   });

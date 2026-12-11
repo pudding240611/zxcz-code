@@ -224,7 +224,19 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
           external: turnSettings.exitCode === undefined,
           exitCode: turnSettings.exitCode ?? null,
         }),
-      createOpenCodeSdkClient: () => client,
+      createOpenCodeSdkClient: () => {
+        const record = client as { session?: Record<string, unknown> };
+        if (record.session !== undefined && record.session.children === undefined) {
+          return {
+            ...record,
+            session: {
+              children: async () => ({ data: [] }),
+              ...record.session,
+            },
+          };
+        }
+        return client;
+      },
     } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
     Effect.provideService(ProviderHost.ProviderHost, {
       paths: { cwd: "/workspace" },
@@ -927,6 +939,96 @@ describe("OpenCodeAdapterV2", () => {
       assert.equal(permissionAction(nativePermissions.get(child)!, "bash"), "ask");
       assert.equal(permissionAction(nativePermissions.get(child)!, "task"), "deny");
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+  );
+
+  it.effect(
+    "updates persisted OpenCode child and grandchild permissions before resuming a downgraded parent",
+    () =>
+      Effect.gen(function* () {
+        const root = "ses_persisted_root";
+        const child = "ses_persisted_child";
+        const grandchild = "ses_persisted_grandchild";
+        const fullAccess = runtimePolicy("full-access", { cwd: "/workspace" });
+        const supervised = runtimePolicy("approval-required", { cwd: "/workspace" });
+        const taskDeny = { permission: "task", pattern: "*", action: "deny" as const };
+        const bashDeny = { permission: "bash", pattern: "*", action: "deny" as const };
+        const nativeEvents = asyncEventStream();
+        const order: Array<string> = [];
+        const nativePermissions = new Map<string, ReturnType<typeof openCodePermissionRules>>([
+          [root, openCodePermissionRules(fullAccess)],
+          [child, openCodeChildPermissionRules(fullAccess, [taskDeny])],
+          [grandchild, openCodeChildPermissionRules(fullAccess, [taskDeny, bashDeny])],
+        ]);
+        const harness = yield* makeOpenCodeRuntimeHarness(root, root, {
+          event: {
+            subscribe: async (_input: unknown, options: { signal?: AbortSignal }) => {
+              options.signal?.addEventListener("abort", () => nativeEvents.close(), { once: true });
+              return { stream: nativeEvents.stream };
+            },
+          },
+          session: {
+            create: async () => ({
+              data: {
+                id: root,
+                permission: nativePermissions.get(root),
+                time: { created: 1, updated: 1 },
+              },
+            }),
+            get: async ({ sessionID }: { sessionID: string }) => ({
+              data: {
+                id: sessionID,
+                directory: "/workspace",
+                permission: nativePermissions.get(sessionID),
+                time: { created: 1, updated: 1 },
+              },
+            }),
+            children: async ({ sessionID }: { sessionID: string }) => ({
+              data:
+                sessionID === root
+                  ? [
+                      {
+                        id: child,
+                        parentID: root,
+                        permission: nativePermissions.get(child),
+                        time: { created: 2, updated: 2 },
+                      },
+                    ]
+                  : sessionID === child
+                    ? [
+                        {
+                          id: grandchild,
+                          parentID: child,
+                          permission: nativePermissions.get(grandchild),
+                          time: { created: 3, updated: 3 },
+                        },
+                      ]
+                    : [],
+            }),
+            update: async (input: {
+              sessionID: string;
+              permission: ReturnType<typeof openCodePermissionRules>;
+            }) => {
+              order.push(`update:${input.sessionID}`);
+              nativePermissions.set(input.sessionID, input.permission);
+              return { data: { id: input.sessionID, time: { created: 1, updated: 4 } } };
+            },
+            promptAsync: async () => {
+              order.push("promptAsync");
+              return { data: true };
+            },
+            abort: async () => ({ data: true }),
+          },
+        });
+
+        yield* harness.startTurn("downgraded turn", harness.providerThread, supervised);
+
+        assert.isBelow(order.indexOf(`update:${child}`), order.indexOf("promptAsync"));
+        assert.isBelow(order.indexOf(`update:${grandchild}`), order.indexOf("promptAsync"));
+        assert.equal(permissionAction(nativePermissions.get(child)!, "bash"), "ask");
+        assert.equal(permissionAction(nativePermissions.get(child)!, "task"), "deny");
+        assert.equal(permissionAction(nativePermissions.get(grandchild)!, "bash"), "deny");
+        assert.equal(permissionAction(nativePermissions.get(grandchild)!, "task"), "deny");
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
   it.effect.each(["completed", "failed", "unavailable"] as const)(
@@ -1756,7 +1858,18 @@ describe("OpenCodeAdapterV2", () => {
               },
               messages: async () => ({ data: [] }),
               children: async (input: { sessionID: string }) => ({
-                data: input.sessionID === root ? [{ id: "ses_descendant" }] : [],
+                data:
+                  input.sessionID === root
+                    ? [
+                        {
+                          id: "ses_descendant",
+                          permission: openCodeChildPermissionRules(
+                            runtimePolicy("full-access", { cwd: "/workspace" }),
+                            [],
+                          ),
+                        },
+                      ]
+                    : [],
               }),
               update: async () => {
                 if (end === "policy-failure") throw new Error("permission update failed");
@@ -3944,7 +4057,19 @@ describe("OpenCodeAdapterV2", () => {
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
           connectToOpenCodeServer: () =>
             Effect.succeed({ url: "http://test.invalid", external: true }),
-          createOpenCodeSdkClient: () => client,
+          createOpenCodeSdkClient: () => {
+            const record = client as { session?: Record<string, unknown> };
+            if (record.session !== undefined && record.session.children === undefined) {
+              return {
+                ...record,
+                session: {
+                  children: async () => ({ data: [] }),
+                  ...record.session,
+                },
+              };
+            }
+            return client;
+          },
         } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
         Effect.provideService(ProviderHost.ProviderHost, {
           paths: { cwd: "/workspace" },
@@ -4590,7 +4715,19 @@ describe("OpenCodeAdapterV2", () => {
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
           connectToOpenCodeServer: () =>
             Effect.succeed({ url: "http://test.invalid", external: true }),
-          createOpenCodeSdkClient: () => client,
+          createOpenCodeSdkClient: () => {
+            const record = client as { session?: Record<string, unknown> };
+            if (record.session !== undefined && record.session.children === undefined) {
+              return {
+                ...record,
+                session: {
+                  children: async () => ({ data: [] }),
+                  ...record.session,
+                },
+              };
+            }
+            return client;
+          },
         } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
         Effect.provideService(ProviderHost.ProviderHost, {
           paths: { cwd: "/workspace" },
@@ -5076,6 +5213,7 @@ describe("OpenCodeAdapterV2", () => {
             createInputs.push(input);
             return { data: { id: `ses_native_${createCount}`, time: { created: 1, updated: 1 } } };
           },
+          children: async () => ({ data: [] }),
         },
       } as unknown as OpencodeClient;
       const unused = (operation: string) => () => Effect.die(`${operation} is not used`);
@@ -5363,6 +5501,36 @@ describe("OpenCodeAdapterV2", () => {
       assert.equal(permissionAction(resumed, "external_directory"), "ask");
       assert.equal(permissionAction(resumed, "task"), "deny");
     }
+  });
+
+  it("preserves child-owned denies that match parent seed denies across mode changes", () => {
+    const supervised = runtimePolicy("approval-required");
+    const fullAccess = runtimePolicy("full-access");
+    const bashDeny = { permission: "bash", pattern: "*", action: "deny" as const };
+    const taskDeny = { permission: "task", pattern: "*", action: "deny" as const };
+
+    // Marked child with its own bash deny keeps bash denied even when parent seeds bash deny + ask/allow.
+    const createdUnderFullAccess = openCodeChildPermissionRules(fullAccess, [bashDeny, taskDeny]);
+    assert.equal(permissionAction(createdUnderFullAccess, "bash"), "deny");
+    const downgraded = openCodeChildPermissionRules(supervised, createdUnderFullAccess);
+    assert.equal(permissionAction(downgraded, "bash"), "deny");
+    assert.equal(permissionAction(downgraded, "edit"), "ask");
+    assert.equal(permissionAction(downgraded, "task"), "deny");
+    const raisedAgain = openCodeChildPermissionRules(fullAccess, downgraded);
+    assert.equal(permissionAction(raisedAgain, "bash"), "deny");
+    assert.equal(permissionAction(raisedAgain, "edit"), "allow");
+
+    // Unmarked child inheriting parent seed denies plus its own explicit bash deny keeps its own deny.
+    const inheritedDenies = openCodePermissionRules(supervised).filter(
+      (rule) => rule.permission === "external_directory" || rule.action === "deny",
+    );
+    const unmarkedWithChildBashDeny = openCodeChildPermissionRules(supervised, [
+      ...inheritedDenies,
+      bashDeny,
+      taskDeny,
+    ]);
+    assert.equal(permissionAction(unmarkedWithChildBashDeny, "bash"), "deny");
+    assert.equal(permissionAction(unmarkedWithChildBashDeny, "edit"), "ask");
   });
 
   it("uses the next native user message as the exclusive fork and revert boundary", () => {

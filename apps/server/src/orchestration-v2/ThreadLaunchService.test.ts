@@ -4721,3 +4721,81 @@ it.effect(
     }).pipe(Effect.provide(harness.layer));
   },
 );
+
+it.effect(
+  "disables Git repository hooks during worktree preflight and agent launches below full access",
+  () =>
+    Effect.gen(function* () {
+      const seenPolicies: Array<{
+        readonly step: "fetch" | "create";
+        readonly policy: GitVcsDriver.RepositoryHooksPolicy["_tag"];
+      }> = [];
+      const created = yield* Deferred.make<void>();
+      const recordPolicy = (step: "fetch" | "create") =>
+        Effect.flatMap(GitVcsDriver.RepositoryHooks, (policy) =>
+          Effect.sync(() => {
+            seenPolicies.push({ step, policy: policy._tag });
+          }),
+        );
+      const harness = makeHarness({
+        hasCommit: ({ refName }) => Effect.succeed(refName !== "origin/remote-only"),
+        git: {
+          resolveWorktreeBaseRemote: () =>
+            Effect.succeed({ remoteName: "origin", branchName: "remote-only" }),
+          fetchWorktreeBaseCommit: () =>
+            recordPolicy("fetch").pipe(
+              Effect.as({
+                commitSha: "deadbeef",
+                remoteRefName: "origin/remote-only",
+              }),
+            ),
+          createWorktree: (input) =>
+            recordPolicy("create").pipe(
+              Effect.tap(() => Deferred.succeed(created, undefined)),
+              Effect.as({
+                worktree: {
+                  path: `/worktrees/project/${input.newRefName ?? "detached"}`,
+                  refName: input.newRefName ?? "detached",
+                },
+              }),
+            ),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        yield* launches.checkWorktreeBase({
+          projectId,
+          workspaceStrategy: {
+            type: "worktree",
+            baseRef: "origin/remote-only",
+            startFromOrigin: true,
+          },
+          projectCommands: "agent-below-full-access",
+        });
+        assert.deepStrictEqual(seenPolicies, [{ step: "fetch", policy: "none" }]);
+
+        seenPolicies.length = 0;
+        yield* launches.launch({
+          ...launchInput({
+            command: "cmd:agent-launch-no-hooks",
+            thread: "thread:agent-launch-no-hooks",
+            message: "Work in a worktree",
+            workspace: {
+              type: "worktree",
+              baseRef: "origin/remote-only",
+              branch: "feature/agent-no-hooks",
+              startFromOrigin: true,
+            },
+          }),
+          runtimeMode: "auto",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* Deferred.await(created);
+        assert.deepStrictEqual(seenPolicies, [
+          { step: "fetch", policy: "none" },
+          { step: "create", policy: "none" },
+        ]);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);

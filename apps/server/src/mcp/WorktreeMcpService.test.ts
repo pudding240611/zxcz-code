@@ -103,7 +103,7 @@ interface HarnessOptions {
   readonly notARepo?: boolean;
   readonly newWorktreesStartFromOrigin?: boolean;
   readonly projectNewWorktreesStartFromOrigin?: boolean;
-  readonly setupScript?: "started" | "no-script" | "fails" | "dies";
+  readonly setupScript?: "started" | "skipped-on-write" | "no-script" | "fails" | "dies";
   readonly dispatchFails?: boolean;
   readonly dispatchDies?: boolean;
   readonly dispatchInterrupts?: boolean;
@@ -253,11 +253,24 @@ const makeHarness = (options: HarnessOptions = {}) => {
       workingTree: { files: [], insertions: 0, deletions: 0 },
     }),
   );
-  const refreshStatus = vi.fn((_: string) => Effect.die("refreshStatus stub"));
+  const refreshStatus = vi.fn((_: string, _options?: { readonly localOnly?: boolean }) =>
+    Effect.die("refreshStatus stub"),
+  );
   const runForThread = vi.fn((input: { readonly worktreePath: string }) => {
     switch (options.setupScript ?? "started") {
       case "no-script":
         return Effect.succeed({ status: "no-script" } as const);
+      case "skipped-on-write":
+        return Effect.succeed({
+          status: "started",
+          async: false,
+          scriptId: "setup",
+          scriptName: "Setup",
+          scriptCommand: "vp install",
+          terminalId: "setup-terminal",
+          cwd: input.worktreePath,
+          commandWriteOutcome: Effect.succeed("skipped" as const),
+        } as const);
       case "dies":
         return Effect.die(new Error("setup runner defect"));
       case "fails":
@@ -276,6 +289,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
           scriptCommand: "vp install",
           terminalId: "setup-terminal",
           cwd: input.worktreePath,
+          commandWriteOutcome: Effect.succeed("written" as const),
         } as const);
     }
   });
@@ -351,6 +365,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
     removeWorktree,
     deleteLocalBranch,
     localStatus,
+    refreshStatus,
     runForThread,
   };
 };
@@ -654,7 +669,12 @@ describe("t3_worktree_handoff", () => {
           branch: "feature/no-hooks",
           startFromOrigin: true,
         });
+        yield* Effect.yieldNow;
         expect(seenPolicies).toEqual(["none", "none"]);
+        expect(belowFullHarness.refreshStatus).toHaveBeenCalledWith(
+          "/worktrees/project/feature/no-hooks",
+          { localOnly: true },
+        );
 
         seenPolicies.length = 0;
         const fullAccessHarness = makeHarness({
@@ -674,9 +694,22 @@ describe("t3_worktree_handoff", () => {
         yield* runHandoff(fullAccessHarness, { branch: "feature/enclosing-none" }).pipe(
           Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
         );
+        yield* Effect.yieldNow;
         expect(seenPolicies).toEqual(["none"]);
+        expect(fullAccessHarness.refreshStatus).toHaveBeenCalledWith(
+          "/worktrees/project/feature/enclosing-none",
+          { localOnly: true },
+        );
       }),
   );
+
+  it.effect("reports setupScript skipped when permission changes before the command writes", () => {
+    const harness = makeHarness({ setupScript: "skipped-on-write" });
+    return Effect.gen(function* () {
+      const result = yield* runHandoff(harness, { branch: "feature/setup-late-skip" });
+      expect(result.setupScript).toEqual({ status: "skipped" });
+    });
+  });
 
   it.effect("runs the setup script even when interrupted during the binding dispatch", () =>
     Effect.gen(function* () {

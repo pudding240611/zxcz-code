@@ -805,19 +805,43 @@ export function openCodeChildPermissionRules(
   const marker = childRules.findLastIndex((rule) =>
     permissionRuleEquals(rule, OPENCODE_CHILD_RULES_MARKER),
   );
-  const inheritedRules = [
-    ...parentRules.filter(
-      (rule) => rule.permission === "external_directory" || rule.action === "deny",
-    ),
-    ...(marker === -1 ? previousParentRules : []),
-  ];
-  const childSpecificRules = childRules
-    .slice(marker + 1)
-    .filter(
-      (childRule) =>
-        childRule.action === "deny" &&
-        !inheritedRules.some((inheritedRule) => permissionRuleEquals(childRule, inheritedRule)),
-    );
+  const childSpecificRules: Array<PermissionRuleset[number]> = [];
+  const pushUniqueDeny = (rule: PermissionRuleset[number]) => {
+    if (
+      rule.action === "deny" &&
+      !childSpecificRules.some((existing) => permissionRuleEquals(existing, rule))
+    ) {
+      childSpecificRules.push(rule);
+    }
+  };
+  if (marker !== -1) {
+    // Rules after the marker are strictly child-owned; never drop them even if they match parent seed denies.
+    for (const childRule of childRules.slice(marker + 1)) {
+      pushUniqueDeny(childRule);
+    }
+  } else {
+    // Without a marker, strip at most one inherited copy of each parent/policy deny so a child's own deny survives.
+    const inheritedDeniesToConsume: Array<PermissionRuleset[number]> = [];
+    for (const rule of [...parentRules, ...previousParentRules]) {
+      if (
+        rule.action === "deny" &&
+        !inheritedDeniesToConsume.some((existing) => permissionRuleEquals(existing, rule))
+      ) {
+        inheritedDeniesToConsume.push(rule);
+      }
+    }
+    for (const childRule of childRules) {
+      if (childRule.action !== "deny") continue;
+      const inheritedIndex = inheritedDeniesToConsume.findIndex((inheritedRule) =>
+        permissionRuleEquals(childRule, inheritedRule),
+      );
+      if (inheritedIndex !== -1) {
+        inheritedDeniesToConsume.splice(inheritedIndex, 1);
+        continue;
+      }
+      pushUniqueDeny(childRule);
+    }
+  }
   return [...parentRules, OPENCODE_CHILD_RULES_MARKER, ...childSpecificRules];
 }
 
@@ -3432,32 +3456,80 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           return state;
         };
 
-        // OpenCode copies parent rules into a child only at creation, so children are updated here too.
+        // OpenCode copies parent rules into a child only at creation and starts resumed child prompts
+        // before task metadata events arrive, so known and persisted descendants are updated up front.
         const applyPermissionRules = Effect.fnUntraced(function* (
           state: OpenCodeThreadState,
           policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
         ) {
           const parentRules = openCodePermissionRules(policy);
-          const pending = [state];
+          type PermissionTarget =
+            | {
+                readonly kind: "known";
+                readonly state: OpenCodeThreadState;
+                readonly isRoot: boolean;
+              }
+            | { readonly kind: "persisted"; readonly session: OpenCodeSession };
+          const visited = new Set<string>([state.nativeSessionId]);
+          const pending: Array<PermissionTarget> = [
+            { kind: "known", state, isRoot: state.parentSubagent === null },
+          ];
           for (let target = pending.pop(); target !== undefined; target = pending.pop()) {
-            const previous = target.permission;
+            const sessionID =
+              target.kind === "known" ? target.state.nativeSessionId : target.session.id;
+            const previous =
+              target.kind === "known" ? target.state.permission : (target.session.permission ?? []);
+            const previousKnown =
+              target.kind === "known" || target.session.permission !== undefined;
             const permission =
-              target.parentSubagent === null
+              target.kind === "known" && target.isRoot
                 ? parentRules
-                : openCodeChildPermissionRules(policy, previous, target.inheritedPermission);
+                : openCodeChildPermissionRules(
+                    policy,
+                    previous,
+                    target.kind === "known" && target.state.parentSubagent !== null
+                      ? target.state.inheritedPermission
+                      : OPENCODE_POLICY_DENIES,
+                  );
             if (
+              !previousKnown ||
               permission.length !== previous.length ||
               !permission.every((rule, index) => permissionRuleEquals(rule, previous[index]!))
             ) {
-              const sessionID = target.nativeSessionId;
               yield* sdkCall("session.update", { sessionID, permission }, () =>
                 client.session.update({ sessionID, permission }),
               );
-              target.permission = permission;
+              if (target.kind === "known") target.state.permission = permission;
             }
-            if (target.parentSubagent !== null) target.inheritedPermission = parentRules;
+            if (target.kind === "known" && !target.isRoot) {
+              target.state.inheritedPermission = parentRules;
+            }
             for (const child of threads.values()) {
-              if (child.parentSubagent?.parentState === target) pending.push(child);
+              if (
+                child.parentSubagent?.parentState.nativeSessionId === sessionID &&
+                !visited.has(child.nativeSessionId)
+              ) {
+                visited.add(child.nativeSessionId);
+                pending.push({ kind: "known", state: child, isRoot: false });
+              }
+            }
+            const persistedChildren = yield* sdkCall("session.children", { sessionID }, () =>
+              client.session.children({ sessionID }),
+            ).pipe(
+              Effect.map((response) => unwrapData("session.children", response)),
+              Effect.catchIf(isOpenCodeNotFound, () =>
+                Effect.succeed([] as ReadonlyArray<OpenCodeSession>),
+              ),
+            );
+            for (const child of persistedChildren) {
+              if (visited.has(child.id)) continue;
+              visited.add(child.id);
+              const known = threads.get(child.id);
+              if (known !== undefined) {
+                pending.push({ kind: "known", state: known, isRoot: false });
+              } else {
+                pending.push({ kind: "persisted", session: child });
+              }
             }
           }
         });

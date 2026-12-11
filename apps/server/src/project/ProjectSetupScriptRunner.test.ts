@@ -225,7 +225,7 @@ describe("ProjectSetupScriptRunner", () => {
   it.effect("skips the setup command if permission changes while the shell starts", () =>
     Effect.gen(function* () {
       let permitted = true;
-      const { completion, writes, emit } = yield* setup({
+      const { result, completion, writes, emit } = yield* setup({
         canWriteCommand: Effect.sync(() => permitted),
       });
 
@@ -233,6 +233,10 @@ describe("ProjectSetupScriptRunner", () => {
       yield* emit({ ...event, type: "output", data: "% \x1b[?2004h" });
 
       expect(yield* completion).toMatchObject({ exitCode: null, skipped: true });
+      if (result.status !== "started" || result.commandWriteOutcome === undefined) {
+        expect.fail("expected started setup result with commandWriteOutcome");
+      }
+      expect(yield* result.commandWriteOutcome).toBe("skipped");
       expect(yield* Queue.size(writes)).toBe(0);
     }),
   );

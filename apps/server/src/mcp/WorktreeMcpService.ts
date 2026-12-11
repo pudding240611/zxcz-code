@@ -193,17 +193,7 @@ const make = Effect.gen(function* () {
     );
     // The repository's hooks are its own code: below Full access, Git starts none of them,
     // without widening any stricter enclosing RepositoryHooks policy.
-    const withRepositoryHooksNow = Effect.provideServiceEffect(
-      GitVcsDriver.RepositoryHooks,
-      Effect.gen(function* () {
-        const existing = yield* GitVcsDriver.RepositoryHooks;
-        if (existing._tag === "none") return existing;
-        const policy = yield* projectCommandsNow;
-        return policy === "permitted"
-          ? existing
-          : ({ _tag: "none" } satisfies GitVcsDriver.RepositoryHooksPolicy);
-      }),
-    );
+    const withRepositoryHooksNow = TaskFolders.withRepositoryHooksFor(projectCommandsNow);
 
     // A project that tracks repositories moves into a task folder: its own folder, which need
     // not be a repository, and a worktree of each tracked one.
@@ -304,7 +294,10 @@ const make = Effect.gen(function* () {
                       baseRefName,
                       path: null,
                     })
-                    .pipe(Effect.map((created) => ({ ...created.worktree, taskFolder: null })))
+                    .pipe(
+                      withRepositoryHooksNow,
+                      Effect.map((created) => ({ ...created.worktree, taskFolder: null })),
+                    )
                 : taskFolders
                     .create({
                       plan: taskPlan,
@@ -327,7 +320,7 @@ const make = Effect.gen(function* () {
                         };
                       }),
                     ),
-          ).pipe(withRepositoryHooksNow, asOperationFailed("Unable to create the worktree")),
+          ).pipe(asOperationFailed("Unable to create the worktree")),
         );
         const worktreePath = worktree.path;
 
@@ -348,13 +341,16 @@ const make = Effect.gen(function* () {
               ? gitWorkflow
                   .removeWorktree({ cwd: projectCwd, path: worktreePath, force: true })
                   .pipe(
+                    withRepositoryHooksNow,
                     Effect.andThen(
                       Effect.suspend(() =>
-                        gitWorkflow.deleteLocalBranch({
-                          cwd: projectCwd,
-                          refName: worktree.refName,
-                          force: true,
-                        }),
+                        gitWorkflow
+                          .deleteLocalBranch({
+                            cwd: projectCwd,
+                            refName: worktree.refName,
+                            force: true,
+                          })
+                          .pipe(withRepositoryHooksNow),
                       ),
                     ),
                   )
@@ -365,7 +361,7 @@ const make = Effect.gen(function* () {
                   projectCommands: projectCommandsNow,
                   deleteBranch: worktree.refName,
                 }),
-        ).pipe(withRepositoryHooksNow, Effect.ignoreCause({ log: true }));
+        ).pipe(Effect.ignoreCause({ log: true }));
 
         const recheckAndBind = Effect.gen(function* () {
           // A concurrent UI binding may have landed during git work; do not orphan a second worktree.
@@ -429,9 +425,19 @@ const make = Effect.gen(function* () {
                   : "queued",
               };
 
-        yield* vcsStatusBroadcaster
-          .refreshStatus(worktreePath)
-          .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach);
+        // Below Full access or under a no-hooks policy, skip remote fetches and auto-pull hooks.
+        yield* Effect.gen(function* () {
+          const existing = yield* GitVcsDriver.RepositoryHooks;
+          const policy = yield* projectCommandsNow;
+          const localOnly = existing._tag === "none" || policy !== "permitted";
+          return yield* vcsStatusBroadcaster
+            .refreshStatus(worktreePath, localOnly ? { localOnly: true } : undefined)
+            .pipe(
+              localOnly
+                ? Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" })
+                : withRepositoryHooksNow,
+            );
+        }).pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach);
 
         let setupScript: WorktreeMcpSetupScriptStatus = { status: "skipped" };
         const setupPermission = input.runSetupScript === false ? null : yield* projectCommandsNow;
@@ -452,17 +458,32 @@ const make = Effect.gen(function* () {
               },
             })
             .pipe(
-              Effect.map((result): WorktreeMcpSetupScriptStatus =>
-                result.status === "started"
-                  ? {
-                      status: "started",
-                      scriptName: result.scriptName,
-                      terminalId: result.terminalId,
-                    }
-                  : result.status === "skipped-for-link"
-                    ? { status: "skipped" }
-                    : { status: "no-script" },
-              ),
+              Effect.flatMap((result): Effect.Effect<WorktreeMcpSetupScriptStatus> => {
+                if (result.status === "skipped-for-link") {
+                  return Effect.succeed({ status: "skipped" });
+                }
+                if (result.status !== "started") {
+                  return Effect.succeed({ status: "no-script" });
+                }
+                const started: WorktreeMcpSetupScriptStatus = {
+                  status: "started",
+                  scriptName: result.scriptName,
+                  terminalId: result.terminalId,
+                };
+                if (result.commandWriteOutcome === undefined) {
+                  return Effect.succeed(started);
+                }
+                return result.commandWriteOutcome.pipe(
+                  Effect.map((outcome): WorktreeMcpSetupScriptStatus => {
+                    if (outcome === "written") return started;
+                    if (outcome === "skipped") return { status: "skipped" };
+                    return {
+                      status: "failed",
+                      detail: "Project setup script could not be written to the terminal.",
+                    };
+                  }),
+                );
+              }),
               reportFailed("worktree handoff setup script failed"),
             );
         }

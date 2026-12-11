@@ -2848,6 +2848,89 @@ it.layer(
     }),
   );
 
+  it.effect(
+    "ignores non-PATH casings and preserves /bin:/usr/bin before managed binaries when POSIX PATH is unset",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-terminal-posix-path-" });
+        const installBin = path.join(
+          cacheDir,
+          "tools",
+          "example-agent",
+          "1.2.3",
+          "linux-x86_64",
+          "bin",
+        );
+        yield* fs.makeDirectory(installBin, { recursive: true });
+        yield* fs.makeDirectory(path.join(cacheDir, "acp-registry"), { recursive: true });
+        yield* fs.writeFileString(path.join(installBin, "example-agent"), "#!/bin/sh\n");
+        yield* fs.writeFileString(
+          path.join(cacheDir, "acp-registry", "registry.json"),
+          encodeUnknownJson({
+            version: "1.0.0",
+            agents: [
+              {
+                id: "example-agent",
+                name: "Example Agent",
+                version: "1.2.3",
+                description: "ACP Registry test agent",
+                distribution: {
+                  binary: {
+                    "linux-x86_64": {
+                      archive: "https://registry.test/example-agent.tar.gz",
+                      cmd: "bin/example-agent",
+                    },
+                  },
+                },
+              },
+            ],
+          }),
+        );
+
+        const { manager: managedManager, ptyAdapter: managedPty } = yield* createManager(5, {
+          managedBinaryCacheDir: cacheDir,
+          managedBinaryToolsDir: path.join(cacheDir, "tools"),
+          env: {
+            Path: "/untrusted/upper",
+            path: "/untrusted/lower",
+          },
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              layerWithHostPlatform("linux"),
+              Layer.succeed(HostProcess.Architecture, "x64"),
+            ),
+          ),
+        );
+
+        yield* managedManager.open(openInput());
+        expect(managedPty.spawnInputs[0]?.env.PATH).toBe(`/bin:/usr/bin:${installBin}`);
+
+        const seenLookupPaths: Array<string | undefined> = [];
+        const ptyAdapter = new FakePtyAdapter();
+        const plainManager = yield* TerminalManager.makeWithOptions({
+          logsDir: path.join(cacheDir, "logs"),
+          ptyAdapter,
+          shellResolver: () => "sh",
+          foregroundProcessGroup: (pid) => Effect.succeed(pid),
+          env: {
+            Path: "/untrusted/upper",
+            path: "/untrusted/lower",
+          },
+        }).pipe(
+          Effect.provide(layerWithHostPlatform("linux")),
+          Effect.provideService(SpawnExecutableResolution, (command, _platform, env) => {
+            seenLookupPaths.push(env.PATH);
+            return command;
+          }),
+        );
+        yield* plainManager.open(openInput());
+        expect(seenLookupPaths).toEqual(["/bin:/usr/bin"]);
+      }),
+  );
+
   it.effect("falls back to built-in PowerShell by absolute path on Windows", () =>
     Effect.gen(function* () {
       const ptyAdapter = new FakePtyAdapter();

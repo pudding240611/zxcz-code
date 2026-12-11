@@ -26,6 +26,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   isDeliveredProviderTurn,
+  linkOriginIsFenced,
   parseGoalCommand,
   RunId,
   RunAttemptId,
@@ -61,7 +62,7 @@ import {
   makeRestoreMissingWorktree,
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
-import type * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as RetiredWebCodexGuard from "../workspace/RetiredWebCodexGuard.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
@@ -1042,7 +1043,34 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      const maxRuntimeMode = settings.managedPolicy?.limits?.maxRuntimeMode;
+      const restoreProjectCommands: TaskFolders.ProjectCommandsNow =
+        (providerMessage.createdBy ?? projection.thread.createdBy) === "agent"
+          ? Effect.gen(function* () {
+              const askerId = providerMessage.senderThreadId ?? projection.thread.id;
+              const asker = yield* projectionStore.getThreadShell(askerId).pipe(
+                Effect.map((shell) => (shell === null || shell.deletedAt !== null ? null : shell)),
+                Effect.orElseSucceed(() => null),
+              );
+              const linkOrigin =
+                asker?.linkOrigin !== undefined && linkOriginIsFenced(asker.linkOrigin)
+                  ? asker.linkOrigin
+                  : projection.thread.linkOrigin;
+              return TaskFolders.projectCommandsForAgent(
+                linkOrigin,
+                asker ?? { runtimeMode: "approval-required", interactionMode: "default" },
+                maxRuntimeMode,
+              );
+            })
+          : TaskFolders.projectCommandsForLink(projection.thread.linkOrigin);
+      const restoreProjectCommandsPermitted = (
+        typeof restoreProjectCommands === "string"
+          ? Effect.succeed(restoreProjectCommands)
+          : restoreProjectCommands
+      ).pipe(Effect.map((policy) => policy === "permitted"));
+      const recreateResult = yield* Effect.result(
+        restoreMissingWorktree(projection.thread, { projectCommands: restoreProjectCommands }),
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         yield* settleStartFailure({
@@ -1066,11 +1094,18 @@ export const layer: Layer.Layer<
           worktreeSetup: Effect.gen(function* () {
             const setupResult = yield* Effect.result(
               Effect.gen(function* () {
+                if (
+                  recreated.runSetupScript === false ||
+                  !(yield* restoreProjectCommandsPermitted)
+                ) {
+                  return;
+                }
                 const setup = yield* setupScripts.runForThread({
                   threadId: projection.thread.id,
                   projectId: project.id,
                   projectCwd: project.workspaceRoot,
                   worktreePath,
+                  canWriteCommand: restoreProjectCommandsPermitted,
                   project,
                   observeCompletion: {},
                 });
@@ -1078,9 +1113,13 @@ export const layer: Layer.Layer<
                 if (setup.async) {
                   yield* setup.completion.pipe(Effect.forkDetach);
                 } else {
-                  const { exitCode } = yield* setup.completion;
-                  if (exitCode !== 0)
-                    return yield* new WorktreeSetupScriptFailedError({ worktreePath, exitCode });
+                  const completion = yield* setup.completion;
+                  if (completion.skipped) return;
+                  if (completion.exitCode !== 0)
+                    return yield* new WorktreeSetupScriptFailedError({
+                      worktreePath,
+                      exitCode: completion.exitCode,
+                    });
                 }
               }),
             );

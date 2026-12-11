@@ -1516,3 +1516,54 @@ it.live("leaves an approved layout command unrun when policy turns layout comman
     },
   ),
 );
+
+it.live("re-evaluates repository hook policy per repository when permission drops mid-create", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const project = yield* repository("p");
+      const lib = yield* repository("lib");
+      const projectHooks = path.join(tmp, "hooks-project");
+      const libHooks = path.join(tmp, "hooks-lib");
+      const projectMarker = path.join(tmp, "project-hook-ran");
+      const libMarker = path.join(tmp, "lib-hook-ran");
+      yield* fileSystem.makeDirectory(projectHooks);
+      yield* fileSystem.makeDirectory(libHooks);
+      yield* fileSystem.writeFileString(
+        path.join(projectHooks, "post-checkout"),
+        `#!/bin/sh\ntouch "${projectMarker}"\n`,
+        { mode: 0o755 },
+      );
+      yield* fileSystem.writeFileString(
+        path.join(libHooks, "post-checkout"),
+        `#!/bin/sh\ntouch "${libMarker}"\n`,
+        { mode: 0o755 },
+      );
+      yield* run(project, "config", "core.hooksPath", projectHooks);
+      yield* run(lib, "config", "core.hooksPath", libHooks);
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(lib);
+
+      const service = yield* TaskFolders.TaskFolders;
+      const plan = yield* service.plan({ projectId });
+      assert.isNotNull(plan);
+      let permission: TaskFolders.ProjectCommands = "permitted";
+      yield* service.create({
+        plan: plan!,
+        branch: "feature/per-repo-hooks",
+        projectStart: { refName: "main", baseRefName: "main" },
+        startFromOrigin: false,
+        projectCommands: Effect.sync(() => permission),
+        projectProgress: {
+          onWorktreeClaimed: () =>
+            Effect.sync(() => {
+              permission = "agent-below-full-access";
+            }),
+        },
+      });
+
+      assert.isTrue(yield* fileSystem.exists(projectMarker));
+      assert.isFalse(yield* fileSystem.exists(libMarker));
+    }),
+  ),
+);

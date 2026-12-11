@@ -260,6 +260,7 @@ export class ThreadLaunchService extends Context.Service<
       input: Pick<ThreadLaunchInput, "projectId" | "workspaceStrategy"> & {
         /** Skips the check when this launch was already accepted, so its retry replays. */
         readonly commandId?: CommandId;
+        readonly projectCommands?: TaskFolders.ProjectCommandsNow;
       },
     ) => Effect.Effect<
       void,
@@ -514,7 +515,10 @@ const make = Effect.gen(function* () {
           // The remote may have deleted the branch; ask it rather than trusting the name.
           if (
             remote !== null &&
-            (yield* git.fetchWorktreeBaseCommit({ cwd, refName: baseRef, remote })) !== null
+            (yield* git
+              .fetchWorktreeBaseCommit({ cwd, refName: baseRef, remote })
+              .pipe(TaskFolders.withRepositoryHooksFor(input.projectCommands ?? "permitted"))) !==
+              null
           )
             return true;
         }
@@ -573,6 +577,7 @@ const make = Effect.gen(function* () {
   const worktreeFallbackBase = Effect.fn("ThreadLaunchService.worktreeFallbackBase")(function* (
     cwd: string,
     remoteName: string | null,
+    projectCommands: TaskFolders.ProjectCommandsNow,
   ) {
     if (remoteName !== null) {
       const defaultBranch = yield* git.resolveDefaultBranchName(cwd, remoteName);
@@ -585,6 +590,7 @@ const make = Effect.gen(function* () {
             remote: { remoteName, branchName: defaultBranch },
           })
           .pipe(
+            TaskFolders.withRepositoryHooksFor(projectCommands),
             Effect.map((base) => ({ fetchFailed: false as const, base })),
             Effect.orElseSucceed(() => ({ fetchFailed: true as const, base: null })),
           );
@@ -674,6 +680,7 @@ const make = Effect.gen(function* () {
       });
     }
     const projectCommandsNow = projectCommandsFor(input, threadId);
+    const withRepositoryHooksNow = TaskFolders.withRepositoryHooksFor(projectCommandsNow);
     yield* Effect.gen(function* () {
       const initialMessage = input.initialMessage;
       const generateBranchNameFor = Effect.fn("ThreadLaunchService.generateBranchNameFor")(
@@ -800,7 +807,10 @@ const make = Effect.gen(function* () {
               refName: input.workspaceStrategy.baseRef,
               remote,
             })
-            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+            .pipe(
+              withRepositoryHooksNow,
+              Effect.mapError(mapError(input, "provision-worktree", threadId)),
+            );
           if (remoteBase !== null) {
             startRef = remoteBase.commitSha;
             baseRefName = `refs/remotes/${remoteBase.remoteRefName}`;
@@ -827,9 +837,11 @@ const make = Effect.gen(function* () {
             (yield* git
               .resolvePrimaryRemoteName(project.workspaceRoot)
               .pipe(Effect.orElseSucceed(() => null)));
-          const fallback = yield* worktreeFallbackBase(project.workspaceRoot, remoteName).pipe(
-            Effect.orElseSucceed(() => null),
-          );
+          const fallback = yield* worktreeFallbackBase(
+            project.workspaceRoot,
+            remoteName,
+            projectCommandsNow,
+          ).pipe(Effect.orElseSucceed(() => null));
           if (fallback !== null) {
             startRef = fallback.startRef;
             baseRefName = fallback.baseRefName;
@@ -916,6 +928,7 @@ const make = Effect.gen(function* () {
                   { progress },
                 )
                 .pipe(
+                  withRepositoryHooksNow,
                   Effect.catchIf(
                     (error) => error.reason === "ref_not_found",
                     (cause) =>
@@ -1019,17 +1032,20 @@ const make = Effect.gen(function* () {
                 GitManagerServiceError | TaskFolderError
               > =>
                 createdTaskFolder === null
-                  ? git.renameBranch({
-                      cwd: worktreeCwd,
-                      oldBranch,
-                      newBranch,
-                      ...(exactName ? { exactName: true } : {}),
-                    })
+                  ? git
+                      .renameBranch({
+                        cwd: worktreeCwd,
+                        oldBranch,
+                        newBranch,
+                        ...(exactName ? { exactName: true } : {}),
+                      })
+                      .pipe(withRepositoryHooksNow)
                   : taskFolders.renameBranch({
                       root: createdTaskFolder,
                       oldBranch,
                       newBranch,
                       ...(exactName ? { exactName: true } : {}),
+                      projectCommands: projectCommandsNow,
                     }),
             ).pipe(
               // A cancel must see the renamed branch, or its cleanup deletes the old name.
@@ -1264,6 +1280,7 @@ const make = Effect.gen(function* () {
                         force: true,
                       })
                       .pipe(
+                        withRepositoryHooksNow,
                         Effect.andThen(
                           removedBranch === null
                             ? Effect.void
@@ -1273,7 +1290,7 @@ const make = Effect.gen(function* () {
                                   refName: removedBranch,
                                   force: true,
                                 })
-                                .pipe(Effect.ignoreCause({ log: true })),
+                                .pipe(withRepositoryHooksNow, Effect.ignoreCause({ log: true })),
                         ),
                       )
                   : taskFolders

@@ -2945,9 +2945,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }
 
     // PATH lookup must use the child's working directory, not the server's.
-    // With no PATH, execvp searches the system default, never the working directory. A set but
-    // empty PATH keeps shell semantics and searches the working directory.
-    const searchDirectories = (spawnEnv.PATH ?? spawnEnv.Path ?? spawnEnv.path ?? "/bin:/usr/bin")
+    // On POSIX only PATH applies (Path/path are unrelated); when unset, execvp falls back to
+    // /bin:/usr/bin, while an empty PATH searches the working directory.
+    const searchDirectories = (spawnEnv.PATH ?? "/bin:/usr/bin")
       .split(":")
       // An empty entry means the working directory, which resolve("") yields.
       .map((entry) => path.resolve(session.cwd, entry.replace(/^"+|"+$/g, "")));
@@ -3115,8 +3115,12 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
                         (candidate) => candidate.toLowerCase() === "path",
                       ) ?? "PATH")
                     : "PATH";
+                const basePath =
+                  platform !== "win32" && terminalEnv[pathKey] === undefined
+                    ? "/bin:/usr/bin"
+                    : terminalEnv[pathKey];
                 const merged = mergePathEntries(
-                  terminalEnv[pathKey],
+                  basePath,
                   managedDirectories.join(delimiter),
                   platform,
                 );
