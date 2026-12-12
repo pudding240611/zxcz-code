@@ -707,18 +707,14 @@ describe("withMessageSenderNote", () => {
     senderThreadId: ThreadId.make("t"),
   } as const;
   it.each([
-    [
-      thread,
-      "Hi",
-      '[zxcz Code: the agent in zxcz Code thread "t" sent this message, not the user.]\n\nHi',
-    ],
-    [thread, "", '[zxcz Code: the agent in zxcz Code thread "t" sent this message, not the user.]'],
+    [thread, "Hi", '[System: the agent in thread "t" sent this message, not the user.]\n\nHi'],
+    [thread, "", '[System: the agent in thread "t" sent this message, not the user.]'],
     [thread, " /git/review staged", " /git/review staged"],
     [thread, "$deploy ship it", "$deploy ship it"],
     [
       thread,
       "$25 left",
-      '[zxcz Code: the agent in zxcz Code thread "t" sent this message, not the user.]\n\n$25 left',
+      '[System: the agent in thread "t" sent this message, not the user.]\n\n$25 left',
     ],
     [
       {
@@ -731,17 +727,17 @@ describe("withMessageSenderNote", () => {
         },
       },
       "Hi",
-      '[zxcz Code: the agent in zxcz Code thread "r" on linked environment "e" sent this message, not the user.]\n\nHi',
+      '[System: the agent in thread "r" on linked environment "e" sent this message, not the user.]\n\nHi',
     ],
     [
       { createdBy: "user", creationSource: "web", scheduledTaskId: ScheduledTaskId.make("s") },
       "Hi",
-      '[zxcz Code: scheduled task "s" sent this prompt, not the user typing in this chat.]\n\nHi',
+      '[System: scheduled task "s" sent this prompt, not the user typing in this chat.]\n\nHi',
     ],
     [
       { createdBy: "agent", creationSource: "mcp" },
       "Hi",
-      "[zxcz Code: this message came through zxcz Code's tools, not from the user typing in this chat.]\n\nHi",
+      "[System: this message came through automation tools, not from the user typing in this chat.]\n\nHi",
     ],
     [{ createdBy: "user", creationSource: "web" }, "Hi", "Hi"],
     [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],

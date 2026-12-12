@@ -273,7 +273,8 @@ export function replaceComposerContextReferences(
   return result + text.slice(cursor);
 }
 
-const CONTEXT_ENVELOPE_TAG = "t3_context";
+const CONTEXT_ENVELOPE_TAG = "attached_context";
+const LEGACY_CONTEXT_ENVELOPE_TAG = "t3_context";
 const CONTEXT_ENTRY_TAG = "context";
 
 function kindDisplayName(kind: ComposerContextKind): string {
@@ -296,7 +297,10 @@ function formatComposerContextProviderMarker(
 // Escape envelope tags so payload text cannot close the envelope and forge records.
 function escapeComposerContextPayloadText(text: string): string {
   return text.replace(
-    new RegExp(String.raw`<(?=/?(?:${CONTEXT_ENVELOPE_TAG}|${CONTEXT_ENTRY_TAG})\b)`, "gi"),
+    new RegExp(
+      String.raw`<(?=/?(?:${CONTEXT_ENVELOPE_TAG}|${LEGACY_CONTEXT_ENVELOPE_TAG}|${CONTEXT_ENTRY_TAG})\b)`,
+      "gi",
+    ),
     "&lt;",
   );
 }
@@ -477,9 +481,11 @@ export function projectComposerContextForProvider(input: {
   return `${body}\n\n<${CONTEXT_ENVELOPE_TAG} version="1">\n${entries.join("\n")}\n</${CONTEXT_ENVELOPE_TAG}>`;
 }
 
-const ENVELOPE_CLOSE = `</${CONTEXT_ENVELOPE_TAG}>`;
 const PROVIDER_MARKER = /\[([A-Z][^[\]:;\n]*): ([^[\];\n]*); ref=([^[\]\s]+)\]/g;
-const MARKER_ENVELOPE_PREFIX = `\n\n<${CONTEXT_ENVELOPE_TAG} version="1">\n<${CONTEXT_ENTRY_TAG} kind="`;
+const MARKER_ENVELOPE_SPECS = [CONTEXT_ENVELOPE_TAG, LEGACY_CONTEXT_ENVELOPE_TAG].map((tag) => ({
+  prefix: `\n\n<${tag} version="1">\n<${CONTEXT_ENTRY_TAG} kind="`,
+  close: `</${tag}>`,
+}));
 
 /**
  * Readable form of a single-reference `projectComposerContextForProvider` output, as question
@@ -491,15 +497,18 @@ export function composerContextProviderTextForDisplay(text: string): string {
   for (const match of text.matchAll(PROVIDER_MARKER)) {
     if (match.index < cursor) continue;
     const markerEnd = match.index + match[0].length;
-    if (!text.startsWith(MARKER_ENVELOPE_PREFIX, markerEnd)) continue;
-    const kindEnd = text.indexOf('"', markerEnd + MARKER_ENVELOPE_PREFIX.length);
+    const spec = MARKER_ENVELOPE_SPECS.find((candidate) =>
+      text.startsWith(candidate.prefix, markerEnd),
+    );
+    if (spec === undefined) continue;
+    const kindEnd = text.indexOf('"', markerEnd + spec.prefix.length);
     if (kindEnd === -1 || !text.startsWith(` id="${escapeAttribute(match[3]!)}"`, kindEnd + 1)) {
       continue;
     }
-    const close = text.indexOf(ENVELOPE_CLOSE, kindEnd);
+    const close = text.indexOf(spec.close, kindEnd);
     if (close === -1) continue;
     result += `${text.slice(cursor, match.index)}[${match[1]}: ${match[2]}]`;
-    cursor = close + ENVELOPE_CLOSE.length;
+    cursor = close + spec.close.length;
   }
   return result + text.slice(cursor);
 }

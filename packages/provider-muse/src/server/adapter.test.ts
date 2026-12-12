@@ -413,7 +413,7 @@ describe("MuseAdapterV2", () => {
           supportsMcp
             ? {
                 mcpServers: {
-                  "t3-code": {
+                  workspace: {
                     transport: "streamableHttp",
                     mode: "optional",
                     url: "http://127.0.0.1:43210/mcp",
