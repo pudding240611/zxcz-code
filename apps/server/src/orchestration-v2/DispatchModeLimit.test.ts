@@ -11,6 +11,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -447,5 +448,41 @@ it.layer(layerWithCeiling)("runtime mode ceiling", (it) => {
         yield* Fiber.join(forkFiber);
         assert.equal((yield* projections.getThreadShell(forkTargetId))?.worktreePath, alias);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not deadlock when reciprocal forks target two absent threads", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadA = ThreadId.make("thread:absent-reciprocal-a");
+      const threadB = ThreadId.make("thread:absent-reciprocal-b");
+      const exits = yield* Effect.all(
+        [
+          Effect.exit(
+            orchestrator.dispatch({
+              type: "thread.fork",
+              commandId: CommandId.make("fork:absent-a-to-b"),
+              sourceThreadId: threadA,
+              targetThreadId: threadB,
+              sourcePoint: { type: "latest_stable" },
+              createdBy: "user",
+              creationSource: "web",
+            }),
+          ),
+          Effect.exit(
+            orchestrator.dispatch({
+              type: "thread.fork",
+              commandId: CommandId.make("fork:absent-b-to-a"),
+              sourceThreadId: threadB,
+              targetThreadId: threadA,
+              sourcePoint: { type: "latest_stable" },
+              createdBy: "user",
+              creationSource: "web",
+            }),
+          ),
+        ],
+        { concurrency: 2 },
+      );
+      assert.isTrue(exits.every((exit) => Exit.isFailure(exit)));
+    }),
   );
 });

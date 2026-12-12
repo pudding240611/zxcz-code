@@ -202,6 +202,7 @@ import {
   applyToProjection,
   emptyProjection,
   threadShellFromProjection,
+  ProjectionStoreThreadNotFoundError,
   ProjectionStoreV2,
   type ProjectionRecordField,
   type ProjectionTimelinePage,
@@ -17185,6 +17186,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     sideChatIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
+    requireMissingForkSource = false,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.command_id": command.commandId,
@@ -17217,6 +17219,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     if (Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
+    }
+
+    if (requireMissingForkSource && command.type === "thread.fork") {
+      return yield* new OrchestratorProjectionError({
+        threadId: command.sourceThreadId,
+        cause: new ProjectionStoreThreadNotFoundError({ threadId: command.sourceThreadId }),
+      });
     }
 
     // Recheck under the lock; the user may have raised modes since sender preflight.
@@ -17555,21 +17564,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // parent's lock comes before its side chats' locks. A side chat fork from a side chat or a
     // fork onto an existing thread would invert that order; dispatch rejects both, so they skip it.
     if (command.type === "thread.fork" && command.sourceThreadId !== command.targetThreadId) {
-      const source = yield* findThread(command.sourceThreadId);
-      const target = yield* findThread(command.targetThreadId);
-      const skipsSourceLock =
-        target !== null ||
-        (source !== null && command.sideChat === true && source.lineage.sideChat === true);
-      if (skipsSourceLock) return yield* dispatch;
-      return yield* threadDispatch.withLock(
-        command.sourceThreadId,
-        Effect.gen(function* () {
-          const lockedSource = yield* findThread(command.sourceThreadId);
-          return yield* lockedSource?.worktreePath == null
-            ? dispatch
-            : withWorktreeBindReservation(fileSystem, path, lockedSource.worktreePath, dispatch);
-        }),
-      );
+      while (true) {
+        const source = yield* findThread(command.sourceThreadId);
+        const target = yield* findThread(command.targetThreadId);
+        const skipsSourceLock =
+          target !== null ||
+          (source !== null && command.sideChat === true && source.lineage.sideChat === true);
+        if (skipsSourceLock) return yield* dispatch;
+        if (source === null) {
+          // Probe under only the source lock so a concurrently creating source is observed
+          // without holding two thread locks (reciprocal absent forks would otherwise deadlock).
+          const settledSource = yield* threadDispatch.withLock(
+            command.sourceThreadId,
+            findThread(command.sourceThreadId),
+          );
+          if (settledSource !== null) continue;
+          return yield* withWorktreeBind(
+            threadDispatch.withLock(
+              commandThreadId(command),
+              dispatchWithReceiptEffect(command, [], undefined, true),
+            ),
+          );
+        }
+        return yield* threadDispatch.withLock(
+          command.sourceThreadId,
+          Effect.gen(function* () {
+            const lockedSource = yield* findThread(command.sourceThreadId);
+            return yield* lockedSource?.worktreePath == null
+              ? dispatch
+              : withWorktreeBindReservation(fileSystem, path, lockedSource.worktreePath, dispatch);
+          }),
+        );
+      }
     }
     if (
       command.type === "thread.delete" ||

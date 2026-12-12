@@ -2,6 +2,7 @@ import { isNetworkPath } from "@t3tools/shared/path";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
@@ -100,20 +101,136 @@ const canonicalizePath = (
     Effect.orElseSucceed(() => target),
   );
 
-// Touching a network path from Windows signs in to its host, so those stay as written.
-export const canonicalizeExistingAncestor = (
+const MAX_SYMLINK_HOPS = 40;
+
+const splitPathFromRoot = (path: Path.Path, resolved: string) => {
+  const { root } = path.parse(resolved);
+  const rest = resolved.slice(root.length);
+  const segments = rest.split(/[/\\]+/).filter((segment) => segment.length > 0);
+  return { root, segments };
+};
+
+export interface SymlinkHopExpansion {
+  readonly spellings: ReadonlyArray<string>;
+  readonly resolved: string;
+  readonly hitNetworkPath: boolean;
+  readonly hitLoopOrLimit: boolean;
+}
+
+/**
+ * Walks `target` left-to-right expanding one symbolic link hop at a time via
+ * `lstat`/`readLink` without following network targets, collecting every
+ * intermediate spelling so multi-hop symlink chains still overlap worktree roots.
+ */
+export const expandSymlinkHops = Effect.fnUntraced(function* (
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
   target: string,
-): Effect.Effect<string> =>
-  target.length === 0 || isNetworkPath(target)
-    ? Effect.succeed(target)
-    : canonicalizePath(fileSystem, path, target);
+): Effect.fn.Return<SymlinkHopExpansion> {
+  if (target.length === 0 || isNetworkPath(target)) {
+    return {
+      spellings: [target],
+      resolved: target,
+      hitNetworkPath: isNetworkPath(target),
+      hitLoopOrLimit: false,
+    };
+  }
+  let current = path.resolve(target);
+  const spellings = new Set<string>([current]);
+  let hops = 0;
+  while (hops < MAX_SYMLINK_HOPS) {
+    const { root, segments } = splitPathFromRoot(path, current);
+    let prefix = root;
+    let expanded = false;
+    for (let index = 0; index < segments.length; index++) {
+      prefix = path.join(prefix, segments[index]!);
+      const stat = yield* fileSystem.lstat(prefix).pipe(Effect.option);
+      if (Option.isNone(stat)) break;
+      if (stat.value.type !== "SymbolicLink") continue;
+      const linkTarget = yield* fileSystem.readLink(prefix).pipe(Effect.option);
+      if (Option.isNone(linkTarget)) break;
+      if (isNetworkPath(linkTarget.value)) {
+        return {
+          spellings: [...spellings],
+          resolved: current,
+          hitNetworkPath: true,
+          hitLoopOrLimit: false,
+        };
+      }
+      const resolvedPrefix = path.resolve(path.dirname(prefix), linkTarget.value);
+      if (isNetworkPath(resolvedPrefix)) {
+        return {
+          spellings: [...spellings],
+          resolved: current,
+          hitNetworkPath: true,
+          hitLoopOrLimit: false,
+        };
+      }
+      const rest = segments.slice(index + 1);
+      const next = rest.length === 0 ? resolvedPrefix : path.join(resolvedPrefix, ...rest);
+      if (spellings.has(next)) {
+        return {
+          spellings: [...spellings],
+          resolved: current,
+          hitNetworkPath: false,
+          hitLoopOrLimit: true,
+        };
+      }
+      spellings.add(next);
+      current = next;
+      hops += 1;
+      expanded = true;
+      break;
+    }
+    if (!expanded) {
+      return {
+        spellings: [...spellings],
+        resolved: current,
+        hitNetworkPath: false,
+        hitLoopOrLimit: false,
+      };
+    }
+  }
+  return {
+    spellings: [...spellings],
+    resolved: current,
+    hitNetworkPath: false,
+    hitLoopOrLimit: true,
+  };
+});
+
+/** Resolves `target` via `realPath` only after verifying no symlink hop targets a network path. */
+export const resolveSafeLocalPath = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  target: string,
+): Effect.fn.Return<Option.Option<string>> {
+  if (target.length === 0 || isNetworkPath(target)) return Option.none();
+  const expanded = yield* expandSymlinkHops(fileSystem, path, target);
+  if (expanded.hitNetworkPath || expanded.hitLoopOrLimit || isNetworkPath(expanded.resolved)) {
+    return Option.none();
+  }
+  const physical = yield* fileSystem.realPath(expanded.resolved).pipe(Effect.option);
+  if (Option.isNone(physical) || isNetworkPath(physical.value)) return Option.none();
+  return physical;
+});
+
+// Touching a network path from Windows signs in to its host, so those stay as written.
+export const canonicalizeExistingAncestor = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  target: string,
+): Effect.fn.Return<string> {
+  if (target.length === 0 || isNetworkPath(target)) return target;
+  const expanded = yield* expandSymlinkHops(fileSystem, path, target);
+  if (expanded.hitNetworkPath || expanded.hitLoopOrLimit) return expanded.resolved;
+  return yield* canonicalizePath(fileSystem, path, expanded.resolved);
+});
 
 /**
- * Returns every prefix-canonicalized spelling of `target` so multi-hop symlink
- * chains (e.g. a worktree alias followed by an outbound symlink and its
- * descendants) still overlap the real worktree root during occupancy and lease checks.
+ * Returns every intermediate and canonical spelling of `target` so multi-hop symlink
+ * chains (including links whose target enters a worktree before hopping back out)
+ * still overlap the real worktree root during occupancy and lease checks.
  */
 export const allPathSpellings = Effect.fnUntraced(function* (
   fileSystem: FileSystem.FileSystem,
@@ -121,16 +238,10 @@ export const allPathSpellings = Effect.fnUntraced(function* (
   target: string,
 ) {
   if (target.length === 0 || isNetworkPath(target)) return [target];
-  const resolved = path.resolve(target);
-  const spellings = new Set<string>([resolved]);
-  let prefix = resolved;
-  while (true) {
-    const canonicalPrefix = yield* canonicalizeExistingAncestor(fileSystem, path, prefix);
-    const suffix = path.relative(prefix, resolved);
-    spellings.add(suffix.length === 0 ? canonicalPrefix : path.join(canonicalPrefix, suffix));
-    const parent = path.dirname(prefix);
-    if (parent === prefix) break;
-    prefix = parent;
+  const expanded = yield* expandSymlinkHops(fileSystem, path, target);
+  const spellings = new Set<string>(expanded.spellings);
+  if (!expanded.hitNetworkPath && !expanded.hitLoopOrLimit) {
+    spellings.add(yield* canonicalizePath(fileSystem, path, expanded.resolved));
   }
   return [...spellings];
 });

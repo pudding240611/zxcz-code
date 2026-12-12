@@ -2550,6 +2550,83 @@ it.effect("lists only current working tree roots of the requested repository", (
   ),
 );
 
+it.effect.skipIf(!symlinksSupported)(
+  "screens UNC, symlinked, and network-gitdir worktrees before probing in listWorktreePaths",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* makeTmpDir("git-list-screen-");
+        const mainCheckout = path.join(root, "main");
+        const realTarget = path.join(root, "real-target");
+        const symlinkWorktree = path.join(root, "symlink-wt");
+        const networkGitdirWorktree = path.join(root, "network-gitdir-wt");
+        const uncWorktree = "//evil.example/share/wt";
+        yield* fs.makeDirectory(path.join(mainCheckout, ".git"), { recursive: true });
+        yield* fs.makeDirectory(realTarget, { recursive: true });
+        yield* fs.symlink(realTarget, symlinkWorktree);
+        yield* fs.makeDirectory(networkGitdirWorktree, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(networkGitdirWorktree, ".git"),
+          "gitdir: //evil.example/share/git\n",
+        );
+
+        const probedCwds: Array<string> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            return Effect.die("expected a standard Git command");
+          }
+          if (command.args.includes("worktree") && command.args.includes("list")) {
+            return Effect.succeed(
+              makeSuccessfulHandle(
+                [
+                  `worktree ${mainCheckout}\0HEAD 1111111111111111111111111111111111111111\0branch refs/heads/main`,
+                  `worktree ${uncWorktree}\0HEAD 2222222222222222222222222222222222222222`,
+                  `worktree ${symlinkWorktree}\0HEAD 3333333333333333333333333333333333333333`,
+                  `worktree ${networkGitdirWorktree}\0HEAD 4444444444444444444444444444444444444444`,
+                ].join("\0\0") + "\0\0",
+              ),
+            );
+          }
+          const cwd = command.options.cwd ?? "";
+          probedCwds.push(cwd);
+          if (command.args.includes("--git-common-dir")) {
+            return Effect.succeed(makeSuccessfulHandle(`${path.join(mainCheckout, ".git")}\n`));
+          }
+          if (command.args.includes("--show-toplevel")) {
+            return Effect.succeed(makeSuccessfulHandle(`false\ntrue\n${cwd}\n`));
+          }
+          if (command.args.includes("--absolute-git-dir")) {
+            return Effect.succeed(makeSuccessfulHandle(`${path.join(mainCheckout, ".git")}\n`));
+          }
+          return Effect.die(`unexpected Git command: ${command.args.join(" ")}`);
+        });
+
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const listed = yield* driver.listWorktreePaths(mainCheckout);
+        assert.deepEqual(listed, [mainCheckout]);
+        assert.isFalse(
+          probedCwds.some(
+            (cwd) =>
+              cwd.includes("evil.example") ||
+              cwd === symlinkWorktree ||
+              cwd === realTarget ||
+              cwd === networkGitdirWorktree,
+          ),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        layerServerConfig.pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
 it.effect("reads worktrees from git that rejects worktree list -z", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -9016,6 +9093,120 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           "keep\n",
         );
       }),
+    );
+
+    it.effect(
+      "refuses a Windows worktree with a network gitdir file before spawning git rev-parse",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const pathService = yield* Path.Path;
+          const cwd = yield* makeTmpDir("git-win-net-repo-");
+          yield* fileSystem.makeDirectory(pathService.join(cwd, ".git"), { recursive: true });
+          const worktreePath = pathService.join(yield* makeTmpDir("git-win-net-wt-"), "wt");
+          yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
+          yield* fileSystem.writeFileString(
+            pathService.join(worktreePath, ".git"),
+            "gitdir: //evil.example/share/repo/.git/worktrees/wt\n",
+          );
+
+          const spawned: Array<{
+            readonly cwd: string | undefined;
+            readonly args: ReadonlyArray<string>;
+          }> = [];
+          const spawner = ChildProcessSpawner.make((command) => {
+            if (ChildProcess.isStandardCommand(command)) {
+              spawned.push({ cwd: command.options.cwd, args: command.args.map(String) });
+              if (command.options.cwd === worktreePath) {
+                return Effect.die("unexpected Git spawn in network-gitdir worktree");
+              }
+            }
+            return Effect.succeed(makeFailedHandle("not a git repository"));
+          });
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provide(layerServerConfig),
+          );
+
+          const outcome = yield* Effect.result(
+            driver
+              .removeWorktree({ cwd, path: worktreePath, force: true })
+              .pipe(Effect.provideService(HostProcess.Platform, "win32")),
+          );
+          assert.isTrue(Result.isFailure(outcome));
+          assert.deepEqual(
+            spawned.filter((entry) => entry.cwd === worktreePath),
+            [],
+          );
+          assert.deepEqual(
+            spawned.filter(
+              (entry) =>
+                entry.args.includes("--absolute-git-dir") || entry.args.includes("worktree"),
+            ),
+            [],
+          );
+        }),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "uses junction-safe Windows removal when .git is a local symlink to a local gitfile",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const fileSystem = yield* FileSystem.FileSystem;
+          const pathService = yield* Path.Path;
+          const outside = yield* makeTmpDir("git-win-sym-gitfile-outside-");
+          yield* writeTextFile(outside, "keep.txt", "keep\n");
+          const worktreePath = pathService.join(yield* makeTmpDir("git-win-sym-gitfile-wt-"), "wt");
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* driver.createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: "feature/symlink-gitfile",
+          });
+          const gitFile = pathService.join(worktreePath, ".git");
+          const gitFileContent = yield* fileSystem.readFileString(gitFile);
+          const localGitFileStore = pathService.join(
+            yield* makeTmpDir("git-win-sym-gitfile-store-"),
+            "wt.gitfile",
+          );
+          yield* fileSystem.writeFileString(localGitFileStore, gitFileContent);
+          yield* fileSystem.remove(gitFile);
+          yield* fileSystem.symlink(localGitFileStore, gitFile);
+          NodeFS.symlinkSync(outside, pathService.join(worktreePath, "shared"), "junction");
+
+          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+          let removedBeforeGitPrune: boolean | undefined;
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (
+                ChildProcess.isStandardCommand(command) &&
+                command.args.includes("worktree") &&
+                command.args.includes("remove")
+              ) {
+                removedBeforeGitPrune = !(yield* fileSystem.exists(worktreePath));
+              }
+              return yield* delegate.spawn(command);
+            }),
+          );
+          const observedDriver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provide(layerServerConfig),
+          );
+
+          yield* observedDriver
+            .removeWorktree({ cwd, path: worktreePath, force: true })
+            .pipe(Effect.provideService(HostProcess.Platform, "win32"));
+
+          assert.isTrue(removedBeforeGitPrune);
+          assert.isFalse(yield* fileSystem.exists(worktreePath));
+          assert.equal(
+            yield* fileSystem.readFileString(pathService.join(outside, "keep.txt")),
+            "keep\n",
+          );
+        }),
     );
 
     it.effect("keeps the junctions of a worktree that git refuses to remove", () =>

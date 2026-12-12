@@ -1296,9 +1296,7 @@ const make = Effect.gen(function* () {
         return "worktree is a symbolic link";
       if (!roots.some((root) => inside(root, realPath)))
         return "outside the managed worktree folder";
-      const linked = yield* isLinkedWorktree(worktreePath).pipe(
-        Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
-      );
+      const linked = yield* isLinkedWorktree(worktreePath);
       if (!linked) return "not a linked worktree";
       return null;
     });
