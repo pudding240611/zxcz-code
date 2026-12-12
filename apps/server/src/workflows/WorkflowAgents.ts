@@ -47,6 +47,8 @@ export const AgentTurn = Schema.Struct({
   /** When the step's first turn started, which its time limit counts from. */
   startedAt: Schema.optional(Schema.Number),
   quotaRetryUnowned: Schema.optionalKey(Schema.Boolean),
+  /** True when the target host omitted outputSchema because built-in MCP is disabled and allowJsonReply was set. */
+  jsonReplyOnly: Schema.optionalKey(Schema.Boolean),
   /** Why no turn was started, for a step that takes that as an answer. The ids are then empty. */
   failed: Schema.optional(Schema.String),
 });
@@ -103,6 +105,7 @@ export class WorkflowAgents extends Context.Service<
       readonly title: string;
       readonly prompt: string;
       readonly outputSchema: Readonly<Record<string, Schema.Json>> | undefined;
+      readonly allowJsonReply?: boolean | undefined;
       readonly model: AgentModel | undefined;
       /** The project a new thread is made in: its id, or its folder. Not needed to continue `thread`. */
       readonly project: string | undefined;

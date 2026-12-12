@@ -20,6 +20,7 @@ import * as Schedule from "effect/Schedule";
 import type * as Schema from "effect/Schema";
 
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
+import { BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE } from "../orchestration-v2/runOutput.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import {
@@ -189,22 +190,35 @@ export const make = Effect.gen(function* () {
     }
     const outputSchema =
       input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema };
+    const canFallbackToJsonReply = (error: WorkflowAgentError) =>
+      input.allowJsonReply === true &&
+      input.outputSchema !== undefined &&
+      (error.reason.includes(BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE) ||
+        error.reason.includes("T3CODE_DISABLE_BUILTIN_MCP"));
     if (input.thread !== undefined) {
       if (input.launch !== undefined) return yield* launchOnContinue;
-      const sent = yield* call(environment, "thread_send", OrchestratorMcpThreadSendResult, {
-        threadId: input.thread,
-        message: input.prompt,
-        mode: "queue",
-        workflowOwner: { environmentId: here, ...input.origin },
-        ...outputSchema,
-        clientRequestId: requestId,
-      });
-      return {
-        threadId: sent.threadId,
-        turnId: sent.runId,
-        environment,
-        ...(sent.workflowOwned === true ? {} : { quotaRetryUnowned: true }),
-      };
+      const sendToRemote = (includeSchema: boolean, clientRequestId: string) =>
+        call(environment, "thread_send", OrchestratorMcpThreadSendResult, {
+          threadId: input.thread,
+          message: input.prompt,
+          mode: "queue",
+          workflowOwner: { environmentId: here, ...input.origin },
+          ...(includeSchema ? outputSchema : {}),
+          clientRequestId,
+        }).pipe(
+          Effect.map((sent) => ({
+            threadId: sent.threadId,
+            turnId: sent.runId,
+            environment,
+            ...(sent.workflowOwned === true ? {} : { quotaRetryUnowned: true }),
+            ...(!includeSchema && input.outputSchema !== undefined ? { jsonReplyOnly: true } : {}),
+          })),
+        );
+      return yield* sendToRemote(true, requestId).pipe(
+        Effect.catchIf(canFallbackToJsonReply, () =>
+          sendToRemote(false, `${requestId}:json-reply`),
+        ),
+      );
     }
     if (input.project === undefined) {
       return yield* new WorkflowAgentError({
@@ -214,11 +228,8 @@ export const make = Effect.gen(function* () {
     const projectId = isProjectPath(input.project)
       ? yield* projectAt(environment, input.project)
       : input.project;
-    const launched = yield* call(
-      environment,
-      "thread_launch",
-      ProjectToolkit.tools.thread_launch.successSchema,
-      {
+    const launchRemote = (includeSchema: boolean, clientRequestId: string) =>
+      call(environment, "thread_launch", ProjectToolkit.tools.thread_launch.successSchema, {
         projectId,
         title: input.title,
         ...(input.model === undefined ? {} : { modelSelection: input.model }),
@@ -232,19 +243,32 @@ export const make = Effect.gen(function* () {
           ? {}
           : { workspaceStrategy: input.launch.workspace }),
         message: input.prompt,
-        ...outputSchema,
-        clientRequestId: requestId,
+        ...(includeSchema ? outputSchema : {}),
+        clientRequestId,
         // The thread there says which run it is a step of, and where that run lives.
         workflowRun: { environmentId: here, ...input.origin },
         ...(input.launch?.allowPlanFallback === true ? { allowPlanFallback: true } : {}),
-      },
+      }).pipe(
+        Effect.flatMap((launched) =>
+          launched.runId === null
+            ? Effect.fail(
+                new WorkflowAgentError({
+                  reason: `Thread ${launched.threadId} in ${environment} started without a turn for its first message.`,
+                }),
+              )
+            : Effect.succeed({
+                threadId: launched.threadId,
+                turnId: launched.runId,
+                environment,
+                ...(!includeSchema && input.outputSchema !== undefined
+                  ? { jsonReplyOnly: true }
+                  : {}),
+              }),
+        ),
+      );
+    return yield* launchRemote(true, requestId).pipe(
+      Effect.catchIf(canFallbackToJsonReply, () => launchRemote(false, `${requestId}:json-reply`)),
     );
-    if (launched.runId === null) {
-      return yield* new WorkflowAgentError({
-        reason: `Thread ${launched.threadId} in ${environment} started without a turn for its first message.`,
-      });
-    }
-    return { threadId: launched.threadId, turnId: launched.runId, environment };
   });
 
   const result = Effect.fn("WorkflowAgentLinks.result")(function* (

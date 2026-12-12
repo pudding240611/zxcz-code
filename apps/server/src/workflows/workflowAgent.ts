@@ -278,6 +278,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         launch: thread === undefined || thread === options.thread ? launch : undefined,
         prompt: prompt + jsonReplyInstruction,
         outputSchema,
+        ...(options.allowJsonReply ? { allowJsonReply: true } : {}),
         model: options.model,
         project: options.project,
         localWorkspaceOnly: options.localWorkspaceOnly,
@@ -330,8 +331,11 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
           turn,
           startedAt,
           timeoutMs,
-          quietMs: quiet === undefined ? undefined : Duration.toMillis(quiet),
-          owesOutput: outputSchema !== undefined,
+          quietMs:
+            quiet === undefined || turn.jsonReplyOnly === true
+              ? undefined
+              : Duration.toMillis(quiet),
+          owesOutput: outputSchema !== undefined && turn.jsonReplyOnly !== true,
           onFailure,
         },
       }).pipe(Effect.orDie),
@@ -478,8 +482,12 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         start(
           `${round}/correct/${correction}`,
           misfit === undefined
-            ? "Your turn ended without an accepted result. Do not redo the work: call `submit_output` now with the result of what you did."
-            : `The result you submitted does not fit: ${misfit}\nDo not redo the work: call \`submit_output\` again with a corrected result.`,
+            ? turn.jsonReplyOnly === true
+              ? "Your turn ended without a valid JSON reply. Do not redo the work: reply with one JSON value matching the schema."
+              : "Your turn ended without an accepted result. Do not redo the work: call `submit_output` now with the result of what you did."
+            : turn.jsonReplyOnly === true
+              ? `The JSON reply you returned does not fit: ${misfit}\nDo not redo the work: reply with a corrected JSON value matching the schema.`
+              : `The result you submitted does not fit: ${misfit}\nDo not redo the work: call \`submit_output\` again with a corrected result.`,
           threadOf(turn),
         ),
       );

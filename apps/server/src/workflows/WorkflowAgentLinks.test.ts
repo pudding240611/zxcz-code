@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import { BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE } from "../orchestration-v2/runOutput.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
@@ -471,5 +472,67 @@ it.effect.each([true, false])(
         resetAt: null,
         ...(owned ? {} : { retryUnowned: true }),
       });
+    }),
+);
+
+it.effect(
+  "falls back without outputSchema only when allowJsonReply is enabled and the peer disables built-in MCP",
+  () =>
+    Effect.gen(function* () {
+      const refusal = new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE,
+      });
+      const allowPeer = peer({
+        thread_send: [
+          refusal,
+          {
+            threadId: "thread-1",
+            runId: "turn-2",
+            messageId: "message-2",
+            status: "queued",
+            delivery: "queued",
+            workflowOwned: true,
+          },
+        ],
+      });
+      const turn = yield* Effect.provide(
+        Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+          links.start(
+            { ...input, thread: "thread-1", allowJsonReply: true },
+            "env-b",
+            "workflow:allow-json",
+            EnvironmentId.make("env-a"),
+          ),
+        ),
+        allowPeer.layer,
+      );
+      assert.deepEqual(turn, {
+        threadId: "thread-1",
+        turnId: "turn-2",
+        environment: "env-b",
+        jsonReplyOnly: true,
+      });
+      assert.lengthOf(allowPeer.calls, 2);
+      assert.deepEqual(allowPeer.calls[0]?.arguments.outputSchema, { type: "object" });
+      assert.isUndefined(allowPeer.calls[1]?.arguments.outputSchema);
+      assert.equal(allowPeer.calls[1]?.arguments.clientRequestId, "workflow:allow-json:json-reply");
+
+      const strictPeer = peer({ thread_send: [refusal] });
+      const failure = yield* Effect.flip(
+        Effect.provide(
+          Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+            links.start(
+              { ...input, thread: "thread-1" },
+              "env-b",
+              "workflow:strict",
+              EnvironmentId.make("env-a"),
+            ),
+          ),
+          strictPeer.layer,
+        ),
+      );
+      assert.include(failure.reason, "T3CODE_DISABLE_BUILTIN_MCP");
+      assert.lengthOf(strictPeer.calls, 1);
     }),
 );
