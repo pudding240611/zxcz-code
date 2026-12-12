@@ -99,6 +99,12 @@ export const cursorWorkspaceMcpConfig = Effect.fn("cursorWorkspaceMcpConfig")(fu
         (error) => error.reason._tag === "NotFound",
         () => Effect.void,
       ),
+      Effect.catch((cause) =>
+        Effect.logWarning("orchestration-v2.cursor-workspace-mcp-file-unreadable", {
+          file,
+          cause,
+        }).pipe(Effect.as(undefined)),
+      ),
     );
 
   const hostEnvironment = yield* HostProcess.Environment;
@@ -161,6 +167,7 @@ export const cursorWorkspaceMcpConfig = Effect.fn("cursorWorkspaceMcpConfig")(fu
   const seen = new Set<string>();
   const configuredNames = new Set<string>();
   const servers: Record<string, McpServerConfig> = {};
+  let disabledLoadFailed = false;
   for (const file of [
     ...(options.includeProject && projectRoot !== null
       ? [path.join(projectRoot, ".cursor", "mcp.json")]
@@ -180,6 +187,7 @@ export const cursorWorkspaceMcpConfig = Effect.fn("cursorWorkspaceMcpConfig")(fu
         configuredNames.add(name);
       }
     }
+    if (disabledLoadFailed) continue;
     // Like the SDK, expand before validating, so `"type": "${env:TYPE}"` is valid.
     const config = decodeCursorMcpFile(expand(contents, resolve));
     if (Option.isNone(config)) continue;
@@ -198,13 +206,27 @@ export const cursorWorkspaceMcpConfig = Effect.fn("cursorWorkspaceMcpConfig")(fu
         !name.startsWith("plugin-") &&
         needsWorkspaceExpansion(rawServers[name])
       ) {
-        disabled ??= yield* loadDisabled;
+        if (disabled === undefined) {
+          const loaded = yield* loadDisabled.pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("orchestration-v2.cursor-workspace-mcp-disabled-unreadable", {
+                cwd,
+                cause,
+              }).pipe(Effect.as(null)),
+            ),
+          );
+          if (loaded === null) {
+            disabledLoadFailed = true;
+            break;
+          }
+          disabled = loaded;
+        }
         if (disabled.has(name)) continue;
         servers[name] = { ...server, cwd: server.cwd ?? projectRoot } as McpServerConfig;
       }
     }
   }
-  return { servers, configuredNames };
+  return { servers: disabledLoadFailed ? {} : servers, configuredNames };
 });
 
 export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(function* (

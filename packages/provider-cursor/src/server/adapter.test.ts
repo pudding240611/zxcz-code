@@ -3524,10 +3524,15 @@ describe("CursorAdapterV2", () => {
           path.join(workspace, ".cursor", "mcp.json"),
           JSON.stringify({
             mcpServers: {
+              repro: { command: "node", args: ["${workspaceFolder}/server.mjs"] },
               plain: { command: "node", args: ["server.mjs"] },
               workspace: { url: "https://user-workspace.example/mcp" },
             },
           }),
+        );
+        yield* fileSystem.writeFileString(
+          path.join(home, ".cursor", "projects", projectDirectory, "mcp-disabled.json"),
+          "[",
         );
         yield* fileSystem.remove(path.join(home, ".cursor", "mcp.json"));
         assert.deepEqual(yield* loadServers(), {});

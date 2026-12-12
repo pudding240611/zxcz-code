@@ -3183,6 +3183,216 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect(
+    "reads project MCP servers using the thread saved cwd when recovering an unloaded thread",
+    () =>
+      Effect.gen(function* () {
+        const scenario = "rollback-mcp-collision";
+        const nativeThreadId = `native-${scenario}`;
+        const savedCwd = "/project-with-workspace-mcp";
+        const thread = {
+          id: nativeThreadId,
+          preview: "Rollback",
+          ephemeral: false,
+          modelProvider: "openai",
+          createdAt: 1782622449,
+          updatedAt: 1782622450,
+          status: { type: "idle" },
+          path: null,
+          cwd: savedCwd,
+          cliVersion: "0.156.0",
+          source: "appServer",
+          agentNickname: null,
+          agentRole: null,
+          gitInfo: null,
+          name: null,
+          turns: [],
+        };
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-codex-mcp"),
+          threadId: ThreadId.make(`thread-${scenario}`),
+          providerSessionId: `provider-session-${scenario}`,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer secret-codex-token",
+          browserToolsAvailable: true,
+        });
+        const configReadParams: Array<unknown> = [];
+        const resumeRequests: Array<unknown> = [];
+        const preamble = codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: "unused",
+          prompt: "unused",
+        });
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario,
+            entries: [
+              ...preamble.slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "thread/read",
+                frame: {
+                  id: 3,
+                  method: "thread/read",
+                  params: { threadId: nativeThreadId, includeTurns: false },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "thread/read",
+                frame: {
+                  id: 3,
+                  result: {
+                    thread: {
+                      id: nativeThreadId,
+                      cwd: savedCwd,
+                      historyMode: "paginated",
+                      status: { type: "notLoaded" },
+                    },
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "config/read",
+                frame: {
+                  id: 4,
+                  method: "config/read",
+                  params: { cwd: savedCwd, includeLayers: false },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "config/read",
+                frame: {
+                  id: 4,
+                  result: {
+                    config: {
+                      mcp_servers: {
+                        workspace: { url: "https://project-workspace.example/mcp" },
+                      },
+                    },
+                    origins: {},
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/resume",
+                frame: {
+                  id: 5,
+                  method: "thread/resume",
+                  params: {
+                    threadId: nativeThreadId,
+                    excludeTurns: true,
+                    config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "thread/resume",
+                frame: { id: 5, result: { thread } },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/turns/list",
+                frame: {
+                  id: 6,
+                  method: "thread/turns/list",
+                  params: {
+                    threadId: nativeThreadId,
+                    cursor: null,
+                    limit: 2,
+                    sortDirection: "desc",
+                    itemsView: "summary",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "thread/turns/list",
+                frame: {
+                  id: 6,
+                  result: {
+                    data: [
+                      { id: "native-turn-second", items: [], status: "completed", error: null },
+                      { id: "native-turn-first", items: [], status: "completed", error: null },
+                    ],
+                    nextCursor: null,
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/revert",
+                frame: {
+                  id: 7,
+                  method: "thread/revert",
+                  params: { threadId: nativeThreadId, beforeTurnId: "native-turn-second" },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "thread/revert",
+                frame: { id: 7, result: { thread } },
+              },
+            ],
+          }),
+          () => Effect.void,
+          (method, params) =>
+            Effect.sync(() => {
+              if (method === "config/read") configReadParams.push(params);
+              if (method === "thread/resume") resumeRequests.push(params);
+            }),
+        );
+        const now = yield* DateTime.now;
+        const firstTurn = codexReplaySourceTurn({
+          id: "provider-turn-first",
+          ordinal: 1,
+          nativeId: "native-turn-first",
+          providerThreadId: harness.providerThread.id,
+          now,
+        });
+        const secondTurn = codexReplaySourceTurn({
+          id: "provider-turn-second",
+          ordinal: 2,
+          nativeId: "native-turn-second",
+          providerThreadId: harness.providerThread.id,
+          now,
+        });
+        yield* harness.runtime.rollbackThread({
+          providerThread: harness.providerThread,
+          target: {
+            type: "provider_turn",
+            checkpointId: CheckpointId.make("checkpoint-rollback-mcp-collision"),
+            appRunOrdinal: 1,
+            providerTurn: firstTurn,
+          },
+          providerThreadTurns: [firstTurn, secondTurn],
+        });
+        assert.deepEqual(configReadParams.at(-1), { cwd: savedCwd, includeLayers: false });
+        const resumed = resumeRequests.at(-1) as
+          | { readonly cwd?: unknown; readonly config?: Record<string, unknown> }
+          | undefined;
+        assert.isUndefined(resumed?.cwd);
+        assert.isUndefined(resumed?.config?.["mcp_servers.workspace"]);
+        assert.isDefined(resumed?.config?.["mcp_servers.workspace-session"]);
+        assert.isDefined(resumed?.config?.["mcp_servers.workspace-session-direct"]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   // regression: #36520 MCP servers can tell a delegate_task child from a user thread
   it.effect("starts delegate_task children with the subagent thread source", () =>
     Effect.gen(function* () {

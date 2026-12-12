@@ -1271,6 +1271,7 @@ export const resolveCodexForkBoundary = Effect.fn("CodexAdapterV2.resolveForkBou
 /** Generated thread/read schemas omit historyMode; probe through the raw request channel. */
 const CodexThreadHistoryMetadata = Schema.Struct({
   thread: Schema.Struct({
+    cwd: Schema.optionalKey(Schema.NullOr(Schema.String)),
     historyMode: Schema.optionalKey(Schema.Literals(["legacy", "paginated"])),
     status: Schema.optionalKey(Schema.Struct({ type: Schema.String })),
   }),
@@ -1293,6 +1294,7 @@ const readCodexThreadHistoryMetadata = Effect.fn("CodexAdapterV2.readThreadHisto
       ),
     );
     return {
+      cwd: metadata.thread.cwd ?? undefined,
       historyMode: metadata.thread.historyMode,
       loaded: metadata.thread.status?.type !== "notLoaded",
     };
@@ -2647,6 +2649,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // Once a turn opens Codex may answer without its servers, so only a thread still
         // starting counts its MCP servers.
         const appThreadByNativeThread = new Map<string, ThreadId>();
+        const threadCwdByNativeThread = new Map<string, string>();
         const startingMcpServers = new Map<string, Set<string>>();
         const resumingThreads = new Set<ThreadId>();
         let reportedStartupPhase:
@@ -8199,6 +8202,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               appThreadByNativeThread.set(threadId, turnInput.threadId);
               yield* reportStartupPhase();
             }
+            if (turnInput.runtimePolicy.cwd != null) {
+              threadCwdByNativeThread.set(threadId, turnInput.runtimePolicy.cwd);
+            }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
             const workspaceConfig = yield* client
@@ -8437,6 +8443,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // The session's model and cwd belong to whichever thread opened this shared
         // app-server, so leave them out: Codex resumes with the thread's saved settings
         // and loads that workspace's project MCP servers.
+        const resolveSavedThreadCwd = (threadId: string) => {
+          const cached = threadCwdByNativeThread.get(threadId);
+          if (cached !== undefined) return Effect.succeed<string | undefined>(cached);
+          return ensureInitialized.pipe(
+            Effect.andThen(readCodexThreadHistoryMetadata(client.raw, threadId)),
+            Effect.map((meta) => {
+              if (meta.cwd !== undefined) threadCwdByNativeThread.set(threadId, meta.cwd);
+              return meta.cwd;
+            }),
+            Effect.orElseSucceed(() => undefined),
+          );
+        };
         const withLoadedThread = <A, E, R>(
           providerThread: OrchestrationV2ProviderThread,
           threadId: string,
@@ -8446,7 +8464,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             Effect.catchIf(isCodexThreadNotFoundError, () =>
               Effect.all([
                 readMcpSession(providerThread.appThreadId),
-                readMcpServerConfig(undefined),
+                resolveSavedThreadCwd(threadId).pipe(Effect.flatMap(readMcpServerConfig)),
               ]).pipe(
                 Effect.flatMap(([mcpSession, mcpConfig]) =>
                   resumeNativeThread(threadId, {
@@ -8649,6 +8667,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ),
               Effect.tap((response) => {
                 appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
+                if (threadInput.runtimePolicy.cwd != null) {
+                  threadCwdByNativeThread.set(response.thread.id, threadInput.runtimePolicy.cwd);
+                }
                 return reportStartupPhase();
               }),
               Effect.map((response): OrchestrationV2ProviderThread =>
@@ -8677,7 +8698,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
-              const resumeMcpConfig = yield* readMcpServerConfig(threadInput.runtimePolicy?.cwd);
+              if (threadInput.runtimePolicy?.cwd != null) {
+                threadCwdByNativeThread.set(nativeThreadId, threadInput.runtimePolicy.cwd);
+              }
+              const resumeMcpConfig = yield* readMcpServerConfig(
+                threadInput.runtimePolicy?.cwd ?? threadCwdByNativeThread.get(nativeThreadId),
+              );
               const resume = resumeNativeThread(nativeThreadId, {
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
@@ -9691,9 +9717,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   runtimeRequests: [],
                 };
               }
-              const { historyMode, loaded } = yield* ensureInitialized.pipe(
+              const {
+                cwd: savedCwd,
+                historyMode,
+                loaded,
+              } = yield* ensureInitialized.pipe(
                 Effect.andThen(readCodexThreadHistoryMetadata(client.raw, threadId)),
               );
+              if (savedCwd !== undefined) {
+                threadCwdByNativeThread.set(threadId, savedCwd);
+              }
               if (historyMode !== "paginated") {
                 return yield* new ProviderAdapter.ProviderAdapterRollbackThreadError({
                   driver: CODEX_PROVIDER,
@@ -9704,7 +9737,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
               // Like withLoadedThread, resume with the thread's saved model and cwd, not the session's.
               if (!loaded) {
-                const rollbackMcpConfig = yield* readMcpServerConfig(undefined);
+                const rollbackMcpConfig = yield* readMcpServerConfig(
+                  savedCwd ?? threadCwdByNativeThread.get(threadId),
+                );
                 yield* resumeNativeThread(threadId, {
                   excludeTurns: true,
                   ...codexThreadRuntimeParams({
@@ -9757,7 +9792,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (threadInput) {
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
-              const forkMcpConfig = yield* readMcpServerConfig(threadInput.runtimePolicy?.cwd);
+              const forkMcpConfig = yield* readMcpServerConfig(
+                threadInput.runtimePolicy?.cwd ?? threadCwdByNativeThread.get(threadId),
+              );
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
@@ -9798,6 +9835,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               );
               let forkedThread = response.thread;
+              const forkedCwd =
+                threadInput.runtimePolicy?.cwd ?? threadCwdByNativeThread.get(threadId);
+              if (forkedCwd !== undefined) {
+                threadCwdByNativeThread.set(forkedThread.id, forkedCwd);
+              }
               if (boundary.rollbackTurnCount > 0) {
                 const { historyMode } = yield* ensureInitialized.pipe(
                   Effect.andThen(readCodexThreadHistoryMetadata(client.raw, response.thread.id)),
