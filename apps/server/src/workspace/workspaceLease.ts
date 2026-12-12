@@ -39,10 +39,11 @@ interface Reservation {
 const reservations = new Set<Reservation>();
 let reservationReleased = Deferred.makeUnsafe<void>();
 
-// path.relative folds win32 drive-letter case and treats a POSIX backslash as
-// part of a name, unlike a raw prefix check.
-const contains = (path: Path.Path, parent: string, child: string) => {
-  const relative = path.relative(parent, child);
+// path.relative preserves trailing spaces/NBSP and POSIX backslashes, unlike trimmed prefix checks.
+export const containsPath = (path: Path.Path, parent: string, child: string) => {
+  const left = path.sep === "\\" ? parent.toLowerCase() : parent;
+  const right = path.sep === "\\" ? child.toLowerCase() : child;
+  const relative = path.relative(left, right);
   return (
     relative === "" ||
     (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`))
@@ -58,10 +59,10 @@ const conflicts = (path: Path.Path, a: Reservation, b: Reservation) => {
   return (
     excludes &&
     (a.cwds.some((aCwd) =>
-      b.cwds.some((bCwd) => contains(path, aCwd, bCwd) || contains(path, bCwd, aCwd)),
+      b.cwds.some((bCwd) => containsPath(path, aCwd, bCwd) || containsPath(path, bCwd, aCwd)),
     ) ||
-      a.cwds.some((aCwd) => b.traversedLinks.some((link) => contains(path, aCwd, link))) ||
-      b.cwds.some((bCwd) => a.traversedLinks.some((link) => contains(path, bCwd, link))))
+      a.cwds.some((aCwd) => b.traversedLinks.some((link) => containsPath(path, aCwd, link))) ||
+      b.cwds.some((bCwd) => a.traversedLinks.some((link) => containsPath(path, bCwd, link))))
   );
 };
 
@@ -161,6 +162,9 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
     const seg = queue.shift()!;
     if (seg === "" || seg === ".") continue;
     if (seg === "..") {
+      if (stack.length > 0) {
+        traversedLinks.add(path.join(currentRoot, ...stack));
+      }
       stack.pop();
       continue;
     }
@@ -170,8 +174,12 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
       const remaining = [seg, ...queue];
       for (const part of remaining) {
         if (part === "" || part === ".") continue;
-        if (part === "..") stack.pop();
-        else stack.push(part);
+        if (part === "..") {
+          if (stack.length > 0) {
+            traversedLinks.add(path.join(currentRoot, ...stack));
+          }
+          stack.pop();
+        } else stack.push(part);
       }
       const finalPath = path.join(currentRoot, ...stack);
       spellings.add(finalPath);

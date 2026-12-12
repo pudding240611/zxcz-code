@@ -1713,6 +1713,30 @@ it.effect("preserves literal backslashes in POSIX symlink names during occupancy
         worktree,
       );
       assert.deepEqual(occupied, [threadId]);
+
+      // Also preserve trailing NBSP in worktree names during occupancy detection.
+      const nbspWorktree = path.join(root, "linked\u00a0");
+      const nbspChild = path.join(nbspWorktree, "src");
+      yield* fs.makeDirectory(nbspChild, { recursive: true });
+      assert.deepEqual(
+        yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: nbspChild }],
+          nbspWorktree,
+        ),
+        [threadId],
+      );
+
+      // Also detect occupancy when a symlink traverses an ordinary directory inside the worktree before `..`.
+      const subDir = path.join(worktree, "sub");
+      const peerDir = path.join(root, "peer");
+      yield* fs.makeDirectory(subDir, { recursive: true });
+      yield* fs.makeDirectory(peerDir, { recursive: true });
+      const dirEscape = path.join(root, "dir-escape");
+      yield* fs.symlink(`${worktree}/sub/../../peer`, dirEscape);
+      assert.deepEqual(
+        yield* TaskFolders.findWorktreeThreadIds([{ threadId, worktreePath: dirEscape }], worktree),
+        [threadId],
+      );
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -68,6 +68,7 @@ import {
   allPathSpellings,
   allPathSpellingsWithLinks,
   canonicalizeExistingAncestor,
+  expandSymlinkHops,
   withWorkspaceLease,
   withWorktreeRemoveReservation,
 } from "./workspace/workspaceLease.ts";
@@ -593,20 +594,22 @@ const make = Effect.gen(function* () {
         referencedAncestors.add(ancestor);
       }
     }
-    const projectRoots = (yield* Effect.forEach(
-      yield* Effect.filter(projects, (project) =>
-        isNetworkPath(project.workspaceRoot)
-          ? Effect.succeed(false)
-          : fs.exists(path.resolve(project.workspaceRoot)).pipe(Effect.orElseSucceed(() => true)),
-      ),
-      (project) => {
-        const resolved = path.resolve(project.workspaceRoot);
-        return fs.realPath(resolved).pipe(
-          Effect.orElseSucceed(() => resolved),
-          Effect.map((realPath) => [resolved, realPath]),
-        );
-      },
-    )).flat();
+    const projectRoots: Array<string> = [];
+    for (const project of projects) {
+      if (isNetworkPath(project.workspaceRoot)) continue;
+      const resolved = path.resolve(project.workspaceRoot);
+      const expanded = yield* expandSymlinkHops(fs, path, resolved);
+      if (expanded.hitNetworkPath || expanded.hitLoopOrLimit || isNetworkPath(expanded.resolved)) {
+        continue;
+      }
+      const exists = yield* fs.exists(expanded.resolved).pipe(Effect.orElseSucceed(() => true));
+      if (!exists) continue;
+      const realPath = yield* fs
+        .realPath(expanded.resolved)
+        .pipe(Effect.orElseSucceed(() => expanded.resolved));
+      if (isNetworkPath(realPath)) continue;
+      projectRoots.push(resolved, realPath);
+    }
     const inProject = (target: string, managedRoot: string) =>
       projectRoots.some(
         (root) =>
@@ -1495,8 +1498,16 @@ const make = Effect.gen(function* () {
         // Terminals, sessions and project folders anywhere in a task folder protect all of it.
         const guardedPath = taskFolder?.root ?? worktreePath;
         if (isNetworkPath(guardedPath)) return;
+        const expandedGuarded = yield* expandSymlinkHops(fs, path, guardedPath);
+        if (
+          expandedGuarded.hitNetworkPath ||
+          expandedGuarded.hitLoopOrLimit ||
+          isNetworkPath(expandedGuarded.resolved)
+        ) {
+          return;
+        }
         const guardedPaths = yield* allPathSpellings(fs, path, guardedPath);
-        const exists = yield* fs.exists(guardedPath).pipe(
+        const exists = yield* fs.exists(expandedGuarded.resolved).pipe(
           // A stored path under a regular file cannot exist, but access() fails with ENOTDIR.
           Effect.catchIf(
             (error) =>

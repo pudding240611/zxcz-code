@@ -4630,34 +4630,52 @@ it.effect(
         const report = yield* fixture.service.runNow;
         expect(report.counts.removed).toBe(0);
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+);
 
-        // Also verify blockedSinceCheck detects the same symlink hop when bound concurrently.
-        fixture.setThreads([]);
-        const bindEntered = yield* Deferred.make<void>();
-        const releaseBind = yield* Deferred.make<void>();
-        const bindFiber = yield* withWorktreeBindReservation(
-          fixture.fs,
-          path,
-          escapeLink,
-          Effect.gen(function* () {
-            yield* Deferred.succeed(bindEntered, undefined);
-            yield* Deferred.await(releaseBind);
-            fixture.setThreads([
-              shell({
-                id: ThreadId.make("thread-concurrent-escape-hop"),
-                branch: "feature",
-                worktreePath: escapeLink,
-              }),
-            ]);
+it.effect(
+  "keeps a worktree when blockedSinceCheck sees an outbound symlink with .. bound after the initial snapshot",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const path = yield* Path.Path;
+        const paused = yield* pausedMeasurementFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeSettledAfterDays: 0,
+          worktreeKeepWhen: "tracked-changes",
+        });
+        const pausedOutsideDeep = path.join(paused.config.baseDir, "outside", "a", "b", "c");
+        const pausedOutsidePeer = path.join(paused.config.baseDir, "outside", "a", "peer");
+        yield* paused.fs.makeDirectory(pausedOutsideDeep, { recursive: true });
+        yield* paused.fs.makeDirectory(pausedOutsidePeer, { recursive: true });
+        yield* paused.fs.symlink(pausedOutsideDeep, path.join(paused.worktree, "out"));
+        const pausedEscapeLink = path.join(paused.config.baseDir, "escape");
+        yield* paused.fs.symlink(`${paused.worktree}/out/../../peer`, pausedEscapeLink);
+        const ownerThread = shell({
+          branch: "feature",
+          worktreePath: paused.worktree,
+          settledAt: at(0),
+        });
+        paused.setThreads([ownerThread]);
+        const cleanupFiber = yield* paused.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.await(paused.measuring);
+        paused.setThreads([
+          ownerThread,
+          shell({
+            id: ThreadId.make("thread-concurrent-escape-hop"),
+            branch: "feature",
+            worktreePath: pausedEscapeLink,
           }),
-        ).pipe(Effect.forkChild);
-        yield* Deferred.await(bindEntered);
-        const cleanupFiber = yield* fixture.service.runNow.pipe(Effect.forkChild);
-        yield* Deferred.succeed(releaseBind, undefined);
-        yield* Fiber.join(bindFiber);
+        ]);
+        yield* Deferred.succeed(paused.resume, undefined);
         const concurrentReport = yield* Fiber.join(cleanupFiber);
         expect(concurrentReport.counts.removed).toBe(0);
-        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        expect(concurrentReport.entries[0]?.reason).toBe(
+          "Thread activity or shared worktree changed since check",
+        );
+        expect(yield* paused.fs.exists(paused.worktree)).toBe(true);
       }),
     ),
 );

@@ -65,15 +65,6 @@ export function normalizeProjectPathForComparison(value: string): string {
   return normalized;
 }
 
-export function isSameOrInsideProjectPath(root: string, target: string): boolean {
-  const rootKey = normalizeProjectPathForComparison(root);
-  const targetKey = normalizeProjectPathForComparison(target);
-  if (rootKey.length === 0 || targetKey.length === 0) return false;
-  if (targetKey === rootKey) return true;
-  const separator = isWindowsAbsolutePath(rootKey) ? "\\" : "/";
-  return targetKey.startsWith(rootKey.endsWith(separator) ? rootKey : `${rootKey}${separator}`);
-}
-
 // Windows refuses these as file names, with or without an extension.
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
 

@@ -20,7 +20,7 @@ import {
   type WorktreeLayoutCommandKind,
   T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
-import { isNetworkPath, isSameOrInsideProjectPath } from "@t3tools/shared/path";
+import { isNetworkPath } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -60,6 +60,7 @@ import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
 import {
   allPathSpellings,
   allPathSpellingsWithLinks,
+  containsPath,
   withWorkspaceLease,
 } from "./workspaceLease.ts";
 
@@ -307,9 +308,7 @@ export const findWorktreeThreadIds = Effect.fn("TaskFolders.findWorktreeThreadId
   return bindings
     .filter((binding) => {
       const spellings = bindingSpellings.get(binding.worktreePath) ?? [binding.worktreePath];
-      return worktreeSpellings.some((wt) =>
-        spellings.some((bp) => isSameOrInsideProjectPath(wt, bp)),
-      );
+      return worktreeSpellings.some((wt) => spellings.some((bp) => containsPath(path, wt, bp)));
     })
     .map((binding) => binding.threadId);
 });
