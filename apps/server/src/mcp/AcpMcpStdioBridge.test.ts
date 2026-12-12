@@ -535,7 +535,7 @@ describe("AcpMcpStdioBridge", () => {
         },
         fetchImplementation: async (_url, init) => {
           seenHeaders.push(
-            new Request("http://127.0.0.1:1/mcp", init).headers.get("t3-tool-exposure"),
+            new Request("http://127.0.0.1:1/mcp", init).headers.get("workspace-tool-exposure"),
           );
           return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } });
         },
