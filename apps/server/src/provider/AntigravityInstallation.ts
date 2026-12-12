@@ -624,14 +624,23 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       const resolved = yield* commandPath(command, processEnvironment);
       return resolved === null ? [] : [resolved];
     }
-    const pathValue =
-      platform === "win32"
-        ? Object.entries(processEnvironment).findLast(([key]) => key.toUpperCase() === "PATH")?.[1]
-        : processEnvironment.PATH;
+    // Copy only what the PATH search reads: copying process.env scans the environment per key.
+    const searchEnvironment: NodeJS.ProcessEnv = {};
+    let pathValue: string | undefined;
+    if (platform === "win32") {
+      const keys = Object.keys(processEnvironment);
+      const pathKey = keys.findLast((key) => key.toUpperCase() === "PATH");
+      pathValue = pathKey === undefined ? undefined : processEnvironment[pathKey];
+      for (const key of keys) {
+        if (key.toUpperCase() === "PATHEXT") searchEnvironment[key] = processEnvironment[key];
+      }
+    } else {
+      pathValue = processEnvironment.PATH;
+    }
     const candidates: string[] = [];
     for (const entry of (pathValue ?? "").split(platform === "win32" ? ";" : ":")) {
       if (entry.length === 0) continue;
-      const resolved = yield* commandPath(command, { ...processEnvironment, PATH: entry });
+      const resolved = yield* commandPath(command, { ...searchEnvironment, PATH: entry });
       if (resolved !== null) candidates.push(resolved);
     }
     return candidates;
