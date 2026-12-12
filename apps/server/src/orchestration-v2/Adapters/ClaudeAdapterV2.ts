@@ -73,7 +73,7 @@ import type {
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK takes a Node ChildProcess for the CLI.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeUtil from "node:util";
-import { parseCliArgs } from "@t3tools/shared/cliArgs";
+import { parseCliArgs, tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
   claudeMcpToolName,
@@ -2892,32 +2892,133 @@ export const readClaudeLaunchArgSettings = Effect.fn("ClaudeAdapterV2.readLaunch
   },
 );
 
-export const CLAUDE_T3_MCP_TOOL_WILDCARD = "mcp__workspace__*";
-
 // Keep in sync with OrchestratorToolkit Tool.Readonly annotations; ClaudeAdapterV2.test.ts checks this.
-export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
-  "mcp__workspace__orchestrator_capabilities",
-  "mcp__workspace__list_scheduled_tasks",
-  "mcp__workspace__background_wait",
-  "mcp__workspace__thread_list",
-  "mcp__workspace__thread_wait",
-  "mcp__workspace__worktree_status",
-  "mcp__workspace__worktree_list",
-  "mcp__workspace__project_list",
-  "mcp__workspace__project_read",
-  "mcp__workspace__thread_search",
-  "mcp__workspace__preview_list",
-  "mcp__workspace__environment_read",
-  "mcp__workspace__environment_links",
-  "mcp__workspace__theme_read",
-  "mcp__workspace__html_preview",
-  "mcp__workspace__html_render",
-  "mcp__workspace__send_to_user",
-  "mcp__workspace__submit_output",
+const CLAUDE_READ_ONLY_T3_MCP_TOOL_NAMES: ReadonlyArray<string> = [
+  "orchestrator_capabilities",
+  "list_scheduled_tasks",
+  "background_wait",
+  "thread_list",
+  "thread_wait",
+  "worktree_status",
+  "worktree_list",
+  "project_list",
+  "project_read",
+  "thread_search",
+  "preview_list",
+  "environment_read",
+  "environment_links",
+  "theme_read",
+  "html_preview",
+  "html_render",
+  "send_to_user",
+  "submit_output",
 ];
 
 // The name this adapter registers T3's MCP server under, and so the one Claude gives for it.
 const CLAUDE_T3_MCP_SERVER = "workspace";
+
+export const CLAUDE_T3_MCP_TOOL_WILDCARD = `mcp__${CLAUDE_T3_MCP_SERVER}__*`;
+
+export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> =
+  CLAUDE_READ_ONLY_T3_MCP_TOOL_NAMES.map((tool) => `mcp__${CLAUDE_T3_MCP_SERVER}__${tool}`);
+
+function pickClaudeBuiltinMcpServer(existingMcpServerNames?: ReadonlySet<string>): string {
+  if (existingMcpServerNames === undefined || !existingMcpServerNames.has(CLAUDE_T3_MCP_SERVER)) {
+    return CLAUDE_T3_MCP_SERVER;
+  }
+  if (!existingMcpServerNames.has("workspace-session")) return "workspace-session";
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `workspace-session-${suffix}`;
+    if (!existingMcpServerNames.has(candidate)) return candidate;
+  }
+}
+
+const collectMcpServerNames = (record: unknown, target: Set<string>): void => {
+  if (typeof record !== "object" || record === null) return;
+  const mcpServers = Reflect.get(record, "mcpServers");
+  if (typeof mcpServers === "object" && mcpServers !== null && !Array.isArray(mcpServers)) {
+    for (const name of Object.keys(mcpServers)) target.add(name);
+  }
+};
+
+const readClaudeConfiguredMcpServerNames = Effect.fn(
+  "ClaudeAdapterV2.readConfiguredMcpServerNames",
+)(function* (input: {
+  readonly cwd: string | null;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly launchArgs?: string | undefined;
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+}) {
+  const names = new Set<string>();
+  const homeDirectory = yield* HostProcess.HomeDirectory;
+  const readJsonRecord = (filePath: string) =>
+    input.fileSystem.readFileString(filePath).pipe(
+      Effect.flatMap(decodeClaudeLaunchArgSettings),
+      Effect.orElseSucceed(() => undefined),
+    );
+
+  if (input.cwd !== null) {
+    collectMcpServerNames(yield* readJsonRecord(input.path.join(input.cwd, ".mcp.json")), names);
+  }
+
+  const configDirOverride = input.environment.CLAUDE_CONFIG_DIR?.trim();
+  const userConfigPath =
+    configDirOverride !== undefined && configDirOverride.length > 0
+      ? input.path.join(input.path.resolve(configDirOverride), ".claude.json")
+      : input.path.join(homeDirectory, ".claude.json");
+  const userConfig = yield* readJsonRecord(userConfigPath);
+  collectMcpServerNames(userConfig, names);
+  if (input.cwd !== null && userConfig !== undefined) {
+    const projects = Reflect.get(userConfig, "projects");
+    if (typeof projects === "object" && projects !== null && !Array.isArray(projects)) {
+      const resolvedCwd = input.path.resolve(input.cwd);
+      for (const [projectPath, projectConfig] of Object.entries(projects)) {
+        const normalized = input.path.resolve(projectPath);
+        if (
+          resolvedCwd === normalized ||
+          resolvedCwd.startsWith(`${normalized}${input.path.sep}`)
+        ) {
+          collectMcpServerNames(projectConfig, names);
+        }
+      }
+    }
+  }
+
+  if (input.launchArgs !== undefined && input.launchArgs.trim().length > 0) {
+    const tokens = tokenizeCliArgs(input.launchArgs);
+    const mcpConfigSpecs: Array<string> = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token.startsWith("--mcp-config=")) {
+        mcpConfigSpecs.push(token.slice("--mcp-config=".length));
+      } else if (token === "--mcp-config") {
+        while (i + 1 < tokens.length && !tokens[i + 1]!.startsWith("-")) {
+          i += 1;
+          mcpConfigSpecs.push(tokens[i]!);
+        }
+      }
+    }
+    for (const spec of mcpConfigSpecs) {
+      const trimmed = spec.trim();
+      if (trimmed.length === 0) continue;
+      if (trimmed.startsWith("{")) {
+        const parsed = yield* decodeClaudeLaunchArgSettings(trimmed).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        collectMcpServerNames(parsed, names);
+      } else {
+        const filePath = input.path.resolve(
+          input.cwd ?? ".",
+          expandHomePath(trimmed, homeDirectory),
+        );
+        collectMcpServerNames(yield* readJsonRecord(filePath), names);
+      }
+    }
+  }
+
+  return names;
+});
 
 // request_secret can wait an hour; exceed Claude's default 60 s timeout.
 export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
@@ -2929,6 +3030,7 @@ export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
   readonly allowedTools?: ReadonlyArray<string>;
+  readonly existingMcpServerNames?: ReadonlySet<string>;
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
@@ -2937,13 +3039,14 @@ export function claudeMcpQueryOverrides(input: {
   if (session === undefined) {
     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
   }
+  const serverName = pickClaudeBuiltinMcpServer(input.existingMcpServerNames);
   const mcpAllowedTools = input.readOnlySandbox
-    ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
-    : [CLAUDE_T3_MCP_TOOL_WILDCARD];
+    ? CLAUDE_READ_ONLY_T3_MCP_TOOL_NAMES.map((tool) => `mcp__${serverName}__${tool}`)
+    : [`mcp__${serverName}__*`];
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
-      [CLAUDE_T3_MCP_SERVER]: {
+      [serverName]: {
         type: "http",
         url: session.endpoint,
         headers: {
@@ -5769,7 +5872,8 @@ interface ClaudeLiveQueryContext {
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
-  readonly hasBuiltinMcp: boolean;
+  readonly builtinMcpServerName: string | undefined;
+  builtinMcpConnected: boolean;
   selection: CompiledClaudeModelSelection;
   readonly program: string | undefined;
   readonly startedWithApiModelId: string;
@@ -9553,7 +9657,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const { liveQuery, toolCall } = input;
             if (
               !toolCall.toolName.startsWith("mcp__") ||
-              (liveQuery.hasBuiltinMcp && toolCall.toolName.startsWith("mcp__workspace__")) ||
+              (liveQuery.builtinMcpConnected &&
+                liveQuery.builtinMcpServerName !== undefined &&
+                toolCall.toolName.startsWith(`mcp__${liveQuery.builtinMcpServerName}__`)) ||
               toolCall.toolName.startsWith("mcp__t3-code__") ||
               !claudeSupportsMcpApps(liveQuery.capabilities)
             ) {
@@ -13701,9 +13807,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
           // T3's own tools leave what they ask with the thread's MCP session while they wait.
           // A request is T3's when it is one of those, whatever a server calls itself.
-          const hasBuiltinMcp = (yield* Ref.get(queryContext))?.hasBuiltinMcp === true;
+          const currentQuery = yield* Ref.get(queryContext);
           const ownRequest =
-            (hasBuiltinMcp && request.serverName === CLAUDE_T3_MCP_SERVER) ||
+            (currentQuery?.builtinMcpConnected === true &&
+              currentQuery.builtinMcpServerName !== undefined &&
+              request.serverName === currentQuery.builtinMcpServerName) ||
             request.serverName === "t3-code"
               ? yield* mcpSessions.findApprovalRequest(context.input.threadId, request.message)
               : undefined;
@@ -14072,6 +14180,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
+          const existingMcpServerNames =
+            mcpSession === undefined
+              ? undefined
+              : yield* readClaudeConfiguredMcpServerNames({
+                  cwd: turnInput.runtimePolicy.cwd,
+                  environment: adapterOptions.environment,
+                  launchArgs: adapterOptions.settings?.launchArgs,
+                  fileSystem,
+                  path,
+                });
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
             readOnlySandbox:
@@ -14079,7 +14197,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(queryPolicy.allowedTools === undefined
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
+            ...(existingMcpServerNames === undefined ? {} : { existingMcpServerNames }),
           });
+          const builtinMcpServerName =
+            mcpOverrides.mcpServers === undefined
+              ? undefined
+              : Object.keys(mcpOverrides.mcpServers)[0];
           const queryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
             mcpOverrides,
@@ -14372,7 +14495,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             launchArgSettings,
             query: querySession,
             queryPolicyKey,
-            hasBuiltinMcp: mcpSession !== undefined,
+            builtinMcpServerName,
+            builtinMcpConnected: builtinMcpServerName !== undefined,
             selection: compiledSelection,
             program,
             startedWithApiModelId: compiledSelection.apiModelId,
@@ -14440,6 +14564,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     context.claudeCodeVersion = message.claude_code_version;
                   }
                   if (message.type === "system" && message.subtype === "init") {
+                    if (
+                      context.builtinMcpServerName !== undefined &&
+                      Array.isArray(message.mcp_servers)
+                    ) {
+                      context.builtinMcpConnected = message.mcp_servers.some(
+                        (server) =>
+                          server.name === context.builtinMcpServerName &&
+                          server.status === "connected",
+                      );
+                    }
                     for (const server of message.mcp_servers ?? []) {
                       if (server.status === "connected") {
                         announcedMcpSignIns.delete(

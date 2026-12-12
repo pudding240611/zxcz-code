@@ -1094,14 +1094,43 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             : {}),
         });
 
+        const pickOpenCodeBuiltinMcpServer = (configuredNames: ReadonlySet<string>): string => {
+          if (!configuredNames.has("workspace")) return "workspace";
+          if (!configuredNames.has("workspace-session")) return "workspace-session";
+          for (let suffix = 2; ; suffix++) {
+            const candidate = `workspace-session-${suffix}`;
+            if (!configuredNames.has(candidate)) return candidate;
+          }
+        };
         const mcpSession = yield* mcpSessions.read(input.threadId);
+        const configuredMcpNames =
+          mcpSession === undefined || connection.external
+            ? undefined
+            : typeof client.mcp?.status === "function"
+              ? yield* OpenCodeRuntime.runOpenCodeSdk("mcp.status", (signal) =>
+                  client.mcp.status(undefined, { signal }),
+                ).pipe(
+                  Effect.timeout("5 seconds"),
+                  Effect.map(({ data }) =>
+                    data !== null && typeof data === "object"
+                      ? new Set(Object.keys(data))
+                      : undefined,
+                  ),
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : new Set<string>();
+        const builtinMcpName =
+          configuredMcpNames === undefined
+            ? undefined
+            : pickOpenCodeBuiltinMcpServer(configuredMcpNames);
         const hasT3Mcp =
           mcpSession !== undefined &&
           !connection.external &&
+          builtinMcpName !== undefined &&
           (yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", (signal) =>
             client.mcp.add(
               {
-                name: "workspace",
+                name: builtinMcpName,
                 config: {
                   type: "remote",
                   url: mcpSession.endpoint,
@@ -1113,7 +1142,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             ),
           ).pipe(
             Effect.timeout("5 seconds"),
-            Effect.map(({ data }) => data?.workspace?.status === "connected"),
+            Effect.map(({ data }) => data?.[builtinMcpName]?.status === "connected"),
             Effect.orElseSucceed(() => false),
           ));
         const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(

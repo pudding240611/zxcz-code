@@ -185,6 +185,14 @@ const withInstructions = (
       "operation" in entry.frame &&
       entry.frame.operation === "mcp.add",
   );
+  const created = entries.some(
+    (entry) =>
+      entry.type === "expect_outbound" &&
+      typeof entry.frame === "object" &&
+      entry.frame !== null &&
+      "type" in entry.frame &&
+      entry.frame.type === "session.create",
+  );
   const at = after < 0 ? first : after + 1;
   return first < 0
     ? entries
@@ -196,6 +204,15 @@ const withInstructions = (
           value,
         }),
         reply("session.instructions.entry.put", null),
+        ...(created
+          ? []
+          : [
+              out("session.instructions.entry.remove", {
+                sessionID: SESSION,
+                key: "t3-code",
+              }),
+              reply("session.instructions.entry.remove", null),
+            ]),
         ...entries.slice(at),
       ];
 };
@@ -968,6 +985,11 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             value: "<any>",
           }),
           reply("session.instructions.entry.put", null),
+          out("session.instructions.entry.remove", {
+            sessionID: SESSION,
+            key: "t3-code",
+          }),
+          reply("session.instructions.entry.remove", null),
           out("session.interrupt", { sessionID: SESSION }),
           reply("session.interrupt", { interrupted: false }),
         ],
@@ -4082,6 +4104,11 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           value: "<any>",
         }),
         reply("session.instructions.entry.put", null),
+        out("session.instructions.entry.remove", {
+          sessionID: otherId,
+          key: "t3-code",
+        }),
+        reply("session.instructions.entry.remove", null),
         out("session.prompt", { sessionID: otherId, id: otherPrompt, text: "<any>" }),
         replyData("session.prompt", {
           id: otherPrompt,
@@ -7017,6 +7044,11 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           value: "<any>",
         }),
         reply("session.instructions.entry.put", null),
+        out("session.instructions.entry.remove", {
+          sessionID: OTHER,
+          key: "t3-code",
+        }),
+        reply("session.instructions.entry.remove", null),
         ...promptInto(OTHER, "msg_recorded_turn_b"),
         ...steerInto(OTHER, "msg_recorded_steer_b"),
       ]);
@@ -7094,6 +7126,11 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           value: "<any>",
         }),
         reply("session.instructions.entry.put", null),
+        out("session.instructions.entry.remove", {
+          sessionID: OTHER,
+          key: "t3-code",
+        }),
+        reply("session.instructions.entry.remove", null),
         ...promptInto(OTHER, "msg_recorded_turn_b"),
         event("session.execution.succeeded", { sessionID: SESSION }),
         event("session.execution.succeeded", { sessionID: OTHER }),

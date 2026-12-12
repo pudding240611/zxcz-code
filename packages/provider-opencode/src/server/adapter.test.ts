@@ -3868,6 +3868,51 @@ describe("OpenCodeAdapterV2", () => {
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
+  it.effect("avoids overwriting an existing workspace MCP server on OpenCode 1.x", () =>
+    Effect.gen(function* () {
+      const nativeEvents = asyncEventStream();
+      const addedNames: Array<string> = [];
+      const mcp = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcp.set({
+        environmentId: EnvironmentId.make("test"),
+        threadId: ThreadId.make("thread-opencode-mcp-collision"),
+        providerSessionId: "mcp:opencode-collision",
+        providerInstanceId: ProviderInstanceId.make("opencode-mcp-collision"),
+        endpoint: "https://mcp.test.invalid",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: false,
+      });
+      const harness = yield* makeOpenCodeRuntimeHarness(
+        "mcp-collision",
+        "root",
+        {
+          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+          mcp: {
+            status: async () => ({
+              data: { workspace: { status: "connected" } },
+            }),
+            add: async (input: { name: string }) => {
+              addedNames.push(input.name);
+              return { data: { [input.name]: { status: "connected" } } };
+            },
+          },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            get: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            messages: async () => ({ data: [] }),
+            promptAsync: async () => ({ data: true }),
+            abort: async () => ({ data: true }),
+            children: async () => ({ data: [] }),
+          },
+        },
+        {},
+        { exitCode: Effect.never },
+      );
+      assert.isDefined(harness.providerThread);
+      assert.deepEqual(addedNames, ["workspace-session"]);
+    }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+  );
+
   it.effect("keeps a newly admitted prompt alive across stale idle and delayed busy evidence", () =>
     Effect.gen(function* () {
       const nativeEvents = asyncEventStream();

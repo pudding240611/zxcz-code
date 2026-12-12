@@ -401,6 +401,7 @@ interface ThreadState {
     | { readonly name: string; readonly directory: string; readonly credential: string }
     | undefined;
   instructions: string | undefined;
+  legacyInstructionsCleared: boolean;
 }
 
 type TurnTerminal =
@@ -654,6 +655,7 @@ const isUsageLimit = (error: {
 
 const INTERRUPT_TIMEOUT = 10_000;
 const INSTRUCTIONS_KEY = "workspace";
+const LEGACY_INSTRUCTIONS_KEY = "t3-code";
 const RECONNECT_ATTEMPTS = 5;
 const RECONNECT_DELAY = "2 seconds";
 const RECONCILE_TIMEOUT = "15 seconds";
@@ -977,6 +979,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       externalPrompts: new Map(),
       mcp: undefined,
       instructions: undefined,
+      legacyInstructionsCleared: false,
     });
 
     const rootOf = (state: ThreadState): ThreadState => {
@@ -4540,6 +4543,32 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         });
         state.instructions = instructions;
       }
+      if (!state.legacyInstructionsCleared) {
+        yield* client.session.instructions.entry
+          .remove({
+            sessionID: Session.ID.make(sessionId),
+            key: LEGACY_INSTRUCTIONS_KEY,
+          })
+          .pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                state.legacyInstructionsCleared = true;
+              }),
+            ),
+            Effect.catch((error) => {
+              const status =
+                typeof error === "object" && error !== null && "response" in error
+                  ? (error as { readonly response?: { readonly status?: unknown } }).response
+                      ?.status
+                  : undefined;
+              if (status === 404) state.legacyInstructionsCleared = true;
+              return Effect.logDebug("Failed to remove legacy OpenCode instruction entry.", {
+                sessionId,
+                error,
+              });
+            }),
+          );
+      }
     });
 
     const markBefore = (sessionId: string, before: string | null) =>
@@ -4972,6 +5001,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             },
             directory,
           );
+          state.legacyInstructionsCleared = true;
           state.policy = policy;
           return state.providerThread;
         },
@@ -5633,6 +5663,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           // Forks inherit source worktrees and skip initial resume; relocate to the destination now.
           const cwd = forkInput.runtimePolicy?.cwd;
           const state = register(providerThread, forked, cwd ?? forked.location.directory);
+          state.legacyInstructionsCleared =
+            threads.get(sourceId)?.legacyInstructionsCleared ?? false;
           yield* writeRules(state, forkInput.runtimePolicy ?? state.policy);
           if (cwd != null && forked.location.directory !== cwd) {
             yield* client.session.move({

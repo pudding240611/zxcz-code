@@ -823,6 +823,22 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       mcpSession,
       readOnlySandbox: false,
     });
+    const collidedOverrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession,
+      readOnlySandbox: false,
+      existingMcpServerNames: new Set(["workspace"]),
+    });
+    assert.deepEqual(Object.keys(collidedOverrides.mcpServers ?? {}), ["workspace-session"]);
+    assert.deepEqual(collidedOverrides.allowedTools, ["mcp__workspace-session__*"]);
+    const collidedReadOnly = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession,
+      readOnlySandbox: true,
+      existingMcpServerNames: new Set(["workspace", "workspace-session"]),
+    });
+    assert.deepEqual(Object.keys(collidedReadOnly.mcpServers ?? {}), ["workspace-session-2"]);
+    assert.isTrue(
+      collidedReadOnly.allowedTools?.every((tool) => tool.startsWith("mcp__workspace-session-2__")),
+    );
     const workspace = (path: string) => ({
       folders: [{ name: "api", path, isGitRepository: true }],
       extraRoots: [path],
