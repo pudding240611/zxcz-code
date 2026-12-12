@@ -422,6 +422,60 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       );
     };
 
+    const failPendingMalformedResponse = (
+      requestId: string,
+      error: CodexError.CodexAppServerProtocolParseError,
+    ) =>
+      Ref.modify(pending, (current) => {
+        const pendingRequest = current.get(requestId);
+        if (!pendingRequest) {
+          return [Effect.succeed(false), current] as const;
+        }
+        const next = new Map(current);
+        next.delete(requestId);
+        const requestError =
+          error.method !== undefined
+            ? error
+            : new CodexError.CodexAppServerProtocolParseError({
+                operation: error.operation,
+                method: pendingRequest.method,
+                ...(error.requestId === undefined ? {} : { requestId: error.requestId }),
+                ...(error.payloadKind === undefined ? {} : { payloadKind: error.payloadKind }),
+                ...(error.presentFields === undefined
+                  ? {}
+                  : { presentFields: error.presentFields }),
+                ...(error.issueCount === undefined ? {} : { issueCount: error.issueCount }),
+                ...(error.issueKinds === undefined ? {} : { issueKinds: error.issueKinds }),
+                ...(error.maximumPathDepth === undefined
+                  ? {}
+                  : { maximumPathDepth: error.maximumPathDepth }),
+                ...(error.cause === undefined ? {} : { cause: error.cause }),
+              });
+        return [
+          Deferred.fail(pendingRequest.deferred, requestError).pipe(
+            Effect.andThen(
+              Effect.logWarning(
+                "Failed Codex App Server request after malformed JSON-RPC reply",
+              ).pipe(
+                Effect.annotateLogs({
+                  operation: requestError.operation,
+                  method: pendingRequest.method,
+                  requestId,
+                  ...(requestError.payloadKind === undefined
+                    ? {}
+                    : { payloadKind: requestError.payloadKind }),
+                  ...(requestError.presentFields === undefined
+                    ? {}
+                    : { presentFields: requestError.presentFields }),
+                }),
+              ),
+            ),
+            Effect.as(true),
+          ),
+          next,
+        ] as const;
+      }).pipe(Effect.flatten);
+
     const routeMessage = Effect.fnUntraced(function* (message: unknown, allowStray: boolean) {
       if (Option.isSome(yield* Ref.get(terminationFailure))) return;
       if (
@@ -430,7 +484,19 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         !isIncomingResponse(message)
       ) {
         const error = CodexError.CodexAppServerProtocolParseError.fromUnroutableMessage(message);
-        return allowStray ? yield* skipStrayLine(error) : yield* Effect.fail(error);
+        if (allowStray) {
+          if (
+            isObject(message) &&
+            !Array.isArray(message) &&
+            !("method" in message) &&
+            isJsonRpcId(message.id) &&
+            (yield* failPendingMalformedResponse(String(message.id), error))
+          ) {
+            return;
+          }
+          return yield* skipStrayLine(error);
+        }
+        return yield* error;
       }
       consecutiveStrayLines = 0;
       if (isIncomingRequest(message)) return yield* handleRequest(message);

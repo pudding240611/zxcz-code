@@ -1491,6 +1491,7 @@ interface ActiveCodexTurnContext {
   readonly fileChangeKindsByItem: Map<string, CodexFileChangeKinds>;
   readonly messagePhases: Map<string, "commentary" | "partial_answer" | "final_answer">;
   readonly asyncMessageIds: Set<string>;
+  readonly streamedAgentMessageIds: Set<string>;
   readonly itemPositions: Map<
     string,
     { readonly ordinal: number; readonly startedAt: DateTime.Utc }
@@ -2877,6 +2878,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
             asyncMessageIds: new Set(),
+            streamedAgentMessageIds: new Set(),
             runningCompactionItemIds: new Set(),
             runningWebSearchItems: new Map(),
           };
@@ -3591,6 +3593,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               fileChangeKindsByItem: new Map(),
               messagePhases: new Map(),
               asyncMessageIds: new Set(),
+              streamedAgentMessageIds: new Set(),
               runningCompactionItemIds: new Set(),
               runningWebSearchItems: new Map(),
             };
@@ -4394,9 +4397,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 // Non-OpenAI models leave every message untagged; only a tagged final answer can be a retry.
                 const taggedFinalAnswer =
                   context.messagePhases.get(update.itemId) === "final_answer";
+                const alreadyStreamed = context.streamedAgentMessageIds.has(update.itemId);
                 const duplicateCompletion =
                   update.completed &&
                   completedTexts.size > 0 &&
+                  !alreadyStreamed &&
                   (update.text.length === 0 ||
                     (taggedFinalAnswer && completedTexts.has(update.text)));
                 const deferredStreamingUpdate =
@@ -4406,6 +4411,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 if (deferredStreamingUpdate || duplicateCompletion) {
                   return;
                 }
+              }
+              if (!update.completed) {
+                context.streamedAgentMessageIds.add(update.itemId);
               }
               const artifacts = yield* buildAgentMessageArtifacts(
                 context,
@@ -4430,7 +4438,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 turnItem: artifacts.turnItem,
               });
               if (finalAnswerItem && update.completed) {
-                imageTurn(update.turnId).answer = { id: update.itemId, text: update.text };
+                if (update.text.length > 0 || imageTurn(update.turnId).answer === null) {
+                  imageTurn(update.turnId).answer = { id: update.itemId, text: update.text };
+                }
                 yield* Ref.update(completedFinalAnswerTextsByTurn, (current) => {
                   const updated = new Map(current);
                   const texts = new Set(updated.get(update.turnId) ?? []);
@@ -7989,6 +7999,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
             asyncMessageIds: new Set(),
+            streamedAgentMessageIds: new Set(),
             runningCompactionItemIds: new Set(),
             runningWebSearchItems: new Map(),
           };

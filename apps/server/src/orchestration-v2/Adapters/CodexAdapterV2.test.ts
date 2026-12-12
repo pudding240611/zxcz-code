@@ -1265,7 +1265,8 @@ describe("CodexAdapterV2 process exit", () => {
                 pid: ChildProcessSpawner.ProcessId(999_999_998),
                 exitCode: Deferred.await(exited),
                 isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
-                kill: () => Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)),
+                kill: () =>
+                  Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
                 unref: Effect.succeed(Effect.void),
                 stdin: Sink.drain,
                 stdout: Stream.never,
@@ -6934,6 +6935,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     answers: ReadonlyArray<{
       readonly id: string;
       readonly text: string;
+      readonly delta?: string;
       readonly phase?: "commentary" | "partial_answer" | "final_answer" | null;
       readonly omitPhase?: boolean;
       readonly streamed?: boolean;
@@ -7006,7 +7008,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                     threadId: nativeThreadId,
                     turnId: nativeTurnId,
                     itemId: answer.id,
-                    delta: answer.text,
+                    delta: answer.delta ?? answer.text,
                   },
                 },
               },
@@ -7211,6 +7213,83 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "settles a streamed phase-less reply that completes empty while suppressing unstreamed empties",
+    () =>
+      Effect.gen(function* () {
+        const transcript = finalAnswerTranscript("codex-phaseless-empty-settle", [
+          { id: "a", text: "First answer", omitPhase: true, streamed: true },
+          { id: "b", delta: "Streamed draft", text: "", omitPhase: true, streamed: true },
+          { id: "c", text: "", omitPhase: true },
+        ]);
+        const gates = yield* Effect.forEach(["a", "b"], (id) =>
+          Effect.gen(function* () {
+            return {
+              id,
+              ready: yield* Deferred.make<void>(),
+              release: yield* Deferred.make<void>(),
+            };
+          }),
+        );
+        const harness = yield* makeCodexReplayHarness(
+          transcript,
+          undefined,
+          undefined,
+          undefined,
+          (entry) => {
+            const gate = gates.find((gate) => entry.label === `item/completed/${gate.id}`);
+            return gate === undefined
+              ? Effect.void
+              : Deferred.succeed(gate.ready, undefined).pipe(
+                  Effect.andThen(Deferred.await(gate.release)),
+                );
+          },
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-codex-phaseless-empty-settle"),
+            text: "Reply with the requested recovery marker.",
+          }),
+        );
+        for (const gate of gates) {
+          yield* Deferred.await(gate.ready);
+          yield* TestClock.adjust("50 millis");
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(gate.release, undefined);
+        }
+        yield* harness.awaitTerminal(1);
+
+        const completedTurnItems = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "assistant_message" &&
+          !event.turnItem.streaming
+            ? [event.turnItem.nativeItemRef?.nativeId]
+            : [],
+        );
+        const allSeenTurnItems = new Set(
+          harness.events.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+              ? [event.turnItem.nativeItemRef?.nativeId]
+              : [],
+          ),
+        );
+        assert.deepEqual(completedTurnItems, ["a", "b"]);
+        assert.isFalse(allSeenTurnItems.has("c"));
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect.each([

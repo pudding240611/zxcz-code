@@ -885,6 +885,33 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
+  it.effect("fails only the matching pending request on a malformed reply", () =>
+    Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({ stdio });
+
+      const failedRequest = yield* transport.request("turn/steer", {}).pipe(Effect.forkScoped);
+      yield* Queue.take(output);
+      const healthyRequest = yield* transport.request("thread/read", {}).pipe(Effect.forkScoped);
+      yield* Queue.take(output);
+
+      yield* Queue.offer(input, encodeJsonl({ id: 1, error: "failed" }));
+      yield* Queue.offer(input, encodeJsonl({ id: 2, result: { ok: true } }));
+
+      const failure = yield* Fiber.join(failedRequest).pipe(
+        Effect.match({
+          onFailure: (error) => error,
+          onSuccess: () => assert.fail("Expected malformed reply to fail the matching request"),
+        }),
+      );
+      assert.instanceOf(failure, CodexError.CodexAppServerProtocolParseError);
+      assert.equal(failure.operation, "route-wire-message");
+      assert.equal(failure.method, "turn/steer");
+      assert.equal(failure.requestId, "1");
+      assert.deepEqual(yield* Fiber.join(healthyRequest), { ok: true });
+    }),
+  );
+
   it.effect("fails pending requests when stdout is only stray lines", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();
