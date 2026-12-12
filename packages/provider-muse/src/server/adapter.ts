@@ -2136,6 +2136,28 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           });
           session = { ...session, model: targetModel };
         }
+        let submitText = turnInput.message.text;
+        let submitParts = parts;
+        let workspaceInstructions = "";
+        let extraWorkspaceRoots: ReadonlyArray<string> = [];
+        if (!continuation && !compact) {
+          workspaceInstructions = buildWorkspaceInstructions(turnInput.runtimePolicy, hasT3Mcp);
+          extraWorkspaceRoots = yield* Effect.forEach(
+            turnInput.runtimePolicy.workspace?.extraRoots ?? [],
+            (root) => museCanonicalPath(root).pipe(Effect.flatMap(museWorkspaceRoot)),
+          );
+          if (turnInput.resolveLatestMessageText !== undefined) {
+            while (true) {
+              const latestText = yield* turnInput.resolveLatestMessageText();
+              if (latestText === null) {
+                return;
+              }
+              if (latestText === submitText) break;
+              submitText = latestText;
+              submitParts = yield* prompt({ ...turnInput.message, text: latestText });
+            }
+          }
+        }
         const nativeId = adopted?.nativeId ?? host.connection.mintCommandId();
         const startedAt = yield* DateTime.now;
         const providerTurn: OrchestrationV2ProviderTurn = {
@@ -2212,16 +2234,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (declined !== undefined)
               yield* eventPermit.withPermits(1)(finish(turn, "failed", declined));
           } else {
-            const workspaceInstructions = buildWorkspaceInstructions(
-              turnInput.runtimePolicy,
-              hasT3Mcp,
-            );
             const previousInstructions = deliveredWorkspaceInstructions;
             const generation = compactionGeneration;
-            const extraWorkspaceRoots = yield* Effect.forEach(
-              turnInput.runtimePolicy.workspace?.extraRoots ?? [],
-              (root) => museCanonicalPath(root).pipe(Effect.flatMap(museWorkspaceRoot)),
-            );
             const result = yield* request(
               "turn/start",
               {
@@ -2244,9 +2258,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       },
                     }),
                   },
-                  ...parts,
+                  ...submitParts,
                 ],
-                displayText: turnInput.message.text || "Image attachment",
+                displayText: submitText || "Image attachment",
                 // Resumed sessions retain old roots; pin edits to the current checkouts.
                 workspaceRoots: [workspaceRoot, ...extraWorkspaceRoots],
                 ifBusy: "queue",

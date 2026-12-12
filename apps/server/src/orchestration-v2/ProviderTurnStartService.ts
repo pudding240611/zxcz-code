@@ -26,6 +26,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   isDeliveredProviderTurn,
+  linkOriginIsFenced,
   parseGoalCommand,
   RunId,
   RunAttemptId,
@@ -61,7 +62,7 @@ import {
   makeRestoreMissingWorktree,
   ThreadWorktreeRestore,
 } from "../workspace/restoreMissingWorktree.ts";
-import type * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as RetiredWebCodexGuard from "../workspace/RetiredWebCodexGuard.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
@@ -730,6 +731,132 @@ export const layer: Layer.Layer<
       },
     );
 
+    const failedUnstartedWakeAttempts = new Set<RunAttemptId>();
+
+    const settleDisposedUnstartedWake = Effect.fn(
+      "ProviderTurnStartService.settleDisposedUnstartedWake",
+    )(function* (
+      projection: Pick<
+        OrchestrationV2ThreadProjection,
+        "thread" | "runs" | "nodes" | "attempts" | "messages" | "providerTurns"
+      >,
+      run: OrchestrationV2Run,
+    ) {
+      // Retry recovery when an unstarted delegated wake failed its abort write earlier.
+      const runMessage = projection.messages.find(
+        (candidate) => candidate.id === run.userMessageId,
+      );
+      if (
+        runMessage?.delegatedCompletion === undefined ||
+        run.rootNodeId === null ||
+        run.activeAttemptId === null
+      ) {
+        return;
+      }
+      const recordedAbortFailure = failedUnstartedWakeAttempts.has(run.activeAttemptId);
+      const attemptProviderTurns = projection.providerTurns.filter(
+        (turn) => turn.runAttemptId === run.activeAttemptId,
+      );
+      if (!recordedAbortFailure && attemptProviderTurns.length > 0) {
+        return;
+      }
+      const parentRun = projection.runs.find(
+        (candidate) => candidate.id === runMessage.delegatedCompletion!.parentRunId,
+      );
+      const cohort = parentRun?.delegatedCompletion;
+      const disposed =
+        cohort !== undefined &&
+        (cohort.delivery == null ||
+          cohort.delivery.messageId !== runMessage.id ||
+          cohort.delivery.taskIds.length === 0);
+      if (!disposed && !recordedAbortFailure) return;
+      const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+      const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
+      if (rootNode === undefined || attempt === undefined) return;
+      const abortedAt = yield* DateTime.now;
+      const providerTurnAbortEvents: Array<OrchestrationV2DomainEvent> = [];
+      for (const providerTurn of attemptProviderTurns) {
+        if (providerTurn.status !== "pending" && providerTurn.status !== "running") continue;
+        providerTurnAbortEvents.push({
+          id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+          type: "provider-turn.updated",
+          threadId: projection.thread.id,
+          runId: run.id,
+          nodeId: rootNode.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: abortedAt,
+          payload: {
+            ...providerTurn,
+            status: "interrupted",
+            completedAt: abortedAt,
+            promptDropped: true,
+          },
+        });
+      }
+      const written = yield* eventSink.writeIfRunCurrent({
+        threadId: projection.thread.id,
+        runId: run.id,
+        activeAttemptId: attempt.id,
+        expectedStatus: "running",
+        events: [
+          ...providerTurnAbortEvents,
+          {
+            id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+            type: "run-attempt.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: abortedAt,
+            payload: {
+              ...attempt,
+              status: "interrupted",
+              completedAt: abortedAt,
+            },
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+            type: "node.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: abortedAt,
+            payload: {
+              ...rootNode,
+              status: "interrupted",
+              completedAt: abortedAt,
+            },
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+            type: "run.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: abortedAt,
+            payload: {
+              ...run,
+              status: "interrupted",
+              completedAt: abortedAt,
+            },
+          },
+        ],
+      });
+      failedUnstartedWakeAttempts.delete(attempt.id);
+      if (written.committed) {
+        yield* turnAnalytics
+          .runSettled({
+            runId: run.id,
+            status: "interrupted",
+            completedAt: abortedAt,
+            childrenRunning: false,
+          })
+          .pipe(Effect.ignore);
+      }
+    });
+
     const start = Effect.fn("orchestrationV2.providerTurnStart.start")(function* (
       input: {
         readonly threadId: ThreadId;
@@ -737,12 +864,17 @@ export const layer: Layer.Layer<
         readonly willRetry?: boolean;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
+      onAbortWriteFailed: () => void,
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
       const run = projection.runs.find((candidate) => candidate.id === runId);
       if (run === undefined) {
         return yield* new ProviderTurnStartError({ runId, cause: `Run ${runId} was not found.` });
+      }
+      if (run.status === "running") {
+        yield* settleDisposedUnstartedWake(projection, run);
+        return;
       }
       if (run.status !== "starting") {
         return;
@@ -1060,7 +1192,38 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      const maxRuntimeMode = settings.managedPolicy?.limits?.maxRuntimeMode;
+      const restoreProjectCommands: TaskFolders.ProjectCommandsNow =
+        run.projectCommandsRestricted === true
+          ? "request-not-permitted"
+          : (providerMessage.createdBy ?? projection.thread.createdBy) === "agent"
+            ? Effect.gen(function* () {
+                const askerId = providerMessage.senderThreadId ?? projection.thread.id;
+                const asker = yield* projectionStore.getThreadShell(askerId).pipe(
+                  Effect.map((shell) =>
+                    shell === null || shell.deletedAt !== null ? null : shell,
+                  ),
+                  Effect.orElseSucceed(() => null),
+                );
+                const linkOrigin =
+                  asker?.linkOrigin !== undefined && linkOriginIsFenced(asker.linkOrigin)
+                    ? asker.linkOrigin
+                    : projection.thread.linkOrigin;
+                return TaskFolders.projectCommandsForAgent(
+                  linkOrigin,
+                  asker ?? { runtimeMode: "approval-required", interactionMode: "default" },
+                  maxRuntimeMode,
+                );
+              })
+            : TaskFolders.projectCommandsForLink(projection.thread.linkOrigin);
+      const restoreProjectCommandsPermitted = (
+        typeof restoreProjectCommands === "string"
+          ? Effect.succeed(restoreProjectCommands)
+          : restoreProjectCommands
+      ).pipe(Effect.map((policy) => policy === "permitted"));
+      const recreateResult = yield* Effect.result(
+        restoreMissingWorktree(projection.thread, { projectCommands: restoreProjectCommands }),
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         yield* settleStartFailure({
@@ -1084,11 +1247,18 @@ export const layer: Layer.Layer<
           worktreeSetup: Effect.gen(function* () {
             const setupResult = yield* Effect.result(
               Effect.gen(function* () {
+                if (
+                  recreated.runSetupScript === false ||
+                  !(yield* restoreProjectCommandsPermitted)
+                ) {
+                  return;
+                }
                 const setup = yield* setupScripts.runForThread({
                   threadId: projection.thread.id,
                   projectId: project.id,
                   projectCwd: project.workspaceRoot,
                   worktreePath,
+                  canWriteCommand: restoreProjectCommandsPermitted,
                   project,
                   observeCompletion: {},
                 });
@@ -1096,9 +1266,13 @@ export const layer: Layer.Layer<
                 if (setup.async) {
                   yield* setup.completion.pipe(Effect.forkDetach);
                 } else {
-                  const { exitCode } = yield* setup.completion;
-                  if (exitCode !== 0)
-                    return yield* new WorktreeSetupScriptFailedError({ worktreePath, exitCode });
+                  const completion = yield* setup.completion;
+                  if (completion.skipped) return;
+                  if (completion.exitCode !== 0)
+                    return yield* new WorktreeSetupScriptFailedError({
+                      worktreePath,
+                      exitCode: completion.exitCode,
+                    });
                 }
               }),
             );
@@ -2318,7 +2492,6 @@ export const layer: Layer.Layer<
         resourceBudget === undefined
           ? resolvedRuntimePolicy
           : { ...resolvedRuntimePolicy, resourceBudget };
-      const turnUserText = userText;
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
@@ -2441,6 +2614,181 @@ export const layer: Layer.Layer<
       if (!runningWrite.committed) {
         return;
       }
+      let turnUserText = userText;
+      let lastDelegatedMessageText = providerMessage.text;
+      const applyDelegatedCompletionMessage = (
+        currentMessage: typeof providerMessage | undefined,
+      ) => {
+        if (currentMessage === undefined || currentMessage.text === lastDelegatedMessageText) {
+          return turnUserText;
+        }
+        lastDelegatedMessageText = currentMessage.text;
+        const refreshedMessageText = withMessageSenderNote(
+          currentMessage,
+          projectComposerContextForProvider({
+            text: currentMessage.text,
+            records: currentMessage.context?.records ?? [],
+          }),
+        );
+        turnUserText =
+          run.outputSchema === undefined || goalCommand || isProviderCommand(currentMessage)
+            ? refreshedMessageText
+            : `${refreshedMessageText}\n\n${outputInstructions(run.outputSchema)}`;
+        return turnUserText;
+      };
+      const refreshDelegatedCompletionUserText = Effect.gen(function* () {
+        if (providerMessage.delegatedCompletion === undefined) {
+          return turnUserText;
+        }
+        const currentMessage = yield* projectionStore
+          .getRunMessage(projection.thread.id, run.id)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        return applyDelegatedCompletionMessage(currentMessage);
+      });
+      yield* refreshDelegatedCompletionUserText;
+      const resolveActiveDelegatedCompletionUserText = Effect.gen(function* () {
+        for (let readAttempt = 0; readAttempt < 3; readAttempt += 1) {
+          if (
+            !(yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))
+          ) {
+            return null;
+          }
+          if (
+            yield* runControls
+              .hasUnpairedRunInterruptRequest()
+              .pipe(Effect.orElseSucceed(() => false))
+          ) {
+            return null;
+          }
+          const delegated = providerMessage.delegatedCompletion;
+          if (delegated === undefined) {
+            return applyDelegatedCompletionMessage(undefined);
+          }
+          const currentMessageOption = yield* projectionStore
+            .getRunMessage(projection.thread.id, run.id)
+            .pipe(Effect.option);
+          if (Option.isNone(currentMessageOption) || currentMessageOption.value === undefined) {
+            continue;
+          }
+          const currentMessage = currentMessageOption.value;
+          const parentRunOption = yield* projectionStore
+            .getRun(projection.thread.id, delegated.parentRunId)
+            .pipe(Effect.option);
+          if (Option.isNone(parentRunOption) || parentRunOption.value === undefined) {
+            continue;
+          }
+          const cohort = parentRunOption.value.delegatedCompletion;
+          if (
+            cohort === undefined ||
+            cohort.delivery == null ||
+            cohort.delivery.messageId !== providerMessage.id ||
+            cohort.delivery.taskIds.length === 0
+          ) {
+            return null;
+          }
+          const expectedTaskIds = cohort.delivery.taskIds;
+          const messageTaskIds = currentMessage.delegatedCompletion?.taskIds;
+          if (
+            messageTaskIds === undefined ||
+            expectedTaskIds.length !== messageTaskIds.length ||
+            expectedTaskIds.some((taskId, index) => messageTaskIds[index] !== taskId)
+          ) {
+            continue;
+          }
+          return applyDelegatedCompletionMessage(currentMessage);
+        }
+        return null;
+      });
+      let abortedBeforeStart = false;
+      let adapterSawDisposedWake = false;
+      const resolveDelegatedMessageTextForAdapter = resolveActiveDelegatedCompletionUserText.pipe(
+        Effect.tap((latest) =>
+          latest === null
+            ? Effect.sync(() => {
+                adapterSawDisposedWake = true;
+              })
+            : Effect.void,
+        ),
+      );
+      const abortUnstartedDelegatedWake = Effect.gen(function* () {
+        if (!(yield* isCurrentAttemptInStatus("running"))) {
+          abortedBeforeStart = true;
+          return;
+        }
+        const abortedAt = yield* DateTime.now;
+        const written = yield* eventSink.writeIfRunCurrent({
+          threadId: projection.thread.id,
+          runId: run.id,
+          activeAttemptId: attempt.id,
+          expectedStatus: "running",
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+              type: "run-attempt.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: abortedAt,
+              payload: {
+                ...runningAttempt,
+                status: "interrupted",
+                completedAt: abortedAt,
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+              type: "node.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: abortedAt,
+              payload: {
+                ...runningRootNode,
+                status: "interrupted",
+                completedAt: abortedAt,
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+              type: "run.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: abortedAt,
+              payload: {
+                ...runningRun,
+                status: "interrupted",
+                completedAt: abortedAt,
+              },
+            },
+          ],
+        });
+        abortedBeforeStart = true;
+        if (written.committed) {
+          yield* turnAnalytics
+            .runSettled({
+              runId: run.id,
+              status: "interrupted",
+              completedAt: abortedAt,
+              childrenRunning: false,
+            })
+            .pipe(Effect.ignore);
+        }
+      }).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            if (failedUnstartedWakeAttempts.size >= 4_096) {
+              const oldest = failedUnstartedWakeAttempts.values().next().value;
+              if (oldest !== undefined) failedUnstartedWakeAttempts.delete(oldest);
+            }
+            failedUnstartedWakeAttempts.add(attempt.id);
+            onAbortWriteFailed();
+          }),
+        ),
+      );
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
         (subagent) =>
@@ -2563,7 +2911,7 @@ export const layer: Layer.Layer<
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
             turnInput.resume && prompted && turnUserText === "" ? RESUME_PROMPT : turnUserText;
-          const baseText = slashCommand ? turnUserText : withInlineContext(context, requestText);
+          let baseText = slashCommand ? turnUserText : withInlineContext(context, requestText);
           let text = baseText;
           if (recallEligible && !compact && !turnInput.resume && requestText.trim() !== "") {
             const promptDelimiterCost = Buffer.byteLength(withInlineContext(" ", "")) - 1;
@@ -2584,9 +2932,9 @@ export const layer: Layer.Layer<
             );
             if (byteBudget > 0) {
               const recalled = yield* Effect.gen(function* () {
-                const recallMode = yield* privateMemory.authorizeRun(memoryRun);
+                const { recallMode, profile } = yield* privateMemory.authorizeRun(memoryRun);
                 const digest = yield* memoryBank.buildPromptDigest(
-                  { projectId: memoryRun.projectId, recallMode },
+                  { projectId: memoryRun.projectId, recallMode, profile },
                   { query: messageText, byteBudget },
                 );
                 if (digest.bytes === 0) return undefined;
@@ -2622,6 +2970,24 @@ export const layer: Layer.Layer<
             });
           }
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          if (providerMessage.delegatedCompletion !== undefined) {
+            const latestTurnUserText = yield* resolveActiveDelegatedCompletionUserText;
+            if (latestTurnUserText === null) {
+              yield* delivery.unsent.pipe(Effect.ignore);
+              yield* abortUnstartedDelegatedWake;
+              return;
+            }
+            if (latestTurnUserText !== requestText) {
+              const latestRequestText =
+                turnInput.resume && prompted && latestTurnUserText === ""
+                  ? RESUME_PROMPT
+                  : latestTurnUserText;
+              baseText = slashCommand
+                ? latestTurnUserText
+                : withInlineContext(context, latestRequestText);
+              text = baseText;
+            }
+          }
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -2640,6 +3006,23 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
+                  ...(providerMessage.delegatedCompletion === undefined
+                    ? {}
+                    : {
+                        resolveLatestMessageText: () =>
+                          resolveDelegatedMessageTextForAdapter.pipe(
+                            Effect.map((latest) => {
+                              if (latest === null) return null;
+                              const latestRequest =
+                                turnInput.resume && prompted && latest === ""
+                                  ? RESUME_PROMPT
+                                  : latest;
+                              return slashCommand
+                                ? latest
+                                : withInlineContext(context, latestRequest);
+                            }),
+                          ),
+                      }),
                   ...(text === turnUserText
                     ? {}
                     : { inlineContextLength: text.length - turnUserText.length }),
@@ -2674,6 +3057,17 @@ export const layer: Layer.Layer<
                 : Effect.void,
             ),
           );
+          if (adapterSawDisposedWake) {
+            yield* delivery.unsent.pipe(
+              Effect.catchCause(() =>
+                Effect.logWarning("Failed to restore unsent context handoffs", {
+                  runId: run.id,
+                }),
+              ),
+            );
+            yield* abortUnstartedDelegatedWake;
+            return;
+          }
           // Serialize acceptance writes against dropped-terminal restoration so neither overwrites the other.
           yield* inlineDeliveryLock.withPermits(1)(
             Effect.gen(function* () {
@@ -2724,7 +3118,47 @@ export const layer: Layer.Layer<
       const deliverySession =
         carriesPendingContext || privateThread
           ? makeDeliverySession(session, startWithHandoffs)
-          : session;
+          : providerMessage.delegatedCompletion !== undefined
+            ? {
+                ...session,
+                startTurn: (turnInput: Parameters<typeof session.startTurn>[0]) =>
+                  resolveActiveDelegatedCompletionUserText.pipe(
+                    Effect.flatMap((latestText) =>
+                      latestText !== null
+                        ? session
+                            .startTurn({
+                              ...turnInput,
+                              message: {
+                                ...turnInput.message,
+                                text: latestText,
+                              },
+                              resolveLatestMessageText: () => resolveDelegatedMessageTextForAdapter,
+                            })
+                            .pipe(
+                              Effect.andThen(
+                                Effect.suspend(() =>
+                                  adapterSawDisposedWake
+                                    ? abortUnstartedDelegatedWake
+                                    : Effect.void,
+                                ),
+                              ),
+                            )
+                        : abortUnstartedDelegatedWake,
+                    ),
+                    Effect.mapError((cause) =>
+                      cause._tag === "ProviderAdapterTurnStartError"
+                        ? cause
+                        : new ProviderAdapter.ProviderAdapterTurnStartError({
+                            driver: session.driver,
+                            threadId: projection.thread.id,
+                            providerThreadId: providerThread.id,
+                            runId: run.id,
+                            cause,
+                          }),
+                    ),
+                  ),
+              }
+            : session;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -2757,7 +3191,26 @@ export const layer: Layer.Layer<
           (legacyInputRunIds.size > 0 &&
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
-        shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+        shouldStartProviderTurn:
+          providerMessage.delegatedCompletion === undefined
+            ? runControls.shouldStartProviderTurn
+            : () =>
+                runControls
+                  .shouldStartProviderTurn()
+                  .pipe(
+                    Effect.flatMap((shouldStart) =>
+                      !shouldStart
+                        ? Effect.succeed(false)
+                        : resolveActiveDelegatedCompletionUserText.pipe(
+                            Effect.flatMap((latestText) =>
+                              latestText !== null
+                                ? Effect.succeed(true)
+                                : abortUnstartedDelegatedWake.pipe(Effect.as(false)),
+                            ),
+                          ),
+                    ),
+                  ),
+        wasAbortedBeforeStart: () => abortedBeforeStart,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,
@@ -2806,10 +3259,14 @@ export const layer: Layer.Layer<
               .getById(thread.projectId, { includeDeleted: true })
               .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
           // Settling a turn a restart cut off changes what a start reads, so it starts once more.
-          const startSettled = start(input, captureStartingRun).pipe(
+          let abortWriteFailed = false;
+          const markAbortWriteFailed = () => {
+            abortWriteFailed = true;
+          };
+          const startSettled = start(input, captureStartingRun, markAbortWriteFailed).pipe(
             Effect.filterOrElse(
               (started) => started !== CUT_TURN_SETTLED,
-              () => start(input, captureStartingRun),
+              () => start(input, captureStartingRun, markAbortWriteFailed),
             ),
             Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
           );
@@ -2826,11 +3283,12 @@ export const layer: Layer.Layer<
           if (providerTurn !== undefined && "worktreeSetup" in providerTurn) {
             yield* providerTurn.worktreeSetup;
           } else if (providerTurn !== undefined) {
-            // Run execution owns finalization after the running write. A later
-            // failure must not settle a replacement attempt committed by steering.
+            // Run execution owns finalization after the running write. Only rethrow when an
+            // unstarted delegated wake failed both its abort write and fallback finalization
+            // so the outbox retries and settles the still-running wake.
             yield* providerTurn.pipe(
               Effect.catchCauseIf(
-                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) => !Cause.hasInterruptsOnly(cause) && !abortWriteFailed,
                 (cause) =>
                   Effect.logWarning(
                     "Run execution failed after starting",
@@ -2876,11 +3334,15 @@ export const layer: Layer.Layer<
           const run = projection.runs.find((candidate) => candidate.id === runId);
           if (
             run === undefined ||
-            run.status !== "starting" ||
             run.activeAttemptId !== attemptId ||
             run.rootNodeId !== rootNodeId
           )
             return;
+          if (run.status === "running") {
+            yield* settleDisposedUnstartedWake(projection, run);
+            return;
+          }
+          if (run.status !== "starting") return;
           const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
           const attempt = projection.attempts.find(
             (candidate) => candidate.id === run.activeAttemptId,

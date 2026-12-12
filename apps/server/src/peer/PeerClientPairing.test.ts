@@ -22,6 +22,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as TestClock from "effect/testing/TestClock";
 import { Toolkit } from "effect/ai";
 
@@ -295,6 +296,51 @@ it.effect("a linked environment from before client pairing is never asked", () =
         urls: [b.url],
       });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("does not follow redirects when asking a linked environment for client pairing", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      const phone = yield* a.client(AuthStandardClientScopes);
+      const redirectModes: Array<string | undefined> = [];
+      const authContext = yield* Layer.build(layerEnvironmentAuth("t3-peer-link-redirect-auth-"));
+      const auth = Context.get(authContext, EnvironmentAuth.EnvironmentAuth);
+      const pairingLayer = PeerClientPairing.layer.pipe(
+        Layer.provide(Layer.succeed(PeerLinks.PeerLinks, a.links)),
+        Layer.provide(Layer.succeed(EnvironmentAuth.EnvironmentAuth, auth)),
+        Layer.provide(
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Effect.gen(function* () {
+                const init = yield* Effect.serviceOption(FetchHttpClient.RequestInit);
+                redirectModes.push(init._tag === "Some" ? init.value.redirect : undefined);
+                return HttpClientResponse.fromWeb(
+                  request,
+                  new Response(null, {
+                    status: 307,
+                    headers: { location: "https://other.example/api/peer-link/client-pairing" },
+                  }),
+                );
+              }),
+            ),
+          ),
+        ),
+      );
+      const pairing = Context.get(
+        yield* Layer.build(pairingLayer),
+        PeerClientPairing.PeerClientPairing,
+      );
+      expect(yield* pairing.request({ environmentId: box.environmentId }, phone)).toMatchObject({
+        type: "unsupported",
+        reason: "unreachable",
+      });
+      expect(redirectModes).toEqual(["manual"]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

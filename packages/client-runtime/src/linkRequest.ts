@@ -21,11 +21,15 @@ import type { MFunctionType } from "gt-i18n/types";
 
 export type LinkRequestItem = Extract<OrchestrationV2TurnItem, { readonly type: "link_request" }>;
 
+/** Whether an environment supports peer links, even when disabled or locked off by policy. */
+export const supportsPeerLinks = (
+  config: Pick<ServerConfig, "environment"> | null | undefined,
+): boolean => config?.environment.capabilities.peerLinks === true;
+
 /** Whether an environment offers links: it supports them and its Linked environments beta is on. */
 export const offersLinkedEnvironments = (
   config: Pick<ServerConfig, "environment" | "settings"> | null | undefined,
-): boolean =>
-  config?.environment.capabilities.peerLinks === true && config.settings.linkedEnvironmentsEnabled;
+): boolean => supportsPeerLinks(config) && config?.settings.linkedEnvironmentsEnabled === true;
 
 /**
  * The machines an environment's agents can work on, by name: its unexpired links (the server

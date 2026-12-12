@@ -45,7 +45,7 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as TerminalManager from "./terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ServerActivation } from "./serverActivation.ts";
-import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
+import { withWorkspaceLease, withWorktreeBindReservation } from "./workspace/workspaceLease.ts";
 import { describe, expect, it } from "@effect/vitest";
 import {
   CheckpointScopeId,
@@ -1865,8 +1865,8 @@ describe("deleted thread worktrees", () => {
       ...overrides,
     });
 
-  it.effect.each(["no subagents", "native subagent"] as const)(
-    "removes a deleted thread's worktree with %s",
+  it.effect.each(["no subagents", "native subagent", "a live thread in a subdirectory"] as const)(
+    "cleans up a deleted thread's worktree with %s",
     (scenario) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
@@ -1877,14 +1877,30 @@ describe("deleted thread worktrees", () => {
         });
         const owner = parent(fixture.worktree);
         fixture.setDeletedThreads([owner]);
-        fixture.setThreads(scenario === "native subagent" ? [subagent(owner)] : []);
+        const shared = scenario === "a live thread in a subdirectory";
+        if (shared) {
+          const checkoutPath = `${fixture.worktree}/packages/app`;
+          yield* fixture.fs.makeDirectory(checkoutPath, { recursive: true });
+          yield* fixture.fs.writeFileString(`${checkoutPath}/app.txt`, "app\n");
+          yield* fixture.command(fixture.worktree, ["add", "packages/app"]);
+          yield* fixture.command(fixture.worktree, ["commit", "-m", "add app"]);
+          const id = ThreadId.make("subdirectory-thread");
+          fixture.setThreads([
+            shell({
+              id,
+              worktreePath: checkoutPath,
+              lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+            }),
+          ]);
+        } else {
+          fixture.setThreads(scenario === "native subagent" ? [subagent(owner)] : []);
+        }
         const report = yield* fixture.service.runNow;
-        expect(report.entries[0]).toMatchObject({
-          threadId: owner.id,
-          outcome: "removed",
-          reason: "Thread was deleted",
+        expect(report.entries.find((entry) => entry.threadId === owner.id)).toMatchObject({
+          outcome: shared ? "kept" : "removed",
+          reason: shared ? "Shared by 2 threads" : "Thread was deleted",
         });
-        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(shared);
       }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
@@ -4481,4 +4497,185 @@ it.effect("keeps saved usage data when removing a settled checkout", () =>
       expect(yield* fixture.fs.readFileString(cachePath)).toBe(savedUsage);
     }),
   ),
+);
+
+it.effect(
+  "keeps a deleted worktree when a live thread points to a missing subdirectory through a symlinked parent",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+        });
+        const symlinkParent = `${fixture.worktree}-alias`;
+        yield* fixture.fs.symlink(fixture.worktree, symlinkParent);
+        fixture.setDeletedThreads([
+          shell({ branch: "feature", worktreePath: fixture.worktree, deletedAt: at(0) }),
+        ]);
+        fixture.setThreads([
+          shell({
+            id: ThreadId.make("thread-live-missing-subdir"),
+            branch: "feature",
+            worktreePath: `${symlinkParent}/missing/nested`,
+          }),
+        ]);
+        const report = yield* fixture.service.runNow;
+        expect(report.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+);
+
+it.effect(
+  "keeps a worktree when a live thread binds through an internal symlink pointing outside, skips UNC candidates, and waits for concurrent bind reservations",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const path = yield* Path.Path;
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+        });
+        const externalDir = `${fixture.config.baseDir}/external-target`;
+        yield* fixture.fs.makeDirectory(externalDir, { recursive: true });
+        const internalLink = `${fixture.worktree}/ext-link`;
+        yield* fixture.fs.symlink(externalDir, internalLink);
+
+        // 1. Live thread bound through an internal symlink pointing outside protects the worktree,
+        // and a UNC candidate never causes a failure or touches the worktree.
+        fixture.setDeletedThreads([
+          shell({ branch: "feature", worktreePath: fixture.worktree, deletedAt: at(0) }),
+          shell({
+            id: ThreadId.make("thread-deleted-unc"),
+            branch: "unc",
+            worktreePath: "//evil.example/share/wt",
+            deletedAt: at(0),
+          }),
+        ]);
+        fixture.setThreads([
+          shell({
+            id: ThreadId.make("thread-live-internal-symlink"),
+            branch: "feature",
+            worktreePath: internalLink,
+          }),
+        ]);
+        const initialReport = yield* fixture.service.runNow;
+        expect(initialReport.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+        // 2. Automatic cleanup waits on an overlapping withWorktreeBindReservation — even when
+        // the binding targets an outbound symlink inside the worktree — and rechecks occupancy.
+        fixture.setThreads([]);
+        const bindEntered = yield* Deferred.make<void>();
+        const releaseBind = yield* Deferred.make<void>();
+        const bindFiber = yield* withWorktreeBindReservation(
+          fixture.fs,
+          path,
+          internalLink,
+          Effect.gen(function* () {
+            yield* Deferred.succeed(bindEntered, undefined);
+            yield* Deferred.await(releaseBind);
+            fixture.setThreads([
+              shell({
+                id: ThreadId.make("thread-newly-bound-during-cleanup"),
+                branch: "feature",
+                worktreePath: internalLink,
+              }),
+            ]);
+          }),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(bindEntered);
+        const cleanupFiber = yield* fixture.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.succeed(releaseBind, undefined);
+        yield* Fiber.join(bindFiber);
+        const afterBindReport = yield* Fiber.join(cleanupFiber);
+        expect(afterBindReport.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+);
+
+it.effect(
+  "keeps a worktree when a live thread traverses an outbound symlink with .. back out of the worktree",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const path = yield* Path.Path;
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+        });
+        const outsideDeep = path.join(fixture.config.baseDir, "outside", "a", "b", "c");
+        const outsidePeer = path.join(fixture.config.baseDir, "outside", "a", "peer");
+        yield* fixture.fs.makeDirectory(outsideDeep, { recursive: true });
+        yield* fixture.fs.makeDirectory(outsidePeer, { recursive: true });
+        yield* fixture.fs.symlink(outsideDeep, path.join(fixture.worktree, "out"));
+        const escapeLink = path.join(fixture.config.baseDir, "escape");
+        yield* fixture.fs.symlink(`${fixture.worktree}/out/../../peer`, escapeLink);
+
+        fixture.setDeletedThreads([
+          shell({ branch: "feature", worktreePath: fixture.worktree, deletedAt: at(0) }),
+        ]);
+        fixture.setThreads([
+          shell({
+            id: ThreadId.make("thread-live-escape-hop"),
+            branch: "feature",
+            worktreePath: escapeLink,
+          }),
+        ]);
+        const report = yield* fixture.service.runNow;
+        expect(report.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+);
+
+it.effect(
+  "keeps a worktree when blockedSinceCheck sees an outbound symlink with .. bound after the initial snapshot",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const path = yield* Path.Path;
+        const paused = yield* pausedMeasurementFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeSettledAfterDays: 0,
+          worktreeKeepWhen: "tracked-changes",
+        });
+        const pausedOutsideDeep = path.join(paused.config.baseDir, "outside", "a", "b", "c");
+        const pausedOutsidePeer = path.join(paused.config.baseDir, "outside", "a", "peer");
+        yield* paused.fs.makeDirectory(pausedOutsideDeep, { recursive: true });
+        yield* paused.fs.makeDirectory(pausedOutsidePeer, { recursive: true });
+        yield* paused.fs.symlink(pausedOutsideDeep, path.join(paused.worktree, "out"));
+        const pausedEscapeLink = path.join(paused.config.baseDir, "escape");
+        yield* paused.fs.symlink(`${paused.worktree}/out/../../peer`, pausedEscapeLink);
+        const ownerThread = shell({
+          branch: "feature",
+          worktreePath: paused.worktree,
+          settledAt: at(0),
+        });
+        paused.setThreads([ownerThread]);
+        const cleanupFiber = yield* paused.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.await(paused.measuring);
+        paused.setThreads([
+          ownerThread,
+          shell({
+            id: ThreadId.make("thread-concurrent-escape-hop"),
+            branch: "feature",
+            worktreePath: pausedEscapeLink,
+          }),
+        ]);
+        yield* Deferred.succeed(paused.resume, undefined);
+        const concurrentReport = yield* Fiber.join(cleanupFiber);
+        expect(concurrentReport.counts.removed).toBe(0);
+        expect(concurrentReport.entries[0]?.reason).toBe(
+          "Thread activity or shared worktree changed since check",
+        );
+        expect(yield* paused.fs.exists(paused.worktree)).toBe(true);
+      }),
+    ),
 );

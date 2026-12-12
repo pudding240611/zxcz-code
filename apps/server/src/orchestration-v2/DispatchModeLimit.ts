@@ -1,11 +1,14 @@
 import {
   isRuntimeModeAbove,
+  type NodeId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
   type ProviderInteractionMode,
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import type * as Ref from "effect/Ref";
 
 export interface DispatchModes {
@@ -28,6 +31,38 @@ export const DispatchModeLimit = Context.Reference<DispatchModeLimitValue | unde
   { defaultValue: () => undefined },
 );
 
+/** Preserves a steer's narrowed request ceiling across server-side follow-up dispatches. */
+export const ProjectCommandsRestrictedDispatch = Context.Reference<boolean>(
+  "t3/orchestration-v2/ProjectCommandsRestrictedDispatch",
+  { defaultValue: () => false },
+);
+
+export const isDispatchModeLimitRestricted = (limit: DispatchModes | undefined): boolean =>
+  limit !== undefined &&
+  (limit.runtimeMode !== "full-access" || limit.interactionMode !== "default");
+
+/** Bounds a delegated child Stop under the child's dispatch lock so delayed Stops skip newer work. */
+export interface DelegatedStopScopeValue {
+  readonly stopCommittedAt?: DateTime.Utc | undefined;
+  readonly targetSubagentIds?: ReadonlySet<NodeId> | undefined;
+}
+
+export const DelegatedStopScope = Context.Reference<DelegatedStopScopeValue | undefined>(
+  "t3/orchestration-v2/DelegatedStopScope",
+  { defaultValue: () => undefined },
+);
+
+export const isRunExcludedByStopScope = (
+  run: Pick<OrchestrationV2Run, "delegatedTaskId" | "requestedAt">,
+  scope: DelegatedStopScopeValue | undefined,
+): boolean =>
+  scope !== undefined &&
+  ((scope.targetSubagentIds !== undefined &&
+    run.delegatedTaskId !== undefined &&
+    !scope.targetSubagentIds.has(run.delegatedTaskId)) ||
+    (scope.stopCommittedAt !== undefined &&
+      DateTime.isGreaterThan(run.requestedAt, scope.stopCommittedAt)));
+
 const interactionModeRank: Record<ProviderInteractionMode, number> = { plan: 0, default: 1 };
 
 export const exceededDispatchModeLimit = (
@@ -45,6 +80,29 @@ export interface RuntimeModeCeiling {
   readonly organization: string;
   readonly maxRuntimeMode: RuntimeMode;
 }
+
+export const narrowDispatchModes = (
+  left: DispatchModes | undefined,
+  right: DispatchModes | undefined,
+): DispatchModes | undefined => {
+  if (left === undefined) {
+    return right === undefined
+      ? undefined
+      : { runtimeMode: right.runtimeMode, interactionMode: right.interactionMode };
+  }
+  if (right === undefined) {
+    return { runtimeMode: left.runtimeMode, interactionMode: left.interactionMode };
+  }
+  return {
+    runtimeMode: isRuntimeModeAbove(left.runtimeMode, right.runtimeMode)
+      ? right.runtimeMode
+      : left.runtimeMode,
+    interactionMode:
+      interactionModeRank[left.interactionMode] > interactionModeRank[right.interactionMode]
+        ? right.interactionMode
+        : left.interactionMode,
+  };
+};
 
 /** A caller's limit, lowered to the ceiling when the caller may otherwise go above it. */
 export const narrowToCeiling = <Limit extends DispatchModes>(

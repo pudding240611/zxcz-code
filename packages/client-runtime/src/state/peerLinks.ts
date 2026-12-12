@@ -20,6 +20,7 @@ import { request, subscribe } from "../rpc/client.ts";
 import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
+  createEnvironmentRpcSubscriptionAtomFamily,
   followStreamInEnvironment,
 } from "./runtime.ts";
 
@@ -49,6 +50,25 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     label: "environment-data:peer-links:names",
     tag: WS_METHODS.peerLinksNames,
     staleTimeMs: 10_000,
+  });
+  const roamingVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
+  const roamingSignals = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:profile-roaming:changes",
+    tag: WS_METHODS.profileRoamingSubscribeChanges,
+  });
+  const roamingRefreshTrigger = Atom.family((environmentId: EnvironmentId) =>
+    Atom.readable((get) => {
+      const localVersion = get(roamingVersion(environmentId));
+      const remoteSignal = get(roamingSignals({ environmentId, input: {} }));
+      const remoteSeq = AsyncResult.isSuccess(remoteSignal) ? remoteSignal.value : 0;
+      return `${localVersion}:${remoteSeq}`;
+    }),
+  );
+  const profileRoamingState = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:profile-roaming:get",
+    tag: WS_METHODS.profileRoamingGet,
+    staleTimeMs: 0,
+    refreshTrigger: ({ environmentId }) => roamingRefreshTrigger(environmentId),
   });
   const controlStateVersion = Atom.family((_id: EnvironmentId) => Atom.make(0));
   const refreshLinks = (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>
@@ -205,6 +225,44 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.threadId, input.turnItemId]),
       },
       onSuccess: ({ environmentId }, registry) => refreshLinks(registry, environmentId),
+    }),
+    profileRoamingState,
+    saveProfileRoaming: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:profile-roaming:save",
+      tag: WS_METHODS.profileRoamingSave,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => {
+          registry.update(roamingVersion(environmentId), (version) => version + 1);
+        }),
+    }),
+    clearProfileRoaming: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:profile-roaming:clear",
+      tag: WS_METHODS.profileRoamingClear,
+      onSuccess: ({ environmentId }, registry) =>
+        Effect.sync(() => {
+          registry.update(roamingVersion(environmentId), (version) => version + 1);
+        }),
+    }),
+    pushProfileRoaming: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:profile-roaming:push",
+      tag: WS_METHODS.profileRoamingPush,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([
+            environmentId,
+            input.environmentId,
+            input.profile,
+            input.expectedRevision,
+            input.expectedTargetRevision ?? null,
+            input.forceOverwrite === true,
+          ]),
+      },
+      onSuccess: ({ environmentId, input }, registry) =>
+        Effect.sync(() => {
+          registry.update(roamingVersion(input.environmentId), (version) => version + 1);
+          registry.refresh(list({ environmentId, input: {} }));
+        }),
     }),
   };
 }

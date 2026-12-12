@@ -1048,3 +1048,22 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect("rolls back a failed COMMIT so subsequent transactions succeed cleanly", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`PRAGMA foreign_keys = ON`;
+    yield* sql`CREATE TABLE parents (id INTEGER PRIMARY KEY)`;
+    yield* sql`CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED)`;
+
+    const failed = yield* Effect.flip(
+      sql.withTransaction(sql`INSERT INTO children (id, parent_id) VALUES (1, 999)`),
+    );
+    assert.equal(failed._tag, "SqlError");
+
+    // Without onCommitFailure rollback, SQLite leaves the transaction open and BEGIN IMMEDIATE fails.
+    yield* sql.withTransaction(sql`INSERT INTO parents (id) VALUES (1)`);
+    assert.deepEqual(yield* sql`SELECT id FROM parents`.values, [[1]]);
+    assert.deepEqual(yield* sql`SELECT id FROM children`.values, []);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" })), Effect.scoped),
+);

@@ -2572,6 +2572,7 @@ export const layerWithOptions = (
             "threadId" | "providerThread" | "runOrdinal" | "runId"
           >,
           run: () => Effect.Effect<void, E>,
+          options?: { readonly wasAbortedBeforeStart?: () => boolean },
         ) =>
           observeActivity(
             providerSessionId,
@@ -2635,7 +2636,12 @@ export const layerWithOptions = (
                           }),
                         ),
                       )
-                    : Effect.void,
+                    : options?.wasAbortedBeforeStart?.() === true
+                      ? observeActivity(
+                          providerSessionId,
+                          markIdle(providerSessionId, input.providerThread.id, input.runOrdinal),
+                        )
+                      : Effect.void,
               ),
             ),
           );
@@ -2769,13 +2775,36 @@ export const layerWithOptions = (
               ),
               Effect.map(({ loaded }) => loaded),
             ),
-          startTurn: (input) =>
-            busyTurn(input, () =>
-              agentFeedbackMode.pipe(
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
-                turnMetrics("send", input.modelSelection.model),
-              ),
-            ),
+          startTurn: (input) => {
+            let abortedBeforeStart = false;
+            const wrappedInput =
+              input.resolveLatestMessageText === undefined
+                ? input
+                : {
+                    ...input,
+                    resolveLatestMessageText: () =>
+                      input.resolveLatestMessageText!().pipe(
+                        Effect.tap((latest) =>
+                          latest === null
+                            ? Effect.sync(() => {
+                                abortedBeforeStart = true;
+                              })
+                            : Effect.void,
+                        ),
+                      ),
+                  };
+            return busyTurn(
+              wrappedInput,
+              () =>
+                agentFeedbackMode.pipe(
+                  Effect.flatMap((agentFeedback) =>
+                    runtime.startTurn({ ...wrappedInput, agentFeedback }),
+                  ),
+                  turnMetrics("send", wrappedInput.modelSelection.model),
+                ),
+              { wasAbortedBeforeStart: () => abortedBeforeStart },
+            );
+          },
           ...(runtime.resumeTurn === undefined
             ? {}
             : {

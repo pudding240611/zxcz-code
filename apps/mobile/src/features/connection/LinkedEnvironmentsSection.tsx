@@ -1,19 +1,24 @@
 import { useGT } from "gt-react-native";
-import { RegistryContext } from "@effect/atom-react";
-import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { supportsPeerLinks } from "@t3tools/client-runtime/link-request";
 import { peerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
 import { useFocusEffect } from "@react-navigation/native";
-import { AuthAccessReadScope, type EnvironmentId } from "@t3tools/contracts";
+import { AuthAccessReadScope, type EnvironmentId, type PeerLinkSummary } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { useCallback, useContext, useState } from "react";
 import { AppState, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsSection } from "../settings/components/SettingsSection";
+
+const UNLINK_COMMAND_LABEL = "unlink environment";
 
 export function LinkedEnvironmentsSection(props: {
   readonly environmentId: EnvironmentId;
@@ -22,7 +27,10 @@ export function LinkedEnvironmentsSection(props: {
   const gt = useGT();
   const config = useEnvironmentServerConfig(props.environmentId);
   const canRead = useEnvironmentScope(props.environmentId, AuthAccessReadScope);
-  const supported = canRead && offersLinkedEnvironments(config);
+  const canUnlink = useAtomValue(peerLinkEnvironment.unlink.permissionAtom(props.environmentId));
+  const unlink = useAtomCommand(peerLinkEnvironment.unlink, { label: UNLINK_COMMAND_LABEL });
+  const [forgettingId, setForgettingId] = useState<EnvironmentId | null>(null);
+  const supported = canRead && supportsPeerLinks(config);
   const listAtom = supported
     ? peerLinkEnvironment.list({ environmentId: props.environmentId, input: {} })
     : null;
@@ -60,6 +68,23 @@ export function LinkedEnvironmentsSection(props: {
       };
     }, [hasLinks]),
   );
+  const handleForget = (link: PeerLinkSummary) => {
+    Dialog.confirm({
+      title: gt("Forget {title}", { title: link.label }),
+      message: gt("Forget a linked environment"),
+      confirmText: gt("Forget"),
+      destructive: true,
+      onConfirm: () => {
+        setForgettingId(link.environmentId);
+        void unlink({
+          environmentId: props.environmentId,
+          input: { environmentId: link.environmentId },
+        }).finally(() => {
+          setForgettingId((current) => (current === link.environmentId ? null : current));
+        });
+      },
+    });
+  };
   if (!supported || links.error || !links.data || links.data.links.length === 0) return null;
   const now = DateTime.makeUnsafe(nowMs);
   return (
@@ -83,18 +108,34 @@ export function LinkedEnvironmentsSection(props: {
                       )
                     : gt("Reachable");
           return (
-            <View key={link.environmentId} className="gap-0.5 p-4">
-              <Text className="text-base font-t3-bold text-foreground">{link.label}</Text>
-              <Text
-                className={
-                  health.kind === "reachable" && health.expiresInDays === null
-                    ? "text-xs text-foreground-muted"
-                    : "text-xs text-danger-foreground"
-                }
-                numberOfLines={2}
-              >
-                {status}
-              </Text>
+            <View
+              key={link.environmentId}
+              className="flex-row items-center justify-between gap-3 p-4"
+            >
+              <View className="min-w-0 flex-1 gap-0.5">
+                <Text className="text-base font-t3-bold text-foreground">{link.label}</Text>
+                <Text
+                  className={
+                    health.kind === "reachable" && health.expiresInDays === null
+                      ? "text-xs text-foreground-muted"
+                      : "text-xs text-danger-foreground"
+                  }
+                  numberOfLines={2}
+                >
+                  {status}
+                </Text>
+              </View>
+              {canUnlink ? (
+                <Button
+                  label={gt("Forget")}
+                  accessibilityLabel={gt("Forget {title}", { title: link.label })}
+                  tone="danger"
+                  size="compact"
+                  loading={forgettingId === link.environmentId}
+                  disabled={forgettingId !== null}
+                  onPress={() => handleForget(link)}
+                />
+              ) : null}
             </View>
           );
         })}

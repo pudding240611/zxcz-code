@@ -26,6 +26,7 @@ import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
+import { type DispatchModes, narrowDispatchModes } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -66,6 +67,7 @@ export class PeerForwarding extends Context.Service<
       scope: Scope,
       environmentId: EnvironmentId,
       input: OrchestratorMcpThreadInterruptInput,
+      modeLimit?: DispatchModes | undefined,
     ) => Effect.Effect<OrchestratorMcpThreadInterruptResult, OrchestratorMcpFailure>;
     /** `thread_wait` there, bounded like a local wait. */
     readonly waitForThread: (
@@ -173,8 +175,10 @@ const make = Effect.gen(function* () {
     success: Schema.Top,
     environmentId: EnvironmentId,
     params: unknown,
+    modeLimit?: DispatchModes | undefined,
   ) {
-    const { caller, limits } = yield* forwardingCaller(scope);
+    const { caller, limits: callerLimits } = yield* forwardingCaller(scope);
+    const limits = narrowDispatchModes(callerLimits, modeLimit) ?? callerLimits;
     if (
       caller !== undefined &&
       (yield* threads
@@ -237,6 +241,7 @@ const make = Effect.gen(function* () {
     scope,
     environmentId,
     input,
+    modeLimit,
   ) =>
     forward<OrchestratorMcpThreadInterruptResult>(
       scope,
@@ -245,6 +250,7 @@ const make = Effect.gen(function* () {
       OrchestratorMcpThreadInterruptResult,
       environmentId,
       input,
+      modeLimit,
     );
 
   const waitForThread: PeerForwarding["Service"]["waitForThread"] = (scope, environmentId, input) =>

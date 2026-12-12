@@ -148,6 +148,7 @@ const controlUnreachable = (label: string, cause?: unknown) =>
 const fromLinkError = (error: PeerLinkError, label: string) =>
   new PeerLinkThreadReadError({
     reason:
+      error.reason === "disabled" ||
       error.reason === "unknown_link" ||
       error.reason === "expired" ||
       error.reason === "incompatible"
@@ -161,6 +162,7 @@ const fromLinkError = (error: PeerLinkError, label: string) =>
 const controlFromLinkError = (error: PeerLinkError, label: string) =>
   new PeerLinkThreadControlError({
     reason:
+      error.reason === "disabled" ||
       error.reason === "unknown_link" ||
       error.reason === "expired" ||
       error.reason === "incompatible"
@@ -271,11 +273,15 @@ const controlFromStatus = (
           : `${label} refused the action. Its link may have been revoked there; link it again.`,
     });
   }
-  if (status === 400) {
+  if (status === 400 || status === 413) {
     return new PeerLinkThreadControlError({
       reason: "invalid_request",
       label,
-      message: refusal?.message ?? `${label} rejected the request.`,
+      message:
+        refusal?.message ??
+        (status === 413
+          ? `The request body exceeded ${label}'s size limit.`
+          : `${label} rejected the request.`),
     });
   }
   if (status >= 500) {
@@ -291,7 +297,7 @@ const controlFromStatus = (
 
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
-  const httpClient = yield* HttpClient.HttpClient;
+  const httpClient = PeerLinks.manualRedirectHttpClient(yield* HttpClient.HttpClient);
   const digest = yield* Effect.serviceOption(Digest.Digest);
 
   const namespaceClientRequestId = Effect.fn("PeerThreadRelay.namespaceClientRequestId")(function* (
@@ -546,7 +552,10 @@ const make = Effect.gen(function* () {
     if (Result.isFailure(resolvedResult)) {
       const reason = resolvedResult.failure.reason;
       return unavailableControl(
-        reason === "unknown_link" || reason === "expired" || reason === "incompatible"
+        reason === "disabled" ||
+          reason === "unknown_link" ||
+          reason === "expired" ||
+          reason === "incompatible"
           ? reason
           : "unreachable",
         label,

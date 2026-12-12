@@ -207,6 +207,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   linkThreadControlState: Schema.optionalKey(Schema.Boolean),
   /** Supports environment profiles and profile-scoped memory isolation. */
   environmentProfile: Schema.optionalKey(Schema.Boolean),
+  /** Supports Hub-push profile-scoped roaming bundles (approved skills and non-secret MCP templates). */
+  profileRoaming: Schema.optionalKey(Schema.Boolean),
   /** A full-access link can ask this server for a one-time pairing credential for a client
       of the linking environment. Absent on servers from before it. */
   linkClientPairing: Schema.optionalKey(Schema.Boolean),

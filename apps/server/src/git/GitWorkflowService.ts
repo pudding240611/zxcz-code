@@ -2,6 +2,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { isNetworkPath } from "@t3tools/shared/path";
 
 import {
   GitManagerError,
@@ -33,7 +35,8 @@ import { trimAsciiWhitespace } from "@t3tools/contracts";
 import * as GitManager from "./GitManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
-import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { expandSymlinkHops, withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { findNearestLocalGitMetadata } from "../vcs/worktreeRemoval.ts";
 
 export class GitWorkflowService extends Context.Service<
   GitWorkflowService,
@@ -197,6 +200,7 @@ export const make = Effect.gen(function* () {
   const git = yield* GitVcsDriver.GitVcsDriver;
   const gitManager = yield* GitManager.GitManager;
   const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
 
   // Nested projects and path aliases must share the checkout's branch-mutation lease.
   const withCheckoutLease = <A, E, R>(rootPath: string, effect: Effect.Effect<A, E, R>) =>
@@ -520,8 +524,34 @@ export const make = Effect.gen(function* () {
         );
       },
     ),
-    removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function (input) {
-      return ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
+    removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function* (input) {
+      const targetPath = isNetworkPath(input.path)
+        ? input.path
+        : path.resolve(input.cwd, input.path);
+      const cwdMeta = yield* findNearestLocalGitMetadata(input.cwd).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      const targetMeta = yield* findNearestLocalGitMetadata(targetPath).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      if (
+        isNetworkPath(input.cwd) ||
+        isNetworkPath(targetPath) ||
+        (yield* expandSymlinkHops(fileSystem, path, input.cwd)).hitNetworkPath ||
+        (yield* expandSymlinkHops(fileSystem, path, targetPath)).hitNetworkPath ||
+        cwdMeta.kind === "unsafe_network" ||
+        targetMeta.kind === "unsafe_network"
+      ) {
+        return yield* new GitCommandError({
+          operation: "GitWorkflowService.removeWorktree",
+          command: "git worktree remove",
+          cwd: input.cwd,
+          detail: "Refusing to remove a worktree on a network path.",
+        });
+      }
+      return yield* ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
         Effect.andThen(git.removeWorktree(input)),
       );
     }),

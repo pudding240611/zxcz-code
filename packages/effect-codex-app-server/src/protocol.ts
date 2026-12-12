@@ -20,6 +20,7 @@ const isCodexAppServerError = Schema.is(CodexError.CodexAppServerError);
 const MAX_BUFFERED_RAW_MESSAGES = 32;
 // Bound JSONL lines before joining and parsing; the LF delimiter is excluded.
 const MAX_INCOMING_MESSAGE_BYTES = 128 * 1024 * 1024;
+export const MAX_CONSECUTIVE_STRAY_LINES = 100;
 const EXIT_STATUS_GRACE = "250 millis";
 
 export interface CodexAppServerProtocolLogEvent {
@@ -83,7 +84,7 @@ interface CodexAppServerPendingRequest {
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isIncomingRequest(value: unknown): value is CodexAppServerIncomingRequest {
@@ -98,6 +99,14 @@ function isIncomingNotification(value: unknown): value is CodexAppServerIncoming
 }
 
 function isIncomingResponse(value: unknown): value is typeof JsonRpcResponseEnvelope.Type {
+  if (!isObject(value) || Object.hasOwn(value, "method")) {
+    return false;
+  }
+  const hasResult = Object.hasOwn(value, "result");
+  const hasError = Object.hasOwn(value, "error");
+  if (hasResult === hasError) {
+    return false;
+  }
   return isJsonRpcResponseEnvelope(value);
 }
 
@@ -174,6 +183,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     const maxIncomingMessageBytes = options.maxIncomingMessageBytes ?? MAX_INCOMING_MESSAGE_BYTES;
     const remainder: Array<string> = [];
     let remainderBytes = 0;
+    let consecutiveStrayLines = 0;
     const terminationHandled = yield* Ref.make(false);
     const terminationFailure = yield* Ref.make(Option.none<CodexError.CodexAppServerError>());
     const terminationSignal = yield* Deferred.make<void>();
@@ -406,15 +416,105 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         Effect.asVoid,
       );
 
-    const routeMessage = Effect.fnUntraced(function* (message: unknown) {
+    // The transport is shared by every thread; a stray stdout line (a wrapper's
+    // warning, say) costs only that line. A stdout that is only noise still ends it.
+    const skipStrayLine = (error: CodexError.CodexAppServerProtocolParseError) => {
+      consecutiveStrayLines += 1;
+      if (consecutiveStrayLines > MAX_CONSECUTIVE_STRAY_LINES) return Effect.fail(error);
+      return Effect.logWarning("Skipped a Codex App Server stdout line that is not JSON-RPC").pipe(
+        Effect.annotateLogs({
+          operation: error.operation,
+          ...(error.payloadKind === undefined ? {} : { payloadKind: error.payloadKind }),
+          ...(error.presentFields === undefined ? {} : { presentFields: error.presentFields }),
+        }),
+      );
+    };
+
+    const failPendingMalformedResponse = (
+      requestId: string,
+      error: CodexError.CodexAppServerProtocolParseError,
+    ) =>
+      Ref.modify(pending, (current) => {
+        const pendingRequest = current.get(requestId);
+        if (!pendingRequest) {
+          return [Effect.succeed(false), current] as const;
+        }
+        const next = new Map(current);
+        next.delete(requestId);
+        const requestError =
+          error.method !== undefined
+            ? error
+            : new CodexError.CodexAppServerProtocolParseError({
+                operation: error.operation,
+                method: pendingRequest.method,
+                ...(error.requestId === undefined ? {} : { requestId: error.requestId }),
+                ...(error.payloadKind === undefined ? {} : { payloadKind: error.payloadKind }),
+                ...(error.presentFields === undefined
+                  ? {}
+                  : { presentFields: error.presentFields }),
+                ...(error.issueCount === undefined ? {} : { issueCount: error.issueCount }),
+                ...(error.issueKinds === undefined ? {} : { issueKinds: error.issueKinds }),
+                ...(error.maximumPathDepth === undefined
+                  ? {}
+                  : { maximumPathDepth: error.maximumPathDepth }),
+                ...(error.cause === undefined ? {} : { cause: error.cause }),
+              });
+        return [
+          Deferred.fail(pendingRequest.deferred, requestError).pipe(
+            Effect.andThen(
+              Effect.logWarning(
+                "Failed Codex App Server request after malformed JSON-RPC reply",
+              ).pipe(
+                Effect.annotateLogs({
+                  operation: requestError.operation,
+                  method: pendingRequest.method,
+                  requestId,
+                  ...(requestError.payloadKind === undefined
+                    ? {}
+                    : { payloadKind: requestError.payloadKind }),
+                  ...(requestError.presentFields === undefined
+                    ? {}
+                    : { presentFields: requestError.presentFields }),
+                }),
+              ),
+            ),
+            Effect.as(true),
+          ),
+          next,
+        ] as const;
+      }).pipe(Effect.flatten);
+
+    const routeMessage = Effect.fnUntraced(function* (message: unknown, allowStray: boolean) {
       if (Option.isSome(yield* Ref.get(terminationFailure))) return;
+      if (
+        !isIncomingRequest(message) &&
+        !isIncomingNotification(message) &&
+        !isIncomingResponse(message)
+      ) {
+        const error = CodexError.CodexAppServerProtocolParseError.fromUnroutableMessage(message);
+        if (allowStray) {
+          if (
+            isObject(message) &&
+            !Object.hasOwn(message, "method") &&
+            isJsonRpcId(message.id) &&
+            (yield* failPendingMalformedResponse(String(message.id), error))
+          ) {
+            return;
+          }
+          return yield* skipStrayLine(error);
+        }
+        return yield* error;
+      }
+      consecutiveStrayLines = 0;
       if (isIncomingRequest(message)) return yield* handleRequest(message);
       if (isIncomingNotification(message)) return yield* handleNotification(message);
-      if (isIncomingResponse(message)) return yield* handleResponse(message);
-      return yield* CodexError.CodexAppServerProtocolParseError.fromUnroutableMessage(message);
+      return yield* handleResponse(message);
     });
 
-    const handleLine = (line: string): Effect.Effect<void, CodexError.CodexAppServerError> => {
+    const handleLine = (
+      line: string,
+      allowStray = true,
+    ): Effect.Effect<void, CodexError.CodexAppServerError> => {
       if (line.trim().length === 0) {
         return Effect.void;
       }
@@ -447,7 +547,10 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
             },
           }),
         ),
-        Effect.flatMap(routeMessage),
+        Effect.matchEffect({
+          onFailure: (error) => (allowStray ? skipStrayLine(error) : Effect.fail(error)),
+          onSuccess: (decoded) => routeMessage(decoded, allowStray),
+        }),
       );
     };
 
@@ -490,7 +593,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
             remainder.length = 0;
             return line;
           }).pipe(
-            Effect.flatMap(handleLine),
+            Effect.flatMap((line) => handleLine(line, false)),
             Effect.matchEffect({
               onFailure: (error) => handleTermination(() => Effect.succeed(error)),
               onSuccess: () =>

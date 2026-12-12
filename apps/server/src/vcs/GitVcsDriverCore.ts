@@ -40,8 +40,10 @@ import {
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { dedupeRemoteBranchesWithLocalMatches } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
+import { isNetworkPath } from "@t3tools/shared/path";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
@@ -51,7 +53,13 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { gitConfigEnv, serverGitConfigEnv, unsetInheritedRepositoryEnv } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
-import { removeLinkedWorktree } from "./worktreeRemoval.ts";
+import { expandSymlinkHops, resolveSafeLocalPath } from "../workspace/workspaceLease.ts";
+import {
+  findNearestLocalGitMetadata,
+  inspectLocalGitMetadata,
+  inspectRegisteredWorktreesSafety,
+  removeLinkedWorktree,
+} from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
   parseRemoteNames,
@@ -1357,7 +1365,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * the approved ones fails the command instead of running.
    */
   const hookLimits = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
-    const policy = yield* GitVcsDriver.RepositoryHooks;
+    const policy = yield* GitVcsDriver.resolveRepositoryHooksPolicy(
+      yield* GitVcsDriver.RepositoryHooks,
+    );
     if (policy._tag === "all") return undefined;
     const none = (configured: ReadonlyArray<ConfiguredHook>) => ({
       hooksPath: "/dev/null",
@@ -1419,19 +1429,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...trace2Monitor.env,
         };
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
-        const limits = yield* hookLimits(input);
-        // Git reads these from the environment since 2.31, well before it had configured hooks.
-        const env = { ...serverEnv };
-        for (const name of limits?.off ?? []) {
-          Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
-        }
-        // On the command line, which every Git reads and which wins over all other configuration.
-        const spawnArgs =
-          limits === undefined
-            ? commandInput.args
-            : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
-        const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
-        const resolved = yield* resolveSpawnCommand("git", [], { env: spawnEnv });
+        const resolved = yield* resolveSpawnCommand("git", [], { env: serverEnv });
         const spawnError = (cause: unknown) =>
           new GitCommandError({
             ...gitCommandContext(commandInput),
@@ -1440,23 +1438,41 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
         const executable = resolved.shell ? "git" : resolved.command;
-        const child = yield* commandSpawner
-          .spawn(
-            ChildProcess.make(executable, spawnArgs, {
-              cwd: commandInput.cwd,
-              env: spawnEnv,
-              // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
-              forceKillAfter: "1 second",
-              ...(runsGitWithoutConsole(hostPlatform, executable, commandInput.args)
-                ? { detached: true, windowsHide: true }
-                : {}),
-            }),
-          )
-          .pipe(
-            Effect.mapError(spawnError),
-            // Synchronous spawn throws (such as E2BIG) arrive as defects.
-            Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
-          );
+        const spawnWithLimits = (limits: Effect.Success<ReturnType<typeof hookLimits>>) => {
+          // Git reads these from the environment since 2.31, well before it had configured hooks.
+          const env = { ...serverEnv };
+          for (const name of limits?.off ?? []) {
+            Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
+          }
+          // On the command line, which every Git reads and which wins over all other configuration.
+          const spawnArgs =
+            limits === undefined
+              ? commandInput.args
+              : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
+          const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
+          return commandSpawner
+            .spawn(
+              ChildProcess.make(executable, spawnArgs, {
+                cwd: commandInput.cwd,
+                env: spawnEnv,
+                // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
+                forceKillAfter: "1 second",
+                ...(runsGitWithoutConsole(hostPlatform, executable, commandInput.args)
+                  ? { detached: true, windowsHide: true }
+                  : {}),
+              }),
+            )
+            .pipe(
+              Effect.mapError(spawnError),
+              // Synchronous spawn throws (such as E2BIG) arrive as defects.
+              Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
+            );
+        };
+        const hookPolicy = yield* GitVcsDriver.RepositoryHooks;
+        const child =
+          hookPolicy._tag === "dynamic"
+            ? yield* SpawnWorker.withFreshLaunch(hostPlatform, hookLimits(input), spawnWithLimits)
+            : yield* hookLimits(input).pipe(Effect.flatMap(spawnWithLimits));
 
         const [stdout, stderr, exitCode] = yield* Effect.all(
           [
@@ -7488,6 +7504,34 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"] = Effect.fn(
     "pruneWorktrees",
   )(function* (input) {
+    const refuse = (detail: string) =>
+      new GitCommandError({
+        ...gitCommandContext({
+          operation: "GitVcsDriver.pruneWorktrees",
+          cwd: input.cwd,
+          args: ["worktree", "prune"],
+        }),
+        detail,
+      });
+    if (isNetworkPath(input.cwd)) {
+      return yield* refuse("Refusing to prune worktrees on a network path.");
+    }
+    const meta = yield* findNearestLocalGitMetadata(input.cwd).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (meta.kind === "unsafe_network") {
+      return yield* refuse("Refusing to prune worktrees with network git metadata.");
+    }
+    const registrations = yield* inspectRegisteredWorktreesSafety(input.cwd).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (!registrations.safeForGitList) {
+      return yield* refuse(
+        "Refusing to prune worktrees while repository registrations are unsafe.",
+      );
+    }
     yield* executeGit("GitVcsDriver.pruneWorktrees", input.cwd, ["worktree", "prune"], {
       timeoutMs: 15_000,
       fallbackErrorDetail: "git worktree prune failed",
@@ -7769,38 +7813,75 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const listWorktreePaths: GitVcsDriver.GitVcsDriver["Service"]["listWorktreePaths"] = Effect.fn(
     "GitVcsDriver.listWorktreePaths",
   )(function* (cwd) {
-    const { stdout, stdoutTruncated } = yield* executeWorktreeList(
-      "GitVcsDriver.listWorktreePaths",
-      cwd,
-      [],
+    if (isNetworkPath(cwd)) return [];
+    const cwdMeta = yield* findNearestLocalGitMetadata(cwd).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
     );
-    if (stdoutTruncated) return [];
-    const candidates = stdout.split("\0\0").flatMap((record, index) => {
-      const [header, ...fields] = record.split("\0");
-      if (
-        !header?.startsWith("worktree ") ||
-        fields.some(
-          (field) => field === "bare" || field === "prunable" || field.startsWith("prunable "),
-        )
-      ) {
-        return [];
-      }
-      const worktree = header.slice("worktree ".length);
-      return path.isAbsolute(worktree)
-        ? [{ worktree: path.normalize(worktree), main: index === 0 }]
-        : [];
-    });
+    if (cwdMeta.kind === "unsafe_network") return [];
+    const registrationSafety = yield* inspectRegisteredWorktreesSafety(cwd).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    let candidates: ReadonlyArray<{ readonly worktree: string; readonly main: boolean }>;
+    if (registrationSafety.safeForGitList) {
+      const { stdout, stdoutTruncated } = yield* executeWorktreeList(
+        "GitVcsDriver.listWorktreePaths",
+        cwd,
+        [],
+      );
+      if (stdoutTruncated) return [];
+      candidates = stdout.split("\0\0").flatMap((record, index) => {
+        const [header, ...fields] = record.split("\0");
+        if (
+          !header?.startsWith("worktree ") ||
+          fields.some(
+            (field) => field === "bare" || field === "prunable" || field.startsWith("prunable "),
+          )
+        ) {
+          return [];
+        }
+        const worktree = header.slice("worktree ".length);
+        return path.isAbsolute(worktree) && !isNetworkPath(worktree)
+          ? [{ worktree: path.normalize(worktree), main: index === 0 }]
+          : [];
+      });
+    } else {
+      candidates = registrationSafety.safeCandidates;
+    }
     if (candidates.length === 0) return [];
     const commonDir = yield* readGitCommonDir(cwd);
-    if (commonDir === null) return [];
+    if (commonDir === null || isNetworkPath(commonDir)) return [];
 
     const valid = yield* Effect.filter(
       candidates,
       ({ worktree, main }) =>
         Effect.gen(function* () {
-          // Locked registrations can outlive their checkouts, and Git can list a separate metadata
-          // directory as the main worktree. Probe the current directory before granting access.
-          const physical = yield* fileSystem.realPath(worktree);
+          // Screen network paths, parent symlinks to network targets, symlinked worktree roots,
+          // and missing or unsafe `.git` metadata before calling `realPath` or spawning Git.
+          if (isNetworkPath(worktree)) return false;
+          const expanded = yield* expandSymlinkHops(fileSystem, path, worktree);
+          if (
+            expanded.hitNetworkPath ||
+            expanded.hitLoopOrLimit ||
+            isNetworkPath(expanded.resolved)
+          ) {
+            return false;
+          }
+          const entryInfo = yield* fileSystem.lstat(worktree);
+          if (entryInfo.type !== "Directory") return false;
+          const physical = yield* fileSystem.realPath(expanded.resolved);
+          if (isNetworkPath(physical)) return false;
+          const gitMeta = yield* inspectLocalGitMetadata(physical).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+          if (gitMeta.kind !== "dir" && gitMeta.kind !== "gitfile") return false;
+          const ancestorMeta = yield* findNearestLocalGitMetadata(physical).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+          if (ancestorMeta.kind === "unsafe_network") return false;
           const result = yield* executeGit(
             "GitVcsDriver.validateWorktreePath",
             physical,
@@ -7816,8 +7897,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             return false;
           }
           const root = result.stdout.slice(prefix.length).replace(/\n$/, "");
-          if (!path.isAbsolute(root)) return false;
-          const physicalRoot = yield* fileSystem.realPath(root);
+          if (!path.isAbsolute(root) || isNetworkPath(root)) return false;
+          const physicalRootOption = yield* resolveSafeLocalPath(fileSystem, path, root);
+          if (Option.isNone(physicalRootOption)) return false;
+          const physicalRoot = physicalRootOption.value;
           if (path.relative(physicalRoot, physical) !== "") return false;
           const candidateCommonDir = yield* readGitCommonDir(physical);
           if (candidateCommonDir === null || path.relative(commonDir, candidateCommonDir) !== "") {
@@ -7831,18 +7914,40 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             { timeoutMs: 5_000 },
           );
           const gitDirPath = gitDir.stdout.replace(/\n$/, "");
-          if (gitDir.stdoutTruncated || !path.isAbsolute(gitDirPath)) return false;
-          const adminDir = yield* fileSystem.realPath(gitDirPath);
-          if (main) return path.relative(commonDir, adminDir) === "";
-          // Git lists the main entry first. A linked entry must point back from its own admin dir.
-          if (path.relative(path.join(commonDir, "worktrees"), path.dirname(adminDir)) !== "") {
+          if (gitDir.stdoutTruncated || !path.isAbsolute(gitDirPath) || isNetworkPath(gitDirPath)) {
             return false;
           }
-          const gitFile = yield* fileSystem.readFileString(path.join(adminDir, "gitdir"));
-          const registered = path.resolve(adminDir, gitFile.replace(/\r?\n$/, ""));
-          if (path.basename(registered) !== ".git") return false;
-          const registeredRoot = yield* fileSystem.realPath(path.dirname(registered));
-          return path.relative(registeredRoot, physical) === "";
+          const adminDirOption = yield* resolveSafeLocalPath(fileSystem, path, gitDirPath);
+          if (Option.isNone(adminDirOption)) return false;
+          const adminDir = adminDirOption.value;
+          if (main) return path.relative(commonDir, adminDir) === "";
+          // Git lists the main entry first. A linked entry must point back from its own admin dir.
+          const worktreesDirOption = yield* resolveSafeLocalPath(
+            fileSystem,
+            path,
+            path.join(commonDir, "worktrees"),
+          );
+          if (
+            Option.isNone(worktreesDirOption) ||
+            path.relative(worktreesDirOption.value, path.dirname(adminDir)) !== ""
+          ) {
+            return false;
+          }
+          const adminGitdirPath = path.join(adminDir, "gitdir");
+          const adminGitdirStat = yield* fileSystem.lstat(adminGitdirPath);
+          if (adminGitdirStat.type !== "File") return false;
+          const gitFile = yield* fileSystem.readFileString(adminGitdirPath);
+          const gitFileTarget = gitFile.replace(/\r?\n$/, "");
+          if (isNetworkPath(gitFileTarget)) return false;
+          const registered = path.resolve(adminDir, gitFileTarget);
+          if (isNetworkPath(registered) || path.basename(registered) !== ".git") return false;
+          const registeredRootOption = yield* resolveSafeLocalPath(
+            fileSystem,
+            path,
+            path.dirname(registered),
+          );
+          if (Option.isNone(registeredRootOption)) return false;
+          return path.relative(registeredRootOption.value, physical) === "";
         }).pipe(Effect.orElseSucceed(() => false)),
       { concurrency: 8 },
     );
@@ -7855,10 +7960,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   ): Effect.Effect<A, E> =>
     effect.pipe(
       Effect.ensuring(
-        Effect.all([
-          invalidateListRefsSnapshot(cwd).pipe(Effect.ignore),
-          invalidateStatusStaticCaches(cwd).pipe(Effect.ignore),
-        ]),
+        Effect.gen(function* () {
+          if (isNetworkPath(cwd)) return;
+          if ((yield* findNearestLocalGitMetadata(cwd)).kind === "unsafe_network") return;
+          yield* Effect.all([
+            invalidateListRefsSnapshot(cwd).pipe(Effect.ignore),
+            invalidateStatusStaticCaches(cwd).pipe(Effect.ignore),
+          ]);
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        ),
       ),
     );
   const invalidateWorktreeCreationCaches = Effect.fn(

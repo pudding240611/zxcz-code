@@ -1,4 +1,8 @@
-import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
+import {
+  GitCommandError,
+  OrchestrationDispatchCommandError,
+  TaskFolderError,
+} from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
@@ -11,6 +15,7 @@ import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
+import * as ProfileRoamingService from "./environment/ProfileRoamingService.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -227,6 +232,8 @@ import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as LayoutCommandApprovalWrites from "./workspace/LayoutCommandApprovalWrites.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { expandSymlinkHops, withWorktreeRemoveReservation } from "./workspace/workspaceLease.ts";
+import { findNearestLocalGitMetadata } from "./vcs/worktreeRemoval.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import { readWorkflowScript } from "./orchestration-v2/workflowScriptQuery.ts";
@@ -1610,6 +1617,7 @@ export const layerWsRpc = (
       const peerLinks = yield* PeerLinks.PeerLinks;
       const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
       const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
+      const profileRoaming = yield* ProfileRoamingService.ProfileRoamingService;
       const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
@@ -2058,9 +2066,7 @@ export const layerWsRpc = (
       // Rows the shell can omit, read with the same snapshot sequence the shell uses.
       const readOmittableShellRows = Effect.fn("ws.orchestrationV2.readOmittableShellRows")(
         function* (
-          options:
-            | { readonly location: "active"; readonly familyOf: ThreadId }
-            | { readonly worktreePath: string },
+          options: { readonly location: "active"; readonly familyOf: ThreadId },
           message: string,
         ) {
           const { threads, snapshotSequence } = yield* loadShellSnapshotParts({
@@ -2275,12 +2281,27 @@ export const layerWsRpc = (
                 }),
             ),
           ),
-        [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: (input) =>
-          // Archived threads still own their checkout, so they keep the worktree too.
-          readOmittableShellRows(
-            { worktreePath: input.worktreePath },
-            "Failed to load the worktree's threads",
-          ).pipe(Effect.map(({ threads }) => ({ threadIds: threads.map((thread) => thread.id) }))),
+        [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: Effect.fn(
+          "ws.orchestrationV2.getWorktreeThreadIds",
+        )(function* (input) {
+          return yield* Effect.gen(function* () {
+            const threadIds = yield* taskFolders.worktreeThreadIds(input.worktreePath);
+            const privateAudience = yield* PrivateMemoryThreads.PrivateThreadAudience;
+            if (privateAudience || privateMemory === undefined || threadIds.length === 0) {
+              return { threadIds };
+            }
+            const visible = yield* privateMemory.filterVisible(threadIds);
+            return { threadIds: threadIds.filter((threadId) => visible.has(threadId)) };
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestrationV2GetShellSnapshotError({
+                  message: "Failed to load the worktree's threads",
+                  cause,
+                }),
+            ),
+          );
+        }),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -3021,6 +3042,11 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input)),
           ),
+        [WS_METHODS.profileRoamingGet]: () => profileRoaming.get(),
+        [WS_METHODS.profileRoamingSave]: (input) => profileRoaming.save(input),
+        [WS_METHODS.profileRoamingClear]: (input) => profileRoaming.clear(input),
+        [WS_METHODS.profileRoamingPush]: (input) => profileRoaming.push(input),
+        [WS_METHODS.profileRoamingSubscribeChanges]: () => profileRoaming.subscribeChanges,
         [WS_METHODS.serverGetSettings]: (_input) =>
           Effect.map(serverSettings.getSettings, (settings) =>
             ServerSettings.redactServerSettingsForClient(settings, settingsClient),
@@ -3572,35 +3598,91 @@ export const layerWsRpc = (
             ),
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
-        [WS_METHODS.vcsRemoveWorktree]: (input) =>
-          taskFolders
-            .removeIfTaskFolder({
-              path: input.path,
-              force: input.force === true,
-              projectCommands,
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new GitCommandError({
-                    operation: "TaskFolders.remove",
-                    command: "git worktree remove",
-                    cwd: input.cwd,
-                    detail: cause.detail,
+        [WS_METHODS.vcsRemoveWorktree]: Effect.fn("ws.vcs.removeWorktree")(function* (input) {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const targetPath = isNetworkPath(input.path)
+            ? input.path
+            : path.resolve(input.cwd, input.path);
+          if (
+            isNetworkPath(input.cwd) ||
+            isNetworkPath(targetPath) ||
+            (yield* expandSymlinkHops(fileSystem, path, input.cwd)).hitNetworkPath ||
+            (yield* expandSymlinkHops(fileSystem, path, targetPath)).hitNetworkPath ||
+            (yield* findNearestLocalGitMetadata(input.cwd)).kind === "unsafe_network" ||
+            (yield* findNearestLocalGitMetadata(targetPath)).kind === "unsafe_network"
+          ) {
+            return yield* new GitCommandError({
+              operation: "TaskFolders.remove",
+              command: "git worktree remove",
+              cwd: input.cwd,
+              detail: "Refusing to remove a worktree on a network path.",
+            });
+          }
+          const taskFolder = yield* taskFolders.find(targetPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new GitCommandError({
+                  operation: "TaskFolders.remove",
+                  command: "git worktree remove",
+                  cwd: input.cwd,
+                  detail: cause.detail,
+                }),
+            ),
+          );
+          const reservationPath =
+            taskFolder !== null &&
+            (targetPath === taskFolder.root || targetPath === taskFolder.projectPath)
+              ? taskFolder.root
+              : targetPath;
+          return yield* withWorktreeRemoveReservation(
+            fileSystem,
+            path,
+            reservationPath,
+            Effect.suspend(() =>
+              taskFolders.worktreeThreadIds(targetPath).pipe(
+                Effect.filterOrFail(
+                  (threadIds) => threadIds.length === 0,
+                  () =>
+                    new TaskFolderError({
+                      operation: "remove",
+                      detail: "Cannot remove a worktree that is still used by another thread.",
+                    }),
+                ),
+                Effect.andThen(
+                  taskFolders.removeIfTaskFolder({
+                    path: targetPath,
+                    force: input.force === true,
+                    projectCommands,
                   }),
-              ),
-              Effect.flatMap((removed) =>
-                removed ? Effect.void : gitWorkflow.removeWorktree(input),
-              ),
-              // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
-              // second refresh would queue behind this one and reread an unchanged repository.
-              // Subscribers of the removed checkout learn it is no longer a repository.
-              Effect.tap(() =>
-                vcsStatusBroadcaster
-                  .refreshLocalStatus(input.path)
-                  .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new GitCommandError({
+                      operation: "TaskFolders.remove",
+                      command: "git worktree remove",
+                      cwd: input.cwd,
+                      detail: cause.detail,
+                    }),
+                ),
+                Effect.flatMap((removed) =>
+                  removed
+                    ? Effect.void
+                    : gitWorkflow.removeWorktree({ ...input, path: targetPath }),
+                ),
               ),
             ),
+          ).pipe(
+            // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
+            // second refresh would queue behind this one and reread an unchanged repository.
+            // Subscribers of the removed checkout learn it is no longer a repository.
+            Effect.tap(() =>
+              vcsStatusBroadcaster
+                .refreshLocalStatus(targetPath)
+                .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
+            ),
+          );
+        }),
         [WS_METHODS.vcsCreateRef]: (input) =>
           (input.switchRef
             ? assertCheckoutIdle("GitWorkflowService.createRef", input.cwd)
@@ -3998,6 +4080,7 @@ export const layer = Layer.unwrap(
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
+    const profileRoaming = yield* ProfileRoamingService.ProfileRoamingService;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const sql = yield* SqlClient.SqlClient;
     const privateMemory = Option.getOrUndefined(
@@ -4213,10 +4296,15 @@ export const layer = Layer.unwrap(
                   reviewGuides,
                 ),
               ),
-              Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
-              Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
-              Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
-              Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+                  Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests),
+                  Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay),
+                  Layer.succeed(ProfileRoamingService.ProfileRoamingService, profileRoaming),
+                  Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

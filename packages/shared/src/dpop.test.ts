@@ -2,6 +2,8 @@
 import * as NodeCrypto from "node:crypto";
 
 import { assert, describe, it } from "@effect/vitest";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Result from "effect/Result";
 import { vi } from "vite-plus/test";
 
 import {
@@ -332,5 +334,88 @@ describe("verifyDpopProof", () => {
       assert.fail("Expected DPoP proof with private JWK material to fail.");
     }
     assert.equal(result.reason, "Invalid DPoP JWT header.");
+  });
+
+  it("rejects non-canonical base64url encodings in JWT segments, JWK coordinates, and signatures", () => {
+    const [headerB64, payloadB64, signatureB64] = proof.split(".");
+    const paddedSignature = verifyDpopProof({
+      proof: `${headerB64}.${payloadB64}.${signatureB64}==`,
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      nowEpochSeconds: 101,
+    });
+    assert.equal(paddedSignature.ok, false);
+
+    const signSegments = (header: string, payload: string) => {
+      const signingInput = `${header}.${payload}`;
+      const sig = NodeCrypto.sign("sha256", Buffer.from(signingInput, "utf8"), {
+        key: privateKey,
+        dsaEncoding: "ieee-p1363",
+      });
+      return `${signingInput}.${sig.toString("base64url")}`;
+    };
+    const withValidPadding = (jsonText: string) => {
+      let text = jsonText;
+      while (Buffer.byteLength(text, "utf8") % 3 !== 2) {
+        text += " ";
+      }
+      const unpadded = Buffer.from(text, "utf8").toString("base64url");
+      const padded = `${unpadded}=`;
+      assert.equal(padded.length % 4, 0);
+      assert.equal(Result.isSuccess(Base64Url.decodeString(padded)), true);
+      return { unpadded, padded };
+    };
+    const headerForms = withValidPadding(
+      JSON.stringify({ typ: "dpop+jwt", alg: "ES256", jwk: publicJwk }),
+    );
+    const payloadForms = withValidPadding(
+      JSON.stringify({
+        htm: "POST",
+        htu: "https://example.com/oauth/token",
+        jti: "jti-padded",
+        iat: 100,
+      }),
+    );
+
+    assert.equal(
+      verifyDpopProof({
+        proof: signSegments(headerForms.unpadded, payloadForms.unpadded),
+        method: "POST",
+        url: "https://example.com/oauth/token",
+        nowEpochSeconds: 101,
+      }).ok,
+      true,
+    );
+
+    const paddedHeader = verifyDpopProof({
+      proof: signSegments(headerForms.padded, payloadForms.unpadded),
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      nowEpochSeconds: 101,
+    });
+    assert.equal(paddedHeader.ok, false);
+
+    const paddedPayload = verifyDpopProof({
+      proof: signSegments(headerForms.unpadded, payloadForms.padded),
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      nowEpochSeconds: 101,
+    });
+    assert.equal(paddedPayload.ok, false);
+
+    const paddedJwkProof = signDpopProof({
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      iat: 100,
+      privateKey,
+      publicJwk: { ...publicJwk, x: `${publicJwk.x}=` },
+    });
+    const paddedCoordinate = verifyDpopProof({
+      proof: paddedJwkProof,
+      method: "POST",
+      url: "https://example.com/oauth/token",
+      nowEpochSeconds: 101,
+    });
+    assert.equal(paddedCoordinate.ok, false);
   });
 });

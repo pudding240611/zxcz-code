@@ -68,4 +68,25 @@ describe("verifyWebhookSignature", () => {
       );
     }).pipe(Effect.provide(PlatformNodeCrypto.layerMac)),
   );
+
+  it.effect("ignores inherited Object.prototype header names instead of throwing", () =>
+    Effect.gen(function* () {
+      assert.isFalse(
+        yield* verifyWebhookSignature({
+          signature: { header: "toString", encoding: "hex", prefix: "" },
+          secret,
+          headers: {},
+          body,
+        }),
+      );
+      assert.isFalse(
+        yield* verifyWebhookSignature({
+          signature: { header: "constructor", encoding: "hex", prefix: "" },
+          secret,
+          headers: {},
+          body,
+        }),
+      );
+    }).pipe(Effect.provide(PlatformNodeCrypto.layerMac)),
+  );
 });

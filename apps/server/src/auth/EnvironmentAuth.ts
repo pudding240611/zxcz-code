@@ -525,6 +525,10 @@ export class EnvironmentAuth extends Context.Service<
       requestMetadata: AuthClientMetadata,
       input?: {
         readonly proofKeyThumbprint?: string;
+        readonly consumeProof?: Effect.Effect<
+          void,
+          ServerAuthInvalidCredentialError | ServerAuthInternalError
+        >;
       },
     ) => Effect.Effect<
       AuthAccessTokenResult,
@@ -1070,6 +1074,9 @@ export const make = Effect.gen(function* () {
       readonly allowedSubject?: string;
       /** Shown to approvers when the credential waits on T3 Connect device approval. */
       readonly requestMetadata?: AuthClientMetadata;
+      readonly beforeCommit?: (
+        grant: PairingGrantStore.BootstrapGrant,
+      ) => Effect.Effect<void, ServerAuthInvalidCredentialError | ServerAuthInternalError>;
     },
   ): Effect.Effect<
     ResolvedBootstrapGrant,
@@ -1087,12 +1094,13 @@ export const make = Effect.gen(function* () {
             ),
         }),
         Effect.mapError((cause) =>
-          cause._tag === "BootstrapCredentialScopeNotGrantedError"
-            ? new ServerAuthScopeNotGrantedError({})
-            : cause._tag === "ServerAuthConnectApprovalPendingError" ||
-                cause._tag === "ServerAuthConnectDevicesError"
-              ? cause
-              : toBootstrapExchangeError(cause),
+          isServerAuthCredentialError(cause) || isServerAuthInternalError(cause)
+            ? cause
+            : cause._tag === "BootstrapCredentialScopeNotGrantedError"
+              ? new ServerAuthScopeNotGrantedError({})
+              : cause._tag === "ServerAuthConnectApprovalPendingError"
+                ? cause
+                : toBootstrapExchangeError(cause),
         ),
       );
     }
@@ -1154,11 +1162,19 @@ export const make = Effect.gen(function* () {
 
   const exchangeBootstrapCredentialForAccessToken: EnvironmentAuth["Service"]["exchangeBootstrapCredentialForAccessToken"] =
     (credential, requestedScopes, requestMetadata, input) => {
+      const beforeCommit =
+        input?.proofKeyThumbprint !== undefined && input.consumeProof !== undefined
+          ? (grant: PairingGrantStore.BootstrapGrant) =>
+              grant.method === "one-time-token" && grant.subject === PAIRING_LINK_SUBJECT
+                ? input.consumeProof!
+                : Effect.void
+          : undefined;
       const exchangeSince = (revocationsAtStart: number) =>
         resolveBootstrapGrant(credential, {
           ...input,
           requestMetadata,
           ...(requestedScopes !== undefined ? { requestedScopes } : {}),
+          ...(beforeCommit !== undefined ? { beforeCommit } : {}),
         }).pipe(
           // Every T3 Connect key that gets in is remembered, so turning approval on later
           // keeps the devices already in use and lists them for review.
@@ -1292,6 +1308,7 @@ export const make = Effect.gen(function* () {
 
   const revokePairingLink: EnvironmentAuth["Service"]["revokePairingLink"] = (id) =>
     bootstrapCredentials.revoke(id).pipe(
+      connectTrustLock.withPermits(1),
       Effect.mapError((cause) => new ServerAuthPairingLinkRevocationError({ cause })),
       Effect.withSpan("EnvironmentAuth.revokePairingLink"),
     );
@@ -1344,6 +1361,7 @@ export const make = Effect.gen(function* () {
     pairingLinkId,
   ) =>
     bootstrapCredentials.approveConnectRequest(pairingLinkId).pipe(
+      connectTrustLock.withPermits(1),
       Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })),
       Effect.withSpan("EnvironmentAuth.approveConnectDevice"),
     );

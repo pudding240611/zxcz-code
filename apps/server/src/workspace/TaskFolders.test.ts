@@ -20,9 +20,17 @@ import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
+import {
+  expandSymlinkHops,
+  withWorktreeBindReservation,
+  withWorktreeRemoveReservation,
+} from "./workspaceLease.ts";
 import {
   approveLayoutCommands,
   layerTaskFoldersWithGit,
@@ -1514,5 +1522,331 @@ it.live("leaves an approved layout command unrun when policy turns layout comman
       organization: "Example Corp",
       limits: { worktreeLayoutCommands: false },
     },
+  ),
+);
+
+it.effect(
+  "skips filesystem realPath probes for network paths in TaskFolderStore.findContaining",
+  () =>
+    Effect.gen(function* () {
+      const probed: string[] = [];
+      const baseFs = yield* FileSystem.FileSystem;
+      const spyingFs = FileSystem.makeNoop({
+        ...baseFs,
+        realPath: (target) =>
+          Effect.sync(() => {
+            probed.push(target);
+          }).pipe(Effect.andThen(baseFs.realPath(target))),
+      });
+      const store = yield* TaskFolderStore.TaskFolderStore.pipe(
+        Effect.provide(
+          TaskFolderStore.layer.pipe(
+            Layer.provide(Layer.succeed(FileSystem.FileSystem, spyingFs)),
+            Layer.provide(NodePath.layer),
+            Layer.provide(SqlitePersistence.layerMemory),
+          ),
+        ),
+      );
+      assert.isNull(yield* store.findContaining("//evil.example/share/wt"));
+      assert.isNull(yield* store.findContaining("\\\\evil.example\\share\\wt"));
+      assert.deepEqual(probed, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "detects occupancy and serializes reservations across worktree alias, outbound symlink, and descendants",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-multihop-lease-" });
+        const realWorktree = path.join(root, "real-wt");
+        const outside = path.join(root, "outside");
+        const outsideSub = path.join(outside, "sub", "leaf");
+        const aliasWorktree = path.join(root, "alias-wt");
+        yield* fs.makeDirectory(realWorktree, { recursive: true });
+        yield* fs.makeDirectory(outsideSub, { recursive: true });
+        yield* fs.symlink(realWorktree, aliasWorktree);
+        yield* fs.symlink(outside, path.join(realWorktree, "out"));
+
+        const boundPath = path.join(aliasWorktree, "out", "sub", "leaf");
+        const occupied = yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: boundPath }],
+          realWorktree,
+        );
+        assert.deepEqual(occupied, [threadId]);
+
+        const removeEntered = yield* Deferred.make<void>();
+        const releaseRemove = yield* Deferred.make<void>();
+        const bindEntered = yield* Deferred.make<void>();
+        const removeFiber = yield* withWorktreeRemoveReservation(
+          fs,
+          path,
+          realWorktree,
+          Deferred.succeed(removeEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseRemove)),
+          ),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(removeEntered);
+
+        const bindFiber = yield* withWorktreeBindReservation(
+          fs,
+          path,
+          boundPath,
+          Deferred.succeed(bindEntered, undefined),
+        ).pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+        assert.isFalse(yield* Deferred.isDone(bindEntered));
+
+        yield* Deferred.succeed(releaseRemove, undefined);
+        yield* Fiber.join(removeFiber);
+        yield* Fiber.join(bindFiber);
+        assert.isTrue(yield* Deferred.isDone(bindEntered));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "detects occupancy and serializes reservations when an alias points directly to an outbound symlink inside the worktree",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hop-target-lease-" });
+        const realWorktree = path.join(root, "real-wt");
+        const outside = path.join(root, "outside");
+        const outsideSub = path.join(outside, "sub");
+        const outLink = path.join(realWorktree, "out");
+        const aliasToOut = path.join(root, "alias");
+        yield* fs.makeDirectory(realWorktree, { recursive: true });
+        yield* fs.makeDirectory(outsideSub, { recursive: true });
+        yield* fs.symlink(outside, outLink);
+        yield* fs.symlink(outLink, aliasToOut);
+
+        const boundPath = path.join(aliasToOut, "sub");
+        const occupied = yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: boundPath }],
+          realWorktree,
+        );
+        assert.deepEqual(occupied, [threadId]);
+
+        const removeEntered = yield* Deferred.make<void>();
+        const releaseRemove = yield* Deferred.make<void>();
+        const bindEntered = yield* Deferred.make<void>();
+        const removeFiber = yield* withWorktreeRemoveReservation(
+          fs,
+          path,
+          realWorktree,
+          Deferred.succeed(removeEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseRemove)),
+          ),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(removeEntered);
+
+        const bindFiber = yield* withWorktreeBindReservation(
+          fs,
+          path,
+          boundPath,
+          Deferred.succeed(bindEntered, undefined),
+        ).pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+        assert.isFalse(yield* Deferred.isDone(bindEntered));
+
+        yield* Deferred.succeed(releaseRemove, undefined);
+        yield* Fiber.join(removeFiber);
+        yield* Fiber.join(bindFiber);
+        assert.isTrue(yield* Deferred.isDone(bindEntered));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "detects occupancy when a symlink target uses .. after an earlier symlink into a worktree",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dotdot-symlink-lease-" });
+        const worktree = path.join(root, "wt");
+        const child = path.join(worktree, "child");
+        const sub = path.join(worktree, "sub");
+        yield* fs.makeDirectory(child, { recursive: true });
+        yield* fs.makeDirectory(sub, { recursive: true });
+        // POSIX resolves `link` before `..`, so `alias -> link/../sub` reaches `wt/sub`.
+        yield* fs.symlink(child, path.join(root, "link"));
+        yield* fs.symlink("link/../sub", path.join(root, "alias"));
+
+        const occupied = yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: path.join(root, "alias") }],
+          worktree,
+        );
+        assert.deepEqual(occupied, [threadId]);
+
+        // Also detect occupancy when `..` immediately follows an outbound symlink inside the worktree.
+        const outsideDeep = path.join(root, "outside", "a", "b", "c");
+        const outsidePeer = path.join(root, "outside", "a", "peer");
+        yield* fs.makeDirectory(outsideDeep, { recursive: true });
+        yield* fs.makeDirectory(outsidePeer, { recursive: true });
+        yield* fs.symlink(outsideDeep, path.join(worktree, "out"));
+        yield* fs.symlink(`${worktree}/out/../../peer`, path.join(root, "escape"));
+        const escapedOccupied = yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: path.join(root, "escape") }],
+          worktree,
+        );
+        assert.deepEqual(escapedOccupied, [threadId]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("preserves literal backslashes in POSIX symlink names during occupancy detection", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      if (path.sep === "\\") return;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-posix-backslash-" });
+      const worktree = path.join(root, "wt");
+      const target = path.join(worktree, "inside");
+      yield* fs.makeDirectory(target, { recursive: true });
+      const backslashLink = path.join(root, "a\\b");
+      yield* fs.symlink(target, backslashLink);
+
+      const occupied = yield* TaskFolders.findWorktreeThreadIds(
+        [{ threadId, worktreePath: backslashLink }],
+        worktree,
+      );
+      assert.deepEqual(occupied, [threadId]);
+
+      // Also preserve trailing NBSP in worktree names during occupancy detection.
+      const nbspWorktree = path.join(root, "linked\u00a0");
+      const nbspChild = path.join(nbspWorktree, "src");
+      yield* fs.makeDirectory(nbspChild, { recursive: true });
+      assert.deepEqual(
+        yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: nbspChild }],
+          nbspWorktree,
+        ),
+        [threadId],
+      );
+
+      // Also detect occupancy when a symlink traverses an ordinary directory inside the worktree before `..`.
+      const subDir = path.join(worktree, "sub");
+      const peerDir = path.join(root, "peer");
+      yield* fs.makeDirectory(subDir, { recursive: true });
+      yield* fs.makeDirectory(peerDir, { recursive: true });
+      const dirEscape = path.join(root, "dir-escape");
+      yield* fs.symlink(`${worktree}/sub/../../peer`, dirEscape);
+      assert.deepEqual(
+        yield* TaskFolders.findWorktreeThreadIds([{ threadId, worktreePath: dirEscape }], worktree),
+        [threadId],
+      );
+
+      // Missing-tail traversal returning via `..` must resume screening subsequent network symlinks.
+      const uncLink = path.join(root, "unc-link");
+      yield* fs.symlink("//evil.example/share/wt", uncLink);
+      const expandedMissing = yield* expandSymlinkHops(fs, path, `${root}/missing/../unc-link`);
+      assert.isTrue(expandedMissing.hitNetworkPath);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("re-evaluates repository hook policy per repository when permission drops mid-create", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const project = yield* repository("p");
+      const lib = yield* repository("lib");
+      const projectHooks = path.join(tmp, "hooks-project");
+      const libHooks = path.join(tmp, "hooks-lib");
+      const projectMarker = path.join(tmp, "project-hook-ran");
+      const libMarker = path.join(tmp, "lib-hook-ran");
+      yield* fileSystem.makeDirectory(projectHooks);
+      yield* fileSystem.makeDirectory(libHooks);
+      yield* fileSystem.writeFileString(
+        path.join(projectHooks, "post-checkout"),
+        `#!/bin/sh\ntouch "${projectMarker}"\n`,
+        { mode: 0o755 },
+      );
+      yield* fileSystem.writeFileString(
+        path.join(libHooks, "post-checkout"),
+        `#!/bin/sh\ntouch "${libMarker}"\n`,
+        { mode: 0o755 },
+      );
+      yield* run(project, "config", "core.hooksPath", projectHooks);
+      yield* run(lib, "config", "core.hooksPath", libHooks);
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(lib);
+
+      const service = yield* TaskFolders.TaskFolders;
+      const plan = yield* service.plan({ projectId });
+      assert.isNotNull(plan);
+      let permission: TaskFolders.ProjectCommands = "permitted";
+      yield* service.create({
+        plan: plan!,
+        branch: "feature/per-repo-hooks",
+        projectStart: { refName: "main", baseRefName: "main" },
+        startFromOrigin: false,
+        projectCommands: Effect.sync(() => permission),
+        projectProgress: {
+          onWorktreeClaimed: () =>
+            Effect.sync(() => {
+              permission = "agent-below-full-access";
+            }),
+        },
+      });
+
+      assert.isTrue(yield* fileSystem.exists(projectMarker));
+      assert.isFalse(yield* fileSystem.exists(libMarker));
+    }),
+  ),
+);
+
+it.live("evaluates dynamic repository hook policy after async executable resolution", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const project = yield* repository("p");
+      const hooks = path.join(tmp, "hooks-after-resolve");
+      const marker = path.join(tmp, "hook-ran-after-resolve");
+      yield* fileSystem.makeDirectory(hooks);
+      yield* fileSystem.writeFileString(
+        path.join(hooks, "post-checkout"),
+        `#!/bin/sh\ntouch "${marker}"\n`,
+        { mode: 0o755 },
+      );
+      yield* run(project, "config", "core.hooksPath", hooks);
+      state.workspaceRoot = project;
+
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const worktreePath = path.join(tmp, "wt-after-resolve");
+      let permission: TaskFolders.ProjectCommands = "permitted";
+      yield* driver
+        .createWorktree({
+          cwd: project,
+          refName: "main",
+          newRefName: "feature/hook-after-resolve",
+          baseRefName: "main",
+          path: worktreePath,
+        })
+        .pipe(
+          Effect.provideService(GitVcsDriver.RepositoryHooks, {
+            _tag: "dynamic",
+            evaluate: Effect.sync(() =>
+              permission === "permitted" ? ({ _tag: "all" } as const) : ({ _tag: "none" } as const),
+            ),
+          }),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(SpawnExecutableResolution, async () => {
+            // Simulate a permission downgrade while macOS/Windows executable lookup awaits.
+            permission = "agent-below-full-access";
+            return "/usr/bin/git";
+          }),
+        );
+
+      assert.isFalse(yield* fileSystem.exists(marker));
+    }),
   ),
 );

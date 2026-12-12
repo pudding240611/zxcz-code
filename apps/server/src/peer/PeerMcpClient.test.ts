@@ -19,7 +19,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -624,4 +624,29 @@ it.effect("accepts inbound legacy t3_* aliases over HTTP without listing them", 
       ).toEqual({ modes: "approval-required/plan" });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("does not follow redirects on credentialed MCP requests", () =>
+  Effect.gen(function* () {
+    const redirectModes: Array<string | undefined> = [];
+    const http = HttpClient.make((request) =>
+      Effect.gen(function* () {
+        const init = yield* Effect.serviceOption(FetchHttpClient.RequestInit);
+        redirectModes.push(Option.getOrUndefined(init)?.redirect);
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(null, {
+            status: 307,
+            headers: { location: "https://other.example/mcp" },
+          }),
+        );
+      }),
+    );
+    const failed = yield* (yield* probeThrough(http)).pipe(Effect.flip);
+    expect(redirectModes).toEqual(["manual"]);
+    expect(failed).toMatchObject({
+      code: "orchestration_error",
+      message: "The linked environment refused to start an MCP session (HTTP 307).",
+    });
+  }),
 );

@@ -45,6 +45,7 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -2061,8 +2062,8 @@ it.effect("a stop the box refuses because the parent was lowered ends instead of
         commandId: CommandId.make("command:stop:laptop-parent-lowered"),
       });
 
-      // The box refuses that stop; the follower records it as settled and
-      // stops, so nothing retries it, now or after a restart.
+      // The box refuses that stop; the follower records the refusal and
+      // stops, so nothing retries it, now or after a restart, without claiming stoppedThere.
       const settled = yield* a.orchestrator
         .streamStoredEventsFrom({
           threadId: parentThreadId,
@@ -2074,15 +2075,132 @@ it.effect("a stop the box refuses because the parent was lowered ends instead of
             (stored) =>
               stored.event.type === "subagent.updated" &&
               stored.event.payload.id === delegated.taskId &&
-              stored.event.payload.remoteChild?.stoppedThere === true,
+              stored.event.payload.remoteChild?.stopRefused === true,
           ),
           Stream.runHead,
         );
       expect(Option.isSome(settled)).toBe(true);
+      if (Option.isSome(settled) && settled.value.event.type === "subagent.updated") {
+        expect(settled.value.event.payload.remoteChild?.stoppedThere).not.toBe(true);
+      }
       expect(yield* Ref.get(thread.stops)).toEqual([]);
       expect(yield* a.projections.getOpenRemoteDelegatedTasks).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "stopping a remote task preserves a narrower caller DispatchModeLimit even if the parent rises to full-access before delivery",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const delegated = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const before = yield* makeLaptop(database, offers, linking);
+            yield* linkTo(before.links, b, "full-access");
+            yield* seedParent(before);
+            const task = yield* delegateToBox(before);
+            yield* Ref.set(thread.status, "completed");
+            yield* Deferred.succeed(thread.finished, undefined);
+            yield* taskResult(before, task.taskId);
+
+            // Lower the parent, record the stop under an approval-required caller ceiling, then raise the parent back to full-access.
+            yield* before.orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("command:lower:laptop-parent-for-caller-limit"),
+              threadId: parentThreadId,
+              runtimeMode: "approval-required",
+            });
+            yield* before.threads
+              .stopDelegatedTasks({
+                threadId: parentThreadId,
+                commandId: CommandId.make("command:stop:laptop-parent-narrow-caller"),
+              })
+              .pipe(
+                Effect.provideService(DispatchModeLimit, {
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                }),
+              );
+            yield* before.orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("command:raise:laptop-parent-after-stop"),
+              threadId: parentThreadId,
+              runtimeMode: "full-access",
+            });
+            return task;
+          }),
+        );
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+
+        const after = yield* makeLaptop(database, offers, linking);
+        yield* after.remote.start();
+        const refusedTask = yield* stopRefusedThere(after, delegated.taskId);
+        expect(refusedTask?.remoteChild?.stoppedThere).not.toBe(true);
+        // Even though the parent is now full-access, the persisted caller ceiling stops the box from interrupting the full-access remote thread.
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+        expect(yield* after.projections.getOpenRemoteDelegatedTasks).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "cancelling a remote task while unreachable preserves the caller mode ceiling even if the parent rises before delivery",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const delegated = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const before = yield* makeLaptop(database, offers, linking);
+            yield* linkTo(before.links, b, "full-access");
+            yield* seedParent(before);
+            const task = yield* delegateToBox(before);
+
+            // Lower the parent, make the box fail immediate cancel stop, cancel the task, then raise the parent back to full-access.
+            yield* before.orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("command:lower:laptop-parent-for-cancel"),
+              threadId: parentThreadId,
+              runtimeMode: "approval-required",
+            });
+            yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
+            const cancelled = yield* before.call("task_cancel", { taskId: task.taskId });
+            expect(cancelled.isError).not.toBe(true);
+            yield* before.orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("command:raise:laptop-parent-after-cancel"),
+              threadId: parentThreadId,
+              runtimeMode: "full-access",
+            });
+            return task;
+          }),
+        );
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+
+        yield* Ref.set(b.descriptor, box);
+        const after = yield* makeLaptop(database, offers, linking);
+        yield* after.remote.start();
+        const refusedTask = yield* stopRefusedThere(after, delegated.taskId, null);
+        expect(refusedTask?.remoteChild?.stoppedThere).not.toBe(true);
+        // The persisted approval-required ceiling prevents the restarted full-access parent from stopping the full-access remote thread.
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+        expect(yield* after.projections.getOpenRemoteDelegatedTasks).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("stopping the parent stops its task there", () =>
@@ -2258,6 +2376,34 @@ it.effect.each(["a still-running wait", "a failed attempt"] as const)(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+/** Waits until the task here records that the `stopCount`th Stop was refused by the peer. */
+const stopRefusedThere = (
+  laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
+  taskId: NodeId,
+  stopCount: number | null = 1,
+) =>
+  laptopEnv.orchestrator
+    .streamStoredEventsFrom({
+      threadId: parentThreadId,
+      afterSequence: 0,
+      eventType: "subagent.updated",
+    })
+    .pipe(
+      Stream.filter(
+        (stored) =>
+          stored.event.type === "subagent.updated" &&
+          stored.event.payload.id === taskId &&
+          stored.event.payload.remoteChild?.stopRefused === true &&
+          stored.event.payload.remoteChild.stopCount === (stopCount ?? undefined),
+      ),
+      Stream.runHead,
+      Effect.map((stored) =>
+        Option.isSome(stored) && stored.value.event.type === "subagent.updated"
+          ? stored.value.event.payload
+          : undefined,
+      ),
+    );
 
 /** Waits until the task here records that the `stopCount`th Stop after its result reached there. */
 const stoppedThere = (
@@ -2689,6 +2835,146 @@ it.effect("a delayed Stop acknowledgement leaves a newer Stop owed", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect(
+  "a delayed scoped Stop does not interrupt a post-cutoff follow-up reusing the remote thread",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* a.remote.start();
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        const delegated = yield* delegateToBox(a);
+        yield* Ref.set(thread.reply, "All green.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+          status: "completed",
+          result: "All green.",
+        });
+
+        // Commit a Stop on the parent, complete the interrupted run, then advance the clock and start a post-cutoff parent run.
+        const stopCommandId = CommandId.make("command:stop:laptop-parent-scoped-remote");
+        yield* a.orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId: parentThreadId,
+        });
+        const stoppedProj = yield* a.orchestrator.getThreadProjection(parentThreadId);
+        const stoppedRun = stoppedProj.runs.find((candidate) => candidate.id === parentRunId)!;
+        const stoppedAt = yield* DateTime.now;
+        yield* a.sink.write({
+          commandId: CommandId.make("command:seed:laptop-parent-stop-settled"),
+          events: [
+            {
+              id: EventId.make("event:seed-run:laptop-parent-stop-settled"),
+              type: "run.updated",
+              threadId: parentThreadId,
+              runId: parentRunId,
+              nodeId: parentRootNode,
+              providerInstanceId: instanceId,
+              occurredAt: stoppedAt,
+              payload: { ...stoppedRun, status: "interrupted", completedAt: stoppedAt },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 second");
+        const postStopAt = yield* DateTime.now;
+        const postStopRunId = RunId.make("run:laptop-parent:post-stop");
+        const postStopRootNode = NodeId.make("node:laptop-parent:post-stop");
+        yield* a.sink.write({
+          commandId: CommandId.make("command:seed:laptop-parent-post-stop-run"),
+          events: [
+            {
+              id: EventId.make("event:seed-node:laptop-parent-post-stop"),
+              type: "node.updated",
+              threadId: parentThreadId,
+              runId: postStopRunId,
+              nodeId: postStopRootNode,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: postStopAt,
+              payload: {
+                id: postStopRootNode,
+                threadId: parentThreadId,
+                runId: postStopRunId,
+                parentNodeId: null,
+                rootNodeId: postStopRootNode,
+                kind: "root_turn",
+                status: "running",
+                countsForRun: true,
+                providerThreadId: stoppedRun.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: postStopAt,
+                completedAt: null,
+              },
+            },
+            {
+              id: EventId.make("event:seed-run:laptop-parent-post-stop"),
+              type: "run.updated",
+              threadId: parentThreadId,
+              runId: postStopRunId,
+              nodeId: postStopRootNode,
+              providerInstanceId: instanceId,
+              occurredAt: postStopAt,
+              payload: {
+                id: postStopRunId,
+                threadId: parentThreadId,
+                ordinal: 2,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId: stoppedRun.providerThreadId,
+                userMessageId: MessageId.make("message:seed-user:laptop-parent-post-stop"),
+                rootNodeId: postStopRootNode,
+                activeAttemptId: null,
+                status: "running",
+                requestedAt: postStopAt,
+                startedAt: postStopAt,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+
+        const sent = yield* a.call("t3_thread_send", {
+          environmentId: box.environmentId,
+          threadId: delegated.remoteChild.threadId,
+          message: "Run post-cutoff follow-up.",
+        });
+        expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
+        const followUpId = (sent.structuredContent as { taskId: NodeId }).taskId;
+
+        // Now run the delayed Stop walk for the earlier Stop; it must NOT stop the remote thread or follow-up.
+        yield* a.threads.stopDelegatedTasks({
+          threadId: parentThreadId,
+          commandId: stopCommandId,
+          settleOutbox: true,
+        });
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+        expect(yield* Ref.get(thread.interrupted)).toBe(0);
+
+        // The post-cutoff follow-up still finishes cleanly with its reply.
+        yield* Ref.set(thread.laterReply, "Post-cutoff follow-up succeeded.");
+        yield* Deferred.succeed(thread.laterFinished, undefined);
+        expect(yield* taskResult(a, followUpId)).toMatchObject({
+          status: "completed",
+          result: "Post-cutoff follow-up succeeded.",
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("a Stop on a task that has its result reaches there after a restart", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -2850,6 +3136,45 @@ it.effect("a local task runs in this thread's project", () =>
       });
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result.content)).toContain("invalid_request");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a subsequent explicit task_cancel clears a prior stopRefused once modes permit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+
+      const delegated = yield* delegateToBox(a);
+      yield* a.orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("command:test-refuse-stop"),
+        parentThreadId,
+        taskId: delegated.taskId,
+        status: "cancelled",
+        result: "Task was cancelled.",
+        stoppedThere: "refused",
+      });
+      const refusedTask = (yield* a.orchestrator.getThreadRecords(parentThreadId, [
+        "subagents",
+      ])).subagents.find((task) => task.id === delegated.taskId);
+      expect(refusedTask?.remoteChild?.stopRefused).toBe(true);
+
+      const cancelled = yield* a.call("task_cancel", { taskId: delegated.taskId });
+      expect(cancelled.isError, JSON.stringify(cancelled.content)).toBe(false);
+      const clearedTask = (yield* a.orchestrator.getThreadRecords(parentThreadId, [
+        "subagents",
+      ])).subagents.find((task) => task.id === delegated.taskId);
+      expect(clearedTask?.remoteChild?.stoppedThere).toBe(true);
+      expect(clearedTask?.remoteChild?.stopRefused).toBeUndefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

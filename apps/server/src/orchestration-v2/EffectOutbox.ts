@@ -2,6 +2,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  IsoDateTime,
   MessageId,
   ModelSelection,
   NodeId,
@@ -10,10 +11,12 @@ import {
   ProviderSessionId,
   RunAttemptId,
   ProviderApprovalDecision,
+  ProviderInteractionMode,
   ProviderUserInputAnswers,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
+  RuntimeMode,
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -78,6 +81,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     messageId: MessageId,
     modelSelection: Schema.optional(ModelSelection),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
+    projectCommandsRestricted: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.restart"),
@@ -143,6 +147,24 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("delegated-tasks.stop"),
     reason: Schema.optional(Schema.String),
+    modeLimit: Schema.optional(
+      Schema.Struct({
+        runtimeMode: RuntimeMode,
+        interactionMode: ProviderInteractionMode,
+      }),
+    ),
+    targetSubagentIds: Schema.optional(Schema.Array(NodeId)),
+    stopCommittedAt: Schema.optional(IsoDateTime),
+    excludedStopThreadIds: Schema.optional(Schema.Array(ThreadId)),
+    settledSubtreeThreadIds: Schema.optional(Schema.Array(ThreadId)),
+    modeRefusal: Schema.optional(
+      Schema.Struct({
+        threadId: ThreadId,
+        mode: Schema.Literals(["runtime", "interaction"]),
+        runtimeMode: RuntimeMode,
+        interactionMode: ProviderInteractionMode,
+      }),
+    ),
   }),
 ]);
 export type OrchestrationEffectRequestV2 = typeof OrchestrationEffectRequestV2.Type;
@@ -243,6 +265,11 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     messageId: MessageId,
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
+  /** True if any steer effect recorded for `messageId` carried `projectCommandsRestricted`. */
+  readonly hasRestrictedSteer: (
+    threadId: ThreadId,
+    messageId: MessageId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
   readonly cancelUnsettled: (input: {
     readonly threadId: ThreadId;
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
@@ -253,6 +280,8 @@ export interface EffectOutboxV2Shape {
   readonly clearCancellation: (effectId: string) => Effect.Effect<void>;
   /** Resolves once the effect is neither pending nor running, or right away when it does not exist. */
   readonly awaitSettled: (effectId: string) => Effect.Effect<void, EffectOutboxError>;
+  /** Resolves once the effect is no longer running (including after retry requeues it to pending). */
+  readonly awaitNotRunning: (effectId: string) => Effect.Effect<void, EffectOutboxError>;
   readonly reconcileAfterProcessLoss: Effect.Effect<
     { readonly requeued: number; readonly cancelled: number },
     EffectOutboxError
@@ -261,6 +290,11 @@ export interface EffectOutboxV2Shape {
     readonly workerId: string;
     readonly excludeRestartContinuations?: boolean;
     readonly maxRunningTitleGenerations?: number;
+  }) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
+  /** Claims a specific pending or failed effect by id so an inline caller can settle it without racing the worker. */
+  readonly claimById: (input: {
+    readonly effectId: string;
+    readonly workerId: string;
   }) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
   readonly nextClaimableAt: (input?: {
     readonly maxRunningTitleGenerations?: number;
@@ -274,11 +308,13 @@ export interface EffectOutboxV2Shape {
     readonly workerId: string;
     readonly error: string;
     readonly delayMs: number;
+    readonly request?: OrchestrationEffectRequestV2;
   }) => Effect.Effect<boolean, EffectOutboxError>;
   readonly fail: (input: {
     readonly effectId: string;
     readonly workerId: string;
     readonly error: string;
+    readonly request?: OrchestrationEffectRequestV2;
   }) => Effect.Effect<boolean, EffectOutboxError>;
   readonly pruneSettled: Effect.Effect<number, EffectOutboxError>;
 }
@@ -333,6 +369,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const available = yield* Queue.dropping<void>(64);
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
+    const notRunningSignals = new Map<string, Deferred.Deferred<void>>();
+    const signalNotRunning = (effectIds: ReadonlyArray<string>) =>
+      Effect.forEach(
+        effectIds,
+        (effectId) => {
+          const signal = notRunningSignals.get(effectId);
+          if (signal === undefined) return Effect.void;
+          notRunningSignals.delete(effectId);
+          return Deferred.succeed(signal, undefined);
+        },
+        { discard: true },
+      );
     const signalSettled = (effectIds: ReadonlyArray<string>) =>
       Effect.forEach(
         effectIds,
@@ -343,7 +391,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           return Deferred.succeed(signal, undefined);
         },
         { discard: true },
-      );
+      ).pipe(Effect.andThen(signalNotRunning(effectIds)));
     const notifyAvailable = (count = 1) =>
       Queue.offerAll(
         available,
@@ -523,6 +571,29 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               : new EffectOutboxError({ operation: "first-steer", cause }),
           ),
         ),
+      hasRestrictedSteer: (threadId, messageId) =>
+        sql<EffectRow>`
+          SELECT *
+          FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId}
+            AND effect_type = 'provider-turn.steer'
+            AND json_extract(payload_json, '$.messageId') = ${messageId}
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.flatMap((rows) => decodeRows("has-restricted-steer", rows)),
+          Effect.map((effects) =>
+            effects.some(
+              (effect) =>
+                effect.request.type === "provider-turn.steer" &&
+                effect.request.projectCommandsRestricted === true,
+            ),
+          ),
+          Effect.mapError((cause) =>
+            isEffectOutboxError(cause)
+              ? cause
+              : new EffectOutboxError({ operation: "has-restricted-steer", cause }),
+          ),
+        ),
       cancelUnsettled: Effect.fn("EffectOutbox.cancelUnsettled")(
         function* ({ threadId, effectTypes, reason }) {
           if (effectTypes.length === 0) return [];
@@ -570,6 +641,16 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           return yield* Deferred.await(signal);
         }
         yield* signalSettled([effectId]);
+      }),
+      awaitNotRunning: Effect.fn("EffectOutbox.awaitNotRunning")(function* (effectId) {
+        // Registered before the read, so a retry or settle right after it still resolves.
+        const signal = notRunningSignals.get(effectId) ?? Deferred.makeUnsafe<void>();
+        notRunningSignals.set(effectId, signal);
+        const effect = yield* service.get(effectId);
+        if (Option.exists(effect, ({ status }) => status === "running")) {
+          return yield* Deferred.await(signal);
+        }
+        yield* signalNotRunning([effectId]);
       }),
       reconcileAfterProcessLoss: Effect.gen(function* () {
         const now = DateTime.formatIso(yield* DateTime.now);
@@ -658,6 +739,35 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           isEffectOutboxError(cause) ? cause : new EffectOutboxError({ operation: "claim", cause }),
         ),
       ),
+      claimById: Effect.fn("EffectOutbox.claimById")(
+        function* ({ effectId, workerId }) {
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          const rows = yield* sql<EffectRow>`
+            UPDATE orchestration_v2_effect_outbox
+            SET
+              status = 'running',
+              attempt_count = attempt_count + 1,
+              lease_owner = ${workerId},
+              updated_at = ${nowIso}
+            WHERE effect_id = ${effectId}
+              AND status IN ('pending', 'failed')
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (row === undefined) return Option.none();
+          const effect = yield* rowToEffect(row);
+          cancellationSignals.set(effectId, Deferred.makeUnsafe<void>());
+          return Option.some(effect);
+        },
+        (effect, { effectId }) =>
+          effect.pipe(
+            Effect.mapError((cause) =>
+              isEffectOutboxError(cause)
+                ? cause
+                : new EffectOutboxError({ operation: "claim-by-id", effectId, cause }),
+            ),
+          ),
+      ),
       nextClaimableAt: Effect.fnUntraced(
         function* ({
           maxRunningTitleGenerations,
@@ -715,27 +825,44 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       retry: Effect.fn("EffectOutbox.retry")(
-        function* ({ effectId, workerId, error, delayMs }) {
+        function* ({ effectId, workerId, error, delayMs, request }) {
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
           const availableAt = DateTime.formatIso(
             DateTime.add(now, { milliseconds: Math.max(0, delayMs) }),
           );
-          const rows = yield* sql<{ readonly effect_id: string }>`
-            UPDATE orchestration_v2_effect_outbox
-            SET
-              status = 'pending',
-              available_at = ${availableAt},
-              lease_owner = NULL,
-              updated_at = ${nowIso},
-              last_error = ${error}
-            WHERE effect_id = ${effectId}
-              AND status = 'running'
-              AND lease_owner = ${workerId}
-            RETURNING effect_id
-          `;
+          const rows =
+            request === undefined
+              ? yield* sql<{ readonly effect_id: string }>`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET
+                    status = 'pending',
+                    available_at = ${availableAt},
+                    lease_owner = NULL,
+                    updated_at = ${nowIso},
+                    last_error = ${error}
+                  WHERE effect_id = ${effectId}
+                    AND status = 'running'
+                    AND lease_owner = ${workerId}
+                  RETURNING effect_id
+                `
+              : yield* sql<{ readonly effect_id: string }>`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET
+                    status = 'pending',
+                    available_at = ${availableAt},
+                    lease_owner = NULL,
+                    updated_at = ${nowIso},
+                    last_error = ${error},
+                    payload_json = ${encodeRequest(request)}
+                  WHERE effect_id = ${effectId}
+                    AND status = 'running'
+                    AND lease_owner = ${workerId}
+                  RETURNING effect_id
+                `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
+            yield* signalNotRunning([effectId]);
             yield* notifyAvailable();
           }
           return rows.length === 1;
@@ -748,21 +875,37 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       fail: Effect.fn("EffectOutbox.fail")(
-        function* ({ effectId, workerId, error }) {
+        function* ({ effectId, workerId, error, request }) {
           const now = DateTime.formatIso(yield* DateTime.now);
-          const rows = yield* sql<{ readonly effect_id: string }>`
-            UPDATE orchestration_v2_effect_outbox
-            SET
-              status = 'failed',
-              lease_owner = NULL,
-              completed_at = ${now},
-              updated_at = ${now},
-              last_error = ${error}
-            WHERE effect_id = ${effectId}
-              AND status = 'running'
-              AND lease_owner = ${workerId}
-            RETURNING effect_id
-          `;
+          const rows =
+            request === undefined
+              ? yield* sql<{ readonly effect_id: string }>`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET
+                    status = 'failed',
+                    lease_owner = NULL,
+                    completed_at = ${now},
+                    updated_at = ${now},
+                    last_error = ${error}
+                  WHERE effect_id = ${effectId}
+                    AND status = 'running'
+                    AND lease_owner = ${workerId}
+                  RETURNING effect_id
+                `
+              : yield* sql<{ readonly effect_id: string }>`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET
+                    status = 'failed',
+                    lease_owner = NULL,
+                    completed_at = ${now},
+                    updated_at = ${now},
+                    last_error = ${error},
+                    payload_json = ${encodeRequest(request)}
+                  WHERE effect_id = ${effectId}
+                    AND status = 'running'
+                    AND lease_owner = ${workerId}
+                  RETURNING effect_id
+                `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
             yield* signalSettled([effectId]);

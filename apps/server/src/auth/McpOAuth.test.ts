@@ -59,17 +59,23 @@ const notLinked: EnvironmentCloudLinkStateResult = {
 const makeLayerRoutes = (
   capture: (auth: EnvironmentAuth.EnvironmentAuth["Service"]) => void,
   linkState: EnvironmentCloudLinkStateResult,
-) =>
-  Layer.mergeAll(
+  captureSettings?: (settings: ServerSettings.ServerSettingsService["Service"]) => void,
+) => {
+  const settingsLayer = ServerSettings.layerTest({ linkedEnvironmentsEnabled: true });
+  return Layer.mergeAll(
     Layer.effectDiscard(
       EnvironmentAuth.EnvironmentAuth.pipe(Effect.tap((auth) => Effect.sync(() => capture(auth)))),
+    ),
+    Layer.effectDiscard(
+      ServerSettings.ServerSettingsService.pipe(
+        Effect.tap((settings) => Effect.sync(() => captureSettings?.(settings))),
+      ),
     ),
     HttpApiBuilder.layer(AuthTestApi).pipe(
       Layer.provide(AuthHttp.layer),
       Layer.provide(
         McpOAuthHttp.layer.pipe(
           Layer.provide(McpOAuth.layer),
-          Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
           Layer.provide(
             Layer.mock(CloudLink.CloudLink)({ linkState: () => Effect.succeed(linkState) }),
           ),
@@ -79,6 +85,7 @@ const makeLayerRoutes = (
       Layer.provide(ServerHttp.layerApiBodyLimit),
     ),
   ).pipe(
+    Layer.provide(settingsLayer),
     Layer.provideMerge(layerEnvironmentAuth),
     Layer.provide(layerConfig),
     Layer.provideMerge(
@@ -89,6 +96,7 @@ const makeLayerRoutes = (
     ),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
+};
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const ORIGIN = "https://box.example.ts.net";
@@ -110,23 +118,34 @@ const form = (body: Record<string, string>) => ({
 type Handler = (request: Request) => Effect.Effect<Response>;
 
 const withRoutes = <A, E>(
-  use: (handler: Handler, auth: EnvironmentAuth.EnvironmentAuth["Service"]) => Effect.Effect<A, E>,
+  use: (
+    handler: Handler,
+    auth: EnvironmentAuth.EnvironmentAuth["Service"],
+    settings: ServerSettings.ServerSettingsService["Service"],
+  ) => Effect.Effect<A, E>,
   linkState = notLinked,
 ) =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
     const context = Context.make(SecureRandom.SecureRandom, random);
     let routerAuth: EnvironmentAuth.EnvironmentAuth["Service"] | undefined;
-    const layerRoutes = makeLayerRoutes((auth) => {
-      routerAuth = auth;
-    }, linkState);
+    let routerSettings: ServerSettings.ServerSettingsService["Service"] | undefined;
+    const layerRoutes = makeLayerRoutes(
+      (auth) => {
+        routerAuth = auth;
+      },
+      linkState,
+      (settings) => {
+        routerSettings = settings;
+      },
+    );
     return yield* Effect.acquireUseRelease(
       Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
       (web) =>
         Effect.gen(function* () {
           const handler: Handler = (request) => Effect.promise(() => web.handler(request, context));
           yield* handler(at("/.well-known/oauth-authorization-server"));
-          return yield* use(handler, routerAuth!);
+          return yield* use(handler, routerAuth!, routerSettings!);
         }),
       (web) => Effect.promise(() => web.dispose()),
     );
@@ -970,3 +989,120 @@ it("matches loopback redirects on everything but the port, and https redirects e
   expect(matches("https://bot.example/cb", "https://bot.example/cb?x=1")).toBe(false);
   expect(matches("https://bot.example/cb", "https://evil.example/cb")).toBe(false);
 });
+
+it.live(
+  "rejects resource URIs with query or userinfo and gates peer-link OAuth steps on linkedEnvironmentsEnabled",
+  () =>
+    withRoutes((handler, auth, settings) =>
+      Effect.gen(function* () {
+        const registerClient = (softwareId?: string) =>
+          handler(
+            postJson("/oauth/mcp/register", {
+              client_name: softwareId ? "Peer Box" : "Regular App",
+              redirect_uris: [REDIRECT],
+              ...(softwareId ? { software_id: softwareId } : {}),
+            }),
+          ).pipe(Effect.flatMap(json<{ client_id: string }>));
+
+        const regular = yield* registerClient();
+        const peer = yield* registerClient(MCP_PEER_LINK_SOFTWARE_ID);
+
+        // RFC 8707 resource URIs with empty query, query params, or userinfo are rejected.
+        for (const badResource of [
+          `${ORIGIN}/mcp?`,
+          `${ORIGIN}/mcp?extra=1`,
+          "https://user:pass@box.example.ts.net/mcp",
+          "https://@box.example.ts.net/mcp",
+          "https://:@box.example.ts.net/mcp",
+          "https:@box.example.ts.net/mcp",
+          "https:/@box.example.ts.net/mcp",
+          "https:\\\\@box.example.ts.net/mcp",
+        ]) {
+          const res = yield* handler(
+            postJson("/oauth/mcp/approval", {
+              client_id: regular.client_id,
+              redirect_uri: REDIRECT,
+              response_type: "code",
+              code_challenge: challenge,
+              code_challenge_method: "S256",
+              resource: badResource,
+            }),
+          );
+          expect(res.status, badResource).toBe(200);
+          expect(yield* json<{ redirectTo?: string }>(res)).toMatchObject({
+            redirectTo: expect.stringContaining("error=invalid_target"),
+          });
+        }
+
+        // Issue a peer-link authorization code while linked environments are enabled.
+        const peerParams = {
+          client_id: peer.client_id,
+          redirect_uri: REDIRECT,
+          response_type: "code",
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          resource: `${ORIGIN}/mcp`,
+        };
+        const firstPairing = yield* auth.issuePairingCredential();
+        const approvedWhileOn = yield* decide(handler, peerParams, {
+          _tag: "pairing-code",
+          access: "auto",
+          code: firstPairing.credential,
+        });
+        const mintedCode = new URL(approvedWhileOn.redirectTo!).searchParams.get("code")!;
+        expect(mintedCode).toEqual(expect.any(String));
+
+        // Disable linked environments: peer-link approval, decision, and token exchange all fail,
+        // while approval does not spend the pairing code and ordinary MCP OAuth still works.
+        yield* settings.updateSettings({ linkedEnvironmentsEnabled: false });
+        const approvalOff = yield* handler(postJson("/oauth/mcp/approval", peerParams));
+        expect(approvalOff.status).toBe(400);
+
+        const secondPairing = yield* auth.issuePairingCredential();
+        const decisionOff = yield* decide(handler, peerParams, {
+          _tag: "pairing-code",
+          access: "auto",
+          code: secondPairing.credential,
+        });
+        expect(decisionOff.status).toBe(400);
+
+        const exchangeOff = yield* handler(
+          at(
+            "/oauth/mcp/token",
+            form({
+              grant_type: "authorization_code",
+              code: mintedCode,
+              client_id: peer.client_id,
+              redirect_uri: REDIRECT,
+              code_verifier: verifier,
+              resource: `${ORIGIN}/mcp`,
+            }),
+          ),
+        );
+        expect(exchangeOff.status).toBe(400);
+        expect(yield* json<{ error: string }>(exchangeOff)).toMatchObject({
+          error: "invalid_grant",
+        });
+
+        // Ordinary MCP OAuth still succeeds while linked environments are off.
+        const regularPairing = yield* auth.issuePairingCredential();
+        const regularApproved = yield* decide(
+          handler,
+          { ...peerParams, client_id: regular.client_id },
+          { _tag: "pairing-code", access: "auto", code: regularPairing.credential },
+        );
+        expect(new URL(regularApproved.redirectTo!).searchParams.get("code")).toEqual(
+          expect.any(String),
+        );
+
+        // Re-enabling linked environments proves secondPairing was not consumed while off.
+        yield* settings.updateSettings({ linkedEnvironmentsEnabled: true });
+        const retried = yield* decide(handler, peerParams, {
+          _tag: "pairing-code",
+          access: "auto",
+          code: secondPairing.credential,
+        });
+        expect(new URL(retried.redirectTo!).searchParams.get("code")).toEqual(expect.any(String));
+      }),
+    ),
+);

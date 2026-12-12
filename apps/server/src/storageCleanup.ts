@@ -62,9 +62,21 @@ import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirect
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
-import { isLinkedWorktree, removeLinkedWorktree } from "./vcs/worktreeRemoval.ts";
+import {
+  findNearestLocalGitMetadata,
+  isLinkedWorktree,
+  removeLinkedWorktree,
+} from "./vcs/worktreeRemoval.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
-import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
+import {
+  allPathSpellings,
+  allPathSpellingsWithLinks,
+  canonicalizeExistingAncestor,
+  expandSymlinkHops,
+  resolveSafeLocalPath,
+  withWorkspaceLease,
+  withWorktreeRemoveReservation,
+} from "./workspace/workspaceLease.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath } from "@t3tools/shared/path";
@@ -548,12 +560,10 @@ const make = Effect.gen(function* () {
           pathKey(projectPath) === pathKey(worktreePath) || inside(worktreePath, projectPath),
       );
     for (const project of projects) {
+      if (isNetworkPath(project.workspaceRoot)) continue;
       const projectPath = path.resolve(project.workspaceRoot);
-      if (contains(projectPath)) return true;
-      const realPath = yield* fs
-        .realPath(projectPath)
-        .pipe(Effect.orElseSucceed(() => projectPath));
-      if (contains(realPath)) return true;
+      const { spellings, traversedLinks } = yield* allPathSpellingsWithLinks(fs, path, projectPath);
+      if ([...spellings, ...traversedLinks].some(contains)) return true;
     }
     return false;
   });
@@ -572,11 +582,15 @@ const make = Effect.gen(function* () {
     `.pipe(NodeSqliteClient.readOnly);
     const referenced = new Set<string>();
     for (const row of rows) {
-      const resolved = path.resolve(row.worktreePath);
-      referenced.add(pathKey(resolved));
-      referenced.add(
-        pathKey(yield* fs.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved))),
+      if (isNetworkPath(row.worktreePath)) continue;
+      const { spellings, traversedLinks } = yield* allPathSpellingsWithLinks(
+        fs,
+        path,
+        row.worktreePath,
       );
+      for (const spelling of [...spellings, ...traversedLinks]) {
+        referenced.add(pathKey(spelling));
+      }
     }
     const referencedAncestors = new Set<string>();
     for (let ancestor of referenced) {
@@ -585,18 +599,22 @@ const make = Effect.gen(function* () {
         referencedAncestors.add(ancestor);
       }
     }
-    const projectRoots = (yield* Effect.forEach(
-      yield* Effect.filter(projects, (project) =>
-        fs.exists(path.resolve(project.workspaceRoot)).pipe(Effect.orElseSucceed(() => true)),
-      ),
-      (project) => {
-        const resolved = path.resolve(project.workspaceRoot);
-        return fs.realPath(resolved).pipe(
-          Effect.orElseSucceed(() => resolved),
-          Effect.map((realPath) => [resolved, realPath]),
-        );
-      },
-    )).flat();
+    const projectRoots: Array<string> = [];
+    for (const project of projects) {
+      if (isNetworkPath(project.workspaceRoot)) continue;
+      const resolved = path.resolve(project.workspaceRoot);
+      const expanded = yield* expandSymlinkHops(fs, path, resolved);
+      if (expanded.hitNetworkPath || expanded.hitLoopOrLimit || isNetworkPath(expanded.resolved)) {
+        continue;
+      }
+      const exists = yield* fs.exists(expanded.resolved).pipe(Effect.orElseSucceed(() => true));
+      if (!exists) continue;
+      const realPath = yield* fs
+        .realPath(expanded.resolved)
+        .pipe(Effect.orElseSucceed(() => expanded.resolved));
+      if (isNetworkPath(realPath)) continue;
+      projectRoots.push(resolved, realPath);
+    }
     const inProject = (target: string, managedRoot: string) =>
       projectRoots.some(
         (root) =>
@@ -611,8 +629,8 @@ const make = Effect.gen(function* () {
         const target = path.join(parent, name);
         if (!inside(parent, target) || skipped(target)) continue;
         const directory = yield* Effect.gen(function* () {
-          if (pathKey(yield* fs.realPath(target)) !== pathKey(target)) return false;
-          return (yield* fs.stat(target)).type === "Directory";
+          if ((yield* fs.lstat(target)).type !== "Directory") return false;
+          return pathKey(yield* fs.realPath(target)) === pathKey(target);
         }).pipe(Effect.orElseSucceed(() => false));
         if (directory) result.push(target);
       }
@@ -633,7 +651,11 @@ const make = Effect.gen(function* () {
         const modified = Option.getOrNull((yield* fs.stat(worktreePath)).mtime);
         if (modified !== null && modified.getTime() > now - ORPHAN_WORKTREE_GRACE_MS) return;
         const gitPath = path.join(worktreePath, ".git");
-        const linked = (yield* fs.exists(gitPath)) && (yield* isLinkedWorktree(worktreePath));
+        const hasGitEntry = yield* fs.lstat(gitPath).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+        const linked = hasGitEntry && (yield* isLinkedWorktree(worktreePath));
         reported.set(key, {
           path: worktreePath,
           reason: linked
@@ -649,7 +671,11 @@ const make = Effect.gen(function* () {
     // the projects' Git for them rather than walking folders that may hold large non-git trees.
     let registered: ReadonlyArray<string> | undefined;
     const nestedWorktrees = Effect.fnUntraced(function* (folder: string, managedRoot: string) {
-      if (yield* fs.exists(path.join(folder, ".git"))) return [];
+      const hasGitEntry = yield* fs.lstat(path.join(folder, ".git")).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (hasGitEntry) return [];
       registered ??= (yield* Effect.forEach(new Set(projectRoots), (root) =>
         git.listWorktreePaths(root).pipe(Effect.orElseSucceed((): string[] => [])),
       )).flat();
@@ -660,6 +686,8 @@ const make = Effect.gen(function* () {
         ),
         (worktree) =>
           Effect.gen(function* () {
+            if (isNetworkPath(worktree)) return false;
+            if ((yield* fs.lstat(worktree)).type !== "Directory") return false;
             if (pathKey(yield* fs.realPath(worktree)) !== pathKey(worktree)) return false;
             return yield* isLinkedWorktree(worktree);
           }).pipe(Effect.orElseSucceed(() => false)),
@@ -671,7 +699,11 @@ const make = Effect.gen(function* () {
         yield* Effect.gen(function* () {
           if (referenced.has(pathKey(projectDirectory))) return;
           const gitPath = path.join(projectDirectory, ".git");
-          if (yield* fs.exists(gitPath)) {
+          const hasGitEntry = yield* fs.lstat(gitPath).pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+          if (hasGitEntry) {
             if (yield* isLinkedWorktree(projectDirectory)) yield* report(projectDirectory);
             return;
           }
@@ -1275,9 +1307,7 @@ const make = Effect.gen(function* () {
         return "worktree is a symbolic link";
       if (!roots.some((root) => inside(root, realPath)))
         return "outside the managed worktree folder";
-      const linked = yield* isLinkedWorktree(worktreePath).pipe(
-        Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
-      );
+      const linked = yield* isLinkedWorktree(worktreePath);
       if (!linked) return "not a linked worktree";
       return null;
     });
@@ -1337,10 +1367,11 @@ const make = Effect.gen(function* () {
     // Keys are only compared, never opened, so they take pathKey's Windows case folding.
     const canonicalPaths = new Map<string, string>();
     const canonical = Effect.fnUntraced(function* (target: string) {
+      if (isNetworkPath(target)) return pathKey(target);
       const resolved = path.resolve(target);
       const cached = canonicalPaths.get(resolved);
       if (cached !== undefined) return cached;
-      const realPath = yield* fs.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
+      const realPath = yield* canonicalizeExistingAncestor(fs, path, resolved);
       const key = pathKey(realPath);
       canonicalPaths.set(resolved, key);
       return key;
@@ -1350,7 +1381,9 @@ const make = Effect.gen(function* () {
       worktreePaths: ReadonlyArray<string>,
       target: string,
     ) {
-      const targets = [path.resolve(target), yield* canonical(target)];
+      if (isNetworkPath(target)) return false;
+      const { spellings, traversedLinks } = yield* allPathSpellingsWithLinks(fs, path, target);
+      const targets = [...spellings, ...traversedLinks];
       return worktreePaths.some((worktree) =>
         targets.some((cwd) => pathKey(cwd) === pathKey(worktree) || inside(worktree, cwd)),
       );
@@ -1373,6 +1406,33 @@ const make = Effect.gen(function* () {
     const liveKeys = yield* Effect.forEach(liveThreads, (thread) =>
       canonical(thread.worktreePath!),
     );
+    const liveIndicesByAncestor = new Map<string, Set<number>>();
+    const indexLiveAncestors = (index: number, spelling: string) => {
+      if (isNetworkPath(spelling)) return;
+      let current = pathKey(spelling);
+      while (true) {
+        let set = liveIndicesByAncestor.get(current);
+        if (set === undefined) {
+          set = new Set<number>();
+          liveIndicesByAncestor.set(current, set);
+        }
+        set.add(index);
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
+    };
+    for (let index = 0; index < liveThreads.length; index++) {
+      const { spellings, traversedLinks } = yield* allPathSpellingsWithLinks(
+        fs,
+        path,
+        liveThreads[index]!.worktreePath!,
+      );
+      for (const spelling of [...spellings, ...traversedLinks]) {
+        indexLiveAncestors(index, spelling);
+      }
+      indexLiveAncestors(index, liveKeys[index]!);
+    }
     const groups = Map.groupBy(liveThreads, (_thread, index) => liveKeys[index]!);
     const deletedKeys = yield* Effect.forEach(deletedThreads, (thread) =>
       canonical(thread.worktreePath!),
@@ -1398,6 +1458,7 @@ const make = Effect.gen(function* () {
     for (const thread of candidates) {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       if (!worktreeCleanupEnabled(settings)) continue;
+      if (isNetworkPath(thread.worktreePath!)) continue;
       const worktreePath = path.resolve(thread.worktreePath!);
       const worktreeKey = yield* canonical(worktreePath);
       const worktreePaths = [worktreePath, worktreeKey];
@@ -1441,9 +1502,17 @@ const make = Effect.gen(function* () {
         const taskFolder = yield* taskFolders.find(worktreePath);
         // Terminals, sessions and project folders anywhere in a task folder protect all of it.
         const guardedPath = taskFolder?.root ?? worktreePath;
-        const guardedPaths =
-          taskFolder === null ? worktreePaths : [guardedPath, yield* canonical(guardedPath)];
-        const exists = yield* fs.exists(guardedPath).pipe(
+        if (isNetworkPath(guardedPath)) return;
+        const expandedGuarded = yield* expandSymlinkHops(fs, path, guardedPath);
+        if (
+          expandedGuarded.hitNetworkPath ||
+          expandedGuarded.hitLoopOrLimit ||
+          isNetworkPath(expandedGuarded.resolved)
+        ) {
+          return;
+        }
+        const guardedPaths = yield* allPathSpellings(fs, path, guardedPath);
+        const exists = yield* fs.exists(expandedGuarded.resolved).pipe(
           // A stored path under a regular file cannot exist, but access() fails with ENOTDIR.
           Effect.catchIf(
             (error) =>
@@ -1455,6 +1524,17 @@ const make = Effect.gen(function* () {
         );
         if (!exists) return;
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
+        // Threads bound to another checkout or a subdirectory inside the removed folder share it.
+        const elsewhereMatches = new Set<number>();
+        for (const guarded of guardedPaths) {
+          const indices = liveIndicesByAncestor.get(pathKey(guarded));
+          if (indices === undefined) continue;
+          for (const index of indices) {
+            if (liveKeys[index] !== worktreeKey) elsewhereMatches.add(index);
+          }
+        }
+        const elsewhere = elsewhereMatches.size;
+        if (elsewhere > 0) return keep(`shared by ${members.length + elsewhere} threads`);
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
@@ -1527,7 +1607,23 @@ const make = Effect.gen(function* () {
           const bindingKeys = yield* Effect.forEach(bindings, (binding) =>
             canonical(binding.worktreePath),
           );
+          const bindingSpellings = yield* Effect.forEach(bindings, (binding) =>
+            allPathSpellingsWithLinks(fs, path, binding.worktreePath).pipe(
+              Effect.map(({ spellings, traversedLinks }) => [...spellings, ...traversedLinks]),
+            ),
+          );
           const latest = bindings.filter((_binding, index) => bindingKeys[index] === worktreeKey);
+          const elsewhereInFolder = bindings.some((binding, index) => {
+            if (bindingKeys[index] === worktreeKey || isNetworkPath(binding.worktreePath)) {
+              return false;
+            }
+            const targets = bindingSpellings[index]!;
+            return guardedPaths.some((guarded) =>
+              targets.some((cwd) => pathKey(cwd) === pathKey(guarded) || inside(guarded, cwd)),
+            );
+          });
+          if (elsewhereInFolder)
+            return waitForStop("thread activity or shared worktree changed since check");
           if (yield* hasTerminal(guardedPaths)) return waitForStop("open terminal");
           if (deleted) {
             if (
@@ -1630,30 +1726,35 @@ const make = Effect.gen(function* () {
           if (blocked !== null) return keep(blocked);
           const inspection = yield* measureWorktreeBounded(worktreePath, "plain-folder");
           if (inspection.reason !== null) return keep(inspection.reason);
-          return yield* withWorkspaceLease(
-            worktreePath,
-            Effect.gen(function* () {
-              // Walked again under the lease: a repository deleted with the folder is gone for good.
-              const finalInspection = yield* measureWorktreeBounded(worktreePath, "plain-folder");
-              if (finalInspection.reason !== null) return keep(finalInspection.reason);
-              // The walk takes time, so the cheap checks run last, right before removal.
-              const blockedWhileMeasuring =
-                (yield* scratchKeepReason(worktreePath, threadIds, settings)) ??
-                (yield* blockedSinceCheck());
-              if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
-              if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-              yield* fs.remove(worktreePath, { recursive: true });
-              entries.push({
-                ...entry,
-                outcome: "removed",
-                reason: sentence(removalReason),
-                bytes: inspection.bytes,
-              });
-              // The stored path stays so the next turn recreates the folder, empty.
-              yield* Effect.logInfo("storage cleanup removed scratch folder", {
-                threadId: thread.id,
-              });
-            }),
+          return yield* withWorktreeRemoveReservation(
+            fs,
+            path,
+            guardedPath,
+            withWorkspaceLease(
+              worktreePath,
+              Effect.gen(function* () {
+                // Walked again under the lease: a repository deleted with the folder is gone for good.
+                const finalInspection = yield* measureWorktreeBounded(worktreePath, "plain-folder");
+                if (finalInspection.reason !== null) return keep(finalInspection.reason);
+                // The walk takes time, so the cheap checks run last, right before removal.
+                const blockedWhileMeasuring =
+                  (yield* scratchKeepReason(worktreePath, threadIds, settings)) ??
+                  (yield* blockedSinceCheck());
+                if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
+                if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+                yield* fs.remove(worktreePath, { recursive: true });
+                entries.push({
+                  ...entry,
+                  outcome: "removed",
+                  reason: sentence(removalReason),
+                  bytes: inspection.bytes,
+                });
+                // The stored path stays so the next turn recreates the folder, empty.
+                yield* Effect.logInfo("storage cleanup removed scratch folder", {
+                  threadId: thread.id,
+                });
+              }),
+            ),
           );
         }
         if (taskFolder !== null) {
@@ -1662,66 +1763,71 @@ const make = Effect.gen(function* () {
           if (!eligible) return keep(notDueReason);
           const blockedTaskFolder = yield* blockedSinceCheck();
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
-          return yield* withWorkspaceLease(
-            worktreePath,
-            Effect.gen(function* () {
-              const blockedSinceLease = yield* blockedSinceCheck();
-              if (blockedSinceLease !== null) return keep(blockedSinceLease);
-              if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-              const checkoutBytes = new Map<string, number | null>();
-              const adminDirs = new Map<string, string>();
-              // Each checkout passes the checks a single worktree does, or it stays.
-              const result = yield* taskFolders.remove({
-                root: taskFolder.root,
-                force: false,
-                forget: deleted,
-                projectCommands: TaskFolders.projectCommandsForLink(thread.linkOrigin),
-                inspect: (checkout) =>
-                  worktreeAdminDir(checkout.worktreePath).pipe(
-                    Effect.map((adminDir) => adminDirs.set(checkout.worktreePath, adminDir)),
-                    Effect.ignore,
-                    Effect.andThen(
-                      inspectCheckout(
-                        checkout.worktreePath,
-                        thread.branch,
-                        settings,
-                        settingsChangedSinceCheck,
+          return yield* withWorktreeRemoveReservation(
+            fs,
+            path,
+            guardedPath,
+            withWorkspaceLease(
+              worktreePath,
+              Effect.gen(function* () {
+                const blockedSinceLease = yield* blockedSinceCheck();
+                if (blockedSinceLease !== null) return keep(blockedSinceLease);
+                if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+                const checkoutBytes = new Map<string, number | null>();
+                const adminDirs = new Map<string, string>();
+                // Each checkout passes the checks a single worktree does, or it stays.
+                const result = yield* taskFolders.remove({
+                  root: taskFolder.root,
+                  force: false,
+                  forget: deleted,
+                  projectCommands: TaskFolders.projectCommandsForLink(thread.linkOrigin),
+                  inspect: (checkout) =>
+                    worktreeAdminDir(checkout.worktreePath).pipe(
+                      Effect.map((adminDir) => adminDirs.set(checkout.worktreePath, adminDir)),
+                      Effect.ignore,
+                      Effect.andThen(
+                        inspectCheckout(
+                          checkout.worktreePath,
+                          thread.branch,
+                          settings,
+                          settingsChangedSinceCheck,
+                        ),
                       ),
+                      Effect.tap(({ bytes }) =>
+                        Effect.sync(() => checkoutBytes.set(checkout.worktreePath, bytes)),
+                      ),
+                      Effect.provideService(FileSystem.FileSystem, fs),
+                      Effect.provideService(Path.Path, path),
                     ),
-                    Effect.tap(({ bytes }) =>
-                      Effect.sync(() => checkoutBytes.set(checkout.worktreePath, bytes)),
-                    ),
-                    Effect.provideService(FileSystem.FileSystem, fs),
-                    Effect.provideService(Path.Path, path),
-                  ),
-              });
-              for (const removedPath of result.removed)
-                entries.push({
-                  ...entry,
-                  path: removedPath,
-                  outcome: "removed",
-                  reason: sentence(removalReason),
-                  bytes: checkoutBytes.get(removedPath) ?? null,
                 });
-              for (const keptCheckout of result.kept) {
-                entries.push({
-                  ...entry,
-                  path: keptCheckout.path,
-                  reason: sentence(keptCheckout.reason),
+                for (const removedPath of result.removed)
+                  entries.push({
+                    ...entry,
+                    path: removedPath,
+                    outcome: "removed",
+                    reason: sentence(removalReason),
+                    bytes: checkoutBytes.get(removedPath) ?? null,
+                  });
+                for (const keptCheckout of result.kept) {
+                  entries.push({
+                    ...entry,
+                    path: keptCheckout.path,
+                    reason: sentence(keptCheckout.reason),
+                  });
+                  const adminDir = adminDirs.get(keptCheckout.path);
+                  if (adminDir !== undefined)
+                    yield* noteLeftover(adminDir, { ...entry, path: keptCheckout.path });
+                }
+                if (result.kept.length > 0 && deleted && settings.worktreeOnDelete)
+                  kept.push(worktreePath);
+                yield* gitManager.invalidateStatus(project.workspaceRoot);
+                yield* Effect.logInfo("storage cleanup removed task folder", {
+                  threadId: thread.id,
+                  removed: result.removed.length,
+                  kept: result.kept.length,
                 });
-                const adminDir = adminDirs.get(keptCheckout.path);
-                if (adminDir !== undefined)
-                  yield* noteLeftover(adminDir, { ...entry, path: keptCheckout.path });
-              }
-              if (result.kept.length > 0 && deleted && settings.worktreeOnDelete)
-                kept.push(worktreePath);
-              yield* gitManager.invalidateStatus(project.workspaceRoot);
-              yield* Effect.logInfo("storage cleanup removed task folder", {
-                threadId: thread.id,
-                removed: result.removed.length,
-                kept: result.kept.length,
-              });
-            }),
+              }),
+            ),
           );
         }
         const pathReason = yield* worktreePathReason(worktreePath);
@@ -1893,48 +1999,58 @@ const make = Effect.gen(function* () {
         const inspection = yield* measureWorktree(worktreePath, true);
         if (inspection.reason !== null) return keep(inspection.reason);
         const bytes = inspection.bytes;
-        yield* withWorkspaceLease(
-          worktreePath,
-          Effect.gen(function* () {
-            const pathReason = yield* worktreePathReason(worktreePath);
-            if (pathReason !== null) return keep(pathReason);
-            const blockedWhileMeasuring = yield* blockedSinceCheck();
-            if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
-            if (yield* branchChanged(worktreePath, thread.branch))
-              return keep("repository or branch changed since check");
-            if (
-              (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
-              head.commitSha
-            )
-              return keep("commit changed since check");
-            const finalChanges = yield* localChangesReason(worktreePath, settings);
-            if (finalChanges !== null) return keep(finalChanges);
-            if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-            const submodules = yield* submoduleRemoval(worktreePath, settings);
-            if (submodules.reason !== null) return keep(submodules.reason);
-            if (submodules.force) {
-              const changes = yield* localChangesReason(worktreePath, settings);
-              if (changes !== null) return keep(changes);
-            }
-            const repository = yield* worktreeRepository(worktreePath);
-            // Forced removal already discards local files; do not widen its final-check window.
-            if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
-              yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
-            const adminDir = yield* worktreeAdminDir(worktreePath);
-            yield* removeLinkedWorktree({
-              operation: "StorageCleanup.cleanupGit",
-              cwd: repository,
-              worktreePath,
-              // Git requires force for submodules; recursive checks above cannot make removal atomic.
-              force: submodules.force,
-              execute: git.execute,
-              run: (args) => cleanupGit(repository, [...args], "git worktree remove"),
-            }).pipe(Effect.tapError(() => noteLeftover(adminDir, entry)));
-            entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
-            yield* gitManager.invalidateStatus(project.workspaceRoot);
-            // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.
-            yield* Effect.logInfo("storage cleanup removed worktree", { threadId: thread.id });
-          }),
+        yield* withWorktreeRemoveReservation(
+          fs,
+          path,
+          guardedPath,
+          withWorkspaceLease(
+            worktreePath,
+            Effect.gen(function* () {
+              const pathReason = yield* worktreePathReason(worktreePath);
+              if (pathReason !== null) return keep(pathReason);
+              const blockedWhileMeasuring = yield* blockedSinceCheck();
+              if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
+              if (yield* branchChanged(worktreePath, thread.branch))
+                return keep("repository or branch changed since check");
+              if (
+                (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
+                head.commitSha
+              )
+                return keep("commit changed since check");
+              const finalChanges = yield* localChangesReason(worktreePath, settings);
+              if (finalChanges !== null) return keep(finalChanges);
+              if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+              const submodules = yield* submoduleRemoval(worktreePath, settings);
+              if (submodules.reason !== null) return keep(submodules.reason);
+              if (submodules.force) {
+                const changes = yield* localChangesReason(worktreePath, settings);
+                if (changes !== null) return keep(changes);
+              }
+              const repository = yield* worktreeRepository(worktreePath);
+              // Forced removal already discards local files; do not widen its final-check window.
+              if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
+                yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
+              const adminDir = yield* worktreeAdminDir(worktreePath);
+              yield* removeLinkedWorktree({
+                operation: "StorageCleanup.cleanupGit",
+                cwd: repository,
+                worktreePath,
+                // Git requires force for submodules; recursive checks above cannot make removal atomic.
+                force: submodules.force,
+                execute: git.execute,
+                run: (args) => cleanupGit(repository, [...args], "git worktree remove"),
+              }).pipe(Effect.tapError(() => noteLeftover(adminDir, entry)));
+              entries.push({
+                ...entry,
+                outcome: "removed",
+                reason: sentence(removalReason),
+                bytes,
+              });
+              yield* gitManager.invalidateStatus(project.workspaceRoot);
+              // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.
+              yield* Effect.logInfo("storage cleanup removed worktree", { threadId: thread.id });
+            }),
+          ),
         );
       }).pipe(
         Effect.catch((error) =>
@@ -2051,7 +2167,7 @@ const make = Effect.gen(function* () {
       }
       // A worktree may already be gone; its refs live in the shared repository.
       for (const cwd of [row.cwd, row.worktreePath, row.workspaceRoot]) {
-        if (cwd === null) continue;
+        if (cwd === null || isNetworkPath(cwd)) continue;
         const key = path.resolve(cwd);
         const owned = targets.get(key) ?? new Set<string>();
         for (const prefix of prefixes) owned.add(prefix);
@@ -2061,16 +2177,37 @@ const make = Effect.gen(function* () {
     const repositories = new Map<string, { cwd: string; prefixes: Set<string> }>();
     for (const [cwd, prefixes] of targets) {
       yield* Effect.gen(function* () {
-        if (!(yield* fs.exists(cwd))) return;
+        if (isNetworkPath(cwd)) return;
+        const expandedCwd = yield* expandSymlinkHops(fs, path, cwd);
+        if (
+          expandedCwd.hitNetworkPath ||
+          expandedCwd.hitLoopOrLimit ||
+          isNetworkPath(expandedCwd.resolved)
+        ) {
+          return;
+        }
+        const cwdMeta = yield* findNearestLocalGitMetadata(expandedCwd.resolved).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        );
+        if (cwdMeta.kind === "unsafe_network") return;
+        if (!(yield* fs.exists(expandedCwd.resolved))) return;
         const result = yield* git.execute({
           operation: "StorageCleanup.checkpointRepository",
-          cwd,
+          cwd: expandedCwd.resolved,
           args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
           allowNonZeroExit: true,
         });
         if (result.exitCode !== 0) return;
-        const commonDir = yield* fs.realPath(result.stdout.trim());
-        const repository = repositories.get(commonDir) ?? { cwd, prefixes: new Set<string>() };
+        const rawCommonDir = result.stdout.replace(/\r?\n$/, "");
+        if (rawCommonDir.length === 0 || isNetworkPath(rawCommonDir)) return;
+        const commonDirOption = yield* resolveSafeLocalPath(fs, path, rawCommonDir);
+        if (Option.isNone(commonDirOption)) return;
+        const commonDir = commonDirOption.value;
+        const repository = repositories.get(commonDir) ?? {
+          cwd: expandedCwd.resolved,
+          prefixes: new Set<string>(),
+        };
         for (const prefix of prefixes) repository.prefixes.add(prefix);
         repositories.set(commonDir, repository);
       }).pipe(

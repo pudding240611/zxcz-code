@@ -7,6 +7,7 @@ import { vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
@@ -230,5 +231,134 @@ describe("SpawnWorker", () => {
         expect(survived).toBe(false);
       }
     }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+
+  it.live(
+    "retries withFreshLaunch when spawnPiped preempts the Windows launch slot during fs.access",
+    () =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        let preempted = false;
+        let evaluations = 0;
+        const interceptedFs = Layer.succeed(FileSystem.FileSystem, {
+          ...baseFs,
+          access: (path, options) =>
+            Effect.gen(function* () {
+              if (!preempted) {
+                preempted = true;
+                // Simulate an out-of-band `spawnPiped` entering while `NodeChildProcessSpawner` awaits `fs.access`.
+                const intruder = SpawnWorker.spawnPiped(
+                  process.execPath,
+                  ["-e", "process.exit(0)"],
+                  {},
+                );
+                // Wait only until the worker thread has finished spawning (do not block fs.access forever).
+                const spawned = new Promise<void>((resolve) => {
+                  intruder.once("spawn", () => resolve());
+                  intruder.once("error", () => resolve());
+                });
+                // Leave `activeWindowsLaunches > 0` across `fs.access` return so `guardedSpawn` sees stale!
+                yield* Effect.forkDetach(Effect.promise(() => spawned));
+              }
+              return yield* baseFs.access(path, options);
+            }),
+        });
+        const winLayer = SpawnWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              interceptedFs,
+              Layer.succeed(HostProcess.Platform, "win32"),
+            ),
+          ),
+        );
+        const output = yield* Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          return yield* SpawnWorker.withFreshLaunch(
+            "win32",
+            Effect.sync(() => ++evaluations),
+            (attempt) =>
+              spawner
+                .spawn(
+                  node("process.stdout.write(process.argv[1])", [String(attempt)], {
+                    cwd: process.cwd(),
+                  }),
+                )
+                .pipe(Effect.flatMap((child) => text(child.stdout))),
+          );
+        }).pipe(Effect.scoped, Effect.provide(winLayer));
+
+        expect(preempted).toBe(true);
+        expect(evaluations).toBe(2);
+        expect(output).toBe("2");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("does not let a stalled Linux launch block unrelated worker launches", () =>
+    Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem;
+      const stalledReached = yield* Deferred.make<void>();
+      const releaseStalled = yield* Deferred.make<void>();
+      const stalledDir = NodeOS.tmpdir();
+      const interceptedFs = Layer.succeed(FileSystem.FileSystem, {
+        ...baseFs,
+        access: (path, options) =>
+          path === stalledDir
+            ? Deferred.succeed(stalledReached, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseStalled)),
+                Effect.andThen(baseFs.access(path, options)),
+              )
+            : baseFs.access(path, options),
+      });
+      const linuxLayer = SpawnWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            interceptedFs,
+            Layer.succeed(HostProcess.Platform, "linux"),
+          ),
+        ),
+      );
+      const output = yield* Effect.gen(function* () {
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        // A stalled policy evaluation (such as reading Git hook config on a slow mount)
+        // must not block another `withFreshLaunch` call on Linux.
+        const stalledEvalReached = yield* Deferred.make<void>();
+        const releaseStalledEval = yield* Deferred.make<void>();
+        const stalledFreshFiber = yield* SpawnWorker.withFreshLaunch(
+          "linux",
+          Deferred.succeed(stalledEvalReached, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseStalledEval)),
+            Effect.as("slow-fresh"),
+          ),
+          (label) =>
+            spawner
+              .spawn(node("process.stdout.write(process.argv[1])", [label], { cwd: process.cwd() }))
+              .pipe(Effect.flatMap((child) => text(child.stdout))),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(stalledEvalReached);
+
+        const stalledFiber = yield* spawner
+          .spawn(node("process.stdout.write('slow')", [], { cwd: stalledDir }))
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(stalledReached);
+        const fastFresh = yield* SpawnWorker.withFreshLaunch(
+          "linux",
+          Effect.succeed("fast-fresh"),
+          (label) =>
+            spawner
+              .spawn(node("process.stdout.write(process.argv[1])", [label], { cwd: process.cwd() }))
+              .pipe(Effect.flatMap((child) => text(child.stdout))),
+        );
+        yield* Deferred.succeed(releaseStalled, undefined);
+        yield* Deferred.succeed(releaseStalledEval, undefined);
+        const slow = yield* Fiber.join(stalledFiber);
+        const slowOut = yield* text(slow.stdout);
+        const slowFresh = yield* Fiber.join(stalledFreshFiber);
+        return `${fastFresh}:${slowOut}:${slowFresh}`;
+      }).pipe(Effect.scoped, Effect.provide(linuxLayer));
+
+      expect(output).toBe("fast-fresh:slow:slow-fresh");
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

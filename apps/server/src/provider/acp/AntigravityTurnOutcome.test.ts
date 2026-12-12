@@ -94,6 +94,21 @@ const STATUS_QUOTA_ERROR = Buffer.concat([
   ),
 ]);
 // The model's reply quoting the agent's quota notice is an ordinary planner response.
+// Transport errors trimmed from Antigravity 1.5.27 when a network switch or drop breaks SSE.
+// Protobuf field tags (such as `0x32` = '2') can follow strings directly in the native step blob.
+const NETWORK_BANNER_EOF_ERROR = Buffer.from(
+  'There was a network issue connecting to the server, please try again.\u0012agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF',
+);
+const REQUEST_EOF_ERROR = Buffer.from(
+  'API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF2&419c72e6-5854-4d01-8691-a181bc37a8e0-1',
+);
+const STREAM_UNEXPECTED_EOF_ERROR = Buffer.from(
+  "API error (attempt 1): stream reading error: unexpected EOF2'778b0295-6b4e-4b03-b65f-932f3d10dc43-72",
+);
+const STREAM_IDLE_TIMEOUT_ERROR = Buffer.from(
+  "API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded2(5a73b415-4a99-488e-8134-6f9bbc556d6f-213",
+);
+const UNKNOWN_INTERNAL_ERROR = errorPayload("unexpected planner state transition");
 const QUOTED_NOTICE = Buffer.from(
   "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 1 hour.",
 );
@@ -334,6 +349,89 @@ describe("watchAntigravityPromptOutcome", () => {
           message: "You have reached your Antigravity quota for this period.",
           code: "QUOTA_EXHAUSTED",
           retryable: true,
+        }),
+      );
+      // Mid-turn Go transport drops (EOF, network switches, stream idle timeouts) are retryable
+      // transport errors and auto-resume once the turn has already reached the model.
+      for (const error of [
+        NETWORK_BANNER_EOF_ERROR,
+        REQUEST_EOF_ERROR,
+        STREAM_UNEXPECTED_EOF_ERROR,
+      ]) {
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [PLANNER_RESPONSE, reply],
+            [TOOL, reply],
+            [ERROR_MESSAGE, error],
+          ]),
+          {
+            ...reusable({
+              class: "transport_error",
+              message: "There was a network issue connecting to Antigravity. Retry this turn.",
+              code: "NETWORK_ERROR",
+              retryable: true,
+            }),
+            resumeWith: "continue",
+          },
+        );
+      }
+      // Preserves fork quotaEvidence on mid-turn transport drops when observeQuota is enabled.
+      assert.deepEqual(
+        (yield* turn(
+          [
+            [USER_INPUT, input],
+            [PLANNER_RESPONSE, reply],
+            [ERROR_MESSAGE, REQUEST_EOF_ERROR],
+          ],
+          undefined,
+          undefined,
+          true,
+        ))?.quotaEvidence,
+        { kind: "ambiguous", reachedModel: true },
+      );
+      // Before the model answered, the turn is not auto-resumed.
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, REQUEST_EOF_ERROR],
+        ]),
+        reusable({
+          class: "transport_error",
+          message: "There was a network issue connecting to Antigravity. Retry this turn.",
+          code: "NETWORK_ERROR",
+          retryable: true,
+        }),
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [PLANNER_RESPONSE, reply],
+          [ERROR_MESSAGE, STREAM_IDLE_TIMEOUT_ERROR],
+        ]),
+        {
+          ...reusable({
+            class: "transport_error",
+            message:
+              "Antigravity timed out waiting for a response from the server. Retry this turn.",
+            code: "STREAM_IDLE_TIMEOUT",
+            retryable: true,
+          }),
+          resumeWith: "continue",
+        },
+      );
+      // Unrecognized non-HTTP errors still fall back to a generic non-auto-resuming provider error.
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [PLANNER_RESPONSE, reply],
+          [ERROR_MESSAGE, UNKNOWN_INTERNAL_ERROR],
+        ]),
+        reusable({
+          class: "provider_error",
+          message: "Antigravity stopped this turn because of an error.",
+          code: null,
+          retryable: null,
         }),
       );
       for (const [payload, options, expected] of [

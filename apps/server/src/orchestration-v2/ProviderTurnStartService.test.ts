@@ -508,6 +508,7 @@ function makeLocalCommandHarness(input: {
   readonly fileSystem?: FileSystem.FileSystem;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly recreatedBeforeDispatch?: boolean;
+  readonly projectCommandsRestricted?: true;
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
@@ -581,6 +582,7 @@ function makeLocalCommandHarness(input: {
     completedAt: null,
     checkpointId: null,
     contextHandoffId: null,
+    ...(input.projectCommandsRestricted ? { projectCommandsRestricted: true as const } : {}),
   };
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
@@ -2273,6 +2275,43 @@ effectIt.effect("runs setup for a worktree a send recreated before dispatch", ()
 );
 
 effectIt.effect(
+  "disables repository hooks and skips setup when recovering a missing worktree for a restricted run",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-restricted-restore-",
+      });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const observedPolicies: Array<GitVcsDriver.RepositoryHooksPolicy> = [];
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        worktreesDir,
+        worktreePath,
+        fileSystem,
+        failReadsAfterRunning: true,
+        projectCommandsRestricted: true,
+        runSetup,
+      });
+      harness.createWorktree.mockImplementation(() =>
+        Effect.gen(function* () {
+          observedPolicies.push(yield* GitVcsDriver.RepositoryHooks);
+          yield* fileSystem
+            .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
+            .pipe(Effect.orDie);
+          return {} as never;
+        }),
+      );
+      yield* harness.start;
+      expect(observedPolicies).toEqual([{ _tag: "none" }]);
+      expect(runSetup).not.toHaveBeenCalled();
+      expect(harness.open).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+effectIt.effect(
   "preserves recreation interrupts and retries, then fails the final attempt before provider start",
   () =>
     Effect.gen(function* () {
@@ -3861,7 +3900,7 @@ effectIt.effect.each([
           checkContinuation: () => Effect.succeed(true),
           clearRun: () => Effect.void,
           hasRunGrant: () => Effect.succeed(hasGrant),
-          authorizeRun: () => Effect.succeed("project-only"),
+          authorizeRun: () => Effect.succeed({ recallMode: "project-only", profile: "personal" }),
           admitRecall: () => Effect.void,
         }),
         bank: Layer.mock(CrossProjectMemory.CrossProjectMemory)({ buildPromptDigest }),

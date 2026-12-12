@@ -721,7 +721,8 @@ async function backupDatabaseOnce(
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
     const strict = pending.capability === PROBATION_CAPABILITY;
-    const dbPath = strict ? await resolveSqlitePath(pending.dbPath) : pending.dbPath;
+    // SQLite keeps -wal and -shm beside the resolved file, not beside a symlink to it.
+    const dbPath = await resolveSqlitePath(pending.dbPath);
     const files: Array<string | null> = [];
     for (const suffix of DB_FILE_SUFFIXES) {
       signal.throwIfAborted();

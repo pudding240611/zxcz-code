@@ -1,4 +1,6 @@
 import { ProjectId, TaskFolder, TaskFolderError, TaskFolderRepository } from "@t3tools/contracts";
+import { isNetworkPath } from "@t3tools/shared/path";
+import { canonicalizeExistingAncestor } from "./workspaceLease.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -42,16 +44,9 @@ const make = Effect.gen(function* () {
   const failed = (cause: unknown) =>
     new TaskFolderError({ operation: "read", detail: "Could not read task folders.", cause });
 
-  // What Git and sandboxes resolve a path to: the nearest real ancestor plus what is missing.
+  // What Git and sandboxes resolve a path to without following network symlink/junction targets.
   const realLocation = (target: string): Effect.Effect<string> =>
-    fileSystem.realPath(target).pipe(
-      Effect.catch(() => {
-        const parent = path.dirname(target);
-        return parent === target
-          ? Effect.succeed(target)
-          : Effect.map(realLocation(parent), (real) => path.join(real, path.basename(target)));
-      }),
-    );
+    canonicalizeExistingAncestor(fileSystem, path, target);
 
   const ancestors = (target: string) => {
     const result = [target];
@@ -96,7 +91,7 @@ const make = Effect.gen(function* () {
   const findContaining: TaskFolderStore["Service"]["findContaining"] = Effect.fn(
     "TaskFolderStore.findContaining",
   )(function* (target) {
-    if (!path.isAbsolute(target)) return null;
+    if (isNetworkPath(target) || !path.isAbsolute(target)) return null;
     const named = path.resolve(target);
     const candidates = [
       ...new Set([...ancestors(named), ...ancestors(yield* realLocation(named))]),

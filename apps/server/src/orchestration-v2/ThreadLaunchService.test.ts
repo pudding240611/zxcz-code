@@ -73,6 +73,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -4777,7 +4778,10 @@ it.effect(
       yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE run_id = ${run.id}`;
       yield* sql`UPDATE orchestration_v2_projection_run_attempts SET status = 'running' WHERE attempt_id = ${attemptId}`;
       const running = { threadId: request.threadId, projectId, runId: run.id, attemptId };
-      assert.equal(yield* privateThreads.authorizeRun(running), "project-only");
+      assert.deepEqual(yield* privateThreads.authorizeRun(running), {
+        recallMode: "project-only",
+        profile: "personal",
+      });
       assert.equal(
         (yield* Effect.flip(privateThreads.admitRecall(running, "project-and-global"))).reason,
         "denied",
@@ -4785,4 +4789,131 @@ it.effect(
       yield* privateThreads.admitRecall(running, "project-only");
     }).pipe(Effect.provide(harness.layer));
   },
+);
+
+it.effect(
+  "disables Git repository hooks during worktree preflight and agent launches below full access",
+  () =>
+    Effect.gen(function* () {
+      const seenPolicies: Array<{
+        readonly step: "fetch" | "create";
+        readonly policy: GitVcsDriver.ResolvedRepositoryHooksPolicy["_tag"];
+      }> = [];
+      const created = yield* Deferred.make<void>();
+      const recordPolicy = (step: "fetch" | "create") =>
+        Effect.flatMap(GitVcsDriver.RepositoryHooks, (policy) =>
+          GitVcsDriver.resolveRepositoryHooksPolicy(policy).pipe(
+            Effect.tap((resolved) =>
+              Effect.sync(() => {
+                seenPolicies.push({ step, policy: resolved._tag });
+              }),
+            ),
+          ),
+        );
+      const harness = makeHarness({
+        hasCommit: ({ refName }) => Effect.succeed(refName !== "origin/remote-only"),
+        git: {
+          resolveWorktreeBaseRemote: () =>
+            Effect.succeed({ remoteName: "origin", branchName: "remote-only" }),
+          fetchWorktreeBaseCommit: () =>
+            recordPolicy("fetch").pipe(
+              Effect.as({
+                commitSha: "deadbeef",
+                remoteRefName: "origin/remote-only",
+              }),
+            ),
+          createWorktree: (input) =>
+            recordPolicy("create").pipe(
+              Effect.tap(() => Deferred.succeed(created, undefined)),
+              Effect.as({
+                worktree: {
+                  path: `/worktrees/project/${input.newRefName ?? "detached"}`,
+                  refName: input.newRefName ?? "detached",
+                },
+              }),
+            ),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        yield* launches.checkWorktreeBase({
+          projectId,
+          workspaceStrategy: {
+            type: "worktree",
+            baseRef: "origin/remote-only",
+            startFromOrigin: true,
+          },
+          projectCommands: "agent-below-full-access",
+        });
+        assert.deepStrictEqual(seenPolicies, [{ step: "fetch", policy: "none" }]);
+
+        seenPolicies.length = 0;
+        yield* launches.launch({
+          ...launchInput({
+            command: "cmd:agent-launch-no-hooks",
+            thread: "thread:agent-launch-no-hooks",
+            message: "Work in a worktree",
+            workspace: {
+              type: "worktree",
+              baseRef: "origin/remote-only",
+              branch: "feature/agent-no-hooks",
+              startFromOrigin: true,
+            },
+          }),
+          runtimeMode: "auto",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* Deferred.await(created);
+        assert.deepStrictEqual(seenPolicies, [
+          { step: "fetch", policy: "none" },
+          { step: "create", policy: "none" },
+        ]);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "stamps projectCommandsRestricted on runs dispatched under a restricted DispatchModeLimit",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeHarness();
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const threadId = ThreadId.make("thread:restricted-dispatch-run");
+        yield* threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create-restricted-dispatch"),
+          threadId,
+          projectId,
+          title: "Restricted send target",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const sent = yield* threads
+          .sendToThread({
+            projectId,
+            commandId: CommandId.make("cmd:send-restricted-dispatch"),
+            threadId,
+            messageId: MessageId.make("msg:send-restricted-dispatch"),
+            text: "Queued under T3-Mode-Limit",
+            attachments: [],
+            mode: "queue",
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+            }),
+          );
+        assert.isTrue(sent.run.projectCommandsRestricted);
+      }).pipe(Effect.provide(harness.layer));
+    }),
 );

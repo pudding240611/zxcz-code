@@ -56,14 +56,16 @@ vi.mock(import("~/state/peerLinks"), async (original) => {
     ),
   ).pipe(AtomModule.swr({ staleTime: 10_000, revalidateOnMount: true }));
   const denied = AtomModule.make(false);
+  const allowed = AtomModule.make(true);
   return {
     ...actual,
     peerLinkEnvironment: {
       ...actual.peerLinkEnvironment,
       list: (() => list) as never,
-      link: { ...actual.peerLinkEnvironment.link, permissionAtom: () => denied },
-      unlink: { ...actual.peerLinkEnvironment.unlink, permissionAtom: () => denied },
+      link: { ...actual.peerLinkEnvironment.link, permissionAtom: () => allowed },
+      unlink: { ...actual.peerLinkEnvironment.unlink, permissionAtom: () => allowed },
     },
+    offersLinkedEnvironmentsAtom: () => denied,
   };
 });
 
@@ -124,5 +126,32 @@ describe("LinkedEnvironmentsSettings", () => {
     answer();
     await expect.element(screen.getByRole("heading", { name: "boat-task" })).toBeVisible();
     expect(server).toMatchObject({ started: 1, interrupted: 0 });
+  });
+
+  it("keeps saved links and Forget visible while hiding Link creation when policy disables links", async () => {
+    setup();
+    server.links = [
+      {
+        ...vmLink,
+        status: "unreachable",
+        lastError: "Disabled by Example Corp's policy.",
+      },
+    ];
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <LinkedEnvironmentsSettings
+          environmentId={EnvironmentId.make("mac-policy-locked")}
+          environmentLabel={null}
+          isSearchTarget={false}
+        />
+      </RegistryContext.Provider>,
+    );
+
+    await expect.element(screen.getByRole("heading", { name: "boat-task" })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Forget" })).toBeVisible();
+    await expect.element(screen.getByText(/Disabled by Example Corp's policy/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Link" }).query()).toBeNull();
   });
 });
