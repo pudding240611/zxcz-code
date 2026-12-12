@@ -8180,13 +8180,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             let effectiveCodexInput = codexInput;
             if (codexInput.length > 0 && turnInput.resolveLatestMessageText !== undefined) {
-              const latestText = yield* turnInput.resolveLatestMessageText();
-              if (latestText === null) return;
-              if (latestText !== turnInput.message.text) {
+              let currentText = turnInput.message.text;
+              while (true) {
+                const latestText = yield* turnInput.resolveLatestMessageText();
+                if (latestText === null) return;
+                if (latestText === currentText) break;
                 effectiveCodexInput = yield* toCodexInput({
                   ...turnInput,
                   message: { ...turnInput.message, text: latestText },
                 });
+                currentText = latestText;
               }
             }
             const turnStartParams = yield* buildCodexTurnStartParams({

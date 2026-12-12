@@ -4059,29 +4059,28 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 turnInput.resolveLatestMessageText === undefined
                   ? undefined
                   : () =>
-                      turnInput.resolveLatestMessageText!().pipe(
-                        Effect.flatMap((latestText) => {
+                      Effect.gen(function* () {
+                        while (true) {
+                          const latestText = yield* turnInput.resolveLatestMessageText!();
                           if (latestText === null || !turnIsLive(state, turn)) {
-                            return Effect.succeed(null);
+                            return null;
                           }
                           if (latestText === cachedSubmitText) {
-                            return Effect.succeed({
+                            return {
                               text: cachedSubmitText,
                               parts: cachedSubmitParts,
-                            });
+                            };
                           }
-                          return resolvePromptParts({
+                          const rebuilt = yield* resolvePromptParts({
                             ...turnInput,
                             message: { ...turnInput.message, text: latestText },
-                          }).pipe(
-                            Effect.map((rebuilt) => {
-                              cachedSubmitText = latestText;
-                              cachedSubmitParts = rebuilt;
-                              return { text: cachedSubmitText, parts: cachedSubmitParts };
-                            }),
-                          );
-                        }),
-                      );
+                          });
+                          cachedSubmitText = latestText;
+                          cachedSubmitParts = rebuilt;
+                          // Re-check after async part rebuild (e.g. document reads) so a
+                          // disposal during rebuild is never sent to the SDK.
+                        }
+                      });
               yield* submitPrompt(
                 state,
                 turn,

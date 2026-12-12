@@ -11435,7 +11435,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.remoteChild?.stoppedThere === false;
       if (
         task.remoteChild?.stoppedThere === true ||
-        task.remoteChild?.stopRefused === true ||
+        (task.remoteChild?.stopRefused === true && command.stoppedThere !== "stopped") ||
         (owesStop && command.stoppedThere !== "stopped" && command.stoppedThere !== "refused")
       )
         return;

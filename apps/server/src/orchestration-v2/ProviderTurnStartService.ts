@@ -2504,73 +2504,84 @@ export const layer: Layer.Layer<
         return null;
       });
       let abortedBeforeStart = false;
+      let adapterSawDisposedWake = false;
+      const resolveDelegatedMessageTextForAdapter = resolveActiveDelegatedCompletionUserText.pipe(
+        Effect.tap((latest) =>
+          latest === null
+            ? Effect.sync(() => {
+                adapterSawDisposedWake = true;
+              })
+            : Effect.void,
+        ),
+      );
       const abortUnstartedDelegatedWake = Effect.gen(function* () {
-        abortedBeforeStart = true;
-        if (!(yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))) {
+        if (!(yield* isCurrentAttemptInStatus("running"))) {
+          abortedBeforeStart = true;
           return;
         }
         const abortedAt = yield* DateTime.now;
-        const written = yield* eventSink
-          .writeIfRunCurrent({
-            threadId: projection.thread.id,
-            runId: run.id,
-            activeAttemptId: attempt.id,
-            expectedStatus: "running",
-            events: [
-              {
-                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-                type: "run-attempt.updated",
-                threadId: projection.thread.id,
-                runId: run.id,
-                nodeId: rootNode.id,
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: abortedAt,
-                payload: {
-                  ...runningAttempt,
-                  status: "interrupted",
-                  completedAt: abortedAt,
-                },
+        const written = yield* eventSink.writeIfRunCurrent({
+          threadId: projection.thread.id,
+          runId: run.id,
+          activeAttemptId: attempt.id,
+          expectedStatus: "running",
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+              type: "run-attempt.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: abortedAt,
+              payload: {
+                ...runningAttempt,
+                status: "interrupted",
+                completedAt: abortedAt,
               },
-              {
-                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-                type: "node.updated",
-                threadId: projection.thread.id,
-                runId: run.id,
-                nodeId: rootNode.id,
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: abortedAt,
-                payload: {
-                  ...runningRootNode,
-                  status: "interrupted",
-                  completedAt: abortedAt,
-                },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+              type: "node.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: abortedAt,
+              payload: {
+                ...runningRootNode,
+                status: "interrupted",
+                completedAt: abortedAt,
               },
-              {
-                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-                type: "run.updated",
-                threadId: projection.thread.id,
-                runId: run.id,
-                nodeId: rootNode.id,
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: abortedAt,
-                payload: {
-                  ...runningRun,
-                  status: "interrupted",
-                  completedAt: abortedAt,
-                },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+              type: "run.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: abortedAt,
+              payload: {
+                ...runningRun,
+                status: "interrupted",
+                completedAt: abortedAt,
               },
-            ],
-          })
-          .pipe(Effect.orElseSucceed(() => ({ committed: false })));
+            },
+          ],
+        });
+        abortedBeforeStart = true;
         if (written.committed) {
-          yield* turnAnalytics.runSettled({
-            runId: run.id,
-            status: "interrupted",
-            completedAt: abortedAt,
-            childrenRunning: false,
-          });
+          yield* turnAnalytics
+            .runSettled({
+              runId: run.id,
+              status: "interrupted",
+              completedAt: abortedAt,
+              childrenRunning: false,
+            })
+            .pipe(Effect.ignore);
         }
-      }).pipe(Effect.ignore);
+      });
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
         (subagent) =>
@@ -2792,7 +2803,7 @@ export const layer: Layer.Layer<
                     ? {}
                     : {
                         resolveLatestMessageText: () =>
-                          resolveActiveDelegatedCompletionUserText.pipe(
+                          resolveDelegatedMessageTextForAdapter.pipe(
                             Effect.map((latest) => {
                               if (latest === null) return null;
                               const latestRequest =
@@ -2839,6 +2850,17 @@ export const layer: Layer.Layer<
                 : Effect.void,
             ),
           );
+          if (adapterSawDisposedWake) {
+            yield* delivery.unsent.pipe(
+              Effect.catchCause(() =>
+                Effect.logWarning("Failed to restore unsent context handoffs", {
+                  runId: run.id,
+                }),
+              ),
+            );
+            yield* abortUnstartedDelegatedWake;
+            return;
+          }
           // Serialize acceptance writes against dropped-terminal restoration so neither overwrites the other.
           yield* inlineDeliveryLock.withPermits(1)(
             Effect.gen(function* () {
@@ -2896,16 +2918,36 @@ export const layer: Layer.Layer<
                   resolveActiveDelegatedCompletionUserText.pipe(
                     Effect.flatMap((latestText) =>
                       latestText !== null
-                        ? session.startTurn({
-                            ...turnInput,
-                            message: {
-                              ...turnInput.message,
-                              text: latestText,
-                            },
-                            resolveLatestMessageText: () =>
-                              resolveActiveDelegatedCompletionUserText,
-                          })
+                        ? session
+                            .startTurn({
+                              ...turnInput,
+                              message: {
+                                ...turnInput.message,
+                                text: latestText,
+                              },
+                              resolveLatestMessageText: () => resolveDelegatedMessageTextForAdapter,
+                            })
+                            .pipe(
+                              Effect.andThen(
+                                Effect.suspend(() =>
+                                  adapterSawDisposedWake
+                                    ? abortUnstartedDelegatedWake
+                                    : Effect.void,
+                                ),
+                              ),
+                            )
                         : abortUnstartedDelegatedWake,
+                    ),
+                    Effect.mapError((cause) =>
+                      cause._tag === "ProviderAdapterTurnStartError"
+                        ? cause
+                        : new ProviderAdapter.ProviderAdapterTurnStartError({
+                            driver: session.driver,
+                            threadId: projection.thread.id,
+                            providerThreadId: providerThread.id,
+                            runId: run.id,
+                            cause,
+                          }),
                     ),
                   ),
               }

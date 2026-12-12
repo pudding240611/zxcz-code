@@ -14694,9 +14694,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               !turnInput.resume &&
               turnInput.resolveLatestMessageText !== undefined
             ) {
-              const latestText = yield* turnInput.resolveLatestMessageText();
-              if (latestText === null) return;
-              if (latestText !== turnInput.message.text) {
+              let currentText = turnInput.message.text;
+              while (true) {
+                const latestText = yield* turnInput.resolveLatestMessageText();
+                if (latestText === null) return;
+                if (latestText === currentText) break;
                 const latestPromptText = applyClaudePromptEffortPrefix(
                   latestText,
                   compileClaudeModelSelection(turnInput.modelSelection, modelCatalog).promptEffort,
@@ -14729,6 +14731,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
                   Effect.provideService(Path.Path, path),
                 );
+                currentText = latestText;
               }
             }
             const context: ActiveClaudeTurnContext = {

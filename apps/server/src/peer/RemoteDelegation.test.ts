@@ -3139,3 +3139,42 @@ it.effect("a local task runs in this thread's project", () =>
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect("a subsequent explicit task_cancel clears a prior stopRefused once modes permit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+
+      const delegated = yield* delegateToBox(a);
+      yield* a.orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("command:test-refuse-stop"),
+        parentThreadId,
+        taskId: delegated.taskId,
+        status: "cancelled",
+        result: "Task was cancelled.",
+        stoppedThere: "refused",
+      });
+      const refusedTask = (yield* a.orchestrator.getThreadRecords(parentThreadId, [
+        "subagents",
+      ])).subagents.find((task) => task.id === delegated.taskId);
+      expect(refusedTask?.remoteChild?.stopRefused).toBe(true);
+
+      const cancelled = yield* a.call("task_cancel", { taskId: delegated.taskId });
+      expect(cancelled.isError, JSON.stringify(cancelled.content)).toBe(false);
+      const clearedTask = (yield* a.orchestrator.getThreadRecords(parentThreadId, [
+        "subagents",
+      ])).subagents.find((task) => task.id === delegated.taskId);
+      expect(clearedTask?.remoteChild?.stoppedThere).toBe(true);
+      expect(clearedTask?.remoteChild?.stopRefused).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
