@@ -8,6 +8,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import ProjectsMigration from "../persistence/Migrations/005_Projections.ts";
 import ProjectArchiveMigration from "../persistence/Migrations/076_ProjectionProjectsPinArchive.ts";
 import MemoryMigration from "../persistence/Migrations/122_CrossProjectMemory.ts";
+import MemoryContainmentMigration from "../persistence/Migrations/123_CrossProjectMemoryContainment.ts";
+import EnvironmentProfileMemoryScopeMigration from "../persistence/Migrations/131_EnvironmentProfileMemoryScope.ts";
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
 import IterationMigration from "../persistence/Migrations/124_AutonomousIteration.ts";
 import ProposalsMigration from "../persistence/Migrations/120_OptimizationProposals.ts";
@@ -24,6 +26,8 @@ const layerDatabase = Layer.effectDiscard(
     yield* ProjectArchiveMigration;
     yield* ProposalsMigration;
     yield* MemoryMigration;
+    yield* MemoryContainmentMigration;
+    yield* EnvironmentProfileMemoryScopeMigration;
     yield* WorkflowsMigration;
     yield* IterationMigration;
     for (const id of [projectId, otherProjectId]) {
