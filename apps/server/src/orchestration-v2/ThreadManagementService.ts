@@ -42,6 +42,7 @@ import {
   type ProviderSessionId,
   resolveProjectProviderInstanceEnabled,
   RunId,
+  linkOriginIsFenced,
   type ScheduledTaskId,
   ThreadId,
   type TurnItemId,
@@ -78,6 +79,7 @@ import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, isBuiltinMcpDisabledByEnv, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -983,8 +985,38 @@ const make = Effect.gen(function* () {
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
     // A live steer and a receipt replay without a target turn need no workspace.
     if (!missingSteeringTarget && dispatchMode.type !== "steer_active") {
+      const dispatchLimit = yield* DispatchModeLimit;
+      const maxRuntimeMode = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
+      const targetRunRestricted =
+        dispatchMode.type === "restart_active" && steerableRun?.projectCommandsRestricted === true;
+      const restoreProjectCommands: TaskFolders.ProjectCommandsNow =
+        targetRunRestricted ||
+        (dispatchLimit !== undefined &&
+          (dispatchLimit.runtimeMode !== "full-access" ||
+            dispatchLimit.interactionMode !== "default"))
+          ? "request-not-permitted"
+          : input.createdBy === "agent"
+            ? Effect.gen(function* () {
+                const askerId = input.senderThreadId ?? target.thread.id;
+                const asker = yield* orchestrator.getThreadShell(askerId).pipe(
+                  Effect.map((shell) =>
+                    shell === null || shell.deletedAt !== null ? null : shell,
+                  ),
+                  Effect.orElseSucceed(() => null),
+                );
+                const linkOrigin =
+                  asker?.linkOrigin !== undefined && linkOriginIsFenced(asker.linkOrigin)
+                    ? asker.linkOrigin
+                    : target.thread.linkOrigin;
+                return TaskFolders.projectCommandsForAgent(
+                  linkOrigin,
+                  asker ?? { runtimeMode: "approval-required", interactionMode: "default" },
+                  maxRuntimeMode,
+                );
+              })
+            : TaskFolders.projectCommandsForLink(target.thread.linkOrigin);
       yield* worktreeRestore
-        .restore(target.thread)
+        .restore(target.thread, { projectCommands: restoreProjectCommands })
         .pipe(
           Effect.catch((cause) =>
             hasReceipt(input.commandId).pipe(

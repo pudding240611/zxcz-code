@@ -193,7 +193,9 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   DispatchModeLimit,
   exceededDispatchModeLimit,
+  isDispatchModeLimitRestricted,
   narrowToCeiling,
+  ProjectCommandsRestrictedDispatch,
   type RuntimeModeCeiling,
   runtimeModeCeilingRefusal,
   threadsStartingWork,
@@ -3706,6 +3708,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* effectOutbox.firstSteer(threadId, message.id),
       )?.request;
       const steer = firstSteer?.type === "provider-turn.steer" ? firstSteer : undefined;
+      const restrictedSteer =
+        run.projectCommandsRestricted === true ||
+        steer?.projectCommandsRestricted === true ||
+        (yield* effectOutbox.hasRestrictedSteer(threadId, message.id));
       const afterRunOrdinal = Math.max(
         0,
         Math.min(
@@ -3716,14 +3722,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         ),
       );
-      placed.push({ item, run, message, steer, afterRunOrdinal });
+      placed.push({ item, run, message, steer, restrictedSteer, afterRunOrdinal });
     }
     // Each requeue starts the queue once it commits, so earlier places go first.
     placed.sort(
       (left, right) =>
         left.afterRunOrdinal - right.afterRunOrdinal || left.item.ordinal - right.item.ordinal,
     );
-    for (const { run, message, steer, afterRunOrdinal } of placed) {
+    for (const { run, message, steer, restrictedSteer, afterRunOrdinal } of placed) {
       yield* dispatchWithReceiptEffect({
         type: "message.dispatch",
         commandId: CommandId.make(`command:unread-steer:${run.id}:${message.id}`),
@@ -3750,6 +3756,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
         ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
       }).pipe(
+        restrictedSteer
+          ? Effect.provideService(ProjectCommandsRestrictedDispatch, true)
+          : (effect) => effect,
         Effect.catchCause((cause) =>
           Effect.logWarning("Failed to requeue an unread steer", {
             threadId,
@@ -6862,8 +6871,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly idleCompaction?: OrchestrationV2ConversationMessage["idleCompaction"];
     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
+    readonly projectCommandsRestricted?: true;
     readonly forceRestart: boolean;
   }) {
+    const steerProjectCommandsRestricted =
+      input.projectCommandsRestricted === true ||
+      (yield* ProjectCommandsRestrictedDispatch) ||
+      isDispatchModeLimitRestricted(yield* DispatchModeLimit);
     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
     if (targetRun === undefined) {
       return yield* new OrchestratorDispatchError({
@@ -7160,6 +7174,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               0,
               ...input.projection.runs.map((run) => run.ordinal),
             ),
+            ...(targetRun.projectCommandsRestricted === true || steerProjectCommandsRestricted
+              ? { projectCommandsRestricted: true as const }
+              : {}),
           },
         } satisfies PendingOrchestrationEffectV2,
       ]);
@@ -7405,6 +7422,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       userMessageId: input.messageId,
       status: "starting",
       contextHandoffId: restartHandoff?.id ?? targetRun.contextHandoffId,
+      ...(targetRun.projectCommandsRestricted === true || steerProjectCommandsRestricted
+        ? { projectCommandsRestricted: true as const }
+        : {}),
     };
     const nextAttempt: OrchestrationV2RunAttempt = {
       id: nextAttemptId,
@@ -8146,6 +8166,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? command.creationSource === "server"
         : command.restartContinuationOfRunId !== undefined &&
           continuedRun?.workflowOwnerLocal === true;
+    const dispatchLimit = yield* DispatchModeLimit;
+    const projectCommandsRestricted =
+      (yield* ProjectCommandsRestrictedDispatch) ||
+      isDispatchModeLimitRestricted(dispatchLimit) ||
+      continuedRun?.projectCommandsRestricted === true;
     const runOptions = {
       ...(taskRole === undefined ? {} : { taskRole }),
       ...(workflowOwner === undefined ? {} : { workflowOwner }),
@@ -8156,6 +8181,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { quotaRecoveryRequestId: command.usageLimitRecoveryRequestId }),
       ...(outputSchema === undefined ? {} : { outputSchema }),
       ...(localWorkspaceOnly ? { localWorkspaceOnly: true as const } : {}),
+      ...(projectCommandsRestricted ? { projectCommandsRestricted: true as const } : {}),
     };
     if (
       (freshContext || command.outputSchema !== undefined || localWorkspaceOnly) &&
@@ -8481,6 +8507,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(projectCommandsRestricted ? { projectCommandsRestricted: true as const } : {}),
         forceRestart: dispatchMode.type === "restart_active",
       });
       return;
@@ -12617,6 +12644,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
+    const promoteRestricted =
+      queuedRun.projectCommandsRestricted === true ||
+      (yield* ProjectCommandsRestrictedDispatch) ||
+      isDispatchModeLimitRestricted(yield* DispatchModeLimit);
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
     const modelSelection = queuedRunModelSelection(projection, queuedRun);
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
@@ -12645,7 +12676,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: queuedRootNode.id,
         providerInstanceId: queuedRun.providerInstanceId,
         occurredAt: now,
-        payload: { ...queuedRun, queuePosition: 1 },
+        payload: {
+          ...queuedRun,
+          queuePosition: 1,
+          ...(promoteRestricted ? { projectCommandsRestricted: true as const } : {}),
+        },
       });
       const stops =
         isLiveRun(target) && !(yield* stopReachedRun(command, command.threadId, target.id));
@@ -12691,7 +12726,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: queuedRootNode.id,
         providerInstanceId: queuedRun.providerInstanceId,
         occurredAt: now,
-        payload: { ...queuedRun, queuePosition: 1 },
+        payload: {
+          ...queuedRun,
+          queuePosition: 1,
+          ...(promoteRestricted ? { projectCommandsRestricted: true as const } : {}),
+        },
       });
       const stops =
         goalCommand !== null &&
@@ -12817,6 +12856,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(queuedMessage.idleCompaction === undefined
         ? {}
         : { idleCompaction: queuedMessage.idleCompaction }),
+      ...(promoteRestricted ? { projectCommandsRestricted: true as const } : {}),
       forceRestart: false,
     });
   });

@@ -17,6 +17,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -28,9 +29,12 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import type { McpInvocationScope, McpThreadInvocationScope } from "./McpInvocationContext.ts";
+
+const SETUP_COMMAND_WRITE_WAIT = Duration.seconds(1);
 
 export class WorktreeMcpService extends Context.Service<
   WorktreeMcpService,
@@ -190,6 +194,9 @@ const make = Effect.gen(function* () {
       // A thread that cannot be read might be below Full access.
       Effect.orElseSucceed((): TaskFolders.ProjectCommands => "agent-below-full-access"),
     );
+    // The repository's hooks are its own code: below Full access, Git starts none of them,
+    // without widening any stricter enclosing RepositoryHooks policy.
+    const withRepositoryHooksNow = TaskFolders.withRepositoryHooksFor(projectCommandsNow);
 
     // A project that tracks repositories moves into a task folder: its own folder, which need
     // not be a repository, and a worktree of each tracked one.
@@ -255,7 +262,10 @@ const make = Effect.gen(function* () {
     if (startFromOrigin && projectIsRepository) {
       const resolvedRemoteBase = yield* gitWorkflow
         .fetchWorktreeBaseCommit({ cwd: projectCwd, refName: baseRef })
-        .pipe(asOperationFailed(`Unable to fetch the remote base of '${baseRef}'`));
+        .pipe(
+          withRepositoryHooksNow,
+          asOperationFailed(`Unable to fetch the remote base of '${baseRef}'`),
+        );
       if (resolvedRemoteBase !== null) {
         worktreeBaseRef = resolvedRemoteBase.commitSha;
         baseRefName = `refs/remotes/${resolvedRemoteBase.remoteRefName}`;
@@ -287,7 +297,10 @@ const make = Effect.gen(function* () {
                       baseRefName,
                       path: null,
                     })
-                    .pipe(Effect.map((created) => ({ ...created.worktree, taskFolder: null })))
+                    .pipe(
+                      withRepositoryHooksNow,
+                      Effect.map((created) => ({ ...created.worktree, taskFolder: null })),
+                    )
                 : taskFolders
                     .create({
                       plan: taskPlan,
@@ -331,13 +344,16 @@ const make = Effect.gen(function* () {
               ? gitWorkflow
                   .removeWorktree({ cwd: projectCwd, path: worktreePath, force: true })
                   .pipe(
+                    withRepositoryHooksNow,
                     Effect.andThen(
                       Effect.suspend(() =>
-                        gitWorkflow.deleteLocalBranch({
-                          cwd: projectCwd,
-                          refName: worktree.refName,
-                          force: true,
-                        }),
+                        gitWorkflow
+                          .deleteLocalBranch({
+                            cwd: projectCwd,
+                            refName: worktree.refName,
+                            force: true,
+                          })
+                          .pipe(withRepositoryHooksNow),
                       ),
                     ),
                   )
@@ -412,22 +428,34 @@ const make = Effect.gen(function* () {
                   : "queued",
               };
 
-        yield* vcsStatusBroadcaster
-          .refreshStatus(worktreePath)
-          .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach);
+        // Below Full access or under a no-hooks policy, skip remote fetches and auto-pull hooks.
+        yield* Effect.gen(function* () {
+          const existing = yield* GitVcsDriver.resolveRepositoryHooksPolicy(
+            yield* GitVcsDriver.RepositoryHooks,
+          );
+          const policy = yield* projectCommandsNow;
+          const localOnly = existing._tag === "none" || policy !== "permitted";
+          return yield* vcsStatusBroadcaster
+            .refreshStatus(worktreePath, localOnly ? { localOnly: true } : undefined)
+            .pipe(
+              localOnly
+                ? Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" })
+                : withRepositoryHooksNow,
+            );
+        }).pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach);
 
         let setupScript: WorktreeMcpSetupScriptStatus = { status: "skipped" };
-        // The saved setup script is the project's code too: below Full access it waits for a person.
-        const setupWaitsForFullAccess =
-          (input.runSetupScript ?? true) &&
-          (yield* projectCommandsNow) === "agent-below-full-access";
-        if ((input.runSetupScript ?? true) && !setupWaitsForFullAccess) {
+        const setupPermission = input.runSetupScript === false ? null : yield* projectCommandsNow;
+        if (setupPermission === "permitted") {
           setupScript = yield* setupScriptRunner
             .runForThread({
               threadId: scope.thread.threadId,
               projectId: projection.thread.projectId,
               projectCwd,
               worktreePath,
+              canWriteCommand: projectCommandsNow.pipe(
+                Effect.map((policy) => policy === "permitted"),
+              ),
               project: {
                 id: project.id,
                 workspaceRoot: project.workspaceRoot,
@@ -435,17 +463,42 @@ const make = Effect.gen(function* () {
               },
             })
             .pipe(
-              Effect.map((result): WorktreeMcpSetupScriptStatus =>
-                result.status === "started"
-                  ? {
-                      status: "started",
-                      scriptName: result.scriptName,
-                      terminalId: result.terminalId,
+              Effect.flatMap((result): Effect.Effect<WorktreeMcpSetupScriptStatus> => {
+                if (result.status === "skipped-for-link") {
+                  return Effect.succeed({ status: "skipped" });
+                }
+                if (result.status !== "started") {
+                  return Effect.succeed({ status: "no-script" });
+                }
+                const started: WorktreeMcpSetupScriptStatus = {
+                  status: "started",
+                  scriptName: result.scriptName,
+                  terminalId: result.terminalId,
+                };
+                if (result.commandWriteOutcome === undefined) {
+                  return Effect.succeed(started);
+                }
+                // Do not let an interactive shell startup prompt hang handoff; keep write-time authorization active.
+                return result.commandWriteOutcome.pipe(
+                  Effect.timeoutOption(SETUP_COMMAND_WRITE_WAIT),
+                  Effect.map((maybeOutcome): WorktreeMcpSetupScriptStatus => {
+                    if (Option.isNone(maybeOutcome)) {
+                      return {
+                        status: "pending",
+                        scriptName: result.scriptName,
+                        terminalId: result.terminalId,
+                      };
                     }
-                  : result.status === "skipped-for-link"
-                    ? { status: "skipped" }
-                    : { status: "no-script" },
-              ),
+                    const outcome = maybeOutcome.value;
+                    if (outcome === "written") return started;
+                    if (outcome === "skipped") return { status: "skipped" };
+                    return {
+                      status: "failed",
+                      detail: "Project setup script could not be written to the terminal.",
+                    };
+                  }),
+                );
+              }),
               reportFailed("worktree handoff setup script failed"),
             );
         }
@@ -462,7 +515,7 @@ const make = Effect.gen(function* () {
               ? "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the queued continuation prompt then starts the next turn inside the worktree with the conversation preserved. The worktree is not removed automatically when the thread is deleted."
               : "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; the conversation continues inside the worktree when the thread receives its next message. Pass continuationPrompt to resume automatically. The worktree is not removed automatically when the thread is deleted."
           }${
-            setupWaitsForFullAccess
+            setupPermission === "agent-below-full-access"
               ? " Project setup scripts do not run for a handoff from a thread below Full access."
               : ""
           }`,

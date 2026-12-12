@@ -2398,7 +2398,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         },
       });
 
-      const environment = yield* resolveProviderInstanceTerminalEnvironment({
+      const { env: environment } = yield* resolveProviderInstanceTerminalEnvironment({
         deriveProviderInstanceConfigMap,
         serverSettings,
         path,

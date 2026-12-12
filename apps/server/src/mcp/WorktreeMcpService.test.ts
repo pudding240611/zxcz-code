@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -59,6 +60,8 @@ const makeScope = (
 });
 
 interface ThreadFixture {
+  readonly linkOrigin?: OrchestrationV2ThreadProjection["thread"]["linkOrigin"];
+  readonly runtimeMode?: OrchestrationV2ThreadProjection["thread"]["runtimeMode"];
   readonly branch?: string | null;
   readonly worktreePath?: string | null;
   readonly archivedAt?: string | null;
@@ -101,7 +104,13 @@ interface HarnessOptions {
   readonly notARepo?: boolean;
   readonly newWorktreesStartFromOrigin?: boolean;
   readonly projectNewWorktreesStartFromOrigin?: boolean;
-  readonly setupScript?: "started" | "no-script" | "fails" | "dies";
+  readonly setupScript?:
+    | "started"
+    | "skipped-on-write"
+    | "pending-on-write"
+    | "no-script"
+    | "fails"
+    | "dies";
   readonly dispatchFails?: boolean;
   readonly dispatchDies?: boolean;
   readonly dispatchInterrupts?: boolean;
@@ -251,11 +260,35 @@ const makeHarness = (options: HarnessOptions = {}) => {
       workingTree: { files: [], insertions: 0, deletions: 0 },
     }),
   );
-  const refreshStatus = vi.fn((_: string) => Effect.die("refreshStatus stub"));
+  const refreshStatus = vi.fn((_: string, _options?: { readonly localOnly?: boolean }) =>
+    Effect.die("refreshStatus stub"),
+  );
   const runForThread = vi.fn((input: { readonly worktreePath: string }) => {
     switch (options.setupScript ?? "started") {
       case "no-script":
         return Effect.succeed({ status: "no-script" } as const);
+      case "skipped-on-write":
+        return Effect.succeed({
+          status: "started",
+          async: false,
+          scriptId: "setup",
+          scriptName: "Setup",
+          scriptCommand: "vp install",
+          terminalId: "setup-terminal",
+          cwd: input.worktreePath,
+          commandWriteOutcome: Effect.succeed("skipped" as const),
+        } as const);
+      case "pending-on-write":
+        return Effect.succeed({
+          status: "started",
+          async: false,
+          scriptId: "setup",
+          scriptName: "Setup",
+          scriptCommand: "vp install",
+          terminalId: "setup-terminal",
+          cwd: input.worktreePath,
+          commandWriteOutcome: Effect.never,
+        } as const);
       case "dies":
         return Effect.die(new Error("setup runner defect"));
       case "fails":
@@ -274,6 +307,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
           scriptCommand: "vp install",
           terminalId: "setup-terminal",
           cwd: input.worktreePath,
+          commandWriteOutcome: Effect.succeed("written" as const),
         } as const);
     }
   });
@@ -349,6 +383,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
     removeWorktree,
     deleteLocalBranch,
     localStatus,
+    refreshStatus,
     runForThread,
   };
 };
@@ -598,6 +633,125 @@ describe("worktree_handoff", () => {
       });
     });
   });
+
+  it.effect("skips the setup script when the handoff lacks project command permission", () => {
+    const harness = makeHarness({
+      thread: {
+        linkOrigin: {
+          sessionId: "mcp-session:linked",
+          label: "Linked laptop",
+          access: "auto-accept-edits",
+        },
+      },
+    });
+    return Effect.gen(function* () {
+      const result = yield* runHandoff(harness, { branch: "feature/linked" });
+      expect(result.setupScript).toEqual({ status: "skipped" });
+      expect(harness.runForThread).not.toHaveBeenCalled();
+    });
+  });
+
+  it.effect(
+    "disables Git repository hooks below full access and never widens an enclosing none policy",
+    () =>
+      Effect.gen(function* () {
+        const seenPolicies: Array<GitVcsDriver.ResolvedRepositoryHooksPolicy["_tag"]> = [];
+        const recordHookPolicy = Effect.flatMap(GitVcsDriver.RepositoryHooks, (policy) =>
+          GitVcsDriver.resolveRepositoryHooksPolicy(policy).pipe(
+            Effect.tap((resolved) =>
+              Effect.sync(() => {
+                seenPolicies.push(resolved._tag);
+              }),
+            ),
+          ),
+        );
+
+        const belowFullHarness = makeHarness({
+          thread: { runtimeMode: "auto" },
+          git: {
+            fetchWorktreeBaseCommit: () =>
+              recordHookPolicy.pipe(
+                Effect.as({
+                  commitSha: "abc123",
+                  remoteRefName: "origin/main",
+                }),
+              ),
+            createWorktree: (input) =>
+              recordHookPolicy.pipe(
+                Effect.as({
+                  worktree: {
+                    path: `/worktrees/project/${input.newRefName ?? "detached"}`,
+                    refName: input.newRefName ?? "detached",
+                  },
+                }),
+              ),
+          },
+        });
+        yield* runHandoff(belowFullHarness, {
+          branch: "feature/no-hooks",
+          startFromOrigin: true,
+        });
+        yield* Effect.yieldNow;
+        expect(seenPolicies).toEqual(["none", "none"]);
+        expect(belowFullHarness.refreshStatus).toHaveBeenCalledWith(
+          "/worktrees/project/feature/no-hooks",
+          { localOnly: true },
+        );
+
+        seenPolicies.length = 0;
+        const fullAccessHarness = makeHarness({
+          thread: { runtimeMode: "full-access" },
+          git: {
+            createWorktree: (input) =>
+              recordHookPolicy.pipe(
+                Effect.as({
+                  worktree: {
+                    path: `/worktrees/project/${input.newRefName ?? "detached"}`,
+                    refName: input.newRefName ?? "detached",
+                  },
+                }),
+              ),
+          },
+        });
+        yield* runHandoff(fullAccessHarness, { branch: "feature/enclosing-none" }).pipe(
+          Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
+        );
+        yield* Effect.yieldNow;
+        expect(seenPolicies).toEqual(["none"]);
+        expect(fullAccessHarness.refreshStatus).toHaveBeenCalledWith(
+          "/worktrees/project/feature/enclosing-none",
+          { localOnly: true },
+        );
+      }),
+  );
+
+  it.effect("reports setupScript skipped when permission changes before the command writes", () => {
+    const harness = makeHarness({ setupScript: "skipped-on-write" });
+    return Effect.gen(function* () {
+      const result = yield* runHandoff(harness, { branch: "feature/setup-late-skip" });
+      expect(result.setupScript).toEqual({ status: "skipped" });
+    });
+  });
+
+  it.effect(
+    "returns pending setupScript after a bounded wait when a startup prompt delays readiness",
+    () => {
+      const harness = makeHarness({ setupScript: "pending-on-write" });
+      return Effect.gen(function* () {
+        const handoffFiber = yield* Effect.forkChild(
+          runHandoff(harness, { branch: "feature/setup-pending" }),
+        );
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("1 second");
+        const result = yield* Fiber.join(handoffFiber);
+        expect(result.setupScript).toEqual({
+          status: "pending",
+          scriptName: "Setup",
+          terminalId: "setup-terminal",
+        });
+      });
+    },
+  );
 
   it.effect("runs the setup script even when interrupted during the binding dispatch", () =>
     Effect.gen(function* () {

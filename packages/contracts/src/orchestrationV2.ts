@@ -907,6 +907,8 @@ export const OrchestrationV2Run = Schema.Struct({
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
   localWorkspaceOnly: Schema.optional(Schema.Literal(true)),
+  /** The request that started this run was narrowed below Full access, so recovery runs no project hooks, layout, or setup. */
+  projectCommandsRestricted: Schema.optional(Schema.Literal(true)),
   /** The JSON Schema of the result this run was asked to return as data. */
   outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
   /**

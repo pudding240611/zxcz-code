@@ -29,6 +29,7 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import * as TaskFolders from "../../../workspace/TaskFolders.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as DateTime from "effect/DateTime";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
@@ -414,10 +415,44 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               }
             : requestedStrategy;
         // Reject unresolved base refs and blocked branch names before accepting a launch; worktree provisioning happens later.
-        if (!replaying && strategy?.type === "worktree")
+        if (!replaying && strategy?.type === "worktree") {
+          const maxRuntimeMode = (yield* ServerSettings.ServerSettingsService).managedPolicy?.limits
+            ?.maxRuntimeMode;
+          const limitPermission = TaskFolders.projectCommandsForAgent(
+            linkOrigin,
+            context.limits,
+            maxRuntimeMode,
+          );
+          const preflightProjectCommands: TaskFolders.ProjectCommandsNow =
+            limitPermission !== "permitted"
+              ? limitPermission
+              : caller === undefined
+                ? TaskFolders.projectCommandsForAgent(
+                    linkOrigin,
+                    { runtimeMode, interactionMode },
+                    maxRuntimeMode,
+                  )
+                : context.threads.getThreadShell(caller.id).pipe(
+                    Effect.map((shell) =>
+                      TaskFolders.projectCommandsForAgent(
+                        linkOrigin,
+                        shell === null || shell.deletedAt !== null
+                          ? { runtimeMode: "approval-required", interactionMode: "default" }
+                          : shell,
+                        maxRuntimeMode,
+                      ),
+                    ),
+                    Effect.orElseSucceed(
+                      (): TaskFolders.ProjectCommands => "agent-below-full-access",
+                    ),
+                  );
           yield* ThreadLaunch.ThreadLaunchService.pipe(
             Effect.flatMap((launches) =>
-              launches.checkWorktreeBase({ projectId, workspaceStrategy: strategy }),
+              launches.checkWorktreeBase({
+                projectId,
+                workspaceStrategy: strategy,
+                projectCommands: preflightProjectCommands,
+              }),
             ),
             Effect.mapError(
               (error) =>
@@ -427,6 +462,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 }),
             ),
           );
+        }
         // A caller outside a thread has nothing to inherit, so it starts with the
         // project's effective defaults, as the composer does. Its mode stays
         // within the ceiling it was approved with.
