@@ -8,9 +8,6 @@ services:
       target: server
     hostname: devbox
     init: true
-    environment:
-      T3CODE_DISABLE_BUILTIN_MCP: ${T3CODE_DISABLE_BUILTIN_MCP:-1}
-      T3CODE_PORT_DISCOVERY: ${T3CODE_PORT_DISCOVERY:-0}
     working_dir: /workspace/project
     read_only: true
     security_opt:

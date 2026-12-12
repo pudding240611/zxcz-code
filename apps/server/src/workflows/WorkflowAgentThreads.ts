@@ -62,9 +62,18 @@ import { withoutRoutineSpans } from "@t3tools/shared/observability";
 const WAIT_SLICE = Duration.minutes(10);
 const isMissingThread = Schema.is(ProjectionStoreThreadNotFoundError);
 
+const errorDetail = (cause: unknown): string => {
+  if (typeof cause === "object" && cause !== null && "cause" in cause) {
+    const inner = Reflect.get(cause, "cause");
+    if (typeof inner === "string" && inner.trim().length > 0) return inner;
+    if (inner instanceof Error && inner.message.trim().length > 0) return inner.message;
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+};
+
 const failed = (reason: string) => (cause: unknown) =>
   new WorkflowAgentError({
-    reason: `${reason}: ${cause instanceof Error ? cause.message : String(cause)}`,
+    reason: `${reason}: ${errorDetail(cause)}`,
   });
 
 export const readFailedTurn = Effect.fn("WorkflowAgentThreads.readFailedTurn")(function* <E>(
