@@ -838,7 +838,7 @@ it.effect(
         activeAfter.runs.map((run) => [run.status, run.queueHeld === true]),
         [
           ["interrupted", false],
-          ["queued", false],
+          ["starting", false],
         ],
       );
       assert.deepEqual((yield* threadState(idleChildId)).runs, ["interrupted", "starting"]);
