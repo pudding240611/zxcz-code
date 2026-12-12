@@ -73,16 +73,30 @@ export type DpopVerificationResult =
       readonly reason: string;
     };
 
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
 function base64UrlToBytes(value: string): Uint8Array {
   return Result.getOrThrow(Base64Url.decode(value));
 }
 
+function canonicalBase64UrlToBytes(value: string): Uint8Array {
+  const bytes = base64UrlToBytes(value);
+  if (Base64Url.encode(bytes) !== value) {
+    throw new Error("Non-canonical base64url encoding.");
+  }
+  return bytes;
+}
+
+function canonicalBase64UrlToString(value: string): string {
+  return utf8Decoder.decode(canonicalBase64UrlToBytes(value));
+}
+
 function decodeBase64UrlDpopJwtHeader(value: string) {
-  return decodeDpopJwtHeaderJson(Result.getOrThrow(Base64Url.decodeString(value)));
+  return decodeDpopJwtHeaderJson(canonicalBase64UrlToString(value));
 }
 
 function decodeBase64UrlDpopJwtPayload(value: string) {
-  return decodeDpopJwtPayloadJson(Result.getOrThrow(Base64Url.decodeString(value)));
+  return decodeDpopJwtPayloadJson(canonicalBase64UrlToString(value));
 }
 
 function dpopThumbprintInput(jwk: DpopPublicJwkType): string {
@@ -108,8 +122,8 @@ export function computeDpopAccessTokenHash(accessToken: string): string {
 }
 
 function publicKeyBytesFromJwk(jwk: DpopPublicJwkType): Uint8Array {
-  const x = base64UrlToBytes(jwk.x);
-  const y = base64UrlToBytes(jwk.y);
+  const x = canonicalBase64UrlToBytes(jwk.x);
+  const y = canonicalBase64UrlToBytes(jwk.y);
   if (x.length !== 32 || y.length !== 32) {
     throw new Error("Invalid P-256 public key coordinate length.");
   }
@@ -170,7 +184,7 @@ export function verifyDpopProof(input: {
       }
     }
 
-    const signature = base64UrlToBytes(parts[2]);
+    const signature = canonicalBase64UrlToBytes(parts[2]);
     const signatureInputHash = sha256(new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
     const verified = p256.verify(
       signature,

@@ -133,12 +133,21 @@ export const redirectMatches = (registered: string, presented: string): boolean 
   );
 };
 
+const PEER_LINKS_DISABLED_MESSAGE =
+  'Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its zxcz Code home (~/.t3 by default).';
+
+// Require explicit `http(s)://` authority syntax without userinfo, query, fragment, backslashes, or control chars before WHATWG URL recovery.
+const RESOURCE_URI_SYNTAX =
+  /^https?:\/\/[^/?#\\@\s\u0000-\u001f\u007f]+(?:\/[^?#\\\s\u0000-\u001f\u007f]*)?$/iu;
+
 const sameResource = (urls: McpOAuthUrls, presented: string | undefined): boolean => {
   if (presented === undefined) return true;
-  // URL.hash misses empty fragments, which RFC 8707 §2 also forbids.
-  if (presented.includes("#")) return false;
+  if (!RESOURCE_URI_SYNTAX.test(presented)) return false;
   try {
     const url = new URL(presented);
+    if (url.search !== "" || url.hash !== "" || url.username !== "" || url.password !== "") {
+      return false;
+    }
     return `${url.origin}${url.pathname.replace(/\/+$/u, "")}` === urls.resource;
   } catch {
     return false;
@@ -352,8 +361,7 @@ const make = Effect.gen(function* () {
       if (peerLink && !(yield* linksEnabled)) {
         return yield* new AuthMcpRegistrationError({
           error: "invalid_client_metadata",
-          error_description:
-            'Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its zxcz Code home (~/.t3 by default).',
+          error_description: PEER_LINKS_DISABLED_MESSAGE,
         });
       }
       const clientId = yield* signClientId(name, redirectUris, peerLink);
@@ -383,6 +391,9 @@ const make = Effect.gen(function* () {
       return yield* new McpOAuthPageError({
         description: "This sign-in link names an unknown app. Start the sign-in again from it.",
       });
+    }
+    if (client.peerLink && !(yield* linksEnabled)) {
+      return yield* new McpOAuthPageError({ description: PEER_LINKS_DISABLED_MESSAGE });
     }
     const redirectUri = request.redirect_uri;
     if (
@@ -469,6 +480,9 @@ const make = Effect.gen(function* () {
   });
 
   const approve: McpOAuth["Service"]["approve"] = Effect.fn("McpOAuth.approve")(function* (input) {
+    if (input.authorization.client.peerLink && !(yield* linksEnabled)) {
+      return yield* new McpOAuthPageError({ description: PEER_LINKS_DISABLED_MESSAGE });
+    }
     const { decision } = input;
     // Read before the approver is checked: "revoke all others" then ends this sign-in whether
     // it lands before the check or after the code is handed out.
@@ -563,7 +577,8 @@ const make = Effect.gen(function* () {
         pending.redirectUri !== redirectUri ||
         pending.resource !== urls.resource ||
         !sameResource(urls, token.resource) ||
-        !(yield* pkceVerifies(verifier, pending.codeChallenge))
+        !(yield* pkceVerifies(verifier, pending.codeChallenge)) ||
+        (pending.peerLink && !(yield* linksEnabled))
       ) {
         return yield* fail("invalid_grant", "The authorization code is invalid or expired.");
       }

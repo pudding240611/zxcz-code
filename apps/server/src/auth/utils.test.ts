@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveAuthClientMetadata, resolveSessionCookieName } from "./utils.ts";
+import {
+  base64UrlEncode,
+  deriveAuthClientMetadata,
+  resolveSessionCookieName,
+  timingSafeEqualBase64Url,
+} from "./utils.ts";
 
 describe("deriveAuthClientMetadata", () => {
   it("labels Electron user agents as Electron instead of Chrome", () => {
@@ -172,5 +177,14 @@ describe("session cookie isolation", () => {
     });
 
     expect(first).toBe(second);
+  });
+});
+
+describe("timingSafeEqualBase64Url", () => {
+  it("rejects padded or non-canonical base64url encodings", () => {
+    const canonical = base64UrlEncode(new Uint8Array([1, 2, 3, 4]));
+    expect(timingSafeEqualBase64Url(canonical, canonical)).toBe(true);
+    expect(timingSafeEqualBase64Url(`${canonical}==`, canonical)).toBe(false);
+    expect(timingSafeEqualBase64Url(canonical, `${canonical}==`)).toBe(false);
   });
 });

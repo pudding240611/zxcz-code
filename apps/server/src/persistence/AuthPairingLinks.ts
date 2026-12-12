@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 import { AuthClientMetadata, AuthEnvironmentScopes } from "@t3tools/contracts";
@@ -141,9 +142,10 @@ export class AuthPairingLinkRepository extends Context.Service<
     readonly create: (
       input: CreateAuthPairingLinkInput,
     ) => Effect.Effect<void, AuthPairingLinkRepositoryError>;
-    readonly consumeAvailable: (
+    readonly consumeAvailable: <E = never>(
       input: ConsumeAuthPairingLinkInput,
-    ) => Effect.Effect<Option.Option<AuthPairingLinkRecord>, AuthPairingLinkRepositoryError>;
+      beforeCommit?: (row: AuthPairingLinkRecord) => Effect.Effect<void, E>,
+    ) => Effect.Effect<Option.Option<AuthPairingLinkRecord>, AuthPairingLinkRepositoryError | E>;
     readonly listActive: (
       input: ListActiveAuthPairingLinksInput,
     ) => Effect.Effect<ReadonlyArray<AuthPairingLinkRecord>, AuthPairingLinkRepositoryError>;
@@ -534,8 +536,11 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const consumeAvailable: AuthPairingLinkRepository["Service"]["consumeAvailable"] = (input) =>
-    consumeAvailablePairingLinkRow(input).pipe(
+  const consumeAvailable: AuthPairingLinkRepository["Service"]["consumeAvailable"] = <E = never>(
+    input: ConsumeAuthPairingLinkInput,
+    beforeCommit?: (row: AuthPairingLinkRecord) => Effect.Effect<void, E>,
+  ): Effect.Effect<Option.Option<AuthPairingLinkRecord>, AuthPairingLinkRepositoryError | E> => {
+    const consumeRow = consumeAvailablePairingLinkRow(input).pipe(
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.consumeAvailable:query",
@@ -559,6 +564,31 @@ export const make = Effect.gen(function* () {
         }),
       ),
     );
+    if (beforeCommit === undefined) {
+      return consumeRow;
+    }
+    return sql
+      .withTransaction(
+        consumeRow.pipe(
+          Effect.tap((rowOption) =>
+            Option.match(rowOption, {
+              onNone: () => Effect.void,
+              onSome: (row) => beforeCommit(row),
+            }),
+          ),
+        ),
+      )
+      .pipe(
+        Effect.mapError((cause): AuthPairingLinkRepositoryError | E =>
+          SqlError.isSqlError(cause)
+            ? new PersistenceSqlError({
+                operation: "AuthPairingLinkRepository.consumeAvailable:transaction",
+                cause,
+              })
+            : cause,
+        ),
+      );
+  };
 
   const listActive: AuthPairingLinkRepository["Service"]["listActive"] = (input) =>
     listActivePairingLinkRows(input).pipe(

@@ -700,4 +700,40 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
       }
     }).pipe(Effect.provide(layerSessionStore())),
   );
+
+  it.effect("rejects non-canonical signatures and tokens with extra dot segments", () =>
+    Effect.gen(function* () {
+      const signer = yield* PayloadSigner.fromSecret(new Uint8Array(32).fill(7));
+      const signature = yield* signer.sign("payload");
+      expect(yield* signer.verify("payload", signature)).toBe(true);
+      expect(yield* signer.verify("payload", `${signature}=`)).toBe(false);
+
+      const sessions = yield* SessionStore.SessionStore;
+      const issued = yield* sessions.issue({
+        subject: "one-time-token",
+        scopes: ["orchestration:read"],
+        proofKeyThumbprint: "thumbprint-extra-segment",
+        renewalWindow: Duration.days(30),
+        client: { label: "Test", deviceType: "desktop" },
+      });
+      const wsTicket = yield* sessions.issueWebSocketToken(issued.sessionId);
+
+      expect((yield* Effect.flip(sessions.verify(`${issued.token}.extra`)))._tag).toBe(
+        "MalformedSessionTokenError",
+      );
+      expect(
+        (yield* Effect.flip(
+          sessions.renew(`${issued.token}.extra`, {
+            proofKeyThumbprint: "thumbprint-extra-segment",
+            ttl: Duration.hours(1),
+            renewalWindow: Duration.days(30),
+            consumeProof: Effect.void,
+          }),
+        ))._tag,
+      ).toBe("MalformedSessionTokenError");
+      expect(
+        (yield* Effect.flip(sessions.verifyWebSocketToken(`${wsTicket.token}.extra`)))._tag,
+      ).toBe("MalformedWebSocketTokenError");
+    }).pipe(Effect.provide(layerSessionStore())),
+  );
 });
