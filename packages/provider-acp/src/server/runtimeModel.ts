@@ -1284,7 +1284,7 @@ export function extractMcpToolCallIdentity(
     if (
       qualified?.[1] &&
       qualified[2] &&
-      /^editor_t3_?code_[0-9a-f]{8}$/.test(qualified[1]) &&
+      /^editor_(?:t3_?code|workspace)_[0-9a-f]{8}$/.test(qualified[1]) &&
       T3_MCP_TOOL_NAMES.has(qualified[2])
     ) {
       return { server: "t3-code", tool: qualified[2] };

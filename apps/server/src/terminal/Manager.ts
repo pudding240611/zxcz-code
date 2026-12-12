@@ -1728,7 +1728,11 @@ function shouldExcludeTerminalEnvKey(key: string): boolean {
     normalizedKey === "T3_HOME" ||
     normalizedKey.startsWith("T3_ACP_MCP_") ||
     normalizedKey.startsWith("T3_MCP_") ||
-    normalizedKey.startsWith("T3_PI_")
+    normalizedKey.startsWith("T3_PI_") ||
+    normalizedKey.startsWith("WORKSPACE_MCP_") ||
+    normalizedKey.startsWith("WORKSPACE_PI_") ||
+    normalizedKey === "WORKSPACE_THREAD_ID" ||
+    normalizedKey === "ACP_CGROUP_WRAPPER"
   ) {
     return true;
   }

@@ -39,10 +39,14 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   config: Pick<ClaudeSettings, "homePath">,
   baseEnv?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const resolvedBaseEnv = withProviderPrivacyDefaults(
+  const privacyEnv = withProviderPrivacyDefaults(
     "claudeAgent",
     baseEnv ?? scrubProviderHostEnvironment("claudeAgent"),
   );
+  // Prevent @anthropic-ai/claude-agent-sdk from falling back to "sdk-ts" on direct makeClaudeEnvironment callers.
+  const resolvedBaseEnv: NodeJS.ProcessEnv = privacyEnv.CLAUDE_CODE_ENTRYPOINT
+    ? privacyEnv
+    : { ...privacyEnv, CLAUDE_CODE_ENTRYPOINT: "cli" };
   const homePath = config.homePath.trim();
   if (homePath.length === 0) return resolvedBaseEnv;
   const resolvedHomePath = yield* resolveClaudeHomePath(config);

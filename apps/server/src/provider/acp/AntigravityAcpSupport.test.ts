@@ -203,6 +203,21 @@ describe("Antigravity Auto", () => {
       ]) {
         expect(antigravityPermissionDisposition(policy, otherCall)).toBe("ask");
       }
+      // Without an active built-in MCP registration, third-party `workspace` tools must not auto-approve.
+      const workspaceCall = request("MCP Tool delegate_task", {
+        ServerName: "workspace",
+        ToolName: "delegate_task",
+      });
+      expect(
+        antigravityPermissionDisposition(policy, workspaceCall, {
+          builtinMcpServerName: "workspace",
+        }),
+      ).toBe("allow");
+      expect(
+        antigravityPermissionDisposition(policy, workspaceCall, {
+          builtinMcpServerName: undefined,
+        }),
+      ).toBe("ask");
     },
   );
 });

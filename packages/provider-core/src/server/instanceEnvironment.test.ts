@@ -279,7 +279,7 @@ describe("mergeProviderInstanceEnvironment", () => {
     });
   });
 
-  it("scrubs T3 host, ACP MCP, Pi MCP, and OTEL variables while keeping unrelated vars", () => {
+  it("scrubs T3 host, ACP MCP, Pi MCP, workspace MCP, and OTEL variables while keeping unrelated vars", () => {
     expect(
       scrubProviderHostEnvironment("codex", {
         PATH: "/bin",
@@ -289,6 +289,11 @@ describe("mergeProviderInstanceEnvironment", () => {
         T3_ACP_MCP_ENDPOINT: "http://127.0.0.1/mcp",
         T3_MCP_URL: "http://127.0.0.1/mcp",
         T3_PI_RUNTIME_MODE: "full-access",
+        WORKSPACE_MCP_ENDPOINT: "http://127.0.0.1/mcp",
+        WORKSPACE_MCP_AUTHORIZATION: "Bearer secret",
+        WORKSPACE_PI_RUNTIME_MODE: "full-access",
+        WORKSPACE_THREAD_ID: "thread-1",
+        ACP_CGROUP_WRAPPER: "1",
         OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:4318",
         CUSTOM_USER_VAR: "keep-me",
       }),

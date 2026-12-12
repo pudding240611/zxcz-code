@@ -3211,6 +3211,15 @@ describe("CursorAdapterV2", () => {
         },
       },
     });
+    assert.deepEqual(cursorMcpServers(mcpSession, new Set(["workspace"])), {
+      "workspace-session": {
+        type: "http",
+        url: "http://127.0.0.1:43123/mcp",
+        headers: {
+          Authorization: "Bearer secret-cursor-mcp-token",
+        },
+      },
+    });
 
     const options = makeCursorAgentOptions({
       apiKey: "secret-cursor-api-key",

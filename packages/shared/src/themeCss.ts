@@ -154,7 +154,7 @@ export const THEME_CSS_HOOKS = [
 
 /** What an agent needs to restyle the app. `theme_read` returns it. */
 export const THEME_GUIDE = [
-  "Themes restyle zxcz Code on web and desktop. Mobile does not use them.",
+  "Themes restyle the workspace app on web and desktop. Mobile does not use them.",
   "",
   "Colors: `canvas` and `accent` (hex) derive a full palette. `colors` overrides single roles, and `variants.light` or `variants.dark` does that for the other appearance. Prefer colors over CSS.",
   `Roles: ${THEME_COLOR_ROLES.join(", ")}.`,
@@ -171,5 +171,5 @@ export const THEME_GUIDE = [
   ...THEME_CSS_HOOKS.map((hook) => `- ${hook.selector}: ${hook.styles}`),
   "",
   "You cannot see the result. Make small changes, then ask the user how it looks.",
-  "To undo, set `t3-code`, the stock zxcz Code theme, or another built-in theme. An empty `current` means the stock theme or no environment theme.",
+  "To undo, set `t3-code` (the stock theme) or another built-in theme. An empty `current` means the stock theme or no environment theme.",
 ].join("\n");

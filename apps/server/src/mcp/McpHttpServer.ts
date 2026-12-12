@@ -68,7 +68,10 @@ import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   MAX_TOOL_OUTPUT_IMAGES,
 } from "@t3tools/shared/toolOutput";
-import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import {
+  resolveLegacyT3ToolAlias,
+  resolveT3McpToolId,
+} from "@t3tools/shared/t3McpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   MCP_TOOL_EXPOSURE_HEADER,
@@ -207,13 +210,18 @@ const linkedPeerSchemas = new Map<string, ReturnType<typeof advertisedJsonSchema
   ),
 );
 
-// Both protocol adapters project the same core list onto their wire format.
+// Both protocol adapters project the same core list onto their wire format and accept legacy `t3_*` call aliases.
 const withLinkedPeerSchemas = <P extends McpProtocol.ProtocolAdapter>(protocol: P): P => ({
   ...protocol,
-  installHandlers: <E>(
+  installHandlers: <E, ACall, ECall>(
     core: {
       readonly tools: {
         readonly list: (invocation: unknown) => Effect.Effect<ReadonlyArray<McpSchema.Tool>, E>;
+        readonly call: (
+          call: { readonly name: string; readonly arguments: Record<string, unknown> },
+          invocation: unknown,
+          beforeHandle?: unknown,
+        ) => Effect.Effect<ACall, ECall>;
       };
     },
     lifecycle: Parameters<P["installHandlers"]>[1],
@@ -236,6 +244,28 @@ const withLinkedPeerSchemas = <P extends McpProtocol.ProtocolAdapter>(protocol: 
                 : new McpSchema.Tool({ ...tool, inputSchema });
             });
           }),
+          call: (
+            call: { readonly name: string; readonly arguments: Record<string, unknown> },
+            invocation: unknown,
+            beforeHandle?: unknown,
+          ) => {
+            const resolvedName = resolveLegacyT3ToolAlias(call.name);
+            if (resolvedName === call.name) {
+              return core.tools.call(call, invocation, beforeHandle);
+            }
+            return core.tools.call({ ...call, name: resolvedName }, invocation, beforeHandle).pipe(
+              Effect.mapError((error) =>
+                typeof error === "object" &&
+                error !== null &&
+                "_tag" in error &&
+                error._tag === "ToolNotFound"
+                  ? (Object.assign(Object.create(Object.getPrototypeOf(error)), error, {
+                      name: call.name,
+                    }) as ECall)
+                  : error,
+              ),
+            );
+          },
         },
       },
       lifecycle,
@@ -1823,10 +1853,11 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
           typeof payload === "object" && payload !== null && !Array.isArray(payload)
             ? (payload as Record<string, unknown>)
             : undefined;
-        const name = typeof record?.name === "string" ? record.name.trim() : "";
-        if (name.length === 0) {
+        const rawName = typeof record?.name === "string" ? record.name.trim() : "";
+        if (rawName.length === 0) {
           return Effect.fail(new McpSchema.InvalidParams({ message: "name is required." }));
         }
+        const name = resolveLegacyT3ToolAlias(rawName);
         if (name === McpToolExposure.TOOL_CALL || name === McpToolExposure.TOOL_SEARCH) {
           return Effect.fail(
             new McpSchema.InvalidParams({ message: `Cannot invoke '${name}' via tool_call.` }),

@@ -1,5 +1,9 @@
 import { AgentFeedbackKind, AgentFeedbackTrace } from "@t3tools/contracts";
-import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import {
+  legacyT3ToolAlias,
+  resolveLegacyT3ToolAlias,
+  resolveT3McpToolId,
+} from "@t3tools/shared/t3McpToolPresentation";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
@@ -237,17 +241,29 @@ export const FEEDBACK_SUBJECT_MESSAGE =
   "Set subject to the exact workspace tool name, CLI command, or `general`.";
 
 // The shared resolver knows the presented tools; the prefix covers the rest, such as these.
-// Codex also registers `t3-code-direct` for zxcz Code tools it keeps out of Code Mode.
-const T3_PREFIX = /^(?:mcp__t3[-_]?code(?:[-_]direct)?__|t3[-_]?code(?:[-_]direct)?[.:/])/iu;
+// Codex also registers `workspace-direct` (and legacy `t3-code-direct`) for tools kept out of Code Mode.
+const T3_PREFIX =
+  /^(?:mcp__(?:workspace(?:[-_]session(?:[-_]\d+)?)?|t3[-_]?code)(?:[-_]direct)?__|(?:workspace(?:[-_]session(?:[-_]\d+)?)?|t3[-_]?code)(?:[-_]direct)?[.:/])/iu;
 
-/** The bare name of a registered zxcz Code tool however a provider prefixed it, else undefined. */
+/** The bare name of a registered workspace tool however a provider prefixed it, else undefined. */
 export const resolveT3ToolName = (name: string, toolNames: ReadonlyArray<string>) => {
-  const tool = resolveT3McpToolId(name) ?? name.replace(T3_PREFIX, "");
-  if (toolNames.includes(tool)) return tool;
-  // OpenCode 2 prefixes tools with `t3-code-<thread>_`, underscores and all: the longest name wins.
+  const stripped = name.replace(T3_PREFIX, "");
+  const resolved = resolveT3McpToolId(name) ?? stripped;
+  const canonical = resolveLegacyT3ToolAlias(resolved);
+  if (toolNames.includes(canonical)) return canonical;
+  if (toolNames.includes(resolved)) return resolved;
+  const legacy = legacyT3ToolAlias(canonical);
+  if (legacy !== undefined && toolNames.includes(legacy)) return legacy;
+  // OpenCode 2 prefixes tools with `workspace-session-<thread>_` (or legacy `t3-code-<thread>_`): longest wins.
   if (!/^(?:t3-code-|workspace-)/iu.test(name)) return undefined;
   return toolNames
-    .filter((candidate) => name.endsWith(`_${candidate}`))
+    .filter((candidate) => {
+      const legacyCandidate = legacyT3ToolAlias(candidate);
+      return (
+        name.endsWith(`_${candidate}`) ||
+        (legacyCandidate !== undefined && name.endsWith(`_${legacyCandidate}`))
+      );
+    })
     .toSorted((a, b) => b.length - a.length)[0];
 };
 

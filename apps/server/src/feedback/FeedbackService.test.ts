@@ -37,6 +37,7 @@ import {
   FEEDBACK_AWAITING_APPROVAL_NOTE,
   FeedbackInput,
   FeedbackStorageError,
+  resolveFeedbackSubject,
 } from "./FeedbackReport.ts";
 import { listFeedbackReports } from "./FeedbackList.ts";
 import * as Feedback from "./FeedbackService.ts";
@@ -515,9 +516,16 @@ it.effect(
         for (const subject of ["", "acme payments roadmap", "mcp__other__t3_thread_read"]) {
           const error = yield* Effect.flip(feedback.submit({ ...input, subject }, fromThread));
           expect(error.message).toBe(
-            "Set subject to the exact zxcz Code tool name, the t3 command, or `general`.",
+            "Set subject to the exact workspace tool name, CLI command, or `general`.",
           );
         }
+        // Legacy `t3_*` and current `workspace` namespaces both resolve against the registered inventory.
+        expect(resolveFeedbackSubject("mcp__t3_code__t3_thread_read", ["thread_read"])).toBe(
+          "thread_read",
+        );
+        expect(resolveFeedbackSubject("mcp__workspace__memory_search", ["memory_search"])).toBe(
+          "memory_search",
+        );
         const refused = (report: Partial<typeof input>, caller: Feedback.FeedbackCaller) =>
           Effect.flip(feedback.submit({ ...input, ...report }, caller)).pipe(
             Effect.map((error) => error.message),

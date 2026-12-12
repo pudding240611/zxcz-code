@@ -623,6 +623,7 @@ export interface AcpAdapterV2Flavor {
   readonly permissionDisposition?: (
     policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
     request: EffectAcpSchema.RequestPermissionRequest,
+    context?: { readonly builtinMcpServerName?: string | undefined },
   ) => AcpPermissionDisposition;
   readonly approvalOptions?: (
     request: EffectAcpSchema.RequestPermissionRequest,
@@ -2567,13 +2568,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           itemIdentityVersion = thread.nativeMetadata?.itemIdentityVersion;
         };
         const terminalEnvironmentBySessionId = new Map<string, NodeJS.ProcessEnv>();
+        const builtinMcpServerBySessionId = new Map<string, string>();
         interface PendingTerminalEnvironment {
           readonly environment: NodeJS.ProcessEnv | undefined;
+          readonly builtinMcpServerName: string | undefined;
           readonly claimUnknownSession: boolean;
           readonly sessionId: string | null;
         }
+        const mcpServerNameOf = (mcpContext: AcpMcpContext): string | undefined => {
+          const name = mcpContext.servers[0]?.name;
+          return typeof name === "string" ? name : undefined;
+        };
+        const initialMcpContext = yield* readMcpContext(input.threadId);
         let pendingTerminalEnvironment: PendingTerminalEnvironment | null = {
-          environment: (yield* readMcpContext(input.threadId)).processEnvironment,
+          environment: initialMcpContext.processEnvironment,
+          builtinMcpServerName: mcpServerNameOf(initialMcpContext),
           claimUnknownSession: input.initialNativeThreadId === undefined,
           sessionId: input.initialNativeThreadId ?? null,
         };
@@ -2583,6 +2592,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ): void => {
           pendingTerminalEnvironment = {
             environment: mcpContext.processEnvironment,
+            builtinMcpServerName: mcpServerNameOf(mcpContext),
             claimUnknownSession: false,
             sessionId: sessionId ?? null,
           };
@@ -2590,6 +2600,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const prepareClaimableTerminalEnvironment = (mcpContext: AcpMcpContext): void => {
           pendingTerminalEnvironment = {
             environment: mcpContext.processEnvironment,
+            builtinMcpServerName: mcpServerNameOf(mcpContext),
             claimUnknownSession: true,
             sessionId: null,
           };
@@ -2599,12 +2610,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           mcpContext: AcpMcpContext,
         ): void => {
           const environment = mcpContext.processEnvironment;
+          const builtinMcpServerName = mcpServerNameOf(mcpContext);
           pendingTerminalEnvironment = null;
           if (environment === undefined) {
             terminalEnvironmentBySessionId.delete(sessionId);
           } else {
             terminalEnvironmentBySessionId.set(sessionId, environment);
           }
+          if (builtinMcpServerName === undefined) {
+            builtinMcpServerBySessionId.delete(sessionId);
+          } else {
+            builtinMcpServerBySessionId.set(sessionId, builtinMcpServerName);
+          }
+        };
+        const builtinMcpServerForSession = (sessionId: string): string | undefined => {
+          const remembered = builtinMcpServerBySessionId.get(sessionId);
+          if (remembered !== undefined) return remembered;
+          if (pendingTerminalEnvironment === null) return undefined;
+          return pendingTerminalEnvironment.sessionId === sessionId ||
+            (pendingTerminalEnvironment.sessionId === null &&
+              pendingTerminalEnvironment.claimUnknownSession)
+            ? pendingTerminalEnvironment.builtinMcpServerName
+            : undefined;
         };
         const clientTerminals: AcpClientTerminals | undefined =
           options.clientTerminals === undefined
@@ -8372,7 +8399,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const dispositionFor = (
                 policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
                 request: EffectAcpSchema.RequestPermissionRequest,
-              ) => (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request);
+              ) =>
+                flavor.permissionDisposition !== undefined
+                  ? flavor.permissionDisposition(policy, request, {
+                      builtinMcpServerName: builtinMcpServerForSession(request.sessionId),
+                    })
+                  : acpPermissionDisposition(policy, request);
               // Kiro leaves the kind off the permission request for a `tool_call` it already
               // sent, so policy takes it and the call's changed paths from that tool. Tool ids
               // are only unique within a session and these are the root session's tools, so

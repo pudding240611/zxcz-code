@@ -182,9 +182,9 @@ export function antigravitySessionMode(
   return modeId === "yolo" || modeId === "auto_edit" ? "default" : modeId;
 }
 
-// Only calls that name T3's server: before agy 1.5.8 "Running <tool>" names no server, so another
-// MCP server's tool of the same name would pass.
-const ANTIGRAVITY_T3_MCP_TITLE = /^Run mcp_(?:t3-code|workspace)_(?<tool>[A-Za-z0-9_]+)\??$/;
+// Only calls that name the active built-in server: before agy 1.5.8 "Running <tool>" names no
+// server, so another MCP server's tool of the same name would pass.
+const ANTIGRAVITY_T3_MCP_TITLE = /^Run mcp_(?<server>t3-code|workspace)_(?<tool>[A-Za-z0-9_]+)\??$/;
 
 // call_mcp_tool is the one call whose rawInput names a server and tool; in every other call
 // rawInput is the tool's own arguments.
@@ -205,33 +205,57 @@ const isAntigravityT3McpTool = (
   );
 };
 
-function isAntigravityT3McpRequest(request: EffectAcpSchema.RequestPermissionRequest): boolean {
+function isAntigravityT3McpRequest(
+  request: EffectAcpSchema.RequestPermissionRequest,
+  allowedServerNames: ReadonlySet<string>,
+): boolean {
+  if (allowedServerNames.size === 0) return false;
   const title = request.toolCall.title?.trim() ?? "";
   const rawInput = unknownRecord(request.toolCall.rawInput);
   const proxiedTool = ANTIGRAVITY_PROXIED_MCP_TITLE.exec(title)?.groups?.tool;
   if (proxiedTool !== undefined) {
     return (
-      (rawInput?.ServerName === "workspace" || rawInput?.ServerName === "t3-code") &&
+      typeof rawInput?.ServerName === "string" &&
+      allowedServerNames.has(rawInput.ServerName) &&
       rawInput.ToolName === proxiedTool &&
       isAntigravityT3McpTool(proxiedTool, unknownRecord(rawInput.Arguments))
     );
   }
   if (typeof rawInput?.CommandLine === "string") return false;
-  const tool = ANTIGRAVITY_T3_MCP_TITLE.exec(title)?.groups?.tool;
-  return tool !== undefined && isAntigravityT3McpTool(tool, rawInput);
+  const match = ANTIGRAVITY_T3_MCP_TITLE.exec(title);
+  const server = match?.groups?.server;
+  const tool = match?.groups?.tool;
+  return (
+    server !== undefined &&
+    allowedServerNames.has(server) &&
+    tool !== undefined &&
+    isAntigravityT3McpTool(tool, rawInput)
+  );
 }
+
+const DEFAULT_ANTIGRAVITY_BUILTIN_MCP_SERVERS: ReadonlySet<string> = new Set([
+  "workspace",
+  "t3-code",
+]);
 
 export function antigravityPermissionDisposition(
   policy: AcpRuntimePolicy,
   request: EffectAcpSchema.RequestPermissionRequest,
+  context?: { readonly builtinMcpServerName?: string | undefined },
 ) {
   const disposition = acpPermissionDisposition(policy, request);
   if (disposition === "deny") return "deny";
+  const allowedServerNames =
+    context === undefined
+      ? DEFAULT_ANTIGRAVITY_BUILTIN_MCP_SERVERS
+      : context.builtinMcpServerName === undefined
+        ? new Set<string>()
+        : new Set([context.builtinMcpServerName]);
   // T3 authorizes its own MCP server, so Auto and Auto-accept edits run it unasked, as Claude does.
   if (
     (policy.runtimeMode === "auto" || policy.runtimeMode === "auto-accept-edits") &&
     (policy.approvalPolicy === undefined || policy.approvalPolicy === "never") &&
-    isAntigravityT3McpRequest(request)
+    isAntigravityT3McpRequest(request, allowedServerNames)
   ) {
     return "allow";
   }

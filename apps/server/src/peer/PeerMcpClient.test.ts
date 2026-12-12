@@ -447,3 +447,181 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
     expect(yield* Fiber.join(waiting)).toEqual({ modes: "approval-required/plan" });
   }),
 );
+
+it.effect(
+  "negotiates legacy t3_* tool names on older peers only on definitive Tool not found",
+  () =>
+    Effect.gen(function* () {
+      const calledTools: Array<string> = [];
+      const http = HttpClient.make((request) =>
+        Effect.gen(function* () {
+          const body =
+            request.body._tag === "Uint8Array"
+              ? (JSON.parse(new TextDecoder().decode(request.body.body)) as {
+                  readonly method?: string;
+                  readonly params?: { readonly name?: string };
+                })
+              : {};
+          if (body.method === "initialize") {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }), {
+                status: 200,
+                headers: { "mcp-session-id": "legacy-session" },
+              }),
+            );
+          }
+          if (body.method === "notifications/initialized") {
+            return HttpClientResponse.fromWeb(request, new Response("", { status: 202 }));
+          }
+          const toolName = body.params?.name ?? "";
+          calledTools.push(toolName);
+          if (toolName === "thread_read") {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  error: { code: -32602, message: "Tool 'thread_read' not found" },
+                }),
+                { status: 200 },
+              ),
+            );
+          }
+          if (toolName === "t3_thread_read") {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  result: { content: [{ type: "text", text: '{"modes":"legacy-ok"}' }] },
+                }),
+                { status: 200 },
+              ),
+            );
+          }
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                error: { code: -32602, message: "Invalid arguments" },
+              }),
+              { status: 200 },
+            ),
+          );
+        }),
+      );
+      const box = descriptorOf("environment-legacy-peer", "LegacyBox");
+      const context = yield* Layer.build(
+        PeerMcpClient.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(HttpClient.HttpClient, http),
+              Layer.mock(PeerLinks.PeerLinks)({
+                resolve: () =>
+                  Effect.succeed({
+                    link: {
+                      environmentId: box.environmentId,
+                      label: box.label,
+                      urls: ["https://peer.example"],
+                      access: "auto",
+                      linkedAt: DateTime.makeUnsafe(0),
+                      expiresAt: DateTime.makeUnsafe(1),
+                      lastReachedAt: null,
+                      lastError: null,
+                    },
+                    url: "https://peer.example",
+                    token: "fixture",
+                    capabilities: box.capabilities,
+                  }),
+                recordOutcome: () => Effect.void,
+                recordExpiry: () => Effect.void,
+              }),
+            ),
+          ),
+        ),
+      );
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+
+      expect(
+        yield* client.call({
+          environmentId: box.environmentId,
+          tool: "thread_read",
+          arguments: {},
+          limits: { runtimeMode: "full-access", interactionMode: "default" },
+          success: Result,
+        }),
+      ).toEqual({ modes: "legacy-ok" });
+      // Second call uses the cached legacy prefix without a redundant round-trip.
+      expect(
+        yield* client.call({
+          environmentId: box.environmentId,
+          tool: "thread_read",
+          arguments: {},
+          limits: { runtimeMode: "full-access", interactionMode: "default" },
+          success: Result,
+        }),
+      ).toEqual({ modes: "legacy-ok" });
+      // Argument errors are never retried under another name.
+      const invalid = yield* client
+        .call({
+          environmentId: box.environmentId,
+          tool: "thread_send",
+          arguments: {},
+          limits: { runtimeMode: "full-access", interactionMode: "default" },
+          success: Result,
+        })
+        .pipe(Effect.flip);
+      expect(invalid.message).toBe("Invalid arguments");
+      expect(calledTools).toEqual([
+        "thread_read",
+        "t3_thread_read",
+        "t3_thread_read",
+        "t3_thread_send",
+      ]);
+    }),
+);
+
+it.effect("accepts inbound legacy t3_* aliases over HTTP without listing them", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const CurrentToolkit = Toolkit.make(
+        Tool.make("thread_read", {
+          description: "Current server tool.",
+          success: Result,
+          dependencies: [McpInvocationContext.McpInvocationContext],
+        }),
+      );
+      const handlers = McpToolAccess.toLayer(CurrentToolkit, {
+        thread_read: McpToolAccess.reads(() =>
+          Effect.map(McpInvocationContext.McpInvocationContext, (scope) => {
+            const ceiling = McpInvocationContext.clientModeCeiling(scope.client);
+            return { modes: `${ceiling.runtimeMode}/${ceiling.interactionMode}` };
+          }),
+        ),
+      });
+      const box = descriptorOf("environment-current-server", "CurrentBox");
+      const b = yield* servePeer(box, McpHttpServer.toolkitRegistration(CurrentToolkit, handlers));
+      const context = yield* Layer.build(
+        layerLinkingEnvironment(descriptorOf("environment-old-hub", "OldHub")),
+      );
+      const links = Context.get(context, PeerLinks.PeerLinks);
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      yield* linkTo(links, b);
+
+      expect(
+        yield* client.call({
+          environmentId: box.environmentId,
+          tool: "t3_thread_read",
+          arguments: {},
+          limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+          success: Result,
+        }),
+      ).toEqual({ modes: "approval-required/plan" });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

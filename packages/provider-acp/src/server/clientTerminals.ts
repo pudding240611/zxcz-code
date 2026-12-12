@@ -252,14 +252,17 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             options.environment ??
             scrubProviderHostEnvironment("acp", yield* HostProcess.Environment);
           const inheritedEnvironment = Object.fromEntries(
-            Object.entries(baseEnvironment).filter(
-              ([name]) =>
-                !name.toUpperCase().startsWith("T3_ACP_MCP_") &&
-                !name.toUpperCase().startsWith("WORKSPACE_MCP_") &&
-                name.toUpperCase() !== "T3CODE_THREAD_ID" &&
-                name.toUpperCase() !== "WORKSPACE_THREAD_ID" &&
-                name.toUpperCase() !== "WORKSPACE_THREAD_ID",
-            ),
+            Object.entries(baseEnvironment).filter(([name]) => {
+              const key = name.toUpperCase();
+              return (
+                !key.startsWith("T3_ACP_MCP_") &&
+                !key.startsWith("WORKSPACE_MCP_") &&
+                !key.startsWith("WORKSPACE_PI_") &&
+                key !== "T3CODE_THREAD_ID" &&
+                key !== "WORKSPACE_THREAD_ID" &&
+                key !== "ACP_CGROUP_WRAPPER"
+              );
+            }),
           );
           const sessionEnvironment = options.environmentForSession?.(request.sessionId);
           const environment = mergeEnvironments(isWindows, [

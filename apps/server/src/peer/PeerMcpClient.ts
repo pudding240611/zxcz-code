@@ -6,6 +6,7 @@ import {
   type OrchestrationV2LinkedSender,
   type RuntimeMode,
 } from "@t3tools/contracts";
+import { legacyT3ToolAlias } from "@t3tools/shared/t3McpToolPresentation";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -113,6 +114,13 @@ const make = Effect.gen(function* () {
   // One MCP session per peer and address, reused across calls. The peer keeps
   // sessions in memory, so a restart there answers 404 and we start a new one.
   const sessions = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+  // Tracks peers running an older server whose wire names still use the `t3_` prefix.
+  const legacyToolPeers = yield* Ref.make<ReadonlySet<string>>(new Set());
+
+  const isToolNotFoundRpcError = (
+    error: { readonly code: number; readonly message: string },
+    toolName: string,
+  ) => error.code === -32602 && error.message === `Tool '${toolName}' not found`;
 
   const post = (url: string, token: string, body: unknown, headers: Record<string, string>) =>
     httpClient.execute(
@@ -212,7 +220,7 @@ const make = Effect.gen(function* () {
                 .join("/"),
             };
       const sessionKey = `${input.environmentId} ${resolved.url}`;
-      const callOnce = (sessionId: string) =>
+      const callOnce = (sessionId: string, toolName: string) =>
         post(
           resolved.url,
           resolved.token,
@@ -220,7 +228,7 @@ const make = Effect.gen(function* () {
             jsonrpc: "2.0",
             id: 1,
             method: "tools/call",
-            params: { name: input.tool, arguments: input.arguments },
+            params: { name: toolName, arguments: input.arguments },
           },
           {
             ...limitHeader,
@@ -229,44 +237,74 @@ const make = Effect.gen(function* () {
             "mcp-protocol-version": PROTOCOL_VERSION,
           },
         );
-      const existing = (yield* Ref.get(sessions)).get(sessionKey);
-      const sessionId = existing ?? (yield* openSession(resolved, limitHeader));
-      // The initialized session outlives a tool request, including a long wait or cancellation.
-      if (existing === undefined) {
-        yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, sessionId));
+      const executeToolCall = Effect.fnUntraced(function* (toolName: string) {
+        const existing = (yield* Ref.get(sessions)).get(sessionKey);
+        const sessionId = existing ?? (yield* openSession(resolved, limitHeader));
+        // The initialized session outlives a tool request, including a long wait or cancellation.
+        if (existing === undefined) {
+          yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, sessionId));
+        }
+        let response = yield* callOnce(sessionId, toolName);
+        if (response.status === 404) {
+          const renewed = yield* openSession(resolved, limitHeader);
+          yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, renewed));
+          yield* Ref.update(legacyToolPeers, (current) => {
+            if (!current.has(sessionKey)) return current;
+            const next = new Set(current);
+            next.delete(sessionKey);
+            return next;
+          });
+          response = yield* callOnce(renewed, toolName);
+        }
+        if (response.status === 401) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+          });
+        }
+        if (response.status === 403) return yield* linkedEnvironmentsOffThere;
+        if (response.status !== 200) {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: `The linked environment answered HTTP ${response.status}.`,
+          });
+        }
+        yield* recordLinkExpiry(resolved.link, response.headers);
+        return yield* decodeToolCallResponse(
+          responseJson(response.headers["content-type"], yield* response.text),
+        ).pipe(
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "The linked environment answered in an unexpected shape.",
+              }),
+          ),
+        );
+      });
+      const legacyAlias = legacyT3ToolAlias(input.tool);
+      const preferLegacy =
+        legacyAlias !== undefined && (yield* Ref.get(legacyToolPeers)).has(sessionKey);
+      const primaryTool = preferLegacy ? legacyAlias : input.tool;
+      let body = yield* executeToolCall(primaryTool);
+      if (
+        body.error !== undefined &&
+        legacyAlias !== undefined &&
+        isToolNotFoundRpcError(body.error, primaryTool)
+      ) {
+        const fallbackTool = preferLegacy ? input.tool : legacyAlias;
+        const retried = yield* executeToolCall(fallbackTool);
+        if (retried.error === undefined || !isToolNotFoundRpcError(retried.error, fallbackTool)) {
+          body = retried;
+          yield* Ref.update(legacyToolPeers, (current) => {
+            const next = new Set(current);
+            if (preferLegacy) next.delete(sessionKey);
+            else next.add(sessionKey);
+            return next;
+          });
+        }
       }
-      let response = yield* callOnce(sessionId);
-      if (response.status === 404) {
-        const renewed = yield* openSession(resolved, limitHeader);
-        yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, renewed));
-        response = yield* callOnce(renewed);
-      }
-      if (response.status === 401) {
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message:
-            "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
-        });
-      }
-      if (response.status === 403) return yield* linkedEnvironmentsOffThere;
-      if (response.status !== 200) {
-        return yield* new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: `The linked environment answered HTTP ${response.status}.`,
-        });
-      }
-      yield* recordLinkExpiry(resolved.link, response.headers);
-      const body = yield* decodeToolCallResponse(
-        responseJson(response.headers["content-type"], yield* response.text),
-      ).pipe(
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: "The linked environment answered in an unexpected shape.",
-            }),
-        ),
-      );
       if (body.error !== undefined) {
         return Result.fail(
           new OrchestratorMcpFailure({ code: "invalid_request", message: body.error.message }),

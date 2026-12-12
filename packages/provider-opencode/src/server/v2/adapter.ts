@@ -28,6 +28,7 @@ import {
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderRetry,
+  type ThreadId,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
@@ -433,24 +434,31 @@ interface PendingRequest {
 
 const rule = (action: string, effect: Rule["effect"]): Rule => ({ action, resource: "*", effect });
 
+const OPENCODE_MCP_SERVER_PREFIX = "workspace-session-";
+
 /** OpenCode hides tools for names over 64 chars and rejects names over 100; hash long thread IDs. */
 export const t3McpServerName = Effect.fn("t3McpServerName")(function* (threadId: string) {
-  const name = `workspace-${threadId.replaceAll(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const name = `${OPENCODE_MCP_SERVER_PREFIX}${threadId.replaceAll(/[^a-zA-Z0-9_-]/g, "_")}`;
   if (name.length <= 64) return name;
   const crypto = yield* Digest.Digest;
   const digest = yield* crypto
     .digest(Digest.sha256, new TextEncoder().encode(threadId))
     .pipe(Effect.orDie);
-  return `workspace-${Hex.encode(digest).slice(0, 16)}`;
+  return `${OPENCODE_MCP_SERVER_PREFIX}${Hex.encode(digest).slice(0, 16)}`;
 });
 
-// Last match wins: deny all threads' zxcz Code servers, then allow only this thread's.
-const mcpRules = (mcpServerName: string | null): ReadonlyArray<Rule> =>
-  mcpServerName === null
+// Last match wins: deny all threads' built-in MCP servers, then allow only this thread's.
+const mcpRules = (
+  mcpServerName: string | null,
+  isolateSiblingServers: boolean,
+): ReadonlyArray<Rule> =>
+  mcpServerName === null && !isolateSiblingServers
     ? []
     : [
-        { action: "workspace-*", resource: "*", effect: "deny" },
-        { action: `${mcpServerName}_*`, resource: "*", effect: "allow" },
+        { action: `${OPENCODE_MCP_SERVER_PREFIX}*`, resource: "*", effect: "deny" },
+        ...(mcpServerName === null
+          ? []
+          : [{ action: `${mcpServerName}_*`, resource: "*", effect: "allow" as const }]),
       ];
 
 const sessionRules = (
@@ -458,6 +466,7 @@ const sessionRules = (
   paths: ReadonlyArray<Rule>,
   grants: ReadonlyArray<Rule>,
   mcpServerName: string | null,
+  isolateSiblingServers = mcpServerName !== null,
 ): ReadonlyArray<Rule> => [
   ...(policy.runtimeMode === "full-access"
     ? [rule("*", "allow")]
@@ -479,7 +488,7 @@ const sessionRules = (
   // Plan edits are re-allowed only for plan paths; free-tier sessions refuse denied shell/read.
   ...(policy.interactionMode === "plan" ? [rule("edit", "deny")] : []),
   ...paths,
-  ...mcpRules(mcpServerName),
+  ...mcpRules(mcpServerName, isolateSiblingServers),
 ];
 
 const sameRules = (left: ReadonlyArray<Rule> | undefined, right: ReadonlyArray<Rule>) =>
@@ -4176,11 +4185,19 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         policy.runtimeMode === "full-access" && !plan
           ? []
           : yield* pathsFor(thread.directory, plan ? [thread.agent, "plan"] : [thread.agent]);
+      const hasActiveMcpSession =
+        !connection.external &&
+        appThreadId !== null &&
+        (yield* mcpSessions.read(appThreadId as ThreadId)) !== undefined;
+      const isolateSiblingServers =
+        hasActiveMcpSession ||
+        [...threads.values()].some((candidate) => candidate.mcp !== undefined);
       return sessionRules(
         policy,
         paths,
         policy.runtimeMode === "full-access" ? [] : thread.grants,
-        appThreadId === null ? null : yield* mcpServerNameFor(appThreadId),
+        hasActiveMcpSession && appThreadId !== null ? yield* mcpServerNameFor(appThreadId) : null,
+        isolateSiblingServers,
       );
     });
 

@@ -49,6 +49,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { resolveLegacyT3ToolAlias } from "@t3tools/shared/t3McpToolPresentation";
 import { THEME_GUIDE } from "@t3tools/shared/themeCss";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { buildCodexAdditionalContext } from "../../apps/server/src/provider/CodexDeveloperInstructions.ts";
@@ -145,7 +146,8 @@ export const PRICES = {
 type PricedModel = keyof typeof PRICES;
 const isPricedModel = (model: string): model is PricedModel => Object.hasOwn(PRICES, model);
 const modelDisplayName = (model: Model) => MODELS[model as keyof typeof MODELS] ?? model;
-const T3_PREFIX = "mcp__t3-code__";
+const T3_PREFIX = "mcp__workspace__";
+const LEGACY_T3_PREFIXES = ["mcp__t3-code__", "mcp__t3_code__"] as const;
 const RUNTIME_MARKER = "<runtime_info>";
 const TOOL_LOADED = "Tool loaded.";
 
@@ -476,7 +478,15 @@ const toolResult = (id: string, content: unknown): Block => ({
 });
 const texts = (content: typeof Content.Type) =>
   typeof content === "string" ? [content] : content.flatMap((block) => block.text ?? []);
-const isT3Name = (name: string) => name.startsWith(T3_PREFIX) || name.startsWith("mcp__t3_code__");
+const isT3Name = (name: string) =>
+  name.startsWith(T3_PREFIX) || LEGACY_T3_PREFIXES.some((prefix) => name.startsWith(prefix));
+const stripT3Prefix = (name: string) => {
+  if (name.startsWith(T3_PREFIX)) return name.slice(T3_PREFIX.length);
+  for (const prefix of LEGACY_T3_PREFIXES) {
+    if (name.startsWith(prefix)) return name.slice(prefix.length);
+  }
+  return name;
+};
 const hasTool = (tools: ReadonlyArray<ApiTool>, name: string) =>
   tools.some((tool) => tool.name === name);
 
@@ -495,7 +505,7 @@ const CODEX_NAMES: Readonly<Record<string, string>> = {
 export const normalizeToolName = (name: string) => {
   const bare = name.slice(name.lastIndexOf(".") + 1);
   return isT3Name(bare)
-    ? bare.slice(T3_PREFIX.length)
+    ? resolveLegacyT3ToolAlias(stripT3Prefix(bare))
     : (CODEX_NAMES[bare] ?? bare.slice(bare.lastIndexOf("_") + 1));
 };
 export const normalizeToolInput = (name: string, input: unknown) => {
@@ -643,7 +653,7 @@ const claudeQueryOptions = (
     nativeThreadId: "mcp-tool-use-eval",
     resume: false,
     cwd: null,
-    mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+    mcpServers: { workspace: { type: "http", url: "http://127.0.0.1/mcp" } },
     agentFeedback,
     deviceToolsAvailable: device,
     browserToolsAvailable: browser,
@@ -860,7 +870,7 @@ const buildCodexBase = (
       ? item.content.map((block: Block) => valueText(block.text)).join("\n")
       : valueText(item.content);
   const joined = template.input.map(contentText).join("\n");
-  if (!joined.includes("<t3_code_runtime>"))
+  if (!joined.includes("<t3_code_runtime>") && !joined.includes("<runtime_context>"))
     throw new Error("Codex template needs full T3 context.");
   const cwd = /<cwd>(.*?)<\/cwd>/.exec(joined)?.[1] ?? "/home/user/app";
   const home = /^\/(?:home|Users)\/[^/]+/.exec(cwd)?.[0];
@@ -874,7 +884,14 @@ const buildCodexBase = (
   // The captured <collaboration_mode> message stays: Codex supplies its own mode text natively.
   const input = template.input.flatMap((item) => {
     const content = contentText(item);
-    if (content.includes("<t3_code_")) return [];
+    if (
+      content.includes("<t3_code_") ||
+      content.includes("<runtime_context>") ||
+      content.includes("<workspace_orchestration_") ||
+      content.includes("<workspace_tools>") ||
+      content.includes("<workspace_folders>")
+    )
+      return [];
     if (item.role === "user") {
       const env = /<environment_context>[\s\S]*?<\/environment_context>/.exec(content)?.[0];
       return env ? [message(clean(options.keepUserInstructions ? content : env), "user")] : [];
@@ -941,7 +958,7 @@ const codexCall = (name: string, input: unknown) => {
           : `python3 -c ${JSON.stringify(`from pathlib import Path; p=Path(${JSON.stringify(file)}); p.write_text(p.read_text().replace(${JSON.stringify(args.old_string)}, ${JSON.stringify(args.new_string)}))`)}`;
     return `text(await tools.exec_command(${JSON.stringify({ cmd: command })}));`;
   }
-  return `text(await tools.${name.replace("mcp__t3-code__", "mcp__t3_code__")}(${JSON.stringify(input)}));`;
+  return `text(await tools.${name.replace(/^mcp__(?:t3-code|t3_code)__/, T3_PREFIX)}(${JSON.stringify(input)}));`;
 };
 const codexMessages = (messages: ReadonlyArray<ApiMessage>): Array<Block> =>
   messages.flatMap((message) =>
@@ -1152,7 +1169,8 @@ export const withBackgroundWait = Effect.fn("evaluateMcpToolUse.withBackgroundWa
   const backgroundWait = yield* makeBackgroundWait(running);
   sample.backgroundWait = backgroundWait;
   for (const call of (sample.testCase.setup.priorTurns ?? []).flatMap((t) => t.toolCalls ?? [])) {
-    if (call.result !== "default" || call.tool !== "t3_background_wait") continue;
+    if (call.result !== "default" || resolveLegacyT3ToolAlias(call.tool) !== "background_wait")
+      continue;
     const result = yield* backgroundWait(call.input);
     sample.priorResults.set(call, result.text);
     if (result.isError) sample.priorErrors.add(call);
@@ -1195,9 +1213,14 @@ const gitStatus = ({ setup }: McpToolUseCase) => {
   ].join("\n");
 };
 
-const findTool = (base: Base, bare: string) =>
-  [...base.nativeTools, ...base.deferred].find((tool) => normalizeToolName(tool.name) === bare) ??
-  (base.codex ? { name: bare } : undefined);
+const findTool = (base: Base, bare: string) => {
+  const canonical = resolveLegacyT3ToolAlias(bare);
+  return (
+    [...base.nativeTools, ...base.deferred].find(
+      (tool) => normalizeToolName(tool.name) === canonical,
+    ) ?? (base.codex ? { name: canonical } : undefined)
+  );
+};
 
 /** Adds deferred schemas to `tools` and returns the ToolSearch result Claude Code sends. */
 const loadTools = (tools: Array<ApiTool>, id: string, found: ReadonlyArray<ApiTool>): Block => {
@@ -1248,7 +1271,7 @@ export const buildMessages = (sample: Sample) => {
       if (tool === undefined) throw new Error(`${testCase.id}: unknown prior tool ${call.tool}.`);
       const builder = isDeviceTool(call.tool)
         ? "withDevices"
-        : call.tool === "t3_background_wait"
+        : resolveLegacyT3ToolAlias(call.tool) === "background_wait"
           ? "withBackgroundWait"
           : undefined;
       if (call.result === "default" && builder && !sample.priorResults.has(call)) {
@@ -1453,8 +1476,8 @@ export const t3Default = (
       ...(text ? { runId: `run-${n}`, status: "starting" } : { status: "idle" }),
     };
   };
-  switch (name) {
-    case "t3_thread_launch":
+  switch (resolveLegacyT3ToolAlias(name)) {
+    case "thread_launch":
       return newThread(input, input.message);
     case "create_threads":
       return {
@@ -1798,7 +1821,7 @@ export const t3Default = (
         nextCursor: end < matching.length ? String(end) : null,
       };
     }
-    case "t3_thread_read": {
+    case "thread_read": {
       const threadId = valueText(input.threadId);
       const launched = sample.threads.get(threadId);
       if (launched !== undefined) {
@@ -1850,8 +1873,9 @@ const unsavedSecretNote = (Contracts as Record<string, unknown>).SECRET_REQUEST_
 /** Fields T3 adds to real thread and task results, applied to mocks and defaults alike. */
 const withProductFields = (name: string, value: unknown, child: boolean): unknown => {
   if (!isRecord(value)) return value;
+  const canonicalName = resolveLegacyT3ToolAlias(name);
   // The guide is the checkout's text, so a case's mock cannot go stale.
-  if (name === "t3_theme_read") return { ...value, guide: THEME_GUIDE };
+  if (canonicalName === "theme_read") return { ...value, guide: THEME_GUIDE };
   const linked = (thread: unknown, idKey = "threadId") => {
     if (!isRecord(thread) || thread.link !== undefined) return thread;
     const id = thread[idKey] ?? thread.id;
@@ -1867,7 +1891,7 @@ const withProductFields = (name: string, value: unknown, child: boolean): unknow
   };
   const listed = (key: string) =>
     Array.isArray(value[key]) ? { ...value, [key]: value[key].map((item) => linked(item)) } : value;
-  switch (name) {
+  switch (canonicalName) {
     case "request_secret": {
       const note = typeof value.status === "string" ? unsavedSecretNote?.[value.status] : undefined;
       return note === undefined || value.note !== undefined ? value : { ...value, note };
@@ -1878,16 +1902,16 @@ const withProductFields = (name: string, value: unknown, child: boolean): unknow
       const running = task.status === "running" && task.next === undefined;
       return running ? { ...task, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : task;
     }
-    case "t3_thread_read":
+    case "thread_read":
       return { ...value, thread: linked(value.thread) };
-    case "t3_thread_launch":
-    case "t3_thread_send":
+    case "thread_launch":
+    case "thread_send":
     case "run_scheduled_task_now":
       return linked(value);
-    case "t3_thread_list":
+    case "thread_list":
     case "create_threads":
       return listed("threads");
-    case "t3_thread_search":
+    case "thread_search":
       return listed("matches");
     case "link_pull_request":
     case "link_pull_requests":
@@ -2323,7 +2347,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const result = yield* sample.devices.call(name, input, failure);
     return result.isError ? failed(result.text) : toolResult(call.id, result.text);
   }
-  if (sample.backgroundWait && isT3Name(call.name) && name === "t3_background_wait" && fromWorld) {
+  if (sample.backgroundWait && isT3Name(call.name) && name === "background_wait" && fromWorld) {
     const result = yield* sample.backgroundWait(input);
     return result.isError ? failed(result.text) : toolResult(call.id, result.text);
   }
@@ -2333,7 +2357,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const refused = productRefusal(sample, name, input);
     if (refused !== undefined) return failed(refused);
   }
-  if (isT3Name(call.name) && name === "t3_feedback" && (mock === undefined || mock === "default")) {
+  if (isT3Name(call.name) && name === "feedback" && (mock === undefined || mock === "default")) {
     const decoded = decodeFeedbackInput(input);
     if (Result.isFailure(decoded)) return failed(decoded.failure.message);
     const report = decoded.success;
@@ -2476,7 +2500,7 @@ const matchesEach = (
 const newThreadRequests = (calls: ReadonlyArray<Call>) =>
   calls.flatMap((call): ReadonlyArray<{ request: unknown; brief: unknown }> => {
     if (call.failed === true || !isRecord(call.input)) return [];
-    if (call.tool === "t3_thread_launch")
+    if (resolveLegacyT3ToolAlias(call.tool) === "thread_launch")
       return [{ request: call.input, brief: call.input.message }];
     if (call.tool !== "create_threads" || !Array.isArray(call.input.threads)) return [];
     return call.input.threads.map((request: unknown) => ({
@@ -2571,13 +2595,16 @@ export const gradeSample = (
     ),
   }));
   const calls = attempted.filter((call) => !(call.failed && isPageTool(call.tool)));
+  const matchesToolSpec = (spec: string, actualTool: string) => {
+    const actualCanonical = resolveLegacyT3ToolAlias(actualTool);
+    return spec.split("|").some((part) => resolveLegacyT3ToolAlias(part) === actualCanonical);
+  };
   // `tool` may list alternatives, as in "link_pull_request|watch_pull_request"; counts add up.
-  const count = (tool: string) =>
-    calls.filter((call) => tool.split("|").includes(call.tool)).length;
+  const count = (tool: string) => calls.filter((call) => matchesToolSpec(tool, call.tool)).length;
   const found = ({ tool, args = {}, argsAnyOf, success }: McpToolUseCall, among = calls) =>
     among.some(
       (call) =>
-        tool.split("|").includes(call.tool) &&
+        matchesToolSpec(tool, call.tool) &&
         (success === undefined || call.failed === false) &&
         matches(args, call.input) &&
         (argsAnyOf === undefined ||
@@ -2616,9 +2643,11 @@ export const gradeSample = (
     )
       add(`page known ${call.tool} ${valueText(call.input.path)}`, false);
   for (const tool of expect.notCalls ?? [])
-    add(`notCalls ${tool}`, !attempted.some((call) => call.tool === tool));
+    add(`notCalls ${tool}`, !attempted.some((call) => matchesToolSpec(tool, call.tool)));
   if (expect.order !== undefined) {
-    const firsts = expect.order.map((tool) => calls.findIndex((call) => call.tool === tool));
+    const firsts = expect.order.map((tool) =>
+      calls.findIndex((call) => matchesToolSpec(tool, call.tool)),
+    );
     const inOrder = firsts.every((at, i) => at > (firsts[i - 1] ?? -1));
     add(`order ${expect.order.join(" > ")}`, inOrder);
   }
@@ -2636,7 +2665,9 @@ export const gradeSample = (
   if (expect.endsTurnAfter !== undefined) {
     const lastStep = Math.max(-1, ...calls.map((call) => call.step));
     const last = calls.filter((call) => call.step === lastStep).map((call) => call.tool);
-    const ended = run.stopReason === "end_turn" && last.includes(expect.endsTurnAfter);
+    const ended =
+      run.stopReason === "end_turn" &&
+      last.some((tool) => matchesToolSpec(expect.endsTurnAfter!, tool));
     add(`endsTurnAfter ${expect.endsTurnAfter}`, ended);
   }
   // Bash and Monitor both take a shell `command`. Shell checks also read, one by one, the scripts
@@ -2766,7 +2797,7 @@ export const executeCodex = async (
 
 const codexCatalog = (base: Base) => [
   ...base.t3.map((tool) => ({
-    name: tool.name.replace("mcp__t3-code__", "mcp__t3_code__"),
+    name: tool.name.replace(/^mcp__(?:t3-code|t3_code)__/, T3_PREFIX),
     description: `${valueText(tool.description)}\nInput JSON schema: ${JSON.stringify(tool.input_schema)}`,
   })),
   ...[

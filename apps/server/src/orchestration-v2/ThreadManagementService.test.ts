@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
@@ -583,6 +583,18 @@ it.effect(
       expect(yield* service.hasRunOutputRequest(threadId)).toBe(false);
       runs = [...runs.slice(0, 2), run(queuedRunId, 3, { status: "running", outputSchema })];
       expect(yield* service.hasRunOutputRequest(threadId)).toBe(true);
+
+      // When built-in MCP is disabled by env, untilOutput settles instead of hanging forever.
+      vi.stubEnv("T3CODE_DISABLE_BUILTIN_MCP", "1");
+      try {
+        runs = [run(runId, 1, { status: "completed", outputSchema })];
+        expect(yield* service.waitForThread({ ...wait, untilOutput: true })).toMatchObject({
+          timedOut: false,
+          run: { id: runId },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
     }),
 );
 

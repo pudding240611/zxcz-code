@@ -1,8 +1,9 @@
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
 import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import { RENAMED_T3_MCP_TOOLS } from "@t3tools/shared/t3McpToolPresentation";
 
-export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
+export const PI_T3_MCP_EXTENSION_FILENAME = "pi-workspace-mcp-extension.ts";
 
 export const T3_MCP_URL_ENV = "WORKSPACE_MCP_URL";
 export const T3_MCP_BEARER_ENV = "WORKSPACE_MCP_BEARER_TOKEN";
@@ -32,6 +33,17 @@ const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
+const RENAMED_T3_TOOLS = new Set(${JSON.stringify([...RENAMED_T3_MCP_TOOLS])});
+const LEGACY_MCP_PREFIX = /^mcp__t3[-_]code__/i;
+const migrateLegacyToolName = (name: string): string => {
+  if (!LEGACY_MCP_PREFIX.test(name)) return name;
+  const rawTool = name.replace(LEGACY_MCP_PREFIX, "");
+  const canonical =
+    rawTool.startsWith("t3_") && RENAMED_T3_TOOLS.has(rawTool.slice(3))
+      ? rawTool.slice(3)
+      : rawTool;
+  return \`mcp__workspace__\${canonical}\`;
+};
 
 type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
@@ -875,12 +887,17 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   };
 
   reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
-    const active = pi.getActiveTools();
+    const rawActive = pi.getActiveTools();
+    const migratedActive = [...new Set(rawActive.map(migrateLegacyToolName))];
+    const activeChanged =
+      migratedActive.length !== rawActive.length ||
+      migratedActive.some((name, index) => name !== rawActive[index]);
+    const active = activeChanged ? migratedActive : rawActive;
     for (const name of active) if (inactive.has(name)) restoreActive.add(name);
     const restored = [...restoreActive].filter((name) => !inactive.has(name));
     for (const name of restored) restoreActive.delete(name);
     const keptActive = active.filter((name) => !inactive.has(name));
-    if (keptActive.length !== active.length || restored.length > 0) {
+    if (activeChanged || keptActive.length !== active.length || restored.length > 0) {
       pi.setActiveTools([...new Set([...keptActive, ...restored])]);
     }
     if (!supportsExposure) return;

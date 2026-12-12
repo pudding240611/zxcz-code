@@ -303,7 +303,7 @@ export function ThreadMcpApp(props: {
         platform: "mobile",
         locale: current.formattingLocale,
         timeZone: current.environmentTimeZone,
-        userAgent: `t3-code/${Constants.expoConfig?.version ?? "0.0.0"}`,
+        userAgent: `workspace-host/${Constants.expoConfig?.version ?? "0.0.0"}`,
         deviceCapabilities: { touch: true, hover: false },
         safeAreaInsets: isFullscreen
           ? { top: 0, right: current.insets.right, bottom: 0, left: current.insets.left }

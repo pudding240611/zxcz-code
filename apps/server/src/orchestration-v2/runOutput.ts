@@ -37,14 +37,25 @@ export const isProviderCommand = (message: {
   (["/compact", "/logout"].includes(message.text.trim().toLowerCase()) ||
     parseGoalCommand(message) !== null);
 
+export const BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE =
+  "Structured output requires built-in workspace MCP tools, which are disabled on this server (T3CODE_DISABLE_BUILTIN_MCP=1).";
+
+/** True when `T3CODE_DISABLE_BUILTIN_MCP` disables per-thread built-in MCP registration. */
+export const isBuiltinMcpDisabledByEnv = (): boolean => {
+  const raw = process.env.T3CODE_DISABLE_BUILTIN_MCP?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+};
+
 /** Why a message cannot be asked for a result under this schema, or null when it can. */
 export const outputRequestProblem = (
   schema: OutputSchema,
   message: { readonly text: string; readonly attachments?: ReadonlyArray<unknown> | undefined },
 ): string | null =>
-  isProviderCommand(message)
-    ? "A command cannot be asked for a result. Ask for it in a message."
-    : outputSchemaProblem(schema);
+  isBuiltinMcpDisabledByEnv()
+    ? BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE
+    : isProviderCommand(message)
+      ? "A command cannot be asked for a result. Ask for it in a message."
+      : outputSchemaProblem(schema);
 
 /** Appended to the turn's prompt: the agent learns the shape and how to hand the result back. */
 export const outputInstructions = (schema: OutputSchema): string =>

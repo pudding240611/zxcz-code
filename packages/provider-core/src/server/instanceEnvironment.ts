@@ -70,6 +70,10 @@ export function scrubProviderHostEnvironment(
         key.startsWith("T3_ACP_MCP_") ||
         key.startsWith("T3_MCP_") ||
         key.startsWith("T3_PI_") ||
+        key.startsWith("WORKSPACE_MCP_") ||
+        key.startsWith("WORKSPACE_PI_") ||
+        key === "WORKSPACE_THREAD_ID" ||
+        key === "ACP_CGROUP_WRAPPER" ||
         key.startsWith("OTEL_")
       )
         return false;

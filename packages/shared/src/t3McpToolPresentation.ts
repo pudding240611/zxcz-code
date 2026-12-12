@@ -113,12 +113,19 @@ const T3_MCP_SERVER_ALIASES = new Set([
   "workspace",
   "workspace-direct",
   "workspace_direct",
+  "workspace-session",
+  "workspace_session",
   "t3-code",
   "t3_code",
   "t3code",
   "t3-code-direct",
   "t3_code_direct",
 ]);
+
+const isWorkspaceMcpServerAlias = (server: string): boolean => {
+  const normalized = server.toLowerCase();
+  return T3_MCP_SERVER_ALIASES.has(normalized) || /^workspace[-_]session[-_]\d+$/i.test(normalized);
+};
 
 const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   link_pull_request: tool(
@@ -456,6 +463,68 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
 };
 
+/**
+ * All 41 built-in MCP tools whose wire names moved from `t3_<name>` to `<name>`.
+ * Used for inbound legacy-alias compatibility and outbound mixed-version negotiation.
+ */
+export const RENAMED_T3_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "attachment_prepare_upload",
+  "attachment_discard",
+  "thread_send_attachments",
+  "environment_read",
+  "environment_preferences_update",
+  "feedback",
+  "workflow_stop",
+  "background_wait",
+  "thread_list",
+  "thread_read",
+  "thread_update",
+  "thread_send",
+  "thread_wait",
+  "thread_watch",
+  "thread_unwatch",
+  "thread_interrupt",
+  "environment_links",
+  "environment_link",
+  "environment_unlink",
+  "preview_list",
+  "preview_close",
+  "project_list",
+  "project_read",
+  "project_create",
+  "project_update",
+  "project_delete",
+  "project_clone",
+  "thread_launch",
+  "theme_read",
+  "theme_set",
+  "thread_organize",
+  "queue",
+  "pending_request",
+  "thread_configure",
+  "thread_transfer",
+  "thread_search",
+  "submit_output",
+  "workflow",
+  "worktree_handoff",
+  "worktree_status",
+  "worktree_list",
+]);
+
+/** Maps a legacy `t3_<name>` tool name back to its current unprefixed wire name. */
+export function resolveLegacyT3ToolAlias(name: string): string {
+  if (name.startsWith("t3_")) {
+    const unprefixed = name.slice(3);
+    if (RENAMED_T3_MCP_TOOLS.has(unprefixed)) return unprefixed;
+  }
+  return name;
+}
+
+/** Returns the legacy `t3_<name>` wire name for a renamed built-in tool, or undefined. */
+export function legacyT3ToolAlias(name: string): string | undefined {
+  return RENAMED_T3_MCP_TOOLS.has(name) ? `t3_${name}` : undefined;
+}
+
 // Register unprefixed tool names alongside legacy `t3_*` keys so both new sessions and historical threads resolve identically.
 const T3_MCP_TOOLS_WITH_ALIASES: Record<string, T3McpToolDefinition> = { ...T3_MCP_TOOLS };
 for (const [key, def] of Object.entries(T3_MCP_TOOLS)) {
@@ -497,15 +566,13 @@ function parseT3McpToolName(value: string): string | null {
   const mcpMatch = /^mcp__(?<server>.+?)__(?<tool>.+)$/i.exec(label);
   if (mcpMatch?.groups) {
     const { server, tool } = mcpMatch.groups;
-    return server !== undefined &&
-      tool !== undefined &&
-      T3_MCP_SERVER_ALIASES.has(server.toLowerCase())
+    return server !== undefined && tool !== undefined && isWorkspaceMcpServerAlias(server)
       ? tool
       : null;
   }
 
   const namespaceMatch =
-    /^(?<server>workspace[-_]direct|workspace|t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
+    /^(?<server>workspace[-_]session(?:[-_]\d+)?|workspace[-_]direct|workspace|t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
       label,
     );
   if (namespaceMatch?.groups) {
@@ -513,7 +580,7 @@ function parseT3McpToolName(value: string): string | null {
   }
 
   const prefixed =
-    /^(?:(?:mcp[-_]{1,2})?(?:workspace|t3[-_ ]?code)|zxcz code)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(
+    /^(?:(?:mcp[-_]{1,2})?(?:workspace(?:[-_]session(?:[-_]\d+)?)?|t3[-_ ]?code)|zxcz code)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(
       label,
     );
   const candidate = prefixed?.groups?.tool ?? label;
@@ -529,7 +596,9 @@ function parseT3McpToolName(value: string): string | null {
 
 export function resolveT3McpToolId(toolName: string | null | undefined): string | null {
   const name = toolName == null ? null : resolveT3McpToolName(toolName);
-  return name !== null && Object.hasOwn(T3_MCP_TOOLS_WITH_ALIASES, name) ? name : null;
+  return name !== null && Object.hasOwn(T3_MCP_TOOLS_WITH_ALIASES, name)
+    ? resolveLegacyT3ToolAlias(name)
+    : null;
 }
 
 type SummaryInput = Readonly<Record<string, unknown>>;

@@ -4,6 +4,7 @@ import {
   T3_MCP_TOOL_NAMES,
   resolveT3McpSummaryAction,
   resolveT3McpToolDefinition,
+  resolveT3McpToolId,
   resolveT3McpToolPresentation,
 } from "./t3McpToolPresentation.ts";
 
@@ -90,5 +91,8 @@ describe("new unprefixed workspace names and legacy t3_* compatibility", () => {
     expect(resolveT3McpSummaryAction("mcp__workspace__queue", { action: "list" })).toBe(
       "queue-list",
     );
+    expect(resolveT3McpToolId("t3-code.t3_thread_wait")).toBe("thread_wait");
+    expect(resolveT3McpToolId("workspace-session.thread_read")).toBe("thread_read");
+    expect(resolveT3McpToolId("workspace-session-2.thread_read")).toBe("thread_read");
   });
 });

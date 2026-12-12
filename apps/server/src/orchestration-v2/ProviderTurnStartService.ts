@@ -84,7 +84,12 @@ import {
   isSlashCommandMessage,
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
-import { isProviderCommand, outputInstructions } from "./runOutput.ts";
+import {
+  BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE,
+  isBuiltinMcpDisabledByEnv,
+  isProviderCommand,
+  outputInstructions,
+} from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -1039,6 +1044,19 @@ export const layer: Layer.Layer<
           title: "WebCodex remote workspace was removed",
           error: new RetiredWebCodexProjectError({}),
           message: RetiredWebCodexGuard.RETIRED_WEBCODEX_PROJECT_ERROR,
+        });
+        return;
+      }
+      if (
+        run.outputSchema !== undefined &&
+        !isProviderCommand(providerMessage) &&
+        isBuiltinMcpDisabledByEnv()
+      ) {
+        yield* settleStartFailure({
+          signal: "structured-output-unavailable",
+          title: "Structured output unavailable",
+          error: new Error(BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE),
+          message: BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE,
         });
         return;
       }

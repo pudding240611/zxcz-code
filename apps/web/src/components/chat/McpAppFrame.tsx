@@ -259,7 +259,7 @@ export function McpAppFrame(props: {
         platform: isElectron ? "desktop" : "web",
         locale: getI18nSnapshot().formattingLocale ?? getI18nSnapshot().locale,
         timeZone: current.environmentTimeZone,
-        userAgent: `t3-code/${APP_VERSION}`,
+        userAgent: `workspace-host/${APP_VERSION}`,
         deviceCapabilities: {
           touch: window.matchMedia("(pointer: coarse)").matches,
           hover: window.matchMedia("(hover: hover)").matches,

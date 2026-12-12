@@ -16,6 +16,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { legacyT3ToolAlias } from "@t3tools/shared/t3McpToolPresentation";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -31,7 +32,11 @@ import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
-import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
+import {
+  mcpToolSession,
+  type AcpMcpBridgeError,
+  type McpToolSession,
+} from "../mcp/AcpMcpStdioBridge.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
@@ -223,17 +228,28 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
       S["Type"],
       ThreadServerUnreachableError | ThreadToolFailedError | ThreadToolMissingError
     > {
-      const raw = yield* session.call(tool, args).pipe(
-        Effect.mapError((cause) =>
-          cause.rpcError === undefined
-            ? new ThreadServerUnreachableError({ origin, cause })
-            : // Effect's MCP server words an unknown or hidden tool exactly this way.
-              cause.rpcError.code === -32602 &&
-                cause.rpcError.message === `Tool '${tool}' not found`
-              ? new ThreadToolMissingError({ tool })
-              : new ThreadToolFailedError({ tool, detail: rpcErrorDetail(cause.rpcError) }),
-        ),
-      );
+      const isToolMissing = (cause: AcpMcpBridgeError, calledTool: string) =>
+        cause.rpcError?.code === INVALID_PARAMS &&
+        cause.rpcError.message === `Tool '${calledTool}' not found`;
+      const mapCallError = (cause: AcpMcpBridgeError, calledTool: string) =>
+        cause.rpcError === undefined
+          ? new ThreadServerUnreachableError({ origin, cause })
+          : // Effect's MCP server words an unknown or hidden tool exactly this way.
+            isToolMissing(cause, calledTool)
+            ? new ThreadToolMissingError({ tool })
+            : new ThreadToolFailedError({ tool, detail: rpcErrorDetail(cause.rpcError) });
+      const legacyAlias = legacyT3ToolAlias(tool);
+      const raw = yield* session
+        .call(tool, args)
+        .pipe(
+          Effect.catch((cause) =>
+            legacyAlias !== undefined && isToolMissing(cause, tool)
+              ? session
+                  .call(legacyAlias, args)
+                  .pipe(Effect.mapError((retryCause) => mapCallError(retryCause, legacyAlias)))
+              : Effect.fail(mapCallError(cause, tool)),
+          ),
+        );
       const result = yield* decodeToolResult(raw).pipe(Effect.mapError(() => unexpected(tool)));
       if (result.isError === true) {
         return yield* new ThreadToolFailedError({ tool, detail: toolFailureDetail(result) });

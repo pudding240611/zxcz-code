@@ -214,14 +214,25 @@ export function cursorRuntimeAgentPolicy(
   };
 }
 
+function pickWorkspaceMcpServerName(existingNames?: ReadonlySet<string>): string {
+  if (existingNames === undefined || !existingNames.has("workspace")) return "workspace";
+  if (!existingNames.has("workspace-session")) return "workspace-session";
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `workspace-session-${suffix}`;
+    if (!existingNames.has(candidate)) return candidate;
+  }
+}
+
 export function cursorMcpServers(
   session: McpProviderSession.McpProviderSessionConfig | undefined,
+  existingNames?: ReadonlySet<string>,
 ): Record<string, McpServerConfig> | undefined {
   if (session === undefined) {
     return undefined;
   }
+  const serverName = pickWorkspaceMcpServerName(existingNames);
   return {
-    workspace: {
+    [serverName]: {
       type: "http",
       url: session.endpoint,
       headers: {
@@ -3050,9 +3061,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             let context: ActiveCursorTurn | null = null;
             // A send-time set replaces the create-time set, so the workspace servers go only here and are
             // read again each turn from mcp.json and mcp-disabled.json; both merge with settingSources.
+            const workspaceMcpServers = yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy);
             const turnMcpServers = {
-              ...(yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy)),
-              ...mcpServers,
+              ...workspaceMcpServers,
+              ...cursorMcpServers(mcpSession, new Set(Object.keys(workspaceMcpServers))),
             };
             let starting = true;
             const sdkRun = yield* agent.session
