@@ -7,7 +7,9 @@ import {
   type PeerLinkThreadControlError,
   type PeerLinkThreadReadError,
   PEER_LINK_THREAD_HISTORY_ROUTE,
+  PEER_LINK_THREAD_INTERRUPT_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
+  PEER_LINK_THREAD_RESPOND_ROUTE,
   PEER_LINK_THREAD_SEND_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
   RunId,
@@ -32,6 +34,7 @@ import { HttpRouter, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { TestClock } from "effect/testing";
 
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
@@ -90,6 +93,7 @@ const serveBox = Effect.gen(function* () {
   const sentMessages = yield* Ref.make<ReadonlyArray<{ threadId: ThreadId; text: string }>>([]);
   const interruptedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
   const dispatchedCommands = yield* Ref.make<ReadonlyArray<unknown>>([]);
+  const failThreadRecords = yield* Ref.make(false);
   const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: (threadId) =>
       Effect.gen(function* () {
@@ -116,6 +120,9 @@ const serveBox = Effect.gen(function* () {
       }),
     getThreadRecords: () =>
       Effect.gen(function* () {
+        if (yield* Ref.get(failThreadRecords)) {
+          return yield* Effect.fail("projection read failed" as never);
+        }
         const records = yield* Ref.get(linkedRunRecords);
         return {
           runs: records.runs,
@@ -187,6 +194,7 @@ const serveBox = Effect.gen(function* () {
     sentMessages,
     interruptedThreads,
     dispatchedCommands,
+    failThreadRecords,
   };
 });
 
@@ -809,6 +817,167 @@ it.effect(
           ),
         ).toEqual({ reason: "incompatible", label: "Box" });
         expect(yield* Ref.get(b.bearers)).toEqual([]);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+it.effect(
+  "authenticates before parsing bodies, caps oversized/chunked control payloads, fails closed on respond record reads, and blocks redirects",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptop;
+        const http = yield* HttpClient.HttpClient;
+        yield* linkTo(a.links, b, "full-access");
+        const { token } = yield* a.links.resolve(box.environmentId);
+
+        // Unauthenticated requests with malformed or oversized JSON get 401 before body parsing.
+        for (const route of [
+          PEER_LINK_THREAD_SEND_ROUTE,
+          PEER_LINK_THREAD_INTERRUPT_ROUTE,
+          PEER_LINK_THREAD_RESPOND_ROUTE,
+        ]) {
+          const unauth = yield* http.execute(
+            HttpClientRequest.post(`${b.url}${route}`).pipe(
+              HttpClientRequest.bodyText("not-json", "application/json"),
+            ),
+          );
+          expect(unauth.status, route).toBe(401);
+        }
+
+        // Authenticated oversized body (Content-Length) and chunked stream (> 1 MiB) get 413.
+        const hugeMessage = "x".repeat(1024 * 1024 + 64);
+        const hugePayload = JSON.stringify({ threadId: boxThread, message: hugeMessage });
+        const fixedTooLarge = yield* http.execute(
+          HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_SEND_ROUTE}`).pipe(
+            HttpClientRequest.setHeaders({ authorization: `Bearer ${token}` }),
+            HttpClientRequest.bodyText(hugePayload, "application/json"),
+          ),
+        );
+        expect(fixedTooLarge.status).toBe(413);
+        expect(yield* fixedTooLarge.json).toEqual({ error: "body_too_large" });
+
+        const hugeBytes = new TextEncoder().encode(hugePayload);
+        const midpoint = Math.floor(hugeBytes.byteLength / 2);
+        const chunkedResponse = yield* http.execute(
+          HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_SEND_ROUTE}`).pipe(
+            HttpClientRequest.setHeaders({ authorization: `Bearer ${token}` }),
+            HttpClientRequest.bodyStream(
+              Stream.fromIterable([hugeBytes.subarray(0, midpoint), hugeBytes.subarray(midpoint)]),
+              { contentType: "application/json" },
+            ),
+          ),
+        );
+        expect(chunkedResponse.status).toBe(413);
+        expect(yield* chunkedResponse.json).toEqual({
+          error: "body_too_large",
+        });
+
+        // Relay maps 413 to invalid_request without tainting the link as unreachable.
+        const tooLargeError = yield* a.relay
+          .send({
+            environmentId: box.environmentId,
+            threadId: boxThread,
+            message: hugeMessage,
+          })
+          .pipe(Effect.flip);
+        expect({ reason: tooLargeError.reason, label: tooLargeError.label }).toEqual({
+          reason: "invalid_request",
+          label: "Box",
+        });
+
+        // Projection read failure on respond fails closed and never dispatches runtime-request.respond.
+        yield* Ref.set(b.dispatchedCommands, []);
+        yield* Ref.set(b.failThreadRecords, true);
+        const respondFailed = yield* http.execute(
+          HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_RESPOND_ROUTE}`).pipe(
+            HttpClientRequest.setHeaders({ authorization: `Bearer ${token}` }),
+            HttpClientRequest.bodyJsonUnsafe({
+              threadId: boxThread,
+              requestId: RuntimeRequestId.make("approval:1"),
+              decision: "accept",
+            }),
+          ),
+        );
+        expect(respondFailed.status).toBe(500);
+        expect(yield* respondFailed.json).toEqual({ error: "thread_control_failed" });
+        expect(yield* Ref.get(b.dispatchedCommands)).toEqual([]);
+        yield* Ref.set(b.failThreadRecords, false);
+
+        // PeerThreadRelay never follows 307 redirects with the peer bearer token.
+        const redirectModes: Array<string | undefined> = [];
+        const redirectRelayLayer = PeerThreadRelay.layer.pipe(
+          Layer.provide(Layer.succeed(PeerLinks.PeerLinks, a.links)),
+          Layer.provide(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) =>
+                Effect.gen(function* () {
+                  const init = yield* Effect.serviceOption(FetchHttpClient.RequestInit);
+                  redirectModes.push(init._tag === "Some" ? init.value.redirect : undefined);
+                  return HttpClientResponse.fromWeb(
+                    request,
+                    new Response(null, {
+                      status: 307,
+                      headers: { location: "https://other.example/stolen" },
+                    }),
+                  );
+                }),
+              ),
+            ),
+          ),
+        );
+        const redirectRelay = Context.get(
+          yield* Layer.build(redirectRelayLayer),
+          PeerThreadRelay.PeerThreadRelay,
+        );
+        const redirectError = yield* redirectRelay
+          .send({
+            environmentId: box.environmentId,
+            threadId: boxThread,
+            message: "do not follow",
+          })
+          .pipe(Effect.flip);
+        expect({ reason: redirectError.reason, label: redirectError.label }).toEqual({
+          reason: "unreachable",
+          label: "Box",
+        });
+        expect(redirectModes).toEqual(["manual"]);
+
+        // A peer session revoked or disabled mid-upload is rechecked before dispatching.
+        yield* Ref.set(b.sentMessages, []);
+        const releaseUpload = yield* Deferred.make<void>();
+        const uploadStarted = yield* Deferred.make<void>();
+        const uploadBytes = new TextEncoder().encode(
+          JSON.stringify({ threadId: boxThread, message: "revoked mid-upload" }),
+        );
+        const splitAt = Math.floor(uploadBytes.byteLength / 2);
+        const pausedStream = Stream.concat(
+          Stream.fromEffect(
+            Deferred.succeed(uploadStarted, undefined).pipe(
+              Effect.as(uploadBytes.subarray(0, splitAt)),
+            ),
+          ),
+          Stream.fromEffect(
+            Deferred.await(releaseUpload).pipe(Effect.as(uploadBytes.subarray(splitAt))),
+          ),
+        );
+        const inFlight = yield* Effect.forkScoped(
+          http.execute(
+            HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_SEND_ROUTE}`).pipe(
+              HttpClientRequest.setHeaders({ authorization: `Bearer ${token}` }),
+              HttpClientRequest.bodyStream(pausedStream, { contentType: "application/json" }),
+            ),
+          ),
+        );
+        yield* Deferred.await(uploadStarted);
+        const activeSession = (yield* b.linkedSessions)[0]!;
+        yield* b.auth.revokeSession(activeSession.sessionId);
+        yield* Deferred.succeed(releaseUpload, undefined);
+        const revokedResponse = yield* Fiber.join(inFlight);
+        expect(revokedResponse.status).toBe(401);
+        expect(yield* Ref.get(b.sentMessages)).toEqual([]);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

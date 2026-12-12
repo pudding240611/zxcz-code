@@ -17,7 +17,9 @@ import {
   linkRequestInitialMachine,
   linkRequestTarget,
   linkRequestTargetName,
+  offersLinkedEnvironments,
   rankMachinesByHint,
+  supportsPeerLinks,
 } from "./linkRequest.ts";
 
 const item = {
@@ -28,6 +30,20 @@ const asked = { url: "https://box.example.ts.net", label: "Box" };
 const accessLabel = (access: string) => `<${access}>`;
 
 describe("linkRequestDisplay", () => {
+  it("distinguishes peer-link support from offering new links when the setting is off", () => {
+    const disabledConfig = {
+      environment: { capabilities: { peerLinks: true } },
+      settings: { linkedEnvironmentsEnabled: false },
+    } as Pick<ServerConfig, "environment" | "settings">;
+    expect(supportsPeerLinks(disabledConfig)).toBe(true);
+    expect(offersLinkedEnvironments(disabledConfig)).toBe(false);
+    expect(
+      supportsPeerLinks({
+        environment: { capabilities: { peerLinks: false } },
+      } as Pick<ServerConfig, "environment">),
+    ).toBe(false);
+  });
+
   it("names the environment linked and the access the user chose", () => {
     expect(
       linkRequestDisplay(

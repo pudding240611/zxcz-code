@@ -1926,6 +1926,7 @@ interface ActiveAcpTurn {
     }
   >;
   interrupted: boolean;
+  abortedBeforePrompt?: boolean;
   finalized: boolean;
   finalizedStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
   promptSettled: boolean;
@@ -9614,6 +9615,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           status,
           startedAt: context.startedAt,
           completedAt,
+          ...(status === "interrupted" && context.abortedBeforePrompt === true
+            ? { promptDropped: true as const }
+            : {}),
           ...(status === "running" || status === "pending"
             ? {}
             : {
@@ -9925,6 +9929,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   providerTurnId: context.providerTurnId,
                   runOrdinal: context.input.runOrdinal,
                   status: settledStatus,
+                  ...(settledStatus === "interrupted" && context.abortedBeforePrompt === true
+                    ? { promptDropped: true as const }
+                    : {}),
                   failure: null,
                   threadDisposition,
                 },
@@ -10905,7 +10912,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   } else {
                     rollbackOfferedAppContext();
                   }
-                  if (context.finalized || followsAgentWorkState || superseded()) return;
+                  if (
+                    context.finalized ||
+                    (followsAgentWorkState && context.abortedBeforePrompt !== true) ||
+                    superseded()
+                  )
+                    return;
                   // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
                   const watchedOutcome =
                     settle.checkPromptOutcome === undefined ||
@@ -11483,13 +11495,50 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     sequence: ++context.appContextSequence,
                   }
                 : undefined;
+            let latestSubmittedText = turnInput.message.text;
+            let activePrompt = promptParts?.prompt;
             yield* followPrompt(
               context,
               (superseded) =>
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () =>
+                        (turnInput.resolveLatestMessageText === undefined
+                          ? Effect.succeed(activePrompt!)
+                          : Effect.gen(function* () {
+                              while (true) {
+                                const latestText = yield* turnInput.resolveLatestMessageText!();
+                                if (latestText === null) return null;
+                                if (latestText === latestSubmittedText) {
+                                  return activePrompt!;
+                                }
+                                const rebuilt = yield* resolvePromptParts(
+                                  {
+                                    ...turnInput,
+                                    message: { ...turnInput.message, text: latestText },
+                                  },
+                                  requestedSessionId,
+                                ).pipe(Effect.option);
+                                // Never fall back to the stale prompt on rebuild failure; cancel instead.
+                                if (Option.isNone(rebuilt)) return null;
+                                latestSubmittedText = latestText;
+                                activePrompt = rebuilt.value.prompt;
+                              }
+                            })
+                        ).pipe(
+                          Effect.flatMap((prompt) =>
+                            prompt === null
+                              ? Effect.sync(() => {
+                                  context.abortedBeforePrompt = true;
+                                  context.interrupted = true;
+                                  return {
+                                    stopReason: "cancelled",
+                                  } satisfies EffectAcpSchema.PromptResponse;
+                                })
+                              : runtime.prompt({ prompt }, promptOptions),
+                          ),
+                        ),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(

@@ -24,6 +24,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as ByteSize from "effect/ByteSize";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -35,10 +36,16 @@ import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import {
+  HttpIncomingMessage,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
+import { API_MAX_BODY_BYTES } from "../http.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { isActiveRun, isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
 import {
@@ -154,13 +161,10 @@ const admitLink = Effect.gen(function* () {
 });
 
 /**
- * Admits a peer link's session for control mutations (`send`, `interrupt`, `respond`): refuses
- * read-only links, enforces `linkOrigin` fencing below full access, and enforces the effective
- * runtime/interaction mode ceiling (link access narrowed by optional `T3-Mode-Limit`).
+ * Authenticates a peer link session for control mutations (`send`, `interrupt`, `respond`) before
+ * any request body is read: refuses read-only links and computes the effective mode ceiling.
  */
-const admitLinkControl = Effect.fn("linkThreadHttp.admitLinkControl")(function* (
-  threadId: ThreadId,
-) {
+const admitLinkControlSession = Effect.gen(function* () {
   const session = yield* admitLinkSession;
   if (HttpServerResponse.isHttpServerResponse(session)) return session;
   if (session.client.access === "read-only") {
@@ -185,6 +189,23 @@ const admitLinkControl = Effect.fn("linkThreadHttp.admitLinkControl")(function* 
       ? undefined
       : { organization: session.managedPolicy.organization, maxRuntimeMode };
   const limits = narrowToCeiling(rawLimits, managedCeiling) ?? rawLimits;
+  return {
+    client: session.client,
+    limits,
+  };
+});
+
+/**
+ * Revalidates the peer control session after the body has been read and authorizes the target
+ * thread: enforces `linkOrigin` fencing below full access and checks the thread's mode ceiling.
+ */
+const admitLinkControlThread = Effect.fn("linkThreadHttp.admitLinkControlThread")(function* (
+  threadId: ThreadId,
+) {
+  // Re-check session validity and linkedEnvironmentsEnabled after reading the body so a
+  // revocation or setting change during upload cannot dispatch a mutation.
+  const session = yield* admitLinkControlSession;
+  if (HttpServerResponse.isHttpServerResponse(session)) return session;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const shell = yield* threads
     .getThreadShell(threadId)
@@ -201,7 +222,7 @@ const admitLinkControl = Effect.fn("linkThreadHttp.admitLinkControl")(function* 
   if (linkOriginIsFenced(origin) && shell.value.linkOrigin?.sessionId !== origin.sessionId) {
     return refusal(403, "link_fenced");
   }
-  const exceeded = exceededDispatchModeLimit(limits, {
+  const exceeded = exceededDispatchModeLimit(session.limits, {
     runtimeMode: shell.value.runtimeMode,
     interactionMode: shell.value.interactionMode,
   });
@@ -209,13 +230,13 @@ const admitLinkControl = Effect.fn("linkThreadHttp.admitLinkControl")(function* 
     return refusal(
       403,
       "mode_limit_exceeded",
-      `This thread's ${exceeded} mode exceeds the peer link's mode ceiling (${limits.runtimeMode}/${limits.interactionMode}).`,
+      `This thread's ${exceeded} mode exceeds the peer link's mode ceiling (${session.limits.runtimeMode}/${session.limits.interactionMode}).`,
     );
   }
   return {
     shell: shell.value,
     client: session.client,
-    limits,
+    limits: session.limits,
     threads,
   };
 });
@@ -236,9 +257,28 @@ const readJsonBody = Effect.fn("linkThreadHttp.readJsonBody")(function* <A>(
   decode: (value: unknown) => Effect.Effect<A, Schema.SchemaError>,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
-  const raw = yield* request.json.pipe(Effect.option);
-  if (raw._tag === "None") return refusal(400, "invalid_request");
-  const decoded = yield* decode(raw.value).pipe(Effect.option);
+  const contentLength = request.headers["content-length"];
+  if (contentLength !== undefined) {
+    const parsedLength = Number(contentLength);
+    if (!Number.isFinite(parsedLength) || parsedLength > API_MAX_BODY_BYTES) {
+      return refusal(413, "body_too_large");
+    }
+  }
+  // Chunked requests carry no content-length, so the reader itself is capped.
+  const raw = yield* request.json.pipe(
+    Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(API_MAX_BODY_BYTES)),
+    Effect.result,
+  );
+  if (raw._tag === "Failure") {
+    if (
+      raw.failure.reason._tag === "RequestParseError" &&
+      raw.failure.reason.reason === "BodyTooLarge"
+    ) {
+      return refusal(413, "body_too_large");
+    }
+    return refusal(400, "invalid_request");
+  }
+  const decoded = yield* decode(raw.success).pipe(Effect.option);
   if (decoded._tag === "None") return refusal(400, "invalid_request");
   return decoded.value;
 });
@@ -313,6 +353,8 @@ const sendRoute = HttpRouter.add(
   "POST",
   PEER_LINK_THREAD_SEND_ROUTE,
   Effect.gen(function* () {
+    const session = yield* admitLinkControlSession;
+    if (HttpServerResponse.isHttpServerResponse(session)) return session;
     const body = yield* readJsonBody(decodeSendBody);
     if (HttpServerResponse.isHttpServerResponse(body)) return body;
     if (isProviderSignOutPrompt({ text: body.message, attachments: [] })) {
@@ -322,7 +364,7 @@ const sendRoute = HttpRouter.add(
         "Provider sign-out commands cannot be sent over a peer link.",
       );
     }
-    const admitted = yield* admitLinkControl(body.threadId);
+    const admitted = yield* admitLinkControlThread(body.threadId);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     const random = yield* SecureRandom.SecureRandom;
     const suffix = body.clientRequestId?.slice(0, 128) ?? (yield* random.uuidV4());
@@ -380,9 +422,11 @@ const interruptRoute = HttpRouter.add(
   "POST",
   PEER_LINK_THREAD_INTERRUPT_ROUTE,
   Effect.gen(function* () {
+    const session = yield* admitLinkControlSession;
+    if (HttpServerResponse.isHttpServerResponse(session)) return session;
     const body = yield* readJsonBody(decodeInterruptBody);
     if (HttpServerResponse.isHttpServerResponse(body)) return body;
-    const admitted = yield* admitLinkControl(body.threadId);
+    const admitted = yield* admitLinkControlThread(body.threadId);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     const random = yield* SecureRandom.SecureRandom;
     const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
@@ -430,6 +474,8 @@ const respondRoute = HttpRouter.add(
   "POST",
   PEER_LINK_THREAD_RESPOND_ROUTE,
   Effect.gen(function* () {
+    const session = yield* admitLinkControlSession;
+    if (HttpServerResponse.isHttpServerResponse(session)) return session;
     const body = yield* readJsonBody(decodeRespondBody);
     if (HttpServerResponse.isHttpServerResponse(body)) return body;
     const hasDecision = body.decision !== undefined;
@@ -441,7 +487,7 @@ const respondRoute = HttpRouter.add(
         "Provide either an approval decision or user-input answers.",
       );
     }
-    const admitted = yield* admitLinkControl(body.threadId);
+    const admitted = yield* admitLinkControlThread(body.threadId);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     // Links below full access must not self-approve tool prompts or persist approval rules.
     if (hasDecision && admitted.client.access !== "full-access") {
@@ -454,26 +500,27 @@ const respondRoute = HttpRouter.add(
     const records = yield* admitted.threads
       .getThreadRecords(admitted.shell.id, ["runtimeRequests"])
       .pipe(Effect.option);
-    if (records._tag === "Some") {
-      const pending = records.value.runtimeRequests.find(
-        (candidate) => candidate.id === body.requestId && candidate.status === "pending",
+    if (records._tag === "None") {
+      return refusal(500, "thread_control_failed");
+    }
+    const pending = records.value.runtimeRequests.find(
+      (candidate) => candidate.id === body.requestId && candidate.status === "pending",
+    );
+    if (pending === undefined) {
+      return refusal(400, "invalid_request", `Runtime request ${body.requestId} is not pending.`);
+    }
+    if (pending.kind === "auth_refresh" || pending.kind === "dynamic_tool_call") {
+      return refusal(
+        403,
+        "request_kind_not_allowed",
+        `Runtime request kind "${pending.kind}" cannot be answered over a peer link.`,
       );
-      if (pending === undefined) {
-        return refusal(400, "invalid_request", `Runtime request ${body.requestId} is not pending.`);
-      }
-      if (pending.kind === "auth_refresh" || pending.kind === "dynamic_tool_call") {
-        return refusal(
-          403,
-          "request_kind_not_allowed",
-          `Runtime request kind "${pending.kind}" cannot be answered over a peer link.`,
-        );
-      }
-      if (pending.kind === "user_input" && !hasAnswers) {
-        return refusal(400, "invalid_request", "User-input requests require answers.");
-      }
-      if (pending.kind !== "user_input" && !hasDecision) {
-        return refusal(400, "invalid_request", "Approval requests require a decision.");
-      }
+    }
+    if (pending.kind === "user_input" && !hasAnswers) {
+      return refusal(400, "invalid_request", "User-input requests require answers.");
+    }
+    if (pending.kind !== "user_input" && !hasDecision) {
+      return refusal(400, "invalid_request", "Approval requests require a decision.");
     }
     const random = yield* SecureRandom.SecureRandom;
     const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);

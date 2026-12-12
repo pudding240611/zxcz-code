@@ -3,6 +3,7 @@ import {
   linkableMachines,
   linkedEnvironmentNames,
   offersLinkedEnvironments,
+  supportsPeerLinks,
 } from "@t3tools/client-runtime/link-request";
 import { linkBackOffer, type LinkBackOffer } from "@t3tools/client-runtime/link-batch";
 import {
@@ -75,8 +76,7 @@ export function usePeerLinkHosts() {
   const { environments } = useEnvironments();
   const supported = environments.filter(
     (environment) =>
-      environment.connection.phase === "connected" &&
-      offersLinkedEnvironments(environment.serverConfig),
+      environment.connection.phase === "connected" && supportsPeerLinks(environment.serverConfig),
   );
   const readable = useEnvironmentsWithScope(supported, AuthAccessReadScope);
   return supported.filter((environment) => readable.has(environment.environmentId));

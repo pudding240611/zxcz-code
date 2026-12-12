@@ -4915,9 +4915,34 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           );
         }
       }
-      const skills = yield* skillsMentioned(location, text);
+      let skills = yield* skillsMentioned(location, text);
       const files = yield* promptFiles(turnInput.message.attachments);
-      const messageText = turnInput.resume ? "" : yield* promptText(turnInput);
+      let effectiveTurnInput = turnInput;
+      let messageText = effectiveTurnInput.resume ? "" : yield* promptText(effectiveTurnInput);
+      if (!turnInput.resume && turnInput.resolveLatestMessageText !== undefined) {
+        const stillActive = () => state.active === turn && !turn.interrupted;
+        let currentText = turnInput.message.text;
+        while (true) {
+          const latestText = yield* turnInput.resolveLatestMessageText();
+          if (latestText === null || !stillActive()) {
+            return yield* lock.withPermit(
+              Effect.suspend(() =>
+                state.active === turn
+                  ? endExecution(state, turn, { status: "interrupted" })
+                  : Effect.void,
+              ),
+            );
+          }
+          if (latestText === currentText) break;
+          effectiveTurnInput = {
+            ...turnInput,
+            message: { ...turnInput.message, text: latestText },
+          };
+          skills = yield* skillsMentioned(location, latestText.trim());
+          messageText = yield* promptText(effectiveTurnInput);
+          currentText = latestText;
+        }
+      }
       if (!sending()) return;
       return yield* client.session
         .prompt({

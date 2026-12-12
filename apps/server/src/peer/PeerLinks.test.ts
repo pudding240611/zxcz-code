@@ -947,3 +947,39 @@ it("reads Node's TLS verification code from anywhere in a cause chain", () => {
   expect(PeerLinks.certificateErrorCode({ cause: { code: "ECONNREFUSED" } })).toBeUndefined();
   expect(PeerLinks.certificateErrorCode(new Error("timed out"))).toBeUndefined();
 });
+
+it.effect("retries resolve once when a concurrent relink rotates the stored secret", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const beforeGet = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      const racing = Layer.effect(
+        ServerSecretStore.ServerSecretStore,
+        Effect.map(ServerSecretStore.make, (store) =>
+          ServerSecretStore.ServerSecretStore.of({
+            ...store,
+            get: (name) =>
+              Ref.getAndSet(beforeGet, Effect.void).pipe(
+                Effect.flatten,
+                Effect.andThen(store.get(name)),
+              ),
+          }),
+        ),
+      );
+      const a = yield* makeA(laptop, racing);
+      const first = yield* b.auth.issuePairingCredential();
+      yield* a.links.link({ url: b.url, pairingCode: first.credential, access: "auto" });
+      const second = yield* b.auth.issuePairingCredential();
+      // Rotate the secret between resolve's initial row read and its secret lookup.
+      yield* Ref.set(
+        beforeGet,
+        a.links
+          .link({ url: b.url, pairingCode: second.credential, access: "auto" })
+          .pipe(Effect.asVoid, Effect.orDie),
+      );
+      const resolved = yield* a.links.resolve(box.environmentId);
+      expect(resolved.url).toBe(b.url);
+      expect(resolved.link.environmentId).toBe(box.environmentId);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

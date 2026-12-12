@@ -1200,6 +1200,87 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
     }),
   );
 
+  it.effect(
+    "rewrites an active running mixed completion wake message when one task delivery is disposed",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:running-wake-dispose");
+        const runId = RunId.make("run:running-wake-dispose:1");
+        const taskId = NodeId.make("node:running-wake-dispose:task-1");
+        const siblingId = NodeId.make("node:running-wake-dispose:task-2");
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId: ProjectId.make("project:running-wake-dispose"),
+          runId,
+          rootNodeId: NodeId.make("node:running-wake-dispose:root"),
+          taskId,
+          deliveryState: "claimed",
+          deliveryTaskIds: [taskId, siblingId],
+          siblingTasks: [{ id: siblingId, deliveryState: "claimed" }],
+          completionWake: "always",
+          now,
+        });
+        const delivery = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!
+          .delegatedCompletion!.delivery!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make("running-wake-dispose-wake"),
+          threadId,
+          messageId: delivery.messageId,
+          text: "Delegated tasks completed",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+          delegatedCompletion: {
+            parentRunId: runId,
+            generation: delivery.generation,
+            taskIds: delivery.taskIds,
+          },
+        });
+        const wake = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === delivery.messageId,
+        )!;
+        // Mark the wake run as running (e.g., startup persisted running before provider submit).
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:running-wake-dispose:running"),
+              type: "run.updated",
+              threadId,
+              runId: wake.id,
+              ...(wake.rootNodeId === null ? {} : { nodeId: wake.rootNodeId }),
+              providerInstanceId: wake.providerInstanceId,
+              occurredAt: now,
+              payload: { ...wake, status: "running", startedAt: now },
+            },
+          ],
+        });
+
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make("running-wake-dispose:dispose-1"),
+          parentThreadId: threadId,
+          taskId,
+        });
+
+        const updated = yield* orchestrator.getThreadProjection(threadId);
+        const cohortDelivery = updated.runs.find((run) => run.id === runId)?.delegatedCompletion
+          ?.delivery;
+        const updatedMessage = updated.messages.find((row) => row.id === delivery.messageId);
+        assert.deepEqual(cohortDelivery?.taskIds, [siblingId]);
+        assert.deepEqual(updatedMessage?.delegatedCompletion?.taskIds, [siblingId]);
+        assert.equal(
+          updatedMessage?.text,
+          `Delegated task ${siblingId} [completed]:\nchild finished`,
+        );
+      }),
+  );
+
   it.effect.each([
     { command: "acknowledge", before: "running", after: "failed", capture: false },
     { command: "acknowledge", before: "waiting", after: "completed", capture: true },

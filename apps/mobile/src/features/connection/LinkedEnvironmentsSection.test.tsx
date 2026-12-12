@@ -4,7 +4,8 @@ import {
   type NavigationProp,
   type ParamListBase,
 } from "@react-navigation/native";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, type PeerLinkSummary } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { AtomRegistry } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -16,6 +17,12 @@ const fetches = vi.hoisted(() => ({
   interrupted: 0,
   gate: Promise.resolve(),
   open: () => {},
+  links: [] as Array<PeerLinkSummary>,
+  linkedEnvironmentsEnabled: true,
+  unlinkCalls: [] as Array<{
+    readonly environmentId: EnvironmentId;
+    readonly input: { readonly environmentId: EnvironmentId };
+  }>,
 }));
 
 vi.mock("@react-navigation/native", async () => {
@@ -44,13 +51,41 @@ vi.mock("react-native", () => ({
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children?: ReactNode }) => children,
 }));
+vi.mock("../../components/ui/Button", () => ({
+  Button: ({
+    label,
+    onPress,
+    disabled,
+  }: {
+    readonly label: string;
+    readonly onPress: () => void;
+    readonly disabled?: boolean;
+  }) => (
+    <button type="button" disabled={disabled} onClick={onPress}>
+      {label}
+    </button>
+  ),
+}));
+vi.mock("../../components/ui/Dialog", () => ({
+  confirm: (request: { readonly onConfirm: () => void }) => request.onConfirm(),
+}));
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand:
+    () =>
+    async (args: {
+      readonly environmentId: EnvironmentId;
+      readonly input: { readonly environmentId: EnvironmentId };
+    }) => {
+      fetches.unlinkCalls.push(args);
+    },
+}));
 vi.mock("../settings/components/SettingsSection", () => ({
   SettingsSection: ({ children }: { children?: ReactNode }) => children,
 }));
 vi.mock("../../state/entities", () => ({
   useEnvironmentServerConfig: () => ({
     environment: { capabilities: { peerLinks: true } },
-    settings: { linkedEnvironmentsEnabled: true },
+    settings: { linkedEnvironmentsEnabled: fetches.linkedEnvironmentsEnabled },
   }),
 }));
 vi.mock("../../state/session", () => ({ useEnvironmentScope: () => true }));
@@ -62,7 +97,7 @@ vi.mock("../../state/peerLinks", async () => {
     EffectModule.gen(function* () {
       fetches.started += 1;
       yield* EffectModule.promise(() => fetches.gate);
-      return { links: [] };
+      return { links: fetches.links };
     }).pipe(
       EffectModule.onInterrupt(() =>
         EffectModule.sync(() => {
@@ -71,7 +106,13 @@ vi.mock("../../state/peerLinks", async () => {
       ),
     ),
   );
-  return { peerLinkEnvironment: { list: () => list } };
+  const canUnlink = Atom.make(true);
+  return {
+    peerLinkEnvironment: {
+      list: () => list,
+      unlink: { permissionAtom: () => canUnlink },
+    },
+  };
 });
 
 import { LinkedEnvironmentsSection } from "./LinkedEnvironmentsSection";
@@ -96,15 +137,22 @@ function createNavigation() {
   };
 }
 
-function setup() {
+function setup(options?: {
+  readonly links?: Array<PeerLinkSummary>;
+  readonly linkedEnvironmentsEnabled?: boolean;
+}) {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   fetches.started = 0;
   fetches.interrupted = 0;
+  fetches.links = options?.links ?? [];
+  fetches.linkedEnvironmentsEnabled = options?.linkedEnvironmentsEnabled ?? true;
+  fetches.unlinkCalls = [];
   fetches.gate = new Promise((resolve) => {
     fetches.open = resolve;
   });
   const registry = AtomRegistry.make();
-  const root = createRoot(document.createElement("div"));
+  const container = document.createElement("div");
+  const root = createRoot(container);
   const navigation = createNavigation();
   act(() =>
     root.render(
@@ -119,6 +167,7 @@ function setup() {
     ),
   );
   return {
+    container,
     focus: navigation.focus,
     moveApp: (state: "active" | "background") =>
       act(() => {
@@ -166,4 +215,34 @@ it("asks again when the app comes back to the front on this screen", async () =>
   screen.moveApp("background");
   screen.moveApp("active");
   expect(fetches).toMatchObject({ started: 2, interrupted: 0 });
+});
+
+it("keeps saved links visible with a Forget action when linked environments are disabled", async () => {
+  const peerId = EnvironmentId.make("box");
+  using screen = setup({
+    linkedEnvironmentsEnabled: false,
+    links: [
+      {
+        environmentId: peerId,
+        label: "Box",
+        urls: ["https://box.example.ts.net"],
+        access: "auto",
+        linkedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
+        expiresAt: DateTime.makeUnsafe("2026-01-31T00:00:00Z"),
+        lastReachedAt: null,
+        lastError: null,
+        status: "reachable",
+      },
+    ],
+  });
+  await screen.settle();
+  expect(screen.container.textContent).toContain("Box");
+  const forgetButton = screen.container.querySelector("button");
+  expect(forgetButton?.textContent).toBe("Forget");
+  await act(async () => {
+    forgetButton?.click();
+  });
+  expect(fetches.unlinkCalls).toEqual([
+    { environmentId: EnvironmentId.make("mac"), input: { environmentId: peerId } },
+  ]);
 });

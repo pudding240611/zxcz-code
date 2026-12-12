@@ -662,7 +662,11 @@ export interface RunExecutionServiceV2StartRootRunInput {
   >;
   readonly relatedThreadIds?: ReadonlyArray<ThreadId>;
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
-  readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly shouldStartProviderTurn?: () => Effect.Effect<
+    boolean,
+    ProjectionStoreV2Error | EventSink.EventSinkV2Error | IdAllocator.IdAllocatorV2AllocationError
+  >;
+  readonly wasAbortedBeforeStart?: () => boolean;
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
   readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
@@ -2425,10 +2429,12 @@ export const layer: Layer.Layer<
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>
-            Fiber.await(providerEventFiber).pipe(
-              Effect.raceFirst(touchMcpCredential.pipe(Effect.delay("1 hour"), Effect.forever)),
-              Effect.forkDetach,
-            ),
+            input.wasAbortedBeforeStart?.() === true
+              ? Fiber.interrupt(providerEventFiber)
+              : Fiber.await(providerEventFiber).pipe(
+                  Effect.raceFirst(touchMcpCredential.pipe(Effect.delay("1 hour"), Effect.forever)),
+                  Effect.forkDetach,
+                ),
           ),
           Effect.catchCause((cause) =>
             Effect.logError("orchestration V2 provider turn start failed", {

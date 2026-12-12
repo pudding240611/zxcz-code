@@ -10390,6 +10390,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly completedAt: DateTime.Utc;
           readonly failure?: OrchestrationV2ProviderFailure;
           readonly threadDisposition?: "reusable" | "broken";
+          readonly promptDropped?: boolean;
           readonly result?: SDKResultMessage;
         }) {
           // A turn stopped by the retry budget settles as failed with the retry's error.
@@ -10637,6 +10638,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   providerTurnId: input.context.providerTurnId,
                   runOrdinal: input.context.input.runOrdinal,
                   status: input.status,
+                  ...(input.status === "interrupted" && input.promptDropped === true
+                    ? { promptDropped: true as const }
+                    : {}),
                   failure: null,
                   threadDisposition,
                 };
@@ -10651,6 +10655,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: input.status,
                     completedAt: input.completedAt,
                   }),
+                  ...(input.status === "interrupted" && input.promptDropped === true
+                    ? { promptDropped: true as const }
+                    : {}),
                   turnTokenUsage: normalizeClaudeTurnTokenUsage(
                     input.result,
                     input.context.subagentsByTaskId.size > 0 ||
@@ -14813,7 +14820,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const appContext = turnInput.appContext ?? [];
             const delivered = deliveredAppContext.get(nativeThreadId);
             let appContextSent = false;
-            const userMessage =
+            let userMessage =
               promptUuid === null
                 ? null
                 : turnInput.resume
@@ -14860,6 +14867,57 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               turnInput.modelSelection,
               querySession.launchArgSettings,
             );
+            let currentPromptText = turnInput.message.text;
+            const refreshUserMessage = Effect.gen(function* () {
+              if (
+                promptUuid === null ||
+                turnInput.resume ||
+                turnInput.resolveLatestMessageText === undefined
+              ) {
+                return true;
+              }
+              while (true) {
+                const latestText = yield* turnInput.resolveLatestMessageText();
+                if (latestText === null) return false;
+                if (latestText === currentPromptText) return true;
+                const latestPromptText = applyClaudePromptEffortPrefix(
+                  latestText,
+                  compileClaudeModelSelection(turnInput.modelSelection, modelCatalog).promptEffort,
+                );
+                userMessage = yield* makeClaudeUserMessageWithAttachments({
+                  text: latestPromptText,
+                  ...(turnInput.inlineContextLength === undefined
+                    ? {}
+                    : {
+                        skillMentionsFrom:
+                          latestPromptText.length -
+                          latestText.slice(turnInput.inlineContextLength).trimEnd().length,
+                      }),
+                  attachments: turnInput.message.attachments,
+                  attachmentsDir,
+                  fileSystem,
+                  pdfReservation,
+                  ...(skills === undefined ? {} : { skills }),
+                  uuid: promptUuid,
+                }).pipe(
+                  Effect.map((message) => {
+                    const withContext = withClaudeAppContext(
+                      message,
+                      unseenClaudeAppContext(appContext, delivered),
+                      pdfReservation,
+                    );
+                    appContextSent = withContext !== message;
+                    return withContext;
+                  }),
+                  Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                  Effect.provideService(Path.Path, path),
+                );
+                currentPromptText = latestText;
+              }
+            });
+            if (!(yield* refreshUserMessage)) {
+              return;
+            }
             const context: ActiveClaudeTurnContext = {
               input: turnInput,
               autoCompactWindow,
@@ -15012,13 +15070,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 context.appContextOffered = claudeAppContextDigests(appContext);
               }
             };
-            const offerUserMessage =
+            const offerUserMessage = () =>
               userMessage === null
                 ? Effect.void
                 : startUserTurnForWakeReports(nativeThreadId).pipe(
                     Effect.andThen(
                       Effect.uninterruptibleMask((restore) =>
-                        restore(querySession.query.offer(userMessage, commitOffer)).pipe(
+                        restore(querySession.query.offer(userMessage!, commitOffer)).pipe(
                           Effect.tap(() => Effect.sync(commitOffer)),
                         ),
                       ),
@@ -15026,7 +15084,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   );
             if (userMessage !== null && !turnInput.resume) {
               yield* attachTurn;
-              yield* offerUserMessage;
+              // Re-check after attachTurn (which can await announceAutoFallback settings reads)
+              // so a wake disposed during attachTurn is never offered to Claude.
+              if (!(yield* refreshUserMessage)) {
+                yield* finalizeActiveTurn({
+                  context,
+                  status: "interrupted",
+                  completedAt: yield* DateTime.now,
+                  promptDropped: true,
+                });
+                return;
+              }
+              yield* offerUserMessage();
               return;
             }
             // Transcript reads suspend replay; hold SDK frames until the buffer is applied to preserve order.
@@ -15157,7 +15226,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (userMessage !== null) {
               yield* sdkMessageLock.withPermits(1)(
                 Effect.gen(function* () {
-                  if ((yield* Ref.get(activeTurn)) === context) yield* offerUserMessage;
+                  if ((yield* Ref.get(activeTurn)) === context) yield* offerUserMessage();
                 }),
               );
             }

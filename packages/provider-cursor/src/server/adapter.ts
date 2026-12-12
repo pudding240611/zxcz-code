@@ -3027,7 +3027,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 providerThreadId: turnInput.providerThread.id,
               });
             }
-            const { message, prompt, runtimeInstructions } =
+            let { message, prompt, runtimeInstructions } =
               resume === "native"
                 ? {
                     message: "",
@@ -3061,6 +3061,31 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               ...workspaceMcpServers,
               ...cursorMcpServers(mcpSession, configuredNames),
             };
+            if (
+              resume === undefined &&
+              !compacted &&
+              turnInput.resolveLatestMessageText !== undefined
+            ) {
+              let currentText = turnInput.message.text;
+              while (true) {
+                const latestText = yield* turnInput.resolveLatestMessageText();
+                if (latestText === null) {
+                  return;
+                }
+                if (latestText === currentText) break;
+                const refreshed = yield* resolveUserMessage(
+                  { ...turnInput, message: { ...turnInput.message, text: latestText } },
+                  mcpServers,
+                  hasDeviceTools,
+                  delivered,
+                  dropped?.text,
+                );
+                message = refreshed.message;
+                prompt = refreshed.prompt;
+                runtimeInstructions = refreshed.runtimeInstructions;
+                currentText = latestText;
+              }
+            }
             let starting = true;
             const sdkRun = yield* agent.session
               .send({
