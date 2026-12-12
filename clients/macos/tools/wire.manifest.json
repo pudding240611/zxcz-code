@@ -1,0 +1,335 @@
+{
+  "openrpc": "1.3.2",
+  "protocolVersion": 2,
+  "methodCount": 41,
+  "methods": [
+    {
+      "name": "assets.createUrl",
+      "stream": false,
+      "paramsHash": "690a285607e9847d",
+      "resultHash": "a52630f32d1715b7",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "attachments.createUploadUrl",
+      "stream": false,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "5b12c34243acceb9",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "attachments.delete",
+      "stream": false,
+      "paramsHash": "1174a933cc440152",
+      "resultHash": "98001f6127416f77",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "git.runStackedAction",
+      "stream": true,
+      "paramsHash": "39943ec689995dce",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "f5c80cb86506352a",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "memory.consolidate",
+      "stream": false,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "5c35832d634453d4",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "optimizationProposals.get",
+      "stream": false,
+      "paramsHash": "4568c23e00c3612f",
+      "resultHash": "a2f266b6da24247c",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "optimizationProposals.handoff",
+      "stream": false,
+      "paramsHash": "46bbafd58f13f649",
+      "resultHash": "7cb201d5bd3b61ef",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "optimizationProposals.list",
+      "stream": false,
+      "paramsHash": "8bd0d12754aa587e",
+      "resultHash": "0879b72049a7542e",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "optimizationProposals.triage",
+      "stream": false,
+      "paramsHash": "295c7cb93b239717",
+      "resultHash": "6bf86f6fc8f8c2bc",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.dispatchCommand",
+      "stream": false,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "f5d1c5a922ee95fd",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.getArchivedShellSnapshot",
+      "stream": false,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "4c71c2e7206e8b30",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.getFullThreadDiff",
+      "stream": false,
+      "paramsHash": "0d991c70f443416c",
+      "resultHash": "93aa7d6f18669034",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.getOlderSettledThreads",
+      "stream": false,
+      "paramsHash": "79588259f540f031",
+      "resultHash": "0a751bf7ef95b33f",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.getThreadFamily",
+      "stream": false,
+      "paramsHash": "87f75bdb2c116502",
+      "resultHash": "28b9a0913d488231",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.getTurnDiff",
+      "stream": false,
+      "paramsHash": "aa963e37a366c8c0",
+      "resultHash": "93aa7d6f18669034",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.getTurnItem",
+      "stream": false,
+      "paramsHash": "7ca7abfb1ae1312f",
+      "resultHash": "26800402cd171367",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.launchThread",
+      "stream": false,
+      "paramsHash": "a5962f575d8704f7",
+      "resultHash": "40c5fde2ce8ac6a7",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.searchThreads",
+      "stream": false,
+      "paramsHash": "57afe0a58db75788",
+      "resultHash": "16141ed8b4e05c1c",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.subscribeCommandOutput",
+      "stream": true,
+      "paramsHash": "31fa607a4df4b9a7",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "093f610da6e3ac81",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.subscribePromptSuggestion",
+      "stream": true,
+      "paramsHash": "87f75bdb2c116502",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "e5f4c51b1d0b3c45",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.subscribeShell",
+      "stream": true,
+      "paramsHash": "5e42e8c7f18abc98",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "227344c9f39fa20a",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "orchestration.subscribeThread",
+      "stream": true,
+      "paramsHash": "d696529e547a5df3",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "07494efd7e9e9c26",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "review.getDiffFileContents",
+      "stream": false,
+      "paramsHash": "cb4bec5b1355e47f",
+      "resultHash": "e04ce08b13ed6d0b",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "review.getDiffPreview",
+      "stream": false,
+      "paramsHash": "7bbea6bea1ed8ba5",
+      "resultHash": "d0f55ebb64c500ce",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "server.getConfig",
+      "stream": false,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "871a0ba038e3a4ee",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "server.getHostResources",
+      "stream": false,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "f8a343c1517c5ecf",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "server.getUsageSummary",
+      "stream": false,
+      "paramsHash": "2e7c83a6d1ae2fae",
+      "resultHash": "37255dd397253bf6",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "server.probe",
+      "stream": false,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "6d51bfc25d96c99a",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "subscribeResourceTelemetry",
+      "stream": true,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "cad2738fc6bd6c21",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "subscribeServerConfig",
+      "stream": true,
+      "paramsHash": "4da6e9a7c3389835",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "b54051944decce25",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "subscribeTerminalMetadata",
+      "stream": true,
+      "paramsHash": "4f53cda18c2baa0c",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "06f027c41b675e4c",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "subscribeVcsStatus",
+      "stream": true,
+      "paramsHash": "43ebb04d47f106b3",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "9750790fc94b1d60",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "terminal.attach",
+      "stream": true,
+      "paramsHash": "ee0bf5f6b9faf74f",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "dcea007086d9ad68",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "terminal.close",
+      "stream": false,
+      "paramsHash": "b34087c96a6af7f7",
+      "resultHash": "98001f6127416f77",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "terminal.resize",
+      "stream": false,
+      "paramsHash": "2af2e9442549e9f6",
+      "resultHash": "98001f6127416f77",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "terminal.write",
+      "stream": false,
+      "paramsHash": "26537dd96c66cc08",
+      "resultHash": "98001f6127416f77",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "upstreamRadar.listSources",
+      "stream": false,
+      "paramsHash": "30cc9a4d6958d941",
+      "resultHash": "de7a454d292eb5bc",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "upstreamRadar.scan",
+      "stream": false,
+      "paramsHash": "0d8834b1bfbcc9a6",
+      "resultHash": "db5c10966754924c",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "vcs.refreshStatus",
+      "stream": false,
+      "paramsHash": "3b7b218b76f3dd11",
+      "resultHash": "e3332ae37a525c46",
+      "streamHash": null,
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "workflows.counts",
+      "stream": true,
+      "paramsHash": "b412bdd44659fa60",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "aa953225250cd6ec",
+      "errorsHash": "74234e98afe7498f"
+    },
+    {
+      "name": "workflows.subscribe",
+      "stream": true,
+      "paramsHash": "b412bdd44659fa60",
+      "resultHash": "98001f6127416f77",
+      "streamHash": "a53ce2a0a050134e",
+      "errorsHash": "74234e98afe7498f"
+    }
+  ]
+}

@@ -1,0 +1,232 @@
+import SwiftUI
+
+@main
+struct ZxczMacApp: App {
+    @State private var startup = CacheStartup<ClientStore>()
+
+    private var store: ClientStore? { startup.value }
+
+    var body: some Scene {
+        WindowGroup("zxcz Code") {
+            Group {
+                if let store {
+                    MainContentView().environment(store)
+                } else if case .unavailable = startup.phase {
+                    ContentUnavailableView {
+                        Label("Local cache unavailable", systemImage: "externaldrive.badge.exclamationmark")
+                    } description: {
+                        Text("The local cache could not be opened. Existing data has not been deleted.")
+                    } actions: {
+                        Button("Retry") { Task { await openLocalCache() } }
+                    }
+                } else {
+                    ProgressView("Opening local cache…")
+                }
+            }
+            .frame(minWidth: 920, minHeight: 600)
+            .task {
+                if case .idle = startup.phase { await openLocalCache() }
+            }
+        }
+        .defaultSize(width: 1320, height: 820)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Thread...") {
+                    store?.showNewThreadSheet = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(store == nil)
+            }
+            CommandGroup(after: .appSettings) {
+                Button("View Releases…") {
+                    store?.openReleases()
+                }
+                .disabled(store == nil)
+
+                Divider()
+
+                Button("Command Palette...") {
+                    store?.showCommandPalette = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(store == nil)
+
+                Button("Inspect Primary Thread Diff") {
+                    store?.showDiffInspector = true
+                }
+                .keyboardShortcut("d", modifiers: .command)
+                .disabled(store?.selectedThreadId == nil)
+
+                Button("Personal Command Center (Quota / Dispatch)") {
+                    store?.openControlCenter(.quota)
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(store == nil)
+
+                Divider()
+
+                Button("Connect / Pair Server...") {
+                    store?.showPairingSheet = true
+                }
+                .keyboardShortcut(",", modifiers: [.command, .shift])
+                .disabled(store == nil)
+
+                Button("Reconnect Now") {
+                    store?.reconnectNow()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(store == nil)
+
+                Button("Open Primary Thread in Browser") {
+                    store?.openSelectedThreadInBrowser()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(store?.selectedThreadId == nil)
+            }
+        }
+
+        MenuBarExtra {
+            if let store {
+                MenuBarHudView().environment(store)
+            } else if case .unavailable = startup.phase {
+                Button("Retry Local Cache") { Task { await openLocalCache() } }
+            } else {
+                Text("Opening local cache…")
+            }
+        } label: {
+            let hud = store?.sidebar.hud
+            HStack(spacing: 4) {
+                Image(systemName: (hud?.pendingApprovalCount ?? 0) > 0 ? "exclamationmark.bubble.fill" : "terminal.fill")
+                if let hud, hud.activeRunCount > 0 {
+                    Text("\(hud.activeRunCount)")
+                        .monospacedDigit()
+                }
+            }
+        }
+        .menuBarExtraStyle(.menu)
+    }
+
+    @MainActor private func openLocalCache() async {
+        guard startup.begin() else { return }
+        do {
+            let core = try await Task.detached(priority: .userInitiated) {
+                try ClientStore.openLocalCore()
+            }.value
+            startup.finish(try ClientStore(core: core))
+        } catch {
+            startup.finish(nil)
+        }
+    }
+}
+
+private struct MainContentView: View {
+    @Environment(ClientStore.self) private var store
+    @State private var compactSession: WorkbenchSession = .primary
+
+    var body: some View {
+        @Bindable var bindable = store
+        NavigationSplitView {
+            SidebarView(onSelectSecondSession: { compactSession = .secondary })
+                .navigationSplitViewColumnWidth(min: 210, ideal: 248, max: 330)
+        } detail: {
+            RemoteWorkbenchView(compactSession: $compactSession)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    store.showNewThreadSheet = true
+                } label: {
+                    Label("New Thread", systemImage: "square.and.pencil")
+                }
+                .help("New Thread (⌘N)")
+
+                Button {
+                    store.showCommandPalette = true
+                } label: {
+                    Label("Command Palette", systemImage: "command")
+                }
+                .help("Command Palette (⌘K)")
+
+                Button {
+                    store.openControlCenter(.quota)
+                } label: {
+                    Label("Command Center", systemImage: "gauge.with.dots.needle.50percent")
+                }
+                .help("Quota & Dispatch (⌘⇧D)")
+
+                Button {
+                    store.showDiffInspector = true
+                } label: {
+                    Label("Primary Diff", systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(store.selectedThreadId == nil)
+                .help("Inspect primary thread diff (⌘D)")
+
+                Button {
+                    store.openSelectedThreadInBrowser()
+                } label: {
+                    Label("Open in Browser", systemImage: "safari")
+                }
+                .help("Open current thread in Web browser (⌘⇧O)")
+
+                Button {
+                    store.showPairingSheet = true
+                } label: {
+                    Label("Server Connection", systemImage: "link.badge.plus")
+                }
+            }
+        }
+        .sheet(isPresented: $bindable.showPairingSheet) {
+            if let presentation = store.pairingPresentation {
+                PairingSheet(presentation: presentation).id(presentation).environment(store)
+            }
+        }
+        .sheet(isPresented: $bindable.showNewThreadSheet) {
+            NewThreadSheet().environment(store)
+        }
+        .sheet(isPresented: $bindable.showCommandPalette) {
+            CommandPaletteView().environment(store)
+        }
+        .sheet(isPresented: $bindable.showDiffInspector) {
+            DiffInspectorView().environment(store)
+        }
+        .sheet(isPresented: $bindable.showControlCenter) {
+            ControlCenterSheet().environment(store)
+        }
+        .id(store.connectionGeneration)
+    }
+}
+
+private struct MenuBarHudView: View {
+    @Environment(ClientStore.self) private var store
+
+    var body: some View {
+        let hud = store.sidebar.hud
+        Text("Active runs: \(hud.activeRunCount)")
+        Text("Pending approvals: \(hud.pendingApprovalCount)")
+        Text("Unread threads: \(hud.unreadThreadCount)")
+
+        if let tel = store.hostTelemetry {
+            Divider()
+            let mb = Double(tel.rssBytes) / (1024.0 * 1024.0)
+            Text(String(format: "Server: %.1f%% CPU · %.0f MB RSS (%d procs)", tel.cpuPercent, mb, tel.processCount))
+        }
+
+        if let firstQuota = store.quotaAccounts.first, let w = firstQuota.windows.first {
+            Text(String(format: "Quota (%@ · %@): %.0f%%", firstQuota.sourceLabel, w.label, w.usedPercent))
+        }
+
+        Divider()
+        Button("View Releases…") { store.openReleases() }
+        Button("Command Center (Quota / Dispatch)") {
+            store.openControlCenter(.quota)
+        }
+        Button("Reconnect Now") { store.reconnectNow() }
+        Button("Open in Browser") { store.openSelectedThreadInBrowser() }
+        Divider()
+        Button("Quit zxcz Code") {
+            store.disconnect()
+            NSApplication.shared.terminate(nil)
+        }
+    }
+}
