@@ -171,6 +171,26 @@ export default mergeConfig(
       },
     },
     test: {
+      // Skip unused provider adapter & replay fixture suites locally unless CI=true or T3CODE_FULL_TESTS=1.
+      ...(process.env.CI === "true" || process.env.T3CODE_FULL_TESTS === "1"
+        ? {}
+        : {
+            exclude: [
+              "src/orchestration-v2/Adapters/FxAdapterV2.test.ts",
+              "src/orchestration-v2/Adapters/GrokAdapterV2.test.ts",
+              "src/orchestration-v2/Adapters/KiroAdapterV2.test.ts",
+              "src/orchestration-v2/Adapters/OpenCode2AdapterV2.test.ts",
+              "src/orchestration-v2/OpenCode2OrchestratorV2.integration.test.ts",
+              "src/orchestration-v2/testkit/CursorReplayFixtures.integration.test.ts",
+              "src/orchestration-v2/testkit/FxReplayFixtures.integration.test.ts",
+              "src/orchestration-v2/testkit/GrokReplayFixtures.integration.test.ts",
+              "src/orchestration-v2/testkit/KiroReplayFixtures.integration.test.ts",
+              "src/orchestration-v2/testkit/MuseReplayFixtures.integration.test.ts",
+              "src/orchestration-v2/testkit/OpenCode2PendingSnapshots.evidence.test.ts",
+              "src/orchestration-v2/testkit/OpenCodeReplayFixtures.integration.test.ts",
+              "src/orchestration-v2/testkit/PiReplayFixtures.integration.test.ts",
+            ],
+          }),
       // Parallel sqlite/git/worktree/orchestration tests introduce load-sensitive flakes.
       fileParallelism: false,
       sequence: { sequencer: WeightedShardSequencer },
