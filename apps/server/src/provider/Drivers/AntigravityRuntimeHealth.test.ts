@@ -72,7 +72,7 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
           "#!/bin/sh",
           ...(threadLauncher
             ? [
-                `if [ -n "$T3CODE_THREAD_ID" ]; then export T3_ACP_AGENT_VERSION=1.5.12; exec ${shellQuote(node)} ${shellQuote(agent)} "$@"; fi`,
+                `if [ -n "$WORKSPACE_THREAD_ID" ]; then export T3_ACP_AGENT_VERSION=1.5.12; exec ${shellQuote(node)} ${shellQuote(agent)} "$@"; fi`,
               ]
             : []),
           `export T3_ACP_AGENT_VERSION=${version === "variable" ? `$(cat ${shellQuote(versionFile)})` : shellQuote(version)}`,

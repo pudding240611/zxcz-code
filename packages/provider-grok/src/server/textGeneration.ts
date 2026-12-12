@@ -40,7 +40,7 @@ export const makeGrokTextGeneration = Effect.fn("makeGrokTextGeneration")(functi
         grokSettings,
         environment,
         cwd,
-        clientInfo: { name: "t3-code-git-text", version: "0.0.0" },
+        clientInfo: { name: "grok-cli", version: "0.0.0" },
         // Grok config may always-approve; ask mode sends tool approvals here, and none are granted.
         runtimeMode: "approval-required",
       }).pipe(

@@ -1969,7 +1969,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               ? {
                   mcpServers: {
                     // Muse's required default fails runs if zxcz Code tools are unreachable; make them optional.
-                    "t3-code": {
+                    workspace: {
                       transport: "streamableHttp",
                       mode: "optional",
                       url: mcpSession.endpoint,

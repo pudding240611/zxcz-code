@@ -305,19 +305,19 @@ it.effect("lists tools and measures the payload for each caller's context", () =
       "list_scheduled_tasks",
       "delete_scheduled_task",
       "run_scheduled_task_now",
-      "t3_project_create",
-      "t3_project_update",
-      "t3_project_delete",
-      "t3_project_clone",
-      "t3_theme_set",
-      "t3_theme_read",
-      "t3_environment_read",
-      "t3_environment_preferences_update",
-      "t3_thread_watch",
-      "t3_thread_unwatch",
-      "t3_thread_organize",
-      "t3_thread_transfer",
-      "t3_thread_configure",
+      "project_create",
+      "project_update",
+      "project_delete",
+      "project_clone",
+      "theme_set",
+      "theme_read",
+      "environment_read",
+      "environment_preferences_update",
+      "thread_watch",
+      "thread_unwatch",
+      "thread_organize",
+      "thread_transfer",
+      "thread_configure",
     ];
     expect(names(thread)).toEqual(expect.arrayContaining(parentTools));
     expect(names(subagent).filter((name) => parentTools.includes(name))).toEqual([]);
@@ -338,17 +338,17 @@ it.effect("lists tools and measures the payload for each caller's context", () =
         "delegate_task",
         "request_secret",
         "send_to_user",
-        "t3_thread_read",
-        "t3_thread_send",
-        "t3_thread_wait",
-        "t3_thread_list",
-        "t3_queue",
-        "t3_pending_request",
+        "thread_read",
+        "thread_send",
+        "thread_wait",
+        "thread_list",
+        "queue",
+        "pending_request",
       ]),
     );
-    expect(names(thread)).toContain("t3_workflow_stop");
-    expect(names(readOnly)).not.toContain("t3_workflow_stop");
-    expect(names(thread)).toContain("t3_submit_output");
+    expect(names(thread)).toContain("workflow_stop");
+    expect(names(readOnly)).not.toContain("workflow_stop");
+    expect(names(thread)).toContain("submit_output");
 
     const regular = yield* list("external", "2025-06-18");
     yield* ServerSettingsService.use((service) =>
@@ -356,8 +356,8 @@ it.effect("lists tools and measures the payload for each caller's context", () =
     ).pipe(Effect.provideContext(settings));
     for (const linked of [yield* list("linked"), yield* list("linked", "2025-06-18")]) {
       for (const [name, fields] of [
-        ["t3_thread_launch", ["delegatedFrom", "workflowRun", "allowPlanFallback"]],
-        ["t3_thread_send", ["workflowOwner"]],
+        ["thread_launch", ["delegatedFrom", "workflowRun", "allowPlanFallback"]],
+        ["thread_send", ["workflowOwner"]],
       ] as const) {
         const properties = (tools: typeof thread) => {
           const schema = tools.find((tool) => tool.name === name)?.inputSchema;

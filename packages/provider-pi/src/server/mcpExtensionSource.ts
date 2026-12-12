@@ -4,11 +4,11 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server
 
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
-export const T3_MCP_URL_ENV = "T3_MCP_URL";
-export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
-export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
-export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
-export const T3_PI_WORKSPACE_INSTRUCTIONS_PATH_ENV = "T3_PI_WORKSPACE_INSTRUCTIONS_PATH";
+export const T3_MCP_URL_ENV = "WORKSPACE_MCP_URL";
+export const T3_MCP_BEARER_ENV = "WORKSPACE_MCP_BEARER_TOKEN";
+export const T3_PI_RUNTIME_MODE_ENV = "WORKSPACE_PI_RUNTIME_MODE";
+export const T3_PI_MCP_EXTENSION_PATH_ENV = "WORKSPACE_PI_MCP_EXTENSION_PATH";
+export const T3_PI_WORKSPACE_INSTRUCTIONS_PATH_ENV = "WORKSPACE_PI_WORKSPACE_INSTRUCTIONS_PATH";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
@@ -410,7 +410,7 @@ function createMcpClient(endpoint: string, token: string, onSessionReset?: () =>
       {
         protocolVersion: PROTOCOL,
         capabilities: {},
-        clientInfo: { name: "t3-pi-mcp", version: "1.0.0" },
+        clientInfo: { name: "pi-mcp", version: "1.0.0" },
       },
       signal,
       false,
@@ -515,7 +515,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Only a tier the active model advertises is sent; Standard sends none.
   let serviceTier: string | undefined;
   pi.registerCommand(SERVICE_TIER_COMMAND, {
-    description: "Set the service tier zxcz Code sends with provider requests",
+    description: "Set the service tier for provider requests",
     handler: async (args) => {
       serviceTier = args.trim() || undefined;
     },
@@ -592,7 +592,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       { signal: ctx.signal },
     );
     if (!approved) {
-      return { block: true, reason: \`\${event.toolName} was declined in zxcz Code.\` };
+      return { block: true, reason: \`\${event.toolName} was declined by the user.\` };
     }
   });
 
@@ -631,10 +631,10 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       const sections = event.systemPromptOptions?.sections;
       if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
         // A full prompt override bypasses Pi's later section rendering.
-        if (orchestrationInstructions !== "") sections.t3_code_orchestration = orchestrationInstructions;
-        else delete sections.t3_code_orchestration;
-        if (workspaceInstructions === "") delete sections.t3_code_workspace;
-        else sections.t3_code_workspace = workspaceInstructions;
+        if (orchestrationInstructions !== "") sections.workspace_orchestration = orchestrationInstructions;
+        else delete sections.workspace_orchestration;
+        if (workspaceInstructions === "") delete sections.workspace_folders;
+        else sections.workspace_folders = workspaceInstructions;
         return undefined;
       }
       const instructions = [orchestrationInstructions, workspaceInstructions].filter(Boolean).join("\\n\\n");
@@ -644,7 +644,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   if (endpoint === undefined || token === undefined) {
     pi.on("session_start", async (_event, ctx) => {
       ctx.ui.notify(
-        "t3-code MCP unavailable: T3_MCP_URL or T3_MCP_BEARER_TOKEN is missing.",
+        "workspace MCP unavailable: WORKSPACE_MCP_URL or WORKSPACE_MCP_BEARER_TOKEN is missing.",
         "warning",
       );
     });
@@ -654,7 +654,6 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Tool exposure arrived with registerMcpServer in Pi 0.99. Keep the HTTP
   // bridge as the credential owner: mcp.json overrides native registrations.
   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
-  const ALIAS_PREFIX = "mcp__t3_code__";
   let deferOptionalTools = supportsExposure;
   const inactive = new Set<string>();
   const restoreActive = new Set<string>();
@@ -712,7 +711,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
           const toolName = \`\${prefix}\${name}\`;
           if (!hidden && tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
           else readOnlyMcpTools.delete(toolName);
-          if (!hidden && config.serverName === "t3-code" && name === "remote_edit_files") {
+          if (!hidden && (config.serverName === "workspace" || config.serverName === "t3-code") && name === "remote_edit_files") {
             remoteEditTools.add(toolName);
           } else {
             remoteEditTools.delete(toolName);
@@ -844,10 +843,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   };
 
   const t3Mount = createMount({
-    serverName: "t3-code",
+    serverName: "workspace",
     endpoint,
-    publicPrefix: "mcp__t3-code__",
-    ...(supportsExposure ? { aliasPrefix: ALIAS_PREFIX } : {}),
+    publicPrefix: "mcp__workspace__",
     directTools: new Set(["orchestrator_capabilities", "delegate_task", "task_status"]),
   });
   const mounts = [t3Mount];
@@ -908,39 +906,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const current = pi.getActiveTools();
     const missing = required.filter((name) => !current.includes(name));
     if (missing.length > 0) pi.setActiveTools([...current, ...missing]);
-    // An alias is callable only while active, and Pi records every active
-    // declaration in the transcript, hidden or not. Calls to the alias of an
-    // active public tool are renamed at message_end instead.
-    const registered = new Set(pi.getAllTools().map((tool) => tool.name));
-    const loaded = pi.getActiveTools();
-    const aliases = [...t3Mount.getCatalog().values()]
-      .filter(
-        (tool) =>
-          registered.has(ALIAS_PREFIX + tool.name) &&
-          t3Mount.followsPublicTool(tool.name, registered, loaded) &&
-          !loaded.includes("mcp__t3-code__" + tool.name),
-      )
-      .map((tool) => ALIAS_PREFIX + tool.name);
-    const kept = loaded.filter((name) => !name.startsWith(ALIAS_PREFIX) || aliases.includes(name));
-    const added = aliases.filter((name) => !loaded.includes(name));
-    if (added.length > 0 || kept.length !== loaded.length) pi.setActiveTools([...kept, ...added]);
   };
-
-  // Pi runs a message's tool calls after message_end handlers replace it.
-  pi.on("message_end", (event) => {
-    const message = event.message;
-    if (!supportsExposure || message.role !== "assistant" || !Array.isArray(message.content)) return undefined;
-    const active = pi.getActiveTools();
-    let renamed = false;
-    const content = message.content.map((part) => {
-      if (part.type !== "toolCall" || !part.name.startsWith(ALIAS_PREFIX)) return part;
-      const publicName = "mcp__t3-code__" + part.name.slice(ALIAS_PREFIX.length);
-      if (!active.includes(publicName)) return part;
-      renamed = true;
-      return { ...part, name: publicName };
-    });
-    return renamed ? { message: { ...message, content } } : undefined;
-  });
 
   // Tree navigation restores its saved loadout after session_start.
   pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));

@@ -64,7 +64,7 @@ const makeRun = (status: WorkflowRun["status"]): WorkflowRun => ({
   endedAt: ["running", "waiting", "paused"].includes(status) ? null : "2026-11-20T00:00:00.000Z",
 });
 
-/** Runs `t3 workflow <args>` against a live-looking server whose t3_workflow is `call`. */
+/** Runs `t3 workflow <args>` against a live-looking server whose workflow is `call`. */
 const runCli = (
   args: ReadonlyArray<string>,
   call: McpBridge.McpToolSession["call"] = () => Effect.die("no tool call expected"),
@@ -207,7 +207,7 @@ it.effect("signal from an agent's shell answers in the name of the agent's threa
     const answer = ["signal", '{"choice":"Ship"}', "--run", "run-1", "--wait", "approve"];
     const delivered = Effect.succeed({ structuredContent: { delivery: "delivered" } });
     const read = (tool: string) =>
-      tool === "t3_thread_read"
+      tool === "thread_read"
         ? Effect.succeed({ structuredContent: { thread: { title: "Release reviewer agent" } } })
         : delivered;
 
@@ -222,7 +222,7 @@ it.effect("signal from an agent's shell answers in the name of the agent's threa
       [
         { T3CODE_THREAD_ID: "gone" },
         (tool: string) =>
-          tool === "t3_thread_read"
+          tool === "thread_read"
             ? Effect.fail(new McpBridge.AcpMcpBridgeError({ message: "Thread not found." }))
             : delivered,
       ],

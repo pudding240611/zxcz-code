@@ -40,7 +40,9 @@ describe("buildRuntimeInstructions", () => {
       pullRequestLinking: false,
     });
 
-    assert.include(instructions, "through the Antigravity harness, as gemini-3.8-flash.");
+    assert.include(instructions, "Active model: gemini-3.8-flash.");
+    assert.notInclude(instructions, "zxcz Code");
+    assert.notInclude(instructions, "T3 Code");
     assert.notInclude(instructions, "<pull_request_linking>");
   });
 
@@ -85,10 +87,10 @@ describe("buildRuntimeInstructions", () => {
   });
 
   it("carries the feedback line of the agent feedback mode, and none while it is off", () => {
-    assert.notInclude(buildRuntimeInstructions({ harness: "Codex" }), "t3_feedback");
+    assert.notInclude(buildRuntimeInstructions({ harness: "Codex" }), "feedback");
     assert.notInclude(
       buildRuntimeInstructions({ harness: "Codex", agentFeedback: "off" }),
-      "t3_feedback",
+      "feedback",
     );
     for (const agentFeedback of ["on-request", "auto"] as const) {
       for (const pullRequestLinking of [true, false]) {

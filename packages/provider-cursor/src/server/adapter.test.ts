@@ -1123,8 +1123,8 @@ describe("CursorAdapterV2", () => {
           lastProviderTurn = providerTurn.providerTurn;
         const sent = sentMessages.at(-1)!;
         return {
-          orchestration: sent.includes("## zxcz Code orchestration"),
-          devices: sent.includes("## zxcz Code devices"),
+          orchestration: sent.includes("## Task orchestration"),
+          devices: sent.includes("## Connected devices"),
           runtime: sent.includes("<runtime_info>"),
         };
       });
@@ -1159,7 +1159,7 @@ describe("CursorAdapterV2", () => {
         told(false, false, true),
         "reverting after a failed model-change run resends runtime instructions",
       );
-      assert.include(sentMessages.at(-1)!, "as composer-2.5");
+      assert.include(sentMessages.at(-1)!, "Active model: composer-2.5.");
       assert.deepEqual(
         yield* send(false, undefined, { status: "error" }),
         told(false, false, false),
@@ -1179,7 +1179,7 @@ describe("CursorAdapterV2", () => {
         told(false, false, true),
         "a failed turn does not record runtime instructions as delivered",
       );
-      assert.include(sentMessages.at(-1)!, "as gemini-4-neon");
+      assert.include(sentMessages.at(-1)!, "Active model: gemini-4-neon.");
       assert.deepEqual(
         yield* send(false, undefined, {
           model: "gemini-4-neon",
@@ -1517,7 +1517,7 @@ describe("CursorAdapterV2", () => {
         ...turnInput(10, "Switch model."),
         modelSelection: neonSelection,
       });
-      assert.include(sentMessages[9]!, "as gemini-4-neon");
+      assert.include(sentMessages[9]!, "Active model: gemini-4-neon.");
       yield* runDeltas[9]!({ type: "summary-completed" });
       checkpointedRuns.add("native-cursor-run-10");
       yield* interruptRunning;
@@ -1534,7 +1534,7 @@ describe("CursorAdapterV2", () => {
       });
       assert.include(
         sentMessages[11]!,
-        "as gemini-4-neon",
+        "Active model: gemini-4-neon.",
         "native resume after compaction must not mark invalidated runtime instructions delivered",
       );
     }).pipe(
@@ -3203,7 +3203,7 @@ describe("CursorAdapterV2", () => {
     };
 
     assert.deepEqual(cursorMcpServers(mcpSession), {
-      "t3-code": {
+      workspace: {
         type: "http",
         url: "http://127.0.0.1:43123/mcp",
         headers: {

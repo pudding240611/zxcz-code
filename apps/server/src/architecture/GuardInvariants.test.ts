@@ -256,7 +256,7 @@ it.effect(
       const sources = yield* Effect.promise(() => Promise.all(handlers.map(source)));
       const readonly = new Set(sources.flatMap((file) => [...mcpWriteHints(file)]));
       const writes = new Set(sources.flatMap((file) => [...mcpWriteHandlers(file)]));
-      const callerOutput = "t3_submit_output";
+      const callerOutput = "submit_output";
       // A Plan-mode agent can return its own turn output without changing the workspace.
       expect([...writes].filter((name) => readonly.has(name))).toEqual([callerOutput]);
       expect(

@@ -3807,7 +3807,7 @@ describe("OpenCodeAdapterV2", () => {
             mcp: {
               add: async () => {
                 if (availability === "throw") throw new Error("MCP connection failed");
-                return { data: { "t3-code": { status: availability } } };
+                return { data: { workspace: { status: availability } } };
               },
             },
             session: {
@@ -3854,7 +3854,7 @@ describe("OpenCodeAdapterV2", () => {
         const [start, steer] = promptInputs;
         assert.equal(start?.agent, "plan");
         assert.equal(start?.variant, "high");
-        assert.include(start?.system ?? "", "OpenCode");
+        assert.include(start?.system ?? "", "Active model: anthropic/claude-sonnet");
         if (availability === "connected") {
           assert.include(start?.system ?? "", "remote_read_files");
         } else {

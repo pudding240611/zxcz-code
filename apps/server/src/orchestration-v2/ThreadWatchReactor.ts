@@ -276,13 +276,13 @@ const make = Effect.gen(function* () {
     const outcome = notificationOutcomeForRun(run.status);
     const watchNote =
       watch.mode === "continuous"
-        ? "This thread watch stays active (`continuous`). Call `t3_thread_unwatch` when you no longer need updates."
+        ? "This thread watch stays active (`continuous`). Call `thread_unwatch` when you no longer need updates."
         : "This one-shot thread watch has ended automatically.";
     const lines = [
       `Watched thread "${label}" (${run.threadId}) reached status \`${run.status}\` on run \`${run.id}\`.`,
       ...(excerpt !== undefined ? ["", "Latest output:", excerpt] : []),
       "",
-      `Call \`t3_thread_read\` with threadId \`${run.threadId}\` if you need full details. ${watchNote}`,
+      `Call \`thread_read\` with threadId \`${run.threadId}\` if you need full details. ${watchNote}`,
     ];
     const key = `${watcherThreadId}:${run.threadId}:${run.id}:${watch.createdAt}`;
     yield* engine
@@ -335,7 +335,7 @@ const make = Effect.gen(function* () {
         ...(watch.runId !== undefined ? { expectedRunId: watch.runId } : {}),
         requestId: request.id,
         messageId: MessageId.make(`message:thread-watch-request:${key}`),
-        text: `Watched thread "${label}" (${targetThreadId}) is waiting on ${kindLabel} (requestId: ${request.id}). Inspect it with \`t3_thread_read\` or inform the user so it can proceed. The thread watch remains active.`,
+        text: `Watched thread "${label}" (${targetThreadId}) is waiting on ${kindLabel} (requestId: ${request.id}). Inspect it with \`thread_read\` or inform the user so it can proceed. The thread watch remains active.`,
         notification: {
           source: { kind: "thread_watch", targetThreadId },
           outcome: "updated",

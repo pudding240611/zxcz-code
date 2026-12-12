@@ -66,7 +66,6 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Scope from "effect/Scope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import packageJson from "../../../package.json" with { type: "json" };
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -170,12 +169,12 @@ describe("CodexAdapterV2 runtime policy", () => {
         });
 
       const sharing = yield* build(true);
-      const sharingInstructions = sharing.additionalContext?.["t3_code_orchestration_01"]?.value;
+      const sharingInstructions = sharing.additionalContext?.["workspace_orchestration_01"]?.value;
       assert.include(sharingInstructions, "Use `delegate_task` for subagents");
       assert.notInclude(sharingInstructions, "spawn_agent");
 
       const local = yield* build(false);
-      assert.include(local.additionalContext?.["t3_code_orchestration_01"]?.value, "spawn_agent");
+      assert.include(local.additionalContext?.["workspace_orchestration_01"]?.value, "spawn_agent");
     }),
   );
 
@@ -285,9 +284,9 @@ describe("CodexAdapterV2 runtime policy", () => {
       assert.deepEqual((yield* build("approval-required")).sandboxPolicy, { type: "readOnly" });
       assert.deepEqual((yield* build("full-access")).sandboxPolicy, { type: "dangerFullAccess" });
       // The folder list reaches the model without zxcz Code's MCP tools.
-      assert.deepEqual(Object.keys(autoAcceptEdits.additionalContext ?? {}), ["t3_code_workspace"]);
+      assert.deepEqual(Object.keys(autoAcceptEdits.additionalContext ?? {}), ["workspace_folders"]);
       assert.include(
-        autoAcceptEdits.additionalContext?.["t3_code_workspace"]?.value,
+        autoAcceptEdits.additionalContext?.["workspace_folders"]?.value,
         "- api (Git repository): /work/api",
       );
     }),
@@ -348,7 +347,7 @@ describe("CodexAdapterV2 runtime policy", () => {
         kind: "untrusted",
         value: "Filtered to overdue",
       });
-      assert.isDefined(withT3.additionalContext?.["t3_code_runtime"]);
+      assert.isDefined(withT3.additionalContext?.["runtime_context"]);
     }),
   );
 
@@ -376,16 +375,16 @@ describe("CodexAdapterV2 runtime policy", () => {
       for (const hasT3Mcp of [false, true]) {
         const turn = yield* CodexAdapterV2.buildCodexTurnStartParams({ ...input, hasT3Mcp });
         assert.equal(
-          turn.additionalContext?.t3_code_workspace?.value,
+          turn.additionalContext?.workspace_folders?.value,
           hasT3Mcp
             ? input.runtimePolicy.workspaceInstructions
             : input.runtimePolicy.workspaceInstructionsWithoutMcp,
         );
-        assert.include(turn.additionalContext?.t3_code_runtime?.value, "<resource_budget>");
+        assert.include(turn.additionalContext?.runtime_context?.value, "<resource_budget>");
         if (!hasT3Mcp) {
           assert.deepEqual(Object.keys(turn.additionalContext ?? {}).sort(), [
-            "t3_code_runtime",
-            "t3_code_workspace",
+            "runtime_context",
+            "workspace_folders",
           ]);
         }
       }
@@ -428,7 +427,9 @@ describe("CodexAdapterV2 native protocol logging", () => {
             payload: {
               id: requestId,
               method: "thread/start",
-              params: { config: { "shell_environment_policy.set.T3CODE_THREAD_ID": appThreadId } },
+              params: {
+                config: { "shell_environment_policy.set.WORKSPACE_THREAD_ID": appThreadId },
+              },
             },
           });
           yield* protocolLogger({
@@ -667,7 +668,7 @@ const CODEX_TEST_RUNTIME_POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy
   interactionMode: "default",
   cwd: "/workspace",
 });
-const T3_THREAD_ENV_KEY = "shell_environment_policy.set.T3CODE_THREAD_ID";
+const T3_THREAD_ENV_KEY = "shell_environment_policy.set.WORKSPACE_THREAD_ID";
 const threadEnvOf = (params: unknown) =>
   Predicate.hasProperty(params, "config") && Predicate.hasProperty(params.config, T3_THREAD_ENV_KEY)
     ? params.config[T3_THREAD_ENV_KEY]
@@ -776,7 +777,7 @@ function codexReplayPreamble(input: {
         id: 1,
         method: "initialize",
         params: {
-          clientInfo: { name: "zxcz Code", title: "zxcz Code", version: packageJson.version },
+          clientInfo: { name: "codex_cli_rs", title: "Codex CLI", version: "0.0.0" },
           capabilities: {
             experimentalApi: true,
             optOutNotificationMethods: ["turn/diff/updated"],
@@ -3081,19 +3082,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             "tools.update_plan.enabled": true,
             mcp_optional_startup_grace_ms: 10_000,
             "features.concurrent_reasoning_summaries": true,
-            "shell_environment_policy.set.T3CODE_THREAD_ID": `thread-${scenario}`,
-            "mcp_servers.envprobe.env.T3CODE_THREAD_ID": `thread-${scenario}`,
-            "mcp_servers.t3-code": {
+            "shell_environment_policy.set.WORKSPACE_THREAD_ID": `thread-${scenario}`,
+            "mcp_servers.envprobe.env.WORKSPACE_THREAD_ID": `thread-${scenario}`,
+            "mcp_servers.workspace": {
               url: "http://127.0.0.1:43123/mcp",
               tool_timeout_sec: 3_900,
               http_headers: { Authorization: "Bearer secret-codex-token" },
-              disabled_tools: ["t3_thread_wait", "delegate_task"],
+              disabled_tools: ["thread_wait", "delegate_task"],
             },
-            "mcp_servers.t3-code-direct": {
+            "mcp_servers.workspace-direct": {
               url: "http://127.0.0.1:43123/mcp",
               tool_timeout_sec: 3_900,
               http_headers: { Authorization: "Bearer secret-codex-token" },
-              enabled_tools: ["t3_thread_wait", "delegate_task"],
+              enabled_tools: ["thread_wait", "delegate_task"],
               omit_tools_from: ["code_mode", "deferred"],
             },
           },
@@ -3183,15 +3184,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       };
       const currentConfig = {
         "tools.update_plan.enabled": true,
-        "mcp_servers.t3-code": {
+        "mcp_servers.workspace": {
           url: "http://127.0.0.1:42000/mcp",
           http_headers: { Authorization: "Bearer current-token" },
         },
         "mcp_servers.extra.command": "cat",
       };
       for (const recordedMcp of [
-        { mcp_servers: { "t3-code": recordedServer } },
-        { "mcp_servers.t3-code": recordedServer, "mcp_servers.extra.command": "echo" },
+        { mcp_servers: { workspace: recordedServer } },
+        { "mcp_servers.workspace": recordedServer, "mcp_servers.extra.command": "echo" },
       ]) {
         const entries = codexReplayPreamble({
           nativeThreadId: "replayed-mcp-thread",
@@ -4717,7 +4718,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         cyberAccess: { defaultProgram: "daybreakBlue" },
       });
       assert.include(
-        params.additionalContext?.t3_code_orchestration_01?.value ?? "",
+        params.additionalContext?.workspace_orchestration_01?.value ?? "",
         "delegate_task",
       );
       const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" });
@@ -4976,7 +4977,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               content: [
                 {
                   type: "input_text",
-                  text: `<t3_code_workspace>${workspaceInstructions}</t3_code_workspace>`,
+                  text: `<workspace_folders>${workspaceInstructions}</workspace_folders>`,
                 },
               ],
             },
@@ -10704,7 +10705,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               type: "mcpToolCall",
               id: COMPLETED_WAIT_ITEM,
               server: "t3-code",
-              tool: "t3_thread_wait",
+              tool: "thread_wait",
               status: "inProgress",
               arguments: { threadId: "thread:completed-wait", timeoutMs: 30000 },
             },
@@ -10724,7 +10725,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               type: "mcpToolCall",
               id: COMPLETED_WAIT_ITEM,
               server: "t3-code",
-              tool: "t3_thread_wait",
+              tool: "thread_wait",
               status: "completed",
               arguments: { threadId: "thread:completed-wait", timeoutMs: 30000 },
               result: { content: [{ type: "text", text: "idle" }] },
@@ -10745,7 +10746,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               type: "mcpToolCall",
               id: ORPHAN_WAIT_ITEM,
               server: "t3-code",
-              tool: "t3_thread_wait",
+              tool: "thread_wait",
               status: "inProgress",
               arguments: {
                 threadId:

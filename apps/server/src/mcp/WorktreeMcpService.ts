@@ -89,7 +89,7 @@ const make = Effect.gen(function* () {
       ? Effect.fail(
           failure(
             "thread_credential_required",
-            "Worktree handoff and status act as the calling zxcz Code thread, so they need an agent running inside zxcz Code.",
+            "Worktree handoff and status act as the calling workspace thread, so they need an agent running inside a workspace session.",
           ),
         )
       : Effect.succeed(scope as McpThreadInvocationScope);

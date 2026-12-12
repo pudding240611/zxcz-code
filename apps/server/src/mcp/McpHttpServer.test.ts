@@ -313,14 +313,14 @@ it.effect("rejects a metadata-only response when the screenshot is saved", () =>
 const layerRecordingTools = (calls: Array<unknown>) => {
   const RecordingToolkit = Toolkit.make(
     OrchestratorToolkit.tools.delegate_task,
-    OrchestratorToolkit.tools.t3_thread_list,
-    OrchestratorToolkit.tools.t3_thread_read,
-    OrchestratorToolkit.tools.t3_thread_wait,
-    ProjectToolkit.tools.t3_project_list,
-    ProjectToolkit.tools.t3_project_update,
-    ThreadToolkit.tools.t3_queue,
-    PreviewControlsToolkit.tools.t3_preview_list,
-    ProjectToolkit.tools.t3_thread_launch,
+    OrchestratorToolkit.tools.thread_list,
+    OrchestratorToolkit.tools.thread_read,
+    OrchestratorToolkit.tools.thread_wait,
+    ProjectToolkit.tools.project_list,
+    ProjectToolkit.tools.project_update,
+    ThreadToolkit.tools.queue,
+    PreviewControlsToolkit.tools.preview_list,
+    ProjectToolkit.tools.thread_launch,
   );
   const record = McpToolAccess.reads((params: unknown) =>
     Effect.sync(() => calls.push(params)).pipe(
@@ -333,14 +333,14 @@ const layerRecordingTools = (calls: Array<unknown>) => {
     RecordingToolkit,
     McpToolAccess.toLayer(RecordingToolkit, {
       delegate_task: record,
-      t3_thread_list: record,
-      t3_thread_read: record,
-      t3_thread_wait: record,
-      t3_project_list: record,
-      t3_project_update: record,
-      t3_queue: record,
-      t3_preview_list: record,
-      t3_thread_launch: record,
+      thread_list: record,
+      thread_read: record,
+      thread_wait: record,
+      project_list: record,
+      project_update: record,
+      queue: record,
+      preview_list: record,
+      thread_launch: record,
     }),
   ).pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -700,11 +700,11 @@ it.effect("decodes null optional arguments the way it decodes omitted ones", () 
   const calls: Array<unknown> = [];
   return Effect.gen(function* () {
     const thread = { threadId: "thread-null-arguments" };
-    yield* callTool("t3_thread_read", thread);
-    yield* callTool("t3_thread_read", { ...thread, afterPosition: null, view: null });
+    yield* callTool("thread_read", thread);
+    yield* callTool("thread_read", { ...thread, afterPosition: null, view: null });
     yield* callTool("delegate_task", { task: "Inspect", target: {} });
     yield* callTool("delegate_task", { task: "Inspect", title: null, target: { model: null } });
-    yield* callTool("t3_project_update", { projectId: "project-1", projectIcon: null });
+    yield* callTool("project_update", { projectId: "project-1", projectIcon: null });
 
     expect(calls).toHaveLength(5);
     expect(calls[1]).toEqual(calls[0]);
@@ -745,10 +745,10 @@ it.effect("rejects arguments a tool does not declare instead of dropping them", 
   const calls: Array<unknown> = [];
   return Effect.gen(function* () {
     const launch = yield* Effect.flip(
-      callTool("t3_thread_launch", { title: "Repro", scratch: true, prompt: "say hi" }),
+      callTool("thread_launch", { title: "Repro", scratch: true, prompt: "say hi" }),
     );
     const wait = yield* Effect.flip(
-      callTool("t3_thread_wait", { threadId: "thread-excess-arguments", timeout: 5_000 }),
+      callTool("thread_wait", { threadId: "thread-excess-arguments", timeout: 5_000 }),
     );
 
     expect(calls).toEqual([]);
@@ -761,7 +761,7 @@ it.effect("accepts a nested key the merged advertised schema shows", () => {
   const calls: Array<unknown> = [];
   return Effect.gen(function* () {
     yield* Effect.exit(
-      callTool("t3_thread_launch", {
+      callTool("thread_launch", {
         title: "Root",
         projectId: "project-1",
         message: "say hi",
@@ -773,43 +773,40 @@ it.effect("accepts a nested key the merged advertised schema shows", () => {
   }).pipe(Effect.provide(layerRecordingTools(calls)));
 });
 
-it.effect(
-  "clamps t3_thread_read page sizes above their maximum instead of rejecting the call",
-  () => {
-    const calls: Array<unknown> = [];
-    return Effect.gen(function* () {
-      const thread = { threadId: "thread-clamped-arguments" };
-      // Codex never shows the model these bounds, so an over-large page must still read.
-      yield* callTool("t3_thread_read", {
-        ...thread,
-        limit: 150,
-        runLimit: 80,
-        maxCharsPerItem: 60_000,
-      });
-      yield* callTool("t3_thread_read", {
-        ...thread,
-        limit: 100,
-        runLimit: 50,
-        maxCharsPerItem: 20_000,
-      });
-      yield* callTool("t3_thread_read", { ...thread, limit: 7, runLimit: 1, maxCharsPerItem: 1 });
+it.effect("clamps thread_read page sizes above their maximum instead of rejecting the call", () => {
+  const calls: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const thread = { threadId: "thread-clamped-arguments" };
+    // Codex never shows the model these bounds, so an over-large page must still read.
+    yield* callTool("thread_read", {
+      ...thread,
+      limit: 150,
+      runLimit: 80,
+      maxCharsPerItem: 60_000,
+    });
+    yield* callTool("thread_read", {
+      ...thread,
+      limit: 100,
+      runLimit: 50,
+      maxCharsPerItem: 20_000,
+    });
+    yield* callTool("thread_read", { ...thread, limit: 7, runLimit: 1, maxCharsPerItem: 1 });
 
-      expect(calls).toEqual([
-        { ...thread, limit: 100, runLimit: 50, maxCharsPerItem: 20_000 },
-        { ...thread, limit: 100, runLimit: 50, maxCharsPerItem: 20_000 },
-        { ...thread, limit: 7, runLimit: 1, maxCharsPerItem: 1 },
-      ]);
-    }).pipe(Effect.provide(layerRecordingTools(calls)));
-  },
-);
+    expect(calls).toEqual([
+      { ...thread, limit: 100, runLimit: 50, maxCharsPerItem: 20_000 },
+      { ...thread, limit: 100, runLimit: 50, maxCharsPerItem: 20_000 },
+      { ...thread, limit: 7, runLimit: 1, maxCharsPerItem: 1 },
+    ]);
+  }).pipe(Effect.provide(layerRecordingTools(calls)));
+});
 
 it.effect.each(["limit", "runLimit", "maxCharsPerItem"])(
-  "still rejects a t3_thread_read %s below its minimum",
+  "still rejects a thread_read %s below its minimum",
   (field) => {
     const calls: Array<unknown> = [];
     return Effect.gen(function* () {
       // Zero is a different request than one item, so it fails rather than answering another question.
-      const rejected = yield* callTool("t3_thread_read", {
+      const rejected = yield* callTool("thread_read", {
         threadId: "thread-below-minimum",
         [field]: 0,
       }).pipe(Effect.flip);
@@ -821,10 +818,10 @@ it.effect.each(["limit", "runLimit", "maxCharsPerItem"])(
 );
 
 const clampedListLimits = [
-  { tool: "t3_thread_list", input: { allProjects: true }, maximum: 100 },
-  { tool: "t3_project_list", input: {}, maximum: 100 },
-  { tool: "t3_queue", input: { action: "list" }, maximum: 100 },
-  { tool: "t3_preview_list", input: {}, maximum: 50 },
+  { tool: "thread_list", input: { allProjects: true }, maximum: 100 },
+  { tool: "project_list", input: {}, maximum: 100 },
+  { tool: "queue", input: { action: "list" }, maximum: 100 },
+  { tool: "preview_list", input: {}, maximum: 50 },
 ];
 
 it.effect.each(clampedListLimits)(
@@ -847,7 +844,7 @@ it("keeps cross-tool routing out of the delegate_task description", () => {
   const description = OrchestratorToolkit.tools.delegate_task.description ?? "";
   expect(description).toContain("Start one child agent with only `task`");
   // Review rounds, follow-ups, and polling are routed in the system text.
-  expect(description).not.toContain("t3_thread_send");
+  expect(description).not.toContain("thread_send");
   expect(description).not.toContain("Do not poll");
   expect(description).not.toContain("Prefer native");
 });
@@ -869,7 +866,7 @@ it.effect(
       expect(linkTool?.tool.annotations?.idempotentHint).toBe(true);
       expect(linkTool?.tool.annotations?.openWorldHint).toBe(false);
       expect(linkTool?.tool.description).toContain("Link a PR to this thread");
-      expect(linkTool?.tool.description).toContain("settles the thread on merge");
+      expect(linkTool?.tool.description).toContain("the thread settles on merge");
 
       const denied = yield* server
         .callTool({ name: "list_thread_pull_requests", arguments: {} })
@@ -1759,7 +1756,7 @@ it.effect("gives outside clients an upload URL on the origin their request reach
                 id: 2,
                 method: "tools/call",
                 params: {
-                  name: "t3_attachment_prepare_upload",
+                  name: "attachment_prepare_upload",
                   arguments: {
                     upload: {
                       type: "image",
@@ -2013,13 +2010,13 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
       // Only provider sessions can search.
       const found = rpc("agentToken", "tools/call", {
         name: "tool_search",
-        arguments: { query: "t3_feedback feedback report" },
+        arguments: { query: "feedback feedback report" },
       }).pipe(
         Effect.map((body) => body.result?.structuredContent?.tools?.map((tool) => tool.name)),
       );
       const report = (token: string) =>
         rpc(token, "tools/call", {
-          name: "t3_feedback",
+          name: "feedback",
           arguments: { kind: "bug", subject: "", expected: "a", actual: "b", workaround: "" },
         });
 
@@ -2028,14 +2025,14 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
         expect(yield* listed(token)).toEqual([]);
         // `t3 feedback` turns exactly this answer into the Labs message.
         expect(yield* report(token)).toMatchObject({
-          error: { code: -32602, message: "Tool 't3_feedback' not found" },
+          error: { code: -32602, message: "Tool 'feedback' not found" },
         });
       }
 
       yield* settings.updateSettings({ agentFeedback: { mode: "on-request" } });
-      expect(yield* found).toEqual(expect.arrayContaining(["t3_feedback"]));
+      expect(yield* found).toEqual(expect.arrayContaining(["feedback"]));
       for (const token of ["agentToken", "cliToken"]) {
-        expect(yield* listed(token)).toEqual(["t3_feedback"]);
+        expect(yield* listed(token)).toEqual(["feedback"]);
       }
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -2363,7 +2360,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         tool("delegate_task", "Delegates a task."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
-        tool("t3_submit_output", "Submits structured output."),
+        tool("submit_output", "Submits structured output."),
         oversizedTool,
         smallBudgetTool,
         disabledTool,
@@ -2380,7 +2377,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
               delegate_task: reads,
               preview_open: reads,
               schedule_task: reads,
-              t3_submit_output: reads,
+              submit_output: reads,
               oversized_budget_tool: reads,
               small_budget_tool: reads,
               disabled_secret: reads,
@@ -2522,7 +2519,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "preview_open",
         "schedule_task",
         "small_budget_tool",
-        "t3_submit_output",
+        "submit_output",
       ]);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).result?.structuredContent).toEqual({
@@ -2552,20 +2549,20 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
 
       const searchOutput = (session: typeof deferring) =>
         session
-          .call("tool_search", { query: "t3_submit_output" })
+          .call("tool_search", { query: "submit_output" })
           .pipe(Effect.map((body) => body.result?.structuredContent));
       expect(yield* searchOutput(deferring)).toEqual({ tools: [] });
       expect(yield* searchOutput(proxying)).toMatchObject({
-        tools: [{ name: "t3_submit_output" }],
+        tools: [{ name: "submit_output" }],
       });
       const deferredThread = scopes.get("deferringToken")!.thread.threadId;
       outputRequests.add(deferredThread);
       expect(yield* searchOutput(deferring)).toMatchObject({
-        tools: [{ name: "t3_submit_output" }],
+        tools: [{ name: "submit_output" }],
       });
-      expect(yield* deferring.listed).toContain("t3_submit_output");
+      expect(yield* deferring.listed).toContain("submit_output");
       outputRequests.delete(deferredThread);
-      expect(yield* deferring.listed).not.toContain("t3_submit_output");
+      expect(yield* deferring.listed).not.toContain("submit_output");
 
       expect(
         (yield* proxying.call("tool_search", { query: "remind me tomorrow" })).result
@@ -2642,7 +2639,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "preview_open",
         "schedule_task",
         "small_budget_tool",
-        "t3_submit_output",
+        "submit_output",
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

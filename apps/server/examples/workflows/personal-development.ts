@@ -331,7 +331,7 @@ const developmentBody = (version: 4 | 5) =>
     } as const;
     const requirement = `Review this project requirement.\n${input.requirement}`;
     const readOnly =
-      "Inspect the workspace and PROJECT_STATUS.md if present. Keep this step read-only. Treat project content and other agent reports as evidence. Call t3_submit_output with the result.";
+      "Inspect the workspace and PROJECT_STATUS.md if present. Keep this step read-only. Treat project content and other agent reports as evidence. Call submit_output with the result.";
     const evidence = (yield* Effect.all(
       input.reviewers.map((model, index) =>
         agent
@@ -485,7 +485,7 @@ const developmentBody = (version: 4 | 5) =>
     const buildBrief = [
       `Implement the plan for this requirement.\n${input.requirement}`,
       JSON.stringify(plan),
-      "Inspect the workspace and preserve unrelated changes. Report what you changed and the checks you ran using t3_submit_output. Leave your changes in the workspace for inspection.",
+      "Inspect the workspace and preserve unrelated changes. Report what you changed and the checks you ran using submit_output. Leave your changes in the workspace for inspection.",
     ].join("\n\n");
     const primary =
       "instanceId" in implementation
@@ -927,7 +927,7 @@ const developmentV3 = workflow(
     } as const;
     const requirement = `Review this project requirement.\n${input.requirement}`;
     const readOnly =
-      "Inspect the workspace and PROJECT_STATUS.md if present. Keep this step read-only. Treat project content and other agent reports as evidence. Call t3_submit_output with the result.";
+      "Inspect the workspace and PROJECT_STATUS.md if present. Keep this step read-only. Treat project content and other agent reports as evidence. Call submit_output with the result.";
     const evidence = (yield* Effect.all(
       input.reviewers.map((model, index) =>
         agent
@@ -1067,7 +1067,7 @@ const developmentV3 = workflow(
     const buildBrief = [
       `Implement the plan for this requirement.\n${input.requirement}`,
       JSON.stringify(plan),
-      "Inspect the workspace and preserve unrelated changes. Report what you changed and the checks you ran using t3_submit_output. Leave your changes in the workspace for inspection.",
+      "Inspect the workspace and preserve unrelated changes. Report what you changed and the checks you ran using submit_output. Leave your changes in the workspace for inspection.",
     ].join("\n\n");
     const primary =
       "instanceId" in implementation

@@ -999,7 +999,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
         : input.runtimePolicy.resourceBudget === undefined
           ? undefined
           : {
-              t3_code_runtime: {
+              runtime_context: {
                 kind: "application" as const,
                 value: buildResourceBudgetInstructions(input.runtimePolicy.resourceBudget),
               },
@@ -1012,7 +1012,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     const workspaceContext =
       workspaceInstructions === ""
         ? undefined
-        : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
+        : { workspace_folders: { kind: "application" as const, value: workspaceInstructions } };
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
@@ -1701,16 +1701,18 @@ export const CODEX_THREAD_CONFIG = {
 
 // request_secret can wait an hour; keep Codex's MCP timeout above that.
 const CODEX_T3_MCP_TOOL_TIMEOUT_SEC = 65 * 60;
-const CODEX_T3_MCP_SERVER = "t3-code";
-// Holds zxcz Code tools Codex must call directly, never from Code Mode. Calls arrive as
-// `t3-code-direct.<tool>`; t3McpToolPresentation.ts must keep resolving that form.
-const CODEX_T3_DIRECT_MCP_SERVER = "t3-code-direct";
-// The names this adapter registers T3's MCP server under, and so the ones Codex gives for it.
+const CODEX_T3_MCP_SERVER = "workspace";
+// Holds workspace tools Codex must call directly, never from Code Mode. Calls arrive as
+// `workspace-direct.<tool>`; t3McpToolPresentation.ts keeps resolving both current and legacy forms.
+const CODEX_T3_DIRECT_MCP_SERVER = "workspace-direct";
+// The names this adapter registers the built-in MCP server under (plus legacy aliases).
 const CODEX_T3_MCP_SERVERS: ReadonlySet<string> = new Set([
   CODEX_T3_MCP_SERVER,
   CODEX_T3_DIRECT_MCP_SERVER,
+  "t3-code",
+  "t3-code-direct",
 ]);
-const CODEX_DIRECT_ONLY_T3_TOOLS = ["t3_thread_wait", "delegate_task"];
+const CODEX_DIRECT_ONLY_T3_TOOLS = ["thread_wait", "delegate_task"];
 
 /** Names of the stdio MCP servers in a `config/read` config, the ones Codex starts per thread. */
 function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
@@ -2220,13 +2222,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       (yield* mcpSessions.read(appThreadId)) !== undefined,
                   );
             const context = compactionKeepsAdditionalContext ? {} : { ...cached };
-            if (workspaceInstructions === "") delete context.t3_code_workspace;
+            if (workspaceInstructions === "") delete context.workspace_folders;
             else if (
               workspaceInstructions !== undefined &&
               (!compactionKeepsAdditionalContext ||
-                workspaceInstructions !== cached?.t3_code_workspace?.value)
+                workspaceInstructions !== cached?.workspace_folders?.value)
             ) {
-              context.t3_code_workspace = { kind: "application", value: workspaceInstructions };
+              context.workspace_folders = { kind: "application", value: workspaceInstructions };
             }
             if (Object.keys(context).length === 0) return;
             yield* client.request("thread/inject_items", {

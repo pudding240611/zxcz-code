@@ -86,9 +86,9 @@ describe("Pi orchestration prompt section", () => {
       }
       await hook({ systemPrompt: "base", systemPromptOptions: { sections } }, ctx);
       const expectedWorkspace = mcpAvailable ? next : fallback;
-      assert.equal(sections.t3_code_workspace, expectedWorkspace || undefined);
+      assert.equal(sections.workspace_folders, expectedWorkspace || undefined);
       const plain = await hook({ systemPrompt: "base" }, ctx);
-      const expected = [sections.t3_code_orchestration, expectedWorkspace]
+      const expected = [sections.workspace_orchestration, expectedWorkspace]
         .filter(Boolean)
         .join("\n\n");
       assert.equal(plain?.systemPrompt, expected === "" ? undefined : `base\n\n${expected}`);
@@ -136,8 +136,7 @@ describe("Pi orchestration prompt section", () => {
           { systemPrompt: "base" },
           { ui: { notify: assert.fail } },
         );
-      const edit = "mcp__t3-code__remote_edit_files";
-      const alias = "mcp__t3_code__remote_edit_files";
+      const edit = "mcp__workspace__remote_edit_files";
       await start();
       assert.notInclude(bridge.callableTools(), edit);
       page = [
@@ -172,11 +171,9 @@ describe("Pi orchestration prompt section", () => {
       page = undefined;
       await start();
       assert.notInclude(bridge.getActiveTools(), edit);
-      assert.notInclude(bridge.getActiveTools(), alias);
       assert.notInclude(bridge.callableTools(), edit);
       if (options.modern) {
         assert.equal(bridge.tools.find(({ name }) => name === edit)?.exposure, "hidden");
-        assert.equal(bridge.tools.find(({ name }) => name === alias)?.exposure, "hidden");
       }
       assert.isTrue((await old.execute("stale", {})).isError);
       assert.isFalse(bridge.requests.some(({ method }) => method === "tools/call"));
@@ -223,8 +220,8 @@ describe("Pi orchestration prompt section", () => {
       { ui: { notify: assert.fail } },
     );
     assert.isUndefined(result);
-    assert.include(sections.t3_code_orchestration, "orchestrator_capabilities");
-    assert.include(sections.t3_code_orchestration, PULL_REQUEST_LINKING_INSTRUCTIONS);
+    assert.include(sections.workspace_orchestration, "orchestrator_capabilities");
+    assert.include(sections.workspace_orchestration, PULL_REQUEST_LINKING_INSTRUCTIONS);
   });
 });
 
@@ -263,7 +260,7 @@ describe("Pi MCP tool results", () => {
     ] as const;
     const result = { content, structuredContent: { count: 2 }, _meta: { private: true } };
     const bridge = await loadMcpBridge({ modern: true, result });
-    const tool = bridge.tools.find((tool) => tool.name === "mcp__t3-code__preview_snapshot")!;
+    const tool = bridge.tools.find((tool) => tool.name === "mcp__workspace__preview_snapshot")!;
     const output = await tool.execute("snapshot", {});
     assert.deepEqual(output.content, [
       content[0],
@@ -325,44 +322,27 @@ describe("Pi MCP tool exposure", () => {
     const prompt = await start!({ systemPrompt: "Pi system prompt" }, discoveryContext);
     assert.include(prompt?.systemPrompt ?? "", "orchestrator_capabilities");
     assert.equal(bridge.servers.length, 0);
-    assert.equal(bridge.tools.length, 8);
-    const aliases = [
-      "mcp__t3_code__orchestrator_capabilities",
-      "mcp__t3_code__delegate_task",
-      "mcp__t3_code__task_status",
-      "mcp__t3_code__preview_snapshot",
-    ];
+    assert.equal(bridge.tools.length, 4);
     const publicDirect = [
-      "mcp__t3-code__orchestrator_capabilities",
-      "mcp__t3-code__delegate_task",
-      "mcp__t3-code__task_status",
+      "mcp__workspace__orchestrator_capabilities",
+      "mcp__workspace__delegate_task",
+      "mcp__workspace__task_status",
     ];
-    assert.sameMembers(bridge.getActiveTools(), [
-      "read",
-      "tool_search",
-      ...publicDirect,
-      "mcp__t3_code__preview_snapshot",
-    ]);
+    assert.sameMembers(bridge.getActiveTools(), ["read", "tool_search", ...publicDirect]);
     assert.deepEqual(bridge.declaredTools(), publicDirect);
     assert.deepEqual(
       bridge.tools
-        .filter((tool) => tool.name.startsWith("mcp__t3-code__"))
+        .filter((tool) => tool.name.startsWith("mcp__workspace__"))
         .map((tool) => [tool.name, tool.exposure]),
       [
-        ["mcp__t3-code__orchestrator_capabilities", "direct"],
-        ["mcp__t3-code__delegate_task", "direct"],
-        ["mcp__t3-code__task_status", "direct"],
-        ["mcp__t3-code__preview_snapshot", "deferred"],
+        ["mcp__workspace__orchestrator_capabilities", "direct"],
+        ["mcp__workspace__delegate_task", "direct"],
+        ["mcp__workspace__task_status", "direct"],
+        ["mcp__workspace__preview_snapshot", "deferred"],
       ],
     );
-    assert.deepEqual(
-      bridge.tools
-        .filter((tool) => tool.name.startsWith("mcp__t3_code__"))
-        .map((tool) => [tool.name, tool.exposure]),
-      aliases.map((name) => [name, "model-only"]),
-    );
     const result = await bridge.tools
-      .find((tool) => tool.name === "mcp__t3-code__preview_snapshot")!
+      .find((tool) => tool.name === "mcp__workspace__preview_snapshot")!
       .execute("call-1", { depth: 2 });
     assert.equal(result.content[0]?.text, "browser snapshot");
     assert.equal(bridge.requests.at(-1)?.method, "tools/call");
@@ -372,29 +352,29 @@ describe("Pi MCP tool exposure", () => {
     const bridge = await loadMcpBridge({
       modern: true,
       toolSearchAvailable: true,
-      allowsTool: (name) => name !== "mcp__t3-code__delegate_task",
+      allowsTool: (name) => name !== "mcp__workspace__delegate_task",
       activatesOnRegistration: true,
     });
     const event = { systemPrompt: "" };
     await bridge.handlers.get("session_start")!(event, discoveryContext);
-    assert.notInclude(bridge.getActiveTools(), "mcp__t3_code__delegate_task");
+    assert.notInclude(bridge.getActiveTools(), "mcp__workspace__delegate_task");
     const gatewayContext = { model: { api: "openai-completions" }, ui: { notify: assert.fail } };
     await bridge.handlers.get("model_select")!(event, gatewayContext);
-    bridge.restoreActiveTools(["read", "mcp__t3-code__task_status"]);
+    bridge.restoreActiveTools(["read", "mcp__workspace__task_status"]);
     await bridge.handlers.get("session_tree")!(event, gatewayContext);
     assert.deepEqual(bridge.getActiveTools(), [
       "read",
-      "mcp__t3-code__task_status",
+      "mcp__workspace__task_status",
       "tool_search",
-      "mcp__t3-code__orchestrator_capabilities",
-      "mcp__t3-code__preview_snapshot",
+      "mcp__workspace__orchestrator_capabilities",
+      "mcp__workspace__preview_snapshot",
     ]);
     await bridge.handlers.get("model_select")!(event, discoveryContext);
     assert.equal(
-      bridge.tools.find((tool) => tool.name === "mcp__t3-code__preview_snapshot")?.exposure,
+      bridge.tools.find((tool) => tool.name === "mcp__workspace__preview_snapshot")?.exposure,
       "deferred",
     );
-    assert.include(bridge.getActiveTools(), "mcp__t3-code__preview_snapshot");
+    assert.include(bridge.getActiveTools(), "mcp__workspace__preview_snapshot");
   });
 
   it("keeps Pi's canonical MCP tool names callable by the model without declaring them twice", async () => {
@@ -404,10 +384,9 @@ describe("Pi MCP tool exposure", () => {
       activatesOnRegistration: true,
     });
     const canonicalNames = [
-      "mcp__t3_code__orchestrator_capabilities",
-      "mcp__t3_code__delegate_task",
-      "mcp__t3_code__task_status",
-      "mcp__t3_code__preview_snapshot",
+      "mcp__workspace__orchestrator_capabilities",
+      "mcp__workspace__delegate_task",
+      "mcp__workspace__task_status",
     ];
     const unreachableCanonicalNames = async () => {
       const unreachable: string[] = [];
@@ -417,8 +396,6 @@ describe("Pi MCP tool exposure", () => {
       }
       return unreachable;
     };
-    const declaredCanonicalNames = () =>
-      bridge.declaredTools().filter((name) => name.startsWith("mcp__t3_code__"));
     const event = { systemPrompt: "" };
 
     await bridge.handlers.get("session_start")!(event, discoveryContext);
@@ -427,14 +404,13 @@ describe("Pi MCP tool exposure", () => {
       [],
       "model calls to these names fail with Tool not found after session start",
     );
-    assert.deepEqual(declaredCanonicalNames(), [], "declared twice after session start");
     assert.equal(bridge.requests.at(-1)?.method, "tools/call");
 
     bridge.restoreActiveTools([
       "read",
-      "mcp__t3-code__orchestrator_capabilities",
-      "mcp__t3-code__delegate_task",
-      "mcp__t3-code__task_status",
+      "mcp__workspace__orchestrator_capabilities",
+      "mcp__workspace__delegate_task",
+      "mcp__workspace__task_status",
     ]);
     await bridge.handlers.get("session_tree")!(event, discoveryContext);
     assert.deepEqual(
@@ -442,25 +418,24 @@ describe("Pi MCP tool exposure", () => {
       [],
       "model calls to these names fail with Tool not found after an older tree loadout",
     );
-    assert.deepEqual(declaredCanonicalNames(), [], "declared twice after an older tree loadout");
     assert.isFalse(
       bridge.callableTools().some((name) => name.startsWith("mcp__t3_code__")),
-      "aliases duplicate the codemode catalog",
+      "legacy aliases duplicate the codemode catalog",
     );
 
     const requestCount = bridge.requests.length;
     bridge.restoreActiveTools(
-      bridge.getActiveTools().filter((name) => name !== "mcp__t3-code__delegate_task"),
+      bridge.getActiveTools().filter((name) => name !== "mcp__workspace__delegate_task"),
     );
-    const late = await bridge.callModelTool("mcp__t3_code__delegate_task", {});
+    const late = await bridge.callModelTool("mcp__workspace__delegate_task", {});
     assert.isTrue(late.isError, "an alias runs after its public tool was switched off");
     assert.equal(bridge.requests.length, requestCount);
 
-    bridge.restoreActiveTools(["read", "mcp__t3-code__task_status"]);
+    bridge.restoreActiveTools(["read", "mcp__workspace__task_status"]);
     await bridge.handlers.get("session_tree")!(event, discoveryContext);
     assert.deepEqual(
       await unreachableCanonicalNames(),
-      ["mcp__t3_code__orchestrator_capabilities", "mcp__t3_code__delegate_task"],
+      ["mcp__workspace__orchestrator_capabilities", "mcp__workspace__delegate_task"],
       "an alias stays callable while its direct public tool is off",
     );
   });
@@ -477,18 +452,12 @@ describe("Pi MCP tool exposure", () => {
         const start = bridge.handlers.get("session_start");
         await start!({ systemPrompt: "Pi system prompt" }, discoveryContext);
       }
-      const publicTools = bridge.tools.filter((tool) => tool.name.startsWith("mcp__t3-code__"));
+      const publicTools = bridge.tools.filter((tool) => tool.name.startsWith("mcp__workspace__"));
       assert.equal(publicTools.length, 4);
       assert.isTrue(
         publicTools.every((tool) => tool.exposure === undefined || tool.exposure === "direct"),
       );
-      assert.deepEqual(
-        bridge.tools
-          .filter((tool) => tool.name.startsWith("mcp__t3_code__"))
-          .map((tool) => tool.exposure),
-        mode === "legacy Pi" ? [] : ["model-only", "model-only", "model-only", "model-only"],
-      );
-      const tool = bridge.tools.find((tool) => tool.name === "mcp__t3-code__preview_snapshot");
+      const tool = bridge.tools.find((tool) => tool.name === "mcp__workspace__preview_snapshot");
       assert.isDefined(tool);
       const controller = new AbortController();
       const result = await tool!.execute("call-1", { depth: 2 }, controller.signal);
@@ -533,7 +502,7 @@ describe("Pi MCP tool schemas", () => {
     }
   });
 
-  it("records each T3 schema once on Pi, which keeps hidden alias declarations in the transcript", async () => {
+  it("records each workspace MCP schema once on Pi without duplicate aliases", async () => {
     const inputSchema = {
       type: "object",
       properties: { depth: { type: "number", description: "Snapshot depth" } },
@@ -548,16 +517,12 @@ describe("Pi MCP tool schemas", () => {
       { systemPrompt: "" },
       { model: { api: "openai-completions" }, ui: { notify: assert.fail } },
     );
-    const aliases = bridge.tools.filter((tool) => tool.name.startsWith("mcp__t3_code__"));
-    assert.isAbove(aliases.length, 0);
-    for (const alias of aliases) {
-      const label = alias.name.slice("mcp__t3_code__".length);
-      const publicTool = bridge.tools.find((tool) => tool.name === "mcp__t3-code__" + label)!;
-      assert.deepEqual(publicTool.parameters, inputSchema);
-      assert.deepEqual(alias.parameters, { type: "object", properties: {} });
-      assert.equal(alias.description, "Same as mcp__t3-code__" + label + ".");
+    assert.equal(bridge.tools.length, 4);
+    for (const tool of bridge.tools) {
+      assert.isTrue(tool.name.startsWith("mcp__workspace__"));
+      assert.deepEqual(tool.parameters, inputSchema);
     }
-    await bridge.callModelTool("mcp__t3_code__preview_snapshot", { depth: 2 });
+    await bridge.callModelTool("mcp__workspace__preview_snapshot", { depth: 2 });
     assert.deepEqual(JSON.parse(JSON.stringify(bridge.requests.at(-1))).params, {
       name: "preview_snapshot",
       arguments: { depth: 2 },
@@ -587,7 +552,7 @@ describe("Pi tool discovery permissions", () => {
           },
         },
       };
-      for (const prefix of ["mcp__t3-code__", "mcp__t3_code__"]) {
+      for (const prefix of ["mcp__workspace__"]) {
         assert.isUndefined(
           await hook({ toolName: prefix + "orchestrator_capabilities", input: {} }, ctx),
         );
@@ -600,17 +565,17 @@ describe("Pi tool discovery permissions", () => {
           true,
         );
       }
-      assert.equal(confirmations.length, 4);
+      assert.equal(confirmations.length, 2);
       assert.equal(
-        (await hook({ toolName: "mcp__t3-code__remote_edit_files", input: {} }, ctx))?.block,
+        (await hook({ toolName: "mcp__workspace__remote_edit_files", input: {} }, ctx))?.block,
         runtimeMode === "auto-accept-edits" ? undefined : true,
       );
       bridge.setBridgeSourcePath("/user/extensions/replacement.ts");
       assert.isTrue(
-        (await hook({ toolName: "mcp__t3-code__remote_edit_files", input: {} }, ctx))?.block,
+        (await hook({ toolName: "mcp__workspace__remote_edit_files", input: {} }, ctx))?.block,
       );
       assert.equal(
-        (await hook({ toolName: "mcp__t3-code__orchestrator_capabilities", input: {} }, ctx))
+        (await hook({ toolName: "mcp__workspace__orchestrator_capabilities", input: {} }, ctx))
           ?.block,
         true,
       );
@@ -618,7 +583,7 @@ describe("Pi tool discovery permissions", () => {
         (await hook({ toolName: "mcp__other__orchestrator_capabilities", input: {} }, ctx))?.block,
         true,
       );
-      assert.equal(confirmations.length, runtimeMode === "auto-accept-edits" ? 7 : 8);
+      assert.equal(confirmations.length, runtimeMode === "auto-accept-edits" ? 5 : 6);
     },
   );
 
@@ -645,7 +610,7 @@ describe("Pi tool discovery permissions", () => {
       ),
     );
     await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
-      process: { env: { T3_PI_RUNTIME_MODE: "approval-required" } },
+      process: { env: { WORKSPACE_PI_RUNTIME_MODE: "approval-required" } },
       pi: {
         on: (name: string, handler: ToolCallHook) => {
           if (name === "tool_call") toolCall = handler;
@@ -674,9 +639,12 @@ describe("Pi tool discovery permissions", () => {
       );
     }
     assert.equal(confirmations.length, 0);
-    const result = await toolCall!({ toolName: "mcp__t3-code__preview_snapshot", input: {} }, ctx);
+    const result = await toolCall!(
+      { toolName: "mcp__workspace__preview_snapshot", input: {} },
+      ctx,
+    );
     assert.equal(result?.block, true);
-    assert.deepEqual(confirmations, ["Allow mcp__t3-code__preview_snapshot?"]);
+    assert.deepEqual(confirmations, ["Allow mcp__workspace__preview_snapshot?"]);
 
     searchPath = "/extensions/custom-search.ts";
     const replaced = await toolCall!({ toolName: "tool_search", input: {} }, ctx);

@@ -402,11 +402,11 @@ function resolvePullRequestWorktreeLocalBranchName(
       .slice(0, -1)
       .some((_, index, segments) => localBranches.has(segments.slice(0, index + 1).join("/"))) &&
     ![...localBranches].some((branch) => branch.startsWith(`${name}/`));
-  const preferred = `t3code/pr-${pullRequest.number}/${suffix}`;
+  const preferred = `pr-${pullRequest.number}/${suffix}`;
   if (isCreatable(preferred)) {
     return preferred;
   }
-  const flat = `t3code-pr-${pullRequest.number}-${suffix.replaceAll("/", "-")}`;
+  const flat = `pr-${pullRequest.number}-${suffix.replaceAll("/", "-")}`;
   for (let attempt = 1; ; attempt++) {
     const candidate = attempt === 1 ? flat : `${flat}-${attempt}`;
     if (isCreatable(candidate)) {
@@ -2902,10 +2902,7 @@ export const make = Effect.gen(function* () {
       baseRef: requestedBase ?? resolved.baseRef,
       headBranch: headContext.headBranch,
     });
-    const bodyFile = path.join(
-      tempDir,
-      `t3code-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
-    );
+    const bodyFile = path.join(tempDir, `pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`);
     yield* fileSystem.writeFileString(bodyFile, generated.body).pipe(
       Effect.mapError(
         (cause) =>
@@ -3130,10 +3127,7 @@ export const make = Effect.gen(function* () {
         title: existing.title,
       };
     }
-    const bodyFile = path.join(
-      tempDir,
-      `t3code-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
-    );
+    const bodyFile = path.join(tempDir, `pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`);
     yield* fileSystem
       .writeFileString(bodyFile, input.body)
       .pipe(

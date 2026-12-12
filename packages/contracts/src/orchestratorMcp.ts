@@ -244,7 +244,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   resultContextTransferId: Schema.NullOr(ContextTransferId),
   hasPendingQuestion: Schema.Boolean.annotate({
     description:
-      "A question blocks the child and ends a wait. Answer via `t3_pending_request` on `childThreadId`, or the user does.",
+      "A question blocks the child and ends a wait. Answer via `pending_request` on `childThreadId`, or the user does.",
   }),
   pendingApproval: Schema.NullOr(
     Schema.Struct({ requestId: RuntimeRequestId, kind: ProviderRequestKind, runId: RunId }),
@@ -565,14 +565,14 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
   outputSchema: Schema.optional(
     Schema.Record(Schema.String, Schema.Json).annotate({
       description:
-        "JSON Schema for a result the turn must return as data, read back as `output` from `t3_thread_wait`. Never steers.",
+        "JSON Schema for a result the turn must return as data, read back as `output` from `thread_wait`. Never steers.",
     }),
   ),
   workflowOwner: Schema.optionalKey(OrchestrationV2WorkflowOrigin),
   watch: Schema.optional(
     ThreadWatchMode.annotate({
       description:
-        "Also subscribe this thread to wake when the target thread finishes or asks for input ('once' auto-clears after one terminal run; 'continuous' keeps watching until t3_thread_unwatch).",
+        "Also subscribe this thread to wake when the target thread finishes or asks for input ('once' auto-clears after one terminal run; 'continuous' keeps watching until thread_unwatch).",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
@@ -599,7 +599,7 @@ export const OrchestratorMcpThreadWatchInput = Schema.Struct({
   mode: Schema.optional(
     ThreadWatchMode.annotate({
       description:
-        "'once' (default) wakes this thread when the target's run settles and then unwatches; 'continuous' wakes on every terminal run or pending user request until t3_thread_unwatch.",
+        "'once' (default) wakes this thread when the target's run settles and then unwatches; 'continuous' wakes on every terminal run or pending user request until thread_unwatch.",
     }),
   ),
   runId: Schema.optional(RunId),
@@ -899,7 +899,7 @@ export const OrchestratorMcpRequestSecretInput = Schema.Struct({
   }),
   placeholder: Schema.optional(TrimmedNonEmptyString),
   delivery: Schema.optional(Schema.Literals(["secretRef", "file"])).annotate({
-    description: "secretRef (default) for a zxcz Code tool; file for a command.",
+    description: "secretRef (default) for a workspace tool; file for a command.",
   }),
   fields: Schema.optional(RequestSecretFields).annotate({
     description:
@@ -981,7 +981,7 @@ export const OrchestratorMcpEnvironmentLinkResult = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("linked"),
     environmentId: EnvironmentId.annotate({
-      description: "Pass it as environmentId to act there; t3_environment_links lists it.",
+      description: "Pass it as environmentId to act there; environment_links lists it.",
     }),
     label: Schema.String,
     access: AuthMcpClientAccess.annotate({ description: "The access the user chose." }),
@@ -1003,7 +1003,7 @@ export type OrchestratorMcpEnvironmentLinkResult = typeof OrchestratorMcpEnviron
 
 export const OrchestratorMcpEnvironmentUnlinkInput = Schema.Struct({
   environmentId: EnvironmentId.annotate({
-    description: "The linked environment to forget, from t3_environment_links.",
+    description: "The linked environment to forget, from environment_links.",
   }),
 });
 export type OrchestratorMcpEnvironmentUnlinkInput =

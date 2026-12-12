@@ -1193,11 +1193,11 @@ const ACP_MCP_CALL_LAUNCHER = [
   "@echo off",
   "setlocal EnableExtensions DisableDelayedExpansion",
   'set "ELECTRON_RUN_AS_NODE=1"',
-  "if not defined T3_ACP_MCP_ENTRYPOINT goto packaged",
-  '"%T3_ACP_MCP_NODE%" "%T3_ACP_MCP_ENTRYPOINT%" acp-mcp-call %*',
+  "if not defined WORKSPACE_MCP_ENTRYPOINT goto packaged",
+  '"%WORKSPACE_MCP_NODE%" "%WORKSPACE_MCP_ENTRYPOINT%" acp-mcp-call %*',
   "exit /b %errorlevel%",
   ":packaged",
-  '"%T3_ACP_MCP_NODE%" acp-mcp-call %*',
+  '"%WORKSPACE_MCP_NODE%" acp-mcp-call %*',
   "",
 ].join("\r\n");
 
@@ -1235,26 +1235,26 @@ function acpMcpContext(
   return {
     servers: [
       {
-        name: "t3-code",
+        name: "workspace",
         command: self.command,
         args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
         env: [
           { name: "ELECTRON_RUN_AS_NODE", value: "1" },
-          { name: "T3_ACP_MCP_ENDPOINT", value: session.endpoint },
-          { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
+          { name: "WORKSPACE_MCP_ENDPOINT", value: session.endpoint },
+          { name: "WORKSPACE_MCP_AUTHORIZATION", value: session.authorizationHeader },
           ...(bridgeToolExposure === undefined
             ? []
-            : [{ name: "T3_ACP_MCP_TOOL_EXPOSURE", value: bridgeToolExposure }]),
+            : [{ name: "WORKSPACE_MCP_TOOL_EXPOSURE", value: bridgeToolExposure }]),
         ],
       },
     ],
-    acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
+    acpServers: [{ type: "acp", name: "workspace", serverId: "workspace" }],
     httpServers:
       mcpOverHttp === true
         ? [
             {
               type: "http",
-              name: "t3-code",
+              name: "workspace",
               url: session.endpoint,
               headers: [
                 { name: "Authorization", value: session.authorizationHeader },
@@ -1273,12 +1273,12 @@ function acpMcpContext(
       // from its shell can find its zxcz Code thread. Claude and Codex sessions set
       // the same variable (PortScanner.AGENT_THREAD_ENV; a string literal here
       // because this package cannot reach apps/server).
-      T3CODE_THREAD_ID: session.threadId,
-      T3_ACP_MCP_ENDPOINT: session.endpoint,
-      T3_ACP_MCP_AUTHORIZATION: session.authorizationHeader,
-      T3_ACP_MCP_NODE: self.command,
-      ...(self.entrypoint === undefined ? {} : { T3_ACP_MCP_ENTRYPOINT: self.entrypoint }),
-      ...(callLauncher === undefined ? {} : { T3_ACP_MCP_CALL: callLauncher }),
+      WORKSPACE_THREAD_ID: session.threadId,
+      WORKSPACE_MCP_ENDPOINT: session.endpoint,
+      WORKSPACE_MCP_AUTHORIZATION: session.authorizationHeader,
+      WORKSPACE_MCP_NODE: self.command,
+      ...(self.entrypoint === undefined ? {} : { WORKSPACE_MCP_ENTRYPOINT: self.entrypoint }),
+      ...(callLauncher === undefined ? {} : { WORKSPACE_MCP_CALL: callLauncher }),
     },
   };
 }
@@ -3470,7 +3470,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               elicitation: { form: {}, ...(flavor.onUrlElicitation ? { url: {} } : {}) },
               ...(flavor.clientCapabilitiesMeta ? { _meta: flavor.clientCapabilitiesMeta } : {}),
             },
-            clientInfo: { name: "t3-code", version: "0.0.0" },
+            clientInfo: { name: "acp-client", version: "0.0.0" },
             onTermination: (error) =>
               Effect.sync(() => agentRequests.clear()).pipe(Effect.andThen(onTermination(error))),
             ...(promptInactivityTimeoutMillis === undefined
@@ -8162,8 +8162,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.fail(
                 EffectAcpErrors.AcpRequestError.internalError(
                   disposition === "ask"
-                    ? `The active zxcz Code runtime policy requires approval for ${operation}. Request permission with session/request_permission before retrying.`
-                    : `The active zxcz Code runtime policy does not allow ${operation}.`,
+                    ? `The active runtime policy requires approval for ${operation}. Request permission with session/request_permission before retrying.`
+                    : `The active runtime policy does not allow ${operation}.`,
                 ),
               ),
             ),

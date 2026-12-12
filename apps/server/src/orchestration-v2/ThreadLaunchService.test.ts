@@ -812,7 +812,7 @@ it.effect("a Plan-mode run stores a valid structured MCP result", () => {
       Effect.provide(McpToolAccess.HandlersLayer.layer(ThreadHandlers.layer)),
     );
     const submission = yield* toolkit
-      .handle("t3_submit_output", { json: '{"verdict":"merge","note":"kept"}' })
+      .handle("submit_output", { json: '{"verdict":"merge","note":"kept"}' })
       .pipe(
         Stream.unwrap,
         Stream.runLast,

@@ -110,6 +110,9 @@ function tool(
 
 // Codex registers "t3-code-direct" for zxcz Code tools kept out of Code Mode.
 const T3_MCP_SERVER_ALIASES = new Set([
+  "workspace",
+  "workspace-direct",
+  "workspace_direct",
   "t3-code",
   "t3_code",
   "t3code",
@@ -453,7 +456,20 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
 };
 
-export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));
+// Register unprefixed tool names alongside legacy `t3_*` keys so both new sessions and historical threads resolve identically.
+const T3_MCP_TOOLS_WITH_ALIASES: Record<string, T3McpToolDefinition> = { ...T3_MCP_TOOLS };
+for (const [key, def] of Object.entries(T3_MCP_TOOLS)) {
+  if (key.startsWith("t3_")) {
+    const cleanKey = key.slice(3);
+    if (!Object.hasOwn(T3_MCP_TOOLS_WITH_ALIASES, cleanKey)) {
+      T3_MCP_TOOLS_WITH_ALIASES[cleanKey] = def;
+    }
+  }
+}
+
+export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(
+  Object.keys(T3_MCP_TOOLS_WITH_ALIASES),
+);
 
 function normalizeT3McpToolLabel(value: string): string {
   return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
@@ -489,22 +505,23 @@ function parseT3McpToolName(value: string): string | null {
   }
 
   const namespaceMatch =
-    /^(?<server>t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
+    /^(?<server>workspace[-_]direct|workspace|t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
       label,
     );
   if (namespaceMatch?.groups) {
     return namespaceMatch.groups.tool ?? null;
   }
 
-  const prefixed = /^(?:(?:mcp[-_]{1,2})?t3[-_ ]?code|zxcz code)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(
-    label,
-  );
+  const prefixed =
+    /^(?:(?:mcp[-_]{1,2})?(?:workspace|t3[-_ ]?code)|zxcz code)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(
+      label,
+    );
   const candidate = prefixed?.groups?.tool ?? label;
-  if (Object.hasOwn(T3_MCP_TOOLS, candidate)) return candidate;
+  if (Object.hasOwn(T3_MCP_TOOLS_WITH_ALIASES, candidate)) return candidate;
   // OpenCode 2 thread prefixes can contain underscores; choose the longest known tool-name suffix.
-  if (!/^t3-code-/i.test(label)) return null;
+  if (!/^(?:t3-code|workspace)-/i.test(label)) return null;
   let longest: string | null = null;
-  for (const tool of Object.keys(T3_MCP_TOOLS)) {
+  for (const tool of Object.keys(T3_MCP_TOOLS_WITH_ALIASES)) {
     if (label.endsWith(`_${tool}`) && tool.length > (longest?.length ?? 0)) longest = tool;
   }
   return longest;
@@ -512,7 +529,7 @@ function parseT3McpToolName(value: string): string | null {
 
 export function resolveT3McpToolId(toolName: string | null | undefined): string | null {
   const name = toolName == null ? null : resolveT3McpToolName(toolName);
-  return name !== null && Object.hasOwn(T3_MCP_TOOLS, name) ? name : null;
+  return name !== null && Object.hasOwn(T3_MCP_TOOLS_WITH_ALIASES, name) ? name : null;
 }
 
 type SummaryInput = Readonly<Record<string, unknown>>;
@@ -523,8 +540,14 @@ const asSummaryInput = (input: unknown): SummaryInput | undefined =>
 /** Action tools present each call as the single-purpose tool its action replaced. */
 const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefined>> = {
   preview_act: (action) => `preview_${action}`,
+  queue: (action) => `t3_queue_${action}`,
   t3_queue: (action) => `t3_queue_${action}`,
+  pending_request: (action) => `t3_pending_request_${action}`,
   t3_pending_request: (action) => `t3_pending_request_${action}`,
+  thread_transfer: (action) =>
+    ({ fork: "t3_thread_fork", merge_back: "t3_thread_merge_back", status: "t3_thread_transfers" })[
+      action
+    ],
   t3_thread_transfer: (action) =>
     ({ fork: "t3_thread_fork", merge_back: "t3_thread_merge_back", status: "t3_thread_transfers" })[
       action
@@ -537,18 +560,20 @@ export function resolveT3McpToolDefinition(
   input?: unknown,
 ): T3McpToolDefinition | null {
   const name = toolName == null ? null : resolveT3McpToolName(toolName);
-  if (name === null || !Object.hasOwn(T3_MCP_TOOLS, name)) return null;
+  if (name === null || !Object.hasOwn(T3_MCP_TOOLS_WITH_ALIASES, name)) return null;
   const action = asSummaryInput(input)?.action;
   const actionTool = typeof action === "string" ? ACTION_TOOLS[name]?.(action) : undefined;
-  return actionTool !== undefined && Object.hasOwn(T3_MCP_TOOLS, actionTool)
-    ? T3_MCP_TOOLS[actionTool]!
-    : T3_MCP_TOOLS[name]!;
+  return actionTool !== undefined && Object.hasOwn(T3_MCP_TOOLS_WITH_ALIASES, actionTool)
+    ? T3_MCP_TOOLS_WITH_ALIASES[actionTool]!
+    : T3_MCP_TOOLS_WITH_ALIASES[name]!;
 }
 
 /** Tools whose summary depends on which fields a call sets. */
 const ACTION_SUMMARIES: Readonly<
   Record<string, (input: SummaryInput) => T3McpToolSummaryAction | undefined>
 > = {
+  thread_configure: ({ modelSelection }) =>
+    modelSelection === undefined ? "thread-configuration" : "thread-configure",
   t3_thread_configure: ({ modelSelection }) =>
     modelSelection === undefined ? "thread-configuration" : "thread-configure",
   schedule_task: ({ scheduledTaskId }) =>

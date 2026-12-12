@@ -134,7 +134,7 @@ export const make = (
       const found: SearchableTool[] = [];
       for (const { tool } of matches) {
         if (
-          tool.name === "t3_submit_output" &&
+          tool.name === "submit_output" &&
           !(yield* options?.runOutputRequested ?? Effect.succeed(true))
         ) {
           continue;

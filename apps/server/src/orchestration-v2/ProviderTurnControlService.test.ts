@@ -468,7 +468,7 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
     assert.equal(steered.length, 1);
     assert.equal(
       steered[0]!.message.text,
-      '[zxcz Code: the agent in zxcz Code thread "thread:steer-sender" sent this message, not the user.]\n\nWhat did the app report?',
+      '[System: the agent in thread "thread:steer-sender" sent this message, not the user.]\n\nWhat did the app report?',
     );
     assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, [
       {

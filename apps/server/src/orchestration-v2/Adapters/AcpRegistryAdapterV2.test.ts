@@ -1568,7 +1568,7 @@ describe("AcpRegistryAdapterV2", () => {
       const plainHttp = (authorization: string) => [
         {
           type: "http",
-          name: "t3-code",
+          name: "workspace",
           url: endpoint,
           headers: [{ name: "Authorization", value: authorization }],
         },
@@ -1576,7 +1576,7 @@ describe("AcpRegistryAdapterV2", () => {
       const http = (authorization: string) => [
         {
           type: "http",
-          name: "t3-code",
+          name: "workspace",
           url: endpoint,
           headers: [
             { name: "Authorization", value: authorization },
@@ -1586,13 +1586,13 @@ describe("AcpRegistryAdapterV2", () => {
       ];
       const stdio = (authorization: string) => [
         {
-          name: "t3-code",
+          name: "workspace",
           command: selfInvocation.command,
           args: [...selfInvocationArgs(selfInvocation, ["acp-mcp-bridge"])],
           env: [
             { name: "ELECTRON_RUN_AS_NODE", value: "1" },
-            { name: "T3_ACP_MCP_ENDPOINT", value: endpoint },
-            { name: "T3_ACP_MCP_AUTHORIZATION", value: authorization },
+            { name: "WORKSPACE_MCP_ENDPOINT", value: endpoint },
+            { name: "WORKSPACE_MCP_AUTHORIZATION", value: authorization },
           ],
         },
       ];
@@ -1601,7 +1601,7 @@ describe("AcpRegistryAdapterV2", () => {
         yield* sessionMcpServers({ agentId: "github-copilot-cli" }, { T3_ACP_MCP_HTTP: "1" }),
         { new: http("Bearer opened-token"), load: http("Bearer rotated-token") },
       );
-      const acp = [{ type: "acp", name: "t3-code", serverId: "t3-code" }];
+      const acp = [{ type: "acp", name: "workspace", serverId: "workspace" }];
       assert.deepEqual(
         yield* sessionMcpServers(
           { agentId: "github-copilot-cli" },
@@ -1622,7 +1622,10 @@ describe("AcpRegistryAdapterV2", () => {
       const expectedAgyStdio = [
         {
           ...agyStdio[0],
-          env: [...agyStdio[0]!.env, { name: "T3_ACP_MCP_TOOL_EXPOSURE", value: "deferred-proxy" }],
+          env: [
+            ...agyStdio[0]!.env,
+            { name: "WORKSPACE_MCP_TOOL_EXPOSURE", value: "deferred-proxy" },
+          ],
         },
       ];
       assert.deepEqual(
@@ -1738,9 +1741,9 @@ describe("AcpRegistryAdapterV2", () => {
         (environment) => environment?.T3_ACP_SESSION_LIFECYCLE === "1",
       );
       assert.isDefined(agentEnvironment, "the agent itself must have been spawned");
-      assert.equal(agentEnvironment?.T3CODE_THREAD_ID, "thread-acp-registry-thread-env");
-      assert.equal(agentEnvironment?.T3_ACP_MCP_ENDPOINT, endpoint);
-      assert.equal(agentEnvironment?.T3_ACP_MCP_AUTHORIZATION, "Bearer thread-env-token");
+      assert.equal(agentEnvironment?.WORKSPACE_THREAD_ID, "thread-acp-registry-thread-env");
+      assert.equal(agentEnvironment?.WORKSPACE_MCP_ENDPOINT, endpoint);
+      assert.equal(agentEnvironment?.WORKSPACE_MCP_AUTHORIZATION, "Bearer thread-env-token");
     }).pipe(Effect.provide(layerTest)),
   );
 

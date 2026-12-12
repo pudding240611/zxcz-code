@@ -27,7 +27,7 @@ export const ProposalsToolkit = Toolkit.make(
   Tool.make("submit_optimization_proposal", {
     ...shared,
     description:
-      "Record an optimization proposal for operator review. Supply projectId when calling from outside a zxcz Code thread.",
+      "Record an optimization proposal for operator review. Supply projectId when calling from outside a workspace thread.",
     parameters: OptimizationProposalSubmitInput.mapFields(({ priority: _priority, ...fields }) => ({
       ...fields,
       projectId: Schema.optionalKey(fields.projectId),

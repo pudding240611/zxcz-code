@@ -64,7 +64,15 @@ export function scrubProviderHostEnvironment(
   return Object.fromEntries(
     Object.entries(stripAppImageRuntimeEnv(baseEnv)).filter(([name]) => {
       const key = name.toUpperCase();
-      if (key.startsWith("T3CODE_") || key.startsWith("OTEL_")) return false;
+      if (
+        key.startsWith("T3CODE_") ||
+        key === "T3_HOME" ||
+        key.startsWith("T3_ACP_MCP_") ||
+        key.startsWith("T3_MCP_") ||
+        key.startsWith("T3_PI_") ||
+        key.startsWith("OTEL_")
+      )
+        return false;
       if (key === "SSH_AUTH_SOCK" || key.startsWith("CF_ACCESS_")) return false;
       if (driver === "claudeAgent" && claudeStrippedHostNames.has(key)) return false;
       if (ownPrefixes.some((prefix) => key.startsWith(prefix))) return true;

@@ -147,8 +147,8 @@ const compact = (schema: Json, optional: boolean): Json => {
  * Decoding still uses the full schema, so each tag's own required fields still apply.
  */
 const peerParameters: Readonly<Record<string, ReadonlyArray<string>>> = {
-  t3_thread_launch: ["delegatedFrom", "workflowRun", "allowPlanFallback"],
-  t3_thread_send: ["workflowOwner"],
+  thread_launch: ["delegatedFrom", "workflowRun", "allowPlanFallback"],
+  thread_send: ["workflowOwner"],
 };
 
 export const advertisedJsonSchema = (

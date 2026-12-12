@@ -72,3 +72,23 @@ describe("resolveT3McpSummaryAction", () => {
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
   });
 });
+
+describe("new unprefixed workspace names and legacy t3_* compatibility", () => {
+  it("resolves both workspace and legacy t3-code prefixed tool names identically", () => {
+    expect(resolveT3McpToolPresentation("workspace.thread_start")).toEqual(
+      resolveT3McpToolPresentation("t3-code.t3_thread_start"),
+    );
+    expect(resolveT3McpToolPresentation("mcp__workspace__queue")).toEqual(
+      resolveT3McpToolPresentation("mcp__t3-code__t3_queue"),
+    );
+    expect(resolveT3McpToolPresentation("workspace-direct.thread_wait")).toEqual(
+      resolveT3McpToolPresentation("t3-code-direct.t3_thread_wait"),
+    );
+    expect(
+      resolveT3McpToolPresentation("workspace-thread_opencode2-adapter_delegate_task")?.displayName,
+    ).toBe("Delegate a child task");
+    expect(resolveT3McpSummaryAction("mcp__workspace__queue", { action: "list" })).toBe(
+      "queue-list",
+    );
+  });
+});

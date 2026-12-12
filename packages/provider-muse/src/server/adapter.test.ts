@@ -435,7 +435,7 @@ describe("MuseAdapterV2", () => {
           });
           const turn = yield* fake.takeCall("turn/start");
           const prompt = JSON.stringify(turn.params.input);
-          assert.equal(prompt.includes("t3_feedback"), supportsMcp);
+          assert.equal(prompt.includes("feedback"), supportsMcp);
           assert.equal(
             prompt.includes("Use the remote tool catalog"),
             supportsMcp && ordinal === 1,

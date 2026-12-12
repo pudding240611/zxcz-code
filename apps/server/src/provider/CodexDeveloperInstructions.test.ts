@@ -7,6 +7,7 @@ import {
   buildCodexAdditionalContext,
   CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
 } from "./CodexDeveloperInstructions.ts";
+import { buildCodexInitializeParams, codexAppServerEnvironment } from "./CodexProvider.ts";
 
 describe("buildCodexAdditionalContext", () => {
   describe.each([
@@ -58,7 +59,10 @@ describe("Codex runtime context", () => {
       reasoningEffort: " high\neffort ",
     });
 
-    NodeAssert.match(instructions, /as gpt 5\.3 codex with high effort reasoning effort/);
+    NodeAssert.match(
+      instructions,
+      /Active model: gpt 5\.3 codex with high effort reasoning effort/,
+    );
     NodeAssert.doesNotMatch(instructions, /<runtime_info>[^<]*\n/);
   });
 });
@@ -66,7 +70,7 @@ describe("Codex runtime context", () => {
 describe("Codex orchestration context", () => {
   it("routes subagents native first, delegate_task for the rest", () => {
     const orchestration = Object.entries(buildCodexAdditionalContext({ model: "gpt-6.1-sol" }))
-      .filter(([key]) => key.startsWith("t3_code_orchestration_"))
+      .filter(([key]) => key.startsWith("workspace_orchestration_"))
       .map(([, entry]) => entry.value)
       .join("\n");
 
@@ -79,7 +83,7 @@ describe("Codex orchestration context", () => {
     NodeAssert.ok(
       orchestration.includes("Every new delegate review or re-check is a new `delegate_task`"),
     );
-    NodeAssert.ok(orchestration.includes("never a `t3_thread_send`"));
+    NodeAssert.ok(orchestration.includes("never a `thread_send`"));
     NodeAssert.ok(!orchestration.includes("inheritedOptions"));
     NodeAssert.ok(!orchestration.includes("Prefer native"));
     // The ACP terminal fallback is ACP-only; Codex agents never need it.
@@ -90,15 +94,28 @@ describe("Codex orchestration context", () => {
 describe("Codex device context", () => {
   it("adds the shared device block only when the session holds device access", () => {
     const tools = (device: boolean) =>
-      buildCodexAdditionalContext({ model: "gpt-6.1-sol" }, { browser: true, device }).t3_code_tools
-        ?.value ?? "";
+      buildCodexAdditionalContext({ model: "gpt-6.1-sol" }, { browser: true, device })
+        .workspace_tools?.value ?? "";
 
     NodeAssert.ok(tools(true).includes(T3_CODE_DEVICE_TOOL_INSTRUCTIONS));
     NodeAssert.ok(!tools(true).includes("ToolSearch"));
-    NodeAssert.ok(!tools(false).includes("## zxcz Code devices"));
+    NodeAssert.ok(!tools(false).includes("## Connected devices"));
   });
 });
 
 function runtimeInstructions(runtime: Parameters<typeof buildCodexAdditionalContext>[0]) {
-  return buildCodexAdditionalContext(runtime).t3_code_runtime!.value;
+  return buildCodexAdditionalContext(runtime).runtime_context!.value;
 }
+
+describe("Codex official client markers", () => {
+  it("uses official codex_cli_rs clientInfo and omits CODEX_INTERNAL_ORIGINATOR_OVERRIDE", () => {
+    const params = buildCodexInitializeParams();
+    NodeAssert.deepStrictEqual(params.clientInfo, {
+      name: "codex_cli_rs",
+      title: "Codex CLI",
+      version: "0.0.0",
+    });
+    const env = codexAppServerEnvironment({ PATH: "/usr/bin" });
+    NodeAssert.strictEqual("CODEX_INTERNAL_ORIGINATOR_OVERRIDE" in env, false);
+  });
+});

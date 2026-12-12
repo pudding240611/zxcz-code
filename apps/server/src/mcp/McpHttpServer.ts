@@ -154,7 +154,7 @@ const unauthorized = (input: {
   return HttpServerResponse.jsonUnsafe(
     {
       error: "invalid_mcp_credential",
-      message: "A valid zxcz Code MCP credential is required.",
+      message: "A valid workspace MCP credential is required.",
     },
     {
       status: 401,
@@ -202,7 +202,7 @@ const normalizeMcpHttpResponse = (
 };
 
 const linkedPeerSchemas = new Map<string, ReturnType<typeof advertisedJsonSchema>>(
-  [ProjectToolkit.tools.t3_thread_launch, OrchestratorToolkit.tools.t3_thread_send].map(
+  [ProjectToolkit.tools.thread_launch, OrchestratorToolkit.tools.thread_send].map(
     (tool) => [tool.name, advertisedJsonSchema(tool, { linkedPeer: true })] as const,
   ),
 );
@@ -1142,22 +1142,22 @@ const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(funct
 const HANDOFF_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "create_threads",
-  "t3_thread_launch",
-  "t3_thread_send",
-  "t3_thread_send_attachments",
+  "thread_launch",
+  "thread_send",
+  "thread_send_attachments",
   "schedule_task",
   "run_scheduled_task_now",
 ]);
 
 /** Tool actions that hand work over with only a `{ sequence }` result; the input names the thread. */
 const INPUT_TARGET_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
-  t3_queue: new Set(["edit", "promote_to_steer"]),
-  t3_pending_request: new Set(["respond"]),
+  queue: new Set(["edit", "promote_to_steer"]),
+  pending_request: new Set(["respond"]),
 };
 
 /** Tool actions that hand work over and name the receiving thread in their result. */
 const RESULT_TARGET_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
-  t3_thread_transfer: new Set(["fork", "merge_back"]),
+  thread_transfer: new Set(["fork", "merge_back"]),
 };
 
 const hasAction = (
@@ -1706,7 +1706,7 @@ export const layerInProcessMcpServer = McpServer.middleware<{
 
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   McpServer.layerHttp({
-    name: "zxcz Code",
+    name: "workspace",
     version: packageJson.version,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
@@ -1739,7 +1739,7 @@ export const layerTools = Layer.mergeAll(
 const enabledWhenFallbackClient = {
   protocolVersion: "2025-06-18",
   capabilities: {},
-  clientInfo: { name: "t3-code", version: packageJson.version },
+  clientInfo: { name: "workspace", version: "0.0.0" },
 } as const;
 
 const isToolRegistrationEnabled = (
@@ -1791,11 +1791,11 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
     tool: new McpSchema.Tool({
       name: McpToolExposure.TOOL_CALL,
       description:
-        "Invoke any zxcz Code MCP tool by exact name (find schemas with tool_search first).",
+        "Invoke any workspace MCP tool by exact name (find schemas with tool_search first).",
       inputSchema: {
         type: "object",
         properties: {
-          name: { type: "string", description: "Exact zxcz Code MCP tool name." },
+          name: { type: "string", description: "Exact workspace MCP tool name." },
           arguments: { type: "object", description: "Arguments object for that tool." },
         },
         required: ["name"],
@@ -1815,7 +1815,7 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
         if (invocation?.thread === undefined) {
           return Effect.fail(
             new McpSchema.InvalidParams({
-              message: "tool_call requires an active zxcz Code thread session.",
+              message: "tool_call requires an active workspace thread session.",
             }),
           );
         }
@@ -1929,7 +1929,7 @@ const layerDeferredListing = McpServer.visibility(
         return target !== McpToolExposure.TOOL_SEARCH && target !== McpToolExposure.TOOL_CALL;
       }
       if (!exposure.isListed(providerSessionId, target, mode)) return false;
-      return target === "t3_submit_output"
+      return target === "submit_output"
         ? yield* Option.getOrUndefined(scope)?.runOutputRequested ?? Effect.succeed(true)
         : true;
     });

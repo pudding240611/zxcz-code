@@ -146,7 +146,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       };
     }),
   ),
-  t3_thread_search: McpToolAccess.readsWithinProject((input) =>
+  thread_search: McpToolAccess.readsWithinProject((input) =>
     Effect.gen(function* () {
       const { caller, scope, threads } = yield* readCaller();
       const readScope = yield* subagentThreadReadScope(scope, caller, threads);
@@ -171,7 +171,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       };
     }),
   ),
-  t3_thread_transfer: McpToolAccess.either(
+  thread_transfer: McpToolAccess.either(
     (input) => input.action === "status",
     McpToolAccess.readsWithinProject(
       (input) =>
@@ -230,7 +230,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         }),
     ),
   ),
-  t3_thread_configure: McpToolAccess.either(
+  thread_configure: McpToolAccess.either(
     (input) => input.modelSelection === undefined,
     McpToolAccess.readsWithinProject(
       (input) =>
@@ -274,7 +274,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }),
     ),
   ),
-  t3_pending_request: McpToolAccess.either(
+  pending_request: McpToolAccess.either(
     (input) => input.action !== "respond",
     McpToolAccess.readsWithinProject(
       (input) =>
@@ -314,7 +314,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }),
     ),
   ),
-  t3_submit_output: McpToolAccess.actsAsCaller((input) =>
+  submit_output: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const { scope, threads } = yield* readCaller();
       if (scope.thread === undefined) return yield* unavailable();
@@ -337,7 +337,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         );
     }),
   ),
-  t3_queue: McpToolAccess.either(
+  queue: McpToolAccess.either(
     (input) => input.action === "list" || input.action === "read",
     McpToolAccess.readsWithinProject(
       (input) =>
@@ -430,7 +430,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }),
     ),
   ),
-  t3_thread_organize: writesThread((input) =>
+  thread_organize: writesThread((input) =>
     Effect.gen(function* () {
       const { threads, projection, caller } = yield* readThread(input.threadId);
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };

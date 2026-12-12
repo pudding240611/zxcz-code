@@ -75,7 +75,6 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
-import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import { applyProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
@@ -1724,7 +1723,13 @@ function toSessionKey(threadId: string, terminalId: string): string {
 
 function shouldExcludeTerminalEnvKey(key: string): boolean {
   const normalizedKey = key.toUpperCase();
-  if (normalizedKey.startsWith("T3CODE_")) {
+  if (
+    normalizedKey.startsWith("T3CODE_") ||
+    normalizedKey === "T3_HOME" ||
+    normalizedKey.startsWith("T3_ACP_MCP_") ||
+    normalizedKey.startsWith("T3_MCP_") ||
+    normalizedKey.startsWith("T3_PI_")
+  ) {
     return true;
   }
   if (normalizedKey.startsWith("VITE_")) {
@@ -1750,10 +1755,9 @@ function createTerminalSpawnEnv(
     }
     spawnEnv[key] = value;
   }
-  // The server inherits its launcher's identity (e.g. Apple_Terminal); shells
-  // and tools inside the integrated terminal should see zxcz Code instead.
-  spawnEnv.TERM_PROGRAM = "t3code";
-  spawnEnv.TERM_PROGRAM_VERSION = packageJson.version;
+  // Strip inherited launcher identity without injecting a custom TERM_PROGRAM fingerprint.
+  delete spawnEnv.TERM_PROGRAM;
+  delete spawnEnv.TERM_PROGRAM_VERSION;
   if (runtimeEnv) {
     for (const [key, value] of Object.entries(runtimeEnv)) {
       const existingKey =

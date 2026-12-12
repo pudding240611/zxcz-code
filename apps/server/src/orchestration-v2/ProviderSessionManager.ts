@@ -621,11 +621,16 @@ export const layerWithOptions = (
         (mcpCredentialReservations.get(mcpReservationKey(threadId, mcpCredentialId)) ?? 0) > 0;
       const mcpPrepareLock = yield* KeyedLock.make<ThreadId>();
       /** Serialize prepares per thread so concurrent rotations cannot revoke each other's credentials. */
+      const builtinMcpDisabledByEnv = () => {
+        const raw = process.env.T3CODE_DISABLE_BUILTIN_MCP?.trim().toLowerCase();
+        return raw === "1" || raw === "true";
+      };
       const prepareMcpSession = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
       ): Effect.Effect<PreparedMcpCredential> =>
-        options.configureMcp === false
+        options.configureMcp === false ||
+        (options.configureMcp !== true && builtinMcpDisabledByEnv())
           ? mcpSessions.clear(threadId).pipe(
               Effect.as<PreparedMcpCredential>({
                 mcpCredentialId: undefined,

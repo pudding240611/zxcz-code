@@ -149,7 +149,7 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractS
 };
 
 const ANTIGRAVITY_INACTIVITY_RESUME_PROMPT =
-  "Continue where you left off. Your previous response stalled before finishing, so zxcz Code restarted Antigravity and resumed this session. If a command or state-changing action may already have run, verify its state before repeating it.";
+  "Continue where you left off. Your previous response stalled before finishing, so the session was restarted and resumed. If a command or state-changing action may already have run, verify its state before repeating it.";
 
 interface AntigravityFlavorServices {
   readonly random: SecureRandom.SecureRandom["Service"];

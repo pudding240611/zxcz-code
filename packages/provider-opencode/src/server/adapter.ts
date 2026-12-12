@@ -1101,7 +1101,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           (yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", (signal) =>
             client.mcp.add(
               {
-                name: "t3-code",
+                name: "workspace",
                 config: {
                   type: "remote",
                   url: mcpSession.endpoint,
@@ -1113,7 +1113,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             ),
           ).pipe(
             Effect.timeout("5 seconds"),
-            Effect.map(({ data }) => data?.["t3-code"]?.status === "connected"),
+            Effect.map(({ data }) => data?.workspace?.status === "connected"),
             Effect.orElseSucceed(() => false),
           ));
         const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(

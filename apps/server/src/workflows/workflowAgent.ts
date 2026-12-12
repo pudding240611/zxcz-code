@@ -51,7 +51,7 @@ export interface AgentOptions<A, I> extends AgentLaunch {
   /** The new thread's title. `<workflow>: <step>` by default. */
   readonly title?: string;
   readonly returns?: Schema.Codec<A, I>;
-  /** Accept a reply containing JSON when the provider cannot call `t3_submit_output`. */
+  /** Accept a reply containing JSON when the provider cannot call `submit_output`. */
   readonly allowJsonReply?: boolean;
   readonly model?: AgentModel;
   readonly project?: string;
@@ -242,7 +242,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   const jsonReplyInstruction =
     decodeJsonReply === undefined || outputSchema === undefined
       ? ""
-      : `\n\nIf t3_submit_output is unavailable, reply with one JSON value matching this schema:\n${yield* encodeJson(outputSchema).pipe(Effect.orDie)}`;
+      : `\n\nIf submit_output is unavailable, reply with one JSON value matching this schema:\n${yield* encodeJson(outputSchema).pipe(Effect.orDie)}`;
   const timeoutMs =
     options.timeout === undefined
       ? undefined
@@ -478,8 +478,8 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         start(
           `${round}/correct/${correction}`,
           misfit === undefined
-            ? "Your turn ended without an accepted result. Do not redo the work: call `t3_submit_output` now with the result of what you did."
-            : `The result you submitted does not fit: ${misfit}\nDo not redo the work: call \`t3_submit_output\` again with a corrected result.`,
+            ? "Your turn ended without an accepted result. Do not redo the work: call `submit_output` now with the result of what you did."
+            : `The result you submitted does not fit: ${misfit}\nDo not redo the work: call \`submit_output\` again with a corrected result.`,
           threadOf(turn),
         ),
       );

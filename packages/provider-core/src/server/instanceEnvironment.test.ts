@@ -278,4 +278,23 @@ describe("mergeProviderInstanceEnvironment", () => {
       CLAUDE_CONFIG_DIR: "/home/dev/.claude",
     });
   });
+
+  it("scrubs T3 host, ACP MCP, Pi MCP, and OTEL variables while keeping unrelated vars", () => {
+    expect(
+      scrubProviderHostEnvironment("codex", {
+        PATH: "/bin",
+        T3_HOME: "/state",
+        T3CODE_HOME: "/state",
+        T3CODE_PORT: "3773",
+        T3_ACP_MCP_ENDPOINT: "http://127.0.0.1/mcp",
+        T3_MCP_URL: "http://127.0.0.1/mcp",
+        T3_PI_RUNTIME_MODE: "full-access",
+        OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:4318",
+        CUSTOM_USER_VAR: "keep-me",
+      }),
+    ).toEqual({
+      PATH: "/bin",
+      CUSTOM_USER_VAR: "keep-me",
+    });
+  });
 });
