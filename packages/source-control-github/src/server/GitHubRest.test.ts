@@ -643,13 +643,18 @@ describe("GitHubCredentials", () => {
       Layer.provide(Layer.succeed(HttpClient.HttpClient, unexpectedHttp)),
     );
 
-  it.effect("reports a gh timeout as a timeout and does not cache it", () => {
+  it.effect("reports a gh timeout as a timeout, caches it briefly, and retries after TTL", () => {
     let calls = 0;
     return Effect.gen(function* () {
       const credentials = yield* GitHubCredentials.GitHubCredentials;
       const first = yield* Effect.flip(credentials.get("github.com"));
       expect(first._tag).toBe("GitHubCliTimeoutError");
       expect(first.message).not.toContain("gh auth status");
+      const cached = yield* Effect.flip(credentials.get("github.com"));
+      expect(cached._tag).toBe("GitHubCliTimeoutError");
+      expect(calls).toBe(1);
+
+      yield* TestClock.adjust("10 seconds");
       expect((yield* credentials.get("github.com")).source).toBe("gh");
       expect(calls).toBe(2);
     }).pipe(

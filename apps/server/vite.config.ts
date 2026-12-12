@@ -3,6 +3,7 @@ import "vite-plus/test/config";
 import * as NodePath from "node:path";
 import { defineConfig, mergeConfig } from "vite-plus";
 
+import { UNUSED_SERVER_PROVIDER_TESTS } from "../../.github/scripts/ci-changes.cjs";
 import baseConfig from "../../vite.config.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
@@ -171,26 +172,14 @@ export default mergeConfig(
       },
     },
     test: {
-      // Skip unused provider adapter & replay fixture suites locally unless CI=true or T3CODE_FULL_TESTS=1.
-      ...(process.env.CI === "true" || process.env.T3CODE_FULL_TESTS === "1"
-        ? {}
-        : {
-            exclude: [
-              "src/orchestration-v2/Adapters/FxAdapterV2.test.ts",
-              "src/orchestration-v2/Adapters/GrokAdapterV2.test.ts",
-              "src/orchestration-v2/Adapters/KiroAdapterV2.test.ts",
-              "src/orchestration-v2/Adapters/OpenCode2AdapterV2.test.ts",
-              "src/orchestration-v2/OpenCode2OrchestratorV2.integration.test.ts",
-              "src/orchestration-v2/testkit/CursorReplayFixtures.integration.test.ts",
-              "src/orchestration-v2/testkit/FxReplayFixtures.integration.test.ts",
-              "src/orchestration-v2/testkit/GrokReplayFixtures.integration.test.ts",
-              "src/orchestration-v2/testkit/KiroReplayFixtures.integration.test.ts",
-              "src/orchestration-v2/testkit/MuseReplayFixtures.integration.test.ts",
-              "src/orchestration-v2/testkit/OpenCode2PendingSnapshots.evidence.test.ts",
-              "src/orchestration-v2/testkit/OpenCodeReplayFixtures.integration.test.ts",
-              "src/orchestration-v2/testkit/PiReplayFixtures.integration.test.ts",
-            ],
-          }),
+      // Skip unused provider adapter & replay fixture suites locally and on PR core CI unless
+      // T3CODE_FULL_TESTS=1 or full CI (push to main / PR touching those providers).
+      ...(process.env.T3CODE_FULL_TESTS !== "1" &&
+      (process.env.CI !== "true" || process.env.T3CODE_CORE_TESTS === "1")
+        ? {
+            exclude: [...UNUSED_SERVER_PROVIDER_TESTS],
+          }
+        : {}),
       // Parallel sqlite/git/worktree/orchestration tests introduce load-sensitive flakes.
       fileParallelism: false,
       sequence: { sequencer: WeightedShardSequencer },

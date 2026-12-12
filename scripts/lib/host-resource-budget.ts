@@ -11,6 +11,7 @@ export interface HostResourceProbe {
   readonly processAvailableMemoryBytes: number;
   readonly hostCpuCores: number;
   readonly readFileSync: (filePath: string) => string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface HostResourceBudget {
@@ -58,6 +59,7 @@ export function computeHostResourceBudget(probe: HostResourceProbe): HostResourc
     processAvailableMemoryBytes,
     hostCpuCores,
     readFileSync,
+    env,
   } = probe;
 
   let effectiveCpuCores = Math.max(1, hostCpuCores);
@@ -116,10 +118,20 @@ export function computeHostResourceBudget(probe: HostResourceProbe): HostResourc
           1,
           Math.min(Math.floor(effectiveCpuCores / 2), Math.floor(memoryHeadroomBytes / (4 * GiB))),
         );
-  const typecheckConcurrency = Math.max(
-    1,
-    Math.min(4, Math.floor(effectiveCpuCores / 2), Math.floor(memoryHeadroomBytes / (4 * GiB))),
-  );
+  const envTypecheckConcurrency = readPositiveInt(env?.T3CODE_TYPECHECK_CONCURRENCY);
+  // effect-tsgo is Go-native with much lower memory pressure than V8 workers, so 2.5+ core hosts
+  // with >= 6 GiB headroom can safely run 2 packages in parallel.
+  const typecheckConcurrency =
+    envTypecheckConcurrency !== undefined && envTypecheckConcurrency >= 1
+      ? envTypecheckConcurrency
+      : Math.max(
+          1,
+          Math.min(
+            4,
+            Math.max(1, Math.floor(effectiveCpuCores * 0.8)),
+            Math.floor(memoryHeadroomBytes / (3 * GiB)),
+          ),
+        );
   const knipParallel =
     !isConstrained &&
     effectiveCpuCores >= 6 &&
@@ -150,5 +162,6 @@ export function detectHostResourceBudget(
     processAvailableMemoryBytes: process.availableMemory(),
     hostCpuCores: NodeOS.availableParallelism(),
     readFileSync: readTextSync,
+    env: process.env,
   });
 }

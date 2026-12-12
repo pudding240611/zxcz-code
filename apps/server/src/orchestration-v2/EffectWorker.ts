@@ -849,7 +849,10 @@ export const layerExecutor: Layer.Layer<
 
 // A running effect blocks later work on its thread and its lease is never reclaimed in-process,
 // so a stop that hangs must give up and fall through to the normal retry/fail path.
+// The worker backstop fires 5s after the executor's inner timeout so the executor's own timeout
+// preserves accumulated progress first while still bounding custom or hung executors.
 const DELEGATED_TASKS_STOP_TIMEOUT = Duration.seconds(30);
+const DELEGATED_TASKS_STOP_WORKER_TIMEOUT = Duration.seconds(35);
 
 export class OrchestrationEffectWorkerError extends Schema.TaggedError<OrchestrationEffectWorkerError>()(
   "OrchestrationEffectWorkerError",
@@ -1076,14 +1079,32 @@ export const layerWithOptions = (
           if (cancelledBeforeExecution) return true;
 
           let recordedUpdatedRequest: EffectOutbox.OrchestrationEffectRequestV2 | undefined;
-          const execution = executor
-            .execute(effect, {
-              willRetry: effect.attemptCount < maxAttempts,
-              recordUpdatedRequest: (request) => {
-                recordedUpdatedRequest = request;
-              },
-            })
-            .pipe(Effect.as("executed" as const));
+          const rawExecution = executor.execute(effect, {
+            willRetry: effect.attemptCount < maxAttempts,
+            recordUpdatedRequest: (request) => {
+              recordedUpdatedRequest = request;
+            },
+          });
+          const execution = (
+            effect.request.type === "delegated-tasks.stop"
+              ? rawExecution.pipe(
+                  Effect.timeoutOrElse({
+                    duration: DELEGATED_TASKS_STOP_WORKER_TIMEOUT,
+                    orElse: () =>
+                      Effect.fail(
+                        new OrchestrationEffectExecutionError({
+                          effectId: effect.id,
+                          effectType: effect.request.type,
+                          cause: `Timed out after ${Duration.format(DELEGATED_TASKS_STOP_WORKER_TIMEOUT)}.`,
+                          ...(recordedUpdatedRequest === undefined
+                            ? {}
+                            : { updatedRequest: recordedUpdatedRequest }),
+                        }),
+                      ),
+                  }),
+                )
+              : rawExecution
+          ).pipe(Effect.as("executed" as const));
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
             Effect.ensuring(outbox.clearCancellation(effect.id)),
           );

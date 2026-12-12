@@ -1,10 +1,15 @@
+// @effect-diagnostics nodeBuiltinImport:off -- synchronous Vite/Vitest config runs outside Effect.
 import "vite-plus/test/config";
-import { defineConfig } from "vite-plus";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { defineConfig } from "vite-plus";
+import { NON_CORE_PACKAGE_DIRS } from "./.github/scripts/ci-changes.cjs";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
 import { cachedTestTasks } from "./scripts/lib/cached-tests.ts";
 import { heavyCheckLockGlobalSetup } from "./scripts/lib/heavy-check-lock.ts";
 import { detectHostResourceBudget } from "./scripts/lib/host-resource-budget.ts";
+import { NON_ISOLATED_TEST_PACKAGES, selectVitestProjects } from "./scripts/lib/vitest-projects.ts";
 
 const hostBudget = detectHostResourceBudget();
 const STAGED_KNIP_PATTERN = /(?:^|[/\\])(?:package\.json|knip\.jsonc)$|\.[cm]?[jt]sx?$/i;
@@ -33,25 +38,7 @@ const CORE_WORKSPACE_FILTERS = [
 
 const UNUSED_PACKAGE_TEST_EXCLUDE = runFullSuite
   ? []
-  : [
-      "apps/marketing/**",
-      "evals/**",
-      "packages/provider-cursor/**",
-      "packages/provider-fx/**",
-      "packages/provider-grok/**",
-      "packages/provider-kiro/**",
-      "packages/provider-muse/**",
-      "packages/provider-opencode/**",
-      "packages/provider-pi/**",
-      "packages/source-control-azure-devops/**",
-      "packages/source-control-bitbucket/**",
-      "packages/source-control-cursor-origin/**",
-      "packages/source-control-forgejo/**",
-      "packages/source-control-gitcafe/**",
-      "packages/source-control-gitlab/**",
-      "packages/source-control-tanstack-source/**",
-      "packages/issue-tracker-linear/**",
-    ];
+  : NON_CORE_PACKAGE_DIRS.map((dir) => `${dir}/**`);
 
 const TEST_EXCLUDE = [
   "**/.repos/**",
@@ -77,6 +64,21 @@ const TEST_CONFIG_PACKAGES = [
 // config. Packages that borrow this config (`--config ../../vite.config.ts`) run
 // from their own directory, as CI does, so they keep one plain project.
 const isRepoRootTestRun = process.cwd() === import.meta.dirname;
+const relativePackageCwd = NodePath.relative(import.meta.dirname, process.cwd()).replaceAll(
+  "\\",
+  "/",
+);
+const disablePackageIsolate =
+  !isRepoRootTestRun && NON_ISOLATED_TEST_PACKAGES.has(relativePackageCwd);
+const rootProjectSelection = isRepoRootTestRun
+  ? selectVitestProjects({
+      argv: process.argv.slice(2),
+      rootDir: import.meta.dirname,
+      testConfigPackages: TEST_CONFIG_PACKAGES,
+      pathExists: NodeFS.existsSync,
+      env: process.env,
+    })
+  : undefined;
 
 const RESTRICTED_IMPORT_PATHS = [
   {
@@ -223,21 +225,27 @@ export default defineConfig({
       ),
       NodeURL.fileURLToPath(new URL("./packages/shared/src/testing/gitEnv.ts", import.meta.url)),
     ],
-    ...(isRepoRootTestRun
+    ...(disablePackageIsolate ? { isolate: false } : {}),
+    ...(rootProjectSelection !== undefined
       ? {
           projects: [
-            ...TEST_CONFIG_PACKAGES,
-            {
-              extends: true,
-              test: {
-                name: "root",
-                exclude: [
-                  ...TEST_EXCLUDE,
-                  ...TEST_CONFIG_PACKAGES.map((dir) => `${dir}/**`),
-                  "native/kde-snap-shot/**",
-                ],
-              },
-            },
+            ...rootProjectSelection.packages,
+            ...(rootProjectSelection.includeRoot
+              ? [
+                  {
+                    extends: true,
+                    test: {
+                      name: "root",
+                      ...(rootProjectSelection.rootIsolateFalse ? { isolate: false } : {}),
+                      exclude: [
+                        ...TEST_EXCLUDE,
+                        ...TEST_CONFIG_PACKAGES.map((dir) => `${dir}/**`),
+                        "native/kde-snap-shot/**",
+                      ],
+                    },
+                  },
+                ]
+              : []),
           ],
         }
       : {}),

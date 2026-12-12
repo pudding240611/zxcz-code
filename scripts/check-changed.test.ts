@@ -21,6 +21,7 @@ import {
   docReaderTests,
   gitLines,
   ignoredCheckInputs,
+  isChromiumBrowserTest,
   runSteps,
   splitTests,
   type Step,
@@ -232,6 +233,34 @@ describe("check:changed", () => {
     "packages/shared/src/testing/gitRepositoryEnv.ts",
   ])("tests every package when the shared test setup file %s changes", (file) => {
     assert.strictEqual(decide([file], readWorkspace(), false).outputs.test_packages, "");
+  });
+
+  it("prunes untouched non-core packages in core mode while keeping directly changed ones", () => {
+    const packages = readWorkspace();
+    const sharedCore = decide(["packages/shared/src/semver.ts"], packages, false, { core: true });
+    assert.notInclude(sharedCore.affected, "@t3tools/provider-opencode");
+    assert.notInclude(sharedCore.affected, "@t3tools/marketing");
+    assert.include(sharedCore.affected, "t3");
+    assert.isTrue(sharedCore.outputs.core_server_tests);
+    assert.isAbove(sharedCore.outputs.typecheck_packages.length, 0);
+    assert.notInclude(sharedCore.outputs.test_packages, "@t3tools/provider-opencode");
+
+    const opencodeDirect = decide(
+      ["packages/provider-opencode/src/server/adapter.ts"],
+      packages,
+      false,
+      { core: true },
+    );
+    assert.include(opencodeDirect.affected, "@t3tools/provider-opencode");
+    assert.include(opencodeDirect.affected, "t3");
+    assert.isFalse(opencodeDirect.outputs.core_server_tests);
+  });
+
+  it("identifies Chromium-dependent browser tests", () => {
+    assert.isTrue(isChromiumBrowserTest("apps/web/src/components/ChatView.browser.test.tsx"));
+    assert.isTrue(isChromiumBrowserTest("apps/server/src/preview/ServerBrowser.test.ts"));
+    assert.isTrue(isChromiumBrowserTest("apps/server/src/preview/ServerBrowserPage.test.ts"));
+    assert.isFalse(isChromiumBrowserTest("apps/server/src/ws.test.ts"));
   });
 });
 
@@ -460,12 +489,24 @@ function launcherFixture() {
     root,
     source,
     write,
-    run(failStep = "") {
-      return NodeChildProcess.spawnSync(process.execPath, ["scripts/check-changed.ts", "HEAD"], {
-        cwd: root,
-        encoding: "utf8",
-        env: { ...env, TEMP: NodeOS.tmpdir(), RECORDS: records, FAIL_STEP: failStep },
-      });
+    run(failStep = "", extraArgs: ReadonlyArray<string> = []) {
+      return NodeChildProcess.spawnSync(
+        process.execPath,
+        ["scripts/check-changed.ts", ...extraArgs, "HEAD"],
+        {
+          cwd: root,
+          encoding: "utf8",
+          env: {
+            ...env,
+            CI: "",
+            T3CODE_FULL_TESTS: "",
+            T3CODE_PRECOMMIT_KNIP: "",
+            TEMP: NodeOS.tmpdir(),
+            RECORDS: records,
+            FAIL_STEP: failStep,
+          },
+        },
+      );
     },
     calls: (): Array<{ args: Array<string>; cwd: string }> =>
       NodeFS.readdirSync(records).map((file) =>
@@ -494,21 +535,27 @@ it("checks changed source paths through the Windows launcher", () => {
   expect(result.stdout).toContain("fixture stderr: lint");
 });
 
-it("lints an Astro component and runs knip when only it changed", () => {
+it("lints an Astro component, skips knip locally by default, and runs knip with --full", () => {
   using project = launcherFixture();
   const page = "packages/example/Page.astro";
   project.write(page, "---\nconst title = 1;\n---\n<h1>{title}</h1>\n");
-  const result = project.run();
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  const calls = project.calls();
-  expect(calls.find(({ args }) => args[0] === "lint")?.args).toEqual([
+
+  const localResult = project.run();
+  expect(localResult.status, localResult.stdout + localResult.stderr).toBe(0);
+  const localCalls = project.calls();
+  expect(localCalls.find(({ args }) => args[0] === "lint")?.args).toEqual([
     "lint",
     "--no-error-on-unmatched-pattern",
     page,
   ]);
-  const commands = calls.map(({ args }) => args);
-  expect(commands).toContainEqual(["exec", "knip", "--include", "files"]);
-  expect(commands).toContainEqual(["exec", "knip", "--exports"]);
+  expect(localCalls.some(({ args }) => args[0] === "exec" && args[1] === "knip")).toBe(false);
+  expect(localResult.stdout).toContain("knip skipped locally");
+
+  const fullResult = project.run("", ["--full"]);
+  expect(fullResult.status, fullResult.stdout + fullResult.stderr).toBe(0);
+  const fullCommands = project.calls().map(({ args }) => args);
+  expect(fullCommands).toContainEqual(["exec", "knip", "--include", "files"]);
+  expect(fullCommands).toContainEqual(["exec", "knip", "--exports"]);
 });
 
 it.each(["install", "lint"])("reports a failing %s step with its output", (step) => {

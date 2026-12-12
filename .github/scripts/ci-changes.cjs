@@ -68,6 +68,71 @@ const DESKTOP_LAUNCH = [
 
 const OWN_TEST_JOB = new Set(["t3", "@t3tools/web", "@t3tools/monorepo"]);
 
+// Packages for unused providers, unused source-control hosts, marketing, and evals.
+// Core mode (local check:changed and PR CI) skips these unless directly modified.
+const NON_CORE_PACKAGES = new Set([
+  "@t3tools/marketing",
+  "@t3tools/evals",
+  "@t3tools/issue-tracker-linear",
+  "@t3tools/provider-cursor",
+  "@t3tools/provider-fx",
+  "@t3tools/provider-grok",
+  "@t3tools/provider-kiro",
+  "@t3tools/provider-muse",
+  "@t3tools/provider-opencode",
+  "@t3tools/provider-pi",
+  "@t3tools/source-control-azure-devops",
+  "@t3tools/source-control-bitbucket",
+  "@t3tools/source-control-cursor-origin",
+  "@t3tools/source-control-forgejo",
+  "@t3tools/source-control-gitcafe",
+  "@t3tools/source-control-gitlab",
+  "@t3tools/source-control-tanstack-source",
+]);
+
+const NON_CORE_PACKAGE_DIRS = [
+  "apps/marketing",
+  "evals",
+  "packages/issue-tracker-linear",
+  "packages/provider-cursor",
+  "packages/provider-fx",
+  "packages/provider-grok",
+  "packages/provider-kiro",
+  "packages/provider-muse",
+  "packages/provider-opencode",
+  "packages/provider-pi",
+  "packages/source-control-azure-devops",
+  "packages/source-control-bitbucket",
+  "packages/source-control-cursor-origin",
+  "packages/source-control-forgejo",
+  "packages/source-control-gitcafe",
+  "packages/source-control-gitlab",
+  "packages/source-control-tanstack-source",
+];
+
+const UNUSED_SERVER_PROVIDER_TESTS = [
+  "src/orchestration-v2/Adapters/FxAdapterV2.test.ts",
+  "src/orchestration-v2/Adapters/GrokAdapterV2.test.ts",
+  "src/orchestration-v2/Adapters/KiroAdapterV2.test.ts",
+  "src/orchestration-v2/Adapters/OpenCode2AdapterV2.test.ts",
+  "src/orchestration-v2/OpenCode2OrchestratorV2.integration.test.ts",
+  "src/orchestration-v2/testkit/CursorReplayFixtures.integration.test.ts",
+  "src/orchestration-v2/testkit/FxReplayFixtures.integration.test.ts",
+  "src/orchestration-v2/testkit/GrokReplayFixtures.integration.test.ts",
+  "src/orchestration-v2/testkit/KiroReplayFixtures.integration.test.ts",
+  "src/orchestration-v2/testkit/MuseReplayFixtures.integration.test.ts",
+  "src/orchestration-v2/testkit/OpenCode2PendingSnapshots.evidence.test.ts",
+  "src/orchestration-v2/testkit/OpenCodeReplayFixtures.integration.test.ts",
+  "src/orchestration-v2/testkit/PiReplayFixtures.integration.test.ts",
+];
+
+const UNUSED_SERVER_PROVIDER_SOURCES = [
+  /^packages\/provider-(cursor|fx|grok|kiro|muse|opencode|pi)\//,
+  /^apps\/server\/src\/orchestration-v2\/Adapters\/(Fx|Grok|Kiro|OpenCode2)/,
+  /^apps\/server\/src\/orchestration-v2\/OpenCode2/,
+  /^apps\/server\/src\/orchestration-v2\/testkit\/(Cursor|Fx|Grok|Kiro|Muse|OpenCode|Pi)/,
+];
+
 function readWorkspace() {
   const patterns = [];
   let inPackages = false;
@@ -124,9 +189,11 @@ function ownersOf(file, packages) {
   return extra.length > 0 ? extra : null;
 }
 
-function decide(files, packages, full) {
+function decide(files, packages, full, options = {}) {
   const all = new Set(packages.map((pkg) => pkg.name));
+  const core = Boolean(options.core) && !full;
   let affected = new Set();
+  const directlyChanged = new Set();
   let everything = full || files === null;
   let rust = false;
 
@@ -137,14 +204,17 @@ function decide(files, packages, full) {
       everything = true;
       console.error(`Runs everything: ${file}`);
     } else {
-      for (const owner of owners) affected.add(owner);
+      for (const owner of owners) {
+        affected.add(owner);
+        directlyChanged.add(owner);
+      }
     }
   }
 
   // Release smoke reads scripts/ itself, not what the scripts tests read.
   let scriptsChanged = everything;
   if (everything) {
-    affected = all;
+    affected = new Set(all);
   } else {
     let grew = true;
     while (grew) {
@@ -162,6 +232,16 @@ function decide(files, packages, full) {
     }
   }
 
+  let prunedNonCore = false;
+  if (core) {
+    for (const name of affected) {
+      if (NON_CORE_PACKAGES.has(name) && !directlyChanged.has(name)) {
+        affected.delete(name);
+        prunedNonCore = true;
+      }
+    }
+  }
+
   const tested = packages.filter(
     (pkg) => pkg.hasTest && !OWN_TEST_JOB.has(pkg.name) && affected.has(pkg.name),
   );
@@ -171,18 +251,25 @@ function decide(files, packages, full) {
     files.some(
       (file) => !/\.test\.tsx?$/.test(file) && DESKTOP_LAUNCH.some((pattern) => pattern.test(file)),
     );
+  const touchesUnusedServerProviders =
+    files === null ||
+    files.some((file) => UNUSED_SERVER_PROVIDER_SOURCES.some((pattern) => pattern.test(file)));
+  const sortedAffected = [...affected].sort();
 
   return {
-    affected: [...affected].sort(),
+    affected: sortedAffected,
     outputs: {
       typecheck: affected.size > 0,
+      // Empty means every workspace package (`vpr typecheck`).
+      typecheck_packages: everything && !prunedNonCore ? "" : sortedAffected.join(" "),
       build: has("@t3tools/desktop") || has("t3") || has("@t3tools/web") || desktopLaunch,
       desktop_launch: desktopLaunch,
       test: tested.length > 0,
       // Empty means every package the Test job covers.
-      test_packages: everything ? "" : tested.map((pkg) => pkg.name).join(" "),
+      test_packages: everything && !prunedNonCore ? "" : tested.map((pkg) => pkg.name).join(" "),
       test_web: has("@t3tools/web"),
       test_server: has("t3"),
+      core_server_tests: core && !touchesUnusedServerProviders,
       rust: everything || rust,
       release_smoke: scriptsChanged,
       mobile_native: files === null || files.some((file) => MOBILE_NATIVE.test(file)),
@@ -200,12 +287,20 @@ function main() {
           .readFileSync(args[pathsIndex + 1], "utf8")
           .split("\n")
           .filter(Boolean);
-  const { affected, outputs } = decide(files, readWorkspace(), args.includes("--full"));
+  const { affected, outputs } = decide(files, readWorkspace(), args.includes("--full"), {
+    core: args.includes("--core"),
+  });
 
   console.error(`Affected packages: ${affected.join(", ") || "none"}`);
   for (const [key, value] of Object.entries(outputs)) console.log(`${key}=${value}`);
 }
 
-module.exports = { readWorkspace, decide };
+module.exports = {
+  readWorkspace,
+  decide,
+  NON_CORE_PACKAGES,
+  NON_CORE_PACKAGE_DIRS,
+  UNUSED_SERVER_PROVIDER_TESTS,
+};
 
 if (require.main === module) main();
