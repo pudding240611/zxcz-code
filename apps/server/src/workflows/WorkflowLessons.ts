@@ -1,4 +1,10 @@
-import { MemoryId, MemoryRecallMode, type ProjectId } from "@t3tools/contracts";
+import {
+  DEFAULT_ENVIRONMENT_PROFILE,
+  type EnvironmentProfileId,
+  MemoryId,
+  MemoryRecallMode,
+  type ProjectId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -98,10 +104,16 @@ export const layer = Layer.effect(
           ? `${ruleSummary} (${normalizedCheck.slice(0, Math.max(1, 120 - ruleSummary.length - 3))})`
           : ruleSummary;
         const evidenceRef = `workflow-run/${encodeURIComponent(owner.runId)}`;
-        const [existing] = yield* sql<{ classKey: string }>`
-        SELECT class_key AS classKey FROM workflow_lesson_observations
-        WHERE project_id = ${projectId} AND observation_id = ${observationId}
-      `;
+        const profile = yield* memory.currentProfile;
+        const [existing] = yield* sql<{
+          classKey: string;
+          profile: EnvironmentProfileId | null;
+        }>`
+          SELECT o.class_key AS classKey, m.profile AS profile
+          FROM workflow_lesson_observations o
+          LEFT JOIN cross_project_memories m ON m.memory_id = o.memory_id
+          WHERE o.project_id = ${projectId} AND o.observation_id = ${observationId}
+        `;
         if (existing === undefined) {
           const policy = yield* memory.getPolicy({ scope: "project", projectId });
           if (policy.project?.allowAgentWrites !== true) return null;
@@ -111,7 +123,6 @@ export const layer = Layer.effect(
           `;
           if (projectRow === undefined || projectRow.archivedAt !== null) return null;
 
-          const profile = yield* memory.currentProfile;
           const [activeMemory] = yield* sql<{ memoryId: MemoryId }>`
             SELECT o.memory_id AS memoryId
             FROM workflow_lesson_observations o
@@ -141,6 +152,7 @@ export const layer = Layer.effect(
               observationId,
               title: lessonTitle,
               content,
+              profile,
             });
             if (memoryId === null) return null;
           }
@@ -152,9 +164,78 @@ export const layer = Layer.effect(
                   ${owner.runId}, ${proposal.id}, ${proposal.revision}, ${owned.outcome},
                   ${lessonTitle}, ${evidenceRef}, ${at})
         `;
-        } else if (existing.classKey !== classKey) {
+        } else if (existing.classKey !== classKey || existing.profile !== profile) {
           return yield* new WorkflowLessonError({ reason: "invalid_observation" });
         }
+
+        const legacyExternalId = `lesson-promotion/v1/${classKey}`;
+        const legacyCyclePrefix = `${legacyExternalId}/cycle-`;
+        const scopedExternalId = `lesson-promotion/v1/${profile}/${classKey}`;
+        const scopedCyclePrefix = `${scopedExternalId}/cycle-`;
+        const legacyOccupiedByOther =
+          profile === DEFAULT_ENVIRONMENT_PROFILE &&
+          (yield* sql`
+            SELECT 1
+            FROM optimization_proposal_provenance prov
+            WHERE prov.project_id = ${projectId}
+              AND prov.source_kind = 'workflow'
+              AND (
+                prov.external_id = ${legacyExternalId}
+                OR substr(prov.external_id, 1, ${legacyCyclePrefix.length}) = ${legacyCyclePrefix}
+              )
+              AND (
+                EXISTS (
+                  SELECT 1
+                  FROM workflow_lesson_observations o
+                  JOIN cross_project_memories m ON m.memory_id = o.memory_id
+                  WHERE o.project_id = prov.project_id
+                    AND o.promoted_proposal_id = prov.proposal_id
+                    AND m.profile <> ${DEFAULT_ENVIRONMENT_PROFILE}
+                )
+                OR NOT EXISTS (
+                  SELECT 1
+                  FROM workflow_lesson_observations o
+                  JOIN cross_project_memories m ON m.memory_id = o.memory_id
+                  WHERE o.project_id = prov.project_id
+                    AND o.promoted_proposal_id = prov.proposal_id
+                    AND m.profile = ${DEFAULT_ENVIRONMENT_PROFILE}
+                )
+              )
+            LIMIT 1
+          `).length > 0;
+        const submitExternalId =
+          profile === DEFAULT_ENVIRONMENT_PROFILE && !legacyOccupiedByOther
+            ? legacyExternalId
+            : scopedExternalId;
+        const profileLine =
+          profile === DEFAULT_ENVIRONMENT_PROFILE && !legacyOccupiedByOther
+            ? ""
+            : `\nProfile: ${profile}`;
+        const matchesPromotion = (provAlias: "prov" | "prov2") =>
+          profile === DEFAULT_ENVIRONMENT_PROFILE
+            ? sql`(
+                ${sql(`${provAlias}.external_id`)} = ${scopedExternalId}
+                OR substr(${sql(`${provAlias}.external_id`)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
+                OR (
+                  (
+                    ${sql(`${provAlias}.external_id`)} = ${legacyExternalId}
+                    OR substr(${sql(`${provAlias}.external_id`)}, 1, ${legacyCyclePrefix.length}) = ${legacyCyclePrefix}
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM workflow_lesson_observations foreign_obs
+                    JOIN cross_project_memories foreign_mem
+                      ON foreign_mem.memory_id = foreign_obs.memory_id
+                    WHERE foreign_obs.project_id = ${sql(`${provAlias}.project_id`)}
+                      AND foreign_obs.promoted_proposal_id = ${sql(`${provAlias}.proposal_id`)}
+                      AND foreign_mem.profile <> ${DEFAULT_ENVIRONMENT_PROFILE}
+                  )
+                )
+              )`
+            : sql`(
+                ${sql(`${provAlias}.external_id`)} = ${scopedExternalId}
+                OR substr(${sql(`${provAlias}.external_id`)}, 1, ${scopedCyclePrefix.length}) = ${scopedCyclePrefix}
+              )`;
 
         const [latestPromoted] = yield* sql<{
           proposalId: string;
@@ -163,37 +244,64 @@ export const layer = Layer.effect(
           cycleCount: number;
         }>`
           SELECT o.promoted_proposal_id AS proposalId, p.disposition AS disposition, p.updated_at AS updatedAt,
-            (SELECT COUNT(DISTINCT promoted_proposal_id) FROM workflow_lesson_observations
-             WHERE project_id = ${projectId} AND class_key = ${classKey}
-               AND promoted_proposal_id IS NOT NULL) AS cycleCount
+            (SELECT COUNT(DISTINCT o2.promoted_proposal_id)
+             FROM workflow_lesson_observations o2
+             JOIN cross_project_memories m2 ON m2.memory_id = o2.memory_id
+             WHERE o2.project_id = ${projectId} AND o2.class_key = ${classKey}
+               AND m2.profile = ${profile}
+               AND o2.promoted_proposal_id IS NOT NULL
+               AND EXISTS (
+                 SELECT 1 FROM optimization_proposal_provenance prov2
+                 WHERE prov2.project_id = o2.project_id
+                   AND prov2.proposal_id = o2.promoted_proposal_id
+                   AND prov2.source_kind = 'workflow'
+                   AND ${matchesPromotion("prov2")}
+               )) AS cycleCount
           FROM workflow_lesson_observations o
+          JOIN cross_project_memories m ON m.memory_id = o.memory_id
           LEFT JOIN optimization_proposals p
             ON p.project_id = o.project_id AND p.proposal_id = o.promoted_proposal_id
           WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+            AND m.profile = ${profile}
             AND o.promoted_proposal_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM optimization_proposal_provenance prov
+              WHERE prov.project_id = o.project_id
+                AND prov.proposal_id = o.promoted_proposal_id
+                AND prov.source_kind = 'workflow'
+                AND ${matchesPromotion("prov")}
+            )
           ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1
         `;
         if (latestPromoted === undefined) {
           const [history] = yield* sql<{ distinctDays: number }>`
-            SELECT COUNT(DISTINCT reporting_day) AS distinctDays
-            FROM workflow_lesson_observations
-            WHERE project_id = ${projectId} AND class_key = ${classKey}
+            SELECT COUNT(DISTINCT o.reporting_day) AS distinctDays
+            FROM workflow_lesson_observations o
+            JOIN cross_project_memories m ON m.memory_id = o.memory_id
+            WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+              AND m.profile = ${profile}
+              AND o.promoted_proposal_id IS NULL
           `;
           if (history === undefined)
             return yield* new WorkflowLessonError({ reason: "storage_error" });
+          if (history.distinctDays === 0) return null;
           let promotedProposalId: string | null = null;
           if (history.distinctDays >= 3) {
             const refs = yield* sql<{ ref: string }>`
-              SELECT MIN(evidence_ref) AS ref FROM workflow_lesson_observations
-              WHERE project_id = ${projectId} AND class_key = ${classKey}
-              GROUP BY reporting_day ORDER BY reporting_day LIMIT 3
+              SELECT MIN(o.evidence_ref) AS ref
+              FROM workflow_lesson_observations o
+              JOIN cross_project_memories m ON m.memory_id = o.memory_id
+              WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+                AND m.profile = ${profile}
+                AND o.promoted_proposal_id IS NULL
+              GROUP BY o.reporting_day ORDER BY o.reporting_day LIMIT 3
             `;
             const promoted = yield* proposals.submit(
               {
                 projectId,
                 title: lessonTitle,
-                body: `This workflow lesson was observed on three distinct UTC reporting days.\nClass: ${classKey}`,
-                externalId: `lesson-promotion/v1/${classKey}`,
+                body: `This workflow lesson was observed on three distinct UTC reporting days.\nClass: ${classKey}${profileLine}`,
+                externalId: submitExternalId,
                 evidence: refs.map(({ ref }) => ({ kind: "note" as const, reference: ref })),
               },
               { kind: "workflow", identity: "lesson-promotion/v1" },
@@ -202,6 +310,7 @@ export const layer = Layer.effect(
             yield* sql`
               UPDATE workflow_lesson_observations SET promoted_proposal_id = ${promotedProposalId}
               WHERE project_id = ${projectId} AND class_key = ${classKey} AND promoted_proposal_id IS NULL
+                AND memory_id IN (SELECT memory_id FROM cross_project_memories WHERE profile = ${profile})
             `;
           }
           return { distinctDays: history.distinctDays, promotedProposalId };
@@ -211,12 +320,15 @@ export const layer = Layer.effect(
           yield* sql`
             UPDATE workflow_lesson_observations SET promoted_proposal_id = ${latestPromoted.proposalId}
             WHERE project_id = ${projectId} AND class_key = ${classKey} AND promoted_proposal_id IS NULL
+              AND memory_id IN (SELECT memory_id FROM cross_project_memories WHERE profile = ${profile})
           `;
           const [cycleHistory] = yield* sql<{ distinctDays: number }>`
-            SELECT COUNT(DISTINCT reporting_day) AS distinctDays
-            FROM workflow_lesson_observations
-            WHERE project_id = ${projectId} AND class_key = ${classKey}
-              AND promoted_proposal_id = ${latestPromoted.proposalId}
+            SELECT COUNT(DISTINCT o.reporting_day) AS distinctDays
+            FROM workflow_lesson_observations o
+            JOIN cross_project_memories m ON m.memory_id = o.memory_id
+            WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+              AND m.profile = ${profile}
+              AND o.promoted_proposal_id = ${latestPromoted.proposalId}
           `;
           return {
             distinctDays: Math.max(1, cycleHistory?.distinctDays ?? 1),
@@ -225,18 +337,22 @@ export const layer = Layer.effect(
         }
 
         const [post] = yield* sql<{ distinctDays: number }>`
-          SELECT COUNT(DISTINCT reporting_day) AS distinctDays
-          FROM workflow_lesson_observations
-          WHERE project_id = ${projectId} AND class_key = ${classKey}
-            AND promoted_proposal_id IS NULL
+          SELECT COUNT(DISTINCT o.reporting_day) AS distinctDays
+          FROM workflow_lesson_observations o
+          JOIN cross_project_memories m ON m.memory_id = o.memory_id
+          WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+            AND m.profile = ${profile}
+            AND o.promoted_proposal_id IS NULL
         `;
         const postDays = post?.distinctDays ?? 0;
         if (postDays === 0) {
           const [prior] = yield* sql<{ distinctDays: number }>`
-            SELECT COUNT(DISTINCT reporting_day) AS distinctDays
-            FROM workflow_lesson_observations
-            WHERE project_id = ${projectId} AND class_key = ${classKey}
-              AND promoted_proposal_id = ${latestPromoted.proposalId}
+            SELECT COUNT(DISTINCT o.reporting_day) AS distinctDays
+            FROM workflow_lesson_observations o
+            JOIN cross_project_memories m ON m.memory_id = o.memory_id
+            WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+              AND m.profile = ${profile}
+              AND o.promoted_proposal_id = ${latestPromoted.proposalId}
           `;
           return {
             distinctDays: Math.max(1, prior?.distinctDays ?? 1),
@@ -248,17 +364,20 @@ export const layer = Layer.effect(
         }
         const cycle = latestPromoted.cycleCount + 1;
         const refs = yield* sql<{ ref: string }>`
-          SELECT MIN(evidence_ref) AS ref FROM workflow_lesson_observations
-          WHERE project_id = ${projectId} AND class_key = ${classKey}
-            AND promoted_proposal_id IS NULL
-          GROUP BY reporting_day ORDER BY reporting_day LIMIT 3
+          SELECT MIN(o.evidence_ref) AS ref
+          FROM workflow_lesson_observations o
+          JOIN cross_project_memories m ON m.memory_id = o.memory_id
+          WHERE o.project_id = ${projectId} AND o.class_key = ${classKey}
+            AND m.profile = ${profile}
+            AND o.promoted_proposal_id IS NULL
+          GROUP BY o.reporting_day ORDER BY o.reporting_day LIMIT 3
         `;
         const promoted = yield* proposals.submit(
           {
             projectId,
             title: lessonTitle,
-            body: `This workflow lesson recurred on three distinct UTC reporting days after a prior promotion was dismissed (cycle ${cycle}).\nClass: ${classKey}`,
-            externalId: `lesson-promotion/v1/${classKey}/cycle-${cycle}`,
+            body: `This workflow lesson recurred on three distinct UTC reporting days after a prior promotion was dismissed (cycle ${cycle}).\nClass: ${classKey}${profileLine}`,
+            externalId: `${submitExternalId}/cycle-${cycle}`,
             evidence: refs.map(({ ref }) => ({ kind: "note" as const, reference: ref })),
           },
           { kind: "workflow", identity: "lesson-promotion/v1" },
@@ -267,6 +386,7 @@ export const layer = Layer.effect(
           UPDATE workflow_lesson_observations SET promoted_proposal_id = ${promoted.proposal.id}
           WHERE project_id = ${projectId} AND class_key = ${classKey}
             AND promoted_proposal_id IS NULL
+            AND memory_id IN (SELECT memory_id FROM cross_project_memories WHERE profile = ${profile})
         `;
         return { distinctDays: postDays, promotedProposalId: promoted.proposal.id };
       },

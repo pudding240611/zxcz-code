@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   AuthMemoryReadScope,
@@ -7,22 +8,29 @@ import {
   AuthSessionId,
   DEFAULT_ENVIRONMENT_PROFILE,
   DEFAULT_SERVER_SETTINGS,
+  OptimizationProposalId,
   ProjectId,
   RunAttemptId,
   RunId,
+  ServerSettingsError,
   ThreadId,
   type EnvironmentProfileId,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as ServerConfig from "../config.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as OptimizationProposals from "../proposals/OptimizationProposals.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkflowLessons from "../workflows/WorkflowLessons.ts";
@@ -37,21 +45,32 @@ const attemptId = RunAttemptId.make("profile-memory-attempt");
 const sessionId = AuthSessionId.make("profile-memory-owner");
 
 const withProfileMemory = <A, E, R>(
-  program: (
-    setProfile: (profile: EnvironmentProfileId) => Effect.Effect<void>,
-  ) => Effect.Effect<A, E, R>,
+  program: (controls: {
+    readonly setProfile: (profile: EnvironmentProfileId) => Effect.Effect<void>;
+    readonly setSettingsError: (fail: boolean) => Effect.Effect<void>;
+  }) => Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
     const profileRef = yield* Ref.make<EnvironmentProfileId>(DEFAULT_ENVIRONMENT_PROFILE);
+    const failRef = yield* Ref.make(false);
     const setProfile = (profile: EnvironmentProfileId) => Ref.set(profileRef, profile);
+    const setSettingsError = (fail: boolean) => Ref.set(failRef, fail);
 
     const settingsLayer = Layer.mock(ServerSettings.ServerSettingsService)({
-      getSettings: Ref.get(profileRef).pipe(
-        Effect.map((profile) => ({
+      getSettings: Effect.gen(function* () {
+        if (yield* Ref.get(failRef)) {
+          return yield* new ServerSettingsError({
+            settingsPath: "<memory>",
+            operation: "read-file",
+            cause: new Error("settings unreadable"),
+          });
+        }
+        const profile = yield* Ref.get(profileRef);
+        return {
           ...DEFAULT_SERVER_SETTINGS,
           environmentProfile: { profile },
-        })),
-      ),
+        };
+      }),
     });
 
     const database = Layer.effectDiscard(
@@ -90,7 +109,7 @@ const withProfileMemory = <A, E, R>(
       Layer.provideMerge(memoryLayer),
     );
 
-    return yield* program(setProfile).pipe(
+    return yield* program({ setProfile, setSettingsError }).pipe(
       Effect.provide(Layer.mergeAll(privateThreadsLayer, lessonsLayer)),
     );
   });
@@ -99,7 +118,7 @@ describe("CrossProjectMemory environment profile isolation", () => {
   it.effect(
     "isolates global and project memories, deduplication, cursors, and recall across profiles",
     () =>
-      withProfileMemory((setProfile) =>
+      withProfileMemory(({ setProfile }) =>
         Effect.gen(function* () {
           const bank = yield* CrossProjectMemory.CrossProjectMemory;
 
@@ -236,7 +255,7 @@ describe("CrossProjectMemory environment profile isolation", () => {
   it.effect(
     "pins private memory thread fences to their creation profile and denies recall after switching",
     () =>
-      withProfileMemory((setProfile) =>
+      withProfileMemory(({ setProfile }) =>
         Effect.gen(function* () {
           const bank = yield* CrossProjectMemory.CrossProjectMemory;
           const privateThreads = yield* PrivateMemoryThreads.PrivateMemoryThreads;
@@ -283,9 +302,9 @@ describe("CrossProjectMemory environment profile isolation", () => {
           yield* privateThreads.recordRun({ threadId, runId, sessionId, at: now });
           assert.isTrue(yield* privateThreads.checkContinuation(threadId));
           assert.isTrue(yield* privateThreads.checkContinuation(childThreadId));
-          assert.equal(
+          assert.deepEqual(
             yield* privateThreads.authorizeRun({ threadId, projectId, runId, attemptId }),
-            "project-and-global",
+            { recallMode: "project-and-global", profile: "personal" },
           );
 
           // Switching to `work` blocks continuation and revokes active-run recall authorization.
@@ -318,9 +337,9 @@ describe("CrossProjectMemory environment profile isolation", () => {
           // Switching back to `personal` restores access.
           yield* setProfile("personal");
           assert.isTrue(yield* privateThreads.checkContinuation(threadId));
-          assert.equal(
+          assert.deepEqual(
             yield* privateThreads.authorizeRun({ threadId, projectId, runId, attemptId }),
-            "project-and-global",
+            { recallMode: "project-and-global", profile: "personal" },
           );
         }),
       ),
@@ -329,7 +348,7 @@ describe("CrossProjectMemory environment profile isolation", () => {
   it.effect(
     "does not reuse another profile's memory when recording workflow lesson observations",
     () =>
-      withProfileMemory((setProfile) =>
+      withProfileMemory(({ setProfile }) =>
         Effect.gen(function* () {
           const bank = yield* CrossProjectMemory.CrossProjectMemory;
           const proposals = yield* OptimizationProposals.OptimizationProposals;
@@ -412,6 +431,662 @@ describe("CrossProjectMemory environment profile isolation", () => {
           assert.equal(obsRows.length, 2);
           assert.equal(obsRows[0]!.memoryId, personalList.memories[0]!.id);
           assert.equal(obsRows[1]!.memoryId, workList.memories[0]!.id);
+        }),
+      ),
+  );
+
+  it.effect(
+    "fails closed across memory, private threads, and workflow lessons when settings cannot be read",
+    () =>
+      withProfileMemory(({ setProfile, setSettingsError }) =>
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const privateThreads = yield* PrivateMemoryThreads.PrivateMemoryThreads;
+          const proposals = yield* OptimizationProposals.OptimizationProposals;
+          const lessons = yield* WorkflowLessons.WorkflowLessons;
+          const sql = yield* SqlClient.SqlClient;
+          const now = DateTime.makeUnsafe("2026-12-10T00:00:00Z");
+
+          const envPolicy = yield* bank.getPolicy({ scope: "environment" });
+          yield* bank.setPolicy({
+            scope: "environment",
+            expectedRevision: envPolicy.environment.revision,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-and-global", allowAgentWrites: true },
+          });
+
+          yield* bank.save(
+            {
+              scope: "global",
+              kind: "convention",
+              title: "Personal secret note",
+              content: "Personal-only convention that must never leak on settings error.",
+              pinned: true,
+            },
+            "user",
+          );
+          yield* privateThreads.createFence(threadId, projectId, sessionId, now);
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            VALUES
+              (${threadId}, ${projectId}, 'Private thread', 'codex', 'full-access', 'default', '', '', '{}')
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            VALUES
+              (${runId}, ${threadId}, 1, 'codex', 'running', '', json_object('activeAttemptId', ${attemptId}))
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_run_attempts
+              (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+            VALUES
+              (${attemptId}, ${threadId}, ${runId}, 1, 'root', 'codex', 'provider-thread', 'running', '{}')
+          `;
+          yield* privateThreads.recordRun({ threadId, runId, sessionId, at: now });
+
+          // Switch to `work`, then break settings reads: nothing may silently fall back to `personal`.
+          yield* setProfile("work");
+          yield* setSettingsError(true);
+
+          assert.equal((yield* Effect.flip(bank.currentProfile)).reason, "unavailable");
+          assert.equal((yield* Effect.flip(bank.list({ scope: "global" }))).reason, "unavailable");
+          assert.equal(
+            (yield* Effect.flip(
+              bank.save(
+                {
+                  scope: "global",
+                  kind: "convention",
+                  title: "Blocked save",
+                  content: "Should not write under personal fallback.",
+                },
+                "user",
+              ),
+            )).reason,
+            "unavailable",
+          );
+          assert.equal(
+            (yield* Effect.flip(
+              bank.buildPromptDigest(
+                { projectId, recallMode: "project-and-global" },
+                { query: "convention", byteBudget: 4000 },
+              ),
+            )).reason,
+            "unavailable",
+          );
+          assert.equal(
+            (yield* Effect.flip(privateThreads.checkContinuation(threadId))).reason,
+            "unavailable",
+          );
+          assert.equal(
+            (yield* Effect.flip(
+              privateThreads.authorizeRun({ threadId, projectId, runId, attemptId }),
+            )).reason,
+            "unavailable",
+          );
+
+          const owner = { runId: "wf-settings-err", workflow: "autonomous-iteration", version: 1 };
+          const baseRevision = "0123456789012345678901234567890123456789";
+          const submitted = yield* proposals.submit(
+            { projectId, title: "Settings error check", body: "Check fail closed." },
+            { kind: "workflow", identity: "test" },
+          );
+          const triaged = yield* proposals.triage({
+            projectId,
+            proposalId: submitted.proposal.id,
+            expectedRevision: 1,
+            disposition: "accepted",
+          });
+          const prop = { id: submitted.proposal.id, revision: triaged.revision };
+          yield* proposals.claimNextAccepted({ projectId, proposal: prop, baseRevision }, owner);
+          yield* proposals.finishClaim({ projectId, proposal: prop, outcome: "reverted" }, owner);
+
+          assert.equal(
+            (yield* Effect.flip(
+              lessons.recordLesson(
+                {
+                  projectId,
+                  proposal: prop,
+                  category: "verification-failed",
+                  failedCheckKey: "typecheck",
+                },
+                owner,
+              ),
+            )).reason,
+            "storage_error",
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "threads authorized profile snapshots through agent recall and mutations without cross-profile TOCTOU",
+    () =>
+      withProfileMemory(({ setProfile }) =>
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const privateThreads = yield* PrivateMemoryThreads.PrivateMemoryThreads;
+          const sql = yield* SqlClient.SqlClient;
+          const now = DateTime.makeUnsafe("2026-12-10T00:00:00Z");
+
+          const envPolicy = yield* bank.getPolicy({ scope: "environment" });
+          yield* bank.setPolicy({
+            scope: "environment",
+            expectedRevision: envPolicy.environment.revision,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-and-global", allowAgentWrites: true },
+          });
+
+          yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "convention",
+              title: "Personal cache rule",
+              content: "Personal cache note.",
+              pinned: true,
+            },
+            "user",
+          );
+          yield* setProfile("work");
+          yield* bank.save(
+            {
+              scope: "project",
+              projectId,
+              kind: "convention",
+              title: "Work cache rule",
+              content: "Work secret cache note.",
+              pinned: true,
+            },
+            "user",
+          );
+
+          // Authorize a `personal` run, then switch to `work` before reading/writing with the grant.
+          yield* setProfile("personal");
+          yield* privateThreads.createFence(threadId, projectId, sessionId, now);
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            VALUES
+              (${threadId}, ${projectId}, 'Private thread', 'codex', 'full-access', 'default', '', '', '{}')
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            VALUES
+              (${runId}, ${threadId}, 1, 'codex', 'running', '', json_object('activeAttemptId', ${attemptId}))
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_run_attempts
+              (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+            VALUES
+              (${attemptId}, ${threadId}, ${runId}, 1, 'root', 'codex', 'provider-thread', 'running', '{}')
+          `;
+          yield* privateThreads.recordRun({ threadId, runId, sessionId, at: now });
+
+          const memoryRun = { threadId, projectId, runId, attemptId };
+          const grant = yield* privateThreads.authorizeRun(memoryRun);
+          assert.deepEqual(grant, { recallMode: "project-and-global", profile: "personal" });
+
+          // Even if the active profile flips to `work` right after authorization, pinned-profile
+          // recall can never read `work` memories.
+          yield* setProfile("work");
+          const digest = yield* bank.buildPromptDigest(
+            { projectId, recallMode: grant.recallMode, profile: grant.profile },
+            { query: "cache", byteBudget: 4000 },
+          );
+          assert.include(digest.text, "Personal cache rule");
+          assert.notInclude(digest.text, "Work cache rule");
+
+          const matches = yield* bank.searchForAgent(
+            { projectId, recallMode: grant.recallMode, profile: grant.profile },
+            "cache",
+          );
+          assert.isTrue(matches.every((entry) => entry.title !== "Work cache rule"));
+
+          // If profile switches right after `authorize` inside saveForAgent/forgetForAgent, the
+          // write still targets `personal` (the authorized profile), never `work`.
+          yield* setProfile("personal");
+          const saved = yield* bank.saveForAgent(
+            projectId,
+            threadId,
+            { kind: "lesson", title: "Agent personal note", content: "Scoped to personal." },
+            privateThreads.authorizeRun(memoryRun, true).pipe(Effect.tap(() => setProfile("work"))),
+          );
+          const workAfterSave = yield* bank.list({ scope: "project", projectId });
+          assert.isFalse(workAfterSave.memories.some((m) => m.id === saved.memory.id));
+
+          yield* setProfile("personal");
+          const personalAfterSave = yield* bank.list({ scope: "project", projectId });
+          assert.isTrue(personalAfterSave.memories.some((m) => m.id === saved.memory.id));
+
+          yield* bank.forgetForAgent(
+            projectId,
+            threadId,
+            { id: saved.memory.id, expectedRevision: saved.memory.revision },
+            privateThreads.authorizeRun(memoryRun, true).pipe(Effect.tap(() => setProfile("work"))),
+          );
+          yield* setProfile("personal");
+          assert.equal((yield* bank.get({ id: saved.memory.id })).status, "archived");
+        }),
+      ),
+  );
+
+  it.effect(
+    "isolates workflow lesson day counts, evidence refs, promotions, and dismissals across profiles",
+    () =>
+      withProfileMemory(({ setProfile }) =>
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const proposals = yield* OptimizationProposals.OptimizationProposals;
+          const lessons = yield* WorkflowLessons.WorkflowLessons;
+          const sql = yield* SqlClient.SqlClient;
+
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-only", allowAgentWrites: true },
+          });
+
+          const baseRevision = "0123456789012345678901234567890123456789";
+          const recordFailureDay = (tag: string, dayOffsetHours: number) =>
+            Effect.gen(function* () {
+              if (dayOffsetHours > 0) yield* TestClock.adjust(`${dayOffsetHours} hours`);
+              const owner = { runId: tag, workflow: "autonomous-iteration", version: 1 };
+              const submitted = yield* proposals.submit(
+                { projectId, title: `Proposal ${tag}`, body: `Body ${tag}` },
+                { kind: "workflow", identity: "test" },
+              );
+              const triaged = yield* proposals.triage({
+                projectId,
+                proposalId: submitted.proposal.id,
+                expectedRevision: 1,
+                disposition: "accepted",
+              });
+              const prop = { id: submitted.proposal.id, revision: triaged.revision };
+              yield* proposals.claimNextAccepted(
+                { projectId, proposal: prop, baseRevision },
+                owner,
+              );
+              yield* proposals.finishClaim(
+                { projectId, proposal: prop, outcome: "reverted" },
+                owner,
+              );
+              return {
+                prop,
+                owner,
+                result: yield* lessons.recordLesson(
+                  {
+                    projectId,
+                    proposal: prop,
+                    category: "verification-failed",
+                    failedCheckKey: "typecheck",
+                  },
+                  owner,
+                ),
+              };
+            });
+
+          // Day 1 & Day 2 in `personal`, Day 3 in `work`: neither profile reaches 3 distinct days.
+          yield* setProfile("personal");
+          const pDay1 = yield* recordFailureDay("p-day-1", 0);
+          assert.deepEqual(pDay1.result, { distinctDays: 1, promotedProposalId: null });
+          const pDay2 = yield* recordFailureDay("p-day-2", 24);
+          assert.deepEqual(pDay2.result, { distinctDays: 2, promotedProposalId: null });
+
+          yield* setProfile("work");
+          const wDay1 = yield* recordFailureDay("w-day-1", 24);
+          assert.deepEqual(wDay1.result, { distinctDays: 1, promotedProposalId: null });
+
+          // Replaying a `personal` observation while on `work` fails closed.
+          assert.equal(
+            (yield* Effect.flip(
+              lessons.recordLesson(
+                {
+                  projectId,
+                  proposal: pDay1.prop,
+                  category: "verification-failed",
+                  failedCheckKey: "typecheck",
+                },
+                pDay1.owner,
+              ),
+            )).reason,
+            "invalid_observation",
+          );
+
+          // Day 4 in `personal` promotes ONLY `personal` and never leaks `work` evidence or stamps `work` rows.
+          yield* setProfile("personal");
+          const pDay3 = yield* recordFailureDay("p-day-3", 24);
+          assert.equal(pDay3.result?.distinctDays, 3);
+          assert.isNotNull(pDay3.result?.promotedProposalId);
+          const personalPromoId = pDay3.result!.promotedProposalId!;
+
+          const [personalPromo] = yield* sql<{ evidence_json: string }>`
+            SELECT evidence_json FROM optimization_proposals
+            WHERE project_id = ${projectId} AND proposal_id = ${personalPromoId}
+          `;
+          assert.include(personalPromo!.evidence_json, "p-day-1");
+          assert.notInclude(personalPromo!.evidence_json, "w-day-1");
+
+          const [workObsAfterPersonalPromo] = yield* sql<{ promoted: string | null }>`
+            SELECT promoted_proposal_id AS promoted FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND run_id = 'w-day-1'
+          `;
+          assert.isNull(workObsAfterPersonalPromo!.promoted);
+
+          // Dismissing `personal`'s promotion must NOT mark `work`'s unpromoted observation as promoted.
+          yield* proposals.triage({
+            projectId,
+            proposalId: OptimizationProposalId.make(personalPromoId),
+            expectedRevision: 1,
+            disposition: "dismissed",
+          });
+          const [workObsAfterDismiss] = yield* sql<{ promoted: string | null }>`
+            SELECT promoted_proposal_id AS promoted FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND run_id = 'w-day-1'
+          `;
+          assert.isNull(workObsAfterDismiss!.promoted);
+
+          // Recording 2 more days in `work` promotes a distinct `work` proposal with only `work` evidence.
+          yield* setProfile("work");
+          const wDay2 = yield* recordFailureDay("w-day-2", 24);
+          assert.deepEqual(wDay2.result, { distinctDays: 2, promotedProposalId: null });
+          const wDay3 = yield* recordFailureDay("w-day-3", 24);
+          assert.equal(wDay3.result?.distinctDays, 3);
+          assert.isNotNull(wDay3.result?.promotedProposalId);
+          const workPromoId = wDay3.result!.promotedProposalId!;
+          assert.notEqual(workPromoId, personalPromoId);
+
+          const [workPromo] = yield* sql<{ evidence_json: string }>`
+            SELECT evidence_json FROM optimization_proposals
+            WHERE project_id = ${projectId} AND proposal_id = ${workPromoId}
+          `;
+          assert.include(workPromo!.evidence_json, "w-day-1");
+          assert.notInclude(workPromo!.evidence_json, "p-day-1");
+        }),
+      ),
+  );
+
+  it.effect(
+    "fails closed through the real production ServerSettings loader when settings.json fails to decode",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const bank = yield* CrossProjectMemory.CrossProjectMemory;
+
+        // Write invalid JSON to settings.json before reading: the production loader falls back
+        // to safe defaults in getSettings, but CrossProjectMemory must NOT fall back to `personal`.
+        yield* fs.writeFileString(config.settingsPath, "{not valid json");
+
+        assert.equal((yield* Effect.flip(bank.currentProfile)).reason, "unavailable");
+        assert.equal((yield* Effect.flip(bank.list({ scope: "global" }))).reason, "unavailable");
+        assert.equal(
+          (yield* Effect.flip(
+            bank.save(
+              {
+                scope: "global",
+                kind: "convention",
+                title: "Corrupt settings write",
+                content: "Must be rejected when settings.json cannot be decoded.",
+              },
+              "user",
+            ),
+          )).reason,
+          "unavailable",
+        );
+      }).pipe(
+        Effect.provide(
+          CrossProjectMemory.layer.pipe(
+            Layer.provideMerge(
+              ServerSettings.layer.pipe(
+                Layer.provide(ServerSecretStore.layer),
+                Layer.provide(ManagedPolicy.layerTest()),
+              ),
+            ),
+            Layer.provideMerge(
+              Layer.effectDiscard(
+                Effect.gen(function* () {
+                  const sql = yield* SqlClient.SqlClient;
+                  yield* sql`PRAGMA foreign_keys = ON`;
+                  yield* runMigrations();
+                }),
+              ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
+            ),
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "t3code-profile-corrupt-settings-",
+              }),
+            ),
+            Layer.provide(NodeCrypto.layer),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "does not let legacy mixed-profile promotions leak dismissals or state into work observations",
+    () =>
+      withProfileMemory(({ setProfile }) =>
+        Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const proposals = yield* OptimizationProposals.OptimizationProposals;
+          const lessons = yield* WorkflowLessons.WorkflowLessons;
+          const sql = yield* SqlClient.SqlClient;
+
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-only", allowAgentWrites: true },
+          });
+
+          const baseRevision = "0123456789012345678901234567890123456789";
+          const recordFailureDay = (tag: string, dayOffsetHours: number) =>
+            Effect.gen(function* () {
+              if (dayOffsetHours > 0) yield* TestClock.adjust(`${dayOffsetHours} hours`);
+              const owner = { runId: tag, workflow: "autonomous-iteration", version: 1 };
+              const submitted = yield* proposals.submit(
+                { projectId, title: `Legacy ${tag}`, body: `Body ${tag}` },
+                { kind: "workflow", identity: "test" },
+              );
+              const triaged = yield* proposals.triage({
+                projectId,
+                proposalId: submitted.proposal.id,
+                expectedRevision: 1,
+                disposition: "accepted",
+              });
+              const prop = { id: submitted.proposal.id, revision: triaged.revision };
+              yield* proposals.claimNextAccepted(
+                { projectId, proposal: prop, baseRevision },
+                owner,
+              );
+              yield* proposals.finishClaim(
+                { projectId, proposal: prop, outcome: "reverted" },
+                owner,
+              );
+              return yield* lessons.recordLesson(
+                {
+                  projectId,
+                  proposal: prop,
+                  category: "verification-failed",
+                  failedCheckKey: "typecheck",
+                },
+                owner,
+              );
+            });
+
+          // Create a legacy `personal` promotion (3 days), then simulate pre-upgrade DB state where
+          // an older `work` observation was also stamped with that same legacy proposal ID, plus
+          // a newer pending `work` observation.
+          yield* setProfile("personal");
+          yield* recordFailureDay("legacy-p-1", 0);
+          yield* recordFailureDay("legacy-p-2", 24);
+          const legacyPromo = yield* recordFailureDay("legacy-p-3", 24);
+          const legacyPromoId = legacyPromo!.promotedProposalId!;
+
+          yield* setProfile("work");
+          yield* recordFailureDay("legacy-w-mixed", 24);
+          yield* sql`
+            UPDATE workflow_lesson_observations
+            SET promoted_proposal_id = ${legacyPromoId}
+            WHERE project_id = ${projectId} AND run_id = 'legacy-w-mixed'
+          `;
+          const wPending1 = yield* recordFailureDay("legacy-w-pending-1", 24);
+          assert.deepEqual(wPending1, { distinctDays: 1, promotedProposalId: null });
+
+          // Dismissing the legacy mixed proposal must NOT stamp `legacy-w-pending-1`.
+          yield* proposals.triage({
+            projectId,
+            proposalId: OptimizationProposalId.make(legacyPromoId),
+            expectedRevision: 1,
+            disposition: "dismissed",
+          });
+          const [pendingAfterDismiss] = yield* sql<{ promoted: string | null }>`
+            SELECT promoted_proposal_id AS promoted FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND run_id = 'legacy-w-pending-1'
+          `;
+          assert.isNull(pendingAfterDismiss!.promoted);
+
+          // Two more `work` days promote a brand-new `work`-scoped proposal independent of legacyPromoId.
+          const wPending2 = yield* recordFailureDay("legacy-w-pending-2", 24);
+          assert.deepEqual(wPending2, { distinctDays: 2, promotedProposalId: null });
+          const wPending3 = yield* recordFailureDay("legacy-w-pending-3", 24);
+          assert.equal(wPending3?.distinctDays, 3);
+          assert.isNotNull(wPending3?.promotedProposalId);
+          assert.notEqual(wPending3?.promotedProposalId, legacyPromoId);
+
+          // Reverse direction: a legacy unscoped proposal created from `work` observations with a
+          // legacy `personal` observation also linked to it must NOT capture subsequent `personal`
+          // reports, stamp pending `personal` reports on dismissal, or be reused on promotion.
+          const recordAuditFailureDay = (tag: string) =>
+            Effect.gen(function* () {
+              yield* TestClock.adjust("24 hours");
+              const owner = { runId: tag, workflow: "autonomous-iteration", version: 1 };
+              const submitted = yield* proposals.submit(
+                { projectId, title: `Audit ${tag}`, body: `Body ${tag}` },
+                { kind: "workflow", identity: "test" },
+              );
+              const triaged = yield* proposals.triage({
+                projectId,
+                proposalId: submitted.proposal.id,
+                expectedRevision: 1,
+                disposition: "accepted",
+              });
+              const prop = { id: submitted.proposal.id, revision: triaged.revision };
+              yield* proposals.claimNextAccepted(
+                { projectId, proposal: prop, baseRevision },
+                owner,
+              );
+              yield* proposals.finishClaim(
+                { projectId, proposal: prop, outcome: "reverted" },
+                owner,
+              );
+              return {
+                prop,
+                owner,
+                result: yield* lessons.recordLesson(
+                  { projectId, proposal: prop, category: "audit-rejected" },
+                  owner,
+                ),
+              };
+            });
+
+          yield* setProfile("work");
+          yield* recordAuditFailureDay("legacy-work-audit-1");
+          yield* recordAuditFailureDay("legacy-work-audit-2");
+          const legacyWorkPromo = yield* proposals.submit(
+            {
+              projectId,
+              title: "Resolve independent audit blockers before committing a candidate.",
+              body: "This workflow lesson was observed on three distinct UTC reporting days.\nClass: audit-rejected",
+              externalId: "lesson-promotion/v1/audit-rejected",
+              evidence: [{ kind: "note", reference: "workflow-run/legacy-work-only" }],
+            },
+            { kind: "workflow", identity: "lesson-promotion/v1" },
+          );
+          const legacyWorkPromoId = legacyWorkPromo.proposal.id;
+          yield* sql`
+            UPDATE workflow_lesson_observations
+            SET promoted_proposal_id = ${legacyWorkPromoId}
+            WHERE project_id = ${projectId}
+              AND run_id IN ('legacy-work-audit-1', 'legacy-work-audit-2')
+          `;
+
+          // Simulate pre-upgrade `personal` report that attached to that legacy `work` promotion,
+          // verify replaying it before fresh reports returns `null` (never invalid distinctDays: 0),
+          // then record a new pending `personal` report after upgrade.
+          yield* setProfile("personal");
+          const legacyPersonalAttached = yield* recordAuditFailureDay("legacy-personal-attached");
+          yield* sql`
+            UPDATE workflow_lesson_observations
+            SET promoted_proposal_id = ${legacyWorkPromoId}
+            WHERE project_id = ${projectId} AND run_id = 'legacy-personal-attached'
+          `;
+          assert.isNull(
+            yield* lessons.recordLesson(
+              {
+                projectId,
+                proposal: legacyPersonalAttached.prop,
+                category: "audit-rejected",
+              },
+              legacyPersonalAttached.owner,
+            ),
+          );
+          assert.deepEqual((yield* recordAuditFailureDay("personal-audit-1")).result, {
+            distinctDays: 1,
+            promotedProposalId: null,
+          });
+
+          // Dismissing the legacy mixed proposal must NOT stamp pending `personal-audit-1`.
+          yield* proposals.triage({
+            projectId,
+            proposalId: legacyWorkPromoId,
+            expectedRevision: 1,
+            disposition: "dismissed",
+          });
+          const [personalPendingAfterDismiss] = yield* sql<{ promoted: string | null }>`
+            SELECT promoted_proposal_id AS promoted FROM workflow_lesson_observations
+            WHERE project_id = ${projectId} AND run_id = 'personal-audit-1'
+          `;
+          assert.isNull(personalPendingAfterDismiss!.promoted);
+
+          assert.deepEqual((yield* recordAuditFailureDay("personal-audit-2")).result, {
+            distinctDays: 2,
+            promotedProposalId: null,
+          });
+          const personalAuditPromo = (yield* recordAuditFailureDay("personal-audit-3")).result;
+          assert.equal(personalAuditPromo?.distinctDays, 3);
+          assert.isNotNull(personalAuditPromo?.promotedProposalId);
+          assert.notEqual(personalAuditPromo?.promotedProposalId, legacyWorkPromoId);
+
+          const [personalAuditRow] = yield* sql<{
+            evidence_json: string;
+            disposition: string;
+          }>`
+            SELECT evidence_json, disposition FROM optimization_proposals
+            WHERE project_id = ${projectId} AND proposal_id = ${personalAuditPromo!.promotedProposalId!}
+          `;
+          assert.equal(personalAuditRow!.disposition, "new");
+          assert.include(personalAuditRow!.evidence_json, "personal-audit-1");
+          assert.notInclude(personalAuditRow!.evidence_json, "legacy-work-only");
         }),
       ),
   );

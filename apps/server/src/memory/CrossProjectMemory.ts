@@ -44,7 +44,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
-import type { PrivateMemoryThreadError } from "./PrivateMemoryThreads.ts";
+import type { AuthorizedMemoryRun, PrivateMemoryThreadError } from "./PrivateMemoryThreads.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
@@ -62,6 +62,7 @@ import {
 type RecallAuthority = {
   readonly projectId: ProjectId;
   readonly recallMode: Exclude<MemoryRecallMode, "off">;
+  readonly profile?: EnvironmentProfileId;
 };
 
 export class MemoryError extends Schema.TaggedError<
@@ -91,7 +92,7 @@ export class CrossProjectMemory extends Context.Service<
       projectId: ProjectId,
       threadId: ThreadId,
       input: Pick<MemorySaveInput, "kind" | "title" | "content">,
-      authorize: Effect.Effect<unknown, PrivateMemoryThreadError>,
+      authorize: Effect.Effect<AuthorizedMemoryRun, PrivateMemoryThreadError>,
     ) => Effect.Effect<MemorySaveResult, MemoryError>;
     readonly saveWorkflowLesson: (
       projectId: ProjectId,
@@ -100,6 +101,7 @@ export class CrossProjectMemory extends Context.Service<
         readonly observationId: string;
         readonly title: string;
         readonly content: string;
+        readonly profile?: EnvironmentProfileId;
       },
     ) => Effect.Effect<MemoryId | null, MemoryError>;
     readonly selectLessonRefs: (
@@ -117,7 +119,7 @@ export class CrossProjectMemory extends Context.Service<
       projectId: ProjectId,
       threadId: ThreadId,
       input: MemoryArchiveInput,
-      authorize: Effect.Effect<unknown, PrivateMemoryThreadError>,
+      authorize: Effect.Effect<AuthorizedMemoryRun, PrivateMemoryThreadError>,
     ) => Effect.Effect<void, MemoryError>;
     readonly searchForAgent: (
       authority: RecallAuthority,
@@ -144,7 +146,7 @@ export class CrossProjectMemory extends Context.Service<
       authority: RecallAuthority,
       input: { readonly query: string; readonly byteBudget: number },
     ) => Effect.Effect<{ readonly text: string; readonly bytes: number }, MemoryError>;
-    readonly currentProfile: Effect.Effect<EnvironmentProfileId>;
+    readonly currentProfile: Effect.Effect<EnvironmentProfileId, MemoryError>;
   }
 >()("t3/memory/CrossProjectMemory") {}
 
@@ -243,12 +245,17 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const signer = yield* PayloadSigner.fromSecret(yield* random.randomBytes(32));
 
-  const currentProfile: Effect.Effect<EnvironmentProfileId> = Option.isNone(serverSettings)
+  const currentProfile: Effect.Effect<EnvironmentProfileId, MemoryError> = Option.isNone(
+    serverSettings,
+  )
     ? Effect.succeed(DEFAULT_ENVIRONMENT_PROFILE)
-    : serverSettings.value.getSettings.pipe(
-        Effect.map((settings) => settings.environmentProfile.profile),
-        Effect.orElseSucceed(() => DEFAULT_ENVIRONMENT_PROFILE),
-      );
+    : (Object.hasOwn(serverSettings.value, "getTrustedEnvironmentProfile") &&
+      serverSettings.value.getTrustedEnvironmentProfile !== undefined
+        ? serverSettings.value.getTrustedEnvironmentProfile
+        : serverSettings.value.getSettings.pipe(
+            Effect.map((settings) => settings.environmentProfile.profile),
+          )
+      ).pipe(Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })));
 
   const hashContent = Effect.fn("CrossProjectMemory.hashContent")(function* (content: string) {
     const bytes = utf8(content.replace(/\s+/gu, " "));
@@ -396,44 +403,46 @@ const make = Effect.gen(function* () {
     yield* sql`UPDATE cross_project_memory_terms SET status = ${status} WHERE memory_id = ${row.id}`;
   });
 
-  const save = Effect.fn("CrossProjectMemory.save")(
-    function* (
-      input: MemorySaveInput,
-      source: MemorySourceKind,
-      authorThreadId?: ThreadId,
-      observation?: { readonly runId: string; readonly observationId: string },
-    ) {
-      const prepared = prepareMemoryContent({ ...input, topics: input.topics ?? [] });
-      if ("error" in prepared) return yield* new MemoryError({ reason: prepared.error });
-      const profile = yield* currentProfile;
-      const fingerprint = yield* hashContent(prepared.content);
-      if (input.scope === "project") yield* checkProject(input.projectId);
-      const predecessor =
-        input.supersedes === undefined
-          ? undefined
-          : yield* readRow(input.supersedes.id, profile, input);
-      if (predecessor !== undefined && input.supersedes !== undefined) {
-        yield* verifyRevision(predecessor, input.supersedes.expectedRevision);
-        if (predecessor.status !== "active")
-          return yield* new MemoryError({ reason: "replacement_active" });
-      }
-      const duplicate = yield* findActiveDuplicate(input, profile, fingerprint, predecessor?.id);
-      if (duplicate !== undefined) {
-        if (predecessor !== undefined)
-          return yield* new MemoryError({ reason: "replacement_active" });
-        return {
-          memory: rowDetail(yield* readRow(duplicate.id, profile, input)),
-          outcome: "duplicate",
-        } as const;
-      }
+  const saveInternal = Effect.fn("CrossProjectMemory.saveInternal")(function* (
+    input: MemorySaveInput,
+    source: MemorySourceKind,
+    options?: {
+      readonly authorThreadId?: ThreadId;
+      readonly observation?: { readonly runId: string; readonly observationId: string };
+      readonly profile?: EnvironmentProfileId;
+    },
+  ) {
+    const prepared = prepareMemoryContent({ ...input, topics: input.topics ?? [] });
+    if ("error" in prepared) return yield* new MemoryError({ reason: prepared.error });
+    const profile = options?.profile ?? (yield* currentProfile);
+    const fingerprint = yield* hashContent(prepared.content);
+    if (input.scope === "project") yield* checkProject(input.projectId);
+    const predecessor =
+      input.supersedes === undefined
+        ? undefined
+        : yield* readRow(input.supersedes.id, profile, input);
+    if (predecessor !== undefined && input.supersedes !== undefined) {
+      yield* verifyRevision(predecessor, input.supersedes.expectedRevision);
+      if (predecessor.status !== "active")
+        return yield* new MemoryError({ reason: "replacement_active" });
+    }
+    const duplicate = yield* findActiveDuplicate(input, profile, fingerprint, predecessor?.id);
+    if (duplicate !== undefined) {
+      if (predecessor !== undefined)
+        return yield* new MemoryError({ reason: "replacement_active" });
+      return {
+        memory: rowDetail(yield* readRow(duplicate.id, profile, input)),
+        outcome: "duplicate",
+      } as const;
+    }
 
-      const id = MemoryId.make(yield* random.uuidV4());
-      const at = yield* now;
-      const projectId = input.scope === "project" ? input.projectId : null;
-      if (predecessor !== undefined && input.supersedes !== undefined) {
-        yield* changeStatus(predecessor, "archived", input.supersedes.expectedRevision, at);
-      }
-      yield* sql`
+    const id = MemoryId.make(yield* random.uuidV4());
+    const at = yield* now;
+    const projectId = input.scope === "project" ? input.projectId : null;
+    if (predecessor !== undefined && input.supersedes !== undefined) {
+      yield* changeStatus(predecessor, "archived", input.supersedes.expectedRevision, at);
+    }
+    yield* sql`
       INSERT INTO cross_project_memories ${sql.insert({
         memory_id: id,
         profile,
@@ -453,15 +462,20 @@ const make = Effect.gen(function* () {
         updated_at: at,
         source_kind: source,
         source_project_id: projectId,
-        source_thread_id: authorThreadId ?? null,
-        author_thread_id: authorThreadId ?? null,
-        source_workflow_run_id: observation?.runId ?? null,
-        workflow_observation_id: observation?.observationId ?? null,
+        source_thread_id: options?.authorThreadId ?? null,
+        author_thread_id: options?.authorThreadId ?? null,
+        source_workflow_run_id: options?.observation?.runId ?? null,
+        workflow_observation_id: options?.observation?.observationId ?? null,
         owner_edited: Number(input.pinned ?? false),
       })}
     `;
-      yield* writeIndex(id, input, prepared);
-      return { memory: rowDetail(yield* readRow(id, profile, input)), outcome: "created" } as const;
+    yield* writeIndex(id, input, prepared);
+    return { memory: rowDetail(yield* readRow(id, profile, input)), outcome: "created" } as const;
+  });
+
+  const save: CrossProjectMemory["Service"]["save"] = Effect.fn("CrossProjectMemory.save")(
+    function* (input, source) {
+      return yield* saveInternal(input, source);
     },
     sql.withTransaction,
     mapStorage,
@@ -471,11 +485,13 @@ const make = Effect.gen(function* () {
     "CrossProjectMemory.saveForAgent",
   )(
     function* (projectId, threadId, input, authorize) {
-      yield* authorize.pipe(Effect.mapError(() => new MemoryError({ reason: "denied" })));
-      return yield* save(
+      const { profile } = yield* authorize.pipe(
+        Effect.mapError(() => new MemoryError({ reason: "denied" })),
+      );
+      return yield* saveInternal(
         { ...input, scope: "project", projectId, confidence: "low" },
         "mcp",
-        threadId,
+        { authorThreadId: threadId, profile },
       );
     },
     sql.withTransaction,
@@ -486,8 +502,9 @@ const make = Effect.gen(function* () {
     "CrossProjectMemory.forgetForAgent",
   )(
     function* (projectId, threadId, { id, expectedRevision }, authorize) {
-      yield* authorize.pipe(Effect.mapError(() => new MemoryError({ reason: "denied" })));
-      const profile = yield* currentProfile;
+      const { profile } = yield* authorize.pipe(
+        Effect.mapError(() => new MemoryError({ reason: "denied" })),
+      );
       const [owned] = yield* sql`
       SELECT 1 FROM cross_project_memories
       WHERE memory_id = ${id} AND profile = ${profile} AND project_id = ${projectId}
@@ -1111,10 +1128,10 @@ const make = Effect.gen(function* () {
   const searchForAgent: CrossProjectMemory["Service"]["searchForAgent"] = Effect.fn(
     "CrossProjectMemory.searchForAgent",
   )(
-    function* ({ projectId, recallMode }, query) {
+    function* ({ projectId, recallMode, profile: explicitProfile }, query) {
       const terms = memoryQueryTerms(query);
       if (terms === undefined) return yield* new MemoryError({ reason: "invalid_input" });
-      const profile = yield* currentProfile;
+      const profile = explicitProfile ?? (yield* currentProfile);
       const project = yield* matchRows(
         { scope: "project", projectId },
         profile,
@@ -1165,11 +1182,11 @@ const make = Effect.gen(function* () {
         (yield* checkProject(projectId)).archivedAt !== null
       )
         return null;
-      const { memory } = yield* save(
+      const profile = input.profile ?? (yield* currentProfile);
+      const { memory } = yield* saveInternal(
         { scope: "project", projectId, kind: "lesson", title: input.title, content: input.content },
         "workflow",
-        undefined,
-        input,
+        { observation: input, profile },
       );
       return memory.id;
     },
@@ -1201,7 +1218,7 @@ const make = Effect.gen(function* () {
 
   const buildPromptDigest = Effect.fn("CrossProjectMemory.buildPromptDigest")(
     function* (
-      { projectId, recallMode }: RecallAuthority,
+      { projectId, recallMode, profile: explicitProfile }: RecallAuthority,
       { query, byteBudget }: { readonly query: string; readonly byteBudget: number },
     ) {
       if (!Number.isSafeInteger(byteBudget) || byteBudget <= 0) return emptyDigest;
@@ -1213,7 +1230,7 @@ const make = Effect.gen(function* () {
         }),
       );
       if (policy === undefined || policy.effectiveRecallMode === "off") return emptyDigest;
-      const profile = yield* currentProfile;
+      const profile = explicitProfile ?? (yield* currentProfile);
       const global = { scope: "global" } as const;
       const includeGlobal =
         recallMode === "project-and-global" && policy.effectiveRecallMode === "project-and-global";

@@ -88,6 +88,11 @@ export interface MemoryRun {
   readonly attemptId: RunAttemptId;
 }
 
+export interface AuthorizedMemoryRun {
+  readonly recallMode: Exclude<MemoryRecallMode, "off">;
+  readonly profile: EnvironmentProfileId;
+}
+
 export class PrivateMemoryThreads extends Context.Service<
   PrivateMemoryThreads,
   {
@@ -135,7 +140,7 @@ export class PrivateMemoryThreads extends Context.Service<
     readonly authorizeRun: (
       run: MemoryRun,
       write?: boolean,
-    ) => Effect.Effect<Exclude<MemoryRecallMode, "off">, PrivateMemoryThreadError>;
+    ) => Effect.Effect<AuthorizedMemoryRun, PrivateMemoryThreadError>;
     readonly admitRecall: (
       run: MemoryRun,
       mode: Exclude<MemoryRecallMode, "off">,
@@ -239,6 +244,10 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  const currentProfile = memory.currentProfile.pipe(
+    Effect.mapError((cause) => new PrivateMemoryThreadError({ reason: "unavailable", cause })),
+  );
+
   const scopes = Effect.fn("PrivateMemoryThreads.scopes")((sessionId: AuthSessionId) =>
     sessions
       .firstPartyScopes(sessionId)
@@ -258,7 +267,7 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new PrivateMemoryThreadError({ reason: "policy-changed" });
     }
-    const profile = yield* memory.currentProfile;
+    const profile = yield* currentProfile;
     yield* sql`
       INSERT INTO cross_project_memory_private_threads (thread_id, project_id, profile, created_at, attachment_segment)
       VALUES (${threadId}, ${projectId}, ${profile}, ${DateTime.formatIso(at)}, ${toSafeThreadAttachmentSegment(threadId)})
@@ -285,7 +294,7 @@ const make = Effect.gen(function* () {
   ) {
     const row = yield* fence(threadId);
     if (row === undefined) return false;
-    const activeProfile = yield* memory.currentProfile;
+    const activeProfile = yield* currentProfile;
     if (
       row.profile !== activeProfile ||
       (row.combined === 1 &&
@@ -301,7 +310,7 @@ const make = Effect.gen(function* () {
   )(function* ({ threadId, runId, sessionId, at }) {
     const row = yield* fence(threadId);
     if (row === undefined || !canReadPrivateThreads(yield* scopes(sessionId))) return;
-    const activeProfile = yield* memory.currentProfile;
+    const activeProfile = yield* currentProfile;
     if (row.profile !== activeProfile) return;
     if ((yield* policy(row.projectId)).effectiveRecallMode === "off") return;
     yield* sql`
@@ -356,7 +365,7 @@ const make = Effect.gen(function* () {
         AND t.deleted_at IS NULL AND t.archived_at IS NULL
     `;
     if (grant === undefined) return yield* denied();
-    const activeProfile = yield* memory.currentProfile;
+    const activeProfile = yield* currentProfile;
     if (grant.profile !== activeProfile) return yield* denied();
     const current = yield* policy(run.projectId);
     if (
@@ -372,16 +381,18 @@ const make = Effect.gen(function* () {
     if (!canReadPrivateThreads(live) || (write && !live.includes(AuthMemoryWriteScope))) {
       return yield* denied();
     }
-    return grant.initialRecallScope === "project-only"
-      ? "project-only"
-      : current.effectiveRecallMode;
+    return {
+      recallMode:
+        grant.initialRecallScope === "project-only" ? "project-only" : current.effectiveRecallMode,
+      profile: grant.profile,
+    };
   }, storage);
 
   const admitRecall = Effect.fn("PrivateMemoryThreads.admitRecall")(
     function* (run: MemoryRun, mode: Exclude<MemoryRecallMode, "off">, write = false) {
       const current = yield* authorizeRun(run, write);
-      if (current !== mode) return yield* denied();
-      if (current === "project-and-global") {
+      if (current.recallMode !== mode) return yield* denied();
+      if (current.recallMode === "project-and-global") {
         yield* sql`
         UPDATE cross_project_memory_private_threads SET admitted_combined = 1
         WHERE thread_id = ${run.threadId} AND project_id = ${run.projectId} AND admitted_combined = 0

@@ -2584,9 +2584,9 @@ export const layer: Layer.Layer<
             );
             if (byteBudget > 0) {
               const recalled = yield* Effect.gen(function* () {
-                const recallMode = yield* privateMemory.authorizeRun(memoryRun);
+                const { recallMode, profile } = yield* privateMemory.authorizeRun(memoryRun);
                 const digest = yield* memoryBank.buildPromptDigest(
-                  { projectId: memoryRun.projectId, recallMode },
+                  { projectId: memoryRun.projectId, recallMode, profile },
                   { query: messageText, byteBudget },
                 );
                 if (digest.bytes === 0) return undefined;

@@ -3861,7 +3861,7 @@ effectIt.effect.each([
           checkContinuation: () => Effect.succeed(true),
           clearRun: () => Effect.void,
           hasRunGrant: () => Effect.succeed(hasGrant),
-          authorizeRun: () => Effect.succeed("project-only"),
+          authorizeRun: () => Effect.succeed({ recallMode: "project-only", profile: "personal" }),
           admitRecall: () => Effect.void,
         }),
         bank: Layer.mock(CrossProjectMemory.CrossProjectMemory)({ buildPromptDigest }),
