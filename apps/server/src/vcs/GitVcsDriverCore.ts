@@ -56,6 +56,7 @@ import { expandSymlinkHops, resolveSafeLocalPath } from "../workspace/workspaceL
 import {
   findNearestLocalGitMetadata,
   inspectLocalGitMetadata,
+  inspectRegisteredWorktreesSafety,
   removeLinkedWorktree,
 } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
@@ -7781,27 +7782,36 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.provideService(Path.Path, path),
     );
     if (cwdMeta.kind === "unsafe_network") return [];
-    const { stdout, stdoutTruncated } = yield* executeWorktreeList(
-      "GitVcsDriver.listWorktreePaths",
-      cwd,
-      [],
+    const registrationSafety = yield* inspectRegisteredWorktreesSafety(cwd).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
     );
-    if (stdoutTruncated) return [];
-    const candidates = stdout.split("\0\0").flatMap((record, index) => {
-      const [header, ...fields] = record.split("\0");
-      if (
-        !header?.startsWith("worktree ") ||
-        fields.some(
-          (field) => field === "bare" || field === "prunable" || field.startsWith("prunable "),
-        )
-      ) {
-        return [];
-      }
-      const worktree = header.slice("worktree ".length);
-      return path.isAbsolute(worktree) && !isNetworkPath(worktree)
-        ? [{ worktree: path.normalize(worktree), main: index === 0 }]
-        : [];
-    });
+    let candidates: ReadonlyArray<{ readonly worktree: string; readonly main: boolean }>;
+    if (registrationSafety.safeForGitList) {
+      const { stdout, stdoutTruncated } = yield* executeWorktreeList(
+        "GitVcsDriver.listWorktreePaths",
+        cwd,
+        [],
+      );
+      if (stdoutTruncated) return [];
+      candidates = stdout.split("\0\0").flatMap((record, index) => {
+        const [header, ...fields] = record.split("\0");
+        if (
+          !header?.startsWith("worktree ") ||
+          fields.some(
+            (field) => field === "bare" || field === "prunable" || field.startsWith("prunable "),
+          )
+        ) {
+          return [];
+        }
+        const worktree = header.slice("worktree ".length);
+        return path.isAbsolute(worktree) && !isNetworkPath(worktree)
+          ? [{ worktree: path.normalize(worktree), main: index === 0 }]
+          : [];
+      });
+    } else {
+      candidates = registrationSafety.safeCandidates;
+    }
     if (candidates.length === 0) return [];
     const commonDir = yield* readGitCommonDir(cwd);
     if (commonDir === null || isNetworkPath(commonDir)) return [];
@@ -7811,7 +7821,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ({ worktree, main }) =>
         Effect.gen(function* () {
           // Screen network paths, parent symlinks to network targets, symlinked worktree roots,
-          // and unsafe `.git` metadata before calling `realPath` or spawning Git.
+          // and missing or unsafe `.git` metadata before calling `realPath` or spawning Git.
           if (isNetworkPath(worktree)) return false;
           const expanded = yield* expandSymlinkHops(fileSystem, path, worktree);
           if (
@@ -7829,7 +7839,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             Effect.provideService(FileSystem.FileSystem, fileSystem),
             Effect.provideService(Path.Path, path),
           );
-          if (gitMeta.kind === "unsafe_network") return false;
+          if (gitMeta.kind !== "dir" && gitMeta.kind !== "gitfile") return false;
           const result = yield* executeGit(
             "GitVcsDriver.validateWorktreePath",
             physical,
@@ -7873,7 +7883,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           if (path.relative(path.join(commonDir, "worktrees"), path.dirname(adminDir)) !== "") {
             return false;
           }
-          const gitFile = yield* fileSystem.readFileString(path.join(adminDir, "gitdir"));
+          const adminGitdirPath = path.join(adminDir, "gitdir");
+          const adminGitdirStat = yield* fileSystem.lstat(adminGitdirPath);
+          if (adminGitdirStat.type !== "File") return false;
+          const gitFile = yield* fileSystem.readFileString(adminGitdirPath);
           const gitFileTarget = gitFile.replace(/\r?\n$/, "");
           if (isNetworkPath(gitFileTarget)) return false;
           const registered = path.resolve(adminDir, gitFileTarget);

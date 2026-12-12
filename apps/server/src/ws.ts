@@ -231,7 +231,8 @@ import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as LayoutCommandApprovalWrites from "./workspace/LayoutCommandApprovalWrites.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
-import { withWorktreeRemoveReservation } from "./workspace/workspaceLease.ts";
+import { expandSymlinkHops, withWorktreeRemoveReservation } from "./workspace/workspaceLease.ts";
+import { findNearestLocalGitMetadata } from "./vcs/worktreeRemoval.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import { readWorkflowScript } from "./orchestration-v2/workflowScriptQuery.ts";
@@ -3596,7 +3597,14 @@ export const layerWsRpc = (
           const targetPath = isNetworkPath(input.path)
             ? input.path
             : path.resolve(input.cwd, input.path);
-          if (isNetworkPath(input.cwd) || isNetworkPath(targetPath)) {
+          if (
+            isNetworkPath(input.cwd) ||
+            isNetworkPath(targetPath) ||
+            (yield* expandSymlinkHops(fileSystem, path, input.cwd)).hitNetworkPath ||
+            (yield* expandSymlinkHops(fileSystem, path, targetPath)).hitNetworkPath ||
+            (yield* findNearestLocalGitMetadata(input.cwd)).kind === "unsafe_network" ||
+            (yield* findNearestLocalGitMetadata(targetPath)).kind === "unsafe_network"
+          ) {
             return yield* new GitCommandError({
               operation: "TaskFolders.remove",
               command: "git worktree remove",

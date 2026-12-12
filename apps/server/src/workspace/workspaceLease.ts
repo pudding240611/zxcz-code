@@ -103,11 +103,23 @@ const canonicalizePath = (
 
 const MAX_SYMLINK_HOPS = 40;
 
-const splitPathFromRoot = (path: Path.Path, resolved: string) => {
-  const { root } = path.parse(resolved);
-  const rest = resolved.slice(root.length);
-  const segments = rest.split(/[/\\]+/).filter((segment) => segment.length > 0);
-  return { root, segments };
+const splitRawPath = (path: Path.Path, raw: string) => {
+  if (path.isAbsolute(raw)) {
+    const { root } = path.parse(raw);
+    const segments = raw
+      .slice(root.length)
+      .split(/[/\\]+/)
+      .filter((segment) => segment.length > 0);
+    return { root, segments };
+  }
+  const cwd = path.resolve(".");
+  const { root } = path.parse(cwd);
+  const cwdSegments = cwd
+    .slice(root.length)
+    .split(/[/\\]+/)
+    .filter((segment) => segment.length > 0);
+  const relSegments = raw.split(/[/\\]+/).filter((segment) => segment.length > 0);
+  return { root, segments: [...cwdSegments, ...relSegments] };
 };
 
 export interface SymlinkHopExpansion {
@@ -118,9 +130,8 @@ export interface SymlinkHopExpansion {
 }
 
 /**
- * Walks `target` left-to-right expanding one symbolic link hop at a time via
- * `lstat`/`readLink` without following network targets, collecting every
- * intermediate spelling so multi-hop symlink chains still overlap worktree roots.
+ * Expands symlinks left-to-right before collapsing `..` and without touching network
+ * targets, collecting every intermediate spelling for occupancy and lease checks.
  */
 export const expandSymlinkHops = Effect.fnUntraced(function* (
   fileSystem: FileSystem.FileSystem,
@@ -135,67 +146,105 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
       hitLoopOrLimit: false,
     };
   }
-  let current = path.resolve(target);
-  const spellings = new Set<string>([current]);
+  const initial = splitRawPath(path, target);
+  let currentRoot = initial.root;
+  let stack: Array<string> = [];
+  const queue: Array<string> = [...initial.segments];
+  const spellings = new Set<string>([path.resolve(target)]);
   let hops = 0;
-  while (hops < MAX_SYMLINK_HOPS) {
-    const { root, segments } = splitPathFromRoot(path, current);
-    let prefix = root;
-    let expanded = false;
-    for (let index = 0; index < segments.length; index++) {
-      prefix = path.join(prefix, segments[index]!);
-      const stat = yield* fileSystem.lstat(prefix).pipe(Effect.option);
-      if (Option.isNone(stat)) break;
-      if (stat.value.type !== "SymbolicLink") continue;
-      const linkTarget = yield* fileSystem.readLink(prefix).pipe(Effect.option);
-      if (Option.isNone(linkTarget)) break;
-      if (isNetworkPath(linkTarget.value)) {
-        return {
-          spellings: [...spellings],
-          resolved: current,
-          hitNetworkPath: true,
-          hitLoopOrLimit: false,
-        };
-      }
-      const resolvedPrefix = path.resolve(path.dirname(prefix), linkTarget.value);
-      if (isNetworkPath(resolvedPrefix)) {
-        return {
-          spellings: [...spellings],
-          resolved: current,
-          hitNetworkPath: true,
-          hitLoopOrLimit: false,
-        };
-      }
-      const rest = segments.slice(index + 1);
-      const next = rest.length === 0 ? resolvedPrefix : path.join(resolvedPrefix, ...rest);
-      if (spellings.has(next)) {
-        return {
-          spellings: [...spellings],
-          resolved: current,
-          hitNetworkPath: false,
-          hitLoopOrLimit: true,
-        };
-      }
-      spellings.add(next);
-      current = next;
-      hops += 1;
-      expanded = true;
-      break;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      stack.pop();
+      continue;
     }
-    if (!expanded) {
+    const candidate = path.join(currentRoot, ...stack, seg);
+    const stat = yield* fileSystem.lstat(candidate).pipe(Effect.option);
+    if (Option.isNone(stat)) {
+      const remaining = [seg, ...queue];
+      for (const part of remaining) {
+        if (part === "" || part === ".") continue;
+        if (part === "..") stack.pop();
+        else stack.push(part);
+      }
+      const finalPath = path.join(currentRoot, ...stack);
+      spellings.add(finalPath);
       return {
         spellings: [...spellings],
-        resolved: current,
+        resolved: finalPath,
+        hitNetworkPath: isNetworkPath(finalPath),
+        hitLoopOrLimit: false,
+      };
+    }
+    if (stat.value.type !== "SymbolicLink") {
+      stack.push(seg);
+      continue;
+    }
+    // Record the spelling reaching this symlink before substituting its target so
+    // an outbound link inside a worktree still yields a spelling inside that worktree.
+    const previewTail = queue.filter((part) => part !== "" && part !== ".");
+    if (!previewTail.includes("..")) {
+      spellings.add(path.join(currentRoot, ...stack, seg, ...previewTail));
+    }
+    hops += 1;
+    if (hops > MAX_SYMLINK_HOPS) {
+      const stoppedAt = path.join(currentRoot, ...stack, seg);
+      spellings.add(stoppedAt);
+      return {
+        spellings: [...spellings],
+        resolved: stoppedAt,
+        hitNetworkPath: false,
+        hitLoopOrLimit: true,
+      };
+    }
+    const linkTarget = yield* fileSystem.readLink(candidate).pipe(Effect.option);
+    if (Option.isNone(linkTarget)) {
+      const stoppedAt = path.join(currentRoot, ...stack, seg);
+      spellings.add(stoppedAt);
+      return {
+        spellings: [...spellings],
+        resolved: stoppedAt,
         hitNetworkPath: false,
         hitLoopOrLimit: false,
       };
     }
+    if (isNetworkPath(linkTarget.value)) {
+      const stoppedAt = path.join(currentRoot, ...stack, seg);
+      return {
+        spellings: [...spellings],
+        resolved: stoppedAt,
+        hitNetworkPath: true,
+        hitLoopOrLimit: false,
+      };
+    }
+    if (path.isAbsolute(linkTarget.value)) {
+      const parsedTarget = splitRawPath(path, linkTarget.value);
+      if (isNetworkPath(parsedTarget.root)) {
+        const stoppedAt = path.join(currentRoot, ...stack, seg);
+        return {
+          spellings: [...spellings],
+          resolved: stoppedAt,
+          hitNetworkPath: true,
+          hitLoopOrLimit: false,
+        };
+      }
+      currentRoot = parsedTarget.root;
+      stack = [];
+      queue.unshift(...parsedTarget.segments);
+    } else {
+      const relSegments = linkTarget.value.split(/[/\\]+/).filter((segment) => segment.length > 0);
+      queue.unshift(...relSegments);
+    }
   }
+  const resolved = path.join(currentRoot, ...stack);
+  spellings.add(resolved);
   return {
     spellings: [...spellings],
-    resolved: current,
-    hitNetworkPath: false,
-    hitLoopOrLimit: true,
+    resolved,
+    hitNetworkPath: isNetworkPath(resolved),
+    hitLoopOrLimit: false,
   };
 });
 

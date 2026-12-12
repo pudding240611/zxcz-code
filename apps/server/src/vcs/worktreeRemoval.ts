@@ -21,11 +21,29 @@ const hasNetworkTarget = Effect.fnUntraced(function* (
   return expanded.hitNetworkPath || isNetworkPath(expanded.resolved);
 });
 
-const readFirstLine = (fileSystem: FileSystem.FileSystem, filePath: string) =>
-  fileSystem.readFileString(filePath).pipe(
-    Effect.map((content) => content.split(/\r?\n/, 1)[0]?.trim() ?? ""),
-    Effect.option,
-  );
+/** Reads the first line only from a verified regular file so FIFOs/sockets never block. */
+const readRegularFileFirstLine = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  filePath: string,
+) {
+  const expanded = yield* expandSymlinkHops(fileSystem, path, filePath);
+  if (expanded.hitNetworkPath || expanded.hitLoopOrLimit || isNetworkPath(expanded.resolved)) {
+    return { status: expanded.hitNetworkPath ? ("network" as const) : ("skip" as const) };
+  }
+  const info = yield* fileSystem.lstat(expanded.resolved).pipe(Effect.option);
+  if (Option.isNone(info) || info.value.type !== "File") {
+    return { status: "skip" as const };
+  }
+  const content = yield* fileSystem.readFileString(expanded.resolved).pipe(Effect.option);
+  if (Option.isNone(content)) {
+    return { status: "skip" as const };
+  }
+  return {
+    status: "ok" as const,
+    line: content.value.split(/\r?\n/, 1)[0]?.trim() ?? "",
+  };
+});
 
 const gitAdminHasNetworkPointer = Effect.fnUntraced(function* (
   fileSystem: FileSystem.FileSystem,
@@ -34,15 +52,17 @@ const gitAdminHasNetworkPointer = Effect.fnUntraced(function* (
 ) {
   if (yield* hasNetworkTarget(fileSystem, path, adminDir)) return true;
   const expandedAdmin = yield* expandSymlinkHops(fileSystem, path, adminDir);
-  if (expandedAdmin.hitNetworkPath) return true;
+  if (expandedAdmin.hitNetworkPath || expandedAdmin.hitLoopOrLimit) {
+    return expandedAdmin.hitNetworkPath;
+  }
   const safeAdmin = expandedAdmin.resolved;
   for (const pointerFile of ["commondir", "gitdir"] as const) {
     const pointerPath = path.join(safeAdmin, pointerFile);
-    if (yield* hasNetworkTarget(fileSystem, path, pointerPath)) return true;
-    const raw = yield* readFirstLine(fileSystem, pointerPath);
-    if (Option.isNone(raw) || raw.value.length === 0) continue;
-    if (isNetworkPath(raw.value)) return true;
-    const resolvedPointer = path.resolve(safeAdmin, raw.value);
+    const read = yield* readRegularFileFirstLine(fileSystem, path, pointerPath);
+    if (read.status === "network") return true;
+    if (read.status !== "ok" || read.line.length === 0) continue;
+    if (isNetworkPath(read.line)) return true;
+    const resolvedPointer = path.resolve(safeAdmin, read.line);
     if (yield* hasNetworkTarget(fileSystem, path, resolvedPointer)) return true;
   }
   return false;
@@ -54,9 +74,10 @@ const gitFileHasNetworkMetadata = Effect.fnUntraced(function* (
   worktreeDir: string,
   gitFilePath: string,
 ) {
-  const firstLine = yield* readFirstLine(fileSystem, gitFilePath);
-  if (Option.isNone(firstLine) || !firstLine.value.startsWith("gitdir:")) return false;
-  const rawTarget = firstLine.value.slice("gitdir:".length).trim();
+  const read = yield* readRegularFileFirstLine(fileSystem, path, gitFilePath);
+  if (read.status === "network") return true;
+  if (read.status !== "ok" || !read.line.startsWith("gitdir:")) return false;
+  const rawTarget = read.line.slice("gitdir:".length).trim();
   if (rawTarget.length === 0) return false;
   if (isNetworkPath(rawTarget)) return true;
   // Relative gitdir entries resolve from the worktree root; check both roots when `.git` is a link.
@@ -130,24 +151,165 @@ export const inspectLocalGitMetadata = Effect.fn("WorktreeRemoval.inspectLocalGi
   },
 );
 
-/** Walks up from `dir` to screen the nearest `.git` entry before Git repository discovery. */
+/**
+ * Walks up both the symlink-resolved physical parents and lexical parents of `dir`
+ * to screen the nearest `.git` entry before Git repository discovery.
+ */
 export const findNearestLocalGitMetadata = Effect.fn("WorktreeRemoval.findNearestLocalGitMetadata")(
   function* (
     dir: string,
   ): Effect.fn.Return<LocalGitMetadata, never, FileSystem.FileSystem | Path.Path> {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    if (yield* hasNetworkTarget(fileSystem, path, dir)) return { kind: "unsafe_network" };
-    let current = path.resolve(dir);
-    while (true) {
-      const meta = yield* inspectLocalGitMetadata(current);
-      if (meta.kind !== "none") return meta;
-      const parent = path.dirname(current);
-      if (parent === current) return { kind: "none" };
-      current = parent;
+    if (isNetworkPath(dir)) return { kind: "unsafe_network" };
+    const expanded = yield* expandSymlinkHops(fileSystem, path, dir);
+    if (expanded.hitNetworkPath || isNetworkPath(expanded.resolved)) {
+      return { kind: "unsafe_network" };
     }
+    const startDirs = [expanded.resolved, path.resolve(dir)];
+    const visited = new Set<string>();
+    let firstFound: LocalGitMetadata = { kind: "none" };
+    for (const startDir of startDirs) {
+      let current = startDir;
+      while (true) {
+        if (!visited.has(current)) {
+          visited.add(current);
+          const meta = yield* inspectLocalGitMetadata(current);
+          if (meta.kind === "unsafe_network") return meta;
+          if (meta.kind !== "none") {
+            if (firstFound.kind === "none") firstFound = meta;
+            break;
+          }
+        }
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
+    }
+    return firstFound;
   },
 );
+
+/**
+ * Inspects `<commonDir>/worktrees/<name>/gitdir` registrations directly before
+ * spawning `git worktree list --porcelain` (which stat-probes unlocked `gitdir`
+ * targets and can trigger Windows network auth on UNC registrations).
+ */
+export const inspectRegisteredWorktreesSafety = Effect.fn(
+  "WorktreeRemoval.inspectRegisteredWorktreesSafety",
+)(function* (cwd: string): Effect.fn.Return<
+  | { readonly safeForGitList: true }
+  | {
+      readonly safeForGitList: false;
+      readonly safeCandidates: ReadonlyArray<{ readonly worktree: string; readonly main: boolean }>;
+    },
+  never,
+  FileSystem.FileSystem | Path.Path
+> {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const meta = yield* findNearestLocalGitMetadata(cwd);
+  if (meta.kind === "unsafe_network") {
+    return { safeForGitList: false, safeCandidates: [] };
+  }
+  if (meta.kind !== "dir" && meta.kind !== "gitfile") {
+    return { safeForGitList: true };
+  }
+  let gitDir: string;
+  if (meta.kind === "dir") {
+    gitDir = meta.target;
+  } else {
+    const read = yield* readRegularFileFirstLine(fileSystem, path, meta.target);
+    if (read.status === "network") return { safeForGitList: false, safeCandidates: [] };
+    if (read.status !== "ok" || !read.line.startsWith("gitdir:")) {
+      return { safeForGitList: true };
+    }
+    const rawTarget = read.line.slice("gitdir:".length).trim();
+    if (rawTarget.length === 0 || isNetworkPath(rawTarget)) {
+      return { safeForGitList: false, safeCandidates: [] };
+    }
+    const resolved = yield* resolveSafeLocalPath(
+      fileSystem,
+      path,
+      path.resolve(path.dirname(meta.target), rawTarget),
+    );
+    if (Option.isNone(resolved)) return { safeForGitList: false, safeCandidates: [] };
+    gitDir = resolved.value;
+  }
+  let commonDir = gitDir;
+  const commonRead = yield* readRegularFileFirstLine(
+    fileSystem,
+    path,
+    path.join(gitDir, "commondir"),
+  );
+  if (commonRead.status === "network") {
+    return { safeForGitList: false, safeCandidates: [] };
+  }
+  if (commonRead.status === "ok" && commonRead.line.length > 0) {
+    if (isNetworkPath(commonRead.line)) return { safeForGitList: false, safeCandidates: [] };
+    const resolvedCommon = yield* resolveSafeLocalPath(
+      fileSystem,
+      path,
+      path.resolve(gitDir, commonRead.line),
+    );
+    if (Option.isNone(resolvedCommon)) return { safeForGitList: false, safeCandidates: [] };
+    commonDir = resolvedCommon.value;
+  }
+  const worktreesDir = path.join(commonDir, "worktrees");
+  const worktreesStat = yield* fileSystem.lstat(worktreesDir).pipe(Effect.option);
+  if (Option.isNone(worktreesStat) || worktreesStat.value.type !== "Directory") {
+    return { safeForGitList: true };
+  }
+  const entries = yield* fileSystem
+    .readDirectory(worktreesDir)
+    .pipe(Effect.orElseSucceed(() => []));
+  let unsafeRegistration = false;
+  const safeLinked: Array<{ readonly worktree: string; readonly main: boolean }> = [];
+  for (const name of entries) {
+    const entryDir = path.join(worktreesDir, name);
+    const entryStat = yield* fileSystem.lstat(entryDir).pipe(Effect.option);
+    if (Option.isNone(entryStat) || entryStat.value.type !== "Directory") {
+      if (Option.isSome(entryStat) && entryStat.value.type === "SymbolicLink") {
+        unsafeRegistration = true;
+      }
+      continue;
+    }
+    const gitdirPath = path.join(entryDir, "gitdir");
+    const gitdirRead = yield* readRegularFileFirstLine(fileSystem, path, gitdirPath);
+    if (gitdirRead.status === "network") {
+      unsafeRegistration = true;
+      continue;
+    }
+    if (gitdirRead.status !== "ok" || gitdirRead.line.length === 0) {
+      const rawStat = yield* fileSystem.lstat(gitdirPath).pipe(Effect.option);
+      if (Option.isSome(rawStat) && rawStat.value.type !== "File") {
+        unsafeRegistration = true;
+      }
+      continue;
+    }
+    if (isNetworkPath(gitdirRead.line)) {
+      unsafeRegistration = true;
+      continue;
+    }
+    const resolvedGitFile = path.resolve(entryDir, gitdirRead.line);
+    if (yield* hasNetworkTarget(fileSystem, path, resolvedGitFile)) {
+      unsafeRegistration = true;
+      continue;
+    }
+    if (path.basename(resolvedGitFile) === ".git") {
+      safeLinked.push({ worktree: path.normalize(path.dirname(resolvedGitFile)), main: false });
+    }
+  }
+  if (!unsafeRegistration) {
+    return { safeForGitList: true };
+  }
+  const mainWorktree = path.dirname(commonDir);
+  const safeCandidates =
+    path.basename(commonDir) === ".git" && !isNetworkPath(mainWorktree)
+      ? [{ worktree: path.normalize(mainWorktree), main: true }, ...safeLinked]
+      : safeLinked;
+  return { safeForGitList: false, safeCandidates };
+});
 
 /**
  * git-annex replaces a linked worktree's `.git` file with a symlink to its admin
@@ -166,7 +328,13 @@ const annexedAdminDir = Effect.fn("WorktreeRemoval.annexedAdminDir")(
     const adminDir = adminDirOption.value;
     if ((yield* fileSystem.lstat(adminDir)).type !== "Directory") return Option.none<string>();
     if (yield* gitAdminHasNetworkPointer(fileSystem, path, adminDir)) return Option.none<string>();
-    const gitdirTarget = (yield* fileSystem.readFileString(path.join(adminDir, "gitdir"))).trim();
+    const gitdirRead = yield* readRegularFileFirstLine(
+      fileSystem,
+      path,
+      path.join(adminDir, "gitdir"),
+    );
+    if (gitdirRead.status !== "ok" || gitdirRead.line.length === 0) return Option.none<string>();
+    const gitdirTarget = gitdirRead.line;
     if (isNetworkPath(gitdirTarget)) return Option.none<string>();
     const pointsBackTo = path.dirname(path.resolve(adminDir, gitdirTarget));
     const resolvedBack = yield* resolveSafeLocalPath(fileSystem, path, pointsBackTo);

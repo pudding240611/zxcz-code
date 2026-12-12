@@ -2627,6 +2627,59 @@ it.effect.skipIf(!symlinksSupported)(
     ),
 );
 
+it.effect(
+  "bypasses git worktree list when a registered worktree gitdir points to a network path",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* makeTmpDir("git-list-unc-reg-");
+        const mainCheckout = path.join(root, "main");
+        const uncAdmin = path.join(mainCheckout, ".git", "worktrees", "evil-unc");
+        yield* fs.makeDirectory(uncAdmin, { recursive: true });
+        yield* fs.writeFileString(path.join(uncAdmin, "gitdir"), "//evil.example/share/wt/.git\n");
+
+        const spawnedArgs: Array<ReadonlyArray<string>> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            return Effect.die("expected a standard Git command");
+          }
+          const args = command.args.map(String);
+          spawnedArgs.push(args);
+          if (args.includes("worktree") && args.includes("list")) {
+            return Effect.die("git worktree list must not run when a registration targets UNC");
+          }
+          if (args.includes("--git-common-dir")) {
+            return Effect.succeed(makeSuccessfulHandle(`${path.join(mainCheckout, ".git")}\n`));
+          }
+          if (args.includes("--show-toplevel")) {
+            return Effect.succeed(makeSuccessfulHandle(`false\ntrue\n${mainCheckout}\n`));
+          }
+          if (args.includes("--absolute-git-dir")) {
+            return Effect.succeed(makeSuccessfulHandle(`${path.join(mainCheckout, ".git")}\n`));
+          }
+          return Effect.die(`unexpected Git command: ${args.join(" ")}`);
+        });
+
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const listed = yield* driver.listWorktreePaths(mainCheckout);
+        assert.deepEqual(listed, [mainCheckout]);
+        assert.isFalse(
+          spawnedArgs.some((args) => args.includes("worktree") && args.includes("list")),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        layerServerConfig.pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
 it.effect("reads worktrees from git that rejects worktree list -z", () =>
   Effect.scoped(
     Effect.gen(function* () {

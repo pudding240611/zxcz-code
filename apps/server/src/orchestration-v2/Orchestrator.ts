@@ -17221,13 +17221,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
 
-    if (requireMissingForkSource && command.type === "thread.fork") {
-      return yield* new OrchestratorProjectionError({
-        threadId: command.sourceThreadId,
-        cause: new ProjectionStoreThreadNotFoundError({ threadId: command.sourceThreadId }),
-      });
-    }
-
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
     if (limit !== undefined) {
@@ -17258,7 +17251,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
-    const plan = yield* dispatchOnce(command, sideChatIds).pipe(
+    const plan = yield* (
+      requireMissingForkSource && command.type === "thread.fork"
+        ? Effect.fail(
+            new OrchestratorProjectionError({
+              threadId: command.sourceThreadId,
+              cause: new ProjectionStoreThreadNotFoundError({
+                threadId: command.sourceThreadId,
+              }),
+            }),
+          )
+        : dispatchOnce(command, sideChatIds)
+    ).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>

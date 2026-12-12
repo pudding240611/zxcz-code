@@ -483,6 +483,34 @@ it.layer(layerWithCeiling)("runtime mode ceiling", (it) => {
         { concurrency: 2 },
       );
       assert.isTrue(exits.every((exit) => Exit.isFailure(exit)));
+
+      // Rejection receipt is persisted: creating threadA later and replaying the same commandId
+      // replays the rejection instead of succeeding.
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:absent-a-after-reject"),
+        threadId: threadA,
+        projectId: ProjectId.make("project:dispatch-mode-limit"),
+        title: "Created after rejected fork",
+        modelSelection: { instanceId, model: "gpt-5" },
+        ...supervised,
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const replayed = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("fork:absent-a-to-b"),
+          sourceThreadId: threadA,
+          targetThreadId: threadB,
+          sourcePoint: { type: "latest_stable" },
+          createdBy: "user",
+          creationSource: "web",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(replayed));
     }),
   );
 });

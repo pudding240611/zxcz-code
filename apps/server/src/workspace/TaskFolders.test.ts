@@ -1655,3 +1655,29 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "detects occupancy when a symlink target uses .. after an earlier symlink into a worktree",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dotdot-symlink-lease-" });
+        const worktree = path.join(root, "wt");
+        const child = path.join(worktree, "child");
+        const sub = path.join(worktree, "sub");
+        yield* fs.makeDirectory(child, { recursive: true });
+        yield* fs.makeDirectory(sub, { recursive: true });
+        // POSIX resolves `link` before `..`, so `alias -> link/../sub` reaches `wt/sub`.
+        yield* fs.symlink(child, path.join(root, "link"));
+        yield* fs.symlink("link/../sub", path.join(root, "alias"));
+
+        const occupied = yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: path.join(root, "alias") }],
+          worktree,
+        );
+        assert.deepEqual(occupied, [threadId]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
