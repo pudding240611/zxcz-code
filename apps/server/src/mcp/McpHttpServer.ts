@@ -74,6 +74,7 @@ import {
 } from "@t3tools/shared/t3McpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
+  LEGACY_MCP_TOOL_EXPOSURE_HEADER,
   MCP_TOOL_EXPOSURE_HEADER,
   parseMcpToolExposureMode,
 } from "@t3tools/provider-core/server/mcpSession";
@@ -491,7 +492,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
-    const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
+    const toolExposure = parseMcpToolExposureMode(
+      request.headers[MCP_TOOL_EXPOSURE_HEADER] ?? request.headers[LEGACY_MCP_TOOL_EXPOSURE_HEADER],
+    );
     // Clients with a fixed catalog need this tool when a later turn asks for output.
     const runOutputRequested =
       toolExposure === undefined || thread === undefined || Option.isNone(threads)
@@ -1960,7 +1963,9 @@ const layerDeferredListing = McpServer.visibility(
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
-      const mode = parseMcpToolExposureMode(headers[MCP_TOOL_EXPOSURE_HEADER]);
+      const mode = parseMcpToolExposureMode(
+        headers[MCP_TOOL_EXPOSURE_HEADER] ?? headers[LEGACY_MCP_TOOL_EXPOSURE_HEADER],
+      );
       if (mode === undefined || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH && target !== McpToolExposure.TOOL_CALL;
       }

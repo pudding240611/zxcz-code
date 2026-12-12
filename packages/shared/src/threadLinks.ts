@@ -4,9 +4,12 @@ import * as Schema from "effect/Schema";
 
 import { DEFAULT_HOSTED_APP_URL } from "./connectAuth.ts";
 
-export const THREAD_LINK_PROTOCOL = "t3-thread";
+export const THREAD_LINK_PROTOCOL = "workspace-thread";
+export const LEGACY_THREAD_LINK_PROTOCOL = "t3-thread";
 const V1_PREFIX = `${THREAD_LINK_PROTOCOL}://v1/`;
 const V2_PREFIX = `${THREAD_LINK_PROTOCOL}://v2/`;
+const LEGACY_V1_PREFIX = `${LEGACY_THREAD_LINK_PROTOCOL}://v1/`;
+const LEGACY_V2_PREFIX = `${LEGACY_THREAD_LINK_PROTOCOL}://v2/`;
 const NATIVE_PREFIX = "zxcz-code://threads/";
 const HOSTED_PREFIXES = [NATIVE_PREFIX, `${DEFAULT_HOSTED_APP_URL}/threads/`];
 // Existing transcripts can contain upstream links. Self-hosted clients recognize their own origin.
@@ -26,7 +29,7 @@ const HOSTED_ORIGINS = HOSTED_PREFIXES.map((prefix) =>
   prefix.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&"),
 ).join("|");
 const HOSTED_LINK = `(?:${HOSTED_ORIGINS})${HOSTED_SEGMENT}/${HOSTED_SEGMENT}`;
-const THREAD_HREF = String.raw`t3-thread:\/\/v[12]\/`;
+const THREAD_HREF = String.raw`(?:workspace|t3)-thread:\/\/v[12]\/`;
 // Unescaped brackets end a label, so consecutive unclosed brackets cannot restart a long scan.
 const LABEL = String.raw`(?:\\[^\n]|[^\\[\]\n])*`;
 const LIST_MARKERS = String.raw`(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*`;
@@ -205,12 +208,22 @@ function parseHostedThreadLink(path: string): ThreadLink | null {
 export function parseThreadLinkHref(href: string): ThreadLink | null {
   const hostedPrefix = HOSTED_PREFIXES.find((prefix) => href.startsWith(prefix));
   if (hostedPrefix) return parseHostedThreadLink(href.slice(hostedPrefix.length));
-  if (href.startsWith(V1_PREFIX)) {
-    const threadId = Option.getOrNull(decodeThreadId(href.slice(V1_PREFIX.length)));
+  const v1Prefix = href.startsWith(V1_PREFIX)
+    ? V1_PREFIX
+    : href.startsWith(LEGACY_V1_PREFIX)
+      ? LEGACY_V1_PREFIX
+      : null;
+  if (v1Prefix !== null) {
+    const threadId = Option.getOrNull(decodeThreadId(href.slice(v1Prefix.length)));
     return threadId === null ? null : { environmentId: null, threadId };
   }
-  if (!href.startsWith(V2_PREFIX)) return null;
-  const path = href.slice(V2_PREFIX.length);
+  const v2Prefix = href.startsWith(V2_PREFIX)
+    ? V2_PREFIX
+    : href.startsWith(LEGACY_V2_PREFIX)
+      ? LEGACY_V2_PREFIX
+      : null;
+  if (v2Prefix === null) return null;
+  const path = href.slice(v2Prefix.length);
   const slash = path.indexOf("/");
   if (slash < 0) return null;
   const environmentId = Option.getOrNull(decodeEnvironmentId(path.slice(0, slash)));
@@ -291,6 +304,7 @@ export function formatHostedThreadLink(
 export function hasThreadLinks(markdown: string): boolean {
   return (
     markdown.includes(`${THREAD_LINK_PROTOCOL}://v`) ||
+    markdown.includes(`${LEGACY_THREAD_LINK_PROTOCOL}://v`) ||
     HOSTED_PREFIXES.some((prefix) => markdown.includes(prefix))
   );
 }

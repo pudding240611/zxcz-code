@@ -69,6 +69,10 @@ describe("thread link destinations", () => {
 
 describe("thread links", () => {
   it("takes the ids verbatim, percent escapes included", () => {
+    expect(parseThreadLinkHref("workspace-thread://v1/mcp:1234")).toEqual(v1("mcp:1234"));
+    expect(parseThreadLinkHref("workspace-thread://v2/env-1/thread:a/b%3A1")).toEqual(
+      ref("env-1", "thread:a/b%3A1"),
+    );
     expect(parseThreadLinkHref("t3-thread://v1/mcp:1234")).toEqual(v1("mcp:1234"));
     expect(parseThreadLinkHref("t3-thread://v1/thread:delegated-task:mcp%3A1")).toEqual(
       v1("thread:delegated-task:mcp%3A1"),
@@ -95,10 +99,12 @@ describe("thread links", () => {
         local,
         title,
       ),
-    ).toBe("[Decoded](t3-thread://v1/thread:project:1) [Literal](t3-thread://v1/provider%3A1)");
+    ).toBe(
+      "[Decoded](workspace-thread://v1/thread:project:1) [Literal](workspace-thread://v1/provider%3A1)",
+    );
     const untitled = titlesIn({ local: { "a%3A1": "", "a:1": "Other" } });
     expect(relabelThreadLinks("[Kept](t3-thread://v1/a%3A1)", local, untitled)).toBe(
-      "[Kept](t3-thread://v1/a%3A1)",
+      "[Kept](workspace-thread://v1/a%3A1)",
     );
   });
 
@@ -110,7 +116,7 @@ describe("thread links", () => {
         local,
         title,
       ),
-    ).toBe("[There](t3-thread://v2/there/t1) and [Here](t3-thread://v2/local/t1)");
+    ).toBe("[There](workspace-thread://v2/there/t1) and [Here](workspace-thread://v2/local/t1)");
   });
 
   it("reads an angle-bracketed destination as the labeled link, not an autolink", () => {
@@ -121,7 +127,7 @@ describe("thread links", () => {
         local,
         title,
       ),
-    ).toBe("[There](t3-thread://v2/there/t1) and [Here](t3-thread://v2/local/t1)");
+    ).toBe("[There](workspace-thread://v2/there/t1) and [Here](workspace-thread://v2/local/t1)");
     expect(
       relabelThreadLinks("[Kept label](<t3-thread://v2/local/t1>)", local, () => undefined),
     ).toBe("Kept label");
@@ -129,10 +135,10 @@ describe("thread links", () => {
     for (const threadId of ["mcp:launch:qa(1)", "mcp:launch:qa)"]) {
       const thread = ref("there", threadId);
       const link = formatThreadLink(thread, "Original");
-      expect(link).toBe(`[Original](<t3-thread://v2/there/${threadId}>)`);
+      expect(link).toBe(`[Original](<workspace-thread://v2/there/${threadId}>)`);
       expect(threadLinkRefs(link, local)).toEqual([thread]);
       expect(relabelThreadLinks(link, local, () => "Renamed")).toBe(
-        `[Renamed](<t3-thread://v2/there/${threadId}>)`,
+        `[Renamed](<workspace-thread://v2/there/${threadId}>)`,
       );
       expect(relabelThreadLinks(link, local, () => undefined)).toBe("Original");
     }
@@ -194,11 +200,11 @@ describe("thread links", () => {
     ].join("\n");
     expect(relabelThreadLinks(markdown, local, () => "New")).toBe(
       [
-        "Live [New](t3-thread://v1/t1), literal `[old](t3-thread://v1/t1)`.",
+        "Live [New](workspace-thread://v1/t1), literal `[old](t3-thread://v1/t1)`.",
         "```md",
         "<t3-thread://v2/local/t1>",
         "```",
-        "After [New](t3-thread://v2/local/t1)",
+        "After [New](workspace-thread://v2/local/t1)",
       ].join("\n"),
     );
     const nested = [
@@ -208,7 +214,7 @@ describe("thread links", () => {
       "> > <t3-thread://v2/local/t1>",
     ];
     expect(relabelThreadLinks(nested.join("\n"), local, () => "New")).toBe(
-      [...nested.slice(0, 3), "> > [New](t3-thread://v2/local/t1)"].join("\n"),
+      [...nested.slice(0, 3), "> > [New](workspace-thread://v2/local/t1)"].join("\n"),
     );
     const labels: Array<string | undefined> = [];
     const separated = "[Label\u2028> > example](t3-thread://v1/t1)";
@@ -267,7 +273,7 @@ describe("thread links", () => {
       const joined = markdown.join("\n");
       expect(threadLinkRefs(joined, local)).toEqual([ref("env-1", "t1")]);
       expect(relabelThreadLinks(joined, local, () => "New")).toBe(
-        joined.replace("<t3-thread://v2/env-1/t1>", "[New](t3-thread://v2/env-1/t1)"),
+        joined.replace("<t3-thread://v2/env-1/t1>", "[New](workspace-thread://v2/env-1/t1)"),
       );
     }
   });
@@ -311,7 +317,7 @@ describe("thread links", () => {
 
   it("writes a titleless autolink that opens that exact thread", () => {
     const link = formatThreadLink(ref("env-1", "thread:delegated-task:mcp%3A1"));
-    expect(link).toBe("<t3-thread://v2/env-1/thread:delegated-task:mcp%3A1>");
+    expect(link).toBe("<workspace-thread://v2/env-1/thread:delegated-task:mcp%3A1>");
     expect(parseThreadLinkHref(link.slice(1, -1))).toEqual(
       ref("env-1", "thread:delegated-task:mcp%3A1"),
     );
@@ -319,9 +325,9 @@ describe("thread links", () => {
 
   it("formats a label that would otherwise break the Markdown link", () => {
     expect(formatThreadLink(ref("e", "t1"), "Fix [ci] \\ build")).toBe(
-      "[Fix ci build](t3-thread://v2/e/t1)",
+      "[Fix ci build](workspace-thread://v2/e/t1)",
     );
-    expect(formatThreadLink(ref("e", "t1"), " ] ")).toBe("<t3-thread://v2/e/t1>");
+    expect(formatThreadLink(ref("e", "t1"), " ] ")).toBe("<workspace-thread://v2/e/t1>");
   });
 });
 
@@ -370,9 +376,9 @@ describe("hosted thread links", () => {
       ),
     ).toBe(
       [
-        "See [There](t3-thread://v2/there/t1).",
-        "[There](t3-thread://v2/there/t1)",
-        "[There](t3-thread://v2/there/t1)",
+        "See [There](workspace-thread://v2/there/t1).",
+        "[There](workspace-thread://v2/there/t1)",
+        "[There](workspace-thread://v2/there/t1)",
         "`https://app.t3.codes/threads/there/t1`",
         "https://app.t3.codes/threads/there/t1?prompt=go",
       ].join("\n"),
@@ -387,7 +393,7 @@ describe("hosted thread links", () => {
 
   it("leaves a hosted link that is part of another link as written", () => {
     const hosted = "https://app.t3.codes/threads/there/t1";
-    const relabeled = "[There](t3-thread://v2/there/t1)";
+    const relabeled = "[There](workspace-thread://v2/there/t1)";
     const title = titlesIn({ there: { t1: "There" } });
     for (const [markdown, expected] of [
       [`https://example.com/?next=${hosted}`],

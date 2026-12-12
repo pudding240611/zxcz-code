@@ -774,6 +774,12 @@ function permissionRuleEquals(
  * has this permission, and an `ask` is neither forwarded to grandchildren nor an allow config adds.
  */
 const OPENCODE_CHILD_RULES_MARKER = {
+  permission: "workspace/child-rules",
+  pattern: "*",
+  action: "ask",
+} as const;
+
+const LEGACY_OPENCODE_CHILD_RULES_MARKER = {
   permission: "t3code/child-rules",
   pattern: "*",
   action: "ask",
@@ -819,8 +825,10 @@ export function openCodeChildPermissionRules(
   previousParentRules: PermissionRuleset = [],
 ): PermissionRuleset {
   const parentRules = openCodePermissionRules(runtimePolicy);
-  const marker = childRules.findLastIndex((rule) =>
-    permissionRuleEquals(rule, OPENCODE_CHILD_RULES_MARKER),
+  const marker = childRules.findLastIndex(
+    (rule) =>
+      permissionRuleEquals(rule, OPENCODE_CHILD_RULES_MARKER) ||
+      permissionRuleEquals(rule, LEGACY_OPENCODE_CHILD_RULES_MARKER),
   );
   const childSpecificRules: Array<PermissionRuleset[number]> = [];
   const pushUniqueDeny = (rule: PermissionRuleset[number]) => {

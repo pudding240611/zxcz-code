@@ -105,7 +105,7 @@ export async function loadMcpBridge(
       "async function",
     ),
   );
-  await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
+  await NodeVM.runInNewContext(`${source}\nworkspaceMcpExtension(pi)`, {
     process: {
       env: {
         WORKSPACE_MCP_URL:

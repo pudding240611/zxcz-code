@@ -10,7 +10,7 @@ export const T3_MCP_BEARER_ENV = "WORKSPACE_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "WORKSPACE_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "WORKSPACE_PI_MCP_EXTENSION_PATH";
 export const T3_PI_WORKSPACE_INSTRUCTIONS_PATH_ENV = "WORKSPACE_PI_WORKSPACE_INSTRUCTIONS_PATH";
-export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
+export const PI_T3_SERVICE_TIER_COMMAND = "workspace-service-tier";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
 export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
@@ -78,7 +78,7 @@ function runtimeMode(): RuntimeMode {
     : "full-access";
 }
 
-// T3 keys "Always allow this session" on this text, so a cut summary ends with the
+// Approval grants key "Always allow this session" on this text, so a cut summary ends with the
 // full input's hash: calls that differ only past the cut get separate grants.
 function toolInputSummary(input: unknown): string {
   let text: string;
@@ -476,9 +476,9 @@ function createMcpClient(endpoint: string, token: string, onSessionReset?: () =>
   };
 }
 
-export default async function t3McpExtension(pi: ExtensionAPI) {
+export default async function workspaceMcpExtension(pi: ExtensionAPI) {
   // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
-  // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
+  // replacement reruns this factory without project_trust, and notices outside a turn are dropped,
   // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.
   let projectTrustChecked = false;
   pi.on("before_agent_start", (_event, ctx) => {
@@ -486,7 +486,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     projectTrustChecked = true;
     if (ctx.isProjectTrusted() || process.argv.some((arg) => arg === "--no-approve" || arg === "-na")) return;
     ctx.ui.notify(
-      \`Pi did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To load them, run the configured Pi binary there with the same PI_CODING_AGENT_DIR (if set), trust the folder or its parent with /trust, then start a new thread in that same worktree. To trust every project, add --approve to Pi's launch arguments in zxcz Code settings; to keep them off without this notice, add --no-approve.\`,
+      \`Pi did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To load them, run the configured Pi binary there with the same PI_CODING_AGENT_DIR (if set), trust the folder or its parent with /trust, then start a new thread in that same worktree. To trust every project, add --approve to Pi's launch arguments in workspace settings; to keep them off without this notice, add --no-approve.\`,
       "warning",
     );
   });
@@ -523,7 +523,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     };
   });
 
-  // Pi has no service tier setting, so T3 sets one through this command before each turn.
+  // Pi has no service tier setting, so the host sets one through this command before each turn.
   // Only a tier the active model advertises is sent; Standard sends none.
   let serviceTier: string | undefined;
   pi.registerCommand(SERVICE_TIER_COMMAND, {
@@ -564,7 +564,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     if (changed) return replacement;
   });
 
-  // Pi deliberately leaves permission policy to extensions. T3's injected
+  // Pi deliberately leaves permission policy to extensions. The injected
   // bridge uses Pi's public blocking tool hook so the shared runtime modes
   // keep their normal meaning without replacing or shadowing Pi's runtime.
   // Only Pi's own search is known to be read-only. An extension that replaces
@@ -581,7 +581,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const extensionPath = env(EXTENSION_PATH_ENV);
     if (extensionPath === undefined || typeof pi.getAllTools !== "function") return false;
     // A user extension may own the same name. Only our registered HTTP bridge
-    // may inherit the canonical zxcz Code server's read-only annotation.
+    // may inherit the canonical workspace server's read-only annotation.
     return pi.getAllTools().some((tool) => tool.name === name &&
       typeof tool.sourceInfo?.path === "string" &&
       NodePath.resolve(tool.sourceInfo.path) === NodePath.resolve(extensionPath));
@@ -711,7 +711,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
 
     const registerTools = (tools: Iterable<McpTool>, hidden = false) => {
       // Preserve public names for saved loadouts and tool selectors. The alias,
-      // Pi's own MCP name for T3, reserves it against Pi's configured MCP servers.
+      // Pi's own MCP name for the workspace server, reserves it against Pi's configured MCP servers.
       // model-only keeps it out of codemode; it hides its own declaration.
       const prefixes =
         config.aliasPrefix !== undefined
@@ -744,7 +744,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
             label: name,
             // Pi records active declarations in the transcript even when hidden, and
             // estimates context from them. The model sees only the public schema;
-            // T3's server still validates the arguments.
+            // The workspace server still validates the arguments.
             description: isAlias
               ? "Same as " + config.publicPrefix + name + "."
               : (tool.description ?? name),
@@ -854,16 +854,16 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     };
   };
 
-  const t3Mount = createMount({
+  const workspaceMount = createMount({
     serverName: "workspace",
     endpoint,
     publicPrefix: "mcp__workspace__",
     directTools: new Set(["orchestrator_capabilities", "delegate_task", "task_status"]),
   });
-  const mounts = [t3Mount];
+  const mounts = [workspaceMount];
 
   // CLI extensions load before builtins, and Pi keeps the first registration
-  // of a tool name. Register now so the bridge owns the T3 namespace
+  // of a tool name. Register now so the bridge owns the workspace namespace
   // even when mcp.json configures it. Bound initial startup below Pi's 15s
   // get_state RPC timeout and defer retrying failed mounts until after startup.
   const initialFailures = new Map<McpMount, unknown>();
@@ -876,8 +876,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   );
 
   refreshCatalog = async () => {
-    const orchestration = await t3Mount.refresh().then((ok) => {
-      if (ok) initialFailures.delete(t3Mount);
+    const orchestration = await workspaceMount.refresh().then((ok) => {
+      if (ok) initialFailures.delete(workspaceMount);
       return ok;
     });
     return {
@@ -909,7 +909,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       for (const mount of mounts) mount.registerAll();
     }
     // Completion gateways can silently drop calls to undeclared tools named
-    // in history or guidance. Eagerly load T3 schemas, including after
+    // in history or guidance. Eagerly load workspace schemas, including after
     // tree restores, while retaining deferred exposure for Pi's allowlist rules.
     // Pi still applies --tools/--exclude-tools to this active loadout.
     const required = [
