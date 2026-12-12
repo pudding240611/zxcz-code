@@ -1694,3 +1694,25 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect("preserves literal backslashes in POSIX symlink names during occupancy detection", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      if (path.sep === "\\") return;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-posix-backslash-" });
+      const worktree = path.join(root, "wt");
+      const target = path.join(worktree, "inside");
+      yield* fs.makeDirectory(target, { recursive: true });
+      const backslashLink = path.join(root, "a\\b");
+      yield* fs.symlink(target, backslashLink);
+
+      const occupied = yield* TaskFolders.findWorktreeThreadIds(
+        [{ threadId, worktreePath: backslashLink }],
+        worktree,
+      );
+      assert.deepEqual(occupied, [threadId]);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);

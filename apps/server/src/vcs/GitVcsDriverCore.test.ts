@@ -2497,6 +2497,7 @@ it.effect("lists only current working tree roots of the requested repository", (
       }
       yield* fs.makeDirectory(adminDir, { recursive: true });
       yield* fs.writeFileString(path.join(adminDir, "gitdir"), `${path.join(checkout, ".git")}\n`);
+      yield* fs.writeFileString(path.join(checkout, ".git"), `gitdir: ${adminDir}\n`);
 
       const spawner = ChildProcessSpawner.make((command) => {
         if (!ChildProcess.isStandardCommand(command)) {
@@ -2678,6 +2679,142 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect.skipIf(!symlinksSupported)(
+  "lists linked worktrees when .git/worktrees is a valid local symlink",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(yield* makeTmpDir("git-list-symlink-worktrees-"));
+        const mainCheckout = path.join(root, "main");
+        const linkedCheckout = path.join(root, "linked");
+        const externalWorktrees = path.join(root, "external-worktrees");
+        const linkedAdmin = path.join(externalWorktrees, "linked");
+        yield* fs.makeDirectory(path.join(mainCheckout, ".git"), { recursive: true });
+        yield* fs.makeDirectory(linkedCheckout, { recursive: true });
+        yield* fs.makeDirectory(linkedAdmin, { recursive: true });
+        yield* fs.symlink(externalWorktrees, path.join(mainCheckout, ".git", "worktrees"));
+        yield* fs.writeFileString(
+          path.join(linkedAdmin, "gitdir"),
+          `${path.join(linkedCheckout, ".git")}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(linkedCheckout, ".git"),
+          `gitdir: ${path.join(mainCheckout, ".git", "worktrees", "linked")}\n`,
+        );
+
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            return Effect.die("expected a standard Git command");
+          }
+          const args = command.args.map(String);
+          if (args.includes("worktree") && args.includes("list")) {
+            return Effect.succeed(
+              makeSuccessfulHandle(
+                [
+                  `worktree ${mainCheckout}\0HEAD 1111111111111111111111111111111111111111`,
+                  `worktree ${linkedCheckout}\0HEAD 2222222222222222222222222222222222222222`,
+                ].join("\0\0") + "\0\0",
+              ),
+            );
+          }
+          const cwd = command.options.cwd ?? "";
+          if (args.includes("--git-common-dir")) {
+            return Effect.succeed(makeSuccessfulHandle(`${path.join(mainCheckout, ".git")}\n`));
+          }
+          if (args.includes("--show-toplevel")) {
+            return Effect.succeed(makeSuccessfulHandle(`false\ntrue\n${cwd}\n`));
+          }
+          if (args.includes("--absolute-git-dir")) {
+            return Effect.succeed(
+              makeSuccessfulHandle(
+                `${cwd === mainCheckout ? path.join(mainCheckout, ".git") : path.join(mainCheckout, ".git", "worktrees", "linked")}\n`,
+              ),
+            );
+          }
+          return Effect.die(`unexpected Git command: ${args.join(" ")}`);
+        });
+
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        assert.deepEqual(yield* driver.listWorktreePaths(mainCheckout), [
+          mainCheckout,
+          linkedCheckout,
+        ]);
+      }),
+    ).pipe(
+      Effect.provide(
+        layerServerConfig.pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.effect("bypasses git worktree list when a sibling registration commondir is a FIFO", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      if (yield* HostProcess.isWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* makeTmpDir("git-list-fifo-commondir-"));
+      const mainCheckout = path.join(root, "main");
+      const fifoAdmin = path.join(mainCheckout, ".git", "worktrees", "fifo-sibling");
+      const fifoCheckout = path.join(root, "fifo-wt");
+      yield* fs.makeDirectory(fifoAdmin, { recursive: true });
+      yield* fs.makeDirectory(fifoCheckout, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(fifoAdmin, "gitdir"),
+        `${path.join(fifoCheckout, ".git")}\n`,
+      );
+      const mkfifo = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const handle = yield* mkfifo.spawn(
+        ChildProcess.make("mkfifo", [path.join(fifoAdmin, "commondir")]),
+      );
+      assert.equal(Number(yield* handle.exitCode), 0);
+
+      const spawnedArgs: Array<ReadonlyArray<string>> = [];
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command)) {
+          return Effect.die("expected a standard Git command");
+        }
+        const args = command.args.map(String);
+        spawnedArgs.push(args);
+        if (args.includes("worktree") && args.includes("list")) {
+          return Effect.die("git worktree list must not run when commondir is a FIFO");
+        }
+        if (args.includes("--git-common-dir")) {
+          return Effect.succeed(makeSuccessfulHandle(`${path.join(mainCheckout, ".git")}\n`));
+        }
+        if (args.includes("--show-toplevel")) {
+          return Effect.succeed(makeSuccessfulHandle(`false\ntrue\n${mainCheckout}\n`));
+        }
+        if (args.includes("--absolute-git-dir")) {
+          return Effect.succeed(makeSuccessfulHandle(`${path.join(mainCheckout, ".git")}\n`));
+        }
+        return Effect.die(`unexpected Git command: ${args.join(" ")}`);
+      });
+
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      const listed = yield* driver.listWorktreePaths(mainCheckout);
+      assert.deepEqual(listed, [mainCheckout]);
+      assert.isFalse(
+        spawnedArgs.some((args) => args.includes("worktree") && args.includes("list")),
+      );
+    }),
+  ).pipe(
+    Effect.provide(
+      layerServerConfig.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
 );
 
 it.effect("reads worktrees from git that rejects worktree list -z", () =>

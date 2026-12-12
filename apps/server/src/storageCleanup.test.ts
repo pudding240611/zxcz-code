@@ -4597,3 +4597,67 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "keeps a worktree when a live thread traverses an outbound symlink with .. back out of the worktree",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const path = yield* Path.Path;
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+        });
+        const outsideDeep = path.join(fixture.config.baseDir, "outside", "a", "b", "c");
+        const outsidePeer = path.join(fixture.config.baseDir, "outside", "a", "peer");
+        yield* fixture.fs.makeDirectory(outsideDeep, { recursive: true });
+        yield* fixture.fs.makeDirectory(outsidePeer, { recursive: true });
+        yield* fixture.fs.symlink(outsideDeep, path.join(fixture.worktree, "out"));
+        const escapeLink = path.join(fixture.config.baseDir, "escape");
+        yield* fixture.fs.symlink(`${fixture.worktree}/out/../../peer`, escapeLink);
+
+        fixture.setDeletedThreads([
+          shell({ branch: "feature", worktreePath: fixture.worktree, deletedAt: at(0) }),
+        ]);
+        fixture.setThreads([
+          shell({
+            id: ThreadId.make("thread-live-escape-hop"),
+            branch: "feature",
+            worktreePath: escapeLink,
+          }),
+        ]);
+        const report = yield* fixture.service.runNow;
+        expect(report.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+        // Also verify blockedSinceCheck detects the same symlink hop when bound concurrently.
+        fixture.setThreads([]);
+        const bindEntered = yield* Deferred.make<void>();
+        const releaseBind = yield* Deferred.make<void>();
+        const bindFiber = yield* withWorktreeBindReservation(
+          fixture.fs,
+          path,
+          escapeLink,
+          Effect.gen(function* () {
+            yield* Deferred.succeed(bindEntered, undefined);
+            yield* Deferred.await(releaseBind);
+            fixture.setThreads([
+              shell({
+                id: ThreadId.make("thread-concurrent-escape-hop"),
+                branch: "feature",
+                worktreePath: escapeLink,
+              }),
+            ]);
+          }),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(bindEntered);
+        const cleanupFiber = yield* fixture.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.succeed(releaseBind, undefined);
+        yield* Fiber.join(bindFiber);
+        const concurrentReport = yield* Fiber.join(cleanupFiber);
+        expect(concurrentReport.counts.removed).toBe(0);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+);

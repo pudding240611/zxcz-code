@@ -47,7 +47,8 @@ const readRegularFileFirstLine = Effect.fnUntraced(function* (
   }
   return {
     status: "ok" as const,
-    line: content.value.split(/\r?\n/, 1)[0]?.trim() ?? "",
+    // Strip only line endings; trailing spaces or NBSP can belong to real filesystem paths.
+    line: content.value.split(/\r?\n/, 1)[0] ?? "",
   };
 });
 
@@ -83,7 +84,7 @@ const gitFileHasNetworkMetadata = Effect.fnUntraced(function* (
   const read = yield* readRegularFileFirstLine(fileSystem, path, gitFilePath);
   if (read.status === "network" || read.status === "non_regular") return true;
   if (read.status !== "ok" || !read.line.startsWith("gitdir:")) return false;
-  const rawTarget = read.line.slice("gitdir:".length).trim();
+  const rawTarget = read.line.slice("gitdir:".length).replace(/^[ \t]+/, "");
   if (rawTarget.length === 0) return false;
   if (isNetworkPath(rawTarget)) return true;
   // Relative gitdir entries resolve from the worktree root; check both roots when `.git` is a link.
@@ -211,7 +212,7 @@ const inspectGitEntryWorktreesSafety = Effect.fnUntraced(function* (
     if (read.status !== "ok" || !read.line.startsWith("gitdir:")) {
       return { safeForGitList: true as const };
     }
-    const rawTarget = read.line.slice("gitdir:".length).trim();
+    const rawTarget = read.line.slice("gitdir:".length).replace(/^[ \t]+/, "");
     if (rawTarget.length === 0 || isNetworkPath(rawTarget)) {
       return { safeForGitList: false as const, safeCandidates: [] as const };
     }
@@ -285,6 +286,37 @@ const inspectGitEntryWorktreesSafety = Effect.fnUntraced(function* (
     const gitdirPath = path.join(entryDir, "gitdir");
     const gitdirRead = yield* readRegularFileFirstLine(fileSystem, path, gitdirPath);
     if (gitdirRead.status === "network" || gitdirRead.status === "non_regular") {
+      unsafeRegistration = true;
+      continue;
+    }
+    const commondirPath = path.join(entryDir, "commondir");
+    const commondirRead = yield* readRegularFileFirstLine(fileSystem, path, commondirPath);
+    if (commondirRead.status === "network" || commondirRead.status === "non_regular") {
+      unsafeRegistration = true;
+      continue;
+    }
+    if (
+      commondirRead.status === "ok" &&
+      commondirRead.line.length > 0 &&
+      (isNetworkPath(commondirRead.line) ||
+        (yield* hasNetworkTarget(fileSystem, path, path.resolve(entryDir, commondirRead.line))))
+    ) {
+      unsafeRegistration = true;
+      continue;
+    }
+    let unsafeAuxFile = false;
+    for (const auxName of ["locked", "HEAD"] as const) {
+      const auxRead = yield* readRegularFileFirstLine(
+        fileSystem,
+        path,
+        path.join(entryDir, auxName),
+      );
+      if (auxRead.status === "network" || auxRead.status === "non_regular") {
+        unsafeAuxFile = true;
+        break;
+      }
+    }
+    if (unsafeAuxFile) {
       unsafeRegistration = true;
       continue;
     }
@@ -559,7 +591,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   );
   if (locked) {
     const reasonRead = yield* readRegularFileFirstLine(fileSystem, path, lockFile);
-    const reason = reasonRead.status === "ok" ? reasonRead.line : "";
+    const reason = reasonRead.status === "ok" ? reasonRead.line.trim() : "";
     return yield* refuse(
       reason === ""
         ? "cannot remove a locked working tree;\nuse 'remove -f -f' to override or unlock first"

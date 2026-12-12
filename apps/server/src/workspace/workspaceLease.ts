@@ -106,22 +106,20 @@ const canonicalizePath = (
 
 const MAX_SYMLINK_HOPS = 40;
 
+const splitPathSegments = (path: Path.Path, raw: string) =>
+  (path.sep === "\\" ? raw.split(/[/\\]+/) : raw.split("/")).filter(
+    (segment) => segment.length > 0,
+  );
+
 const splitRawPath = (path: Path.Path, raw: string) => {
   if (path.isAbsolute(raw)) {
     const { root } = path.parse(raw);
-    const segments = raw
-      .slice(root.length)
-      .split(/[/\\]+/)
-      .filter((segment) => segment.length > 0);
-    return { root, segments };
+    return { root, segments: splitPathSegments(path, raw.slice(root.length)) };
   }
   const cwd = path.resolve(".");
   const { root } = path.parse(cwd);
-  const cwdSegments = cwd
-    .slice(root.length)
-    .split(/[/\\]+/)
-    .filter((segment) => segment.length > 0);
-  const relSegments = raw.split(/[/\\]+/).filter((segment) => segment.length > 0);
+  const cwdSegments = splitPathSegments(path, cwd.slice(root.length));
+  const relSegments = splitPathSegments(path, raw);
   return { root, segments: [...cwdSegments, ...relSegments] };
 };
 
@@ -246,7 +244,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
       stack = [];
       queue.unshift(...parsedTarget.segments);
     } else {
-      const relSegments = linkTarget.value.split(/[/\\]+/).filter((segment) => segment.length > 0);
+      const relSegments = splitPathSegments(path, linkTarget.value);
       queue.unshift(...relSegments);
     }
   }

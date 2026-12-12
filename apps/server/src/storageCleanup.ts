@@ -66,6 +66,7 @@ import { isLinkedWorktree, removeLinkedWorktree } from "./vcs/worktreeRemoval.ts
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import {
   allPathSpellings,
+  allPathSpellingsWithLinks,
   canonicalizeExistingAncestor,
   withWorkspaceLease,
   withWorktreeRemoveReservation,
@@ -555,11 +556,8 @@ const make = Effect.gen(function* () {
     for (const project of projects) {
       if (isNetworkPath(project.workspaceRoot)) continue;
       const projectPath = path.resolve(project.workspaceRoot);
-      if (contains(projectPath)) return true;
-      const realPath = yield* fs
-        .realPath(projectPath)
-        .pipe(Effect.orElseSucceed(() => projectPath));
-      if (contains(realPath)) return true;
+      const { spellings, traversedLinks } = yield* allPathSpellingsWithLinks(fs, path, projectPath);
+      if ([...spellings, ...traversedLinks].some(contains)) return true;
     }
     return false;
   });
@@ -579,7 +577,12 @@ const make = Effect.gen(function* () {
     const referenced = new Set<string>();
     for (const row of rows) {
       if (isNetworkPath(row.worktreePath)) continue;
-      for (const spelling of yield* allPathSpellings(fs, path, row.worktreePath)) {
+      const { spellings, traversedLinks } = yield* allPathSpellingsWithLinks(
+        fs,
+        path,
+        row.worktreePath,
+      );
+      for (const spelling of [...spellings, ...traversedLinks]) {
         referenced.add(pathKey(spelling));
       }
     }
@@ -1371,7 +1374,8 @@ const make = Effect.gen(function* () {
       target: string,
     ) {
       if (isNetworkPath(target)) return false;
-      const targets = yield* allPathSpellings(fs, path, target);
+      const { spellings, traversedLinks } = yield* allPathSpellingsWithLinks(fs, path, target);
+      const targets = [...spellings, ...traversedLinks];
       return worktreePaths.some((worktree) =>
         targets.some((cwd) => pathKey(cwd) === pathKey(worktree) || inside(worktree, cwd)),
       );
@@ -1411,7 +1415,12 @@ const make = Effect.gen(function* () {
       }
     };
     for (let index = 0; index < liveThreads.length; index++) {
-      for (const spelling of yield* allPathSpellings(fs, path, liveThreads[index]!.worktreePath!)) {
+      const { spellings, traversedLinks } = yield* allPathSpellingsWithLinks(
+        fs,
+        path,
+        liveThreads[index]!.worktreePath!,
+      );
+      for (const spelling of [...spellings, ...traversedLinks]) {
         indexLiveAncestors(index, spelling);
       }
       indexLiveAncestors(index, liveKeys[index]!);
@@ -1583,7 +1592,9 @@ const make = Effect.gen(function* () {
             canonical(binding.worktreePath),
           );
           const bindingSpellings = yield* Effect.forEach(bindings, (binding) =>
-            allPathSpellings(fs, path, binding.worktreePath),
+            allPathSpellingsWithLinks(fs, path, binding.worktreePath).pipe(
+              Effect.map(({ spellings, traversedLinks }) => [...spellings, ...traversedLinks]),
+            ),
           );
           const latest = bindings.filter((_binding, index) => bindingKeys[index] === worktreeKey);
           const elsewhereInFolder = bindings.some((binding, index) => {

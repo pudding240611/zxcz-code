@@ -7885,7 +7885,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           const adminDir = adminDirOption.value;
           if (main) return path.relative(commonDir, adminDir) === "";
           // Git lists the main entry first. A linked entry must point back from its own admin dir.
-          if (path.relative(path.join(commonDir, "worktrees"), path.dirname(adminDir)) !== "") {
+          const worktreesDirOption = yield* resolveSafeLocalPath(
+            fileSystem,
+            path,
+            path.join(commonDir, "worktrees"),
+          );
+          if (
+            Option.isNone(worktreesDirOption) ||
+            path.relative(worktreesDirOption.value, path.dirname(adminDir)) !== ""
+          ) {
             return false;
           }
           const adminGitdirPath = path.join(adminDir, "gitdir");
