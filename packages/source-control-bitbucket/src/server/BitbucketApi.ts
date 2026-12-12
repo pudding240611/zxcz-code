@@ -1224,12 +1224,20 @@ export const make = Effect.gen(function* () {
           ...(input.context ? { context: input.context } : {}),
         });
         const remoteBranch = pullRequest.source.branch.name;
-        const localBranch = checkoutBranchName({
+        const localBranchNames = yield* git.listLocalBranchNames(input.cwd);
+        const preferredBranch = checkoutBranchName({
           pullRequestId: pullRequest.id,
           headBranch: remoteBranch,
           isCrossRepository,
         });
-        const localBranchNames = yield* git.listLocalBranchNames(input.cwd);
+        const legacyBranch = isCrossRepository
+          ? `t3code/pr-${pullRequest.id}/${sanitizeBranchFragment(remoteBranch)}`
+          : null;
+        const localBranch = localBranchNames.includes(preferredBranch)
+          ? preferredBranch
+          : legacyBranch !== null && localBranchNames.includes(legacyBranch)
+            ? legacyBranch
+            : preferredBranch;
         const localBranchExists = localBranchNames.includes(localBranch);
 
         if (input.force === true || !localBranchExists) {

@@ -5769,6 +5769,7 @@ interface ClaudeLiveQueryContext {
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
+  readonly hasBuiltinMcp: boolean;
   selection: CompiledClaudeModelSelection;
   readonly program: string | undefined;
   readonly startedWithApiModelId: string;
@@ -9552,7 +9553,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const { liveQuery, toolCall } = input;
             if (
               !toolCall.toolName.startsWith("mcp__") ||
-              toolCall.toolName.startsWith("mcp__workspace__") ||
+              (liveQuery.hasBuiltinMcp && toolCall.toolName.startsWith("mcp__workspace__")) ||
               toolCall.toolName.startsWith("mcp__t3-code__") ||
               !claudeSupportsMcpApps(liveQuery.capabilities)
             ) {
@@ -13700,8 +13701,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
           // T3's own tools leave what they ask with the thread's MCP session while they wait.
           // A request is T3's when it is one of those, whatever a server calls itself.
+          const hasBuiltinMcp = (yield* Ref.get(queryContext))?.hasBuiltinMcp === true;
           const ownRequest =
-            request.serverName === CLAUDE_T3_MCP_SERVER || request.serverName === "t3-code"
+            (hasBuiltinMcp && request.serverName === CLAUDE_T3_MCP_SERVER) ||
+            request.serverName === "t3-code"
               ? yield* mcpSessions.findApprovalRequest(context.input.threadId, request.message)
               : undefined;
           const grantKey = `${request.serverName}\u0000${request.message}`;
@@ -14369,6 +14372,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             launchArgSettings,
             query: querySession,
             queryPolicyKey,
+            hasBuiltinMcp: mcpSession !== undefined,
             selection: compiledSelection,
             program,
             startedWithApiModelId: compiledSelection.apiModelId,

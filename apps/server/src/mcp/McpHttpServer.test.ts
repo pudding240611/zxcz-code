@@ -2028,6 +2028,17 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
           error: { code: -32602, message: "Tool 'feedback' not found" },
         });
       }
+      expect(
+        yield* rpc("agentToken", "tools/call", {
+          name: "tool_call",
+          arguments: {
+            name: "t3_feedback",
+            arguments: { kind: "bug", subject: "", expected: "a", actual: "b", workaround: "" },
+          },
+        }),
+      ).toMatchObject({
+        error: { code: -32602, message: "Tool 't3_feedback' not found" },
+      });
 
       yield* settings.updateSettings({ agentFeedback: { mode: "on-request" } });
       expect(yield* found).toEqual(expect.arrayContaining(["feedback"]));

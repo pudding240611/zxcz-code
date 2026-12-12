@@ -62,6 +62,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { isBuiltinMcpDisabledByEnv } from "@t3tools/provider-core/server/mcpSession";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as OpenCode2Client from "./OpenCode2Client.ts";
 import * as OpenCode2Server from "./OpenCode2Server.ts";
@@ -4185,18 +4186,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         policy.runtimeMode === "full-access" && !plan
           ? []
           : yield* pathsFor(thread.directory, plan ? [thread.agent, "plan"] : [thread.agent]);
-      const hasActiveMcpSession =
-        !connection.external &&
+      const includeMcpRules =
         appThreadId !== null &&
-        (yield* mcpSessions.read(appThreadId as ThreadId)) !== undefined;
+        (!isBuiltinMcpDisabledByEnv() ||
+          (!connection.external &&
+            (yield* mcpSessions.read(appThreadId as ThreadId)) !== undefined));
       const isolateSiblingServers =
-        hasActiveMcpSession ||
-        [...threads.values()].some((candidate) => candidate.mcp !== undefined);
+        includeMcpRules || [...threads.values()].some((candidate) => candidate.mcp !== undefined);
       return sessionRules(
         policy,
         paths,
         policy.runtimeMode === "full-access" ? [] : thread.grants,
-        hasActiveMcpSession && appThreadId !== null ? yield* mcpServerNameFor(appThreadId) : null,
+        includeMcpRules ? yield* mcpServerNameFor(appThreadId) : null,
         isolateSiblingServers,
       );
     });

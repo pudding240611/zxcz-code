@@ -59,7 +59,7 @@ import {
   hasCursorSkillMention,
   rewriteCursorSkillMentions,
 } from "./skills.ts";
-import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
+import { cursorWorkspaceMcpConfig } from "./workspaceMcpServers.ts";
 import { t3OrchestrationPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -340,10 +340,11 @@ export function makeCursorAgentOptions(input: {
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly threadId: ThreadId;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
+  readonly existingMcpServerNames?: ReadonlySet<string>;
   readonly platform: NodeJS.Platform;
 }): AgentOptions {
   const policy = cursorRuntimeAgentPolicy(input.runtimePolicy, input.platform);
-  const mcpServers = cursorMcpServers(input.mcpSession);
+  const mcpServers = cursorMcpServers(input.mcpSession, input.existingMcpServerNames);
   return {
     model: cursorSdkModelSelection(input.modelSelection, input.models, input.sdkModels),
     name: `Session ${input.threadId}`,
@@ -2756,26 +2757,29 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           }
         };
 
-        const resolveWorkspaceMcpServers = (
+        const resolveWorkspaceMcpConfig = (
           runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
         ) => {
           const { cwd } = runtimePolicy;
-          return cwd === null
-            ? Effect.succeed({})
-            : cursorWorkspaceMcpServers(cwd, adapterOptions.environment, {
-                includeProject: cursorLoadsProjectConfig(runtimePolicy, platform),
+          return cursorWorkspaceMcpConfig(cwd, adapterOptions.environment, {
+            includeProject: cursorLoadsProjectConfig(runtimePolicy, platform),
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            // Unreadable Cursor state leaves startup to the SDK rather than failing the turn.
+            Effect.catch((cause) =>
+              Effect.logWarning("orchestration-v2.cursor-workspace-mcp-unresolved", {
+                cwd,
+                cause,
               }).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
-                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-                // Unreadable Cursor state leaves startup to the SDK rather than failing the turn.
-                Effect.catch((cause) =>
-                  Effect.logWarning("orchestration-v2.cursor-workspace-mcp-unresolved", {
-                    cwd,
-                    cause,
-                  }).pipe(Effect.as({})),
-                ),
-              );
+                Effect.as<{
+                  readonly servers: Record<string, McpServerConfig>;
+                  readonly configuredNames: ReadonlySet<string>;
+                }>({ servers: {}, configuredNames: new Set() }),
+              ),
+            ),
+          );
         };
 
         const openAgent = Effect.fnUntraced(function* (openInput: {
@@ -2808,6 +2812,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             yield* existing.session.close.pipe(Effect.ignore);
             yield* Ref.set(liveAgent, null);
           }
+          const { configuredNames } = yield* resolveWorkspaceMcpConfig(openInput.runtimePolicy);
           const options = makeCursorAgentOptions({
             ...(apiKey === undefined ? {} : { apiKey }),
             modelSelection: openInput.modelSelection,
@@ -2817,6 +2822,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             platform,
             threadId: openInput.threadId,
             mcpSession: yield* mcpSessions.read(openInput.threadId),
+            existingMcpServerNames: configuredNames,
           });
           if (
             platform === "win32" &&
@@ -3061,10 +3067,11 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             let context: ActiveCursorTurn | null = null;
             // A send-time set replaces the create-time set, so the workspace servers go only here and are
             // read again each turn from mcp.json and mcp-disabled.json; both merge with settingSources.
-            const workspaceMcpServers = yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy);
+            const { servers: workspaceMcpServers, configuredNames } =
+              yield* resolveWorkspaceMcpConfig(turnInput.runtimePolicy);
             const turnMcpServers = {
               ...workspaceMcpServers,
-              ...cursorMcpServers(mcpSession, new Set(Object.keys(workspaceMcpServers))),
+              ...cursorMcpServers(mcpSession, configuredNames),
             };
             let starting = true;
             const sdkRun = yield* agent.session

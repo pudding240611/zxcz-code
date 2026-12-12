@@ -42,6 +42,7 @@ import {
 } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { isBuiltinMcpDisabledByEnv } from "../orchestration-v2/runOutput.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -471,6 +472,7 @@ const make = Effect.gen(function* () {
         // The agent may have ended its turn to wait for something that will wake it.
         const quiet = options?.quiet;
         const owes = (candidate: NonNullable<typeof waited.run>) =>
+          !isBuiltinMcpDisabledByEnv() &&
           candidate.status === "completed" &&
           candidate.outputSchema !== undefined &&
           candidate.output === undefined;
@@ -486,7 +488,10 @@ const make = Effect.gen(function* () {
             })
             .pipe(Effect.mapError(failed("Could not wait for the turn's result")));
           if (owed.run === null) break;
+          const settledUnanswered =
+            !owed.timedOut && owed.run.id === run.id && owed.run.output === undefined;
           run = owed.run;
+          if (settledUnanswered) break;
           if (!owed.timedOut) continue;
           // Quiet is counted from the thread's last turn, so one under way is waited out first.
           const latest = yield* threads

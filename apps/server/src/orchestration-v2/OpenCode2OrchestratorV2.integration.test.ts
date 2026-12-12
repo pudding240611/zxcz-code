@@ -62,8 +62,8 @@ const labelled = (entry: ProviderReplayEntry, label: string): ProviderReplayEntr
   entry.type === "runtime_exit" ? entry : { ...entry, label };
 /** MCP rules are last-match-wins; allow this thread after denying all zxcz Code servers. */
 const mcpRules = (name: string) => [
-  { action: "workspace-*", resource: "*", effect: "deny" },
-  { action: `workspace-thread_${name}_*`, resource: "*", effect: "allow" },
+  { action: "workspace-session-*", resource: "*", effect: "deny" },
+  { action: `workspace-session-thread_${name}_*`, resource: "*", effect: "allow" },
 ];
 const FULL_ACCESS = [{ action: "*", resource: "*", effect: "allow" }];
 

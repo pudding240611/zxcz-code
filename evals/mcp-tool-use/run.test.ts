@@ -1329,6 +1329,32 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
     assert.isNotTrue(mockedRead.is_error);
     assert.include(String(mockedRead.content), "/pull/125");
 
+    // A case whose mocks still use a legacy t3_* key applies to canonical tool calls.
+    const legacyMockedSample = makeSample(
+      {
+        ...childCase,
+        setup: {
+          ...childCase.setup,
+          world,
+          mocks: { t3_feedback: { status: "filed", issueNumber: 99 } },
+        },
+      },
+      base,
+    );
+    legacyMockedSample.tools.push({
+      name: "mcp__workspace__feedback",
+      description: "",
+      input_schema: {},
+    });
+    const legacyFeedback = yield* answerToolCall(legacyMockedSample, config, {
+      type: "tool_use",
+      id: "e-legacy",
+      name: "mcp__workspace__feedback",
+      input: { kind: "bug", subject: "x", expected: "a", actual: "b", workaround: "" },
+    });
+    assert.isNotTrue(legacyFeedback.is_error);
+    assert.include(String(legacyFeedback.content), "99");
+
     // Linking the URL a create would open is not opening it.
     const linkedOnly = makeSample({ ...childCase, setup: { ...childCase.setup, world } }, base);
     linkedOnly.tools.push(...sample.tools);

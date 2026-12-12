@@ -80,8 +80,8 @@ function cursorProjectSlug(projectRoot: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(function* (
-  cwd: string,
+export const cursorWorkspaceMcpConfig = Effect.fn("cursorWorkspaceMcpConfig")(function* (
+  cwd: string | null,
   environment: NodeJS.ProcessEnv,
   // The project file is the checkout's own; a restricted turn must not start its commands.
   options: { readonly includeProject: boolean },
@@ -102,34 +102,49 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
     );
 
   const hostEnvironment = yield* HostProcess.Environment;
-  const root = yield* spawnAndCollect(
-    "git",
-    ChildProcess.make("git", ["rev-parse", "--show-toplevel"], { cwd }),
-  ).pipe(Effect.option);
-  const projectRoot = Option.isSome(root) && root.value.code === 0 ? root.value.stdout.trim() : cwd;
+  const root =
+    cwd === null
+      ? Option.none()
+      : yield* spawnAndCollect(
+          "git",
+          ChildProcess.make("git", ["rev-parse", "--show-toplevel"], { cwd }),
+        ).pipe(Effect.option);
+  const projectRoot =
+    cwd === null
+      ? null
+      : Option.isSome(root) && root.value.code === 0
+        ? root.value.stdout.trim()
+        : cwd;
   const userHome = yield* HostProcess.HomeDirectory;
   const cursorDataDirectory = hostEnvironment.CURSOR_DATA_DIR || path.join(userHome, ".cursor");
-  const loadDisabled = fileSystem
-    .readFileString(
-      path.join(
-        cursorDataDirectory,
-        "projects",
-        cursorProjectSlug(projectRoot),
-        "mcp-disabled.json",
-      ),
-    )
-    .pipe(
-      Effect.catchIf(
-        (error) => error.reason._tag === "NotFound",
-        () => Effect.succeed("[]"),
-      ),
-      Effect.flatMap(decodeDisabledServers),
-      Effect.map((names) => new Set(names)),
-    );
+  const loadDisabled =
+    projectRoot === null
+      ? Effect.succeed(new Set<string>())
+      : fileSystem
+          .readFileString(
+            path.join(
+              cursorDataDirectory,
+              "projects",
+              cursorProjectSlug(projectRoot),
+              "mcp-disabled.json",
+            ),
+          )
+          .pipe(
+            Effect.catchIf(
+              (error) => error.reason._tag === "NotFound",
+              () => Effect.succeed("[]"),
+            ),
+            Effect.flatMap(decodeDisabledServers),
+            Effect.map((names) => new Set(names)),
+          );
   let disabled: Set<string> | undefined;
   const variables = new Map([
-    ["workspaceFolder", projectRoot],
-    ["workspaceFolderBasename", path.basename(projectRoot)],
+    ...(projectRoot === null
+      ? []
+      : ([
+          ["workspaceFolder", projectRoot],
+          ["workspaceFolderBasename", path.basename(projectRoot)],
+        ] as const)),
     ["userHome", userHome],
     ["pathSeparator", path.sep],
     ["/", path.sep],
@@ -144,12 +159,27 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
     );
 
   const seen = new Set<string>();
+  const configuredNames = new Set<string>();
   const servers: Record<string, McpServerConfig> = {};
   for (const file of [
-    ...(options.includeProject ? [path.join(projectRoot, ".cursor", "mcp.json")] : []),
+    ...(options.includeProject && projectRoot !== null
+      ? [path.join(projectRoot, ".cursor", "mcp.json")]
+      : []),
     path.join(userHome, ".cursor", "mcp.json"),
   ]) {
     const contents = yield* readJsonc(file);
+    if (
+      typeof contents === "object" &&
+      contents !== null &&
+      "mcpServers" in contents &&
+      typeof contents.mcpServers === "object" &&
+      contents.mcpServers !== null &&
+      !Array.isArray(contents.mcpServers)
+    ) {
+      for (const name of Object.keys(contents.mcpServers)) {
+        configuredNames.add(name);
+      }
+    }
     // Like the SDK, expand before validating, so `"type": "${env:TYPE}"` is valid.
     const config = decodeCursorMcpFile(expand(contents, resolve));
     if (Option.isNone(config)) continue;
@@ -163,6 +193,7 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
       seen.add(name);
       // Plugin definitions take precedence in the SDK, which can see enabled plugins.
       if (
+        projectRoot !== null &&
         "command" in server &&
         !name.startsWith("plugin-") &&
         needsWorkspaceExpansion(rawServers[name])
@@ -173,5 +204,13 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
       }
     }
   }
-  return servers;
+  return { servers, configuredNames };
+});
+
+export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(function* (
+  cwd: string,
+  environment: NodeJS.ProcessEnv,
+  options: { readonly includeProject: boolean },
+) {
+  return (yield* cursorWorkspaceMcpConfig(cwd, environment, options)).servers;
 });

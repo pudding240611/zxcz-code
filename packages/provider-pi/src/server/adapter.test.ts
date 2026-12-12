@@ -2307,7 +2307,7 @@ describe("PiAdapterV2", () => {
       // A thread's long-lived process keeps Pi's startup model refresh unless the user opts out.
       assert.notInclude(spawn.args, "--offline");
       assert.isUndefined(spawn.env.PI_OFFLINE);
-      assert.isTrue(extensions.some((path) => path?.endsWith("pi-t3-mcp-extension.ts")));
+      assert.isTrue(extensions.some((path) => path?.endsWith("pi-workspace-mcp-extension.ts")));
       assert.equal(spawn.env.WORKSPACE_MCP_URL, "http://127.0.0.1:43123/mcp");
       assert.equal(spawn.env.WORKSPACE_MCP_BEARER_TOKEN, "secret-pi-token");
       assert.equal(spawn.env.WORKSPACE_PI_RUNTIME_MODE, "full-access");

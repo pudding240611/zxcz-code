@@ -1,4 +1,5 @@
 import { parseGoalCommand } from "@t3tools/contracts";
+import { isBuiltinMcpDisabledByEnv } from "@t3tools/provider-core/server/mcpSession";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as Effect from "effect/Effect";
 import * as JsonSchema from "effect/JsonSchema";
@@ -37,14 +38,10 @@ export const isProviderCommand = (message: {
   (["/compact", "/logout"].includes(message.text.trim().toLowerCase()) ||
     parseGoalCommand(message) !== null);
 
+export { isBuiltinMcpDisabledByEnv };
+
 export const BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE =
   "Structured output requires built-in workspace MCP tools, which are disabled on this server (T3CODE_DISABLE_BUILTIN_MCP=1).";
-
-/** True when `T3CODE_DISABLE_BUILTIN_MCP` disables per-thread built-in MCP registration. */
-export const isBuiltinMcpDisabledByEnv = (): boolean => {
-  const raw = process.env.T3CODE_DISABLE_BUILTIN_MCP?.trim().toLowerCase();
-  return raw === "1" || raw === "true";
-};
 
 /** Why a message cannot be asked for a result under this schema, or null when it can. */
 export const outputRequestProblem = (

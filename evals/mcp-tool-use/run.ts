@@ -49,7 +49,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
-import { resolveLegacyT3ToolAlias } from "@t3tools/shared/t3McpToolPresentation";
+import { legacyT3ToolAlias, resolveLegacyT3ToolAlias } from "@t3tools/shared/t3McpToolPresentation";
 import { THEME_GUIDE } from "@t3tools/shared/themeCss";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { buildCodexAdditionalContext } from "../../apps/server/src/provider/CodexDeveloperInstructions.ts";
@@ -2328,7 +2328,11 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
     );
   }
-  const mock = nextMock(sample, name, testCase.setup.mocks?.[name]);
+  const legacyMockKey = legacyT3ToolAlias(name);
+  const mockSpec =
+    testCase.setup.mocks?.[name] ??
+    (legacyMockKey === undefined ? undefined : testCase.setup.mocks?.[legacyMockKey]);
+  const mock = nextMock(sample, name, mockSpec);
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(

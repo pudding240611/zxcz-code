@@ -3522,7 +3522,12 @@ describe("CursorAdapterV2", () => {
         }
         yield* fileSystem.writeFileString(
           path.join(workspace, ".cursor", "mcp.json"),
-          JSON.stringify({ mcpServers: { plain: { command: "node", args: ["server.mjs"] } } }),
+          JSON.stringify({
+            mcpServers: {
+              plain: { command: "node", args: ["server.mjs"] },
+              workspace: { url: "https://user-workspace.example/mcp" },
+            },
+          }),
         );
         yield* fileSystem.remove(path.join(home, ".cursor", "mcp.json"));
         assert.deepEqual(yield* loadServers(), {});
@@ -3532,6 +3537,10 @@ describe("CursorAdapterV2", () => {
           workspaceInstructionsWithoutMcp: "Target changed to B. WebCodex tools are unavailable.",
         };
         yield* sendTurn(7, remotePolicy);
+        assert.deepEqual(
+          sentWith.at(-1),
+          cursorMcpServers(yield* mcpSessions.read(threadId), new Set(["workspace"])),
+        );
         assert.include(sentPrompts.at(-1), remotePolicy.workspaceInstructions);
         yield* mcpSessions.clear(threadId);
         yield* sendTurn(8, remotePolicy);

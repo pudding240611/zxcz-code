@@ -894,6 +894,59 @@ it.effect("checks out fork pull requests through an ensured fork remote", () => 
   }).pipe(Effect.provide(layer));
 });
 
+it.effect("reuses an existing legacy fork checkout branch name", () => {
+  const { git, layer } = makeLayer({
+    git: {
+      listLocalBranchNames: () => Effect.succeed(["t3code/pr-42/main"]),
+    },
+    response: (request) => {
+      if (request.url.endsWith("/repositories/octocat/t3code")) {
+        return Response.json({
+          ...repositoryJson,
+          full_name: "octocat/t3code",
+          links: {
+            html: { href: "https://bitbucket.org/octocat/t3code" },
+            clone: [
+              { name: "https", href: "https://bitbucket.org/octocat/t3code.git" },
+              { name: "ssh", href: "git@bitbucket.org:octocat/t3code.git" },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        ...bitbucketPullRequest,
+        source: {
+          branch: { name: "main" },
+          repository: {
+            full_name: "octocat/t3code",
+            workspace: { slug: "octocat" },
+          },
+        },
+      });
+    },
+  });
+
+  return Effect.gen(function* () {
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    yield* bitbucket.checkoutPullRequest({
+      cwd: "/repo",
+      reference: "42",
+      force: true,
+    });
+
+    assert.deepStrictEqual(git.fetchRemoteBranch.mock.calls[0]?.[0], {
+      cwd: "/repo",
+      remoteName: "octocat",
+      remoteBranch: "main",
+      localBranch: "t3code/pr-42/main",
+    });
+    assert.deepStrictEqual(git.switchRef.mock.calls[0]?.[0], {
+      cwd: "/repo",
+      refName: "t3code/pr-42/main",
+    });
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect("refuses a url that points away from the configured Bitbucket", () => {
   const { layer, execute } = makeLayer({ response: () => new Response("{}", { status: 200 }) });
   return Effect.gen(function* () {

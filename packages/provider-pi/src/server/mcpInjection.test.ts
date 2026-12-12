@@ -2,6 +2,8 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 
 import {
+  PI_T3_MCP_EXTENSION_FILENAME,
+  PI_T3_MCP_EXTENSION_SOURCE,
   T3_MCP_BEARER_ENV,
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
@@ -18,7 +20,6 @@ import {
   materializePiT3McpExtension,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
-import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
 
 const threadId = ThreadId.make("thread-pi-t3-mcp");
 
@@ -43,7 +44,7 @@ describe("pi zxcz Code MCP injection", () => {
       launchArgs: resolvedArgs.args,
       environment: { PATH: "/usr/bin" },
       mcpSession,
-      extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+      extensionPath: `/tmp/cache/${PI_T3_MCP_EXTENSION_FILENAME}`,
       runtimeMode: "approval-required",
     });
     assert.deepEqual(launch.args, [
@@ -63,13 +64,16 @@ describe("pi zxcz Code MCP injection", () => {
       "-review",
       "--extension-flag=kept",
       "--extension",
-      "/tmp/cache/pi-t3-mcp-extension.ts",
+      `/tmp/cache/${PI_T3_MCP_EXTENSION_FILENAME}`,
     ]);
     assert.notInclude(launch.args, "--no-extensions");
     assert.equal(launch.env[T3_MCP_URL_ENV], "http://127.0.0.1:43123/mcp");
     assert.equal(launch.env[T3_MCP_BEARER_ENV], "secret-pi-token");
     assert.equal(launch.env[T3_PI_RUNTIME_MODE_ENV], "approval-required");
-    assert.equal(launch.env[T3_PI_MCP_EXTENSION_PATH_ENV], "/tmp/cache/pi-t3-mcp-extension.ts");
+    assert.equal(
+      launch.env[T3_PI_MCP_EXTENSION_PATH_ENV],
+      `/tmp/cache/${PI_T3_MCP_EXTENSION_FILENAME}`,
+    );
 
     const permissionOnly = buildPiRpcLaunch({
       launchArgs: [],
@@ -79,21 +83,21 @@ describe("pi zxcz Code MCP injection", () => {
         [T3_PI_MCP_EXTENSION_PATH_ENV]: "/stale/extension.ts",
       },
       mcpSession: undefined,
-      extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+      extensionPath: `/tmp/cache/${PI_T3_MCP_EXTENSION_FILENAME}`,
       runtimeMode: "auto-accept-edits",
     });
     assert.deepEqual(permissionOnly.args, [
       "--mode",
       "rpc",
       "--extension",
-      "/tmp/cache/pi-t3-mcp-extension.ts",
+      `/tmp/cache/${PI_T3_MCP_EXTENSION_FILENAME}`,
     ]);
     assert.isUndefined(permissionOnly.env[T3_MCP_URL_ENV]);
     assert.isUndefined(permissionOnly.env[T3_MCP_BEARER_ENV]);
     assert.equal(permissionOnly.env[T3_PI_RUNTIME_MODE_ENV], "auto-accept-edits");
     assert.equal(
       permissionOnly.env[T3_PI_MCP_EXTENSION_PATH_ENV],
-      "/tmp/cache/pi-t3-mcp-extension.ts",
+      `/tmp/cache/${PI_T3_MCP_EXTENSION_FILENAME}`,
     );
   });
 
@@ -110,7 +114,7 @@ describe("pi zxcz Code MCP injection", () => {
       ],
       environment: {},
       mcpSession,
-      extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+      extensionPath: `/tmp/cache/${PI_T3_MCP_EXTENSION_FILENAME}`,
       sessionPath: "/fake/persisted.jsonl",
       ephemeral: true,
       shortLived: true,
@@ -172,7 +176,7 @@ describe("materializePiT3McpExtension", () => {
         Effect.gen(function* () {
           for (let index = 0; index < stopAfter; index += 1) {
             yield* fs
-              .remove(path.join(directory, "pi-t3-mcp-extension.ts"), { force: true })
+              .remove(path.join(directory, PI_T3_MCP_EXTENSION_FILENAME), { force: true })
               .pipe(Effect.ignore);
             yield* Effect.all(
               [materializePiT3McpExtension(directory), materializePiT3McpExtension(directory)],
@@ -185,7 +189,7 @@ describe("materializePiT3McpExtension", () => {
         Effect.forever(
           Effect.gen(function* () {
             const text = yield* fs
-              .readFileString(path.join(directory, "pi-t3-mcp-extension.ts"))
+              .readFileString(path.join(directory, PI_T3_MCP_EXTENSION_FILENAME))
               .pipe(Effect.option);
             if (Option.isNone(text)) return; // Missing between writes: legitimate.
             // A read that SUCCEEDS must return the full extension: an empty or

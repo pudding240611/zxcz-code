@@ -124,7 +124,10 @@ const T3_MCP_SERVER_ALIASES = new Set([
 
 const isWorkspaceMcpServerAlias = (server: string): boolean => {
   const normalized = server.toLowerCase();
-  return T3_MCP_SERVER_ALIASES.has(normalized) || /^workspace[-_]session[-_]\d+$/i.test(normalized);
+  return (
+    T3_MCP_SERVER_ALIASES.has(normalized) ||
+    /^workspace[-_]session(?:[-_]\d+)?(?:[-_]direct)?$/i.test(normalized)
+  );
 };
 
 const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
@@ -572,7 +575,7 @@ function parseT3McpToolName(value: string): string | null {
   }
 
   const namespaceMatch =
-    /^(?<server>workspace[-_]session(?:[-_]\d+)?|workspace[-_]direct|workspace|t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
+    /^(?<server>workspace[-_]session(?:[-_]\d+)?(?:[-_]direct)?|workspace[-_]direct|workspace|t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
       label,
     );
   if (namespaceMatch?.groups) {
@@ -580,7 +583,7 @@ function parseT3McpToolName(value: string): string | null {
   }
 
   const prefixed =
-    /^(?:(?:mcp[-_]{1,2})?(?:workspace(?:[-_]session(?:[-_]\d+)?)?|t3[-_ ]?code)|zxcz code)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(
+    /^(?:(?:mcp[-_]{1,2})?(?:workspace(?:[-_]session(?:[-_]\d+)?(?:[-_]direct)?)?|t3[-_ ]?code)|zxcz code)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(
       label,
     );
   const candidate = prefixed?.groups?.tool ?? label;

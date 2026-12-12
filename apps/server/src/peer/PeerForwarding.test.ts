@@ -964,6 +964,12 @@ it("recognizes only a validation refusal of beforePosition", () => {
     [beforePositionRefusal, true],
     [
       refusedRead(
+        `Invalid parameters for tool 't3_thread_read': Unknown argument "beforePosition". Accepted arguments: limit, view.`,
+      ),
+      true,
+    ],
+    [
+      refusedRead(
         `Invalid parameters for tool 'thread_read': Unknown arguments "runLimit", "beforePosition". Accepted arguments: limit.`,
       ),
       true,

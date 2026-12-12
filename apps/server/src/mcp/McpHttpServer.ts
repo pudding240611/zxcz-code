@@ -1928,6 +1928,11 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
                     }),
                   );
                 }
+                if (name !== rawName && error.message === `Tool '${name}' not found`) {
+                  return Effect.fail(
+                    new McpSchema.InvalidParams({ message: `Tool '${rawName}' not found` }),
+                  );
+                }
                 return Effect.fail(error);
               }
               return Effect.fail(
