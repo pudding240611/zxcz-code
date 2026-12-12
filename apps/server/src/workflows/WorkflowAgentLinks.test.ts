@@ -516,7 +516,8 @@ it.effect(
       assert.lengthOf(allowPeer.calls, 2);
       assert.deepEqual(allowPeer.calls[0]?.arguments.outputSchema, { type: "object" });
       assert.isUndefined(allowPeer.calls[1]?.arguments.outputSchema);
-      assert.equal(allowPeer.calls[1]?.arguments.clientRequestId, "workflow:allow-json:json-reply");
+      assert.equal(allowPeer.calls[0]?.arguments.clientRequestId, "workflow:allow-json");
+      assert.equal(allowPeer.calls[1]?.arguments.clientRequestId, "workflow:allow-json");
 
       const strictPeer = peer({ thread_send: [refusal] });
       const failure = yield* Effect.flip(

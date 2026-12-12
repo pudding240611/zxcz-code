@@ -215,9 +215,7 @@ export const make = Effect.gen(function* () {
           })),
         );
       return yield* sendToRemote(true, requestId).pipe(
-        Effect.catchIf(canFallbackToJsonReply, () =>
-          sendToRemote(false, `${requestId}:json-reply`),
-        ),
+        Effect.catchIf(canFallbackToJsonReply, () => sendToRemote(false, requestId)),
       );
     }
     if (input.project === undefined) {
@@ -267,7 +265,7 @@ export const make = Effect.gen(function* () {
         ),
       );
     return yield* launchRemote(true, requestId).pipe(
-      Effect.catchIf(canFallbackToJsonReply, () => launchRemote(false, `${requestId}:json-reply`)),
+      Effect.catchIf(canFallbackToJsonReply, () => launchRemote(false, requestId)),
     );
   });
 

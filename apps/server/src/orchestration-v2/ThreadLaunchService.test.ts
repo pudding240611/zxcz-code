@@ -873,6 +873,71 @@ it.effect("a Plan-mode run stores a valid structured MCP result", () => {
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect(
+  "retries structured-output launch and send with the same commandId once built-in MCP is re-enabled",
+  () => {
+    const harness = makeHarness({ runSetup: () => Effect.never });
+    const outputSchema = { type: "object", properties: { ok: { type: "boolean" } } };
+    const input = launchInput({
+      command: "command:output-recover:launch",
+      thread: "thread:output-recover",
+      message: "Return structured JSON",
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      vi.stubEnv("T3CODE_DISABLE_BUILTIN_MCP", "1");
+      try {
+        const refusedLaunch = yield* launches
+          .launch({
+            ...input,
+            initialMessage: { ...input.initialMessage!, outputSchema },
+          })
+          .pipe(Effect.flip);
+        assert.include(
+          `${refusedLaunch.message} ${String(refusedLaunch.cause)}`,
+          "T3CODE_DISABLE_BUILTIN_MCP",
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+
+      const launched = yield* launches.launch({
+        ...input,
+        initialMessage: { ...input.initialMessage!, outputSchema },
+      });
+      assert.deepStrictEqual(launched.projection.runs[0]?.outputSchema, outputSchema);
+
+      const followUpCommandId = CommandId.make("command:output-recover:send");
+      const sendInput = {
+        projectId: input.projectId,
+        commandId: followUpCommandId,
+        threadId: launched.threadId,
+        messageId: MessageId.make("message:output-recover:send"),
+        text: "Follow up with structured JSON",
+        attachments: [],
+        mode: "queue" as const,
+        outputSchema,
+        createdBy: "system" as const,
+        creationSource: "server" as const,
+      };
+      vi.stubEnv("T3CODE_DISABLE_BUILTIN_MCP", "1");
+      try {
+        const refusedSend = yield* threads.sendToThread(sendInput).pipe(Effect.flip);
+        assert.include(
+          `${refusedSend.message} ${String(refusedSend.cause)}`,
+          "T3CODE_DISABLE_BUILTIN_MCP",
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+
+      const sent = yield* threads.sendToThread(sendInput);
+      assert.deepStrictEqual(sent.run.outputSchema, outputSchema);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
 it.effect("a run that was not asked for a result rejects a submission", () => {
   const harness = makeHarness({ runSetup: () => Effect.never });
   return Effect.gen(function* () {

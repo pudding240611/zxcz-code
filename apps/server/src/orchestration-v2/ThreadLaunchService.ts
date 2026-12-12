@@ -63,6 +63,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE, isBuiltinMcpDisabledByEnv } from "./runOutput.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -1497,6 +1498,13 @@ const make = Effect.gen(function* () {
       }
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
+      if (
+        input.initialMessage?.outputSchema !== undefined &&
+        Option.isNone(launchReceipt) &&
+        isBuiltinMcpDisabledByEnv()
+      ) {
+        return yield* mapError(input, "create-thread")(BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE);
+      }
       const memoryIntake = yield* PrivateMemoryThreads.PrivateThreadIntake;
       if (input.memoryRecallScope !== undefined && input.memoryRecall !== true) {
         return yield* mapError(
