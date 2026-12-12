@@ -1678,6 +1678,19 @@ it.effect(
           worktree,
         );
         assert.deepEqual(occupied, [threadId]);
+
+        // Also detect occupancy when `..` immediately follows an outbound symlink inside the worktree.
+        const outsideDeep = path.join(root, "outside", "a", "b", "c");
+        const outsidePeer = path.join(root, "outside", "a", "peer");
+        yield* fs.makeDirectory(outsideDeep, { recursive: true });
+        yield* fs.makeDirectory(outsidePeer, { recursive: true });
+        yield* fs.symlink(outsideDeep, path.join(worktree, "out"));
+        yield* fs.symlink(`${worktree}/out/../../peer`, path.join(root, "escape"));
+        const escapedOccupied = yield* TaskFolders.findWorktreeThreadIds(
+          [{ threadId, worktreePath: path.join(root, "escape") }],
+          worktree,
+        );
+        assert.deepEqual(escapedOccupied, [threadId]);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

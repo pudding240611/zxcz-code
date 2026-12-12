@@ -7840,6 +7840,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             Effect.provideService(Path.Path, path),
           );
           if (gitMeta.kind !== "dir" && gitMeta.kind !== "gitfile") return false;
+          const ancestorMeta = yield* findNearestLocalGitMetadata(physical).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+          if (ancestorMeta.kind === "unsafe_network") return false;
           const result = yield* executeGit(
             "GitVcsDriver.validateWorktreePath",
             physical,

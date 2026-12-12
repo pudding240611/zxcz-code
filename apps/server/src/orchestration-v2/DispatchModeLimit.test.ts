@@ -9,6 +9,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -510,7 +511,13 @@ it.layer(layerWithCeiling)("runtime mode ceiling", (it) => {
           creationSource: "web",
         }),
       );
-      assert.isTrue(Exit.isFailure(replayed));
+      if (!Exit.isFailure(replayed)) {
+        assert.fail("Expected replayed missing-source fork to fail");
+      }
+      assert.equal(
+        (Cause.squash(replayed.cause) as { readonly _tag?: string })._tag,
+        "OrchestratorCommandPreviouslyRejectedError",
+      );
     }),
   );
 });

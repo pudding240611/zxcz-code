@@ -32,6 +32,7 @@ export const withWorkspaceLease = <A, E, R>(
 // restores call Git work that leases the project root.
 interface Reservation {
   readonly cwds: ReadonlyArray<string>;
+  readonly traversedLinks: ReadonlyArray<string>;
   readonly kind: "restore" | "turn-start" | "worktree-remove" | "worktree-bind";
 }
 
@@ -56,9 +57,11 @@ const conflicts = (path: Path.Path, a: Reservation, b: Reservation) => {
     (b.kind === "restore" && a.kind === "turn-start");
   return (
     excludes &&
-    a.cwds.some((aCwd) =>
+    (a.cwds.some((aCwd) =>
       b.cwds.some((bCwd) => contains(path, aCwd, bCwd) || contains(path, bCwd, aCwd)),
-    )
+    ) ||
+      a.cwds.some((aCwd) => b.traversedLinks.some((link) => contains(path, aCwd, link))) ||
+      b.cwds.some((bCwd) => a.traversedLinks.some((link) => contains(path, bCwd, link))))
   );
 };
 
@@ -124,6 +127,7 @@ const splitRawPath = (path: Path.Path, raw: string) => {
 
 export interface SymlinkHopExpansion {
   readonly spellings: ReadonlyArray<string>;
+  readonly traversedLinks: ReadonlyArray<string>;
   readonly resolved: string;
   readonly hitNetworkPath: boolean;
   readonly hitLoopOrLimit: boolean;
@@ -141,6 +145,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
   if (target.length === 0 || isNetworkPath(target)) {
     return {
       spellings: [target],
+      traversedLinks: [],
       resolved: target,
       hitNetworkPath: isNetworkPath(target),
       hitLoopOrLimit: false,
@@ -151,6 +156,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
   let stack: Array<string> = [];
   const queue: Array<string> = [...initial.segments];
   const spellings = new Set<string>([path.resolve(target)]);
+  const traversedLinks = new Set<string>();
   let hops = 0;
 
   while (queue.length > 0) {
@@ -173,6 +179,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
       spellings.add(finalPath);
       return {
         spellings: [...spellings],
+        traversedLinks: [...traversedLinks],
         resolved: finalPath,
         hitNetworkPath: isNetworkPath(finalPath),
         hitLoopOrLimit: false,
@@ -182,6 +189,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
       stack.push(seg);
       continue;
     }
+    traversedLinks.add(candidate);
     // Record the spelling reaching this symlink before substituting its target so
     // an outbound link inside a worktree still yields a spelling inside that worktree.
     const previewTail = queue.filter((part) => part !== "" && part !== ".");
@@ -194,6 +202,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
       spellings.add(stoppedAt);
       return {
         spellings: [...spellings],
+        traversedLinks: [...traversedLinks],
         resolved: stoppedAt,
         hitNetworkPath: false,
         hitLoopOrLimit: true,
@@ -205,6 +214,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
       spellings.add(stoppedAt);
       return {
         spellings: [...spellings],
+        traversedLinks: [...traversedLinks],
         resolved: stoppedAt,
         hitNetworkPath: false,
         hitLoopOrLimit: false,
@@ -214,6 +224,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
       const stoppedAt = path.join(currentRoot, ...stack, seg);
       return {
         spellings: [...spellings],
+        traversedLinks: [...traversedLinks],
         resolved: stoppedAt,
         hitNetworkPath: true,
         hitLoopOrLimit: false,
@@ -225,6 +236,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
         const stoppedAt = path.join(currentRoot, ...stack, seg);
         return {
           spellings: [...spellings],
+          traversedLinks: [...traversedLinks],
           resolved: stoppedAt,
           hitNetworkPath: true,
           hitLoopOrLimit: false,
@@ -242,6 +254,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
   spellings.add(resolved);
   return {
     spellings: [...spellings],
+    traversedLinks: [...traversedLinks],
     resolved,
     hitNetworkPath: isNetworkPath(resolved),
     hitLoopOrLimit: false,
@@ -276,6 +289,22 @@ export const canonicalizeExistingAncestor = Effect.fnUntraced(function* (
   return yield* canonicalizePath(fileSystem, path, expanded.resolved);
 });
 
+export const allPathSpellingsWithLinks = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  target: string,
+) {
+  if (target.length === 0 || isNetworkPath(target)) {
+    return { spellings: [target], traversedLinks: [] as ReadonlyArray<string> };
+  }
+  const expanded = yield* expandSymlinkHops(fileSystem, path, target);
+  const spellings = new Set<string>(expanded.spellings);
+  if (!expanded.hitNetworkPath && !expanded.hitLoopOrLimit) {
+    spellings.add(yield* canonicalizePath(fileSystem, path, expanded.resolved));
+  }
+  return { spellings: [...spellings], traversedLinks: expanded.traversedLinks };
+});
+
 /**
  * Returns every intermediate and canonical spelling of `target` so multi-hop symlink
  * chains (including links whose target enters a worktree before hopping back out)
@@ -286,21 +315,8 @@ export const allPathSpellings = Effect.fnUntraced(function* (
   path: Path.Path,
   target: string,
 ) {
-  if (target.length === 0 || isNetworkPath(target)) return [target];
-  const expanded = yield* expandSymlinkHops(fileSystem, path, target);
-  const spellings = new Set<string>(expanded.spellings);
-  if (!expanded.hitNetworkPath && !expanded.hitLoopOrLimit) {
-    spellings.add(yield* canonicalizePath(fileSystem, path, expanded.resolved));
-  }
-  return [...spellings];
-});
-
-const reservationPaths = Effect.fnUntraced(function* (
-  fileSystem: FileSystem.FileSystem,
-  path: Path.Path,
-  cwd: string,
-) {
-  return yield* allPathSpellings(fileSystem, path, cwd);
+  const { spellings } = yield* allPathSpellingsWithLinks(fileSystem, path, target);
+  return spellings;
 });
 
 const withReservation =
@@ -311,9 +327,9 @@ const withReservation =
     cwd: string,
     effect: Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E, R> =>
-    reservationPaths(fileSystem, path, cwd).pipe(
-      Effect.flatMap((cwds) => {
-        const reservation: Reservation = { cwds, kind };
+    allPathSpellingsWithLinks(fileSystem, path, cwd).pipe(
+      Effect.flatMap(({ spellings: cwds, traversedLinks }) => {
+        const reservation: Reservation = { cwds, traversedLinks, kind };
         return reserve(path, reservation).pipe(
           Effect.andThen(effect),
           Effect.ensuring(release(reservation)),

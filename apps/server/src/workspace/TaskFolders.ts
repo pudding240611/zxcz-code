@@ -57,7 +57,11 @@ import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
-import { allPathSpellings, withWorkspaceLease } from "./workspaceLease.ts";
+import {
+  allPathSpellings,
+  allPathSpellingsWithLinks,
+  withWorkspaceLease,
+} from "./workspaceLease.ts";
 
 // Each worktree is a checkout: enough at once to finish four repositories together, few enough
 // to leave Git's server-wide process slots to running threads.
@@ -292,8 +296,11 @@ export const findWorktreeThreadIds = Effect.fn("TaskFolders.findWorktreeThreadId
   const storedPaths = [...new Set(bindings.map((binding) => binding.worktreePath))];
   const bindingSpellings = new Map(
     yield* Effect.forEach(storedPaths, (storedPath) =>
-      allPathSpellings(fileSystem, path, storedPath).pipe(
-        Effect.map((spellings) => [storedPath, spellings] as const),
+      allPathSpellingsWithLinks(fileSystem, path, storedPath).pipe(
+        Effect.map(
+          ({ spellings, traversedLinks }) =>
+            [storedPath, [...spellings, ...traversedLinks]] as const,
+        ),
       ),
     ),
   );
