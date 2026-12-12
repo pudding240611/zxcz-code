@@ -176,7 +176,6 @@ export default mergeConfig(
         ? {}
         : {
             exclude: [
-              ...(baseTestConfig.exclude ?? []),
               "src/orchestration-v2/Adapters/FxAdapterV2.test.ts",
               "src/orchestration-v2/Adapters/GrokAdapterV2.test.ts",
               "src/orchestration-v2/Adapters/KiroAdapterV2.test.ts",

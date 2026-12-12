@@ -175,7 +175,7 @@ export default defineConfig({
       },
       "test:core:all": {
         // Fast local test sweep across actively used packages (set T3CODE_FULL_TESTS=1 for all packages).
-        command: `vp run ${CORE_WORKSPACE_FILTERS} test`,
+        command: `vp run ${CORE_WORKSPACE_FILTERS} --concurrency-limit ${hostBudget.typecheckConcurrency} test`,
         cache: false,
       },
     },
