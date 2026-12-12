@@ -1925,6 +1925,7 @@ interface ActiveAcpTurn {
     }
   >;
   interrupted: boolean;
+  abortedBeforePrompt?: boolean;
   finalized: boolean;
   finalizedStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
   promptSettled: boolean;
@@ -10873,7 +10874,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   } else {
                     rollbackOfferedAppContext();
                   }
-                  if (context.finalized || followsAgentWorkState || superseded()) return;
+                  if (
+                    context.finalized ||
+                    (followsAgentWorkState && context.abortedBeforePrompt !== true) ||
+                    superseded()
+                  )
+                    return;
                   // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
                   const watchedOutcome =
                     settle.checkPromptOutcome === undefined ||
@@ -11485,9 +11491,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         ).pipe(
                           Effect.flatMap((prompt) =>
                             prompt === null
-                              ? Effect.succeed({
-                                  stopReason: "cancelled",
-                                } satisfies EffectAcpSchema.PromptResponse)
+                              ? Effect.sync(() => {
+                                  context.abortedBeforePrompt = true;
+                                  context.interrupted = true;
+                                  return {
+                                    stopReason: "cancelled",
+                                  } satisfies EffectAcpSchema.PromptResponse;
+                                })
                               : runtime.prompt({ prompt }, promptOptions),
                           ),
                         ),

@@ -3059,11 +3059,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               !compacted &&
               turnInput.resolveLatestMessageText !== undefined
             ) {
-              const latestText = yield* turnInput.resolveLatestMessageText();
-              if (latestText === null) {
-                return;
-              }
-              if (latestText !== turnInput.message.text) {
+              let currentText = turnInput.message.text;
+              while (true) {
+                const latestText = yield* turnInput.resolveLatestMessageText();
+                if (latestText === null) {
+                  return;
+                }
+                if (latestText === currentText) break;
                 const refreshed = yield* resolveUserMessage(
                   { ...turnInput, message: { ...turnInput.message, text: latestText } },
                   mcpServers,
@@ -3074,6 +3076,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 message = refreshed.message;
                 prompt = refreshed.prompt;
                 runtimeInstructions = refreshed.runtimeInstructions;
+                currentText = latestText;
               }
             }
             let starting = true;

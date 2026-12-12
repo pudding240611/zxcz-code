@@ -470,6 +470,7 @@ const make = Effect.gen(function* () {
     `${environmentId}\u0000${threadId}`;
   const remoteThreadLocks = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
   const recentRemoteSendAt = new Map<string, DateTime.Utc>();
+  const seenRemoteSendMessages = new Map<string, DateTime.Utc>();
   const withRemoteThreadLock = <A, E, R>(
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -587,12 +588,41 @@ const make = Effect.gen(function* () {
       environmentId,
       request.threadId,
       Effect.gen(function* () {
+        const startedAt = yield* DateTime.now;
         const sent = yield* send();
-        // Record only after the peer accepted the send so a refused send never suppresses a pending Stop.
-        recentRemoteSendAt.set(
-          remoteThreadKey(environmentId, request.threadId),
-          yield* DateTime.now,
-        );
+        // Capture initiation time (not reply arrival) and ignore idempotent replays so pre-cutoff sends never suppress Stop.
+        const key = remoteThreadKey(environmentId, request.threadId);
+        const messageKey = `${key}\u0000${sent.messageId}`;
+        let effectiveSentAt = seenRemoteSendMessages.get(messageKey);
+        if (effectiveSentAt === undefined) {
+          const existingTaskStartedAt =
+            scope.thread === undefined ||
+            (sent.delivery !== "started" && sent.delivery !== "queued")
+              ? undefined
+              : yield* threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
+                  Effect.map(
+                    ({ subagents }) =>
+                      subagents.find(
+                        (task) =>
+                          task.origin === "app_owned" &&
+                          task.remoteChild?.environmentId === environmentId &&
+                          task.remoteChild.threadId === sent.threadId &&
+                          task.remoteChild.runId === sent.runId,
+                      )?.startedAt ?? undefined,
+                  ),
+                  Effect.orElseSucceed(() => undefined),
+                );
+          effectiveSentAt = existingTaskStartedAt ?? startedAt;
+          if (seenRemoteSendMessages.size >= 4_096) {
+            const oldest = seenRemoteSendMessages.keys().next().value;
+            if (oldest !== undefined) seenRemoteSendMessages.delete(oldest);
+          }
+          seenRemoteSendMessages.set(messageKey, effectiveSentAt);
+        }
+        const previous = recentRemoteSendAt.get(key);
+        if (previous === undefined || DateTime.isGreaterThan(effectiveSentAt, previous)) {
+          recentRemoteSendAt.set(key, effectiveSentAt);
+        }
         return yield* followUp(scope, environmentId, request, sent);
       }),
     );

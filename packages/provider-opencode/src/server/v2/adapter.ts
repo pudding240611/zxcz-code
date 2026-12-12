@@ -4860,10 +4860,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       let effectiveTurnInput = turnInput;
       let messageText = effectiveTurnInput.resume ? "" : yield* promptText(effectiveTurnInput);
       if (!turnInput.resume && turnInput.resolveLatestMessageText !== undefined) {
+        const stillActive = () => state.active === turn && !turn.interrupted;
         let currentText = turnInput.message.text;
         while (true) {
           const latestText = yield* turnInput.resolveLatestMessageText();
-          if (latestText === null || !sending()) {
+          if (latestText === null || !stillActive()) {
             return yield* lock.withPermit(
               Effect.suspend(() =>
                 state.active === turn

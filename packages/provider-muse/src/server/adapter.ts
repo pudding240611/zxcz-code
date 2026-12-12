@@ -2225,12 +2225,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             let submitText = turnInput.message.text;
             let submitParts = parts;
             if (turnInput.resolveLatestMessageText !== undefined) {
-              const latestText = yield* turnInput.resolveLatestMessageText();
-              if (latestText === null) {
-                yield* eventPermit.withPermits(1)(finish(turn, "interrupted"));
-                return;
-              }
-              if (latestText !== submitText) {
+              while (true) {
+                const latestText = yield* turnInput.resolveLatestMessageText();
+                if (latestText === null) {
+                  yield* eventPermit.withPermits(1)(finish(turn, "interrupted"));
+                  return;
+                }
+                if (latestText === submitText) break;
                 submitText = latestText;
                 submitParts = yield* prompt({ ...turnInput.message, text: latestText });
               }

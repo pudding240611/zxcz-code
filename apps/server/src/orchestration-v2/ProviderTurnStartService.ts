@@ -725,6 +725,103 @@ export const layer: Layer.Layer<
       },
     );
 
+    const settleDisposedUnstartedWake = Effect.fn(
+      "ProviderTurnStartService.settleDisposedUnstartedWake",
+    )(function* (
+      projection: Pick<
+        OrchestrationV2ThreadProjection,
+        "thread" | "runs" | "nodes" | "attempts" | "messages" | "providerTurns"
+      >,
+      run: OrchestrationV2Run,
+    ) {
+      // Retry recovery when an unstarted delegated wake failed its abort write earlier.
+      const runMessage = projection.messages.find(
+        (candidate) => candidate.id === run.userMessageId,
+      );
+      if (
+        runMessage?.delegatedCompletion === undefined ||
+        run.rootNodeId === null ||
+        run.activeAttemptId === null ||
+        projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId)
+      ) {
+        return;
+      }
+      const parentRun = projection.runs.find(
+        (candidate) => candidate.id === runMessage.delegatedCompletion!.parentRunId,
+      );
+      const cohort = parentRun?.delegatedCompletion;
+      const disposed =
+        cohort !== undefined &&
+        (cohort.delivery == null ||
+          cohort.delivery.messageId !== runMessage.id ||
+          cohort.delivery.taskIds.length === 0);
+      if (!disposed) return;
+      const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+      const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
+      if (rootNode === undefined || attempt === undefined) return;
+      const abortedAt = yield* DateTime.now;
+      const written = yield* eventSink.writeIfRunCurrent({
+        threadId: projection.thread.id,
+        runId: run.id,
+        activeAttemptId: attempt.id,
+        expectedStatus: "running",
+        events: [
+          {
+            id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+            type: "run-attempt.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: abortedAt,
+            payload: {
+              ...attempt,
+              status: "interrupted",
+              completedAt: abortedAt,
+            },
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+            type: "node.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: abortedAt,
+            payload: {
+              ...rootNode,
+              status: "interrupted",
+              completedAt: abortedAt,
+            },
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+            type: "run.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: abortedAt,
+            payload: {
+              ...run,
+              status: "interrupted",
+              completedAt: abortedAt,
+            },
+          },
+        ],
+      });
+      if (written.committed) {
+        yield* turnAnalytics
+          .runSettled({
+            runId: run.id,
+            status: "interrupted",
+            completedAt: abortedAt,
+            childrenRunning: false,
+          })
+          .pipe(Effect.ignore);
+      }
+    });
+
     const start = Effect.fn("orchestrationV2.providerTurnStart.start")(function* (
       input: {
         readonly threadId: ThreadId;
@@ -741,95 +838,7 @@ export const layer: Layer.Layer<
         return yield* new ProviderTurnStartError({ runId, cause: `Run ${runId} was not found.` });
       }
       if (run.status === "running") {
-        // Retry recovery when an unstarted delegated wake failed its abort write earlier.
-        const runMessage = projection.messages.find(
-          (candidate) => candidate.id === run.userMessageId,
-        );
-        if (
-          runMessage?.delegatedCompletion !== undefined &&
-          run.rootNodeId !== null &&
-          run.activeAttemptId !== null &&
-          !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId)
-        ) {
-          const parentRun = projection.runs.find(
-            (candidate) => candidate.id === runMessage.delegatedCompletion!.parentRunId,
-          );
-          const cohort = parentRun?.delegatedCompletion;
-          const disposed =
-            cohort !== undefined &&
-            (cohort.delivery == null ||
-              cohort.delivery.messageId !== runMessage.id ||
-              cohort.delivery.taskIds.length === 0);
-          if (disposed) {
-            const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
-            const attempt = projection.attempts.find(
-              (candidate) => candidate.id === run.activeAttemptId,
-            );
-            if (rootNode !== undefined && attempt !== undefined) {
-              const abortedAt = yield* DateTime.now;
-              const written = yield* eventSink.writeIfRunCurrent({
-                threadId: projection.thread.id,
-                runId: run.id,
-                activeAttemptId: attempt.id,
-                expectedStatus: "running",
-                events: [
-                  {
-                    id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-                    type: "run-attempt.updated",
-                    threadId: projection.thread.id,
-                    runId: run.id,
-                    nodeId: rootNode.id,
-                    providerInstanceId: run.providerInstanceId,
-                    occurredAt: abortedAt,
-                    payload: {
-                      ...attempt,
-                      status: "interrupted",
-                      completedAt: abortedAt,
-                    },
-                  },
-                  {
-                    id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-                    type: "node.updated",
-                    threadId: projection.thread.id,
-                    runId: run.id,
-                    nodeId: rootNode.id,
-                    providerInstanceId: run.providerInstanceId,
-                    occurredAt: abortedAt,
-                    payload: {
-                      ...rootNode,
-                      status: "interrupted",
-                      completedAt: abortedAt,
-                    },
-                  },
-                  {
-                    id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-                    type: "run.updated",
-                    threadId: projection.thread.id,
-                    runId: run.id,
-                    nodeId: rootNode.id,
-                    providerInstanceId: run.providerInstanceId,
-                    occurredAt: abortedAt,
-                    payload: {
-                      ...run,
-                      status: "interrupted",
-                      completedAt: abortedAt,
-                    },
-                  },
-                ],
-              });
-              if (written.committed) {
-                yield* turnAnalytics
-                  .runSettled({
-                    runId: run.id,
-                    status: "interrupted",
-                    completedAt: abortedAt,
-                    childrenRunning: false,
-                  })
-                  .pipe(Effect.ignore);
-              }
-            }
-          }
-        }
+        yield* settleDisposedUnstartedWake(projection, run);
         return;
       }
       if (run.status !== "starting") {
@@ -3220,11 +3229,15 @@ export const layer: Layer.Layer<
           const run = projection.runs.find((candidate) => candidate.id === runId);
           if (
             run === undefined ||
-            run.status !== "starting" ||
             run.activeAttemptId !== attemptId ||
             run.rootNodeId !== rootNodeId
           )
             return;
+          if (run.status === "running") {
+            yield* settleDisposedUnstartedWake(projection, run);
+            return;
+          }
+          if (run.status !== "starting") return;
           const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
           const attempt = projection.attempts.find(
             (candidate) => candidate.id === run.activeAttemptId,

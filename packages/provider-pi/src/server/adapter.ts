@@ -3677,11 +3677,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   activePayload !== null &&
                   turnInput.resolveLatestMessageText !== undefined
                 ) {
-                  const latestText = yield* turnInput.resolveLatestMessageText();
-                  if (latestText === null) {
-                    return null;
-                  }
-                  if (latestText !== turnInput.message.text) {
+                  let currentText = turnInput.message.text;
+                  while (true) {
+                    const latestText = yield* turnInput.resolveLatestMessageText();
+                    if (latestText === null) {
+                      return null;
+                    }
+                    if (latestText === currentText) break;
                     activePayload = yield* resolvePromptPayload(
                       latestText,
                       turnInput.message.attachments,
@@ -3689,6 +3691,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     activeTurn.promptMayBeCommandOnly = activePayload.message
                       .trimStart()
                       .startsWith("/");
+                    currentText = latestText;
                   }
                 }
                 pendingWake = null;
