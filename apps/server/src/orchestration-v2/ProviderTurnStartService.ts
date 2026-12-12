@@ -725,6 +725,8 @@ export const layer: Layer.Layer<
       },
     );
 
+    const failedUnstartedWakeAttempts = new Set<RunAttemptId>();
+
     const settleDisposedUnstartedWake = Effect.fn(
       "ProviderTurnStartService.settleDisposedUnstartedWake",
     )(function* (
@@ -741,9 +743,15 @@ export const layer: Layer.Layer<
       if (
         runMessage?.delegatedCompletion === undefined ||
         run.rootNodeId === null ||
-        run.activeAttemptId === null ||
-        projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId)
+        run.activeAttemptId === null
       ) {
+        return;
+      }
+      const recordedAbortFailure = failedUnstartedWakeAttempts.has(run.activeAttemptId);
+      const attemptProviderTurns = projection.providerTurns.filter(
+        (turn) => turn.runAttemptId === run.activeAttemptId,
+      );
+      if (!recordedAbortFailure && attemptProviderTurns.length > 0) {
         return;
       }
       const parentRun = projection.runs.find(
@@ -755,17 +763,37 @@ export const layer: Layer.Layer<
         (cohort.delivery == null ||
           cohort.delivery.messageId !== runMessage.id ||
           cohort.delivery.taskIds.length === 0);
-      if (!disposed) return;
+      if (!disposed && !recordedAbortFailure) return;
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
       if (rootNode === undefined || attempt === undefined) return;
       const abortedAt = yield* DateTime.now;
+      const providerTurnAbortEvents: Array<OrchestrationV2DomainEvent> = [];
+      for (const providerTurn of attemptProviderTurns) {
+        if (providerTurn.status !== "pending" && providerTurn.status !== "running") continue;
+        providerTurnAbortEvents.push({
+          id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+          type: "provider-turn.updated",
+          threadId: projection.thread.id,
+          runId: run.id,
+          nodeId: rootNode.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: abortedAt,
+          payload: {
+            ...providerTurn,
+            status: "interrupted",
+            completedAt: abortedAt,
+            promptDropped: true,
+          },
+        });
+      }
       const written = yield* eventSink.writeIfRunCurrent({
         threadId: projection.thread.id,
         runId: run.id,
         activeAttemptId: attempt.id,
         expectedStatus: "running",
         events: [
+          ...providerTurnAbortEvents,
           {
             id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
             type: "run-attempt.updated",
@@ -810,6 +838,7 @@ export const layer: Layer.Layer<
           },
         ],
       });
+      failedUnstartedWakeAttempts.delete(attempt.id);
       if (written.committed) {
         yield* turnAnalytics
           .runSettled({
@@ -2558,12 +2587,6 @@ export const layer: Layer.Layer<
       yield* refreshDelegatedCompletionUserText;
       const resolveActiveDelegatedCompletionUserText = Effect.gen(function* () {
         for (let readAttempt = 0; readAttempt < 3; readAttempt += 1) {
-          const currentMessage =
-            providerMessage.delegatedCompletion === undefined
-              ? undefined
-              : yield* projectionStore
-                  .getRunMessage(projection.thread.id, run.id)
-                  .pipe(Effect.orElseSucceed(() => undefined));
           if (
             !(yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))
           ) {
@@ -2577,29 +2600,39 @@ export const layer: Layer.Layer<
             return null;
           }
           const delegated = providerMessage.delegatedCompletion;
-          if (delegated !== undefined) {
-            const parentRun = yield* projectionStore
-              .getRun(projection.thread.id, delegated.parentRunId)
-              .pipe(Effect.orElseSucceed(() => undefined));
-            const cohort = parentRun?.delegatedCompletion;
-            if (
-              cohort !== undefined &&
-              (cohort.delivery == null ||
-                cohort.delivery.messageId !== providerMessage.id ||
-                cohort.delivery.taskIds.length === 0)
-            ) {
-              return null;
-            }
-            const expectedTaskIds = cohort?.delivery?.taskIds;
-            const messageTaskIds = currentMessage?.delegatedCompletion?.taskIds;
-            if (
-              expectedTaskIds !== undefined &&
-              messageTaskIds !== undefined &&
-              (expectedTaskIds.length !== messageTaskIds.length ||
-                expectedTaskIds.some((taskId, index) => messageTaskIds[index] !== taskId))
-            ) {
-              continue;
-            }
+          if (delegated === undefined) {
+            return applyDelegatedCompletionMessage(undefined);
+          }
+          const currentMessageOption = yield* projectionStore
+            .getRunMessage(projection.thread.id, run.id)
+            .pipe(Effect.option);
+          if (Option.isNone(currentMessageOption) || currentMessageOption.value === undefined) {
+            continue;
+          }
+          const currentMessage = currentMessageOption.value;
+          const parentRunOption = yield* projectionStore
+            .getRun(projection.thread.id, delegated.parentRunId)
+            .pipe(Effect.option);
+          if (Option.isNone(parentRunOption) || parentRunOption.value === undefined) {
+            continue;
+          }
+          const cohort = parentRunOption.value.delegatedCompletion;
+          if (
+            cohort === undefined ||
+            cohort.delivery == null ||
+            cohort.delivery.messageId !== providerMessage.id ||
+            cohort.delivery.taskIds.length === 0
+          ) {
+            return null;
+          }
+          const expectedTaskIds = cohort.delivery.taskIds;
+          const messageTaskIds = currentMessage.delegatedCompletion?.taskIds;
+          if (
+            messageTaskIds === undefined ||
+            expectedTaskIds.length !== messageTaskIds.length ||
+            expectedTaskIds.some((taskId, index) => messageTaskIds[index] !== taskId)
+          ) {
+            continue;
           }
           return applyDelegatedCompletionMessage(currentMessage);
         }
@@ -2683,7 +2716,18 @@ export const layer: Layer.Layer<
             })
             .pipe(Effect.ignore);
         }
-      }).pipe(Effect.tapError(() => Effect.sync(onAbortWriteFailed)));
+      }).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            if (failedUnstartedWakeAttempts.size >= 4_096) {
+              const oldest = failedUnstartedWakeAttempts.values().next().value;
+              if (oldest !== undefined) failedUnstartedWakeAttempts.delete(oldest);
+            }
+            failedUnstartedWakeAttempts.add(attempt.id);
+            onAbortWriteFailed();
+          }),
+        ),
+      );
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
         (subagent) =>

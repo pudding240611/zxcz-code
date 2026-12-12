@@ -9583,6 +9583,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           status,
           startedAt: context.startedAt,
           completedAt,
+          ...(status === "interrupted" && context.abortedBeforePrompt === true
+            ? { promptDropped: true as const }
+            : {}),
           ...(status === "running" || status === "pending"
             ? {}
             : {
@@ -9894,6 +9897,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   providerTurnId: context.providerTurnId,
                   runOrdinal: context.input.runOrdinal,
                   status: settledStatus,
+                  ...(settledStatus === "interrupted" && context.abortedBeforePrompt === true
+                    ? { promptDropped: true as const }
+                    : {}),
                   failure: null,
                   threadDisposition,
                 },

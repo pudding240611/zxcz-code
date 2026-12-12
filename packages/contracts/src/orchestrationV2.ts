@@ -4057,6 +4057,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     modelSelection: ModelSelection,
     remoteChild: OrchestrationV2RemoteTaskChild,
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+    startedAt: Schema.optional(Schema.DateTimeUtc),
   }),
   /**
    * Completes a delegated task that ran in a linked environment, with what its

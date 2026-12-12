@@ -11242,6 +11242,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.title === undefined ? {} : { title: command.title }),
       ordinal: (yield* subagentCount(command.parentThreadId)) + 1,
     });
+    const taskStartedAt = command.startedAt ?? now;
     const common = {
       threadId: command.parentThreadId,
       runId: parentRun.id,
@@ -11268,7 +11269,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeItemRef: null,
         runtimeRequestId: null,
         checkpointScopeId: null,
-        startedAt: now,
+        startedAt: taskStartedAt,
         completedAt: null,
       },
     });
@@ -11295,7 +11296,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         status: "running",
         result: null,
-        startedAt: now,
+        startedAt: taskStartedAt,
         completedAt: null,
         updatedAt: now,
       },
@@ -11315,7 +11316,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal: yield* nextTurnItemOrdinal(parentProjection),
         status: "running",
         title: command.title ?? taskTitle,
-        startedAt: now,
+        startedAt: taskStartedAt,
         completedAt: null,
         updatedAt: now,
         type: "subagent",

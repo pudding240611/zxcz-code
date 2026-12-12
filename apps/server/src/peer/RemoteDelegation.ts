@@ -499,6 +499,7 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     request: Pick<OrchestratorMcpThreadSendInput, "message" | "clientRequestId">,
     sent: OrchestratorMcpThreadSendResult,
+    startedAt: DateTime.Utc,
   ) {
     // A steer joins a run that is already some task's, or no one's.
     if (scope.thread === undefined || (sent.delivery !== "started" && sent.delivery !== "queued"))
@@ -542,6 +543,7 @@ const make = Effect.gen(function* () {
           runId: sent.runId,
         },
         completionWake: "always",
+        startedAt,
       })
       .pipe(
         Effect.tapError((cause) =>
@@ -623,7 +625,7 @@ const make = Effect.gen(function* () {
         if (previous === undefined || DateTime.isGreaterThan(effectiveSentAt, previous)) {
           recentRemoteSendAt.set(key, effectiveSentAt);
         }
-        return yield* followUp(scope, environmentId, request, sent);
+        return yield* followUp(scope, environmentId, request, sent, effectiveSentAt);
       }),
     );
   });

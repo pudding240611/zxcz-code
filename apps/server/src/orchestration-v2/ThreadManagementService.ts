@@ -1951,17 +1951,13 @@ const make = Effect.gen(function* () {
     const targetSubagentIds = input.progress?.targetSubagentIds;
     const targetSubagents = subagents.filter((task) => {
       if (targetSubagentIds !== undefined && !targetSubagentIds.has(task.id)) return false;
+      if (stopCommittedAt !== undefined && task.startedAt !== null) {
+        return !DateTime.isGreaterThan(task.startedAt, stopCommittedAt);
+      }
       if (
         input.excludedSourceRunIds !== undefined &&
         task.runId !== null &&
         input.excludedSourceRunIds.has(task.runId)
-      ) {
-        return false;
-      }
-      if (
-        stopCommittedAt !== undefined &&
-        task.startedAt !== null &&
-        DateTime.isGreaterThan(task.startedAt, stopCommittedAt)
       ) {
         return false;
       }
@@ -1979,12 +1975,11 @@ const make = Effect.gen(function* () {
           return [];
         }
         const isPostCutoff =
-          (stopCommittedAt !== undefined &&
-            task.startedAt !== null &&
-            DateTime.isGreaterThan(task.startedAt, stopCommittedAt)) ||
-          (input.excludedSourceRunIds !== undefined &&
-            task.runId !== null &&
-            input.excludedSourceRunIds.has(task.runId));
+          stopCommittedAt !== undefined && task.startedAt !== null
+            ? DateTime.isGreaterThan(task.startedAt, stopCommittedAt)
+            : input.excludedSourceRunIds !== undefined &&
+              task.runId !== null &&
+              input.excludedSourceRunIds.has(task.runId);
         return isPostCutoff
           ? [`${task.remoteChild.environmentId}\0${task.remoteChild.threadId}`]
           : [];
