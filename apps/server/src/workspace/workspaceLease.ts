@@ -157,6 +157,7 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
   const spellings = new Set<string>([path.resolve(target)]);
   const traversedLinks = new Set<string>();
   let hops = 0;
+  let missingDepth = 0;
 
   while (queue.length > 0) {
     const seg = queue.shift()!;
@@ -166,30 +167,21 @@ export const expandSymlinkHops = Effect.fnUntraced(function* (
         traversedLinks.add(path.join(currentRoot, ...stack));
       }
       stack.pop();
+      if (missingDepth > 0) missingDepth -= 1;
+      continue;
+    }
+    if (missingDepth > 0) {
+      stack.push(seg);
+      missingDepth += 1;
       continue;
     }
     const candidate = path.join(currentRoot, ...stack, seg);
     const stat = yield* fileSystem.lstat(candidate).pipe(Effect.option);
     if (Option.isNone(stat)) {
-      const remaining = [seg, ...queue];
-      for (const part of remaining) {
-        if (part === "" || part === ".") continue;
-        if (part === "..") {
-          if (stack.length > 0) {
-            traversedLinks.add(path.join(currentRoot, ...stack));
-          }
-          stack.pop();
-        } else stack.push(part);
-      }
-      const finalPath = path.join(currentRoot, ...stack);
-      spellings.add(finalPath);
-      return {
-        spellings: [...spellings],
-        traversedLinks: [...traversedLinks],
-        resolved: finalPath,
-        hitNetworkPath: isNetworkPath(finalPath),
-        hitLoopOrLimit: false,
-      };
+      // Keep walking so a subsequent `..` that returns to an existing ancestor still screens symlinks.
+      stack.push(seg);
+      missingDepth = 1;
+      continue;
     }
     if (stat.value.type !== "SymbolicLink") {
       stack.push(seg);

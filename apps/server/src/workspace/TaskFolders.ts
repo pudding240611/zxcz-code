@@ -52,6 +52,7 @@ import {
   removeEmptyDirectory,
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
+import { findNearestLocalGitMetadata } from "../vcs/worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
@@ -61,6 +62,7 @@ import {
   allPathSpellings,
   allPathSpellingsWithLinks,
   containsPath,
+  expandSymlinkHops,
   withWorkspaceLease,
 } from "./workspaceLease.ts";
 
@@ -379,8 +381,19 @@ const make = Effect.gen(function* () {
   // Set when the administrator's limit leaves no thread in Full access: "Example Corp limits…".
   const fullAccessOff = managedRuntimeModeDenial(managedPolicy.summary, "full-access");
 
+  const hasUnsafeNetworkPath = Effect.fnUntraced(function* (target: string) {
+    if (isNetworkPath(target)) return true;
+    const expanded = yield* expandSymlinkHops(fileSystem, path, target);
+    return expanded.hitNetworkPath || expanded.hitLoopOrLimit || isNetworkPath(expanded.resolved);
+  });
   const exists = (target: string) =>
-    fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false));
+    hasUnsafeNetworkPath(target).pipe(
+      Effect.flatMap((unsafe) =>
+        unsafe
+          ? Effect.succeed(false)
+          : fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false)),
+      ),
+    );
   const isRepository = (folder: string) => exists(path.join(folder, ".git"));
   const occupied = Effect.fnUntraced(function* (target: string) {
     if (!(yield* exists(target))) return false;
@@ -945,6 +958,19 @@ const make = Effect.gen(function* () {
     });
     // The project's own teardown goes first; what it leaves is removed below as usual. Only when
     // every checkout may go: the command cannot be told which ones to keep.
+    const isUnsafeNetworkCheckout = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
+      if (
+        (yield* hasUnsafeNetworkPath(checkout.worktreePath)) ||
+        (yield* hasUnsafeNetworkPath(checkout.repositoryPath))
+      ) {
+        return true;
+      }
+      const meta = yield* findNearestLocalGitMetadata(checkout.worktreePath).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      return meta.kind === "unsafe_network";
+    });
     const layout = laidOut
       ? yield* layoutCommand(taskFolder, "remove", input.projectCommands)
       : null;
@@ -962,6 +988,7 @@ const make = Effect.gen(function* () {
       ];
       const allGo = Effect.gen(function* () {
         for (const checkout of checkouts) {
+          if (yield* isUnsafeNetworkCheckout(checkout)) return false;
           if (!(yield* exists(checkout.worktreePath))) continue;
           if ((yield* verdict(checkout)).keep !== null) return false;
         }
@@ -987,6 +1014,13 @@ const make = Effect.gen(function* () {
       }
     }
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
+      if (yield* isUnsafeNetworkCheckout(checkout)) {
+        kept.push({
+          path: checkout.worktreePath,
+          reason: "Refusing to inspect or remove a checkout targeting a network path.",
+        });
+        return false;
+      }
       if (!(yield* exists(checkout.worktreePath))) {
         yield* git
           .pruneWorktrees({ cwd: checkout.repositoryPath })

@@ -62,13 +62,18 @@ import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirect
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
-import { isLinkedWorktree, removeLinkedWorktree } from "./vcs/worktreeRemoval.ts";
+import {
+  findNearestLocalGitMetadata,
+  isLinkedWorktree,
+  removeLinkedWorktree,
+} from "./vcs/worktreeRemoval.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import {
   allPathSpellings,
   allPathSpellingsWithLinks,
   canonicalizeExistingAncestor,
   expandSymlinkHops,
+  resolveSafeLocalPath,
   withWorkspaceLease,
   withWorktreeRemoveReservation,
 } from "./workspace/workspaceLease.ts";
@@ -2162,7 +2167,7 @@ const make = Effect.gen(function* () {
       }
       // A worktree may already be gone; its refs live in the shared repository.
       for (const cwd of [row.cwd, row.worktreePath, row.workspaceRoot]) {
-        if (cwd === null) continue;
+        if (cwd === null || isNetworkPath(cwd)) continue;
         const key = path.resolve(cwd);
         const owned = targets.get(key) ?? new Set<string>();
         for (const prefix of prefixes) owned.add(prefix);
@@ -2172,16 +2177,37 @@ const make = Effect.gen(function* () {
     const repositories = new Map<string, { cwd: string; prefixes: Set<string> }>();
     for (const [cwd, prefixes] of targets) {
       yield* Effect.gen(function* () {
-        if (!(yield* fs.exists(cwd))) return;
+        if (isNetworkPath(cwd)) return;
+        const expandedCwd = yield* expandSymlinkHops(fs, path, cwd);
+        if (
+          expandedCwd.hitNetworkPath ||
+          expandedCwd.hitLoopOrLimit ||
+          isNetworkPath(expandedCwd.resolved)
+        ) {
+          return;
+        }
+        const cwdMeta = yield* findNearestLocalGitMetadata(expandedCwd.resolved).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        );
+        if (cwdMeta.kind === "unsafe_network") return;
+        if (!(yield* fs.exists(expandedCwd.resolved))) return;
         const result = yield* git.execute({
           operation: "StorageCleanup.checkpointRepository",
-          cwd,
+          cwd: expandedCwd.resolved,
           args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
           allowNonZeroExit: true,
         });
         if (result.exitCode !== 0) return;
-        const commonDir = yield* fs.realPath(result.stdout.trim());
-        const repository = repositories.get(commonDir) ?? { cwd, prefixes: new Set<string>() };
+        const rawCommonDir = result.stdout.replace(/\r?\n$/, "");
+        if (rawCommonDir.length === 0 || isNetworkPath(rawCommonDir)) return;
+        const commonDirOption = yield* resolveSafeLocalPath(fs, path, rawCommonDir);
+        if (Option.isNone(commonDirOption)) return;
+        const commonDir = commonDirOption.value;
+        const repository = repositories.get(commonDir) ?? {
+          cwd: expandedCwd.resolved,
+          prefixes: new Set<string>(),
+        };
         for (const prefix of prefixes) repository.prefixes.add(prefix);
         repositories.set(commonDir, repository);
       }).pipe(

@@ -24,7 +24,11 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
-import { withWorktreeBindReservation, withWorktreeRemoveReservation } from "./workspaceLease.ts";
+import {
+  expandSymlinkHops,
+  withWorktreeBindReservation,
+  withWorktreeRemoveReservation,
+} from "./workspaceLease.ts";
 import {
   approveLayoutCommands,
   layerTaskFoldersWithGit,
@@ -1737,6 +1741,12 @@ it.effect("preserves literal backslashes in POSIX symlink names during occupancy
         yield* TaskFolders.findWorktreeThreadIds([{ threadId, worktreePath: dirEscape }], worktree),
         [threadId],
       );
+
+      // Missing-tail traversal returning via `..` must resume screening subsequent network symlinks.
+      const uncLink = path.join(root, "unc-link");
+      yield* fs.symlink("//evil.example/share/wt", uncLink);
+      const expandedMissing = yield* expandSymlinkHops(fs, path, `${root}/missing/../unc-link`);
+      assert.isTrue(expandedMissing.hitNetworkPath);
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );
