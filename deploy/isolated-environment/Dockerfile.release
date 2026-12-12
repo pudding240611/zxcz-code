@@ -2,10 +2,10 @@
 # CLI archive instead of compiling the monorepo from source.
 # Select with: ZX_DOCKERFILE=Dockerfile.release docker compose up -d --build server
 FROM debian:trixie-slim AS package
-ARG ZX_VERSION=0.1.14-fork.30
+ARG ZX_VERSION=0.1.14-fork.32
 ARG ZX_RELEASE_REPO=pudding240611/zxcz-code
-ARG ZX_RELEASE_SHA256_X64=248c6a105a3614f539a9be4238c5097e324961bdd377d1012dfec80def034e0b
-ARG ZX_RELEASE_SHA256_ARM64=53624b03933eb39118ebb9ede00e131b96b639851ce186ebf86de0981f818adb
+ARG ZX_RELEASE_SHA256_X64=4c318894aaded8b2901c0a349fcf3f0b3538743c882b804ed683a5916a662309
+ARG ZX_RELEASE_SHA256_ARM64=e20424b639018cfd8860f770b1f9bdfbb1d3d6171c3e267359de66472ce6fb72
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
