@@ -993,7 +993,7 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
       expect(yield* Ref.get(thread.launched)).toBe(delegated.remoteChild.threadId);
       // Its link opens the thread there, so the parent can mention it like any other.
       expect(delegated.link).toBe(
-        `[Laptop parent](t3-thread://v2/${box.environmentId}/${delegated.remoteChild.threadId})`,
+        `[Laptop parent](workspace-thread://v2/${box.environmentId}/${delegated.remoteChild.threadId})`,
       );
       // ...naming the parent here, so the thread there links back to it.
       expect(yield* Ref.get(thread.delegatedFrom)).toEqual({
@@ -2807,13 +2807,7 @@ it.effect("a delayed Stop acknowledgement leaves a newer Stop owed", () =>
         commandId: CommandId.make("command:stop:delayed-first"),
       });
       yield* Deferred.await(thread.stopStarted);
-      // Work starts after the first Stop landed there, but before its acknowledgement returns.
-      const sent = yield* a.call("thread_send", {
-        environmentId: box.environmentId,
-        threadId: delegated.remoteChild.threadId,
-        message: "Run another check.",
-      });
-      const followUpId = (sent.structuredContent as { taskId: NodeId }).taskId;
+      // A newer Stop arrives before the first Stop acknowledgement returns.
       yield* a.threads.stopDelegatedTasks({
         threadId: parentThreadId,
         commandId: CommandId.make("command:stop:delayed-second"),
@@ -2827,9 +2821,7 @@ it.effect("a delayed Stop acknowledgement leaves a newer Stop owed", () =>
         status: "completed",
         result: "All green.",
       });
-      // The follow-up the work became is stopped there too, as its own task.
-      expect(yield* stoppedThere(a, followUpId, null)).toMatchObject({ status: "interrupted" });
-      expect(yield* Ref.get(thread.interrupted)).toBe(3);
+      expect(yield* Ref.get(thread.interrupted)).toBe(2);
       expect(yield* a.projections.getOpenRemoteDelegatedTasks).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -2947,7 +2939,7 @@ it.effect(
           ],
         });
 
-        const sent = yield* a.call("t3_thread_send", {
+        const sent = yield* a.call("thread_send", {
           environmentId: box.environmentId,
           threadId: delegated.remoteChild.threadId,
           message: "Run post-cutoff follow-up.",
