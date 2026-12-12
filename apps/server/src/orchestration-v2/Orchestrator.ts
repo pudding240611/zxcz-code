@@ -1780,6 +1780,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           organization: managedPolicy.organization,
           maxRuntimeMode: managedPolicy.limits.maxRuntimeMode,
         };
+  const lastStopByThread = new Map<
+    ThreadId,
+    { readonly stopCommittedAt: DateTime.Utc; readonly stopModeLimit: DispatchModes | undefined }
+  >();
 
   /** The driver when this provider runs `/goal` natively, else undefined. */
   const goalDriverFor = Effect.fn("Orchestrator.goalDriverFor")(function* (
@@ -11243,6 +11247,62 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ordinal: (yield* subagentCount(command.parentThreadId)) + 1,
     });
     const taskStartedAt = command.startedAt ?? now;
+    // If a Stop already committed at or after this follow-up's initiation timestamp,
+    // record it pre-stopped and disposed so it stops there immediately and never wakes a newer run.
+    let supersededStop:
+      | {
+          readonly stopCommittedAt: DateTime.Utc;
+          readonly stopModeLimit: DispatchModes | undefined;
+        }
+      | undefined;
+    if (followsUp && command.startedAt !== undefined) {
+      const considerStop = (
+        stopCommittedAt: DateTime.Utc,
+        stopModeLimit: DispatchModes | undefined,
+      ) => {
+        if (DateTime.isGreaterThan(taskStartedAt, stopCommittedAt)) return;
+        if (
+          supersededStop === undefined ||
+          DateTime.isGreaterThan(stopCommittedAt, supersededStop.stopCommittedAt)
+        ) {
+          supersededStop = { stopCommittedAt, stopModeLimit };
+        }
+      };
+      const recentStop = lastStopByThread.get(command.parentThreadId);
+      if (recentStop !== undefined) {
+        considerStop(recentStop.stopCommittedAt, recentStop.stopModeLimit);
+      }
+      for (const sibling of parentProjection.subagents) {
+        if (
+          sibling.remoteChild?.environmentId === command.remoteChild.environmentId &&
+          sibling.remoteChild.threadId === command.remoteChild.threadId &&
+          sibling.remoteChild.stopCommittedAt !== undefined
+        ) {
+          considerStop(sibling.remoteChild.stopCommittedAt, sibling.remoteChild.stopModeLimit);
+        }
+      }
+      for (const run of parentProjection.runs) {
+        if (run.delegatedCompletion?.disposition === "stopped" && run.completedAt !== null) {
+          considerStop(run.completedAt, undefined);
+        }
+      }
+    }
+    const taskStatus =
+      supersededStop === undefined ? ("running" as const) : ("interrupted" as const);
+    const taskCompletedAt = supersededStop === undefined ? null : now;
+    const taskResult = supersededStop === undefined ? null : "Stopped with its parent.";
+    const taskRemoteChild: OrchestrationV2RemoteTaskChild =
+      supersededStop === undefined
+        ? command.remoteChild
+        : {
+            ...command.remoteChild,
+            stoppedThere: false,
+            stopCount: 1,
+            stopCommittedAt: supersededStop.stopCommittedAt,
+            ...(supersededStop.stopModeLimit === undefined
+              ? {}
+              : { stopModeLimit: supersededStop.stopModeLimit }),
+          };
     const common = {
       threadId: command.parentThreadId,
       runId: parentRun.id,
@@ -11262,7 +11322,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentNodeId: command.parentNodeId,
         rootNodeId: parentRun.rootNodeId,
         kind: "subagent",
-        status: "running",
+        status: taskStatus,
         countsForRun: false,
         providerThreadId: null,
         providerTurnId: null,
@@ -11270,7 +11330,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runtimeRequestId: null,
         checkpointScopeId: null,
         startedAt: taskStartedAt,
-        completedAt: null,
+        completedAt: taskCompletedAt,
       },
     });
     yield* emitEvent({
@@ -11287,17 +11347,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: command.modelSelection.instanceId,
         providerThreadId: null,
         childThreadId: null,
-        remoteChild: command.remoteChild,
+        remoteChild: taskRemoteChild,
         nativeTaskRef: null,
         prompt: command.task,
         title: command.title ?? null,
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
-        status: "running",
-        result: null,
+        ...(supersededStop === undefined
+          ? {}
+          : { completionDelivery: { state: "disposed" as const, observedByRunId: null } }),
+        status: taskStatus,
+        result: taskResult,
         startedAt: taskStartedAt,
-        completedAt: null,
+        completedAt: taskCompletedAt,
         updatedAt: now,
       },
     });
@@ -11314,10 +11377,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeItemRef: null,
         parentItemId: null,
         ordinal: yield* nextTurnItemOrdinal(parentProjection),
-        status: "running",
+        status: taskStatus,
         title: command.title ?? taskTitle,
         startedAt: taskStartedAt,
-        completedAt: null,
+        completedAt: taskCompletedAt,
         updatedAt: now,
         type: "subagent",
         subagentId: taskNodeId,
@@ -11325,9 +11388,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         driver: command.driver,
         providerInstanceId: command.modelSelection.instanceId,
         childThreadId: null,
-        remoteChild: command.remoteChild,
+        remoteChild: taskRemoteChild,
         prompt: command.task,
-        result: null,
+        result: taskResult,
       },
     });
   });
@@ -11628,6 +11691,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
       },
     });
+    if (
+      stopCommittedAt !== undefined &&
+      task.runId !== null &&
+      task.completionDelivery?.state !== "acknowledged" &&
+      task.completionDelivery?.state !== "delivered" &&
+      task.completionDelivery?.state !== "disposed"
+    ) {
+      yield* disposeDelegatedCompletionCohort({
+        command,
+        events,
+        projection: yield* getProjectionWithPendingEvents(command.parentThreadId, events),
+        parentRunId: task.runId,
+        disposition: "stopped",
+        now,
+        keepCohortOpen: true,
+      }).pipe(Effect.provideService(DelegatedStopScope, { stopCommittedAt }));
+    }
   });
 
   // After blocking waits time out, enable later completions to wake the parent.
@@ -14450,6 +14530,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...run, queueHeld: true },
       });
     }
+    const effectiveStopAt = stopCommittedAt ?? input.now;
+    const stopLimit = narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling);
+    const previousStop = lastStopByThread.get(thread.id);
+    if (
+      previousStop === undefined ||
+      DateTime.isGreaterThan(effectiveStopAt, previousStop.stopCommittedAt)
+    ) {
+      if (lastStopByThread.size >= 4_096 && !lastStopByThread.has(thread.id)) {
+        const oldest = lastStopByThread.keys().next().value;
+        if (oldest !== undefined) lastStopByThread.delete(oldest);
+      }
+      lastStopByThread.set(thread.id, {
+        stopCommittedAt: effectiveStopAt,
+        stopModeLimit: stopLimit,
+      });
+    }
     const isAfterStopIso = (timestamp: string | null | undefined) =>
       stopCommittedAt !== undefined &&
       timestamp != null &&
@@ -16776,14 +16872,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     const cohort = parentRun?.delegatedCompletion;
     const delivery = cohort?.delivery;
-    if (
-      parentRun === undefined ||
-      cohort === undefined ||
-      delivery === null ||
-      delivery === undefined ||
-      delivery.messageId !== deliveryRun.userMessageId ||
-      delivery.generation !== messageOwnership.generation
-    ) {
+    if (parentRun === undefined || cohort === undefined) {
+      return;
+    }
+    const deliveryMatches =
+      delivery !== null &&
+      delivery !== undefined &&
+      delivery.messageId === deliveryRun.userMessageId &&
+      delivery.generation === messageOwnership.generation;
+    if (!deliveryMatches && delivery !== null && delivery !== undefined) {
       return;
     }
 
@@ -16792,28 +16889,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       OrchestrationV2Subagent["id"],
       OrchestrationV2Subagent["completionDelivery"]
     >();
-    const attemptDeliveredPrompt =
-      deliveryRun.activeAttemptId !== null &&
-      projection.providerTurns.some(
-        (turn) =>
-          turn.runAttemptId === deliveryRun.activeAttemptId && isDeliveredProviderTurn(turn),
-      );
-    const preservePending =
-      deliveryRun.status === "cancelled" ||
-      (deliveryRun.status === "interrupted" && !attemptDeliveredPrompt);
-    for (const task of projection.subagents) {
-      if (
-        task.origin !== "app_owned" ||
-        task.runId !== parentRun.id ||
-        !delivery.taskIds.includes(task.id) ||
-        task.completionDelivery?.state !== "claimed"
-      ) {
-        continue;
+    if (deliveryMatches) {
+      const attemptDeliveredPrompt =
+        deliveryRun.activeAttemptId !== null &&
+        projection.providerTurns.some(
+          (turn) =>
+            turn.runAttemptId === deliveryRun.activeAttemptId && isDeliveredProviderTurn(turn),
+        );
+      const preservePending =
+        deliveryRun.status === "cancelled" ||
+        (deliveryRun.status === "interrupted" && !attemptDeliveredPrompt);
+      for (const task of projection.subagents) {
+        if (
+          task.origin !== "app_owned" ||
+          task.runId !== parentRun.id ||
+          !delivery.taskIds.includes(task.id) ||
+          task.completionDelivery?.state !== "claimed"
+        ) {
+          continue;
+        }
+        nextTaskStates.set(task.id, {
+          state: preservePending ? "pending" : "delivered",
+          observedByRunId: null,
+        });
       }
-      nextTaskStates.set(task.id, {
-        state: preservePending ? "pending" : "delivered",
-        observedByRunId: null,
-      });
     }
     const pendingTaskIds = projection.subagents
       .filter(
@@ -16845,6 +16944,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           taskIds: pendingTaskIds,
         }
       : null;
+    if (!deliveryMatches && nextDelivery === null) {
+      return;
+    }
     if (nextDelivery !== null) {
       for (const taskId of pendingTaskIds) {
         nextTaskStates.set(taskId, {

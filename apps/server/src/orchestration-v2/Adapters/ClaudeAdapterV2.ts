@@ -10258,6 +10258,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly completedAt: DateTime.Utc;
           readonly failure?: OrchestrationV2ProviderFailure;
           readonly threadDisposition?: "reusable" | "broken";
+          readonly promptDropped?: boolean;
           readonly result?: SDKResultMessage;
         }) {
           // A turn stopped by the retry budget settles as failed with the retry's error.
@@ -10505,6 +10506,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   providerTurnId: input.context.providerTurnId,
                   runOrdinal: input.context.input.runOrdinal,
                   status: input.status,
+                  ...(input.status === "interrupted" && input.promptDropped === true
+                    ? { promptDropped: true as const }
+                    : {}),
                   failure: null,
                   threadDisposition,
                 };
@@ -10519,6 +10523,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: input.status,
                     completedAt: input.completedAt,
                   }),
+                  ...(input.status === "interrupted" && input.promptDropped === true
+                    ? { promptDropped: true as const }
+                    : {}),
                   turnTokenUsage: normalizeClaudeTurnTokenUsage(
                     input.result,
                     input.context.subagentsByTaskId.size > 0 ||
@@ -14913,6 +14920,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   context,
                   status: "interrupted",
                   completedAt: yield* DateTime.now,
+                  promptDropped: true,
                 });
                 return;
               }
