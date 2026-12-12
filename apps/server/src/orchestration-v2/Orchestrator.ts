@@ -4160,6 +4160,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly disposition: "stopped" | "disposed";
     readonly now: DateTime.Utc;
     readonly cancelQueuedDelivery?: boolean;
+    readonly keepCohortOpen?: boolean;
     // An interrupted or cancelled wake disposes only the results it carried. The cohort stays
     // open, and its delivery stays the wake's, so the wake's terminal reserves any sibling's result.
     readonly interruptedWakeTaskIds?: ReadonlyArray<NodeId>;
@@ -4211,35 +4212,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       wakeTaskIds === undefined &&
       delivery !== null &&
       remainingDeliveryTaskIds.length !== delivery.taskIds.length;
+    const closeCohort = keptTaskIds.size === 0 && input.keepCohortOpen !== true;
     const cancelQueuedWake =
       input.cancelQueuedDelivery !== false &&
       deliveryRun?.status === "queued" &&
-      (keptTaskIds.size === 0 || (prunedDelivery && remainingDeliveryTaskIds.length === 0));
-    const clearDelivery =
-      keptTaskIds.size === 0 || (prunedDelivery && remainingDeliveryTaskIds.length === 0);
-    const nextCohort =
-      keptTaskIds.size === 0
-        ? ({
-            disposition: cohort?.disposition === "disposed" ? "disposed" : input.disposition,
-            nextGeneration: cohort?.nextGeneration ?? 1,
-            delivery: null,
-          } as const)
-        : cohort === undefined
-          ? undefined
-          : clearDelivery
+      (closeCohort || (prunedDelivery && remainingDeliveryTaskIds.length === 0));
+    const clearDelivery = closeCohort || (prunedDelivery && remainingDeliveryTaskIds.length === 0);
+    const nextCohort = closeCohort
+      ? ({
+          disposition: cohort?.disposition === "disposed" ? "disposed" : input.disposition,
+          nextGeneration: cohort?.nextGeneration ?? 1,
+          delivery: null,
+        } as const)
+      : cohort === undefined
+        ? undefined
+        : clearDelivery
+          ? ({
+              ...cohort,
+              delivery: null,
+            } as const)
+          : prunedDelivery
             ? ({
                 ...cohort,
-                delivery: null,
+                delivery: {
+                  ...delivery,
+                  taskIds: remainingDeliveryTaskIds,
+                },
               } as const)
-            : prunedDelivery
-              ? ({
-                  ...cohort,
-                  delivery: {
-                    ...delivery,
-                    taskIds: remainingDeliveryTaskIds,
-                  },
-                } as const)
-              : cohort;
+            : cohort;
     if (nextCohort !== undefined) {
       yield* emitEvent({
         type: "run.updated",
@@ -11469,13 +11469,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       task.runId === null
         ? undefined
         : parentProjection.runs.find((candidate) => candidate.id === task.runId);
-    const plan = yield* planDelegatedCompletionDelivery({
-      parentProjection,
-      parentRun,
-      task,
-      updatedTask,
-      now,
-    }).pipe(mapDispatchError(command));
+    // A remote task stopped by Stop must not reserve a wake on a newer post-cutoff owner run.
+    const plan =
+      command.stopCommittedAt !== undefined
+        ? {
+            task: {
+              ...updatedTask,
+              completionDelivery: { state: "disposed" as const, observedByRunId: null },
+            },
+            parentRun: undefined,
+            message: undefined,
+          }
+        : yield* planDelegatedCompletionDelivery({
+            parentProjection,
+            parentRun,
+            task,
+            updatedTask,
+            now,
+          }).pipe(mapDispatchError(command));
     const emitEvent = emit(events, command);
     yield* emitEvent({
       type: "subagent.updated",
@@ -14487,7 +14498,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (run.delegatedCompletion?.delivery != null) cohortRunIds.add(run.id);
     }
     for (const task of subagents) {
-      if (task.runId !== null && excludedRunIds.has(task.runId)) continue;
+      const isPreCutoffByTimestamp =
+        stopScope?.stopCommittedAt !== undefined &&
+        task.startedAt !== null &&
+        !DateTime.isGreaterThan(task.startedAt, stopScope.stopCommittedAt);
+      if (!isPreCutoffByTimestamp && task.runId !== null && excludedRunIds.has(task.runId)) {
+        continue;
+      }
       if (
         stopScope?.stopCommittedAt !== undefined &&
         task.startedAt !== null &&
@@ -14515,6 +14532,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentRunId,
         disposition: "stopped",
         now: input.now,
+        ...(excludedRunIds.has(parentRunId) ? { keepCohortOpen: true } : {}),
       });
     }
     yield* closePendingLinkRequests({ ...input, threadId: thread.id, excludedRunIds });
@@ -16737,7 +16755,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (message?.delegatedCompletion === undefined) return;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
-      ["runs", "messages", "subagents"],
+      ["runs", "messages", "subagents", "providerTurns"],
       {
         runIds: [runId, message.delegatedCompletion.parentRunId],
         messageIds: [message.id],
@@ -16774,6 +16792,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       OrchestrationV2Subagent["id"],
       OrchestrationV2Subagent["completionDelivery"]
     >();
+    const attemptDeliveredPrompt =
+      deliveryRun.activeAttemptId !== null &&
+      projection.providerTurns.some(
+        (turn) =>
+          turn.runAttemptId === deliveryRun.activeAttemptId && isDeliveredProviderTurn(turn),
+      );
+    const preservePending =
+      deliveryRun.status === "cancelled" ||
+      (deliveryRun.status === "interrupted" && !attemptDeliveredPrompt);
     for (const task of projection.subagents) {
       if (
         task.origin !== "app_owned" ||
@@ -16784,7 +16811,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         continue;
       }
       nextTaskStates.set(task.id, {
-        state: deliveryRun.status === "cancelled" ? "pending" : "delivered",
+        state: preservePending ? "pending" : "delivered",
         observedByRunId: null,
       });
     }

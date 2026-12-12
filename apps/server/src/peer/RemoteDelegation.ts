@@ -928,20 +928,21 @@ const make = Effect.gen(function* () {
             const postCutoffSibling =
               stopCommittedAt === undefined
                 ? undefined
-                : yield* threads.getThreadRecords(parentThreadId, ["subagents"]).pipe(
-                    Effect.map(({ subagents }) =>
-                      subagents.find(
-                        (sibling) =>
-                          sibling.id !== taskId &&
-                          sibling.origin === "app_owned" &&
-                          sibling.remoteChild?.environmentId === remote.environmentId &&
-                          sibling.remoteChild.threadId === remote.threadId &&
-                          sibling.startedAt !== null &&
-                          DateTime.isGreaterThan(sibling.startedAt, stopCommittedAt),
+                : yield* threads
+                    .getThreadRecords(parentThreadId, ["subagents"])
+                    .pipe(
+                      Effect.map(({ subagents }) =>
+                        subagents.find(
+                          (sibling) =>
+                            sibling.id !== taskId &&
+                            sibling.origin === "app_owned" &&
+                            sibling.remoteChild?.environmentId === remote.environmentId &&
+                            sibling.remoteChild.threadId === remote.threadId &&
+                            sibling.startedAt !== null &&
+                            DateTime.isGreaterThan(sibling.startedAt, stopCommittedAt),
+                        ),
                       ),
-                    ),
-                    Effect.orElseSucceed(() => undefined),
-                  );
+                    );
             const lastRemoteSend = recentRemoteSendAt.get(
               remoteThreadKey(remote.environmentId, remote.threadId),
             );

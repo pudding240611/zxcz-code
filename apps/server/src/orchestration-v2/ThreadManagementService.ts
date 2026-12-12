@@ -1950,6 +1950,17 @@ const make = Effect.gen(function* () {
         : DateTime.makeUnsafe(input.progress.stopCommittedAt);
     const targetSubagentIds = input.progress?.targetSubagentIds;
     const targetSubagents = subagents.filter((task) => {
+      if (stopCommittedAt !== undefined && task.startedAt !== null) {
+        if (DateTime.isGreaterThan(task.startedAt, stopCommittedAt)) return false;
+        // A pre-cutoff remote follow-up recorded after the Stop snapshot still belongs to this Stop.
+        if (
+          task.origin === "app_owned" &&
+          task.childThreadId === null &&
+          task.remoteChild !== undefined
+        ) {
+          return true;
+        }
+      }
       if (targetSubagentIds !== undefined && !targetSubagentIds.has(task.id)) return false;
       if (stopCommittedAt !== undefined && task.startedAt !== null) {
         return !DateTime.isGreaterThan(task.startedAt, stopCommittedAt);
