@@ -56,9 +56,14 @@ Never do those with \`xcrun simctl\`, \`idb\`, \`adb\`, ssh, or scripts that wra
 export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS = deviceToolInstructions("");
 
 /** Claude Code defers MCP tools behind ToolSearch, so Claude's copy says how to load them. */
-export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstructions(
-  ` Load them with ToolSearch \`select:${T3_CODE_DEVICE_TOOLS.map((tool) => `mcp__workspace__${tool}`).join(",")}\`.`,
-);
+export const claudeDeviceToolInstructionsWithToolSearch = (serverName = "workspace") =>
+  deviceToolInstructions(
+    ` Load them with ToolSearch \`select:${T3_CODE_DEVICE_TOOLS.map((tool) => `mcp__${serverName}__${tool}`).join(",")}\`.`,
+  );
+
+/** Claude Code defers MCP tools behind ToolSearch, so Claude's copy says how to load them. */
+export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH =
+  claudeDeviceToolInstructionsWithToolSearch();
 
 const T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS =
   "Deferred workspace tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any workspace tool outside this list (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `thread_*`, `project_*`, `worktree_*`, pull requests, `schedule_task`, or `request_secret`), call `tool_search` with the exact tool name to get its schema. Run the result with `tool_call({ name, arguments })`.";

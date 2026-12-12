@@ -839,6 +839,28 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.isTrue(
       collidedReadOnly.allowedTools?.every((tool) => tool.startsWith("mcp__workspace-session-2__")),
     );
+    const collidedOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claude"),
+        model: "claude-sonnet-4-5",
+      },
+      nativeThreadId: "claude-collided-device",
+      resume: false,
+      cwd: "/workspace",
+      ...(collidedOverrides.mcpServers === undefined
+        ? {}
+        : { mcpServers: collidedOverrides.mcpServers }),
+      ...(collidedOverrides.allowedTools === undefined
+        ? {}
+        : { allowedTools: collidedOverrides.allowedTools }),
+      deviceToolsAvailable: true,
+    });
+    const collidedAppend =
+      typeof collidedOptions.systemPrompt === "object" && "append" in collidedOptions.systemPrompt
+        ? collidedOptions.systemPrompt.append
+        : "";
+    assert.include(collidedAppend, "mcp__workspace-session__device_list");
+    assert.notInclude(collidedAppend, "mcp__workspace__device_list");
     const workspace = (path: string) => ({
       folders: [{ name: "api", path, isGitRepository: true }],
       extraRoots: [path],

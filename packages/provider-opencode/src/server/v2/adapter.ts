@@ -4556,12 +4556,25 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               }),
             ),
             Effect.catch((error) => {
-              const status =
-                typeof error === "object" && error !== null && "response" in error
-                  ? (error as { readonly response?: { readonly status?: unknown } }).response
-                      ?.status
-                  : undefined;
-              if (status === 404) state.legacyInstructionsCleared = true;
+              const isNotFound = (value: unknown, depth = 0): boolean => {
+                if (depth > 4 || typeof value !== "object" || value === null) return false;
+                const tag = Reflect.get(value, "_tag");
+                if (tag === "SessionNotFoundError" || tag === "LocationNotFoundError") return true;
+                if (Reflect.get(value, "status") === 404) return true;
+                const response = Reflect.get(value, "response");
+                if (
+                  typeof response === "object" &&
+                  response !== null &&
+                  Reflect.get(response, "status") === 404
+                ) {
+                  return true;
+                }
+                return (
+                  isNotFound(Reflect.get(value, "reason"), depth + 1) ||
+                  isNotFound(Reflect.get(value, "cause"), depth + 1)
+                );
+              };
+              if (isNotFound(error)) state.legacyInstructionsCleared = true;
               return Effect.logDebug("Failed to remove legacy OpenCode instruction entry.", {
                 sessionId,
                 error,

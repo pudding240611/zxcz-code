@@ -232,7 +232,7 @@ import {
 } from "../../provider/claudeUsageLimits.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import {
-  T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+  claudeDeviceToolInstructionsWithToolSearch,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -834,6 +834,7 @@ export interface ClaudeAgentSdkQuerySession {
     ReadonlyArray<ClaudeMcpServerStatus>,
     ClaudeAgentSdkQueryRunnerError
   >;
+  readonly failedMcpServers?: ReadonlySet<string>;
   readonly readMcpResource: (input: {
     readonly server: string;
     readonly uri: string;
@@ -1871,6 +1872,7 @@ export const layerQueryRunner: Layer.Layer<
       let spawnedProcess: ClaudeSpawnedProcess | undefined;
       let processExited = false;
       let processExit: Promise<void> | undefined;
+      let failedMcpServers: ReadonlySet<string> = new Set();
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions) => {
         const child = spawnProcess(spawnOptions);
         spawnedProcess = child;
@@ -1943,6 +1945,7 @@ export const layerQueryRunner: Layer.Layer<
                     Effect.ensuring(Effect.suspend(() => onStartupPhase(undefined))),
                   );
                   if (failed.length > 0) {
+                    failedMcpServers = new Set(failed);
                     yield* Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
                       threadId: input.threadId,
                       servers: failed,
@@ -1988,6 +1991,7 @@ export const layerQueryRunner: Layer.Layer<
       );
 
       return {
+        failedMcpServers,
         messages: Stream.fromAsyncIterable(
           claudeQueryMessages(queryRuntime),
           (cause) => cause,
@@ -2578,13 +2582,15 @@ Text you write before a tool call may reach the user only as a one-line summary.
 `;
 
 // Native subagents start from their task, not this session's system prompt.
-const subagentDeviceInstructions: HookCallback = () =>
-  Promise.resolve({
-    hookSpecificOutput: {
-      hookEventName: "SubagentStart",
-      additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
-    },
-  });
+const makeSubagentDeviceInstructions =
+  (additionalContext: string): HookCallback =>
+  () =>
+    Promise.resolve({
+      hookSpecificOutput: {
+        hookEventName: "SubagentStart",
+        additionalContext,
+      },
+    });
 
 export function makeClaudeQueryOptions(input: {
   readonly modelSelection: ModelSelection;
@@ -2710,6 +2716,9 @@ export function makeClaudeQueryOptions(input: {
           },
         } as ClaudeSdkSettings);
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
+  const builtinMcpServerName =
+    input.mcpServers === undefined ? undefined : Object.keys(input.mcpServers)[0];
+  const deviceToolInstructions = claudeDeviceToolInstructionsWithToolSearch(builtinMcpServerName);
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
@@ -2779,9 +2788,7 @@ export function makeClaudeQueryOptions(input: {
             : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
               CLAUDE_SEND_TO_USER_INSTRUCTIONS +
-              (deviceInstructions
-                ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
-                : "")),
+              (deviceInstructions ? `\n${deviceToolInstructions}\n` : "")),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
@@ -2789,7 +2796,11 @@ export function makeClaudeQueryOptions(input: {
       ? {
           hooks: {
             ...(deviceInstructions
-              ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
+              ? {
+                  SubagentStart: [
+                    { hooks: [makeSubagentDeviceInstructions(deviceToolInstructions)] },
+                  ],
+                }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
           },
@@ -2965,7 +2976,10 @@ const readClaudeConfiguredMcpServerNames = Effect.fn(
   const configDirOverride = input.environment.CLAUDE_CONFIG_DIR?.trim();
   const userConfigPath =
     configDirOverride !== undefined && configDirOverride.length > 0
-      ? input.path.join(input.path.resolve(configDirOverride), ".claude.json")
+      ? input.path.join(
+          input.path.resolve(input.cwd ?? ".", expandHomePath(configDirOverride, homeDirectory)),
+          ".claude.json",
+        )
       : input.path.join(homeDirectory, ".claude.json");
   const userConfig = yield* readJsonRecord(userConfigPath);
   collectMcpServerNames(userConfig, names);
@@ -9557,6 +9571,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             Effect.orElseSucceed((): ReadonlyArray<ClaudeMcpServerStatus> => []),
           );
           liveQuery.checkMcpSignIns = statuses.some((status) => status.status === "pending");
+          if (liveQuery.builtinMcpServerName !== undefined) {
+            const builtinStatus = statuses.find(
+              (status) => status.name === liveQuery.builtinMcpServerName,
+            );
+            if (builtinStatus !== undefined) {
+              liveQuery.builtinMcpConnected =
+                builtinStatus.status === "connected" &&
+                liveQuery.query.failedMcpServers?.has(liveQuery.builtinMcpServerName) !== true;
+            }
+          }
           for (const status of statuses) {
             const key = mcpSignInKey(liveQuery.nativeThreadId, status.name);
             if (status.status === "connected") announcedMcpSignIns.delete(key);
@@ -13808,13 +13832,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // T3's own tools leave what they ask with the thread's MCP session while they wait.
           // A request is T3's when it is one of those, whatever a server calls itself.
           const currentQuery = yield* Ref.get(queryContext);
+          const matchesBuiltinServer =
+            currentQuery?.builtinMcpServerName !== undefined &&
+            request.serverName === currentQuery.builtinMcpServerName &&
+            currentQuery.query.failedMcpServers?.has(currentQuery.builtinMcpServerName) !== true;
           const ownRequest =
-            (currentQuery?.builtinMcpConnected === true &&
-              currentQuery.builtinMcpServerName !== undefined &&
-              request.serverName === currentQuery.builtinMcpServerName) ||
-            request.serverName === "t3-code"
+            matchesBuiltinServer || request.serverName === "t3-code"
               ? yield* mcpSessions.findApprovalRequest(context.input.threadId, request.message)
               : undefined;
+          if (ownRequest !== undefined && matchesBuiltinServer && currentQuery !== null) {
+            currentQuery.builtinMcpConnected = true;
+          }
           const grantKey = `${request.serverName}\u0000${request.message}`;
           // zxcz Code asks only when a person has to answer, so its own request is never answered
           // from an earlier answer and offers none to remember.
@@ -14496,7 +14524,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             query: querySession,
             queryPolicyKey,
             builtinMcpServerName,
-            builtinMcpConnected: builtinMcpServerName !== undefined,
+            builtinMcpConnected:
+              builtinMcpServerName !== undefined &&
+              querySession.failedMcpServers?.has(builtinMcpServerName) !== true,
             selection: compiledSelection,
             program,
             startedWithApiModelId: compiledSelection.apiModelId,
@@ -14568,11 +14598,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       context.builtinMcpServerName !== undefined &&
                       Array.isArray(message.mcp_servers)
                     ) {
-                      context.builtinMcpConnected = message.mcp_servers.some(
-                        (server) =>
-                          server.name === context.builtinMcpServerName &&
-                          server.status === "connected",
-                      );
+                      context.builtinMcpConnected =
+                        querySession.failedMcpServers?.has(context.builtinMcpServerName) !== true &&
+                        message.mcp_servers.some(
+                          (server) =>
+                            server.name === context.builtinMcpServerName &&
+                            server.status === "connected",
+                        );
                     }
                     for (const server of message.mcp_servers ?? []) {
                       if (server.status === "connected") {
