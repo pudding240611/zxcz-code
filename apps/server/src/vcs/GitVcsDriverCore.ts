@@ -7495,6 +7495,34 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"] = Effect.fn(
     "pruneWorktrees",
   )(function* (input) {
+    const refuse = (detail: string) =>
+      new GitCommandError({
+        ...gitCommandContext({
+          operation: "GitVcsDriver.pruneWorktrees",
+          cwd: input.cwd,
+          args: ["worktree", "prune"],
+        }),
+        detail,
+      });
+    if (isNetworkPath(input.cwd)) {
+      return yield* refuse("Refusing to prune worktrees on a network path.");
+    }
+    const meta = yield* findNearestLocalGitMetadata(input.cwd).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (meta.kind === "unsafe_network") {
+      return yield* refuse("Refusing to prune worktrees with network git metadata.");
+    }
+    const registrations = yield* inspectRegisteredWorktreesSafety(input.cwd).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (!registrations.safeForGitList) {
+      return yield* refuse(
+        "Refusing to prune worktrees while repository registrations are unsafe.",
+      );
+    }
     yield* executeGit("GitVcsDriver.pruneWorktrees", input.cwd, ["worktree", "prune"], {
       timeoutMs: 15_000,
       fallbackErrorDetail: "git worktree prune failed",

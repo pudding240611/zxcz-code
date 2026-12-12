@@ -52,7 +52,10 @@ import {
   removeEmptyDirectory,
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
-import { findNearestLocalGitMetadata } from "../vcs/worktreeRemoval.ts";
+import {
+  findNearestLocalGitMetadata,
+  inspectRegisteredWorktreesSafety,
+} from "../vcs/worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
@@ -965,11 +968,19 @@ const make = Effect.gen(function* () {
       ) {
         return true;
       }
-      const meta = yield* findNearestLocalGitMetadata(checkout.worktreePath).pipe(
+      const [worktreeMeta, repoMeta, registrations] = yield* Effect.all([
+        findNearestLocalGitMetadata(checkout.worktreePath),
+        findNearestLocalGitMetadata(checkout.repositoryPath),
+        inspectRegisteredWorktreesSafety(checkout.repositoryPath),
+      ]).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       );
-      return meta.kind === "unsafe_network";
+      return (
+        worktreeMeta.kind === "unsafe_network" ||
+        repoMeta.kind === "unsafe_network" ||
+        !registrations.safeForGitList
+      );
     });
     const layout = laidOut
       ? yield* layoutCommand(taskFolder, "remove", input.projectCommands)
@@ -1710,6 +1721,19 @@ const make = Effect.gen(function* () {
       if (stale.length > 0) {
         repositories = repositories.filter((repository) => !stale.includes(repository));
         yield* store.put({ ...taskFolder, repositories });
+      }
+    }
+    for (const candidate of [
+      taskFolder.root,
+      taskFolder.projectRoot,
+      taskFolder.projectPath,
+      ...repositories.flatMap((entry) => [entry.worktreePath, entry.repositoryPath]),
+    ]) {
+      if (yield* hasUnsafeNetworkPath(candidate)) {
+        return yield* new TaskFolderError({
+          operation: "create",
+          detail: "Refusing to restore a task folder targeting a network path.",
+        });
       }
     }
     const present = yield* Effect.forEach(

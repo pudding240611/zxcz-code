@@ -1,3 +1,4 @@
+import { isNetworkPath } from "@t3tools/shared/path";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -58,12 +59,22 @@ export const removeForScopes = Effect.fn("GitVcsDriver.checkpoints.removeCapture
     gitCommonDir: string,
     scopeRefPrefixes: Iterable<string>,
   ) {
+    if (isNetworkPath(gitCommonDir)) return;
     const root = storeRoot(path, gitCommonDir);
+    if (isNetworkPath(root)) return;
+    const rootStat = yield* fileSystem.lstat(root);
+    if (rootStat.type !== "Directory") return;
     const prefixes = [...scopeRefPrefixes].map(scopeDirectoryPrefix);
     const entries = yield* fileSystem.readDirectory(root);
     yield* Effect.forEach(
       entries.filter((entry) => prefixes.some((prefix) => entry.startsWith(prefix))),
-      (entry) => fileSystem.remove(path.join(root, entry), { recursive: true, force: true }),
+      (entry) =>
+        Effect.gen(function* () {
+          const entryPath = path.join(root, entry);
+          const entryStat = yield* fileSystem.lstat(entryPath);
+          if (entryStat.type === "SymbolicLink") return;
+          yield* fileSystem.remove(entryPath, { recursive: true, force: true });
+        }),
       { discard: true },
     );
   },
