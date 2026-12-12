@@ -8,6 +8,50 @@ import { detectHostResourceBudget } from "./scripts/lib/host-resource-budget.ts"
 
 const hostBudget = detectHostResourceBudget();
 const STAGED_KNIP_PATTERN = /(?:^|[/\\])(?:package\.json|knip\.jsonc)$|\.[cm]?[jt]sx?$/i;
+const runFullSuite = process.env.CI === "true" || process.env.T3CODE_FULL_TESTS === "1";
+const runPrecommitKnip = process.env.CI === "true" || process.env.T3CODE_PRECOMMIT_KNIP === "1";
+
+const CORE_WORKSPACE_FILTERS = [
+  "t3",
+  "@t3tools/web",
+  "@t3tools/mobile",
+  "@t3tools/shared",
+  "@t3tools/contracts",
+  "@t3tools/client-runtime",
+  "@t3tools/provider-core",
+  "@t3tools/provider-acp",
+  "effect-codex-app-server",
+  "effect-acp",
+  "@t3tools/source-control-core",
+  "@t3tools/source-control-definitions",
+  "@t3tools/source-control-github",
+  "@t3tools/ssh",
+  "@t3tools/tailscale",
+]
+  .map((pkg) => `--filter ${pkg}`)
+  .join(" ");
+
+const UNUSED_PACKAGE_TEST_EXCLUDE = runFullSuite
+  ? []
+  : [
+      "apps/marketing/**",
+      "evals/**",
+      "packages/provider-cursor/**",
+      "packages/provider-fx/**",
+      "packages/provider-grok/**",
+      "packages/provider-kiro/**",
+      "packages/provider-muse/**",
+      "packages/provider-opencode/**",
+      "packages/provider-pi/**",
+      "packages/source-control-azure-devops/**",
+      "packages/source-control-bitbucket/**",
+      "packages/source-control-cursor-origin/**",
+      "packages/source-control-forgejo/**",
+      "packages/source-control-gitcafe/**",
+      "packages/source-control-gitlab/**",
+      "packages/source-control-tanstack-source/**",
+      "packages/issue-tracker-linear/**",
+    ];
 
 const TEST_EXCLUDE = [
   "**/.repos/**",
@@ -16,6 +60,7 @@ const TEST_EXCLUDE = [
   "**/dist/**",
   "**/dist-electron/**",
   "**/.{idea,git,cache,output,temp}/**",
+  ...UNUSED_PACKAGE_TEST_EXCLUDE,
 ];
 
 // Directories whose tests belong to a package's own test config. desktop also
@@ -123,6 +168,16 @@ export default defineConfig({
         command: `vp run --filter '!@t3tools/monorepo' --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
         cache: false,
       },
+      "typecheck:core:all": {
+        // Fast local typecheck covering only actively used packages (Codex, Antigravity/ACP, Claude, GitHub, Web, Mobile).
+        command: `vp run ${CORE_WORKSPACE_FILTERS} --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
+        cache: false,
+      },
+      "test:core:all": {
+        // Fast local test sweep across actively used packages (set T3CODE_FULL_TESTS=1 for all packages).
+        command: `vp run ${CORE_WORKSPACE_FILTERS} test`,
+        cache: false,
+      },
     },
   },
   resolve: {
@@ -189,20 +244,28 @@ export default defineConfig({
   },
   staged: hostBudget.stagedSerial
     ? {
-        // Under tight cgroup limits, run fmt -> lint -> knip sequentially so heavy TS compilers never contend for RAM.
+        // Run fmt -> lint sequentially; skip full-repo knip on local commits unless T3CODE_PRECOMMIT_KNIP=1 or CI=true.
         "*": [
           "vp fmt --no-error-on-unmatched-pattern",
           "vp lint --no-error-on-unmatched-pattern",
-          (files) =>
-            files.some((file) => STAGED_KNIP_PATTERN.test(file)) ? "vp run knip:check" : [],
+          ...(runPrecommitKnip
+            ? [
+                (files: ReadonlyArray<string>) =>
+                  files.some((file) => STAGED_KNIP_PATTERN.test(file)) ? "vp run knip:check" : [],
+              ]
+            : []),
         ],
       }
     : {
         // In order, so lint reads the formatted file. CI lint failures cost a full round trip.
         "*": ["vp fmt --no-error-on-unmatched-pattern", "vp lint --no-error-on-unmatched-pattern"],
-        // knip checks the whole repo, so it takes no file list. Any code or manifest change can leave
-        // a file, export, or dependency unused.
-        "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () => "vp run knip:check",
+        // Full-repo knip stays opt-in for local commits (T3CODE_PRECOMMIT_KNIP=1) and always runs in CI.
+        ...(runPrecommitKnip
+          ? {
+              "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () =>
+                "vp run knip:check",
+            }
+          : {}),
       },
   fmt: {
     ignorePatterns: [
