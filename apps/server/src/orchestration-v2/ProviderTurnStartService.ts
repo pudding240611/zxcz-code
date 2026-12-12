@@ -732,12 +732,105 @@ export const layer: Layer.Layer<
         readonly willRetry?: boolean;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
+      onAbortWriteFailed: () => void,
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
       const run = projection.runs.find((candidate) => candidate.id === runId);
       if (run === undefined) {
         return yield* new ProviderTurnStartError({ runId, cause: `Run ${runId} was not found.` });
+      }
+      if (run.status === "running") {
+        // Retry recovery when an unstarted delegated wake failed its abort write earlier.
+        const runMessage = projection.messages.find(
+          (candidate) => candidate.id === run.userMessageId,
+        );
+        if (
+          runMessage?.delegatedCompletion !== undefined &&
+          run.rootNodeId !== null &&
+          run.activeAttemptId !== null &&
+          !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId)
+        ) {
+          const parentRun = projection.runs.find(
+            (candidate) => candidate.id === runMessage.delegatedCompletion!.parentRunId,
+          );
+          const cohort = parentRun?.delegatedCompletion;
+          const disposed =
+            cohort !== undefined &&
+            (cohort.delivery == null ||
+              cohort.delivery.messageId !== runMessage.id ||
+              cohort.delivery.taskIds.length === 0);
+          if (disposed) {
+            const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+            const attempt = projection.attempts.find(
+              (candidate) => candidate.id === run.activeAttemptId,
+            );
+            if (rootNode !== undefined && attempt !== undefined) {
+              const abortedAt = yield* DateTime.now;
+              const written = yield* eventSink.writeIfRunCurrent({
+                threadId: projection.thread.id,
+                runId: run.id,
+                activeAttemptId: attempt.id,
+                expectedStatus: "running",
+                events: [
+                  {
+                    id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                    type: "run-attempt.updated",
+                    threadId: projection.thread.id,
+                    runId: run.id,
+                    nodeId: rootNode.id,
+                    providerInstanceId: run.providerInstanceId,
+                    occurredAt: abortedAt,
+                    payload: {
+                      ...attempt,
+                      status: "interrupted",
+                      completedAt: abortedAt,
+                    },
+                  },
+                  {
+                    id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                    type: "node.updated",
+                    threadId: projection.thread.id,
+                    runId: run.id,
+                    nodeId: rootNode.id,
+                    providerInstanceId: run.providerInstanceId,
+                    occurredAt: abortedAt,
+                    payload: {
+                      ...rootNode,
+                      status: "interrupted",
+                      completedAt: abortedAt,
+                    },
+                  },
+                  {
+                    id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                    type: "run.updated",
+                    threadId: projection.thread.id,
+                    runId: run.id,
+                    nodeId: rootNode.id,
+                    providerInstanceId: run.providerInstanceId,
+                    occurredAt: abortedAt,
+                    payload: {
+                      ...run,
+                      status: "interrupted",
+                      completedAt: abortedAt,
+                    },
+                  },
+                ],
+              });
+              if (written.committed) {
+                yield* turnAnalytics
+                  .runSettled({
+                    runId: run.id,
+                    status: "interrupted",
+                    completedAt: abortedAt,
+                    childrenRunning: false,
+                  })
+                  .pipe(Effect.ignore);
+              }
+            }
+          }
+        }
+        return;
       }
       if (run.status !== "starting") {
         return;
@@ -2581,7 +2674,7 @@ export const layer: Layer.Layer<
             })
             .pipe(Effect.ignore);
         }
-      });
+      }).pipe(Effect.tapError(() => Effect.sync(onAbortWriteFailed)));
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
         (subagent) =>
@@ -3052,10 +3145,14 @@ export const layer: Layer.Layer<
               .getById(thread.projectId, { includeDeleted: true })
               .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
           // Settling a turn a restart cut off changes what a start reads, so it starts once more.
-          const startSettled = start(input, captureStartingRun).pipe(
+          let abortWriteFailed = false;
+          const markAbortWriteFailed = () => {
+            abortWriteFailed = true;
+          };
+          const startSettled = start(input, captureStartingRun, markAbortWriteFailed).pipe(
             Effect.filterOrElse(
               (started) => started !== CUT_TURN_SETTLED,
-              () => start(input, captureStartingRun),
+              () => start(input, captureStartingRun, markAbortWriteFailed),
             ),
             Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
           );
@@ -3072,11 +3169,12 @@ export const layer: Layer.Layer<
           if (providerTurn !== undefined && "worktreeSetup" in providerTurn) {
             yield* providerTurn.worktreeSetup;
           } else if (providerTurn !== undefined) {
-            // Run execution owns finalization after the running write. A later
-            // failure must not settle a replacement attempt committed by steering.
+            // Run execution owns finalization after the running write. Only rethrow when an
+            // unstarted delegated wake failed both its abort write and fallback finalization
+            // so the outbox retries and settles the still-running wake.
             yield* providerTurn.pipe(
               Effect.catchCauseIf(
-                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) => !Cause.hasInterruptsOnly(cause) && !abortWriteFailed,
                 (cause) =>
                   Effect.logWarning(
                     "Run execution failed after starting",

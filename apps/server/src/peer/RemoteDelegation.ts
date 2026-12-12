@@ -587,11 +587,12 @@ const make = Effect.gen(function* () {
       environmentId,
       request.threadId,
       Effect.gen(function* () {
+        const sent = yield* send();
+        // Record only after the peer accepted the send so a refused send never suppresses a pending Stop.
         recentRemoteSendAt.set(
           remoteThreadKey(environmentId, request.threadId),
           yield* DateTime.now,
         );
-        const sent = yield* send();
         return yield* followUp(scope, environmentId, request, sent);
       }),
     );

@@ -11462,28 +11462,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       () =>
                         (turnInput.resolveLatestMessageText === undefined
                           ? Effect.succeed(activePrompt!)
-                          : turnInput.resolveLatestMessageText().pipe(
-                              Effect.flatMap((latestText) => {
-                                if (latestText === null) return Effect.succeed(null);
+                          : Effect.gen(function* () {
+                              while (true) {
+                                const latestText = yield* turnInput.resolveLatestMessageText!();
+                                if (latestText === null) return null;
                                 if (latestText === latestSubmittedText) {
-                                  return Effect.succeed(activePrompt!);
+                                  return activePrompt!;
                                 }
-                                latestSubmittedText = latestText;
-                                return resolvePromptParts(
+                                const rebuilt = yield* resolvePromptParts(
                                   {
                                     ...turnInput,
                                     message: { ...turnInput.message, text: latestText },
                                   },
                                   requestedSessionId,
-                                ).pipe(
-                                  Effect.map((rebuilt) => {
-                                    activePrompt = rebuilt.prompt;
-                                    return rebuilt.prompt;
-                                  }),
-                                  Effect.orElseSucceed(() => activePrompt!),
-                                );
-                              }),
-                            )
+                                ).pipe(Effect.option);
+                                // Never fall back to the stale prompt on rebuild failure; cancel instead.
+                                if (Option.isNone(rebuilt)) return null;
+                                latestSubmittedText = latestText;
+                                activePrompt = rebuilt.value.prompt;
+                              }
+                            })
                         ).pipe(
                           Effect.flatMap((prompt) =>
                             prompt === null
