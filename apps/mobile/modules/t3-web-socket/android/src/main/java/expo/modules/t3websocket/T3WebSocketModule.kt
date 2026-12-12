@@ -46,7 +46,11 @@ class T3WebSocketModule : Module() {
       startConnection(url, protocols, null)
     }
 
-    Function("connectWithHeaders") { url: String, protocols: List<String>, headers: Map<String, String> ->
+    Function("connectWithHeaders") {
+        url: String,
+        protocols: List<String>,
+        headers: Map<String, String>
+      ->
       startConnection(url, protocols, headers)
     }
 
@@ -76,7 +80,7 @@ class T3WebSocketModule : Module() {
   private fun startConnection(
     url: String,
     protocols: List<String>,
-    headers: Map<String, String>?,
+    headers: Map<String, String>?
   ): Int {
     val id = nextId.getAndIncrement()
     val managed = ManagedSocket(id)
@@ -128,7 +132,11 @@ class T3WebSocketModule : Module() {
       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
         if (!managed.finished.compareAndSet(false, true)) return
         connections.remove(id)
-        val detail = response?.let { "HTTP ${it.code}: ${it.message}" } ?: (t.message ?: "WebSocket error")
+        val detail = if (response != null) {
+          "HTTP ${response.code}: ${response.message}"
+        } else {
+          t.message ?: "WebSocket error"
+        }
         sendEvent("error", mapOf("id" to id, "message" to detail))
         sendEvent(
           "close",

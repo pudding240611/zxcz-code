@@ -221,10 +221,38 @@ export const docReaderTests = (files: ReadonlyArray<string>) =>
     ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
     : [];
 
+export const isChromiumBrowserTest = (file: string) =>
+  /\.browser\.test\.[cm]?[jt]sx?$/.test(file) ||
+  file === "apps/server/src/preview/ServerBrowser.test.ts" ||
+  file === "apps/server/src/preview/ServerBrowserPage.test.ts";
+
+const hasLinuxChromiumLibs = Effect.fn("checkChanged.hasLinuxChromiumLibs")(function* (
+  cwd: string,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const runLdconfig = (bin: string) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* spawner.spawn(ChildProcess.make(bin, ["-p"], { cwd }));
+        const [stdout, exitCode] = yield* Effect.all(
+          [Stream.mkString(Stream.decodeText(handle.stdout)), handle.exitCode],
+          { concurrency: 2 },
+        );
+        return exitCode === 0 ? Option.some(stdout) : Option.none<string>();
+      }),
+    ).pipe(Effect.orElseSucceed(() => Option.none<string>()));
+
+  const first = yield* runLdconfig("ldconfig");
+  const cache = Option.isSome(first) ? first : yield* runLdconfig("/sbin/ldconfig");
+  if (Option.isNone(cache)) return true;
+  return cache.value.includes("libatk-1.0.so.0") && cache.value.includes("libgbm.so.1");
+});
+
 const checkChanged = Effect.fn("checkChanged")(function* (input: {
   readonly ref: Option.Option<string>;
   readonly concurrency: Option.Option<number>;
   readonly timeout: Option.Option<number>;
+  readonly full: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -263,10 +291,22 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   // Include them in the key, but skip large ignored folders that no check reads.
   // Recompute after a passing run so edits made during it are never cached as passing.
   const ci = Option.getOrElse(yield* Config.option(Config.String("CI")), () => "");
+  const fullTestsEnv = Option.getOrElse(
+    yield* Config.option(Config.String("T3CODE_FULL_TESTS")),
+    () => "",
+  );
+  const precommitKnipEnv = Option.getOrElse(
+    yield* Config.option(Config.String("T3CODE_PRECOMMIT_KNIP")),
+    () => "",
+  );
+  const fullMode = input.full || ci === "true" || fullTestsEnv === "1";
+  const coreMode = !fullMode;
   const inputKey = Effect.gen(function* () {
     const hash = NodeCrypto.createHash("sha256");
-    // CI changes test behavior (vite.config.ts rejects .only under CI).
-    hash.update(`${process.version}\0${base}\0${ci}\0`);
+    // CI and core/full toggles change test and knip coverage.
+    hash.update(
+      `${process.version}\0${base}\0${ci}\0${fullMode ? "full" : "core"}\0${precommitKnipEnv}\0`,
+    );
     hash.update(
       yield* git(root, [
         "diff",
@@ -311,7 +351,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const present = yield* Effect.filter(files, (file) => fs.exists(inRoot(file)));
   const code = present.filter((file) => CODE.test(file));
   const packages = readWorkspace();
-  const { affected, outputs } = decide(files, packages, false);
+  const { affected, outputs } = decide(files, packages, false, { core: coreMode });
+  const skippedNonCorePackages = coreMode
+    ? Math.max(0, decide(files, packages, false, { core: false }).affected.length - affected.length)
+    : 0;
 
   // Changed test files, and the test files beside a changed source file
   // (foo.ts -> foo.test.ts, foo.browser.test.tsx). Vitest's import-graph
@@ -331,7 +374,14 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   if (affected.includes("t3") || affected.includes("@t3tools/contracts")) {
     tests.add("apps/server/src/architecture/GuardInvariants.test.ts");
   }
-  const { vitestTests, nodeTests } = splitTests(tests);
+  const { vitestTests: rawVitestTests, nodeTests } = splitTests(tests);
+  const needsChromiumCheck =
+    coreMode && platform === "linux" && rawVitestTests.some(isChromiumBrowserTest);
+  const chromiumAvailable = needsChromiumCheck ? yield* hasLinuxChromiumLibs(root) : true;
+  const skippedBrowserTests = chromiumAvailable ? [] : rawVitestTests.filter(isChromiumBrowserTest);
+  const vitestTests = chromiumAvailable
+    ? rawVitestTests
+    : rawVitestTests.filter((file) => !isChromiumBrowserTest(file));
 
   // React Compiler coverage compiles every client source file, so run only the
   // changed files' cases, in one extra step: a -t filter in the main test step
@@ -367,11 +417,15 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   });
 
   // knip:check cannot be scoped to a package. Any code change can leave a file,
-  // export, or dependency unused (removing the last import of a helper does), so
-  // it runs whenever code or a manifest changes.
-  const runKnip = files.some(
+  // export, or dependency unused, so CI always runs it; locally skip by default unless
+  // --full, T3CODE_PRECOMMIT_KNIP=1, or knip config itself changed.
+  const hasKnipInputs = files.some(
     (file) => CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc",
   );
+  const knipConfigChanged = files.some(
+    (file) => file === "knip.jsonc" || file === "scripts/knip-schemas.ts",
+  );
+  const runKnip = hasKnipInputs && (fullMode || precommitKnipEnv === "1" || knipConfigChanged);
   // CI runs knip:check as a task that depends on one script per pass. The passes
   // do not depend on each other, so they run side by side here.
   const rootPackage = yield* fs
@@ -470,7 +524,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     "packages/source-control-github",
   ].filter((dir) => files.some((file) => file.startsWith(`${dir}/`)));
   const filters = (names: ReadonlyArray<string>) => names.flatMap((name) => ["--filter", name]);
-  const typecheckWorkers = Math.min(concurrency, affected.length);
+  const typecheckBudget = Option.isSome(input.concurrency)
+    ? concurrency
+    : Math.max(concurrency, hostBudget.typecheckConcurrency);
+  const typecheckWorkers = Math.min(typecheckBudget, affected.length);
   const command = (name: string, args: ReadonlyArray<string>) => ({ name, run: vp(args) });
   const compilerFiles = compilerApps.reduce((count, app) => count + app.names.length, 0);
 
@@ -570,8 +627,24 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     "release smoke": outputs.release_smoke,
   }).flatMap(([job, runs]) => (runs ? [job] : []));
   if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
+  if (skippedNonCorePackages > 0) {
+    summary.push(
+      `  core mode: skipped ${skippedNonCorePackages} untouched non-core packages (pass --full for all)`,
+    );
+  }
+  if (skippedBrowserTests.length > 0) {
+    summary.push(
+      `  browser tests skipped locally (${skippedBrowserTests.length} files): Chromium system libraries missing (CI runs them)`,
+    );
+  }
   if (!runPatchCheck) summary.push("  unused patch check skipped: no dependency files changed");
-  if (!runKnip) summary.push("  knip skipped: no code or manifest changed");
+  if (!runKnip) {
+    summary.push(
+      hasKnipInputs
+        ? "  knip skipped locally (pass --full or set T3CODE_PRECOMMIT_KNIP=1; CI runs knip)"
+        : "  knip skipped: no code or manifest changed",
+    );
+  }
   yield* Console.log(`\n${summary.join("\n")}`);
 
   if (results.some((result) => result.outcome !== "pass")) return false;
@@ -607,6 +680,12 @@ export const checkChangedCommand = Command.make(
         "Seconds before a step is killed; also CHECK_CHANGED_TIMEOUT. Defaults to 900.",
       ),
       Flag.optional,
+    ),
+    full: Flag.Boolean("full").pipe(
+      Flag.withDescription(
+        "Include non-core packages, full-repo knip, and browser tests locally (also T3CODE_FULL_TESTS=1 or CI=true).",
+      ),
+      Flag.withDefault(false),
     ),
   },
   (input) =>

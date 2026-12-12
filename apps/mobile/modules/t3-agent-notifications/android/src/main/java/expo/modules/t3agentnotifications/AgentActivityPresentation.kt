@@ -130,7 +130,11 @@ internal class ActivityPresentation(
     else -> phase.chip
   }
 
-  val action = if (privateContent) null else if (active) phase?.action ?: "Open" else null
+  val action = when {
+    privateContent -> null
+    active -> phase?.action ?: "Open"
+    else -> null
+  }
 
   fun applyTo(builder: NotificationCompat.Builder, context: Context) {
     val tint = phase?.let { ContextCompat.getColor(context, it.color) }

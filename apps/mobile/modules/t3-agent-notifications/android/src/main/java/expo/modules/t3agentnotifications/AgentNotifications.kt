@@ -218,8 +218,11 @@ object AgentNotifications {
       val style = NotificationCompat.InboxStyle()
       children.forEach {
         style.addLine(
-          if (hideContent) body
-          else it.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT)
+          if (hideContent) {
+            body
+          } else {
+            it.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT)
+          }
         )
       }
       val summary = base(context, ALERT_CHANNEL)

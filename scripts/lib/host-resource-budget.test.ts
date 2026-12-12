@@ -37,9 +37,30 @@ describe("computeHostResourceBudget", () => {
     assert.isTrue(budget.isConstrained);
     assert.equal(budget.stepConcurrency, 1);
     assert.equal(budget.vitestMaxWorkers, 1);
-    assert.equal(budget.typecheckConcurrency, 1);
+    assert.equal(budget.typecheckConcurrency, 2);
     assert.isFalse(budget.knipParallel);
     assert.isTrue(budget.stagedSerial);
+  });
+
+  it("caps typecheckConcurrency at 1 on tight memory and honors T3CODE_TYPECHECK_CONCURRENCY", () => {
+    const tight = computeHostResourceBudget({
+      platform: "linux",
+      hostTotalMemoryBytes: 8 * GiB,
+      processAvailableMemoryBytes: 4 * GiB,
+      hostCpuCores: 4,
+      readFileSync: () => undefined,
+    });
+    assert.equal(tight.typecheckConcurrency, 1);
+
+    const overridden = computeHostResourceBudget({
+      platform: "linux",
+      hostTotalMemoryBytes: 8 * GiB,
+      processAvailableMemoryBytes: 4 * GiB,
+      hostCpuCores: 4,
+      readFileSync: () => undefined,
+      env: { T3CODE_TYPECHECK_CONCURRENCY: "3" },
+    });
+    assert.equal(overridden.typecheckConcurrency, 3);
   });
 
   it("keeps full parallel budgets on unconstrained hosts", () => {

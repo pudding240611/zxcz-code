@@ -104,7 +104,10 @@ class AgentNotificationsTest : AgentNotificationsFixture() {
       alert.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
     )
     assertEquals("zxcz Code", ongoing.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
-    assertEquals("Agent activity", ongoing.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+    assertEquals(
+      "Agent activity",
+      ongoing.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+    )
     assertEquals(
       "t3code-dev://threads/environment/thread",
       shadowOf(alert.contentIntent).savedIntent.dataString
@@ -113,8 +116,14 @@ class AgentNotificationsTest : AgentNotificationsFixture() {
     AgentNotifications.setHideNotificationContent(context, false)
     AgentNotifications.receive(context, update("restored", true))
     val restored = manager.activeNotifications.first { it.id == "restored".hashCode() }.notification
-    assertEquals("Test thread", restored.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
-    assertEquals("Done: Test project", restored.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+    assertEquals(
+      "Test thread",
+      restored.extras.getCharSequence(Notification.EXTRA_TITLE).toString()
+    )
+    assertEquals(
+      "Done: Test project",
+      restored.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+    )
   }
 
   @Test
@@ -211,7 +220,10 @@ class AgentNotificationsTest : AgentNotificationsFixture() {
     val alert = manager.activeNotifications.single()
     assertEquals("5 agents finished", alert.notification.extras.getString(Notification.EXTRA_TITLE))
     assertEquals(titles, alert.notification.extras.getString(Notification.EXTRA_BIG_TEXT))
-    assertEquals("zxcz-code-dev://", shadowOf(alert.notification.contentIntent).savedIntent.dataString)
+    assertEquals(
+      "zxcz-code-dev://",
+      shadowOf(alert.notification.contentIntent).savedIntent.dataString
+    )
   }
 
   @Test

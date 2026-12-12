@@ -3,6 +3,8 @@ description: Decide which CI jobs a change needs. See .github/scripts/ci-changes
 outputs:
   typecheck:
     value: ${{ steps.detect.outputs.typecheck }}
+  typecheck_packages:
+    value: ${{ steps.detect.outputs.typecheck_packages }}
   build:
     value: ${{ steps.detect.outputs.build }}
   desktop_launch:
@@ -15,6 +17,8 @@ outputs:
     value: ${{ steps.detect.outputs.test_web }}
   test_server:
     value: ${{ steps.detect.outputs.test_server }}
+  core_server_tests:
+    value: ${{ steps.detect.outputs.core_server_tests }}
   rust:
     value: ${{ steps.detect.outputs.rust }}
   release_smoke:
@@ -47,8 +51,10 @@ runs:
         if [[ "$EVENT_NAME" == pull_request ]]; then
           # A pull request checks out GitHub's merge commit with fetch-depth: 2,
           # so its first parent is the base branch and the diff is the PR's change.
+          # PR CI skips untouched non-core provider/source-control/marketing suites;
+          # pushes to main run the full backstop below.
           base=HEAD^1
-          mode=()
+          mode=(--core)
         else
           base=$BEFORE_SHA
           git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$base" \

@@ -26,12 +26,14 @@ jobs:
     timeout-minutes: 5
     outputs:
       typecheck: ${{ steps.detect.outputs.typecheck }}
+      typecheck_packages: ${{ steps.detect.outputs.typecheck_packages }}
       build: ${{ steps.detect.outputs.build }}
       desktop_launch: ${{ steps.detect.outputs.desktop_launch }}
       test: ${{ steps.detect.outputs.test }}
       test_packages: ${{ steps.detect.outputs.test_packages }}
       test_web: ${{ steps.detect.outputs.test_web }}
       test_server: ${{ steps.detect.outputs.test_server }}
+      core_server_tests: ${{ steps.detect.outputs.core_server_tests }}
       rust: ${{ steps.detect.outputs.rust }}
       release_smoke: ${{ steps.detect.outputs.release_smoke }}
       mobile_native: ${{ steps.detect.outputs.mobile_native }}
@@ -174,10 +176,18 @@ jobs:
       - name: Start typecheck
         id: typecheck
         if: ${{ !cancelled() && steps.electron.outcome == 'success' && needs.changes.outputs.typecheck != 'false' }}
+        env:
+          TYPECHECK_PACKAGES: ${{ needs.changes.outputs.typecheck_packages }}
         run: |
           (
             set +e
-            vpr typecheck
+            if [[ -n "$TYPECHECK_PACKAGES" ]]; then
+              filters=()
+              for package in $TYPECHECK_PACKAGES; do filters+=(--filter "$package"); done
+              vp run --cache --parallel --concurrency-limit 4 "${filters[@]}" typecheck
+            else
+              vpr typecheck
+            fi
             echo "$?" > "$RUNNER_TEMP/typecheck-status"
           ) > "$RUNNER_TEMP/typecheck.log" 2>&1 < /dev/null &
 
@@ -501,6 +511,7 @@ jobs:
       - name: Test
         if: steps.changes.outputs.test_server != 'false'
         env:
+          T3CODE_CORE_TESTS: ${{ steps.changes.outputs.core_server_tests == 'true' && '1' || '0' }}
           T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
           T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
