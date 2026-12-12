@@ -136,6 +136,7 @@ import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import { withWorktreeBindReservation } from "../workspace/workspaceLease.ts";
 import {
   isCheckpointRestoreIsolated,
   SHARED_WORKSPACE_RESTORE_MESSAGE,
@@ -201,6 +202,7 @@ import {
   applyToProjection,
   emptyProjection,
   threadShellFromProjection,
+  ProjectionStoreThreadNotFoundError,
   ProjectionStoreV2,
   type ProjectionRecordField,
   type ProjectionTimelinePage,
@@ -17184,6 +17186,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     sideChatIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
+    requireMissingForkSource = false,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.command_id": command.commandId,
@@ -17248,7 +17251,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
-    const plan = yield* dispatchOnce(command, sideChatIds).pipe(
+    const plan = yield* (
+      requireMissingForkSource && command.type === "thread.fork"
+        ? Effect.fail(
+            new OrchestratorProjectionError({
+              threadId: command.sourceThreadId,
+              cause: new ProjectionStoreThreadNotFoundError({
+                threadId: command.sourceThreadId,
+              }),
+            }),
+          )
+        : dispatchOnce(command, sideChatIds)
+    ).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>
@@ -17531,6 +17545,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchWithReceiptEffect owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
+    const boundWorktreePath =
+      command.type === "thread.create"
+        ? command.worktreePath
+        : command.type === "thread.metadata.update"
+          ? (command.worktreePath ?? null)
+          : null;
+    const withWorktreeBind = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      boundWorktreePath === null
+        ? effect
+        : withWorktreeBindReservation(fileSystem, path, boundWorktreePath, effect);
     // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
     // outside the locks its commit takes, so a fork right after a turn starts from that turn.
     if (
@@ -17539,23 +17563,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* awaitLatestRunCapture(command.sourceThreadId);
     }
-    const dispatch = threadDispatch.withLock(
-      commandThreadId(command),
-      dispatchWithReceiptEffect(command),
+    const dispatch = withWorktreeBind(
+      threadDispatch.withLock(commandThreadId(command), dispatchWithReceiptEffect(command)),
     );
     // A fork holds its source's lock, so a source deletion and its fork never interleave. A
     // parent's lock comes before its side chats' locks. A side chat fork from a side chat or a
     // fork onto an existing thread would invert that order; dispatch rejects both, so they skip it.
     if (command.type === "thread.fork" && command.sourceThreadId !== command.targetThreadId) {
-      const source = yield* findThread(command.sourceThreadId);
-      const target = yield* findThread(command.targetThreadId);
-      const skipsSourceLock =
-        source === null ||
-        target !== null ||
-        (command.sideChat === true && source.lineage.sideChat === true);
-      return yield* skipsSourceLock
-        ? dispatch
-        : threadDispatch.withLock(command.sourceThreadId, dispatch);
+      while (true) {
+        const source = yield* findThread(command.sourceThreadId);
+        const target = yield* findThread(command.targetThreadId);
+        const skipsSourceLock =
+          target !== null ||
+          (source !== null && command.sideChat === true && source.lineage.sideChat === true);
+        if (skipsSourceLock) return yield* dispatch;
+        if (source === null) {
+          // Probe under only the source lock so a concurrently creating source is observed
+          // without holding two thread locks (reciprocal absent forks would otherwise deadlock).
+          const settledSource = yield* threadDispatch.withLock(
+            command.sourceThreadId,
+            findThread(command.sourceThreadId),
+          );
+          if (settledSource !== null) continue;
+          return yield* withWorktreeBind(
+            threadDispatch.withLock(
+              commandThreadId(command),
+              dispatchWithReceiptEffect(command, [], undefined, true),
+            ),
+          );
+        }
+        return yield* threadDispatch.withLock(
+          command.sourceThreadId,
+          Effect.gen(function* () {
+            const lockedSource = yield* findThread(command.sourceThreadId);
+            return yield* lockedSource?.worktreePath == null
+              ? dispatch
+              : withWorktreeBindReservation(fileSystem, path, lockedSource.worktreePath, dispatch);
+          }),
+        );
+      }
     }
     if (
       command.type === "thread.delete" ||

@@ -9,8 +9,16 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { withWorktreeRemoveReservation } from "../workspace/workspaceLease.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -354,6 +362,162 @@ it.layer(layerWithCeiling)("runtime mode ceiling", (it) => {
         (run) => run.id === waiting!.id,
       );
       assert.notEqual(started?.status, "queued");
+    }),
+  );
+
+  it.effect(
+    "serializes thread.create and thread.metadata.update worktree bindings against withWorktreeRemoveReservation",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-orch-wt-bind-" });
+        const worktree = path.join(tmp, "feature");
+        const alias = path.join(tmp, "feature-alias");
+        yield* fs.makeDirectory(worktree);
+        yield* fs.symlink(worktree, alias);
+
+        const removeEntered = yield* Deferred.make<void>();
+        const releaseRemove = yield* Deferred.make<void>();
+        const removeFiber = yield* withWorktreeRemoveReservation(
+          fs,
+          path,
+          worktree,
+          Deferred.succeed(removeEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseRemove)),
+          ),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(removeEntered);
+
+        const threadId = ThreadId.make("thread:worktree-bind-reserved");
+        const createFiber = yield* orchestrator
+          .dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:dispatch-mode-limit"),
+            title: "Reserved bind",
+            modelSelection: { instanceId, model: "gpt-5" },
+            ...supervised,
+            branch: "feature",
+            worktreePath: alias,
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        assert.isNull(yield* projections.getThreadShell(threadId));
+
+        yield* Deferred.succeed(releaseRemove, undefined);
+        yield* Fiber.join(removeFiber);
+        yield* Fiber.join(createFiber);
+        assert.equal((yield* projections.getThreadShell(threadId))?.worktreePath, alias);
+
+        // thread.fork also waits on withWorktreeRemoveReservation for the source worktree.
+        const removeForkEntered = yield* Deferred.make<void>();
+        const releaseForkRemove = yield* Deferred.make<void>();
+        const removeForkFiber = yield* withWorktreeRemoveReservation(
+          fs,
+          path,
+          worktree,
+          Deferred.succeed(removeForkEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseForkRemove)),
+          ),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(removeForkEntered);
+
+        const forkTargetId = ThreadId.make("thread:worktree-fork-reserved");
+        const forkFiber = yield* orchestrator
+          .dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make(`fork:${forkTargetId}`),
+            sourceThreadId: threadId,
+            targetThreadId: forkTargetId,
+            sourcePoint: { type: "latest_stable" },
+            sideChat: true,
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        assert.isNull(yield* projections.getThreadShell(forkTargetId));
+
+        yield* Deferred.succeed(releaseForkRemove, undefined);
+        yield* Fiber.join(removeForkFiber);
+        yield* Fiber.join(forkFiber);
+        assert.equal((yield* projections.getThreadShell(forkTargetId))?.worktreePath, alias);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not deadlock when reciprocal forks target two absent threads", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadA = ThreadId.make("thread:absent-reciprocal-a");
+      const threadB = ThreadId.make("thread:absent-reciprocal-b");
+      const exits = yield* Effect.all(
+        [
+          Effect.exit(
+            orchestrator.dispatch({
+              type: "thread.fork",
+              commandId: CommandId.make("fork:absent-a-to-b"),
+              sourceThreadId: threadA,
+              targetThreadId: threadB,
+              sourcePoint: { type: "latest_stable" },
+              createdBy: "user",
+              creationSource: "web",
+            }),
+          ),
+          Effect.exit(
+            orchestrator.dispatch({
+              type: "thread.fork",
+              commandId: CommandId.make("fork:absent-b-to-a"),
+              sourceThreadId: threadB,
+              targetThreadId: threadA,
+              sourcePoint: { type: "latest_stable" },
+              createdBy: "user",
+              creationSource: "web",
+            }),
+          ),
+        ],
+        { concurrency: 2 },
+      );
+      assert.isTrue(exits.every((exit) => Exit.isFailure(exit)));
+
+      // Rejection receipt is persisted: creating threadA later and replaying the same commandId
+      // replays the rejection instead of succeeding.
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:absent-a-after-reject"),
+        threadId: threadA,
+        projectId: ProjectId.make("project:dispatch-mode-limit"),
+        title: "Created after rejected fork",
+        modelSelection: { instanceId, model: "gpt-5" },
+        ...supervised,
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const replayed = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("fork:absent-a-to-b"),
+          sourceThreadId: threadA,
+          targetThreadId: threadB,
+          sourcePoint: { type: "latest_stable" },
+          createdBy: "user",
+          creationSource: "web",
+        }),
+      );
+      if (!Exit.isFailure(replayed)) {
+        assert.fail("Expected replayed missing-source fork to fail");
+      }
+      assert.equal(
+        (Cause.squash(replayed.cause) as { readonly _tag?: string })._tag,
+        "OrchestratorCommandPreviouslyRejectedError",
+      );
     }),
   );
 });
