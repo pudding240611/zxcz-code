@@ -885,7 +885,14 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
-  it.effect("fails only the matching pending request on a malformed reply", () =>
+  it.effect.each([
+    ["string error payload", { id: 1, error: "failed" }],
+    ["neither result nor error", { id: 1 }],
+    [
+      "both result and error",
+      { id: 1, result: { ok: true }, error: { code: -32603, message: "both" } },
+    ],
+  ] as const)("fails only the matching pending request on a malformed reply: %s", ([, malformed]) =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();
       const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({ stdio });
@@ -895,7 +902,7 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       const healthyRequest = yield* transport.request("thread/read", {}).pipe(Effect.forkScoped);
       yield* Queue.take(output);
 
-      yield* Queue.offer(input, encodeJsonl({ id: 1, error: "failed" }));
+      yield* Queue.offer(input, encodeJsonl(malformed));
       yield* Queue.offer(input, encodeJsonl({ id: 2, result: { ok: true } }));
 
       const failure = yield* Fiber.join(failedRequest).pipe(
@@ -910,6 +917,26 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       assert.equal(failure.requestId, "1");
       assert.deepEqual(yield* Fiber.join(healthyRequest), { ok: true });
     }),
+  );
+
+  it.effect.each([
+    ["null method", { id: 1, method: null }],
+    ["non-string method with result", { id: 1, method: 123, result: { bad: true } }],
+  ] as const)(
+    "leaves the matching pending request untouched after a malformed server request: %s",
+    ([, malformedRequest]) =>
+      Effect.gen(function* () {
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({ stdio });
+
+        const pendingRequest = yield* transport.request("turn/steer", {}).pipe(Effect.forkScoped);
+        yield* Queue.take(output);
+
+        yield* Queue.offer(input, encodeJsonl(malformedRequest));
+        yield* Queue.offer(input, encodeJsonl({ id: 1, result: { ok: true } }));
+
+        assert.deepEqual(yield* Fiber.join(pendingRequest), { ok: true });
+      }),
   );
 
   it.effect("fails pending requests when stdout is only stray lines", () =>

@@ -84,7 +84,7 @@ interface CodexAppServerPendingRequest {
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isIncomingRequest(value: unknown): value is CodexAppServerIncomingRequest {
@@ -99,6 +99,14 @@ function isIncomingNotification(value: unknown): value is CodexAppServerIncoming
 }
 
 function isIncomingResponse(value: unknown): value is typeof JsonRpcResponseEnvelope.Type {
+  if (!isObject(value) || Object.hasOwn(value, "method")) {
+    return false;
+  }
+  const hasResult = Object.hasOwn(value, "result");
+  const hasError = Object.hasOwn(value, "error");
+  if (hasResult === hasError) {
+    return false;
+  }
   return isJsonRpcResponseEnvelope(value);
 }
 
@@ -487,8 +495,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         if (allowStray) {
           if (
             isObject(message) &&
-            !Array.isArray(message) &&
-            !("method" in message) &&
+            !Object.hasOwn(message, "method") &&
             isJsonRpcId(message.id) &&
             (yield* failPendingMalformedResponse(String(message.id), error))
           ) {
