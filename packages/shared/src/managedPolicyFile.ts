@@ -46,18 +46,6 @@ export function managedPolicyPath(platform: NodeJS.Platform): string {
   }
 }
 
-/** Legacy system path kept as a fallback when no policy exists at `managedPolicyPath(platform)`. */
-export function legacyManagedPolicyPath(platform: NodeJS.Platform): string {
-  switch (platform) {
-    case "darwin":
-      return "/Library/Application Support/T3Code/policy.json";
-    case "win32":
-      return "C:\\Program Files\\T3Code\\policy.json";
-    default:
-      return "/etc/t3code/policy.json";
-  }
-}
-
 // Unknown keys may be restrictions from a newer release; refusing them keeps a file this
 // build cannot fully enforce from looking enforced.
 const decodeDocumentJsonExit = Schema.decodeUnknownExit(
@@ -602,29 +590,15 @@ export const readManagedPolicy = Effect.fn("readManagedPolicy")(function* (
   knownDrivers: ReadonlyArray<string> = [],
 ) {
   const filePath = managedPolicyPath(platform);
-  const legacyFilePath = legacyManagedPolicyPath(platform);
-  const [platformPolicy, primaryFile, legacyFile] = yield* Effect.all([
+  const [platformPolicy, file] = yield* Effect.all([
     readPlatformPolicy(platform, knownDrivers),
     readManagedPolicyFile(filePath),
-    readManagedPolicyFile(legacyFilePath),
   ]);
-  if (primaryFile !== undefined && legacyFile !== undefined) {
-    return yield* new ManagedPolicyFileError({
-      path: filePath,
-      reason: `a legacy policy file at ${legacyFilePath} also exists; deploy the policy in one location`,
-    });
-  }
-  const fileSource =
-    primaryFile !== undefined
-      ? { source: filePath, document: primaryFile }
-      : legacyFile !== undefined
-        ? { source: legacyFilePath, document: legacyFile }
-        : undefined;
-  if (platformPolicy !== undefined && fileSource !== undefined) {
+  if (platformPolicy !== undefined && file !== undefined) {
     return yield* new ManagedPolicyFileError({
       path: platformPolicy.source,
-      reason: `a policy file at ${fileSource.source} also exists; deploy the policy one way`,
+      reason: `a policy file at ${filePath} also exists; deploy the policy one way`,
     });
   }
-  return platformPolicy ?? fileSource;
+  return platformPolicy ?? (file === undefined ? undefined : { source: filePath, document: file });
 });
