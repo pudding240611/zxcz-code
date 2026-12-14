@@ -194,7 +194,10 @@ export const resolveHostCliCommand = Effect.fn("invocation.resolveHostCliCommand
     [prefix.trimEnd(), ...args.map((arg) => hostShellWord(platform, arg))].join(" ");
   const command = yield* resolveCliCommand(subcommand);
   if (command !== `zxcz ${subcommand}`) return { command: withArgs(command), launcher: false };
-  const onPath = (yield* resolveCommandPath("zxcz")) ?? (yield* resolveCommandPath("t3"));
+  const zxczOnPath = yield* resolveCommandPath("zxcz");
+  const legacyOnPath = zxczOnPath === null ? yield* resolveCommandPath("t3") : null;
+  const onPath = zxczOnPath ?? legacyOnPath;
+  const onPathName = zxczOnPath !== null ? "zxcz" : "t3";
   if (onPath !== null) {
     const shim = (yield* HostProcess.Environment).T3CODE_CLI_PATH?.trim();
     const fs = yield* FileSystem.FileSystem;
@@ -217,7 +220,8 @@ export const resolveHostCliCommand = Effect.fn("invocation.resolveHostCliCommand
         platform !== "win32" &&
         searchPath.length > 0 &&
         searchPath.split(":").some((entry) => !path.isAbsolute(entry));
-      if (!cwdDependent) return { command: withArgs(command), launcher: false };
+      if (!cwdDependent)
+        return { command: withArgs(`${onPathName} ${subcommand}`), launcher: false };
       const quoted = hostShellWord(platform, path.resolve(onPath));
       return { command: withArgs(`${quoted} ${subcommand}`), launcher: false };
     }
