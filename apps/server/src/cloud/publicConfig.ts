@@ -119,10 +119,9 @@ export class HostedAppConfigurationError extends Schema.TaggedError<HostedAppCon
   }
 }
 
-export const connectLoginAppUrlConfig = hostedAppUrlConfig.pipe(
+export const hostedAppUrlRequiredConfig = hostedAppUrlConfig.pipe(
   Effect.mapError((cause) => new HostedAppConfigurationError({ cause })),
 );
-export const agentApprovalAppUrlConfig = connectLoginAppUrlConfig;
 
 function validateHostedAppUrl(value: string) {
   try {

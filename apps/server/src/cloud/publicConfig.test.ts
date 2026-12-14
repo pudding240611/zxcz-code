@@ -7,8 +7,7 @@ import * as Result from "effect/Result";
 
 import {
   hostedAppUrlConfig,
-  connectLoginAppUrlConfig,
-  agentApprovalAppUrlConfig,
+  hostedAppUrlRequiredConfig,
   makeCloudCliOAuthConfig,
   makeRelayUrlConfig,
   resolveRelayClientTracingConfig,
@@ -27,15 +26,15 @@ it.effect("rejects an insecure runtime relay URL override", () =>
 it.effect("requires an explicit hosted origin for login and agent approval", () =>
   Effect.gen(function* () {
     assert.isTrue(Option.isNone(yield* hostedAppUrlConfig.pipe(Config.option)));
-    for (const config of [connectLoginAppUrlConfig, agentApprovalAppUrlConfig]) {
-      const error = yield* config.pipe(Effect.flip);
-      assert.include(error.message, "T3CODE_HOSTED_APP_URL");
-      assert.include(error.message, "disabled");
-      assert.equal(
-        yield* config.pipe(provideEnv({ T3CODE_HOSTED_APP_URL: "https://workspace.example/" })),
-        "https://workspace.example",
-      );
-    }
+    const error = yield* hostedAppUrlRequiredConfig.pipe(Effect.flip);
+    assert.include(error.message, "T3CODE_HOSTED_APP_URL");
+    assert.include(error.message, "disabled");
+    assert.equal(
+      yield* hostedAppUrlRequiredConfig.pipe(
+        provideEnv({ T3CODE_HOSTED_APP_URL: "https://workspace.example/" }),
+      ),
+      "https://workspace.example",
+    );
   }).pipe(provideEnv({})),
 );
 

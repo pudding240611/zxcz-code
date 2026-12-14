@@ -32,7 +32,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
 import {
   cloudCliOAuthConfig,
-  connectLoginAppUrlConfig,
+  hostedAppUrlRequiredConfig,
   HostedAppConfigurationError,
   type CloudCliOAuthConfig,
 } from "./publicConfig.ts";
@@ -441,7 +441,7 @@ const pollDeviceToken = Effect.fn("cloud.cli_token.poll_device_token")(function*
 
 export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_authorization_login")(
   function* <E, R>(showPrompt: (prompt: DeviceAuthorizationPrompt) => Effect.Effect<void, E, R>) {
-    yield* connectLoginAppUrlConfig;
+    yield* hostedAppUrlRequiredConfig;
     const metadata = yield* cloudCliOAuthConfig;
     const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk);
     const authorization = yield* HttpClientRequest.post(metadata.deviceAuthorizationEndpoint).pipe(
@@ -515,7 +515,7 @@ export const make = Effect.gen(function* () {
   });
 
   const login = Effect.fn("cloud.cli_token.login")(function* () {
-    const hostedAppUrl = yield* connectLoginAppUrlConfig;
+    const hostedAppUrl = yield* hostedAppUrlRequiredConfig;
     const metadata = yield* cloudCliOAuthConfig;
     const { verifier, challenge, state } = yield* makePkceRequest;
     const callback = yield* Deferred.make<string>();
