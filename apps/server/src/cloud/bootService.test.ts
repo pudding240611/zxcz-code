@@ -65,10 +65,10 @@ const windowsTaskOptions = {
 
 it("reads the served zxcz Code home and log back out of a rendered unit, plist, or task", () => {
   const plan = (baseDir: string) => ({
-    program: [`${baseDir}/runtime/versions/1.2.3/t3`, "__service-launcher"],
+    program: [`${baseDir}/runtime/versions/1.2.3/zxcz`, "__service-launcher"],
     baseDir,
     logPath: `${baseDir}/userdata/logs/boot-service.log`,
-    unitPath: "/home/theo/.config/systemd/user/t3code.service",
+    unitPath: "/home/theo/.config/systemd/user/zxcz.service",
   });
 
   expect(
@@ -108,10 +108,10 @@ it("reads the served zxcz Code home and log back out of a rendered unit, plist, 
 
 it("protects the server unit from agents under CPU and memory pressure", () => {
   const unit = BootService.renderBootServiceUnit({
-    program: ["/home/theo/.t3/runtime/versions/1.2.3/t3", "__service-launcher"],
+    program: ["/home/theo/.t3/runtime/versions/1.2.3/zxcz", "__service-launcher"],
     baseDir: "/home/theo/.t3",
     logPath: "/home/theo/.t3/userdata/logs/boot-service.log",
-    unitPath: "/home/theo/.config/systemd/user/t3code.service",
+    unitPath: "/home/theo/.config/systemd/user/zxcz.service",
   });
   const service = unit.slice(unit.indexOf("[Service]"), unit.indexOf("[Install]"));
   for (const line of [
@@ -158,10 +158,10 @@ it.each([
   let unit: string;
   try {
     unit = BootService.renderBootServiceUnit({
-      program: [`${baseDir}/runtime/versions/1.2.3/t3`, "__service-launcher"],
+      program: [`${baseDir}/runtime/versions/1.2.3/zxcz`, "__service-launcher"],
       baseDir,
       logPath: `${baseDir}/userdata/logs/boot-service.log`,
-      unitPath: "/home/theo/.config/systemd/user/t3code.service",
+      unitPath: "/home/theo/.config/systemd/user/zxcz.service",
     });
   } catch {
     return;
@@ -254,9 +254,9 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       commands.push(command);
       const marker = path.join(baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
       if (
-        command === "systemctl --user stop t3code.service" ||
-        command === "systemctl --user disable --now t3code.service" ||
-        command === "systemctl --user restart --no-block t3code.service" ||
+        command === "systemctl --user stop zxcz.service" ||
+        command === "systemctl --user disable --now zxcz.service" ||
+        command === "systemctl --user restart --no-block zxcz.service" ||
         command.startsWith("launchctl bootout --wait ") ||
         (input.command === SCHTASKS && input.args[0] === "/End")
       ) {
@@ -271,19 +271,19 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       if (command === control.interruptCommand) return yield* Effect.interrupt;
       invocations.push(input);
       timeouts.set(command, input.timeout);
-      if (command === "systemctl --user reset-failed t3code.service") control.startLimitHit = false;
+      if (command === "systemctl --user reset-failed zxcz.service") control.startLimitHit = false;
       const refusedStart = control.startLimitHit && command.startsWith("systemctl --user restart ");
       // `--no-block` only queues the job, so systemd reports success even when it refuses it.
       const failed =
         command === control.failCommand ||
-        (refusedStart && command === "systemctl --user restart t3code.service");
+        (refusedStart && command === "systemctl --user restart zxcz.service");
       if (!failed && command.startsWith("loginctl enable-linger --no-ask-password ")) {
         control.linger = "yes";
         control.managerReachable ||= control.lingerStartsManager;
       }
       if (
         !failed &&
-        (command === "systemctl --user enable t3code.service" ||
+        (command === "systemctl --user enable zxcz.service" ||
           command.startsWith("launchctl enable "))
       ) {
         control.enabled = true;
@@ -311,18 +311,18 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       }
       // The manager loads units only from its own unit directory.
       const unitOutsideManager =
-        command === "systemctl --user enable t3code.service" &&
-        !(yield* fs.exists(path.join(managerUnitDir, "t3code.service")));
+        command === "systemctl --user enable zxcz.service" &&
+        !(yield* fs.exists(path.join(managerUnitDir, "zxcz.service")));
       // A timed-out stop may still stop the service.
       if (
-        command === "systemctl --user stop t3code.service" ||
+        command === "systemctl --user stop zxcz.service" ||
         command.startsWith("launchctl bootout --wait ")
       ) {
         control.active = false;
       }
       if (
         control.stateAfterStop !== undefined &&
-        (command === "systemctl --user stop t3code.service" ||
+        (command === "systemctl --user stop zxcz.service" ||
           command.startsWith("launchctl bootout --wait "))
       ) {
         yield* fs.writeFileString(statePath, control.stateAfterStop);
@@ -440,7 +440,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                 ...(insideService
                   ? {
                       T3_BOOT_SERVICE_UNIT:
-                        platform === "win32" ? "t3code-task.xml" : "t3code.service",
+                        platform === "win32" ? "t3code-task.xml" : "zxcz.service",
                     }
                   : {}),
                 ...(underSudo ? { SUDO_USER: "julius" } : {}),
@@ -493,7 +493,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         expect(markersAtStop).toEqual([true, true]);
         expect(yield* fs.exists(marker)).toBe(false);
 
-        control.failCommand = "systemctl --user stop t3code.service";
+        control.failCommand = "systemctl --user stop zxcz.service";
         const error = yield* next.restart.pipe(Effect.flip);
         expect(error._tag).toBe("BootServiceCommandError");
         expect(markersAtStop).toEqual([true, true, true]);
@@ -557,7 +557,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         );
         expect(yield* fs.readFileString(statePath)).toBe(before);
         expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
-        expect(commands).not.toContain("systemctl --user stop t3code.service");
+        expect(commands).not.toContain("systemctl --user stop zxcz.service");
       }),
   );
 
@@ -589,7 +589,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         const bad = yield* makeService(undefined, "1.2.4");
         commands.length = 0;
         expect((yield* bad.install().pipe(Effect.flip))._tag).toBe("BootServiceInstallError");
-        expect(commands).not.toContain("systemctl --user stop t3code.service");
+        expect(commands).not.toContain("systemctl --user stop zxcz.service");
         const entry = pinnedRuntimePaths(path, plan.baseDir, "1.2.5", "linux").entryPath;
         const next = yield* makeService(undefined, "1.2.5", plan.baseDir, false, entry);
         const moved = yield* next.install();
@@ -599,7 +599,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           launcherVersion: "1.2.3",
           quarantine,
         });
-        expect(yield* fs.readFileString(moved.unitPath)).toContain("/1.2.3/t3");
+        expect(yield* fs.readFileString(moved.unitPath)).toContain("/1.2.3/zxcz");
 
         expect(yield* next.status).toMatchObject({
           current: true,
@@ -618,7 +618,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         });
         expect(yield* next.status).toMatchObject({ current: true, launcherVersion: "1.2.5" });
         expect(
-          commands.filter((command) => command === "systemctl --user stop t3code.service"),
+          commands.filter((command) => command === "systemctl --user stop zxcz.service"),
         ).toHaveLength(1);
       }),
   );
@@ -651,7 +651,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       expect(error.message).toContain(
         problem === "without probation support" ? "probation-v1" : "runtime/versions",
       );
-      expect(commands).not.toContain("systemctl --user stop t3code.service");
+      expect(commands).not.toContain("systemctl --user stop zxcz.service");
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
     }),
@@ -707,7 +707,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         _tag: "BootServicePrerequisiteError",
         problem: "user-manager-unavailable",
       });
-      expect(commands).not.toContain("systemctl --user enable t3code.service");
+      expect(commands).not.toContain("systemctl --user enable zxcz.service");
     }),
   );
 
@@ -744,7 +744,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
 
       const plan = yield* service.install();
 
-      const unitPath = path.join(home, ".config", "systemd", "user", "t3code.service");
+      const unitPath = path.join(home, ".config", "systemd", "user", "zxcz.service");
       expect(plan.unitPath).toBe(unitPath);
       expect(yield* service.status).toMatchObject({ current: true, unitPath });
     }),
@@ -843,8 +843,8 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         const unit = yield* fs.readFileString(plan.unitPath);
         expect(unit).toContain(
           platform === "linux"
-            ? 'Environment=T3CODE_INSTALL_BIN_DIR="/custom/T3\t& <100%%>/\\"quoted\\"\\\\bin"'
-            : '<key>T3CODE_INSTALL_BIN_DIR</key>\n    <string>/custom/T3\t&amp; &lt;100%&gt;/"quoted"\\bin</string>',
+            ? 'Environment=ZXCZ_INSTALL_BIN_DIR="/custom/T3\t& <100%%>/\\"quoted\\"\\\\bin"'
+            : '<key>ZXCZ_INSTALL_BIN_DIR</key>\n    <string>/custom/T3\t&amp; &lt;100%&gt;/"quoted"\\bin</string>',
         );
         expect((yield* service.status).current).toBe(true);
 
@@ -926,7 +926,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           : path.join(home, ".config"),
         "systemd",
         "user",
-        "t3code.service",
+        "zxcz.service",
       );
       expect(yield* service.status).toMatchObject({ installed: false, unitPath });
       const plan = yield* service.install();
@@ -943,6 +943,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       });
       expect(plan.program).toEqual([runtime.entryPath, "__service-launcher"]);
       const unit = yield* fs.readFileString(plan.unitPath);
+      expect(unit).not.toContain("ZXCZ_INSTALL_BIN_DIR");
       expect(unit).not.toContain("T3CODE_INSTALL_BIN_DIR");
       expect(unit).toContain(`ExecStart=${runtime.entryPath} __service-launcher`);
       expect(unit).not.toContain("ManagedOOMPreference=");
@@ -973,7 +974,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       expect(yield* fs.exists(unitPath)).toBe(false);
       expect((yield* discoveredService.status).installed).toBe(false);
       // systemd can take 90s to stop, exceeding the runner's 60s default.
-      expect(timeouts.get("systemctl --user disable --now t3code.service")).toEqual(
+      expect(timeouts.get("systemctl --user disable --now zxcz.service")).toEqual(
         Duration.seconds(120),
       );
     }),
@@ -1060,9 +1061,9 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         ).toEqual(
           platform === "linux"
             ? [
-                "systemctl --user stop t3code.service",
-                "systemctl --user reset-failed t3code.service",
-                "systemctl --user restart t3code.service",
+                "systemctl --user stop zxcz.service",
+                "systemctl --user reset-failed zxcz.service",
+                "systemctl --user restart zxcz.service",
               ]
             : [
                 "launchctl bootout --wait gui/501/com.t3tools.t3code.service",
@@ -1130,7 +1131,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.4",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/t3");
+        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/zxcz");
         expect(
           commands.filter(
             (command) =>
@@ -1152,7 +1153,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.5",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.5/t3");
+        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.5/zxcz");
         expect((yield* latest.status).current).toBe(true);
         expect(
           yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
@@ -1170,7 +1171,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         const unit = yield* fs.readFileString(plan.unitPath);
         yield* fs.writeFileString(
           plan.unitPath,
-          unit.replace("versions/1.2.3/t3", "versions/1.2.2/t3"),
+          unit.replace("versions/1.2.3/zxcz", "versions/1.2.2/zxcz"),
         );
         yield* fs.writeFileString(
           statePath,
@@ -1298,7 +1299,7 @@ process.disconnect();
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.4",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/t3");
+        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/zxcz");
         expect(
           yield* fs.readFileString(
             path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE),
@@ -1368,7 +1369,7 @@ process.disconnect();
       expect(markersAtStop).toEqual([false]);
       expect(control.active).toBe(true);
 
-      control.failCommand = "systemctl --user stop t3code.service";
+      control.failCommand = "systemctl --user stop zxcz.service";
       let ran = false;
       const stopFailure = yield* service
         .withStopped(
@@ -1389,12 +1390,12 @@ process.disconnect();
       commands.length = 0;
       yield* service.withStopped(Effect.sync(() => commands.push("repair")));
       expect(commands).toEqual([
-        "systemctl --user is-enabled t3code.service",
-        "systemctl --user is-active t3code.service",
-        "systemctl --user stop t3code.service",
+        "systemctl --user is-enabled zxcz.service",
+        "systemctl --user is-active zxcz.service",
+        "systemctl --user stop zxcz.service",
         "repair",
-        "systemctl --user reset-failed t3code.service",
-        "systemctl --user restart t3code.service",
+        "systemctl --user reset-failed zxcz.service",
+        "systemctl --user restart zxcz.service",
       ]);
       expect(control.active).toBe(true);
       control.enabled = false;
@@ -1404,8 +1405,8 @@ process.disconnect();
       control.enabled = false;
       commands.length = 0;
       yield* service.withStopped(Effect.sync(() => commands.push("repair")));
-      expect(commands).toContain("systemctl --user stop t3code.service");
-      expect(commands).not.toContain("systemctl --user restart t3code.service");
+      expect(commands).toContain("systemctl --user stop zxcz.service");
+      expect(commands).not.toContain("systemctl --user restart zxcz.service");
       expect(control.active).toBe(false);
       control.enabled = true;
       control.active = true;
@@ -1463,7 +1464,7 @@ process.disconnect();
       expect(yield* alias.restart).toBe("restarted");
       commands.length = 0;
       yield* alias.withStopped(Effect.void);
-      expect(commands).toContain("systemctl --user stop t3code.service");
+      expect(commands).toContain("systemctl --user stop zxcz.service");
       expect((yield* alias.install()).baseDir).toBe(aliasDir);
       expect(yield* service.status).toMatchObject({ current: true });
       expect((yield* service.status).otherBaseDir).toBeUndefined();
@@ -1491,7 +1492,7 @@ process.disconnect();
 
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
-      expect(commands).not.toContain("systemctl --user stop t3code.service");
+      expect(commands).not.toContain("systemctl --user stop zxcz.service");
       expect(result).toMatchObject({ handedOff: true, logPath: plan.logPath });
       const handoffs = invocations.filter(({ command }) => command === "systemd-run");
       expect(handoffs).toHaveLength(1);
@@ -1518,7 +1519,7 @@ process.disconnect();
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
       expect(control.active).toBe(true);
-      expect(commands).not.toContain("systemctl --user stop t3code.service");
+      expect(commands).not.toContain("systemctl --user stop zxcz.service");
     }),
   );
 
@@ -1553,7 +1554,7 @@ process.disconnect();
         expect(markersAtPreparation.at(-1)).toBe(false);
         expect(markersAtStop).toEqual([]);
 
-        const queueCommand = "systemctl --user restart --no-block t3code.service";
+        const queueCommand = "systemctl --user restart --no-block zxcz.service";
         control.failCommand = queueCommand;
         expect((yield* inside.restart.pipe(Effect.flip))._tag).toBe("BootServiceCommandError");
         expect(markersAtStop).toEqual([true]);
@@ -1573,9 +1574,9 @@ process.disconnect();
         expect(commands).toEqual([
           "systemctl --user daemon-reload",
           `/bin/sh -c ${RESTORE_OOMD_WATCH_SCRIPT}`,
-          "systemctl --user enable t3code.service",
-          "systemctl --user reset-failed t3code.service",
-          "systemctl --user restart --no-block t3code.service",
+          "systemctl --user enable zxcz.service",
+          "systemctl --user reset-failed zxcz.service",
+          "systemctl --user restart --no-block zxcz.service",
         ]);
         expect(outcome).toBe("queued");
         expect(markersAtStop).toEqual([true, true, true]);
@@ -1619,10 +1620,10 @@ process.disconnect();
           (command) => command.startsWith("systemctl ") && !command.includes("show-environment"),
         ),
       ).toEqual([
-        "systemctl --user stop t3code.service",
+        "systemctl --user stop zxcz.service",
         "systemctl --user daemon-reload",
-        "systemctl --user reset-failed t3code.service",
-        "systemctl --user restart t3code.service",
+        "systemctl --user reset-failed zxcz.service",
+        "systemctl --user restart zxcz.service",
       ]);
     }),
   );
@@ -1654,9 +1655,9 @@ process.disconnect();
             (command) => command.startsWith("systemctl ") && !command.includes("show-environment"),
           ),
         ).toEqual([
-          "systemctl --user stop t3code.service",
-          "systemctl --user reset-failed t3code.service",
-          "systemctl --user restart t3code.service",
+          "systemctl --user stop zxcz.service",
+          "systemctl --user reset-failed zxcz.service",
+          "systemctl --user restart zxcz.service",
         ]);
       }
     }),
@@ -1961,5 +1962,49 @@ process.disconnect();
       expect(yield* fs.exists(markerPath)).toBe(false);
       expect((yield* service.status).current).toBe(true);
     }),
+  );
+
+  it.effect(
+    "migrates a legacy t3code.service unit for the same home to zxcz.service and restores it on failure",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, commands, control } = yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const unitDir = path.join(home, ".config", "systemd", "user");
+        const legacyUnitPath = path.join(unitDir, "t3code.service");
+        const legacyUnit = [
+          "[Unit]",
+          "Description=T3 Code",
+          "[Service]",
+          `ExecStart=${path.join(baseDir, "runtime", "versions", "1.2.2", "t3")} __service-launcher`,
+          `Environment=T3CODE_HOME=${baseDir}`,
+          'Environment=T3CODE_INSTALL_BIN_DIR="/custom/legacy/bin"',
+          "[Install]",
+          "WantedBy=default.target",
+          "",
+        ].join("\n");
+        yield* fs.makeDirectory(unitDir, { recursive: true });
+        yield* fs.writeFileString(legacyUnitPath, legacyUnit);
+
+        // If activating zxcz.service fails, the legacy unit stays intact and is restarted.
+        control.failCommand = "systemctl --user enable zxcz.service";
+        const failed = yield* service.install().pipe(Effect.flip);
+        expect(failed._tag).toBe("BootServiceCommandError");
+        expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+        expect(commands).toContain("systemctl --user stop t3code.service");
+        expect(commands).toContain("systemctl --user restart t3code.service");
+
+        // Once activation succeeds, zxcz.service replaces t3code.service and preserves installBinDir.
+        control.failCommand = undefined;
+        commands.length = 0;
+        const plan = yield* service.install();
+        expect(plan.unitPath).toBe(path.join(unitDir, "zxcz.service"));
+        expect(plan.installBinDir).toBe("/custom/legacy/bin");
+        expect(yield* fs.exists(plan.unitPath)).toBe(true);
+        expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+        expect(commands).toContain("systemctl --user stop t3code.service");
+        expect(commands).toContain("systemctl --user enable zxcz.service");
+        expect(commands).toContain("systemctl --user disable t3code.service");
+      }),
   );
 });

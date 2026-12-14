@@ -20,7 +20,7 @@ const setup = Effect.gen(function* () {
   const path = yield* Path.Path;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-install-" });
   const runtimeDir = path.join(root, ".t3/runtime");
-  const executable = path.join(runtimeDir, "versions", VERSION, "t3");
+  const executable = path.join(runtimeDir, "versions", VERSION, "zxcz");
   yield* fs.makeDirectory(path.dirname(executable), { recursive: true });
   yield* fs.writeFileString(executable, "");
   const npmPackage = path.join(root, ".npm/_npx/abc/node_modules/t3");
@@ -44,7 +44,7 @@ const setup = Effect.gen(function* () {
         ...env,
       }),
     );
-  return { root, npmPackage, runtimeDir, executable, link: path.join(binDir, "t3"), provide };
+  return { root, npmPackage, runtimeDir, executable, link: path.join(binDir, "zxcz"), provide };
 });
 
 it.layer(NodeServices.layer)("t3 install", (it) => {
@@ -66,21 +66,21 @@ it.layer(NodeServices.layer)("t3 install", (it) => {
       const alias = path.join(root, "alias");
       yield* fs.symlink(path.join(root, ".t3"), alias);
       yield* fs.remove(link);
-      yield* fs.symlink(path.join(alias, "runtime/versions", VERSION, "t3"), link);
+      yield* fs.symlink(path.join(alias, "runtime/versions", VERSION, "zxcz"), link);
       const onPath = yield* provide(installCli(), { PATH: `/usr/bin:${path.join(root, "bin")}/` });
       assert.isTrue(onPath.onPath);
       // Another t3 earlier on PATH still runs first, so `t3` would not run this one.
       const binDir = path.join(root, "bin");
       const otherBin = path.join(root, "other-bin");
       yield* fs.makeDirectory(otherBin);
-      yield* fs.writeFileString(path.join(otherBin, "t3"), "", { mode: 0o755 });
+      yield* fs.writeFileString(path.join(otherBin, "zxcz"), "", { mode: 0o755 });
       const installIn = (cwd: string, PATH: string) =>
         provide(installCli().pipe(Effect.provideService(HostProcess.WorkingDirectory, cwd)), {
           PATH,
         });
       const assertShadowed = (result: Effect.Success<ReturnType<typeof installCli>>) => {
         assert.isFalse(result.onPath);
-        assert.equal(result.shadowedBy, path.join(otherBin, "t3"));
+        assert.equal(result.shadowedBy, path.join(otherBin, "zxcz"));
         assert.isUndefined(result.pathCommand);
       };
       assertShadowed(yield* provide(installCli(), { PATH: `${otherBin}:${binDir}` }));
@@ -100,15 +100,15 @@ it.layer(NodeServices.layer)("t3 install", (it) => {
         assert.isUndefined(installedOnPath.shadowedBy);
       }
       yield* fs.remove(alias);
-      yield* fs.remove(path.join(otherBin, "t3"));
-      yield* fs.makeDirectory(path.join(otherBin, "t3"));
+      yield* fs.remove(path.join(otherBin, "zxcz"));
+      yield* fs.makeDirectory(path.join(otherBin, "zxcz"));
       const directory = yield* provide(installCli(), {
         PATH: `${otherBin}:${path.join(root, "bin")}`,
       });
       assert.isTrue(directory.onPath);
       assert.isUndefined(directory.shadowedBy);
       const recorded = yield* fs.readFileString(path.join(runtimeDir, "launchers"));
-      assert.equal(recorded, `\n${yield* fs.realPath(path.join(root, "bin"))}/t3\n`);
+      assert.equal(recorded, `\n${yield* fs.realPath(path.join(root, "bin"))}/zxcz\n`);
 
       yield* fs.remove(link);
       yield* fs.writeFileString(link, "#!/bin/sh\n");
@@ -147,8 +147,8 @@ it.layer(NodeServices.layer)("t3 install", (it) => {
       assert.equal(yield* fs.readFileString(link), "#!/bin/sh\necho raced\n");
       yield* fs.remove(link);
 
-      // Windows writes a t3.cmd: only over its own, and only for paths cmd can run.
-      const shim = path.join(root, "bin", "t3.cmd");
+      // Windows writes a zxcz.cmd: only over its own, and only for paths cmd can run.
+      const shim = path.join(root, "bin", "zxcz.cmd");
       const windows = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         provide(effect.pipe(Effect.provideService(HostProcess.Platform, "win32")));
       const desktopShim =

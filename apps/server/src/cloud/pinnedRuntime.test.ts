@@ -34,7 +34,7 @@ import { writeServiceState } from "../serviceLauncher.ts";
 import { PROBATION_CAPABILITY, SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 
 const version = "1.2.3";
-const archiveName = `t3-${version}-linux-x64.tar.gz`;
+const archiveName = `zxcz-${version}-linux-x64.tar.gz`;
 const archiveBytes = new TextEncoder().encode("not really a tarball");
 const archiveHex = (bytes: Uint8Array) =>
   Effect.promise(() => crypto.subtle.digest("SHA-256", bytes)).pipe(
@@ -61,7 +61,7 @@ const extractingRunner = (fs: FileSystem.FileSystem, path: Path.Path, commands: 
         if (input.command !== "tar" || stagingDir === undefined) {
           return yield* Effect.die(`unexpected command ${input.command}`);
         }
-        yield* fs.writeFileString(path.join(stagingDir, "t3"), "#!/bin/sh\n").pipe(Effect.orDie);
+        yield* fs.writeFileString(path.join(stagingDir, "zxcz"), "#!/bin/sh\n").pipe(Effect.orDie);
         return {
           stdout: "",
           stderr: "",
@@ -99,7 +99,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
             Effect.orDie,
           ),
       });
-      assert.equal(paths.entryPath, path.join(paths.versionDir, "t3"));
+      assert.equal(paths.entryPath, path.join(paths.versionDir, "zxcz"));
       assert.deepEqual(pinnedRuntimeCommand(paths), { command: paths.entryPath, args: [] });
       assert.deepEqual(requests, [
         `https://releases.example/download/v${version}/SHA256SUMS`,
@@ -527,6 +527,94 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
       assert.isFalse(yield* fs.exists(path.join(finalPaths.versionDir, "partial")));
       assert.isTrue(yield* fs.exists(finalPaths.entryPath));
     }),
+  );
+
+  it.effect("preserves an existing runtime directory when a replacement download fails", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-runtime-safe-" });
+      const finalPaths = pinnedRuntimePaths(path, baseDir, version, "linux");
+      yield* fs.makeDirectory(finalPaths.versionDir, { recursive: true });
+      yield* fs.writeFileString(finalPaths.entryPath, "#!/bin/sh\n");
+
+      const failed = yield* ensurePinnedRuntimeInstalled({
+        baseDir,
+        version,
+        fs,
+        path,
+        platform: "linux",
+        arch: "x64",
+        httpClient: releaseHttpClient(""),
+        runner: extractingRunner(fs, path),
+        validate: () => Effect.void,
+      }).pipe(Effect.flip);
+
+      assert.include(failed.message, `finding ${archiveName}`);
+      assert.isTrue(yield* fs.exists(finalPaths.entryPath));
+    }),
+  );
+
+  it.effect(
+    "recognizes an existing legacy t3 runtime and falls back to legacy release archives",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-runtime-legacy-" });
+        const legacyArchive = `t3-${version}-linux-x64.tar.gz`;
+        const legacyChecksums = `${yield* archiveHex(archiveBytes)}  ${legacyArchive}\n`;
+        const requests: string[] = [];
+        const legacyRunner = ProcessRunner.ProcessRunner.of({
+          run: (input) =>
+            Effect.gen(function* () {
+              const targetIndex = input.args.indexOf("-C");
+              const stagingDir = input.args[targetIndex + 1]!;
+              yield* fs
+                .writeFileString(path.join(stagingDir, "t3"), "#!/bin/sh\n")
+                .pipe(Effect.orDie);
+              return {
+                stdout: "",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(0),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }),
+        });
+
+        const installed = yield* ensurePinnedRuntimeInstalled({
+          baseDir,
+          version,
+          fs,
+          path,
+          platform: "linux",
+          arch: "x64",
+          httpClient: releaseHttpClient(legacyChecksums, requests),
+          runner: legacyRunner,
+          validate: () => Effect.void,
+        });
+        assert.isTrue(installed.entryPath.endsWith("/t3"));
+        assert.isTrue(requests.some((url) => url.endsWith(`/${legacyArchive}`)));
+
+        const cachedRequests: string[] = [];
+        const cached = yield* ensurePinnedRuntimeInstalled({
+          baseDir,
+          version,
+          fs,
+          path,
+          platform: "linux",
+          arch: "x64",
+          httpClient: releaseHttpClient(legacyChecksums, cachedRequests),
+          runner: legacyRunner,
+          validate: () => Effect.void,
+        });
+        assert.equal(cached.entryPath, installed.entryPath);
+        assert.deepEqual(cachedRequests, []);
+      }),
   );
 
   it.effect("reuses a cached runtime under a mirror only while the mirror lists it", () =>

@@ -18,6 +18,7 @@ import {
   BOOT_SERVICE_LAUNCHD_LABEL,
   BOOT_SERVICE_PLIST_FILE,
   BOOT_SERVICE_UNIT_FILE,
+  LEGACY_BOOT_SERVICE_UNIT_FILE,
   bootServiceBaseDirOf,
 } from "./cloud/bootService.ts";
 import { readServiceUpdateLedger } from "./serviceLauncher.ts";
@@ -121,11 +122,27 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
     const homeDir = yield* HostProcess.HomeDirectory;
     const fs = yield* FileSystem.FileSystem;
     const runner = yield* ProcessRunner.ProcessRunner;
-    const unitPath =
-      platform === "darwin"
-        ? NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE)
-        : NodePath.join(homeDir, ".config", "systemd", "user", BOOT_SERVICE_UNIT_FILE);
-    const baseDir = bootServiceBaseDirOf(yield* fs.readFileString(unitPath));
+    const systemdUnitCandidates = [BOOT_SERVICE_UNIT_FILE, LEGACY_BOOT_SERVICE_UNIT_FILE] as const;
+    let unitName: string = BOOT_SERVICE_UNIT_FILE;
+    let unitContents: string | undefined;
+    if (platform === "darwin") {
+      unitContents = yield* fs.readFileString(
+        NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE),
+      );
+    } else {
+      for (const candidate of systemdUnitCandidates) {
+        const content = yield* fs
+          .readFileString(NodePath.join(homeDir, ".config", "systemd", "user", candidate))
+          .pipe(Effect.option);
+        if (Option.isSome(content)) {
+          unitName = candidate;
+          unitContents = content.value;
+          break;
+        }
+      }
+    }
+    if (unitContents === undefined) return undefined;
+    const baseDir = bootServiceBaseDirOf(unitContents);
     if (
       baseDir === undefined ||
       (yield* fs.realPath(NodePath.join(baseDir, "userdata"))) !== (yield* fs.realPath(stateDir))
@@ -154,11 +171,11 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
           return undefined;
       }
     } else {
-      const active = yield* run("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]);
+      const active = yield* run("systemctl", ["--user", "is-active", unitName]);
       // A unit waiting out its Restart= delay is activating, with exit code 3.
       loaded = active.code === 0 || (active.code === 3 && active.stdout.trim() === "activating");
       if (!loaded) {
-        const enabled = yield* run("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]);
+        const enabled = yield* run("systemctl", ["--user", "is-enabled", unitName]);
         if (enabled.code !== 0 || enabled.stdout.trim() !== "enabled") return undefined;
       }
     }

@@ -163,21 +163,26 @@ export const findWindowsShim = Effect.fn("cli.update.find_windows_shim")(functio
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const environment = yield* HostProcess.Environment;
+  const installBinDir =
+    environment["ZXCZ_INSTALL_BIN_DIR"]?.trim() || environment["T3CODE_INSTALL_BIN_DIR"]?.trim();
   const candidates = [
-    ...(environment["T3CODE_INSTALL_BIN_DIR"] ? [environment["T3CODE_INSTALL_BIN_DIR"]] : []),
+    ...(installBinDir ? [installBinDir] : []),
     ...(environment["PATH"] ?? environment["Path"] ?? "").split(";"),
   ]
     .filter((entry) => entry.trim().length > 0)
-    .map((directory) => ({
-      shimPath: path.join(directory, "t3.cmd"),
-      parseTarget: windowsShimTarget,
-    }));
+    .flatMap((directory) =>
+      (["zxcz.cmd", "t3.cmd"] as const).map((name) => ({
+        shimPath: path.join(directory, name),
+        parseTarget: windowsShimTarget,
+      })),
+    );
   if (versionsDir !== undefined) {
     const recorded = yield* fs
       .readFileString(path.join(path.dirname(versionsDir), "launchers"))
       .pipe(Effect.orElseSucceed(() => ""));
     for (const shimPath of recorded.split(/\r?\n/)) {
-      if (path.isAbsolute(shimPath) && path.basename(shimPath).toLowerCase() === "t3.cmd") {
+      const base = path.basename(shimPath).toLowerCase();
+      if (path.isAbsolute(shimPath) && (base === "zxcz.cmd" || base === "t3.cmd")) {
         candidates.push({ shimPath, parseTarget: generatedWindowsShimTarget });
       }
     }
@@ -402,7 +407,11 @@ const belongsToBootService = Effect.fn("cli.update.belongs_to_boot_service")(fun
   const runner = yield* ProcessRunner.ProcessRunner;
   if (platform === "linux") {
     const cgroup = yield* fs.readFileString(`/proc/${pid}/cgroup`).pipe(Effect.option);
-    return Option.isSome(cgroup) && cgroup.value.includes("/t3code.service");
+    return (
+      Option.isSome(cgroup) &&
+      (cgroup.value.includes(`/${BootService.BOOT_SERVICE_UNIT_FILE}`) ||
+        cgroup.value.includes("/t3code.service"))
+    );
   }
   if (platform === "darwin") {
     const parent = yield* runner

@@ -15,7 +15,7 @@ const SUPPORTED = ["darwin-arm64", "linux-arm64", "linux-x64", "win32-arm64", "w
 const TERMINATE_GRACE_MS = 5_000;
 
 function t3Home() {
-  const raw = (process.env.T3CODE_HOME || "").trim();
+  const raw = (process.env.ZXCZ_HOME || "").trim() || (process.env.T3CODE_HOME || "").trim();
   if (raw === "") return path.join(os.homedir(), ".t3");
   if (raw === "~") return os.homedir();
   if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
@@ -75,19 +75,32 @@ async function download(url, file) {
   return hash.digest("hex");
 }
 
+function runtimeExecutable(dir) {
+  const primary = path.join(dir, process.platform === "win32" ? "zxcz.exe" : "zxcz");
+  if (fs.existsSync(primary)) return primary;
+  const legacy = path.join(dir, process.platform === "win32" ? "t3.exe" : "t3");
+  if (fs.existsSync(legacy)) return legacy;
+  return primary;
+}
+
 async function install(dir, key) {
-  const archive = `t3-${version}-${key}.${process.platform === "win32" ? "zip" : "tar.gz"}`;
+  const ext = process.platform === "win32" ? "zip" : "tar.gz";
+  const primaryArchive = `zxcz-${version}-${key}.${ext}`;
+  const legacyArchive = `t3-${version}-${key}.${ext}`;
   const base = (
     process.env.T3CODE_RELEASE_BASE_URL ||
     "https://github.com/pudding240611/zxcz-code/releases/download"
   ).replace(/\/+$/, "");
   const sums = await (await get(`${base}/v${version}/SHA256SUMS`)).text();
   const expected = /^([0-9a-f]{64})\s+\*?(.+)$/im;
-  const line = sums
+  const lines = sums
     .split(/\r?\n/)
     .map((l) => expected.exec(l.trim()))
-    .find((m) => m && m[2] === archive);
-  if (!line) throw new Error(`${archive} is not listed in the release's SHA256SUMS`);
+    .filter(Boolean);
+  const line =
+    lines.find((m) => m[2] === primaryArchive) ?? lines.find((m) => m[2] === legacyArchive);
+  if (!line) throw new Error(`${primaryArchive} is not listed in the release's SHA256SUMS`);
+  const archive = line[2];
 
   // Stage beside the destination and rename atomically to avoid half-installed versions.
   fs.mkdirSync(path.dirname(dir), { recursive: true });
@@ -105,16 +118,12 @@ async function install(dir, key) {
     });
     if (extract.status !== 0) throw new Error(`could not extract ${archive}`);
     fs.rmSync(file);
-    const validate = spawnSync(
-      path.join(staging, process.platform === "win32" ? "t3.exe" : "t3"),
-      ["--version"],
-      {
-        stdio: ["ignore", "ignore", "pipe"],
-        encoding: "utf8",
-        timeout: 30_000,
-        killSignal: "SIGKILL",
-      },
-    );
+    const validate = spawnSync(runtimeExecutable(staging), ["--version"], {
+      stdio: ["ignore", "ignore", "pipe"],
+      encoding: "utf8",
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+    });
     if (validate.status !== 0) {
       throw executableError(
         key,
@@ -188,15 +197,11 @@ async function main() {
 
   // Service IPC and signals must reach the child; terminal Ctrl-C already does, so do not forward SIGINT twice.
   const ipc = process.send !== undefined;
-  const child = spawn(
-    path.join(dir, process.platform === "win32" ? "t3.exe" : "t3"),
-    process.argv.slice(2),
-    {
-      stdio: ipc ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
-      // The executable lives in the T3 home, so this is how it knows npm launched it.
-      env: { ...process.env, T3CODE_NPM_LAUNCHER_PATH: import.meta.filename },
-    },
-  );
+  const child = spawn(runtimeExecutable(dir), process.argv.slice(2), {
+    stdio: ipc ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
+    // The executable lives in the T3 home, so this is how it knows npm launched it.
+    env: { ...process.env, T3CODE_NPM_LAUNCHER_PATH: import.meta.filename },
+  });
   if (ipc) {
     process.on("message", (message) => child.connected && child.send(message));
     child.on("message", (message) => process.connected && process.send(message));

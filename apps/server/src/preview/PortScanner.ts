@@ -581,8 +581,8 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   const hostPlatform = yield* HostProcess.Platform;
   const hostEnvironment = yield* HostProcess.Environment;
   const listenerDiscovery =
-    (hostEnvironment[ZXCZ_PORT_DISCOVERY_ENV] ?? hostEnvironment[LEGACY_PORT_DISCOVERY_ENV]) !==
-    "0";
+    (hostEnvironment[ZXCZ_PORT_DISCOVERY_ENV]?.trim() ||
+      hostEnvironment[LEGACY_PORT_DISCOVERY_ENV]?.trim()) !== "0";
   const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.withScope);
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const processLauncher = yield* ProcessLauncher.ProcessLauncher;

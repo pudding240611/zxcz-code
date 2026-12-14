@@ -81,4 +81,19 @@ describe("cliRelease", () => {
       ),
     ).toBe("1.2.4");
   });
+
+  it("discovers zxcz release archives ahead of legacy t3 archives", () => {
+    const assets = (...names: string[]) => names.map((name) => ({ name }));
+    const releases = [
+      {
+        tag_name: "v0.1.14-fork.34",
+        assets: assets("SHA256SUMS", "zxcz-0.1.14-fork.34-linux-arm64.tar.gz"),
+      },
+      {
+        tag_name: "v0.1.14-fork.33",
+        assets: assets("SHA256SUMS", "t3-0.1.14-fork.33-linux-arm64.tar.gz"),
+      },
+    ];
+    expect(newestCliReleaseVersion(releases, "stable", "linux-arm64")).toBe("0.1.14-fork.34");
+  });
 });

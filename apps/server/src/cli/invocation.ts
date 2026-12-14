@@ -15,7 +15,7 @@ import {
   resolveLauncherPath,
 } from "../cloud/pinnedRuntime.ts";
 
-const PINNED_RUNTIME_ENTRY = /^(.*)\/runtime\/versions\/[^/]+\/t3$/;
+const PINNED_RUNTIME_ENTRY = /^(.*)\/runtime\/versions\/[^/]+\/(?:zxcz|t3)$/;
 
 export type CliRunner = "npx" | "pnpm dlx" | "bunx";
 
@@ -124,10 +124,16 @@ export const resolveServerInstallation = Effect.gen(function* () {
   const manifest = yield* fs
     .readFileString(path.join(packageRoot, "package.json"))
     .pipe(Effect.flatMap(decodeInstallManifest));
-  const packageBin = manifest.bin?.[packageName];
-  if (manifest.name !== packageName || !packageBin) return null;
+  const binEntry =
+    manifest.bin?.["zxcz"] !== undefined
+      ? (["zxcz", manifest.bin["zxcz"]] as const)
+      : manifest.bin?.[packageName] !== undefined
+        ? ([packageName, manifest.bin[packageName]] as const)
+        : undefined;
+  if (manifest.name !== packageName || binEntry === undefined) return null;
+  const [binName, packageBin] = binEntry;
   const bin = yield* fs.realPath(path.join(packageRoot, packageBin));
-  const globalBin = yield* fs.realPath(path.join(prefix, "bin", packageName));
+  const globalBin = yield* fs.realPath(path.join(prefix, "bin", binName));
   if (globalBin !== bin || bin !== entry) return null;
   return { kind: "npm-global", prefix } satisfies ServerInstallation;
 }).pipe(Effect.orElseSucceed(() => null));
@@ -153,7 +159,7 @@ export const resolveCliCommand = Effect.fn("invocation.resolveCliCommand")(funct
   const forkWrapper = /\/node_modules\/zxcz-code\/(?:bin\/t3|dist\/bin)\.mjs$/.test(
     entry.replaceAll("\\", "/"),
   );
-  if (!forkWrapper && detectCliRunner(entry) === null) return `t3 ${subcommand}`;
+  if (!forkWrapper && detectCliRunner(entry) === null) return `zxcz ${subcommand}`;
   const platform = yield* HostProcess.Platform;
   const quoted = hostShellWord(platform, entry);
   if (entry === (yield* HostProcess.ExecutablePath)) {
@@ -187,8 +193,8 @@ export const resolveHostCliCommand = Effect.fn("invocation.resolveHostCliCommand
     // An empty subcommand names the root `t3` command.
     [prefix.trimEnd(), ...args.map((arg) => hostShellWord(platform, arg))].join(" ");
   const command = yield* resolveCliCommand(subcommand);
-  if (command !== `t3 ${subcommand}`) return { command: withArgs(command), launcher: false };
-  const onPath = yield* resolveCommandPath("t3");
+  if (command !== `zxcz ${subcommand}`) return { command: withArgs(command), launcher: false };
+  const onPath = (yield* resolveCommandPath("zxcz")) ?? (yield* resolveCommandPath("t3"));
   if (onPath !== null) {
     const shim = (yield* HostProcess.Environment).T3CODE_CLI_PATH?.trim();
     const fs = yield* FileSystem.FileSystem;
