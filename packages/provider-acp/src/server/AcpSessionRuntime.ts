@@ -1436,6 +1436,15 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     logRequest({ method, payload, status: "started" }).pipe(
       Effect.flatMap(() =>
         (options.onStderr ? Effect.raceFirst(effect, Deferred.await(stderrFailure)) : effect).pipe(
+          // Termination closes the runtime scope, and the RPC client interrupts pending requests
+          // when that close beats its delivery of the termination error.
+          Effect.catchCauseIf(Cause.hasInterruptsOnly, (cause) =>
+            Ref.get(terminationErrorRef).pipe(
+              Effect.flatMap(
+                Option.match({ onNone: () => Effect.failCause(cause), onSome: Effect.fail }),
+              ),
+            ),
+          ),
           Effect.catch((error) =>
             enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail)),
           ),
@@ -1555,6 +1564,8 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           ? {}
           : { detached: options.ownDetachedProcessGroup && hostPlatform !== "win32" }),
         shell: containedSpawnCommand.shell,
+        // Without it, closing the runtime waits forever on an agent that ignores SIGTERM.
+        forceKillAfter: "5 seconds",
       }),
     )
     .pipe(
@@ -2490,6 +2501,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         } else {
           return yield* new EffectAcpErrors.AcpRequestError({
             code: -32601,
+            method: options.resumeMethod === "resume" ? "session/resume" : "session/load",
             errorMessage: "ACP agent does not advertise session/load or session/resume support",
           });
         }
