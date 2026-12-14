@@ -12,25 +12,28 @@ name: Mobile Fingerprint Check
 # The check is advisory: it always passes, the label is the signal. Both
 # fingerprints are computed in this one job (same OS, same corepack-pinned
 # pnpm), so the comparison is self-consistent; no EXPO_TOKEN needed.
+# Manual-only in this fork: zxcz Code ships SideStore IPAs with OTA disabled
+# rather than App Store + Expo EAS OTA releases, so automatic PR fingerprint
+# gating is disabled. Dispatch manually to diff native fingerprints against a base ref.
 on:
-  pull_request:
-    # Run even when a rebase or base change removes every native input from the
-    # diff, so the label can be cleared without installing Expo dependencies.
-    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Base branch or commit to compare the native fingerprint against"
+        required: false
+        default: main
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  # A title or body edit gets its own group, so it cannot cancel the PR's real
-  # run and leave a cancelled check on the head commit.
-  group: mobile-fingerprint-check-${{ github.event.action == 'edited' && !github.event.changes.base && format('edit-{0}', github.run_id) || github.event.pull_request.number }}
+  group: mobile-fingerprint-check-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   fingerprint:
     name: Native fingerprint diff
-    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -41,15 +44,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          # The merge ref can advance after the event is queued. Pin its commit
-          # and compare against its first parent, rather than the event's base.
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 1
 
       - id: changes
         name: Detect native fingerprint inputs
+        env:
+          BASE_REF: ${{ inputs.base_ref || 'main' }}
         run: |
-          base_sha=$(git rev-parse HEAD^1)
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          base_sha=$(git rev-parse FETCH_HEAD)
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           paths=$(git diff --no-renames --name-only "$base_sha" HEAD -- \
             apps/mobile/ packages/client-runtime/ packages/contracts/ packages/shared/ \
@@ -59,7 +63,7 @@ jobs:
             echo "relevant=true" >> "$GITHUB_OUTPUT"
           else
             echo "relevant=false" >> "$GITHUB_OUTPUT"
-            echo "No native fingerprint inputs changed; clearing any stale native change label." >> "$GITHUB_STEP_SUMMARY"
+            echo "No native fingerprint inputs changed relative to $BASE_REF." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Setup Vite+

@@ -8,10 +8,11 @@ name: Mobile Fingerprint Label
 # A PR can edit the check workflow it runs under, so the recorded result is
 # untrusted data: it is validated, and at worst a PR mislabels itself.
 
+# Manual-only in this fork: mobile-fingerprint-check.yml is manual-only because
+# this fork does not use Expo EAS OTA / App Store submission batching, so
+# automatic workflow_run PR labeling is disabled.
 on:
-  workflow_run:
-    workflows: [Mobile Fingerprint Check]
-    types: [completed]
+  workflow_dispatch:
 
 permissions:
   contents: read
