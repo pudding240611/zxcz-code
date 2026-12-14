@@ -1,16 +1,9 @@
 name: Thread Transfer Report
 
-# Manual-only in this fork: ci.yml already enforces transfer ceilings in
-# test_server and writes the report to the job summary. workflow_run cannot
-# filter by paths or artifact presence and would otherwise run on every CI
-# completion; dispatch manually with a CI run_id when PR baseline comparison is needed.
 on:
-  workflow_dispatch:
-    inputs:
-      run_id:
-        description: "Completed CI workflow run ID that produced thread-transfer-results"
-        required: true
-        type: string
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
 
 permissions:
   contents: read
@@ -18,16 +11,18 @@ permissions:
 jobs:
   publish:
     name: Publish PR comment
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read
       pull-requests: write
     concurrency:
-      group: thread-transfer-report-${{ inputs.run_id }}
+      group: thread-transfer-report-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.id }}
       cancel-in-progress: true
     steps:
-      # Only load the publisher from the trusted default branch and never execute PR code.
+      # workflow_run has a write-capable token even for fork PRs. Only load the
+      # publisher from the trusted default branch and never execute PR code.
       - name: Checkout trusted publisher
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -40,28 +35,10 @@ jobs:
       - id: resolve
         name: Resolve PR and baseline artifacts
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
-        env:
-          RUN_ID: ${{ inputs.run_id }}
         with:
           script: |
-            const runId = Number(process.env.RUN_ID);
-            if (!Number.isSafeInteger(runId) || runId <= 0) {
-              throw new Error(`Invalid CI run_id: ${process.env.RUN_ID}`);
-            }
-            const { data: run } = await github.rest.actions.getWorkflowRun({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              run_id: runId,
-            });
             const reporter = require("./.github/scripts/thread-transfer-report.cjs");
-            await reporter.resolve({
-              github,
-              context: {
-                repo: context.repo,
-                payload: { ...context.payload, workflow_run: run },
-              },
-              core,
-            });
+            await reporter.resolve({ github, context, core });
 
       - name: Download PR result
         if: steps.resolve.outputs.publish == 'true' && steps.resolve.outputs.pr_artifact == 'true'
