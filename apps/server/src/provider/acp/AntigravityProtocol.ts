@@ -183,8 +183,116 @@ const isAskQuestionForm = Schema.is(
 const isAskQuestionField = Schema.is(
   Schema.Struct({ title: Schema.String, description: Schema.optional(Schema.String) }),
 );
+const isOtherField = Schema.is(
+  Schema.Struct({ type: Schema.Literal("string"), title: Schema.Literal("Other") }),
+);
+const isAskQuestionChoiceEntry = Schema.is(
+  Schema.Struct({
+    const: Schema.String,
+    title: Schema.optional(Schema.String),
+    description: Schema.optional(Schema.String),
+  }),
+);
+const ASK_QUESTION_ID = /^q\d+$/;
 
-/** agy's ask_question puts each question in its field's title and a count in the message. */
+function rawAskQuestionChoiceEntries(property: unknown):
+  | ReadonlyArray<{
+      readonly const: string;
+      readonly title?: string;
+      readonly description?: string;
+    }>
+  | undefined {
+  if (!Predicate.isObject(property)) return undefined;
+  // Selection limits stay with the shared parser, which enforces them.
+  if (property.minItems !== undefined || property.maxItems !== undefined) return undefined;
+  const entries =
+    property.type === "string"
+      ? property.oneOf
+      : property.type === "array" && Predicate.isObject(property.items)
+        ? property.items.anyOf
+        : undefined;
+  if (!Array.isArray(entries) || entries.length === 0) return undefined;
+  return entries.every(isAskQuestionChoiceEntry) ? entries : undefined;
+}
+
+/** Disambiguate colliding ask_question labels while keeping their text readable. */
+function buildAskQuestionOptions(
+  entries: ReadonlyArray<{
+    readonly const: string;
+    readonly title?: string;
+    readonly description?: string;
+  }>,
+): {
+  readonly options: Array<UserInputQuestion["options"][number]>;
+  readonly labelToConst: ReadonlyMap<string, string>;
+} {
+  const baseLabels = entries.map((entry) => {
+    const titled = entry.title?.trim();
+    if (titled) return titled;
+    const raw = entry.const.trim();
+    return raw || JSON.stringify(entry.const);
+  });
+  const counts = new Map<string, number>();
+  for (const label of baseLabels) counts.set(label, (counts.get(label) ?? 0) + 1);
+  const used = new Set<string>();
+  for (const label of baseLabels) {
+    if (counts.get(label) === 1) used.add(label);
+  }
+  const labelToConst = new Map<string, string>();
+  const options = entries.map((entry, index) => {
+    const base = baseLabels[index]!;
+    let label = base;
+    if ((counts.get(base) ?? 0) > 1) {
+      let suffix = index + 1;
+      label = `${base} (${suffix})`;
+      while (used.has(label)) {
+        suffix += 1;
+        label = `${base} (${suffix})`;
+      }
+    }
+    used.add(label);
+    labelToConst.set(label, entry.const);
+    const description = entry.description?.trim() || label;
+    return { label, description };
+  });
+  return { options, labelToConst };
+}
+
+const ATTACHMENT_REFERENCE_LINE =
+  /^Attached (?:file|image) "(?:\\.|[^"\\])*": "(?:\\.|[^"\\])*"(?: \(text extracted to: "(?:\\.|[^"\\])*"\))?$/;
+
+function isAttachmentReferenceBlock(value: string): boolean {
+  return (
+    value.length > 0 && value.split("\n").every((line) => ATTACHMENT_REFERENCE_LINE.test(line))
+  );
+}
+
+function splitSingleSelectAttachmentAnswer(
+  answer: string,
+  labelToConst: ReadonlyMap<string, string>,
+): { readonly constValue: string; readonly attachments: string } | undefined {
+  let best:
+    | { readonly length: number; readonly constValue: string; readonly attachments: string }
+    | undefined;
+  for (const [label, constValue] of labelToConst) {
+    if (best !== undefined && label.length <= best.length) continue;
+    const prefix = `${label}\n\n`;
+    if (!answer.startsWith(prefix)) continue;
+    const attachments = answer.slice(prefix.length);
+    if (isAttachmentReferenceBlock(attachments)) {
+      best = { length: label.length, constValue, attachments };
+    }
+  }
+  return best === undefined
+    ? undefined
+    : { constValue: best.constValue, attachments: best.attachments };
+}
+
+/**
+ * agy's ask_question sends each question as choice `qN` with an "Other" text field `qN_other`,
+ * 1-based string option indices (`"1"`, `"2"`, ...), the question in the field's title, keys in
+ * lexical order (q1, q10, q2), and a count in the message.
+ */
 export const extractAntigravityElicitationForm: NonNullable<
   AcpAdapterV2Flavor["extractElicitationForm"]
 > = (request) => {
@@ -192,16 +300,142 @@ export const extractAntigravityElicitationForm: NonNullable<
   const form = parseElicitationForm(request.requestedSchema, request.message);
   if (form === undefined) return undefined;
   const { properties } = request.requestedSchema;
+  // The shared parser folds a single choice's `qN_other`; fold a multi-select's here too.
+  const multiSelectValues = new Map(
+    form.questions.flatMap((question) =>
+      question.multiSelect && isOtherField(properties[`${question.id}_other`])
+        ? [[question.id, new Set(question.options.map((option) => option.value ?? option.label))]]
+        : [],
+    ),
+  );
+  const folded = new Set([...multiSelectValues.keys()].map((id) => `${id}_other`));
+  const visible = form.questions.filter((question) => !folded.has(question.id));
+  const isAskQuestion =
+    visible.length > 0 &&
+    visible.every(
+      (question) =>
+        ASK_QUESTION_ID.test(question.id) &&
+        question.options.length > 0 &&
+        isOtherField(properties[`${question.id}_other`]),
+    );
+  const ordered = visible.every((question) => ASK_QUESTION_ID.test(question.id))
+    ? visible.toSorted((left, right) => Number(left.id.slice(1)) - Number(right.id.slice(1)))
+    : visible;
+  // Options are answered by label only when every question's choices can be: a form that mixes
+  // label-keyed and value-keyed options would misroute the value-keyed answers.
+  const builtOptions = isAskQuestion
+    ? ordered.map((question) => {
+        const entries = rawAskQuestionChoiceEntries(properties[question.id]);
+        return entries === undefined ? undefined : buildAskQuestionOptions(entries);
+      })
+    : [];
+  const labelToConstByQuestion = new Map<string, ReadonlyMap<string, string>>();
+  const answerByLabel = isAskQuestion && builtOptions.every((built) => built !== undefined);
+  const questions = ordered.map((parsed, index) => {
+    let question = multiSelectValues.has(parsed.id)
+      ? { ...parsed, allowCustomAnswer: true }
+      : parsed;
+    const field = properties[question.id];
+    const built = answerByLabel ? builtOptions[index] : undefined;
+    if (built !== undefined) {
+      labelToConstByQuestion.set(question.id, built.labelToConst);
+      question = { ...question, options: built.options };
+    }
+    if (!isAskQuestionField(field) || field.description?.trim() || !field.title.trim()) {
+      return question;
+    }
+    return { ...question, header: `Question ${index + 1}`, question: field.title.trim() };
+  });
+  if (answerByLabel) {
+    const rawRequired = (request.requestedSchema as { readonly required?: unknown }).required;
+    const required = new Set(
+      Array.isArray(rawRequired)
+        ? rawRequired.filter((id): id is string => typeof id === "string")
+        : [],
+    );
+    return {
+      questions,
+      respond: (answers) => {
+        const content: Record<string, EffectAcpSchema.ElicitationContentValue> = {};
+        for (const question of questions) {
+          const answer = Object.hasOwn(answers, question.id) ? answers[question.id] : undefined;
+          const labelToConst = labelToConstByQuestion.get(question.id);
+          const otherId = `${question.id}_other`;
+          if (answer === undefined || labelToConst === undefined) {
+            if (required.has(question.id) || required.has(otherId)) return { action: "cancel" };
+            continue;
+          }
+          if (question.multiSelect) {
+            if (typeof answer === "string") {
+              if (answer.length > 0) content[otherId] = answer;
+            } else if (Array.isArray(answer)) {
+              const selected: string[] = [];
+              const extra: string[] = [];
+              for (const item of answer) {
+                if (typeof item !== "string") continue;
+                const mapped = labelToConst.get(item);
+                if (mapped !== undefined) {
+                  if (!selected.includes(mapped)) selected.push(mapped);
+                } else if (item.length > 0) {
+                  extra.push(item);
+                }
+              }
+              if (selected.length > 0 || answer.length === 0) content[question.id] = selected;
+              if (extra.length > 0) content[otherId] = extra.join("\n");
+            }
+            if (required.has(question.id) && !Object.hasOwn(content, question.id)) {
+              return { action: "cancel" };
+            }
+          } else if (typeof answer === "string") {
+            const mapped = labelToConst.get(answer);
+            if (mapped !== undefined) {
+              content[question.id] = mapped;
+            } else {
+              const split = splitSingleSelectAttachmentAnswer(answer, labelToConst);
+              if (split !== undefined) {
+                content[question.id] = split.constValue;
+                content[otherId] = split.attachments;
+              } else if (answer.length > 0) {
+                content[otherId] = answer;
+              }
+            }
+            if (
+              required.has(question.id) &&
+              !Object.hasOwn(content, question.id) &&
+              !Object.hasOwn(content, otherId)
+            ) {
+              return { action: "cancel" };
+            }
+          } else if (required.has(question.id)) {
+            return { action: "cancel" };
+          }
+          if (required.has(otherId) && !Object.hasOwn(content, otherId)) {
+            return { action: "cancel" };
+          }
+        }
+        return { action: "accept", content };
+      },
+    };
+  }
   return {
-    questions: form.questions.map((question, index) => {
-      const field = properties[question.id];
-      if (!isAskQuestionField(field) || field.description?.trim() || !field.title.trim()) {
-        return question;
-      }
-      return { ...question, header: `Question ${index + 1}`, question: field.title.trim() };
-    }),
+    questions,
     respond: (answers) => {
-      const content = form.content(answers);
+      // Typed text and attachment references (appended to the selection) go to `qN_other`.
+      const prepared: Record<string, unknown> = { ...answers };
+      for (const [id, values] of multiSelectValues) {
+        const answer = answers[id];
+        const extra =
+          typeof answer === "string"
+            ? [answer]
+            : Array.isArray(answer)
+              ? answer.filter((item) => !values.has(item))
+              : [];
+        if (extra.length === 0) continue;
+        const selected = Array.isArray(answer) ? answer.filter((item) => values.has(item)) : [];
+        prepared[id] = selected.length > 0 ? selected : undefined;
+        prepared[`${id}_other`] = extra.join("\n");
+      }
+      const content = form.content(prepared);
       return content === undefined ? { action: "cancel" } : { action: "accept", content };
     },
   };
@@ -738,7 +972,18 @@ export function normalizeAntigravityToolCall(
   if (cwd !== undefined) data.cwd = cwd;
   if (imagePath !== undefined) data.imagePath = imagePath;
   if (kind === "edit") {
-    const content = Array.isArray(data.content) ? data.content : [];
+    const failed = toolCall.status === "failed";
+    // A failed edit changed nothing, and an omitted marker (possibly merged from an earlier
+    // frame) would hide its error text.
+    const content = (Array.isArray(data.content) ? data.content : []).filter(
+      (entry) =>
+        !failed ||
+        !(
+          Predicate.isObject(entry) &&
+          Predicate.isObject(entry.patch) &&
+          entry.patch.format === "omitted"
+        ),
+    );
     // Full-access edits report only a path; without a hunk the checkpoint diff is the review.
     data.content = content.some((entry) => Predicate.isObject(entry) && entry.type === "diff")
       ? withAntigravityEditPatches(
@@ -746,7 +991,9 @@ export function normalizeAntigravityToolCall(
           data,
           toolCall.status === "pending" ? readPreEditFile : undefined,
         )
-      : [...content, { type: "diff", patch: { format: "omitted" } }];
+      : failed
+        ? content
+        : [...content, { type: "diff", patch: { format: "omitted" } }];
   }
   if (kind === "execute") {
     data.item = {
@@ -757,8 +1004,17 @@ export function normalizeAntigravityToolCall(
       ...(exitCode !== undefined ? { exitCode } : {}),
     };
   }
+  // agy reports run_command as completed even when the shell exits non-zero.
+  const status =
+    kind === "execute" &&
+    toolCall.status === "completed" &&
+    exitCode !== undefined &&
+    exitCode !== 0
+      ? "failed"
+      : toolCall.status;
   const normalized: AcpToolCallState = {
     ...toolCall,
+    ...(status !== undefined ? { status } : {}),
     ...(kind !== undefined ? { kind } : {}),
     ...(command !== undefined ? { command } : {}),
     ...(toolCall.title !== undefined ? { title: boundText(toolCall.title) } : {}),
@@ -1047,6 +1303,29 @@ export function classifyAntigravitySubagentToolCall(
   }
   const meta = readToolMeta(toolCall, rawPayload);
   return Predicate.isObject(meta) && meta.is_mcp_tool_call === true ? "mcp" : "subagent";
+}
+
+const ANTIGRAVITY_DETACHED_SUBAGENT_CONTROL_TITLES = new Set([
+  "Run send_message",
+  "Running send_message",
+  "Run send_message?",
+  "Run manage_subagents",
+  "Running manage_subagents",
+  "Run manage_subagents?",
+]);
+
+/** Native swarm and subagent coordination tools that can wake, park, or kill detached children. */
+export function antigravityToolMayChangeOutlivingSubagents(toolCall: AcpToolCallState): boolean {
+  const swarm = identifyAntigravitySwarmToolCall(toolCall);
+  if (swarm !== undefined) return !swarm.mcp;
+  if (
+    toolCall.title === undefined ||
+    !ANTIGRAVITY_DETACHED_SUBAGENT_CONTROL_TITLES.has(toolCall.title.trim())
+  ) {
+    return false;
+  }
+  const meta = readToolMeta(toolCall);
+  return !(Predicate.isObject(meta) && meta.is_mcp_tool_call === true);
 }
 
 export function antigravitySubagentOutput(toolCall: AcpToolCallState): string | undefined {
