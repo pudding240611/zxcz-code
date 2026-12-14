@@ -17,8 +17,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
+  DEFAULT_HANDOFF_TOKEN_CAP,
   contextUsageForHandoff,
   handoffBudget,
+  handoffByteCap,
   handoffCoverage,
   historyCost,
   historyResponseItems,
@@ -181,6 +183,33 @@ describe("handoff budget", () => {
     assert.deepEqual(selected.messages, messages);
     assert.equal(selected.omittedItems, 2);
     assert.isAtMost(historyCost(selected.messages, selected.context), 3_000);
+  });
+
+  it("keeps the last file change when a later command and conversation fill the budget", () => {
+    const paths = Array.from({ length: 24 }, (_, i) => `src/file${i}.ts`);
+    const edit: OrchestrationV2HistoricalMessage = {
+      ...message("item:edit", "assistant", `File change: ${paths.join(", ")}`),
+      kind: "file_change",
+    };
+    const check: OrchestrationV2HistoricalMessage = {
+      ...message("item:check", "assistant", "Tests passed"),
+      kind: "command_execution",
+    };
+    const candidates = [
+      message("item:u1", "user", "Fix the export"),
+      edit,
+      ...Array.from({ length: 200 }, (_, i) =>
+        message(`item:a${i + 3}`, "assistant", "x".repeat(200)),
+      ),
+      check,
+      message("item:done", "assistant", "Done"),
+    ];
+    const budget = handoffByteCap(DEFAULT_HANDOFF_TOKEN_CAP);
+    const selected = selectHistory({ messages: candidates, coverage: "runs 1-204", budget });
+    assert.isAbove(selected.omittedItems, 0);
+    assert.include(selected.messages, edit);
+    assert.include(selected.messages, check);
+    assert.isAtMost(historyCost(selected.messages, selected.context), budget);
   });
 
   it("points history recovery at the omitted items instead of a read from the thread's start", () => {
@@ -643,7 +672,11 @@ describe("handoff delivery", () => {
         id: ContextHandoffId.make("handoff:two"),
         history: {
           ...handoff.history!,
-          messages: [...messages, message("item:three", "assistant", "Latest result")],
+          messages: [
+            ...messages,
+            message("item:three", "assistant", "Latest result"),
+            { ...message("item:four", "user", "Continue"), runId: RunId.make("run:next") },
+          ],
         },
       };
       let delivered: ReadonlyArray<unknown> = [];
@@ -664,6 +697,9 @@ describe("handoff delivery", () => {
       assert.notInclude(serialized, "Preserve every line");
       assert.equal(serialized.split("Partial work").length - 1, 1);
       assert.include(serialized, "Latest result");
+      assert.equal(serialized.split("run=run:source").length - 1, 1);
+      assert.include(serialized, "item=item:three");
+      assert.include(serialized, "run=run:next");
     }),
   );
 
