@@ -729,15 +729,15 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
     }),
   );
 
-  // Live clock: the job is found by polling while the CLI runs, and the CLI exits on its own.
-  it.live("stops a job the CLI started in its own process group when the CLI exits", () =>
+  // A Bash call's shell leads its own group and exits at once, so its `nohup … &` job is
+  // re-parented, in the dead shell's group, before a poll records it.
+  it.effect("stops a job the CLI detached before a poll saw it when the session closes", () =>
     Effect.gen(function* () {
       const cli = fakeClaudeCli(
         [
           'dir=$(dirname "$0")',
-          `perl -e 'setpgrp(0, 0); exec @ARGV' sleep 600 > "$dir/alive" &`,
-          'echo $! > "$dir/leftover.pid"',
-          "sleep 3",
+          `perl -e 'setpgrp(0, 0); exec @ARGV' sh -c 'sleep 600 > "$1/alive" & echo $! > "$1/leftover.pid"' sh "$dir"`,
+          "cat > /dev/null",
         ].join("\n"),
       );
       const dir = NodePath.dirname(cli);
@@ -751,10 +751,13 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         }),
       );
       const alive = NodeFS.createReadStream(NodePath.join(dir, "alive"));
+      const leftoverStarted = new Promise<void>((resolve) => alive.once("open", () => resolve()));
       const leftoverStopped = new Promise<void>((resolve) => alive.once("close", () => resolve()));
       alive.resume();
 
-      yield* openFakeCli(cli).pipe(Effect.provide(realQueryRunner));
+      const session = yield* openFakeCli(cli).pipe(Effect.provide(realQueryRunner));
+      yield* Effect.promise(() => leftoverStarted);
+      yield* session.close;
       yield* Effect.promise(() => leftoverStopped);
     }),
   );
@@ -821,7 +824,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         yield* tracker.refresh;
         yield* tracker.refresh;
         assert.deepStrictEqual(
-          (yield* tracker.leftovers).map((row) => row.pid),
+          (yield* tracker.leftovers).tracked.map((row) => row.pid),
           [1300],
         );
       });
@@ -843,7 +846,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
     return Effect.gen(function* () {
       yield* tracker.refresh;
       yield* tracker.refresh;
-      assert.deepStrictEqual(yield* tracker.leftovers, []);
+      assert.deepStrictEqual((yield* tracker.leftovers).tracked, []);
     });
   });
 
@@ -880,7 +883,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         yield* Fiber.join(newer);
         read = Effect.succeed([processRow(1200, 1, 1), processRow(1300, 1, 2)]);
         assert.deepStrictEqual(
-          (yield* tracker.leftovers).map((row) => row.pid).toSorted(byNumber),
+          (yield* tracker.leftovers).tracked.map((row) => row.pid).toSorted(byNumber),
           [1200, 1300],
         );
       });
