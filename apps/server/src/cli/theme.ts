@@ -173,7 +173,10 @@ export class ThemeTargetMissingError extends Schema.TaggedError<ThemeTargetMissi
   }
 }
 
-const envT3Home = Config.String("T3CODE_HOME").pipe(Config.option);
+const envT3Home = Config.String("ZXCZ_HOME").pipe(
+  Config.orElse(() => Config.String("T3CODE_HOME")),
+  Config.option,
+);
 const DEV_STATE_PLACEHOLDER_URL = new URL("http://localhost");
 
 const hasLiveServer = (statePath: string) =>

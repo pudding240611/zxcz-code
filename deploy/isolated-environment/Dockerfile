@@ -18,7 +18,7 @@ RUN cargo build --locked --release --manifest-path /src/Cargo.toml --target-dir 
 
 FROM source AS package
 ENV DO_NOT_TRACK=1 \
-    T3CODE_TELEMETRY_ENABLED=false \
+    ZXCZ_TELEMETRY_ENABLED=false \
     PATH="/src/node_modules/.bin:${PATH}"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential libatomic1 patchelf python3 \
@@ -36,7 +36,9 @@ RUN set -eux; \
     archive="/release/t3-$ZX_VERSION-linux-$arch.tar.gz"; \
     node scripts/smoke-cli-archive.ts --archive "$archive" --expect-version "$ZX_VERSION"; \
     mkdir /opt/zxcz; \
-    tar -xzf "$archive" --strip-components=1 -C /opt/zxcz
+    tar -xzf "$archive" --strip-components=1 -C /opt/zxcz; \
+    if [ -e /opt/zxcz/t3 ] && [ ! -e /opt/zxcz/zxcz ]; then mv /opt/zxcz/t3 /opt/zxcz/zxcz; fi; \
+    if [ -e /opt/zxcz/resource-monitor/t3-resource-monitor ] && [ ! -e /opt/zxcz/resource-monitor/zxcz-resource-monitor ]; then mv /opt/zxcz/resource-monitor/t3-resource-monitor /opt/zxcz/resource-monitor/zxcz-resource-monitor; fi
 
 FROM debian:trixie-slim AS egress
 RUN apt-get update \
@@ -62,20 +64,20 @@ RUN apt-get update \
     && groupmod --new-name dev node \
     && install -d -o dev -g dev -m 0700 /state \
     && install -o dev -g dev -m 0600 /dev/null /state/.volume-initialized \
-    && install -d -o dev -g dev /workspace/project
+    && install -d -o dev -g dev /workspace/project \
+    && install -d -o root -g root -m 0755 /etc/zxcz
 COPY --from=package /opt/zxcz /opt/zxcz
-COPY --chown=root:root --chmod=0644 policy.json /etc/t3code/policy.json
+COPY --chown=root:root --chmod=0644 policy.json /etc/zxcz/policy.json
 ENV HOME=/state \
-    T3_HOME=/state \
-    T3CODE_HOME=/state \
+    ZXCZ_HOME=/state \
     TZ=UTC \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     DO_NOT_TRACK=1 \
-    T3CODE_TELEMETRY_ENABLED=false \
+    ZXCZ_TELEMETRY_ENABLED=false \
     NPM_CONFIG_PREFIX=/state/.local \
     PATH="/opt/zxcz:/state/.local/bin:${PATH}"
 USER dev
 WORKDIR /workspace
 EXPOSE 3773
-CMD ["t3", "serve", "--host", "0.0.0.0", "--port", "3773"]
+CMD ["zxcz", "serve", "--host", "0.0.0.0", "--port", "3773"]

@@ -65,6 +65,7 @@ export function scrubProviderHostEnvironment(
     Object.entries(stripAppImageRuntimeEnv(baseEnv)).filter(([name]) => {
       const key = name.toUpperCase();
       if (
+        key.startsWith("ZXCZ_") ||
         key.startsWith("T3CODE_") ||
         key === "T3_HOME" ||
         key.startsWith("T3_ACP_MCP_") ||
