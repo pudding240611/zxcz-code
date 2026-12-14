@@ -81,7 +81,9 @@ export const layer = HttpApiBuilder.group(
     const hostedAppUrl = yield* agentApprovalAppUrlConfig.pipe(Effect.result);
     // T3 Connect serves this host, so the owner can approve on the hosted app by signing in there.
     const hostedApprovalUrl = Effect.fnUntraced(function* (issuer: string, search: string) {
-      const state = yield* cloudLink.linkState();
+      const linkState = yield* cloudLink.linkState().pipe(Effect.option);
+      if (Option.isNone(linkState)) return Option.none<string>();
+      const state = linkState.value;
       if (!state.linked || state.linkRevoked || state.tunnelHostname !== new URL(issuer).hostname) {
         return Option.none<string>();
       }
@@ -157,19 +159,6 @@ export const layer = HttpApiBuilder.group(
               });
         }).pipe(
           Effect.catchTags({
-            CloudLinkInternalError: () =>
-              Effect.succeed(
-                HttpServerResponse.text(
-                  renderErrorPage(
-                    "Could not determine the environment's T3 Connect link status. Try again.",
-                  ),
-                  {
-                    status: 503,
-                    contentType: "text/html; charset=utf-8",
-                    headers: PAGE_HEADERS,
-                  },
-                ),
-              ),
             HostedAppConfigurationError: (error) =>
               Effect.succeed(
                 HttpServerResponse.text(renderErrorPage(error.message), {

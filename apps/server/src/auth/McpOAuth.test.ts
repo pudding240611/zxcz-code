@@ -61,6 +61,7 @@ const makeLayerRoutes = (
   capture: (auth: EnvironmentAuth.EnvironmentAuth["Service"]) => void,
   linkState: EnvironmentCloudLinkStateResult,
   captureSettings?: (settings: ServerSettings.ServerSettingsService["Service"]) => void,
+  linkStateError?: CloudLink.CloudLinkInternalError,
 ) => {
   const settingsLayer = ServerSettings.layerTest({ linkedEnvironmentsEnabled: true });
   return Layer.mergeAll(
@@ -78,7 +79,12 @@ const makeLayerRoutes = (
         McpOAuthHttp.layer.pipe(
           Layer.provide(McpOAuth.layer),
           Layer.provide(
-            Layer.mock(CloudLink.CloudLink)({ linkState: () => Effect.succeed(linkState) }),
+            Layer.mock(CloudLink.CloudLink)({
+              linkState: () =>
+                linkStateError === undefined
+                  ? Effect.succeed(linkState)
+                  : Effect.fail(linkStateError),
+            }),
           ),
         ),
       ),
@@ -126,6 +132,7 @@ const withRoutes = <A, E>(
   ) => Effect.Effect<A, E>,
   linkState = notLinked,
   hostedAppUrl?: string,
+  linkStateError?: CloudLink.CloudLinkInternalError,
 ) =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
@@ -140,6 +147,7 @@ const withRoutes = <A, E>(
       (settings) => {
         routerSettings = settings;
       },
+      linkStateError,
     );
     const configuredRoutes = layerRoutes.pipe(
       Layer.provide(
@@ -817,6 +825,22 @@ it.live("an app approval code approves only an app sign-in, at its own level", (
   ),
 );
 
+it.effect("keeps approval on this environment when T3 Connect link state cannot be read", () =>
+  withRoutes(
+    (handler) =>
+      Effect.gen(function* () {
+        const clientId = yield* registeredClientId(handler);
+        const query = new URLSearchParams(authorizeParams(clientId));
+        const response = yield* handler(at(`/oauth/mcp/authorize?${query}`));
+        expect(response.status).toBe(302);
+        expect(response.headers.get("location")).toBe(`/connect-agent?${query}`);
+      }),
+    notLinked,
+    undefined,
+    new CloudLink.CloudLinkInternalError({ operation: "read-relay-config" }),
+  ),
+);
+
 it.effect(
   "sends an app sign-in on the linked tunnel to the hosted app, and a link to its own page",
   () =>
@@ -852,11 +876,13 @@ it.effect(
           hostedAppUrl,
         );
 
-      const disabled = yield* handoff("box.example.ts.net");
-      expect(disabled.status).toBe(503);
-      expect(disabled.location).toBeNull();
-      expect(disabled.body).toContain("T3CODE_HOSTED_APP_URL");
-      expect(disabled.body).toContain("disabled");
+      for (const hostedAppUrl of [undefined, "http://workspace.example"]) {
+        const disabled = yield* handoff("box.example.ts.net", false, hostedAppUrl);
+        expect(disabled.status).toBe(503);
+        expect(disabled.location).toBeNull();
+        expect(disabled.body).toContain("T3CODE_HOSTED_APP_URL");
+        expect(disabled.body).toContain("disabled");
+      }
       const onTunnel = yield* handoff("box.example.ts.net", false, "https://workspace.example");
       const hosted = new URL(onTunnel.location!);
       expect(`${hosted.origin}${hosted.pathname}`).toBe("https://workspace.example/approve-agent");
