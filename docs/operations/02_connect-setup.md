@@ -11,7 +11,10 @@ T3CODE_CLERK_PUBLISHABLE_KEY=<publishable key>
 T3CODE_CLERK_JWT_TEMPLATE=<JWT template name>
 T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=<public OAuth application client ID>
 T3CODE_RELAY_URL=https://relay.example.com
+T3CODE_HOSTED_APP_URL=https://workspace.example.com
 ```
+
+Set `T3CODE_HOSTED_APP_URL` at runtime on the server and desktop helper to your hosted web client origin. CLI login (including headless login) and hosted agent approval fail with a configuration error when it is absent or invalid; neither stable nor nightly builds default to an upstream host. Local pairing and peer-link approval remain available. Set `VITE_HOSTED_APP_URL` to the same origin when building the web client to enable hosted provider sign-in returns.
 
 `CLERK_SECRET_KEY` belongs only in relay secrets, never in client config. Client and bundled-server builds embed these values at build time; EAS preview/production environments need the publishable key, JWT template, and relay URL.
 

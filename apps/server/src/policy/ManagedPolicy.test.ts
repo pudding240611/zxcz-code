@@ -1,3 +1,4 @@
+import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -26,6 +27,21 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
       if (contents !== undefined) yield* fs.writeFileString(file, contents);
       return yield* ManagedPolicy.load(file);
     }).pipe(Effect.scoped);
+
+  it.effect("loads the isolated deployment policy and denies every other built-in driver", () =>
+    Effect.gen(function* () {
+      const policy = yield* ManagedPolicy.load(
+        NodeURL.fileURLToPath(
+          new URL("../../../../deploy/isolated-environment/policy.json", import.meta.url),
+        ),
+      );
+      const allowed = ["antigravity", "codex", "claudeAgent"];
+      assert.deepEqual<unknown>(policy.summary?.limits?.providers?.allowedDrivers, allowed);
+      for (const { driverKind: driver } of BUILT_IN_DRIVERS) {
+        assert.equal(policy.providers.isDriverAllowed(driver), allowed.includes(driver), driver);
+      }
+    }),
+  );
 
   it.effect("means no policy when the file is missing", () =>
     Effect.gen(function* () {

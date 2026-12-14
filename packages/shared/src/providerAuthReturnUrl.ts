@@ -1,13 +1,17 @@
 import { isLoopbackHost } from "./preview.ts";
 
-export function providerAuthReturnUrl(value: string | undefined): string | undefined {
+export function providerAuthReturnUrl(
+  value: string | undefined,
+  hostedAppUrl?: string,
+): string | undefined {
   if (!value) return undefined;
   try {
     const url = new URL(value);
     const desktop = ["zxcz-code:", "zxcz-code-dev:"].includes(url.protocol) && url.host === "app";
     const web =
       ["http:", "https:"].includes(url.protocol) &&
-      (isLoopbackHost(url.hostname) || url.origin === "https://app.t3.codes");
+      (isLoopbackHost(url.hostname) ||
+        (hostedAppUrl !== undefined && url.origin === new URL(hostedAppUrl).origin));
     if (
       url.username ||
       url.password ||

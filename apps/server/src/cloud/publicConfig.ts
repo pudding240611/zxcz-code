@@ -1,8 +1,4 @@
-import {
-  connectLoopbackRedirectUri,
-  CONNECT_OAUTH_SCOPES,
-  DEFAULT_HOSTED_APP_URL,
-} from "@t3tools/shared/connectAuth";
+import { connectLoopbackRedirectUri, CONNECT_OAUTH_SCOPES } from "@t3tools/shared/connectAuth";
 import { clerkFrontendApiUrlFromPublishableKey } from "@t3tools/shared/relayAuth";
 import { isRelayTracingEnabled } from "@t3tools/shared/otelEnvironment";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
@@ -13,7 +9,6 @@ import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 
 declare const __T3CODE_BUILD_RELAY_URL__: string | undefined;
-declare const __T3CODE_BUILD_CHANNEL__: "nightly" | "latest" | undefined;
 declare const __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: string | undefined;
 declare const __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: string | undefined;
 declare const __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: string | undefined;
@@ -110,21 +105,22 @@ export function makeRelayUrlConfig(fallback = buildTimeRelayUrl) {
 
 export const relayUrlConfig = makeRelayUrlConfig();
 
-/** Optional override for self-hosted web clients. A direct MCP request supplies its own origin. */
+/** Explicit hosted client origin. Direct MCP thread links can use their request origin. */
 export const hostedAppUrlConfig = Config.NonEmptyString("T3CODE_HOSTED_APP_URL").pipe(
   Config.mapEffect(validateHostedAppUrl),
 );
 
-// T3 Connect's explicit sign-in and linked tunnel approvals use its own identity service by default.
-export const connectLoginAppUrlConfig = hostedAppUrlConfig.pipe(
-  Config.withDefault(DEFAULT_HOSTED_APP_URL),
-);
-export const agentApprovalAppUrlConfig = hostedAppUrlConfig.pipe(
-  Config.withDefault(
-    typeof __T3CODE_BUILD_CHANNEL__ !== "undefined" && __T3CODE_BUILD_CHANNEL__ === "nightly"
-      ? "https://nightly.app.t3.codes"
-      : DEFAULT_HOSTED_APP_URL,
-  ),
+export class HostedAppConfigurationError extends Schema.TaggedError<HostedAppConfigurationError>()(
+  "HostedAppConfigurationError",
+  { cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return "T3 Connect login and hosted agent approval are disabled. Set T3CODE_HOSTED_APP_URL to a valid HTTPS origin (or HTTP loopback origin).";
+  }
+}
+
+export const hostedAppUrlRequiredConfig = hostedAppUrlConfig.pipe(
+  Effect.mapError((cause) => new HostedAppConfigurationError({ cause })),
 );
 
 function validateHostedAppUrl(value: string) {

@@ -7,7 +7,7 @@ import * as Result from "effect/Result";
 
 import {
   hostedAppUrlConfig,
-  connectLoginAppUrlConfig,
+  hostedAppUrlRequiredConfig,
   makeCloudCliOAuthConfig,
   makeRelayUrlConfig,
   resolveRelayClientTracingConfig,
@@ -23,13 +23,19 @@ it.effect("rejects an insecure runtime relay URL override", () =>
   ),
 );
 
-it.effect(
-  "uses the Connect provider only for explicit sign-in when no hosted client is configured",
-  () =>
-    Effect.gen(function* () {
-      assert.isTrue(Option.isNone(yield* hostedAppUrlConfig.pipe(Config.option)));
-      assert.equal(yield* connectLoginAppUrlConfig, "https://app.t3.codes");
-    }).pipe(provideEnv({})),
+it.effect("requires an explicit hosted origin for login and agent approval", () =>
+  Effect.gen(function* () {
+    assert.isTrue(Option.isNone(yield* hostedAppUrlConfig.pipe(Config.option)));
+    const error = yield* hostedAppUrlRequiredConfig.pipe(Effect.flip);
+    assert.include(error.message, "T3CODE_HOSTED_APP_URL");
+    assert.include(error.message, "disabled");
+    assert.equal(
+      yield* hostedAppUrlRequiredConfig.pipe(
+        provideEnv({ T3CODE_HOSTED_APP_URL: "https://workspace.example/" }),
+      ),
+      "https://workspace.example",
+    );
+  }).pipe(provideEnv({})),
 );
 
 it.effect("rejects malformed or insecure hosted app URLs", () =>
