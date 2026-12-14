@@ -51,7 +51,7 @@ export const baseDirFlag = Flag.String("base-dir").pipe(
   Flag.optional,
 );
 
-export const envHomeConfig = Config.String("ZXCZ_HOME").pipe(
+const envHomeConfig = Config.String("ZXCZ_HOME").pipe(
   Config.orElse(() => Config.String("T3CODE_HOME")),
   Config.option,
 );
