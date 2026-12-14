@@ -20,6 +20,7 @@ import {
   readRecordedRuntimeLaunchers,
   pinnedRuntimeVersionsDir,
   readPosixLauncherTarget,
+  resolvePinnedRuntimeEntryPath,
   writePosixLauncher,
 } from "./pinnedRuntime.ts";
 import {
@@ -198,21 +199,32 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
     const environment = yield* HostProcess.Environment;
     const platform = yield* HostProcess.Platform;
     const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
-    const target = pinnedRuntimePaths(path, input.baseDir, input.targetVersion, platform);
+    const targetPaths = pinnedRuntimePaths(path, input.baseDir, input.targetVersion, platform);
+    const targetEntry =
+      (yield* resolvePinnedRuntimeEntryPath(fs, path, targetPaths.versionDir, platform).pipe(
+        Effect.orElseSucceed(() => undefined),
+      )) ?? targetPaths.entryPath;
+    const target = { ...targetPaths, entryPath: targetEntry };
     const recorded = yield* readRecordedRuntimeLaunchers(input.baseDir);
     const installBinDir =
-      environment["T3CODE_INSTALL_BIN_DIR"] ||
+      environment["ZXCZ_INSTALL_BIN_DIR"]?.trim() ||
+      environment["T3CODE_INSTALL_BIN_DIR"]?.trim() ||
       (environment["HOME"] ? path.join(environment["HOME"], ".local", "bin") : undefined);
     if (platform === "win32") {
       const directories = (environment["PATH"] ?? environment["Path"] ?? "").split(";");
       if (installBinDir !== undefined) directories.unshift(installBinDir);
       const candidates = new Set([
         ...recorded,
-        ...directories.filter(path.isAbsolute).map((directory) => path.join(directory, "t3.cmd")),
+        ...directories
+          .filter(path.isAbsolute)
+          .flatMap((directory) => [
+            path.join(directory, "zxcz.cmd"),
+            path.join(directory, "t3.cmd"),
+          ]),
       ]);
       for (const launcher of candidates) {
-        if (!path.isAbsolute(launcher) || path.basename(launcher).toLowerCase() !== "t3.cmd")
-          continue;
+        const base = path.basename(launcher).toLowerCase();
+        if (!path.isAbsolute(launcher) || (base !== "zxcz.cmd" && base !== "t3.cmd")) continue;
         const contents = yield* fs.readFileString(launcher).pipe(Effect.option);
         const current = Option.isSome(contents)
           ? generatedWindowsShimTarget(contents.value)
@@ -220,7 +232,7 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
         if (current === undefined || !launcherOwnsVersionsDir(path, versionsDir, current)) continue;
         yield* fs.writeFileString(launcher, `@echo off\r\n"${target.entryPath}" %*`).pipe(
           Effect.tapError((cause) =>
-            Effect.logWarning("Could not move the t3 command to the updated version", {
+            Effect.logWarning("Could not move the zxcz command to the updated version", {
               launcher,
               cause,
             }),
@@ -232,36 +244,48 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
     }
     if (platform !== "linux" && platform !== "darwin") return;
     const candidates = new Set(
-      recorded.filter((launcher) => path.isAbsolute(launcher) && path.basename(launcher) === "t3"),
+      recorded.filter((launcher) => {
+        const base = path.basename(launcher);
+        return path.isAbsolute(launcher) && (base === "zxcz" || base === "t3");
+      }),
     );
-    if (installBinDir !== undefined) candidates.add(path.join(installBinDir, "t3"));
+    if (installBinDir !== undefined) {
+      candidates.add(path.join(installBinDir, "zxcz"));
+      candidates.add(path.join(installBinDir, "t3"));
+    }
     const searchPath = environment["PATH"] ?? "";
     const cwd = yield* HostProcess.WorkingDirectory;
-    for (const directory of searchPath.split(":")) {
-      // Like the shell, an empty entry of a nonempty PATH is the working directory.
-      if (directory.length === 0 && searchPath.length === 0) continue;
-      const candidate = path.join(directory || cwd, "t3");
-      if (directory.length === 0) {
-        // The shell passes over a working-directory entry it cannot run and keeps searching.
-        const info = yield* fs.stat(candidate).pipe(Effect.option);
-        if (Option.isNone(info) || info.value.type !== "File" || (info.value.mode & 0o111) === 0) {
-          continue;
+    for (const commandName of ["zxcz", "t3"] as const) {
+      for (const directory of searchPath.split(":")) {
+        // Like the shell, an empty entry of a nonempty PATH is the working directory.
+        if (directory.length === 0 && searchPath.length === 0) continue;
+        const candidate = path.join(directory || cwd, commandName);
+        if (directory.length === 0) {
+          // The shell passes over a working-directory entry it cannot run and keeps searching.
+          const info = yield* fs.stat(candidate).pipe(Effect.option);
+          if (
+            Option.isNone(info) ||
+            info.value.type !== "File" ||
+            (info.value.mode & 0o111) === 0
+          ) {
+            continue;
+          }
+          candidates.add(candidate);
+          break;
         }
-        candidates.add(candidate);
-        break;
-      }
-      if (
-        yield* fs.exists(candidate).pipe(
-          Effect.catch((cause) =>
-            Effect.logWarning("Could not check the t3 command on PATH", {
-              launchedAs: candidate,
-              cause,
-            }).pipe(Effect.as(false)),
-          ),
-        )
-      ) {
-        candidates.add(candidate);
-        break;
+        if (
+          yield* fs.exists(candidate).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning(`Could not check the ${commandName} command on PATH`, {
+                launchedAs: candidate,
+                cause,
+              }).pipe(Effect.as(false)),
+            ),
+          )
+        ) {
+          candidates.add(candidate);
+          break;
+        }
       }
     }
     for (const launchedAs of candidates) {

@@ -299,25 +299,33 @@ async function serviceUnitFromEnvironment(
 // Only the version segment changes, so quoted or escaped paths stay as rendered.
 // The launch agent's PATH names a versions directory without the executable; leave it.
 const SERVICE_UNIT_PROGRAMS = [
-  /^(ExecStart=.*?[\\/]runtime[\\/]versions[\\/])([^\\/\s"]+)([\\/](?:zxcz|t3))(?=["\s])/m,
-  /(<string>[^<]*?[\\/]runtime[\\/]versions[\\/])([^\\/<]+)([\\/](?:zxcz|t3)<\/string>\s*<string>__service-launcher<\/string>)/,
-  /(<Arguments>--headless "[^"<]*?[\\/]runtime[\\/]versions[\\/])([^\\/"<]+)([\\/](?:zxcz|t3)\.exe" "__service-launcher")/,
+  /^(ExecStart=.*?[\\/]runtime[\\/]versions[\\/])([^\\/\s"]+)([\\/])(?:zxcz|t3)(?=["\s])()/m,
+  /(<string>[^<]*?[\\/]runtime[\\/]versions[\\/])([^\\/<]+)([\\/])(?:zxcz|t3)(<\/string>\s*<string>__service-launcher<\/string>)/,
+  /(<Arguments>--headless "[^"<]*?[\\/]runtime[\\/]versions[\\/])([^\\/"<]+)([\\/])(?:zxcz|t3)\.exe(" "__service-launcher")/,
 ] as const;
 
 /**
  * The unit contents with their program pointed at `version`'s runtime. A unit
- * already at that version or a newer one is returned unchanged: `t3 update`
+ * already at that version or a newer one is returned unchanged: `zxcz update`
  * may have repointed it to a later version while this commit was in flight.
  */
-function repointServiceUnit(contents: string, version: string): string {
+export function repointServiceUnit(
+  contents: string,
+  version: string,
+  executableName = "zxcz",
+): string {
   for (const program of SERVICE_UNIT_PROGRAMS) {
     const match = program.exec(contents);
     if (match === null) continue;
-    const [, prefix = "", current = "", suffix = ""] = match;
+    const [, prefix = "", current = "", sep = "", tail = ""] = match;
     if (isExactServiceVersion(current) && compareExactServiceVersions(current, version) >= 0) {
       return contents;
     }
-    return contents.replace(program, () => `${prefix}${version}${suffix}`);
+    const targetName =
+      program.source.includes("\\.exe") && !executableName.toLowerCase().endsWith(".exe")
+        ? `${executableName}.exe`
+        : executableName;
+    return contents.replace(program, () => `${prefix}${version}${sep}${targetName}${tail}`);
   }
   return contents;
 }
@@ -377,6 +385,7 @@ async function pathExists(target: string): Promise<boolean> {
 
 const MANAGED_SERVICE_ENV_NAMES = new Set([
   "PATH",
+  "ZXCZ_HOME",
   "T3CODE_HOME",
   "T3_BOOT_SERVICE_UNIT",
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -2354,7 +2363,11 @@ export class Launcher {
         ) {
           return;
         }
-        const repointed = repointServiceUnit(contents, selected.launcherVersion ?? version);
+        const targetVersion = selected.launcherVersion ?? version;
+        const targetExecutable = NodePath.basename(
+          runtimePaths(this.#baseDir, targetVersion).entryPath,
+        );
+        const repointed = repointServiceUnit(contents, targetVersion, targetExecutable);
         if (repointed !== contents) {
           await replaceFileDurably(
             unit.path,
@@ -2587,9 +2600,14 @@ export interface LauncherOptions {
 }
 
 export async function main(options: LauncherOptions = {}): Promise<void> {
-  const baseDir = options.baseDir ?? process.env.ZXCZ_HOME ?? process.env.T3CODE_HOME;
-  if (baseDir === undefined || baseDir.trim() === "") {
-    throw new Error("T3CODE_HOME is required by the zxcz Code service launcher.");
+  const nonBlank = (value: string | undefined) =>
+    value !== undefined && value.trim() !== "" ? value : undefined;
+  const baseDir =
+    nonBlank(options.baseDir) ??
+    nonBlank(process.env.ZXCZ_HOME) ??
+    nonBlank(process.env.T3CODE_HOME);
+  if (baseDir === undefined) {
+    throw new Error("ZXCZ_HOME (or T3CODE_HOME) is required by the zxcz Code service launcher.");
   }
   const output =
     options.logFile === undefined ? undefined : NodeFS.openSync(options.logFile, "a", 0o600);
@@ -2603,6 +2621,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     // changes only what the server gets.
     const managerEnvironment = {
       ...process.env,
+      ZXCZ_HOME: baseDir,
       T3CODE_HOME: baseDir,
       ...(options.serviceUnit === undefined ? {} : { [SERVICE_UNIT_ENV]: options.serviceUnit }),
     };

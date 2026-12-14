@@ -6,7 +6,7 @@ import {
 import {
   CLI_RELEASE_CHECKSUMS_FILE,
   CliReleaseIndex,
-  cliArchiveFileName,
+  cliArchiveFileNameCandidates,
   cliArchivePlatformKey,
   cliReleaseChannelOf,
   cliReleaseIndexPageUrl,
@@ -79,9 +79,9 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
   const isIntelMacDesktop = platform === "darwin" && arch === "x64";
   const hasHostAssets = (release: (typeof CliReleaseIndex.Type)[number], version: string) => {
     if (platformKey !== undefined) {
-      const archive = cliArchiveFileName(version, platformKey);
+      const archives = cliArchiveFileNameCandidates(version, platformKey);
       return (
-        Boolean(release.assets?.some(({ name }) => name === archive)) &&
+        Boolean(release.assets?.some(({ name }) => archives.includes(name))) &&
         Boolean(release.assets?.some(({ name }) => name === CLI_RELEASE_CHECKSUMS_FILE))
       );
     }

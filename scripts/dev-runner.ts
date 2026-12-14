@@ -331,23 +331,31 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   };
 
   const path = yield* Path.Path;
-  // The server stores an explicit home's state in userdata, which for ~/.t3 is the live
+  // The server stores an explicit home's state in userdata, which for ~/.t3 or ~/.zxcz is the live
   // install. Left implicit, dev state goes to ~/.t3/dev.
-  const isLiveHome = resolvedBaseDir === path.join(yield* HostProcess.HomeDirectory, ".t3");
+  const homeDir = yield* HostProcess.HomeDirectory;
+  const isLiveHome =
+    resolvedBaseDir === path.join(homeDir, ".t3") ||
+    resolvedBaseDir === path.join(homeDir, ".zxcz");
   if (configuredBaseDir !== undefined && !isLiveHome) {
+    output.ZXCZ_HOME = resolvedBaseDir;
     output.T3CODE_HOME = resolvedBaseDir;
   } else {
+    delete output.ZXCZ_HOME;
     delete output.T3CODE_HOME;
   }
 
-  // Managed T3 service shells leak launcher variables that make dev servers fail version checks.
+  // Managed service shells leak launcher variables that make dev servers fail version checks.
   // Dev-runner servers are never launcher-managed (serviceLauncherClient.ts resolveStartup).
   delete output.T3_SERVICE_LAUNCHER_CONTEXT;
   delete output.T3_BOOT_SERVICE_UNIT;
 
   // Each worktree has its own state, so a dev server would count as a new
   // install of the developer's real accounts. Set it explicitly to opt in.
-  output.T3CODE_TELEMETRY_ENABLED = baseEnv.T3CODE_TELEMETRY_ENABLED ?? "false";
+  const telemetry =
+    baseEnv.ZXCZ_TELEMETRY_ENABLED?.trim() || baseEnv.T3CODE_TELEMETRY_ENABLED?.trim() || "false";
+  output.ZXCZ_TELEMETRY_ENABLED = telemetry;
+  output.T3CODE_TELEMETRY_ENABLED = telemetry;
 
   if (!isDesktopMode) {
     output.T3CODE_PORT = String(serverPort);
@@ -791,7 +799,7 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
   const resolvedT3Home =
     (input.t3Home?.trim() || undefined) ??
     worktreeHome ??
-    (hostEnvironment.T3CODE_HOME?.trim() || undefined);
+    (hostEnvironment.ZXCZ_HOME?.trim() || hostEnvironment.T3CODE_HOME?.trim() || undefined);
   const env = yield* createDevRunnerEnv({
     mode: input.mode,
     baseEnv: hostEnvironment,

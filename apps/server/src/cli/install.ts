@@ -70,9 +70,12 @@ export const installCli = Effect.fn("cli.install.install")(function* () {
   }
   // Absolute, so the PATH hint never adds a folder that changes with the working directory.
   const binDir = path.resolve(
-    environment.T3CODE_INSTALL_BIN_DIR?.trim() || path.join(home, ".local", "bin"),
+    environment.ZXCZ_INSTALL_BIN_DIR?.trim() ||
+      environment.T3CODE_INSTALL_BIN_DIR?.trim() ||
+      path.join(home, ".local", "bin"),
   );
-  const name = windows ? "t3.cmd" : "t3";
+  const name = windows ? "zxcz.cmd" : "zxcz";
+  const legacyName = windows ? "t3.cmd" : "t3";
   const link = path.join(binDir, name);
   const failed = (reason: string) => (cause: unknown) => new CliInstallError({ reason, cause });
 
@@ -105,7 +108,8 @@ export const installCli = Effect.fn("cli.install.install")(function* () {
       (isVersionExecutable(path, versionsDir, current.value) ||
         isVersionExecutable(path, realVersionsDir, current.value) ||
         // This home's desktop launcher, which install.sh also replaces.
-        current.value === path.join(path.dirname(runtimeDir), "bin", name))
+        current.value === path.join(path.dirname(runtimeDir), "bin", name) ||
+        current.value === path.join(path.dirname(runtimeDir), "bin", legacyName))
     )
   ) {
     return yield* new CliInstallError({
@@ -158,8 +162,8 @@ export const installCli = Effect.fn("cli.install.install")(function* () {
       if ((windows || absolute) && same(entry)) return null;
       const dir = absolute ? entry : windows || !cwd ? undefined : path.resolve(cwd, entry);
       if (dir === undefined || detectCliRunner(`${dir}/`) !== null) continue;
-      for (const name of windows ? ["t3.cmd", "t3.exe"] : ["t3"]) {
-        const candidate = path.join(dir, name);
+      for (const candidateName of windows ? ["zxcz.cmd", "zxcz.exe"] : ["zxcz"]) {
+        const candidate = path.join(dir, candidateName);
         if (!(yield* resolveCommandPath(candidate, { env: environment }))) continue;
         if (windows) return candidate;
         const resolved = yield* fs.realPath(candidate).pipe(Effect.orElseSucceed(() => candidate));
@@ -327,12 +331,13 @@ export const offerCliInstall = Effect.fn("cli.install.offer")(function* <E, R, E
   // Any t3 already installed means no prompt: ours (even when off PATH) or another on PATH.
   // Runners put their own cache's node_modules/.bin on PATH, so skip those.
   const windows = platform === "win32";
-  const names = windows ? ["t3.cmd", "t3.exe"] : ["t3"];
+  const names = windows ? ["zxcz.cmd", "zxcz.exe", "t3.cmd", "t3.exe"] : ["zxcz", "t3"];
   const launchers = yield* fs
     .readFileString(path.join(runtimeDir, "launchers"))
     .pipe(Effect.orElseSucceed(() => ""));
   const candidates = [
     ...launchers.split(/\r?\n/).filter((launcher) => path.isAbsolute(launcher)),
+    path.join(path.dirname(runtimeDir), "bin", windows ? "zxcz.cmd" : "zxcz"),
     path.join(path.dirname(runtimeDir), "bin", windows ? "t3.cmd" : "t3"),
     ...(environment.PATH ?? environment.Path ?? "")
       .split(windows ? ";" : ":")

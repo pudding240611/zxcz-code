@@ -29,6 +29,7 @@ import {
   type BackupSpaceProbe,
   readServiceState,
   registerServiceTask,
+  repointServiceUnit,
   serviceLauncherIsRunning,
   serviceLauncherIsServing,
   serviceLauncherLockPath,
@@ -170,6 +171,57 @@ it("rejects contradictory service state", () => {
         status: "pending",
       },
     }),
+  );
+});
+
+it("repoints legacy t3 executables to zxcz across systemd, launchd, and Windows tasks", () => {
+  const systemd = renderBootServiceUnit({
+    program: ["/home/dev/.zxcz/runtime/versions/0.1.14-fork.33/t3", "__service-launcher"],
+    baseDir: "/home/dev/.zxcz",
+    logPath: "/home/dev/.zxcz/userdata/logs/boot-service.log",
+    unitPath: "/home/dev/.config/systemd/user/zxcz.service",
+  });
+  const repointedSystemd = repointServiceUnit(systemd, "0.1.14-fork.34", "zxcz");
+  assert.include(
+    repointedSystemd ?? "",
+    "ExecStart=/home/dev/.zxcz/runtime/versions/0.1.14-fork.34/zxcz __service-launcher",
+  );
+
+  const plist = renderBootServicePlist(
+    {
+      program: ["/Users/dev/.zxcz/runtime/versions/0.1.14-fork.33/t3", "__service-launcher"],
+      baseDir: "/Users/dev/.zxcz",
+      logPath: "/Users/dev/.zxcz/userdata/logs/boot-service.log",
+      unitPath: "/Users/dev/Library/LaunchAgents/com.t3tools.t3code.service.plist",
+    },
+    { homeDir: "/Users/dev", environmentPath: "/usr/bin" },
+  );
+  const repointedPlist = repointServiceUnit(plist, "0.1.14-fork.34", "zxcz");
+  assert.include(
+    repointedPlist ?? "",
+    "<string>/Users/dev/.zxcz/runtime/versions/0.1.14-fork.34/zxcz</string>",
+  );
+
+  const task = renderBootServiceTask(
+    {
+      program: [
+        "C:\\Users\\dev\\.zxcz\\runtime\\versions\\0.1.14-fork.33\\t3.exe",
+        "__service-launcher",
+      ],
+      baseDir: "C:\\Users\\dev\\.zxcz",
+      logPath: "C:\\Users\\dev\\.zxcz\\userdata\\logs\\boot-service.log",
+      unitPath: "C:\\Users\\dev\\AppData\\Local\\t3code\\t3code-task.xml",
+    },
+    {
+      userId: "PC\\dev",
+      homeDir: "C:\\Users\\dev",
+      conhostPath: "C:\\Windows\\System32\\conhost.exe",
+    },
+  );
+  const repointedTask = repointServiceUnit(task, "0.1.14-fork.34", "zxcz");
+  assert.include(
+    repointedTask ?? "",
+    "C:\\Users\\dev\\.zxcz\\runtime\\versions\\0.1.14-fork.34\\zxcz.exe",
   );
 });
 
@@ -470,6 +522,8 @@ setInterval(() => {}, 1_000);
             "EMPTY=",
             "PATH=/bad",
             "Path=/bad",
+            "ZXCZ_HOME=/bad",
+            "zxcz_home=/bad",
             "T3CODE_HOME=/bad",
             "t3code_home=/bad",
             "T3_BOOT_SERVICE_UNIT=bad",

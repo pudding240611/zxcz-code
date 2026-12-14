@@ -55,8 +55,20 @@ export function cliArchiveTarCommand(
   return `${systemRoot}\\System32\\tar.exe`;
 }
 
-export function cliArchiveFileName(version: string, platformKey: CliArchivePlatformKey): string {
-  return `t3-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
+export function cliExecutableName(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "zxcz.exe" : "zxcz";
+}
+
+export function legacyCliExecutableName(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "t3.exe" : "t3";
+}
+
+export function cliArchiveFileNameCandidates(
+  version: string,
+  platformKey: CliArchivePlatformKey,
+): readonly [string, string] {
+  const ext = platformKey.startsWith("win32") ? "zip" : "tar.gz";
+  return [`zxcz-${version}-${platformKey}.${ext}`, `t3-${version}-${platformKey}.${ext}`];
 }
 
 const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
@@ -177,9 +189,9 @@ export function newestCliReleaseVersion(
     const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
     if (version === undefined) continue;
     if (platformKey !== undefined) {
-      const archive = cliArchiveFileName(version, platformKey);
+      const archives = cliArchiveFileNameCandidates(version, platformKey);
       if (
-        !release.assets?.some(({ name }) => name === archive) ||
+        !release.assets?.some(({ name }) => archives.includes(name)) ||
         !release.assets.some(({ name }) => name === CLI_RELEASE_CHECKSUMS_FILE)
       ) {
         continue;

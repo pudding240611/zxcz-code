@@ -51,9 +51,17 @@ export const baseDirFlag = Flag.String("base-dir").pipe(
   Flag.optional,
 );
 
-const envHomeConfig = Config.String("ZXCZ_HOME").pipe(
-  Config.orElse(() => Config.String("T3CODE_HOME")),
-  Config.option,
+export const envHomeConfig = Config.all({
+  zxczHome: Config.String("ZXCZ_HOME").pipe(Config.option),
+  legacyHome: Config.String("T3CODE_HOME").pipe(Config.option),
+}).pipe(
+  Config.map(({ zxczHome, legacyHome }) => {
+    const primary = Option.getOrUndefined(zxczHome);
+    if (primary !== undefined && primary.trim() !== "") return Option.some(primary);
+    const legacy = Option.getOrUndefined(legacyHome);
+    if (legacy !== undefined && legacy.trim() !== "") return Option.some(legacy);
+    return Option.none<string>();
+  }),
 );
 const devUrlFlag = Flag.String("dev-url").pipe(
   Flag.withSchema(Schema.URLFromString),

@@ -167,7 +167,9 @@ export const make = Effect.gen(function* () {
     if (hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1")
       return Effect.succeed(false);
     const preference =
-      hostEnvironment.ZXCZ_TELEMETRY_ENABLED ?? hostEnvironment.T3CODE_TELEMETRY_ENABLED;
+      hostEnvironment.ZXCZ_TELEMETRY_ENABLED?.trim() ||
+      hostEnvironment.T3CODE_TELEMETRY_ENABLED?.trim() ||
+      undefined;
     return Config.Boolean("ZXCZ_TELEMETRY_ENABLED").pipe(
       Config.withDefault(enabledByDefault),
       Effect.provideService(

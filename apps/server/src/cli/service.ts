@@ -397,7 +397,7 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
           update: yield* resolveHostCliHint("update", flags.baseDir, [
             status.installedVersion ?? packageJson.version,
           ]),
-          replaceLauncher: `t3 service install${Option.match(flags.baseDir, {
+          replaceLauncher: `zxcz service install${Option.match(flags.baseDir, {
             onNone: () => "",
             onSome: (dir) => ` --base-dir ${hostShellWord(platform, dir)}`,
           })} --replace-launcher`,

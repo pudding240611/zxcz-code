@@ -26,7 +26,7 @@ import * as Schema from "effect/Schema";
 import { Argument, Command } from "effect/cli";
 
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
-import { baseDirFlag } from "./config.ts";
+import { baseDirFlag, envHomeConfig } from "./config.ts";
 
 const CLI_RESPONSE_TIMEOUT_MS = 17_000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
@@ -192,11 +192,7 @@ async function sendDesktopAppActivationRequest(input: {
 }
 
 const appEnvironment = Config.all({
-  t3Home: Config.String("ZXCZ_HOME").pipe(
-    Config.orElse(() => Config.String("T3CODE_HOME")),
-    Config.option,
-    Config.map(Option.getOrUndefined),
-  ),
+  t3Home: envHomeConfig.pipe(Config.map(Option.getOrUndefined)),
   sshConnection: Config.String("SSH_CONNECTION").pipe(Config.option),
   sshTty: Config.String("SSH_TTY").pipe(Config.option),
 });
