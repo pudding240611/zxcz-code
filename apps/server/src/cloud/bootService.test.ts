@@ -32,6 +32,7 @@ import {
   serviceTaskIsDisabled,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_PROTOCOL,
+  SERVICE_LEDGER_MARKER,
   SERVICE_RESTART_PENDING_FILE,
   serviceStateHasPendingUpdate,
   serviceUnitLogPathOf,
@@ -1978,12 +1979,25 @@ process.disconnect();
         yield* fs.makeDirectory(legacyVersionDir, { recursive: true });
         yield* fs.writeFileString(path.join(legacyVersionDir, "t3"), "#!/bin/sh\n");
         yield* fs.writeFileString(path.join(legacyVersionDir, ".install-complete"), "1.2.2\n");
-        const legacyState = JSON.stringify({
-          protocol: SERVICE_LAUNCHER_PROTOCOL,
-          activeVersion: "1.2.2",
-          launcherVersion: "1.2.2",
-        });
-        yield* fs.writeFileString(statePath, legacyState);
+        const quarantine = {
+          "1.2.1": {
+            firstFailedAt: 1,
+            lastFailedAt: 1,
+            updateId: "u1",
+            reason: "candidate-exited" as const,
+          },
+        };
+        const ledgerPath = path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER);
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.2",
+            launcherVersion: "1.2.2",
+            quarantine,
+          }),
+        );
+        const legacyState = yield* fs.readFileString(statePath);
+        const legacyLedger = yield* fs.readFileString(ledgerPath);
         const legacyUnit = [
           "[Unit]",
           "Description=T3 Code",
@@ -2011,7 +2025,7 @@ process.disconnect();
         expect(commands).toContain("systemctl --user stop t3code.service");
         expect(commands).toContain("systemctl --user restart t3code.service");
 
-        // If activating zxcz.service fails twice, state, restart-pending, and unit files all roll back.
+        // If activating zxcz.service fails twice, state, ledger marker, restart-pending, and unit files all roll back.
         control.failCommand = "systemctl --user enable zxcz.service";
         for (let attempt = 0; attempt < 2; attempt += 1) {
           commands.length = 0;
@@ -2020,6 +2034,7 @@ process.disconnect();
           expect(yield* fs.exists(legacyUnitPath)).toBe(true);
           expect(yield* fs.exists(newUnitPath)).toBe(false);
           expect(yield* fs.readFileString(statePath)).toBe(legacyState);
+          expect(yield* fs.readFileString(ledgerPath)).toBe(legacyLedger);
           expect(
             yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
           ).toBe(false);
@@ -2027,17 +2042,18 @@ process.disconnect();
           expect(commands).toContain("systemctl --user restart t3code.service");
         }
 
-        // Once activation succeeds, zxcz.service replaces t3code.service, drops the incompatible
-        // legacy t3-only launcher, and preserves installBinDir.
+        // Once activation succeeds, zxcz.service replaces t3code.service, upgrades the incompatible
+        // legacy t3-only launcher while keeping valid protocol-5 quarantine state, and preserves installBinDir.
         control.failCommand = undefined;
         commands.length = 0;
         const plan = yield* service.install();
         expect(plan.unitPath).toBe(newUnitPath);
         expect(plan.installBinDir).toBe("/custom/legacy/bin");
         expect(plan.program[0]).toContain("/1.2.3/zxcz");
-        expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
-          protocol: SERVICE_LAUNCHER_PROTOCOL,
+        expect(parseServiceState(yield* fs.readFileString(statePath))).toMatchObject({
           activeVersion: "1.2.3",
+          launcherVersion: "1.2.3",
+          quarantine,
         });
         expect(yield* fs.exists(newUnitPath)).toBe(true);
         expect(yield* fs.exists(legacyUnitPath)).toBe(false);
@@ -2045,6 +2061,35 @@ process.disconnect();
         expect(commands).toContain("systemctl --user enable zxcz.service");
         expect(commands).toContain("systemctl --user disable t3code.service");
       }),
+  );
+
+  it.effect("cleans up legacy t3code.service when restarting after a deferred migration", () =>
+    Effect.gen(function* () {
+      const { service, fs, home, baseDir, commands } = yield* makeHarness("linux");
+      const path = yield* Path.Path;
+      const unitDir = path.join(home, ".config", "systemd", "user");
+      const legacyUnitPath = path.join(unitDir, "t3code.service");
+      yield* fs.makeDirectory(unitDir, { recursive: true });
+      yield* fs.writeFileString(
+        legacyUnitPath,
+        [
+          "[Service]",
+          `ExecStart=${path.join(baseDir, "runtime", "versions", "1.2.2", "t3")} __service-launcher`,
+          `Environment=T3CODE_HOME=${baseDir}`,
+        ].join("\n"),
+      );
+
+      yield* service.install({ start: false });
+      expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+      expect(yield* fs.exists(path.join(unitDir, "zxcz.service"))).toBe(true);
+
+      commands.length = 0;
+      expect(yield* service.restart).toBe("restarted");
+      expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+      expect(commands).toContain("systemctl --user stop t3code.service");
+      expect(commands).toContain("systemctl --user disable t3code.service");
+      expect(commands).toContain("systemctl --user restart zxcz.service");
+    }),
   );
 
   it.effect("uninstalls a legacy-only t3code.service unit cleanly", () =>

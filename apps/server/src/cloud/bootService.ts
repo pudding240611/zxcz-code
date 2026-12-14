@@ -1620,10 +1620,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     let legacyMigrationRollback:
       | {
           readonly state: Option.Option<string>;
+          readonly ledger: Option.Option<string>;
           readonly restartPending: Option.Option<string>;
           wroteUnit: boolean;
         }
       | undefined;
+    const ledgerPath = path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER);
 
     // State first, then unit. The launcher acquires only one at a time, and a
     // failure to lock the unit must never prevent its durable update commit.
@@ -1634,6 +1636,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         Effect.gen(function* () {
           const currentlyInstalled = yield* fs.exists(unitPath);
           const previousStateText = yield* fs.readFileString(statePath).pipe(Effect.option);
+          const previousLedgerText = yield* fs.readFileString(ledgerPath).pipe(Effect.option);
           const previousRestartPending = yield* fs
             .readFileString(restartPendingPath)
             .pipe(Effect.option);
@@ -1683,31 +1686,35 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           if (!currentlyInstalled && legacyInstalledForThisHome) {
             legacyMigrationRollback = {
               state: previousStateText,
+              ledger: previousLedgerText,
               restartPending: previousRestartPending,
               wroteUnit: false,
             };
           }
           // Files can match the new version even when activation fails; keep that install retryable.
           yield* fs.writeFileString(restartPendingPath, `${input.cliVersion}\n`, { mode: 0o600 });
+          const quarantine = explicitReplacement
+            ? (selected?.quarantine ?? {})
+            : selected?.quarantine;
           // Legacy `t3`-only launchers expect `T3CODE_HOME` and a `t3` child binary, so never retain
-          // them across a `zxcz` upgrade or `t3code.service` -> `zxcz.service` migration.
-          const retainedLauncherVersion =
+          // them across a `zxcz` upgrade or `t3code.service` -> `zxcz.service` migration. Keep
+          // `launcherVersion` populated whenever a pin or quarantine ledger exists (protocol 5).
+          const canRetainLauncher =
             selected?.launcherVersion !== undefined &&
             !(legacyInstalledForThisHome && !currentlyInstalled) &&
             (yield* fs.exists(
               pinnedRuntimePaths(path, input.baseDir, selected.launcherVersion, platform).entryPath,
-            ))
-              ? selected.launcherVersion
-              : undefined;
+            ));
           const launcherVersion =
             explicitReplacement ||
             (options?.stagedLauncherCapability === PROBATION_CAPABILITY &&
-              retainedLauncherVersion !== undefined)
+              selected?.launcherVersion !== undefined)
               ? input.cliVersion
-              : retainedLauncherVersion;
-          const quarantine = explicitReplacement
-            ? (selected?.quarantine ?? {})
-            : selected?.quarantine;
+              : canRetainLauncher
+                ? selected?.launcherVersion
+                : selected?.launcherVersion !== undefined || quarantine !== undefined
+                  ? input.cliVersion
+                  : undefined;
           const targetLauncherVersion = launcherVersion ?? input.cliVersion;
           const resolvedLauncherEntry =
             targetLauncherVersion === input.cliVersion
@@ -1816,6 +1823,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                         } else {
                           yield* fs.remove(statePath, { force: true });
                         }
+                        if (Option.isSome(snapshot.ledger)) {
+                          yield* writeDurably(ledgerPath, snapshot.ledger.value);
+                        } else {
+                          yield* fs.remove(ledgerPath, { force: true });
+                        }
                         if (Option.isSome(snapshot.restartPending)) {
                           yield* fs.writeFileString(
                             restartPendingPath,
@@ -1902,16 +1914,82 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (installedBaseDir === undefined || !(yield* isThisHome(installedBaseDir))) {
       return "skipped" as const;
     }
+    const legacyPendingCleanup =
+      !installedUnit.isLegacy && legacySystemdManager !== undefined
+        ? yield* readInstalledUnit(legacySystemdManager.unitPath).pipe(
+            Effect.flatMap((contents) => {
+              const legacyBaseDir = bootServiceBaseDirOf(contents);
+              return legacyBaseDir === undefined
+                ? Effect.succeed(false)
+                : isThisHome(legacyBaseDir);
+            }),
+            Effect.orElseSucceed(() => false),
+          )
+        : false;
     // Writes no state, and the launcher lets an update transition in flight
     // finish before the queued stop tears it down.
     if (runningInsideService && manager.handoff !== undefined) {
+      if (legacyPendingCleanup && manager.kind === "systemd") {
+        const entry =
+          (yield* resolvePinnedRuntimeEntryPath(fs, path, runtimePaths.versionDir, platform)) ??
+          runtimePaths.entryPath;
+        yield* runStep(
+          "handing the deferred migration restart to a transient unit",
+          "systemd-run",
+          [
+            "--user",
+            "--collect",
+            "--quiet",
+            `--property=StandardOutput=append:${logPath}`,
+            `--property=StandardError=append:${logPath}`,
+            `--setenv=${SERVICE_UNIT_ENV}=`,
+            entry,
+            "service",
+            "restart",
+            "--base-dir",
+            input.baseDir.replaceAll("$", () => "$$"),
+          ],
+        );
+        return "queued" as const;
+      }
       yield* handOffRestart(manager.handoff);
       return "queued" as const;
+    }
+    if (legacyPendingCleanup && legacySystemdManager !== undefined) {
+      yield* stopForRestart([
+        {
+          step: "stopping the legacy t3code.service unit",
+          optional: true,
+          command: "systemctl",
+          args: ["--user", "stop", LEGACY_BOOT_SERVICE_UNIT_FILE],
+          timeout: STOP_STEP_TIMEOUT,
+        },
+      ]);
     }
     yield* stopForRestart(manager.stop);
     yield* runSteps(manager.activate).pipe(
       Effect.tapError(() => runSteps(manager.restart).pipe(Effect.ignore)),
     );
+    if (legacyPendingCleanup && legacySystemdManager !== undefined) {
+      yield* runSteps([
+        {
+          step: "disabling the legacy t3code.service unit",
+          optional: true,
+          command: "systemctl",
+          args: ["--user", "disable", LEGACY_BOOT_SERVICE_UNIT_FILE],
+          timeout: STOP_STEP_TIMEOUT,
+        },
+      ]).pipe(Effect.ignore);
+      yield* fs.remove(legacySystemdManager.unitPath, { force: true }).pipe(Effect.ignore);
+      yield* runSteps([
+        {
+          step: "reloading systemd after removing legacy t3code.service",
+          optional: true,
+          command: "systemctl",
+          args: ["--user", "daemon-reload"],
+        },
+      ]).pipe(Effect.ignore);
+    }
     yield* fs.remove(restartPendingPath, { force: true });
     return "restarted" as const;
   }).pipe(
