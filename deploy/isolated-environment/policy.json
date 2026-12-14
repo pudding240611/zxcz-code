@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "organization": "zxcz",
+  "limits": {
+    "providers": {
+      "allowedDrivers": ["antigravity", "codex", "claudeAgent"]
+    }
+  }
+}

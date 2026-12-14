@@ -9,6 +9,7 @@ import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Layer from "effect/Layer";
 import { afterAll, beforeEach, vi } from "vite-plus/test";
 
@@ -235,7 +236,7 @@ describe("DesktopClerk", () => {
     const listeners = new Map<string, (...args: unknown[]) => void>();
     const received: string[] = [];
     const first = "zxcz-code://new?prompt=first";
-    const second = "zxcz-code://threads/env-1/thread-1";
+    const second = "https://workspace.example/threads/env-1/thread-1";
     const later = "zxcz-code://new?prompt=later";
     const launchPair = "zxcz-code://pair?pairingUrl=https%3A%2F%2Fvps.example.com%2F%23token%3Dabc";
     const delivered = Promise.withResolvers<void>();
@@ -257,10 +258,20 @@ describe("DesktopClerk", () => {
       listeners.get("second-instance")!({}, ["t3", later]);
       yield* Effect.promise(() => delivered.promise);
 
-      assert.deepEqual(received, [launchPair, first, second, later]);
+      assert.deepEqual(received, [launchPair, first, "zxcz-code://threads/env-1/thread-1", later]);
     }).pipe(
       Effect.scoped,
-      Effect.provide(layerDesktopClerk(true, [], "darwin", undefined, undefined, listeners)),
+      Effect.provide(
+        layerDesktopClerk(true, [], "darwin", undefined, undefined, listeners).pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: { T3CODE_HOSTED_APP_URL: "https://workspace.example" },
+              }),
+            ),
+          ),
+        ),
+      ),
       Effect.provideService(ElectronApp.ElectronApp, electronApp),
       Effect.provideService(
         ElectronWindow.ElectronWindow,
@@ -382,7 +393,7 @@ it.effect.each(["startup", "open-url", "early-second-instance"] as const)(
       }).toString();
       const request = {
         authorizationUrl: authorize.toString(),
-        returnUrl: "https://app.t3.codes/welcome#agents:remote-one",
+        returnUrl: "https://workspace.example/welcome#agents:remote-one",
         environmentId: EnvironmentId.make("remote-one"),
         instanceId: ProviderInstanceId.make("work"),
         flowId: "flow-one",
@@ -425,13 +436,26 @@ it.effect.each(["startup", "open-url", "early-second-instance"] as const)(
           listeners.get("open-url")!(event, link);
           assert.strictEqual(event.preventDefault.mock.calls.length, 1);
         }
-        const delivery = readCodexAuthDelivery(yield* Effect.promise(() => delivered.promise));
+        const delivery = readCodexAuthDelivery(
+          yield* Effect.promise(() => delivered.promise),
+          "https://workspace.example",
+        );
         assert.strictEqual(delivery?.environmentId, request.environmentId);
         assert.strictEqual(delivery?.instanceId, request.instanceId);
         assert.strictEqual(delivery?.flowId, request.flowId);
         assert.strictEqual(delivery?.returnUrl, request.returnUrl);
       }).pipe(
-        Effect.provide(layerDesktopClerk(true, [], "darwin", undefined, shell, listeners)),
+        Effect.provide(
+          layerDesktopClerk(true, [], "darwin", undefined, shell, listeners).pipe(
+            Layer.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: { T3CODE_HOSTED_APP_URL: "https://workspace.example" },
+                }),
+              ),
+            ),
+          ),
+        ),
         Effect.provideService(HostProcess.Arguments, entry === "startup" ? ["t3", link] : ["t3"]),
         Effect.provideService(ElectronApp.ElectronApp, electronApp),
         Effect.provideService(

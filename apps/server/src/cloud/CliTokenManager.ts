@@ -33,6 +33,7 @@ import * as ExternalLauncher from "../process/externalLauncher.ts";
 import {
   cloudCliOAuthConfig,
   connectLoginAppUrlConfig,
+  HostedAppConfigurationError,
   type CloudCliOAuthConfig,
 } from "./publicConfig.ts";
 import { renderLoopbackAuthorizationCompleteHtml } from "./cliAuthHtml.ts";
@@ -261,6 +262,8 @@ export class CloudCliAuthorizationDeniedError extends Schema.TaggedError<CloudCl
   }
 }
 
+const isHostedAppConfigurationError = Schema.is(HostedAppConfigurationError);
+
 export const CloudCliTokenManagerError = Schema.Union([
   CloudCliCredentialRemovalError,
   CloudCliCredentialRefreshError,
@@ -268,6 +271,7 @@ export const CloudCliTokenManagerError = Schema.Union([
   CloudCliAuthorizationError,
   CloudCliAuthorizationTimeoutError,
   CloudCliAuthorizationDeniedError,
+  HostedAppConfigurationError,
 ]);
 export type CloudCliTokenManagerError = typeof CloudCliTokenManagerError.Type;
 
@@ -437,6 +441,7 @@ const pollDeviceToken = Effect.fn("cloud.cli_token.poll_device_token")(function*
 
 export const deviceAuthorizationLogin = Effect.fn("cloud.cli_token.device_authorization_login")(
   function* <E, R>(showPrompt: (prompt: DeviceAuthorizationPrompt) => Effect.Effect<void, E, R>) {
+    yield* connectLoginAppUrlConfig;
     const metadata = yield* cloudCliOAuthConfig;
     const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk);
     const authorization = yield* HttpClientRequest.post(metadata.deviceAuthorizationEndpoint).pipe(
@@ -510,8 +515,8 @@ export const make = Effect.gen(function* () {
   });
 
   const login = Effect.fn("cloud.cli_token.login")(function* () {
-    const metadata = yield* cloudCliOAuthConfig;
     const hostedAppUrl = yield* connectLoginAppUrlConfig;
+    const metadata = yield* cloudCliOAuthConfig;
     const { verifier, challenge, state } = yield* makePkceRequest;
     const callback = yield* Deferred.make<string>();
     const layerCallbackRoute = HttpRouter.add(
@@ -625,7 +630,9 @@ export const make = Effect.gen(function* () {
         : authorization;
     }).pipe(
       Effect.mapError((cause) =>
-        Terminal.isQuitError(cause) ? cause : new CloudCliAuthorizationError({ cause }),
+        Terminal.isQuitError(cause) || isHostedAppConfigurationError(cause)
+          ? cause
+          : new CloudCliAuthorizationError({ cause }),
       ),
       Effect.provide(services),
     ),

@@ -12,6 +12,7 @@ import {
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -124,6 +125,7 @@ const withRoutes = <A, E>(
     settings: ServerSettings.ServerSettingsService["Service"],
   ) => Effect.Effect<A, E>,
   linkState = notLinked,
+  hostedAppUrl?: string,
 ) =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
@@ -139,8 +141,17 @@ const withRoutes = <A, E>(
         routerSettings = settings;
       },
     );
+    const configuredRoutes = layerRoutes.pipe(
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: hostedAppUrl === undefined ? {} : { T3CODE_HOSTED_APP_URL: hostedAppUrl },
+          }),
+        ),
+      ),
+    );
     return yield* Effect.acquireUseRelease(
-      Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
+      Effect.sync(() => HttpRouter.toWebHandler(configuredRoutes, { disableLogger: true })),
       (web) =>
         Effect.gen(function* () {
           const handler: Handler = (request) => Effect.promise(() => web.handler(request, context));
@@ -810,7 +821,7 @@ it.effect(
   "sends an app sign-in on the linked tunnel to the hosted app, and a link to its own page",
   () =>
     Effect.gen(function* () {
-      const handoff = (tunnelHostname: string, peerLink = false) =>
+      const handoff = (tunnelHostname: string, peerLink = false, hostedAppUrl?: string) =>
         withRoutes(
           (handler) =>
             Effect.gen(function* () {
@@ -830,14 +841,25 @@ it.effect(
                 authorizeParams(registered.client_id, "http://localhost:51234/callback"),
               );
               const response = yield* handler(at(`/oauth/mcp/authorize?${query}`));
-              return { location: response.headers.get("location")!, query: query.toString() };
+              return {
+                location: response.headers.get("location"),
+                status: response.status,
+                body: yield* Effect.promise(() => response.text()),
+                query: query.toString(),
+              };
             }),
           { ...notLinked, linked: true, cloudUserId: "user_1", tunnelHostname },
+          hostedAppUrl,
         );
 
-      const onTunnel = yield* handoff("box.example.ts.net");
-      const hosted = new URL(onTunnel.location);
-      expect(`${hosted.origin}${hosted.pathname}`).toBe("https://app.t3.codes/approve-agent");
+      const disabled = yield* handoff("box.example.ts.net");
+      expect(disabled.status).toBe(503);
+      expect(disabled.location).toBeNull();
+      expect(disabled.body).toContain("T3CODE_HOSTED_APP_URL");
+      expect(disabled.body).toContain("disabled");
+      const onTunnel = yield* handoff("box.example.ts.net", false, "https://workspace.example");
+      const hosted = new URL(onTunnel.location!);
+      expect(`${hosted.origin}${hosted.pathname}`).toBe("https://workspace.example/approve-agent");
       expect(hosted.searchParams.get("environment")).toEqual(expect.any(String));
       hosted.searchParams.delete("environment");
       expect(hosted.searchParams.toString()).toBe(onTunnel.query);

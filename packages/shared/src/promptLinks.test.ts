@@ -125,19 +125,36 @@ describe("link round trips", () => {
     expect(promptLinkAppPath("t3code://new?prompt=hi")).toBe("/new?prompt=hi");
     expect(promptLinkAppPath("zxcz-code://new?prompt=hi")).toBe("/new?prompt=hi");
     expect(promptLinkAppPath("zxcz-code-dev://threads/env-1/thread-1")).toBe("/env-1/thread-1");
-    expect(promptLinkAppPath("https://app.t3.codes/env-1/thread-1?prompt=go")).toBe(
-      "/env-1/thread-1?prompt=go",
-    );
-    expect(promptLinkAppPath("https://app.t3.codes/threads/env-1/thread-1")).toBe(
-      "/env-1/thread-1",
-    );
-    expect(promptLinkAppPath("https://app.t3.codes/threads/env-1/thread-1?prompt=go")).toBe(
-      "/env-1/thread-1?prompt=go",
-    );
+    expect(
+      promptLinkAppPath(
+        "https://workspace.example/env-1/thread-1?prompt=go",
+        "https://workspace.example",
+      ),
+    ).toBe("/env-1/thread-1?prompt=go");
+    expect(
+      promptLinkAppPath(
+        "https://workspace.example/threads/env-1/thread-1",
+        "https://workspace.example",
+      ),
+    ).toBe("/env-1/thread-1");
+    expect(
+      promptLinkAppPath(
+        "https://workspace.example/threads/env-1/thread-1?prompt=go",
+        "https://workspace.example",
+      ),
+    ).toBe("/env-1/thread-1?prompt=go");
+    expect(promptLinkAppPath("https://app.t3.codes/new?prompt=hi")).toBeNull();
+    expect(promptLinkAppPath("https://workspace.example/new?prompt=hi")).toBeNull();
     // The web app's own thread route, reloaded, is no link.
-    expect(promptLinkAppPath("https://app.t3.codes/env-1/thread-1")).toBeNull();
-    expect(promptLinkAppPath("https://app.t3.codes/threads/env-1")).toBeNull();
-    expect(promptLinkAppPath("https://app.t3.codes/settings/general")).toBeNull();
+    expect(
+      promptLinkAppPath("https://workspace.example/env-1/thread-1", "https://workspace.example"),
+    ).toBeNull();
+    expect(
+      promptLinkAppPath("https://workspace.example/threads/env-1", "https://workspace.example"),
+    ).toBeNull();
+    expect(
+      promptLinkAppPath("https://workspace.example/settings/general", "https://workspace.example"),
+    ).toBeNull();
     expect(promptLinkAppPath("https://evil.test/new?prompt=hi")).toBeNull();
     expect(promptLinkAppPath("zxcz-code://app/index.html")).toBeNull();
   });
@@ -146,8 +163,12 @@ describe("link round trips", () => {
     const canParse = URL.canParse;
     Reflect.deleteProperty(URL, "canParse");
     try {
-      expect(promptLinkAppPath("https://app.t3.codes/new?prompt=hi")).toBe("/new?prompt=hi");
-      expect(promptLinkAppPath("https://app.t3.codes/")).toBeNull();
+      expect(
+        promptLinkAppPath("https://workspace.example/new?prompt=hi", "https://workspace.example"),
+      ).toBe("/new?prompt=hi");
+      expect(
+        promptLinkAppPath("https://workspace.example/", "https://workspace.example"),
+      ).toBeNull();
       expect(promptLinkAppPath("not a url")).toBeNull();
     } finally {
       URL.canParse = canParse;

@@ -50,6 +50,8 @@ docker compose exec server t3 auth pairing create --ttl 5m --base-url "$PAIR_BAS
 
 ## 在环境内登录 Provider
 
+两个 Dockerfile 都把模板中的 `policy.json` 复制到生产读取路径 `/etc/t3code/policy.json`，只允许 `antigravity`、`codex`、`claudeAgent`。文件由 root 拥有，运行时仍是非 root 的 `dev`；Compose 的只读根文件系统阻止运行中的进程改写 policy。修改允许列表后重建镜像并重建容器，用 `docker compose exec server t3 policy show` 检查已加载策略。
+
 用 `docker compose exec server bash` 以 `dev` 进入同一容器。npm 全局前缀已设为 `/state/.local`（位于持久化状态卷且已在 `PATH` 中），不需要 sudo。也可直接用配套脚本一次性安装/更新 `claude`、`codex`、`agy`：
 
 ```sh

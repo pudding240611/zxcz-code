@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off - Local mock OAuth server validates the browser callback boundary.
 import * as NodeNet from "node:net";
 import * as Context from "effect/Context";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Scope from "effect/Scope";
 import * as ServerConfig from "../config.ts";
 import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
@@ -681,15 +682,13 @@ it.effect(
       }),
     ),
 );
-it.effect(
-  "returns to the initiating client only after sign-in has verified and saved credentials",
-  () =>
+it.effect.each(["http://localhost:7001", "https://workspace.example"])(
+  "returns to the initiating client %s only after sign-in has verified and saved credentials",
+  (origin) =>
     provision(
       Effect.gen(function* () {
         const h = yield* makeHarness;
-        h.setReturnUrl(
-          "http://localhost:7001/settings/providers?instanceId=codex_work&code=secret-code",
-        );
+        h.setReturnUrl(`${origin}/settings/providers?instanceId=codex_work&code=secret-code`);
         yield* h.signIn;
         assert.isTrue(Option.isSome(yield* h.auth.read));
         const response = h.callbackResponses[0]!;
@@ -700,14 +699,24 @@ it.effect(
         assert.include(response.body, "You're signed in".replace("'", "&#39;"));
         assert.include(
           response.body,
-          'content="1;url=http://localhost:7001/settings/providers?instanceId=codex_work"',
+          `content="1;url=${origin}/settings/providers?instanceId=codex_work"`,
         );
         assert.notInclude(response.body, "secret-code");
         assert.include(response.body, 'history.replaceState(null,"","/auth/callback")');
         assert.notInclude(response.body, "authorization-code");
         assert.notInclude(response.body, "initial-access");
         assert.notInclude(response.body, "hidden@example.test");
-      }),
+      }).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: {
+                T3CODE_HOSTED_APP_URL: "https://workspace.example",
+              },
+            }),
+          ),
+        ),
+      ),
     ),
 );
 it.effect(

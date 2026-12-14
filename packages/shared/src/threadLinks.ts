@@ -2,8 +2,6 @@ import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contract
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { DEFAULT_HOSTED_APP_URL } from "./connectAuth.ts";
-
 export const THREAD_LINK_PROTOCOL = "workspace-thread";
 export const LEGACY_THREAD_LINK_PROTOCOL = "t3-thread";
 const V1_PREFIX = `${THREAD_LINK_PROTOCOL}://v1/`;
@@ -11,7 +9,7 @@ const V2_PREFIX = `${THREAD_LINK_PROTOCOL}://v2/`;
 const LEGACY_V1_PREFIX = `${LEGACY_THREAD_LINK_PROTOCOL}://v1/`;
 const LEGACY_V2_PREFIX = `${LEGACY_THREAD_LINK_PROTOCOL}://v2/`;
 const NATIVE_PREFIX = "zxcz-code://threads/";
-const HOSTED_PREFIXES = [NATIVE_PREFIX, `${DEFAULT_HOSTED_APP_URL}/threads/`];
+const HOSTED_PREFIXES = [NATIVE_PREFIX, "https://app.t3.codes/threads/"];
 // Existing transcripts can contain upstream links. Self-hosted clients recognize their own origin.
 const runtime: object = globalThis;
 const browserLocation = "location" in runtime ? runtime.location : undefined;

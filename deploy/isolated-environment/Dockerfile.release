@@ -50,6 +50,7 @@ RUN apt-get update \
     && install -o dev -g dev -m 0600 /dev/null /state/.volume-initialized \
     && install -d -o dev -g dev /workspace/project
 COPY --from=package /opt/zxcz /opt/zxcz
+COPY --chown=root:root --chmod=0644 policy.json /etc/t3code/policy.json
 ENV HOME=/state \
     T3_HOME=/state \
     T3CODE_HOME=/state \

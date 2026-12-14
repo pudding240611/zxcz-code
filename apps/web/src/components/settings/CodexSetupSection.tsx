@@ -687,7 +687,13 @@ function ManagedCodexSetup({
   );
 
   const handoffUrl =
-    needsManualCallback && url && auth?.flowId && providerAuthReturnUrl(returnUrl.toString())
+    needsManualCallback &&
+    url &&
+    auth?.flowId &&
+    providerAuthReturnUrl(
+      returnUrl.toString(),
+      import.meta.env.VITE_HOSTED_APP_URL?.trim() || undefined,
+    )
       ? codexAuthHandoffUrl(
           {
             authorizationUrl: url,

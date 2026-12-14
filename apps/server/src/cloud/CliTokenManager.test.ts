@@ -119,6 +119,7 @@ const provideRefreshManager = (
   secrets = Layer.mock(ServerSecretStore.ServerSecretStore)({
     get: () => Effect.succeedSome(expiredStoredToken),
   }),
+  env: Readonly<Record<string, string>> = TEST_ENV,
 ) =>
   Effect.provide(
     CliTokenManager.layer.pipe(
@@ -131,9 +132,47 @@ const provideRefreshManager = (
           NodeCrypto.layer,
         ),
       ),
-      Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromEnv({ env: TEST_ENV }))),
+      Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
     ),
   );
+
+it.effect(
+  "disables browser and headless login without a hosted app before any request or prompt",
+  () =>
+    Effect.gen(function* () {
+      const env = {
+        T3CODE_CLERK_PUBLISHABLE_KEY: TEST_ENV.T3CODE_CLERK_PUBLISHABLE_KEY,
+        T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: TEST_ENV.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID,
+      };
+      const server: DeviceFlowServer = { requests: [], tokenReplies: [] };
+      const deviceError = yield* CliTokenManager.deviceAuthorizationLogin(() =>
+        Effect.die("Unexpected login prompt"),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerDeviceFlow(server),
+            ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+          ),
+        ),
+        Effect.flip,
+      );
+      assert.equal(deviceError._tag, "HostedAppConfigurationError");
+      assert.include(deviceError.message, "T3CODE_HOSTED_APP_URL");
+      assert.deepEqual(server.requests, []);
+      const browserError = yield* Effect.gen(function* () {
+        return yield* (yield* CliTokenManager.CloudCliTokenManager).get;
+      }).pipe(
+        provideRefreshManager(
+          HttpClient.make(() => Effect.die("Unexpected authorization request")),
+          Layer.mock(ServerSecretStore.ServerSecretStore)({ get: () => Effect.succeedNone }),
+          env,
+        ),
+        Effect.flip,
+      );
+      assert.equal(browserError._tag, "HostedAppConfigurationError");
+      assert.include(browserError.message, "disabled");
+    }),
+);
 
 it.effect(
   "persists rotated credentials under the lock despite shutdown, while queued callers can cancel",
