@@ -16,14 +16,12 @@ RUN set -eux; \
       *) echo "Unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
     esac; \
     test -n "$expected"; \
-    archive="t3-${ZX_VERSION}-linux-${arch}.tar.gz"; \
+    archive="zxcz-${ZX_VERSION}-linux-${arch}.tar.gz"; \
     url="https://github.com/${ZX_RELEASE_REPO}/releases/download/v${ZX_VERSION}/${archive}"; \
     curl -fsSL "$url" -o "/tmp/${archive}"; \
     printf '%s  %s\n' "$expected" "/tmp/${archive}" | sha256sum -c -; \
     mkdir -p /opt/zxcz; \
     tar -xzf "/tmp/${archive}" --strip-components=1 -C /opt/zxcz; \
-    if [ -e /opt/zxcz/t3 ] && [ ! -e /opt/zxcz/zxcz ]; then mv /opt/zxcz/t3 /opt/zxcz/zxcz; fi; \
-    if [ -e /opt/zxcz/resource-monitor/t3-resource-monitor ] && [ ! -e /opt/zxcz/resource-monitor/zxcz-resource-monitor ]; then mv /opt/zxcz/resource-monitor/t3-resource-monitor /opt/zxcz/resource-monitor/zxcz-resource-monitor; fi; \
     rm -f "/tmp/${archive}"
 
 FROM debian:trixie-slim AS egress

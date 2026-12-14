@@ -25,7 +25,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && npm install --global pnpm@12.14.0 \
     && pnpm install --frozen-lockfile
-COPY --from=monitor /target/release/t3-resource-monitor /monitor/t3-resource-monitor
+COPY --from=monitor /target/release/zxcz-resource-monitor /monitor/zxcz-resource-monitor
 RUN set -eux; \
     case "$(node -p 'process.arch')" in x64|arm64) arch="$(node -p 'process.arch')" ;; *) exit 1 ;; esac; \
     node scripts/update-release-package-versions.ts "$ZX_VERSION"; \
@@ -33,12 +33,10 @@ RUN set -eux; \
     node apps/server/scripts/cli.ts build-exe --verbose; \
     node scripts/build-cli-archive.ts --platform linux --arch "$arch" --version "$ZX_VERSION" \
         --resource-monitor-dir /monitor --output-dir /release; \
-    archive="/release/t3-$ZX_VERSION-linux-$arch.tar.gz"; \
+    archive="/release/zxcz-$ZX_VERSION-linux-$arch.tar.gz"; \
     node scripts/smoke-cli-archive.ts --archive "$archive" --expect-version "$ZX_VERSION"; \
     mkdir /opt/zxcz; \
-    tar -xzf "$archive" --strip-components=1 -C /opt/zxcz; \
-    if [ -e /opt/zxcz/t3 ] && [ ! -e /opt/zxcz/zxcz ]; then mv /opt/zxcz/t3 /opt/zxcz/zxcz; fi; \
-    if [ -e /opt/zxcz/resource-monitor/t3-resource-monitor ] && [ ! -e /opt/zxcz/resource-monitor/zxcz-resource-monitor ]; then mv /opt/zxcz/resource-monitor/t3-resource-monitor /opt/zxcz/resource-monitor/zxcz-resource-monitor; fi
+    tar -xzf "$archive" --strip-components=1 -C /opt/zxcz
 
 FROM debian:trixie-slim AS egress
 RUN apt-get update \
