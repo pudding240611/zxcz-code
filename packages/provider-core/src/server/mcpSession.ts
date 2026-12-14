@@ -19,9 +19,11 @@ export function parseMcpToolExposureMode(
   return trimmed === "deferred" || trimmed === "deferred-proxy" ? trimmed : undefined;
 }
 
-/** True when `T3CODE_DISABLE_BUILTIN_MCP` disables per-thread built-in MCP registration. */
+/** True when `ZXCZ_DISABLE_BUILTIN_MCP` (or legacy `T3CODE_DISABLE_BUILTIN_MCP`) disables per-thread built-in MCP registration. */
 export function isBuiltinMcpDisabledByEnv(): boolean {
-  const raw = process.env.T3CODE_DISABLE_BUILTIN_MCP?.trim().toLowerCase();
+  const raw = (process.env.ZXCZ_DISABLE_BUILTIN_MCP ?? process.env.T3CODE_DISABLE_BUILTIN_MCP)
+    ?.trim()
+    .toLowerCase();
   return raw === "1" || raw === "true";
 }
 

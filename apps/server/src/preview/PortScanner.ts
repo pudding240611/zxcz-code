@@ -89,7 +89,8 @@ export interface AgentCommandStopWatcher {
 }
 
 /** `0` turns off listener discovery; configured preview URLs are still probed. */
-const PORT_DISCOVERY_ENV = "T3CODE_PORT_DISCOVERY";
+const ZXCZ_PORT_DISCOVERY_ENV = "ZXCZ_PORT_DISCOVERY";
+const LEGACY_PORT_DISCOVERY_ENV = "T3CODE_PORT_DISCOVERY";
 
 const POLL_INTERVAL = Duration.seconds(3);
 const LSOF_TIMEOUT_MS = 5_000;
@@ -578,7 +579,10 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const fileSystem = yield* FileSystem.FileSystem;
   const hostPlatform = yield* HostProcess.Platform;
-  const listenerDiscovery = (yield* HostProcess.Environment)[PORT_DISCOVERY_ENV] !== "0";
+  const hostEnvironment = yield* HostProcess.Environment;
+  const listenerDiscovery =
+    (hostEnvironment[ZXCZ_PORT_DISCOVERY_ENV] ?? hostEnvironment[LEGACY_PORT_DISCOVERY_ENV]) !==
+    "0";
   const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.withScope);
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const processLauncher = yield* ProcessLauncher.ProcessLauncher;

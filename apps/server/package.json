@@ -9,7 +9,8 @@
     "directory": "apps/server"
   },
   "bin": {
-    "t3": "./dist/bin.mjs"
+    "t3": "./dist/bin.mjs",
+    "zxcz": "./dist/bin.mjs"
   },
   "files": [
     "dist"

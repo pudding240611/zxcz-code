@@ -284,6 +284,9 @@ describe("mergeProviderInstanceEnvironment", () => {
     expect(
       scrubProviderHostEnvironment("codex", {
         PATH: "/bin",
+        ZXCZ_HOME: "/state",
+        ZXCZ_DISABLE_BUILTIN_MCP: "1",
+        ZXCZ_TELEMETRY_ENABLED: "false",
         T3_HOME: "/state",
         T3CODE_HOME: "/state",
         T3CODE_PORT: "3773",

@@ -36,10 +36,22 @@ export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFile
 export function managedPolicyPath(platform: NodeJS.Platform): string {
   switch (platform) {
     case "darwin":
-      return "/Library/Application Support/T3Code/policy.json";
+      return "/Library/Application Support/zxcz/policy.json";
     case "win32":
       // Not ProgramData, where a user can create the folder first and own it; and not
       // %ProgramFiles%, which a user can point somewhere they write.
+      return "C:\\Program Files\\zxcz\\policy.json";
+    default:
+      return "/etc/zxcz/policy.json";
+  }
+}
+
+/** Legacy system path kept as a fallback when no policy exists at `managedPolicyPath(platform)`. */
+export function legacyManagedPolicyPath(platform: NodeJS.Platform): string {
+  switch (platform) {
+    case "darwin":
+      return "/Library/Application Support/T3Code/policy.json";
+    case "win32":
       return "C:\\Program Files\\T3Code\\policy.json";
     default:
       return "/etc/t3code/policy.json";
@@ -590,15 +602,29 @@ export const readManagedPolicy = Effect.fn("readManagedPolicy")(function* (
   knownDrivers: ReadonlyArray<string> = [],
 ) {
   const filePath = managedPolicyPath(platform);
-  const [platformPolicy, file] = yield* Effect.all([
+  const legacyFilePath = legacyManagedPolicyPath(platform);
+  const [platformPolicy, primaryFile, legacyFile] = yield* Effect.all([
     readPlatformPolicy(platform, knownDrivers),
     readManagedPolicyFile(filePath),
+    readManagedPolicyFile(legacyFilePath),
   ]);
-  if (platformPolicy !== undefined && file !== undefined) {
+  if (primaryFile !== undefined && legacyFile !== undefined) {
     return yield* new ManagedPolicyFileError({
-      path: platformPolicy.source,
-      reason: `a policy file at ${filePath} also exists; deploy the policy one way`,
+      path: filePath,
+      reason: `a legacy policy file at ${legacyFilePath} also exists; deploy the policy in one location`,
     });
   }
-  return platformPolicy ?? (file === undefined ? undefined : { source: filePath, document: file });
+  const fileSource =
+    primaryFile !== undefined
+      ? { source: filePath, document: primaryFile }
+      : legacyFile !== undefined
+        ? { source: legacyFilePath, document: legacyFile }
+        : undefined;
+  if (platformPolicy !== undefined && fileSource !== undefined) {
+    return yield* new ManagedPolicyFileError({
+      path: platformPolicy.source,
+      reason: `a policy file at ${fileSource.source} also exists; deploy the policy one way`,
+    });
+  }
+  return platformPolicy ?? fileSource;
 });

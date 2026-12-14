@@ -11,6 +11,7 @@ import * as HostProcess from "./HostProcess.ts";
 
 import {
   MACOS_MANAGED_PREFERENCES_PATH,
+  legacyManagedPolicyPath,
   managedPolicyPath,
   readManagedPolicy,
   type RegistryKey,
@@ -112,6 +113,30 @@ const read = (
   );
 
 describe("readManagedPolicy", () => {
+  it.effect(
+    "prefers /etc/zxcz/policy.json on Linux, falls back to legacy path, and refuses both",
+    () =>
+      Effect.gen(function* () {
+        assert.equal(managedPolicyPath("linux"), "/etc/zxcz/policy.json");
+        assert.equal(legacyManagedPolicyPath("linux"), "/etc/t3code/policy.json");
+        assert.equal(
+          yield* read("linux", { [managedPolicyPath("linux")]: policy }),
+          "/etc/zxcz/policy.json",
+        );
+        assert.equal(
+          yield* read("linux", { [legacyManagedPolicyPath("linux")]: policy }),
+          "/etc/t3code/policy.json",
+        );
+        assert.include(
+          yield* read("linux", {
+            [managedPolicyPath("linux")]: policy,
+            [legacyManagedPolicyPath("linux")]: policy,
+          }),
+          "deploy the policy in one location",
+        );
+      }),
+  );
+
   it.effect("reads a macOS configuration profile, and refuses one beside a policy file", () =>
     Effect.gen(function* () {
       const plutil = { "/usr/bin/plutil": { stdout: policy, exitCode: 0 } };

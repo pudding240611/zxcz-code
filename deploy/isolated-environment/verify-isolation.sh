@@ -17,7 +17,7 @@ checked_project() {
   home=$(cd -P -- "$HOME" && pwd -P) || return 1
   [[ $project != / && $home/ != "$project/"* ]] || return 1
   case $project/ in
-    /etc/* | /proc/* | /sys/* | /dev/* | /run/* | */.ssh/* | */.aws/* | */.t3/*) return 1 ;;
+    /etc/* | /proc/* | /sys/* | /dev/* | /run/* | */.ssh/* | */.aws/* | */.t3/* | */.zxcz/*) return 1 ;;
   esac
   printf '%s\n' "$project"
 }
@@ -87,9 +87,11 @@ hostname_and_clock() {
 
 sensitive_paths() {
   "$engine" exec "$server" sh -ec '
-    for path in "$HOME/.ssh" "$HOME/.aws" /var/run/docker.sock /run/docker.sock /run/podman/podman.sock; do
+    for path in "$HOME/.ssh" "$HOME/.aws" /etc/t3code /opt/zxcz/t3 /var/run/docker.sock /run/docker.sock /run/podman/podman.sock; do
       test ! -e "$path" && test ! -L "$path" || exit 1
     done
+    test -x /opt/zxcz/zxcz
+    test -r /etc/zxcz/policy.json
     test -z "${SSH_AUTH_SOCK:-}"
   '
 }
@@ -120,7 +122,7 @@ mounts() {
     esac
   done <<<"$all"
   [[ $count_project == 1 && $count_state == 1 ]] || return 1
-  "$engine" exec "$server" sh -ec 'test "$HOME" = /state && test "$T3_HOME" = /state && test "$T3CODE_HOME" = /state && test -w /state'
+  "$engine" exec "$server" sh -ec 'test "$HOME" = /state && test "$ZXCZ_HOME" = /state && test -z "${T3_HOME:-}" && test -z "${T3CODE_HOME:-}" && test -w /state'
 }
 
 network_guard() {

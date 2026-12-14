@@ -1732,6 +1732,7 @@ function toSessionKey(threadId: string, terminalId: string): string {
 function shouldExcludeTerminalEnvKey(key: string): boolean {
   const normalizedKey = key.toUpperCase();
   if (
+    normalizedKey.startsWith("ZXCZ_") ||
     normalizedKey.startsWith("T3CODE_") ||
     normalizedKey === "T3_HOME" ||
     normalizedKey.startsWith("T3_ACP_MCP_") ||
