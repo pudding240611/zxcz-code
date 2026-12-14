@@ -58,10 +58,8 @@ export class ResourceMonitorBinary extends Context.Service<
   }
 >()("t3/resourceTelemetry/ResourceMonitorBinary") {}
 
-function binaryNames(platform: NodeJS.Platform): readonly [string, string] {
-  return platform === "win32"
-    ? ["zxcz-resource-monitor.exe", "t3-resource-monitor.exe"]
-    : ["zxcz-resource-monitor", "t3-resource-monitor"];
+function binaryName(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "zxcz-resource-monitor.exe" : "zxcz-resource-monitor";
 }
 
 function resourceMonitorPlatformKey(
@@ -117,7 +115,7 @@ export const make = Effect.fn("resourceTelemetry.resourceMonitorBinary.make")(fu
   const architecture = yield* HostProcess.Architecture;
   const environment = yield* HostProcess.Environment;
   const linuxLibc = platform === "linux" ? yield* HostProcess.LinuxLibc : undefined;
-  const executableNames = binaryNames(platform);
+  const executableName = binaryName(platform);
   const platformKey = resourceMonitorPlatformKey(platform, architecture);
   const rustTarget = resourceMonitorRustTarget(platform, architecture, linuxLibc);
   const overrideCandidates = [
@@ -137,23 +135,15 @@ export const make = Effect.fn("resourceTelemetry.resourceMonitorBinary.make")(fu
     path.resolve(import.meta.dirname, "../../../../native/resource-monitor"),
     path.resolve(import.meta.dirname, "../../../native/resource-monitor"),
   ].flatMap((crateDirectory) =>
-    cargoOutputDirectories.flatMap((directory) =>
-      executableNames.map((executableName) => path.join(crateDirectory, directory, executableName)),
-    ),
+    cargoOutputDirectories.map((directory) => path.join(crateDirectory, directory, executableName)),
   );
   const bundledCandidates =
     platformKey === undefined || rustTarget === undefined
       ? []
       : [
-          ...executableNames.map((executableName) =>
-            path.resolve(import.meta.dirname, "resource-monitor", platformKey, executableName),
-          ),
-          ...executableNames.map((executableName) =>
-            path.resolve(import.meta.dirname, "resource-monitor", executableName),
-          ),
-          ...executableNames.map((executableName) =>
-            path.resolve(import.meta.dirname, "../resource-monitor", executableName),
-          ),
+          path.resolve(import.meta.dirname, "resource-monitor", platformKey, executableName),
+          path.resolve(import.meta.dirname, "resource-monitor", executableName),
+          path.resolve(import.meta.dirname, "../resource-monitor", executableName),
           ...sourceCandidates,
         ];
   if (overrideCandidates.length === 0 && bundledCandidates.length === 0) {
