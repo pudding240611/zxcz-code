@@ -146,6 +146,7 @@ export class OpenCodeReplayController {
   }
 
   async expectOutbound(actual: unknown): Promise<void> {
+    this.throwFailure();
     try {
       const entry = this.transcript.entries[this.cursor];
       const expectedFrame = entry?.type === "expect_outbound" ? frameRecord(entry.frame) : null;

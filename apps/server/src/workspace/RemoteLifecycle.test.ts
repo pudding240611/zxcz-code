@@ -15,6 +15,7 @@ import {
   RunId,
   ThreadId,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -916,7 +917,7 @@ effectIt.effect(
 );
 
 effectIt.effect(
-  "releases remote lease immediately when startTurn fails and safely fails closed when parent thread is missing",
+  "reports remote preflight failures before dispatch and releases the lease on provider failure",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -926,6 +927,7 @@ effectIt.effect(
       const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
       const threadId = ThreadId.make("thread-remote-fail-start");
       const orphanThreadId = ThreadId.make("thread-remote-missing-parent");
+      const schemaThreadId = ThreadId.make("thread-remote-schema");
       const missingParentId = ThreadId.make("thread-deleted-parent");
       const runId = RunId.make("run-remote-fail-start");
       const attemptId = RunAttemptId.make("attempt-remote-fail-start");
@@ -961,7 +963,7 @@ effectIt.effect(
           yield* fs.chmod(tokenFile, 0o600);
 
           const routes = new RemoteRoutes();
-          const recordedSignals: Array<string> = [];
+          const failures = new Map<ThreadId, OrchestrationV2TurnItem>();
           const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
 
           const makeProjection = (
@@ -1005,6 +1007,7 @@ effectIt.effect(
                   providerInstanceId: instanceId,
                   modelSelection: { instanceId, model: "gpt-6" },
                   userMessageId: messageId,
+                  ...(tid === schemaThreadId ? { outputSchema: { type: "object" } } : {}),
                   checkpointId: null,
                   createdAt: now,
                   startedAt: null,
@@ -1104,12 +1107,8 @@ effectIt.effect(
               Effect.sync(() => {
                 if (input.expectedStatus === "starting") currentStatus = "running";
                 for (const event of input.events) {
-                  if (
-                    event.type === "turn-item.updated" &&
-                    "title" in event.payload &&
-                    event.payload.title
-                  ) {
-                    recordedSignals.push(event.payload.title);
+                  if (event.type === "turn-item.updated" && event.payload.type === "error") {
+                    failures.set(event.threadId, event.payload);
                   }
                 }
                 return { committed: true, storedEvents: [], storedEffects: [] } as never;
@@ -1199,6 +1198,8 @@ effectIt.effect(
             ),
           );
 
+          const remoteSupported = vi.fn(() => Effect.succeed(true));
+          const open = vi.fn(() => Effect.succeed(failingSession));
           const startLayer = ProviderTurnStart.layer.pipe(
             Layer.provide(
               Layer.mergeAll(
@@ -1246,8 +1247,8 @@ effectIt.effect(
                 }),
                 Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
                   remoteRoutes: routes,
-                  remoteSupported: () => Effect.succeed(true),
-                  open: () => Effect.succeed(failingSession),
+                  remoteSupported,
+                  open,
                   isLive: () => Effect.succeed(false),
                 }),
                 runExecutionLayer,
@@ -1271,7 +1272,48 @@ effectIt.effect(
 
           yield* Effect.gen(function* () {
             const turnStart = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
-            // 1. startTurn failure releases route and frees writer lock immediately.
+            const expectRefusal = Effect.fn("test.expectRemoteRefusal")(function* (
+              tid: ThreadId,
+              code: string | null,
+              reason: RegExp,
+            ) {
+              currentStatus = "starting";
+              yield* turnStart.start({ threadId: tid, runId });
+              expect(failures.get(tid)).toMatchObject({
+                id: IdAllocator.derive.runSignalTurnItem({ runId, signal: "remote-unavailable" }),
+                status: "failed",
+                title: "Remote workspace unavailable",
+                failure: { class: "provider_error", code, message: expect.stringMatching(reason) },
+              });
+              expect(routes.get(tid)).toBeNull();
+            });
+
+            vi.stubEnv("ZXCZ_DISABLE_BUILTIN_MCP", "1");
+            try {
+              yield* expectRefusal(
+                ThreadId.make("thread-remote-mcp"),
+                "remote_mcp_disabled",
+                /built-in MCP/i,
+              );
+            } finally {
+              vi.unstubAllEnvs();
+            }
+            yield* expectRefusal(
+              schemaThreadId,
+              "remote_structured_output_unavailable",
+              /structured output/i,
+            );
+            remoteSupported.mockReturnValueOnce(Effect.succeed(false));
+            yield* expectRefusal(
+              ThreadId.make("thread-remote-provider"),
+              "remote_provider_unavailable",
+              /provider instance/i,
+            );
+            yield* expectRefusal(orphanThreadId, null, /binding/i);
+            expect(fetchSpy).not.toHaveBeenCalled();
+            expect(open).not.toHaveBeenCalled();
+
+            currentStatus = "starting";
             yield* turnStart.start({ threadId, runId });
             expect(startTurnSpy).toHaveBeenCalledTimes(1);
             expect(routes.get(threadId)).toBeNull();
@@ -1280,12 +1322,6 @@ effectIt.effect(
               close: () => {},
             });
             rel();
-
-            // 2. Remote child with missing parent thread settles cleanly without throwing.
-            currentStatus = "starting";
-            yield* turnStart.start({ threadId: orphanThreadId, runId });
-            expect(recordedSignals).toContain("Remote workspace unavailable");
-            expect(routes.get(orphanThreadId)).toBeNull();
           }).pipe(Effect.provide(startLayer));
         }).pipe(
           Effect.ensuring(fs.chmod(placeholder, 0o755).pipe(Effect.ignore)),

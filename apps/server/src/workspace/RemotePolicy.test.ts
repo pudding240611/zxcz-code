@@ -60,7 +60,13 @@ it("round trips edited source and uint64 revisions, rejecting invented and forei
   const source =
     "USER=runner-person ip=192.168.40.7 uid=501(runner-person) gid=20(staff)\n/Users/alice/personal/file.txt HOSTNAME=box-1 db.local Asia/Shanghai :5173";
   const masked = policy.redact(source) as string;
-  expect(masked).not.toMatch(/runner-person|192\.168|alice|box-1|db\.local|Shanghai/);
+  expect(masked).not.toMatch(/runner-person|192\.168|alice|box-1|db\.local/);
+  expect(masked).toContain("Asia/Shanghai");
+  expect(policy.redactMetadata("tz=Asia/Shanghai host=127.0.0.1")).not.toContain("Shanghai");
+  expect(policy.redact("HOST=0.0.0.0 loopback=127.0.0.1 doc=192.0.2.10 lan=192.168.1.5")).toContain(
+    "HOST=0.0.0.0 loopback=127.0.0.1 doc=192.0.2.10",
+  );
+  expect(policy.redact("lan=192.168.1.5")).not.toContain("192.168.1.5");
   const args = {
     changes: [
       {
@@ -539,6 +545,84 @@ it("probes search_project_texts under webcodex v0.5.1 cli surface", async () => 
       "run_shell",
     ]);
     expect(calls).toContain("tools/call");
+  } finally {
+    proxy.close();
+  }
+});
+
+it("returns redacted isError results for run_shell while keeping probe fail-closed", async () => {
+  const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: { name?: string };
+    };
+    if (body.method === "initialize") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
+        }),
+        { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "s2" } },
+      );
+    }
+    if (body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (body.method === "tools/list") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: "search_project_texts",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "run_shell",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (body.params?.name === "run_shell") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            content: [
+              { type: "text", text: "exit_code: 1\nTS2322 at /Users/alice/app.ts 192.168.1.9" },
+            ],
+            isError: true,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { content: [{ type: "text", text: "==> query 0\n" }], isError: false },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  });
+  try {
+    const failed = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "pnpm typecheck" } },
+    })) as { isError: boolean; content: Array<{ text: string }> };
+    expect(failed.isError).toBe(true);
+    expect(failed.content[0]?.text).toContain("TS2322");
+    expect(failed.content[0]?.text).not.toMatch(/alice|192\.168\.1\.9/);
   } finally {
     proxy.close();
   }
