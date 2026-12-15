@@ -17899,12 +17899,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect("stores a Bash result's stdout and stderr as command output", () =>
+  it.effect.each([
+    { toolName: "Bash", command: "git status", stdout: "On branch main", stderr: "warning: dirty" },
+    {
+      toolName: "PowerShell",
+      command: "Get-ChildItem",
+      stdout: "notes.txt",
+      stderr: "fixture notice",
+    },
+  ])("keeps $toolName command output", (fixture) =>
     Effect.gen(function* () {
+      const { toolName, command, stdout, stderr } = fixture;
       const harness = yield* makeWakeHarness;
       const now = yield* DateTime.now;
-      const attemptId = RunAttemptId.make("attempt-claude-bash-output");
-      const bashToolUseId = "toolu_01BashOutput";
+      const attemptId = RunAttemptId.make("attempt-claude-shell-output");
+      const shellToolUseId = "toolu_01ShellOutput";
 
       yield* harness.runtime.startTurn(
         makeClaudeTestTurnInput({
@@ -17922,15 +17931,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           type: "assistant",
           message: {
             model: "claude-sonnet-4-6",
-            id: "msg_bash_output",
+            id: "msg_shell_output",
             type: "message",
             role: "assistant",
             content: [
               {
                 type: "tool_use",
-                id: bashToolUseId,
-                name: "Bash",
-                input: { command: "git status" },
+                id: shellToolUseId,
+                name: toolName,
+                input: { command },
               },
             ],
           },
@@ -17945,16 +17954,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           type: "user",
           message: {
             role: "user",
-            content: [
-              { type: "tool_result", tool_use_id: bashToolUseId, content: "On branch main" },
-            ],
+            content: [{ type: "tool_result", tool_use_id: shellToolUseId, content: stdout }],
           },
           parent_tool_use_id: null,
           uuid: "00000000-0000-4000-8000-000000000791",
           session_id: WAKE_NATIVE_SESSION,
           tool_use_result: {
-            stdout: "On branch main",
-            stderr: "warning: dirty",
+            stdout,
+            stderr,
             interrupted: false,
             isImage: false,
           },
@@ -17966,16 +17973,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       yield* harness.awaitTerminal(1);
 
-      const bash = harness.events.findLast(
+      const shell = harness.events.findLast(
         (event) =>
           event.type === "turn_item.updated" &&
-          event.turnItem.nativeItemRef?.nativeId === bashToolUseId,
+          event.turnItem.nativeItemRef?.nativeId === shellToolUseId,
       );
-      assert.equal(
-        bash?.type === "turn_item.updated" && bash.turnItem.type === "command_execution"
-          ? bash.turnItem.output
+      assert.deepEqual(
+        shell?.type === "turn_item.updated" && shell.turnItem.type === "command_execution"
+          ? [shell.turnItem.input, shell.turnItem.output]
           : undefined,
-        "On branch main\nwarning: dirty",
+        [command, `${stdout}\n${stderr}`],
       );
     }).pipe(
       Effect.provide(
