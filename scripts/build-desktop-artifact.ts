@@ -3112,11 +3112,18 @@ export const packWindowsServerAsar = Effect.fn("packWindowsServerAsar")(function
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const sourceDir = path.resolve(input.sourceDir);
+  // ASAR matches absolute filenames without dot:true. Keep the staging path literal, outside
+  // the brace alternatives, so hidden ancestors and commas in the staging path still match.
+  const unpackPrefix = sourceDir
+    .split(path.sep)
+    .join("/")
+    .replace(/[\\*?[\]{}()!+@]/g, "\\$&");
   // Unpack/sign only Windows PE addons; packages also carry foreign prebuilds that Authenticode cannot sign.
   const unpackGlobs: string[] = [...WINDOWS_SERVER_ASAR_UNPACK_GLOBS];
-  for (const entry of yield* fs.readDirectory(input.sourceDir, { recursive: true })) {
+  for (const entry of yield* fs.readDirectory(sourceDir, { recursive: true })) {
     if (!entry.endsWith(".node")) continue;
-    const addonPath = path.join(input.sourceDir, entry);
+    const addonPath = path.join(sourceDir, entry);
     if ((yield* fs.stat(addonPath)).type !== "File") continue;
     const bytes = yield* fs.readFile(addonPath);
     if (bytes[0] !== 0x4d || bytes[1] !== 0x5a) continue;
@@ -3128,16 +3135,16 @@ export const packWindowsServerAsar = Effect.fn("packWindowsServerAsar")(function
         cause: new Error(`native addon path contains glob syntax: ${posixPath}`),
       });
     }
-    unpackGlobs.push(`**/${posixPath}`);
+    unpackGlobs.push(posixPath);
   }
   yield* Effect.tryPromise({
     try: () =>
-      createPackageWithOptions(input.sourceDir, input.asarPath, {
+      createPackageWithOptions(sourceDir, input.asarPath, {
         dot: true,
-        unpack: `{${unpackGlobs.join(",")}}`,
+        unpack: `${unpackPrefix}/{${unpackGlobs.join(",")}}`,
         // glob 13 (@electron/asar 4) resolves ignores against cwd; anchor them at the source.
         globOptions: {
-          cwd: input.sourceDir,
+          cwd: sourceDir,
           ignore: resolveWindowsServerAsarIgnoreGlobs(input.arch),
         },
       }),
