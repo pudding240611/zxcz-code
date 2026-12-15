@@ -6385,6 +6385,34 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("keeps the review working when an untracked file vanishes after it is listed", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const fileSystem = yield* FileSystem.FileSystem;
+        yield* writeTextFile(cwd, "README.md", "# tracked change\n");
+        yield* writeTextFile(cwd, "build-output.txt", "short-lived\n");
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            lstat: (path) =>
+              NodePath.basename(path) === "build-output.txt"
+                ? fileSystem
+                    .remove(path, { force: true })
+                    .pipe(Effect.andThen(fileSystem.lstat(path)))
+                : fileSystem.lstat(path),
+          }),
+          Effect.provide(layerServerConfig),
+        );
+
+        const preview = yield* driver.getReviewDiffPreview({ cwd, ignoreWhitespace: false });
+        const source = preview.sources.find((candidate) => candidate.kind === "working-tree");
+        assert.include(source?.diff ?? "", "+# tracked change");
+        assert.notInclude(source?.diff ?? "", "build-output.txt");
+        assert.isFalse(source?.truncated);
+      }),
+    );
+
     it.effect("keeps an oversized untracked file out of the review diff", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
