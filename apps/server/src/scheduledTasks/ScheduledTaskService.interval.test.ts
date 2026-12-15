@@ -50,6 +50,49 @@ const input = {
 };
 
 it.effect.each([
+  { description: "plain project with selected repositories", scratch: false, selected: true },
+  { description: "plain project without selected repositories", scratch: false, selected: false },
+  { description: "Scratch even with a selection", scratch: true, selected: true },
+] as const)("resolves scheduled worktree selection for $description", ({ scratch, selected }) =>
+  Effect.gen(function* () {
+    const repositories = [{ path: "/fixture/project/repo" }];
+    const workspaceStrategy = {
+      type: "worktree" as const,
+      baseRef: "main",
+      ...(selected ? { repositories } : {}),
+    };
+    const plainProject = Layer.merge(
+      dependencies,
+      Layer.merge(
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+          isNonGitProject: () => Effect.succeed(true),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: "/projects",
+          isScratchProject: () => Effect.succeed(scratch),
+        }),
+      ),
+    );
+    const layer = ScheduledTaskService.layer.pipe(Layer.provide(plainProject));
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const decoded = yield* decodeInput({
+        ...input,
+        schedule: { type: "interval", everyMs: 60_000 },
+        workspaceStrategy,
+      });
+      const created = yield* service.upsert(decoded);
+      const expected = !scratch && selected ? workspaceStrategy : { type: "root" };
+      expect(created.task.workspaceStrategy).toEqual(expected);
+      expect((yield* service.list()).tasks[0]?.workspaceStrategy).toEqual(expected);
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provideService(ServerActivation, Effect.never),
+    Effect.provide(SqlitePersistence.layerMemory),
+  ),
+);
+
+it.effect.each([
   {
     zone: "America/New_York",
     from: "2026-03-08T06:30:00.000Z",

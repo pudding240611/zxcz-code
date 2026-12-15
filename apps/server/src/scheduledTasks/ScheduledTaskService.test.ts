@@ -97,6 +97,13 @@ it.effect("loads only due tasks and skips corrupt due rows without decoding sett
         enabled: 1,
         status: "failed",
       },
+      {
+        id: "future-expanded-year",
+        next: "+010000-01-01T00:00:00.000Z",
+        enabled: 1,
+        status: "never",
+        scheduleJson: '{"type":"interval","everyMs":251613345600000}',
+      },
       { id: "due-bad-date", next: "", enabled: 1, status: "never" },
       {
         id: "due-corrupt",
@@ -270,6 +277,70 @@ it.effect(
       assert.equal(byId.get("due-bad-date")?.last_run_status, "never");
       assert.equal(byId.get("due-bad-date")?.run_count, 0);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("keeps a saved later fixed-time slot when recovering an interrupted run", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const at = (day: number, hour: number, minute = 0) =>
+      DateTime.makeZonedUnsafe(
+        { year: 2026, month: 9, day, hour, minute, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+    const utc = (value: DateTime.DateTime) => DateTime.formatIso(DateTime.toUtc(value));
+    const restart = at(9, 8, 59);
+    const today = utc(at(9, 9));
+    const tomorrow = utc(at(10, 9));
+    const earlierZone = utc(at(9, 10));
+    for (const [id, next] of [
+      ["changed-time", tomorrow],
+      ["same-day", earlierZone],
+    ] as const) {
+      yield* insertRow(
+        sql,
+        {
+          id,
+          next,
+          enabled: 1,
+          status: "running",
+          scheduleJson: '{"type":"fixed_time","timeOfDay":"09:00"}',
+        },
+        utc(at(9, 8, 57)),
+      );
+    }
+    yield* sql`UPDATE scheduled_tasks SET last_run_at = ${utc(at(9, 8, 57))}`;
+    yield* TestClock.setTime(DateTime.toEpochMillis(restart));
+    yield* Effect.scoped(
+      Layer.build(
+        ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ManagedPolicy.layerTest(),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+                isScratchProject: () => Effect.succeed(false),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+    );
+    const rows = yield* sql<{
+      task_id: string;
+      next_run_at: string;
+      last_run_status: string;
+      run_count: number;
+    }>`SELECT task_id, next_run_at, last_run_status, run_count FROM scheduled_tasks ORDER BY task_id`;
+    assert.deepEqual(rows, [
+      { task_id: "changed-time", next_run_at: tomorrow, last_run_status: "failed", run_count: 1 },
+      { task_id: "same-day", next_run_at: today, last_run_status: "failed", run_count: 1 },
+    ]);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect(

@@ -370,6 +370,22 @@ function nextRunAfterRun(
   );
 }
 
+function nextRunAfterRestart(task: ScheduledTask, now: DateTime.Zoned): string | null {
+  const next = nextRunAfterRun(task, now);
+  if (task.schedule.type !== "fixed_time" || next === null || task.nextRunAt === null) return next;
+  const computed = DateTime.make(next);
+  const saved = DateTime.make(task.nextRunAt);
+  if (Option.isNone(computed) || Option.isNone(saved)) return next;
+  // A same-day time from a previous host zone is still today's slot. Do not replace a
+  // persisted later occurrence with an earlier one just because a running row was recovered.
+  const later = nextRunAt(task, DateTime.setZone(computed.value, now.zone));
+  const laterOccurrence = later === null ? Option.none() : DateTime.make(later);
+  return Option.isSome(laterOccurrence) &&
+    DateTime.isGreaterThanOrEqualTo(saved.value, laterOccurrence.value)
+    ? task.nextRunAt
+    : next;
+}
+
 /** An enabled one-time task with a past time would never run, so saving it is an error. */
 function requireFutureOnce(
   task: Pick<ScheduledTask, "enabled" | "schedule">,
@@ -470,13 +486,15 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
     const decoded = yield* Effect.result(decodeRow(row));
     if (Result.isSuccess(decoded)) {
       const task = decoded.success;
-      // next_run_at is freeform; skip unparseable values before they defect the poll.
-      if (task.nextRunAt === null || Option.isSome(DateTime.make(task.nextRunAt))) {
-        tasks.push(task);
-      } else {
+      if (task.nextRunAt === null) continue;
+      const dueAt = DateTime.make(task.nextRunAt);
+      if (Option.isNone(dueAt)) {
         yield* Effect.logWarning("Skipping schedule task row with invalid next_run_at", {
           taskId: row.task_id,
         });
+      } else if (DateTime.isLessThanOrEqualTo(dueAt.value, now)) {
+        // Expanded years such as +010000 sort before ordinary ISO dates in SQLite.
+        tasks.push(task);
       }
     } else {
       yield* Effect.logWarning("Skipping undecodable schedule task row", {
@@ -1359,7 +1377,7 @@ export const layer = Layer.effect(
           NodeSqliteClient.readOnly,
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
-        // Compare as text like listDueTasks: expanded years (`+011533-…`) sort first but parse far ahead.
+        // This index check is coarse; listDueTasks also checks the decoded instants.
         const nextRunAt = next?.next_run_at ?? null;
         if (nextRunAt === null || nextRunAt > iso(now)) {
           const nextDueAt =
@@ -1421,7 +1439,7 @@ export const layer = Layer.effect(
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',
                     last_run_error = 'Run was interrupted by a server restart.',
-                    next_run_at = ${nextRunAfterRun(decoded.success, now)},
+                    next_run_at = ${nextRunAfterRestart(decoded.success, now)},
                     updated_at = ${iso(now)},
                     run_count = run_count + CASE WHEN EXISTS (
                       SELECT 1 FROM scheduled_task_webhook_pending
@@ -1627,11 +1645,13 @@ export const layer = Layer.effect(
               return { token, secret, secretChanged };
             })
           : { token: null, secret: null, secretChanged: true };
-      // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
+      // A plain folder cannot hold its own worktree; explicit tracked repositories
+      // can still get worktrees through the normal launch planner. Scratch remains root.
       const workspaceStrategy: ScheduledTask["workspaceStrategy"] =
         input.workspaceStrategy.type === "worktree" &&
         ((yield* managedFolders.isScratchProject(input.projectId)) ||
-          (yield* threadLaunch.isNonGitProject(input.projectId)))
+          ((input.workspaceStrategy.repositories?.length ?? 0) === 0 &&
+            (yield* threadLaunch.isNonGitProject(input.projectId))))
           ? { type: "root" }
           : input.workspaceStrategy;
       const scheduleUnchanged =
