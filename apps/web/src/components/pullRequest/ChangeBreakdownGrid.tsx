@@ -15,9 +15,11 @@ type DiffTotals = { additions: number; deletions: number };
 export function ChangeBreakdownGrid({
   breakdown,
   total,
+  formatCount = formatDiffCount,
 }: {
   breakdown: NonNullable<PullRequestChangeBreakdown>;
   total?: DiffTotals;
+  formatCount?: (count: number) => string;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -31,6 +33,7 @@ export function ChangeBreakdownGrid({
             label={m(KIND_LABELS[kind])}
             additions={additions}
             deletions={deletions}
+            formatCount={formatCount}
           />
         );
       })}
@@ -41,6 +44,7 @@ export function ChangeBreakdownGrid({
             label={gt("Total", { $context: "sum of changed lines" })}
             additions={total.additions}
             deletions={total.deletions}
+            formatCount={formatCount}
           />
         </>
       ) : null}
@@ -48,14 +52,17 @@ export function ChangeBreakdownGrid({
   );
 }
 
-function BreakdownRow({ label, additions, deletions }: DiffTotals & { label: string }) {
+function BreakdownRow({
+  label,
+  additions,
+  deletions,
+  formatCount,
+}: DiffTotals & { label: string; formatCount: (count: number) => string }) {
   return (
     <>
       <span className="font-sans">{label}</span>
-      <span className="text-right text-diff-addition-foreground">
-        +{formatDiffCount(additions)}
-      </span>
-      <span className="text-right text-diff-deletion">-{formatDiffCount(deletions)}</span>
+      <span className="text-right text-diff-addition-foreground">+{formatCount(additions)}</span>
+      <span className="text-right text-diff-deletion">-{formatCount(deletions)}</span>
     </>
   );
 }
