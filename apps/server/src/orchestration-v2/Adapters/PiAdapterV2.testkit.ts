@@ -113,10 +113,10 @@ function replayValueMatches(expected: unknown, actual: unknown): boolean {
   return Object.is(expected, actual);
 }
 
-const ADAPTER_REQUEST_ID = /^t3-(?:prompt-)?\d+$/u;
+const ADAPTER_REQUEST_ID = /^(?:req-|t3-(?:prompt-)?)\d+$/u;
 
 function adapterRequestId(frame: unknown): string | undefined {
-  const id = isRecord(frame) ? frame.id : undefined;
+  const id = isRecord(frame) && frame.type !== "extension_ui_response" ? frame.id : undefined;
   return typeof id === "string" && ADAPTER_REQUEST_ID.test(id) ? id : undefined;
 }
 
@@ -182,7 +182,7 @@ interface PiReplayProcess {
 }
 
 /** Adapter fibers can reorder stdin writes; hold matches within the turn until reached, and fail unmatched writes. */
-class PiReplayController {
+export class PiReplayController {
   private cursor = 0;
   private failure: unknown = null;
   private readonly consumed = new Set<number>();
@@ -313,7 +313,7 @@ class PiReplayController {
       emitted = true;
       if (!process.open) continue;
       const frame = entry.frame;
-      const recordedId = isRecord(frame) ? frame.id : undefined;
+      const recordedId = isRecord(frame) && frame.type === "response" ? frame.id : undefined;
       const reboundId = typeof recordedId === "string" ? process.ids.get(recordedId) : undefined;
       const rebound =
         isRecord(frame) && reboundId !== undefined ? { ...frame, id: reboundId } : frame;
