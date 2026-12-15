@@ -550,7 +550,7 @@ it("probes search_project_texts under webcodex v0.5.1 cli surface", async () => 
   }
 });
 
-it("returns redacted isError tool results for run_shell while keeping startup probe fail-closed", async () => {
+it("returns redacted isError results for run_shell while keeping probe fail-closed", async () => {
   const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as {
       id?: number;
