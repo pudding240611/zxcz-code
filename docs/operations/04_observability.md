@@ -6,14 +6,14 @@ Server observability has three outputs: pretty stdout logs (not persisted locall
 
 Default trace paths (`server.trace.ndjson`):
 
-- Production / explicit `--home-dir` / `T3CODE_HOME`: `<home>/userdata/logs/server.trace.ndjson`
-- Linked worktree dev run: `<worktree>/.t3/userdata/logs/server.trace.ndjson`
+- Production / CLI `--base-dir` / `ZXCZ_HOME` (legacy `T3CODE_HOME`): `<home>/userdata/logs/server.trace.ndjson`
+- Linked worktree dev run (without an explicit `--home-dir` override): `<worktree>/.t3/userdata/logs/server.trace.ndjson`
 - Non-worktree dev run: `~/.t3/dev/logs/server.trace.ndjson`
 
 Summarize counts, rates, and latency percentiles offline (even while a server is stalled or stopped):
 
 ```sh
-t3 trace summary --since 30m --limit 40
+zxcz trace summary --since 30m --limit 40
 # Set T3CODE_TRACE_FILE=/path/to/server.trace.ndjson for dev or copied traces
 ```
 
@@ -49,11 +49,18 @@ vp run dev
 
 ## Heap snapshots
 
-On macOS and Linux (not Windows), send `SIGUSR2` to the server PID from `server-runtime.json` (in the server's state dir beside `logs/`) to write `<logsDir>/server-<pid>-<timestamp>.heapsnapshot` for Chrome DevTools Memory tab:
+On macOS and Linux (not Windows), find the server PID in `server-runtime.json` beside `logs/`. After verifying the PID, send `SIGUSR2` to write `<logsDir>/server-<pid>-<timestamp>.heapsnapshot` for Chrome DevTools Memory. The shell example uses the standard installed layout. With CLI `--base-dir`, the dev runner's `--home-dir`, or an unusual home override, set `state_dir` to the server's actual state directory.
 
 ```sh
-pid="$(jq .pid "${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json")"
-ps -p "$pid" -o command=   # verify it is the T3 server—never signal desktop or launcher
+# Standard installed layout; set state_dir to the actual state directory for custom or dev runs.
+state_dir="${ZXCZ_HOME:-${T3CODE_HOME:-$HOME/.t3}}/userdata"
+pid="$(jq .pid "$state_dir/server-runtime.json")"
+ps -p "$pid" -o command=
+```
+
+Only send the signal after confirming that PID belongs to the zxcz Code server, not desktop or the launcher:
+
+```sh
 kill -USR2 "$pid"
 ```
 
