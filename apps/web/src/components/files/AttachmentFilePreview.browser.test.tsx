@@ -1259,6 +1259,22 @@ describe("standalone Mermaid previews", () => {
   });
 });
 
+it.each([
+  ["تقرير المبيعات للربع الأول من السنة المالية الحالية مع ملاحظات الفريق.txt", "rtl"],
+  ["quarterly sales report with team notes for the current financial year.txt", "ltr"],
+])("uses the file name direction for a narrow attachment header (%s)", async (name, direction) => {
+  const file = new Blob(["hello\n"], { type: "text/plain" });
+  await using screen = await render(
+    <div style={{ display: "flex", width: 320 }}>
+      <AttachmentFilePreview name={name} mimeType="text/plain" sizeBytes={file.size} file={file} />
+    </div>,
+  );
+  const title = screen.container.querySelector<HTMLElement>('[aria-current="page"]')!;
+  expect(title.textContent).toBe(name);
+  expect(title.scrollWidth).toBeGreaterThan(title.clientWidth);
+  expect(getComputedStyle(title).direction).toBe(direction);
+});
+
 it("reloads a workspace Word file after a preview remount", async () => {
   const { default: JSZip } = await import("jszip");
   let heading = "Original outlook";
