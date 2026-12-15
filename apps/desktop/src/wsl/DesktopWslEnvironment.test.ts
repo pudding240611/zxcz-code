@@ -218,6 +218,21 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
     expect(parseT3Home(probe.stdout)).toBe(t3Home);
   });
 
+  it.each([
+    ["blank override falls back", " \t ", "/legacy home ", "/legacy home "],
+    ["nonblank override stays verbatim", "/canonical home ", "/legacy home", "/canonical home "],
+    ["both overrides blank", " ", "\t", null],
+  ] as const)("reports the WSL home when %s", (_, canonical, legacy, expected) => {
+    const probe = runShell(
+      [
+        `bash() { ( export ZXCZ_HOME=${sh(canonical)} T3CODE_HOME=${sh(legacy)}; eval "$2" ); }`,
+        buildWslRuntimeProbeScript(),
+      ].join("\n"),
+    );
+    expect(probe.status, probe.stderr).toBe(0);
+    expect(parseT3Home(probe.stdout)).toBe(expected);
+  });
+
   it("keeps the inherited PATH when bash is unavailable", () => {
     const fixture = createFixture();
     expect(fixture.install().status).toBe(0);

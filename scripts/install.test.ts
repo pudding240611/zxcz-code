@@ -346,6 +346,49 @@ async function installOver(input: {
   return { code: result.status, output: `${result.stdout}${result.stderr}`, target };
 }
 
+describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()))(
+  "installer path overrides",
+  () => {
+    it.each([
+      ["falls back from blank canonical paths", false],
+      ["preserves nonblank canonical paths", true],
+    ] as const)("%s", async (_, preferCanonical) => {
+      const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-overrides-"));
+      try {
+        const windows = HostProcess.Platform.defaultValue() === "win32";
+        const blank = " \t ";
+        const suffix = !windows && preferCanonical ? " " : "";
+        const home = NodePath.join(root, "selected-home" + suffix);
+        const binDir = NodePath.join(root, "selected-bin" + suffix);
+        // On Linux the old installer treated the blank value as a relative path. Block it
+        // locally so the regression fails without attempting a download.
+        if (!windows) await NodeFSP.writeFile(NodePath.join(root, blank), "");
+        const result = await installOver({
+          script: windows ? "install.ps1" : "install.sh",
+          home,
+          binDir,
+          cwd: root,
+          env: {
+            HOME: root,
+            ZXCZ_HOME: preferCanonical ? home : blank,
+            ZXCZ_INSTALL_BIN_DIR: preferCanonical ? binDir : blank,
+            T3CODE_HOME: preferCanonical ? NodePath.join(root, "unused-home") : home,
+            T3CODE_INSTALL_BIN_DIR: preferCanonical ? NodePath.join(root, "unused-bin") : binDir,
+          },
+        });
+        expect(result.code, result.output).toBe(0);
+        const launcher = await NodeFSP.readFile(
+          NodePath.join(binDir, windows ? "zxcz.cmd" : "zxcz"),
+          "utf8",
+        );
+        expect(launcher).toContain(NodePath.join(result.target, windows ? "zxcz.exe" : "zxcz"));
+      } finally {
+        await NodeFSP.rm(root, { recursive: true, force: true });
+      }
+    });
+  },
+);
+
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("install.sh t3 command", () => {
   it("replaces only this home's own launchers and prints a PATH command", async () => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-link-"));

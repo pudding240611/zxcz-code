@@ -453,7 +453,10 @@ const formatNodePtyProbeFailureReason = (exitCode: number): string | null =>
 // Capture login-shell PATH because the server launches provider CLIs by name.
 const RESOLVED_PATH_LINE = `printf 'resolvedPath:%s\\n' "$PATH"`;
 // wsl.exe --exec skips the profile, so the server only sees a profile-exported ZXCZ_HOME / T3CODE_HOME if passed on.
-const T3_HOME_LINE = `printf 't3Home:%s\\n' "\${ZXCZ_HOME:-\${T3CODE_HOME:-}}"`;
+const T3_HOME_LINE = `zxcz_probe_home="\${ZXCZ_HOME:-}"
+case "$zxcz_probe_home" in *[![:space:]]*) ;; *) zxcz_probe_home="\${T3CODE_HOME:-}" ;; esac
+case "$zxcz_probe_home" in *[![:space:]]*) ;; *) zxcz_probe_home="" ;; esac
+printf 't3Home:%s\\n' "$zxcz_probe_home"`;
 
 const NODE_PTY_PROBE_SCRIPT = (
   linuxServerDir: string,
