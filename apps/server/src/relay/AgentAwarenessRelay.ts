@@ -313,11 +313,11 @@ function describeThreadShellForAwareness(
 interface SubagentRequest {
   readonly topLevelThreadId: ThreadId;
   readonly requestId: RuntimeRequestId;
+  alertAt?: string;
 }
 
-interface SubagentAlert {
-  readonly requestId: RuntimeRequestId;
-  readonly updatedAt: string;
+interface TrackedSubagentWait extends SubagentRequestAwareness {
+  readonly trackedRequest: SubagentRequest;
 }
 
 const waitingApprovalId = (thread: AgentAwarenessThread | null) =>
@@ -329,12 +329,12 @@ function resolveAgentAwarenessRelayPublishSnapshot(input: {
   readonly environmentId: EnvironmentId;
   readonly thread: Option.Option<AgentAwarenessThread>;
   readonly project: Option.Option<Project>;
-  readonly pendingSubagentRequest: SubagentRequestAwareness | null;
+  readonly pendingSubagentRequest: TrackedSubagentWait | null;
 }): {
   readonly projectId: string | null;
   readonly state: RelayAgentActivityState | null;
   /** The child request behind the state's wait, when the parent isn't waiting itself. */
-  readonly subagentWait: SubagentRequestAwareness | null;
+  readonly subagentWait: TrackedSubagentWait | null;
   readonly reason: "snapshot" | "thread-not-found" | "project-not-found";
 } {
   if (Option.isNone(input.thread)) {
@@ -437,9 +437,8 @@ export const make = Effect.gen(function* () {
   const startedAt = (yield* DateTime.now).epochMilliseconds;
   const catchUpRequests = yield* Queue.dropping<void>(1);
   const publishedStateByThreadRef = yield* Ref.make(new Map<ThreadId, string>());
-  // Android keys alerts by phase and time, so a child's unchanged request keeps
-  // its first alert time through parent renames, relinks and the parent's own requests.
-  const childAlertByThread = new Map<ThreadId, SubagentAlert>();
+  // Android keys alerts by phase and time. Keep each child's alert stamp while its
+  // request is pending, even when a sibling's request temporarily wins the parent row.
   const subagentRequests = new Map<ThreadId, SubagentRequest>();
 
   const readSecretString = (name: string) =>
@@ -706,21 +705,19 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    const childRequestId = snapshot.subagentWait?.requestId;
-    const childAlert = childAlertByThread.get(threadId);
+    const trackedRequest = snapshot.subagentWait?.trackedRequest;
+    const alertAt = trackedRequest?.alertAt;
     const state =
-      snapshot.state !== null &&
-      childRequestId !== undefined &&
-      childAlert?.requestId === childRequestId
-        ? { ...snapshot.state, updatedAt: childAlert.updatedAt }
+      snapshot.state !== null && alertAt !== undefined
+        ? { ...snapshot.state, updatedAt: alertAt }
         : snapshot.state;
     yield* publishState({
       projectId: snapshot.projectId,
       state,
       reason: snapshot.reason,
     }).pipe(withRelayClientTracing);
-    if (state !== null && childRequestId !== undefined) {
-      childAlertByThread.set(threadId, { requestId: childRequestId, updatedAt: state.updatedAt });
+    if (state !== null && trackedRequest !== undefined) {
+      trackedRequest.alertAt = state.updatedAt;
     }
     publishConfirmDeadlines.delete(threadId);
     heldCompletions.delete(threadId);
@@ -768,14 +765,16 @@ export const make = Effect.gen(function* () {
     const topLevelThreadId =
       previous?.topLevelThreadId ?? (yield* findTopLevelThreadId(threadShell));
     if (topLevelThreadId === null) return;
-    subagentRequests.set(threadId, { topLevelThreadId, requestId });
+    if (previous?.requestId !== requestId) {
+      subagentRequests.set(threadId, { topLevelThreadId, requestId });
+    }
     yield* enqueueTopLevelPublish(topLevelThreadId);
   });
 
   // The map can miss a child's update while publishing is off or the relay is
   // unlinked, so each waiting child is re-read before its parent is published.
   const currentSubagentRequestFor = Effect.fnUntraced(function* (topLevelThreadId: ThreadId) {
-    let pending: SubagentRequestAwareness | null = null;
+    let pending: TrackedSubagentWait | null = null;
     for (const [childId, entry] of subagentRequests) {
       if (entry.topLevelThreadId !== topLevelThreadId) continue;
       const child = yield* readAwarenessThread(childId);
@@ -784,10 +783,13 @@ export const make = Effect.gen(function* () {
         subagentRequests.delete(childId);
         continue;
       }
-      if (requestId !== entry.requestId) subagentRequests.set(childId, { ...entry, requestId });
+      const trackedRequest =
+        requestId === entry.requestId ? entry : { topLevelThreadId, requestId };
+      if (trackedRequest !== entry) subagentRequests.set(childId, trackedRequest);
       // The newest wait is the one to announce.
       if (pending === null || DateTime.isGreaterThan(child.updatedAt, pending.updatedAt)) {
         pending = {
+          trackedRequest,
           requestId,
           updatedAt: child.updatedAt,
           waitsForInput: child.pendingRuntimeRequest?.kind === "user_input",
