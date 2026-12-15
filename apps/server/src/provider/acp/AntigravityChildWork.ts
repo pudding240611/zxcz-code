@@ -1735,14 +1735,15 @@ const decodeInboxPriorityMessage = Schema.decodeUnknownOption(
 async function readUnreadWakingInboxMessage(
   profileRoot: string,
   sessionId: string,
+  { requireNonemptyInbox = false } = {},
 ): Promise<boolean | undefined> {
   const directory = ["antigravity-acp", "brain", sessionId, ".system_generated", "messages"];
   const inbox = await antigravityManagedPath(profileRoot, directory, "directory");
-  if (inbox === undefined) return false;
+  if (inbox === undefined) return requireNonemptyInbox ? undefined : false;
   const entries = await NodeFSP.readdir(inbox.path).catch(() => undefined);
   if (entries === undefined) return undefined;
   const messageNames = entries.filter((name) => name.endsWith(".json") && name !== "read.json");
-  if (messageNames.length === 0) return false;
+  if (messageNames.length === 0) return requireNonemptyInbox ? undefined : false;
   if (messageNames.length > MAX_INBOX_DIRECTORY_FILES) return undefined;
   let readReceipts: Readonly<Record<string, boolean>> = {};
   if (entries.includes("read.json")) {
@@ -1827,6 +1828,7 @@ async function stoppedByNotice(
   childId: string,
   childInbox: ReadonlyArray<ChildMessage>,
   stoppedAt: number | undefined,
+  knownStep?: TranscriptStep,
 ): Promise<boolean> {
   if (stoppedAt === undefined) return false;
   const stoppedSecond = Math.floor(stoppedAt / 1000) * 1000;
@@ -1837,20 +1839,22 @@ async function stoppedByNotice(
       messageTime(message, Number.POSITIVE_INFINITY) >= stoppedSecond,
   );
   if (wokenSince) return false;
-  const lastStep = await readLastTranscriptLine(profileRoot, childId).catch(() => undefined);
+  const lastStep =
+    knownStep ?? (await readLastTranscriptLine(profileRoot, childId).catch(() => undefined));
   const stepAt = parseTranscriptTimestamp(lastStep?.created_at);
   if (lastStep === undefined || stepAt === undefined) return false;
   if (DateTime.toEpochMillis(stepAt) >= stoppedSecond) return false;
-  const unreadWake = await readUnreadWakingInboxMessage(profileRoot, childId).catch(
-    () => undefined,
-  );
+  const unreadWake = await readUnreadWakingInboxMessage(profileRoot, childId, {
+    requireNonemptyInbox: knownStep !== undefined,
+  }).catch(() => undefined);
   if (unreadWake !== false) return false;
   // A wake dequeued between the two reads leaves no unread message but appends a step.
   const stepAfterInbox = await readLastTranscriptLine(profileRoot, childId).catch(() => undefined);
   return (
     stepAfterInbox?.step_index === lastStep.step_index &&
     stepAfterInbox.type === lastStep.type &&
-    stepAfterInbox.status === lastStep.status
+    stepAfterInbox.status === lastStep.status &&
+    (knownStep === undefined || stepAfterInbox.created_at === lastStep.created_at)
   );
 }
 
@@ -2002,8 +2006,7 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         const subagent = await readDetachedSubagent(profileRoot, input.rootSessionId, childId);
         if (subagent?.state === "SUBAGENT_STATE_KILLED") continue;
         let childMessages: ReadonlyArray<ChildMessage> | undefined;
-        // Swarm workers report board notices into the coordinator inbox while still active;
-        // live roster state in members.json takes precedence over historical inbox entries.
+        // Ordinary board reports do not end a swarm worker, even when they reach the parent inbox.
         if (swarmMember === undefined) {
           const parentInbox = await getParent();
           if (parentInbox === null) continue;
@@ -2031,30 +2034,37 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
             }
           }
         }
-        let matchedDirectly = false;
+        const matches: string[] = [];
         const directTaskId = `swarm:${childId}`;
-        if (input.toolCallIds.includes(directTaskId)) {
-          atWork.add(directTaskId);
-          matchedDirectly = true;
-        }
-        for (const taskId of taskIdsByChildSessionId.get(childId) ?? []) {
-          atWork.add(taskId);
-          matchedDirectly = true;
-        }
-        if (swarmMember !== undefined && matchedDirectly) continue;
-        if (childMessages === undefined) {
-          try {
-            childMessages = await readInbox(profileRoot, childId);
-          } catch {
-            continue;
+        if (input.toolCallIds.includes(directTaskId)) matches.push(directTaskId);
+        for (const taskId of taskIdsByChildSessionId.get(childId) ?? []) matches.push(taskId);
+        if (swarmMember === undefined || matches.length === 0) {
+          childMessages ??= await readInbox(profileRoot, childId).catch(() => undefined);
+          for (const message of childMessages ?? []) {
+            const launch = detachedLaunchCall(message, input.rootSessionId);
+            if (launch !== undefined && input.toolCallIds.includes(launch.id)) {
+              matches.push(launch.id);
+            }
           }
         }
-        for (const message of childMessages) {
-          const launch = detachedLaunchCall(message, input.rootSessionId);
-          if (launch !== undefined && input.toolCallIds.includes(launch.id)) {
-            atWork.add(launch.id);
+        if (matches.length > 0 && swarmMember?.working) {
+          const stoppedAt = (await getParent())?.stoppedAt;
+          if (stoppedAt !== undefined) {
+            const step = await readLastTranscriptLine(profileRoot, childId).catch(() => undefined);
+            if (step?.type === "PLANNER_RESPONSE" && step.status === "CANCELED") {
+              // A stale roster is only overruled with evidence from the child's inbox.
+              childMessages ??= await readInbox(profileRoot, childId).catch(() => undefined);
+              if (
+                childMessages !== undefined &&
+                childMessages.length > 0 &&
+                (await stoppedByNotice(profileRoot, childId, childMessages, stoppedAt, step))
+              ) {
+                continue;
+              }
+            }
           }
         }
+        for (const taskId of matches) atWork.add(taskId);
       }
       return [...atWork];
     };

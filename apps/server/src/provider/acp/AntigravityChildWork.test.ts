@@ -134,6 +134,8 @@ const STOPPED_CASES: ReadonlyArray<StoppedCase> = [
 
 /** A detached child launched by ROOT as `call_child`, with the given transcript tail and inboxes. */
 const detachedChildProfile = (input: {
+  readonly swarm?: boolean;
+  readonly withoutInbox?: boolean;
   readonly lastStep: Readonly<Record<string, unknown>>;
   readonly childMessages?: ReadonlyArray<Readonly<Record<string, unknown>>>;
   readonly unread?: ReadonlyArray<string>;
@@ -157,6 +159,14 @@ const detachedChildProfile = (input: {
         state: "SUBAGENT_STATE_ALIVE",
       }),
     );
+    if (input.swarm) {
+      yield* write(
+        [ROOT, ".system_generated", "swarm", "members.json"],
+        JSON.stringify({
+          members: { monitor: { conversation_id: CHILD, phase: "RUNNING", wake_mode: "working" } },
+        }),
+      );
+    }
     const childMessages = [
       {
         id: "launch",
@@ -170,29 +180,35 @@ const detachedChildProfile = (input: {
             conversationId: ROOT,
             toolCall: {
               id: "call_child",
-              name: "invoke_subagent",
-              argumentsJson: JSON.stringify({ Role: "self", Prompt: launchStep.content }),
+              name: input.swarm ? "swarm" : "invoke_subagent",
+              argumentsJson: JSON.stringify(
+                input.swarm
+                  ? { action: "add", name: "monitor", brief: launchStep.content }
+                  : { Role: "self", Prompt: launchStep.content },
+              ),
             },
           },
         },
       },
       ...(input.childMessages ?? []),
     ];
-    for (const message of childMessages) {
+    if (!input.withoutInbox) {
+      for (const message of childMessages) {
+        yield* write(
+          [CHILD, ".system_generated", "messages", `${String(message.id)}.json`],
+          JSON.stringify(message),
+        );
+      }
+      const unread = new Set(input.unread ?? []);
       yield* write(
-        [CHILD, ".system_generated", "messages", `${String(message.id)}.json`],
-        JSON.stringify(message),
+        [CHILD, ".system_generated", "messages", "read.json"],
+        JSON.stringify(
+          Object.fromEntries(
+            childMessages.map((message) => [String(message.id), !unread.has(String(message.id))]),
+          ),
+        ),
       );
     }
-    const unread = new Set(input.unread ?? []);
-    yield* write(
-      [CHILD, ".system_generated", "messages", "read.json"],
-      JSON.stringify(
-        Object.fromEntries(
-          childMessages.map((message) => [String(message.id), !unread.has(String(message.id))]),
-        ),
-      ),
-    );
     yield* write(
       [CHILD, ".system_generated", "logs", "transcript.jsonl"],
       [launchStep, input.lastStep].map((step) => `${JSON.stringify(step)}\n`).join(""),
@@ -1377,6 +1393,106 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           expect(yield* childAtWork(profile), stopped.name).toEqual(STOPPED);
         }
       }),
+  );
+
+  it.effect.each([
+    {
+      name: "launch id",
+      lookup: "launch",
+      notice: true,
+      canceled: true,
+      wake: false,
+      atWork: false,
+    },
+    {
+      name: "roster id",
+      lookup: "roster",
+      notice: true,
+      canceled: true,
+      wake: false,
+      atWork: false,
+    },
+    {
+      name: "mapped id",
+      lookup: "mapped",
+      notice: true,
+      canceled: true,
+      wake: false,
+      atWork: false,
+    },
+    {
+      name: "no stop notice",
+      lookup: "roster",
+      notice: false,
+      canceled: true,
+      wake: false,
+      atWork: true,
+    },
+    {
+      name: "later wake",
+      lookup: "roster",
+      notice: true,
+      canceled: true,
+      wake: true,
+      atWork: true,
+    },
+    {
+      name: "not canceled",
+      lookup: "roster",
+      notice: true,
+      canceled: false,
+      wake: false,
+      atWork: true,
+    },
+    {
+      name: "missing child inbox",
+      lookup: "roster",
+      notice: true,
+      canceled: true,
+      wake: false,
+      withoutInbox: true,
+      atWork: true,
+    },
+    {
+      name: "planner in the stop's second",
+      lookup: "roster",
+      notice: true,
+      canceled: true,
+      wake: false,
+      createdAt: "2026-12-06T23:14:17Z",
+      atWork: true,
+    },
+  ] as const)("reconciles a still-working swarm roster: $name", (fixture) =>
+    Effect.gen(function* () {
+      const profileDirectory = yield* detachedChildProfile({
+        swarm: true,
+        lastStep: {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: fixture.canceled ? "CANCELED" : "DONE",
+          created_at: "createdAt" in fixture ? fixture.createdAt : BEFORE_STOP,
+        },
+        ...("withoutInbox" in fixture ? { withoutInbox: fixture.withoutInbox } : {}),
+        ...(fixture.notice ? { parentMessages: [stopNotice("server restart")] } : {}),
+        ...(fixture.wake
+          ? { childMessages: [{ ...taskWake, timestamp: "2026-12-06T23:15:02Z" }] }
+          : {}),
+      });
+      const taskId =
+        fixture.lookup === "roster"
+          ? `swarm:${CHILD}`
+          : fixture.lookup === "mapped"
+            ? "mapped_call"
+            : "call_child";
+      expect(
+        yield* readAntigravityChildrenAtWork({
+          profileDirectory,
+          rootSessionId: ROOT,
+          toolCallIds: [taskId],
+          ...(fixture.lookup === "mapped" ? { childSessionIds: new Map([[taskId, CHILD]]) } : {}),
+        }),
+      ).toEqual(fixture.atWork ? [taskId] : []);
+    }),
   );
 
   it.effect("keeps a detached child the parent revived after the stop notice at work", () =>
