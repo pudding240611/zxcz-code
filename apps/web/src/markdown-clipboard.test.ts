@@ -795,6 +795,37 @@ describe("copying a table as CSV", () => {
     expect(/<input|form text/.test(html)).toBe(false);
   });
 
+  it("keeps verbatim inline-code spacing without changing CSV prose or hidden text", () => {
+    const code = (...children: Array<FakeElement | FakeText>) =>
+      new FakeElement("CODE").append(...children);
+    const table = new FakeElement("TABLE").append(
+      row(td(new FakeText("Case")), td(new FakeText("Value"))),
+      row(td(new FakeText("A")), td(code(new FakeText('"a b"')))),
+      row(td(new FakeText("B")), td(code(new FakeText('"a  b"')))),
+      row(td(new FakeText("C")), td(code(new FakeText('"a,b"')))),
+      row(td(new FakeText("D")), td(new FakeText("a  b"))),
+      row(td(new FakeText("E")), td(code(new FakeText(" a ")))),
+      row(
+        td(new FakeText("F")),
+        td(
+          new FakeText(" prefix  "),
+          code(
+            new FakeText("a"),
+            new FakeElement("SPAN", [], { "aria-hidden": "true" }).append(new FakeText("ignored")),
+            new FakeText("  b "),
+          ),
+          new FakeText(" suffix "),
+        ),
+      ),
+      row(td(new FakeText("G")), td(new FakeText("a\u00a0\u00a0b"))),
+      row(td(new FakeText("H")), td(code(new FakeText("a\tb\nc")))),
+    ) as unknown as Element;
+
+    expect(serializeTableElementToCsv(table)).toBe(
+      'Case,Value\nA,"""a b"""\nB,"""a  b"""\nC,"""a,b"""\nD,a b\nE," a "\nF,prefix a  b  suffix\nG,a b\nH,"a\tb\nc"',
+    );
+  });
+
   it("separates line breaks and block edges, and leaves out hidden elements", () => {
     const table = new FakeElement("TABLE").append(
       new FakeElement("THEAD").append(

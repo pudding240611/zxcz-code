@@ -539,16 +539,30 @@ export function mathWrapperOf(element: Element | null): Element | null {
   return element?.closest(MATH_SELECTOR) ?? null;
 }
 
-/** A cell's text on one line, with each formula as its TeX. */
+/** Collapse prose while keeping inline code literal and formulas as TeX. */
 function csvCellText(cell: Element): string {
   const parts: string[] = [];
-  collectHtmlCellText(cell, parts, false);
-  return parts.join("").replace(/[\u0001\u0002]+/g, " ");
+  let text = "";
+  const flushProse = (atEnd = false) => {
+    let prose = parts.join("").replace(/[\s\u0001\u0002]+/g, " ");
+    parts.length = 0;
+    if (text.length === 0) prose = prose.trimStart();
+    if (atEnd) prose = prose.trimEnd();
+    text += prose;
+  };
+  collectHtmlCellText(cell, parts, false, (code) => {
+    if (code.length === 0) return;
+    flushProse();
+    text += code;
+  });
+  flushProse(true);
+  return text;
 }
 
 function csvCell(value: string): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
-  return /[",\n]/.test(normalized) ? `"${normalized.replaceAll('"', '""')}"` : normalized;
+  return /[",\r\n\t\u2028\u2029]/.test(value) || value !== value.trim()
+    ? `"${value.replaceAll('"', '""')}"`
+    : value;
 }
 
 export function serializeTableElementToCsv(table: Element): string {
@@ -618,7 +632,12 @@ function preformattedCellText(text: string): string {
 }
 
 /** Collects a cell's text with block edges and breaks marked, and each formula as its TeX. */
-function collectHtmlCellText(node: Node, parts: string[], preformatted: boolean): void {
+function collectHtmlCellText(
+  node: Node,
+  parts: string[],
+  preformatted: boolean,
+  onInlineCode?: (text: string) => void,
+): void {
   for (const child of node.childNodes) {
     if (child.nodeType === Node.TEXT_NODE) {
       const text = child.textContent ?? "";
@@ -647,11 +666,17 @@ function collectHtmlCellText(node: Node, parts: string[], preformatted: boolean)
       parts.push(CELL_BLOCK_EDGE, code.join("").replace(/\u0002$/, ""), CELL_BLOCK_EDGE);
       continue;
     }
+    if (element.tagName === "CODE" && onInlineCode !== undefined) {
+      const code: string[] = [];
+      collectHtmlCellText(element, code, false);
+      onInlineCode(code.join("").replace(/[\u0001\u0002]+/g, " "));
+      continue;
+    }
     // Cells of a nested table stay apart on their row's line.
     const separator = element.tagName === "TD" || element.tagName === "TH" ? " " : "";
     const boundary = HTML_CELL_BLOCK_TAGS.has(element.tagName) ? CELL_BLOCK_EDGE : separator;
     parts.push(boundary);
-    collectHtmlCellText(element, parts, preformatted);
+    collectHtmlCellText(element, parts, preformatted, onInlineCode);
     parts.push(boundary);
   }
 }
