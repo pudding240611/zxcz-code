@@ -17,9 +17,18 @@
 # instead of fetching the release again.
 set -eu
 
+has_path_override() {
+  case "$1" in
+    *[![:space:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 repo="pudding240611/zxcz-code"
 base_url="${T3CODE_RELEASE_BASE_URL:-https://github.com/${repo}/releases/download}"
-t3_home="${ZXCZ_HOME:-${T3CODE_HOME:-$HOME/.t3}}"
+t3_home="${ZXCZ_HOME:-}"
+has_path_override "$t3_home" || t3_home="${T3CODE_HOME:-}"
+has_path_override "$t3_home" || t3_home="$HOME/.t3"
 case "$t3_home" in
   /*) ;;
   *)
@@ -28,7 +37,9 @@ case "$t3_home" in
     t3_home="${t3_cwd%??}/$t3_home"
     ;;
 esac
-bin_dir="${ZXCZ_INSTALL_BIN_DIR:-${T3CODE_INSTALL_BIN_DIR:-$HOME/.local/bin}}"
+bin_dir="${ZXCZ_INSTALL_BIN_DIR:-}"
+has_path_override "$bin_dir" || bin_dir="${T3CODE_INSTALL_BIN_DIR:-}"
+has_path_override "$bin_dir" || bin_dir="$HOME/.local/bin"
 # Trailing slashes would put `//` in the paths the t3 command guard compares.
 while [ "${t3_home%/}" != "$t3_home" ] && [ "$t3_home" != / ]; do t3_home="${t3_home%/}"; done
 while [ "${bin_dir%/}" != "$bin_dir" ] && [ "$bin_dir" != / ]; do bin_dir="${bin_dir%/}"; done

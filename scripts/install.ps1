@@ -18,8 +18,12 @@ $ErrorActionPreference = "Stop"
 
 $repo = "pudding240611/zxcz-code"
 $baseUrl = if ($env:T3CODE_RELEASE_BASE_URL) { $env:T3CODE_RELEASE_BASE_URL.TrimEnd("/") } else { "https://github.com/$repo/releases/download" }
-$t3Home = if ($env:ZXCZ_HOME) { $env:ZXCZ_HOME } elseif ($env:T3CODE_HOME) { $env:T3CODE_HOME } else { Join-Path $HOME ".t3" }
-$binDir = if ($env:ZXCZ_INSTALL_BIN_DIR) { $env:ZXCZ_INSTALL_BIN_DIR } elseif ($env:T3CODE_INSTALL_BIN_DIR) { $env:T3CODE_INSTALL_BIN_DIR } else { Join-Path $HOME ".local\bin" }
+$t3Home = $env:ZXCZ_HOME
+if ([string]::IsNullOrWhiteSpace($t3Home)) { $t3Home = $env:T3CODE_HOME }
+if ([string]::IsNullOrWhiteSpace($t3Home)) { $t3Home = Join-Path $HOME ".t3" }
+$binDir = $env:ZXCZ_INSTALL_BIN_DIR
+if ([string]::IsNullOrWhiteSpace($binDir)) { $binDir = $env:T3CODE_INSTALL_BIN_DIR }
+if ([string]::IsNullOrWhiteSpace($binDir)) { $binDir = Join-Path $HOME ".local\bin" }
 # Absolute, so PATH never gets a folder that changes with the working directory.
 $binDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($binDir)
 
