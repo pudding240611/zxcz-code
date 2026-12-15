@@ -689,7 +689,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   // A place given to a queued step wakes its wait. A place given back to a resumed run, once it
   // has all it gave up, resumes it, apart from whatever handed the place out.
   const placeWake = (runId: string, name: string) =>
-    Effect.ignore(signalWait({ runId, wait: name }, null, { id: `place:${runId}/${name}` }, true));
+    Effect.ignore(
+      signalWait({ runId, wait: name }, null, { id: `place:${runId}/${name}` }, "grant"),
+    );
   // Typed, as it and the resume it starts refer to each other.
   const placesTaken: (given: ReadonlyArray<WorkflowStore.PlaceRow>) => Effect.Effect<void> =
     Effect.fnUntraced(function* (given) {
@@ -1154,7 +1156,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     address: Parameters<Workflows["Service"]["signal"]>[0],
     value: Parameters<Workflows["Service"]["signal"]>[1],
     options: Parameters<Workflows["Service"]["signal"]>[2],
-    grant = false,
+    source: "signal" | "grant" | Pick<WorkflowStore.WaitRow, "token" | "opened_at"> = "signal",
   ): Effect.fn.Return<"delivered" | "buffered", WorkflowInputError> {
     // A sender's retry of a signal that already woke a wait is not a second signal.
     if (yield* store.signalSeen(options.id)) return "delivered" as const;
@@ -1168,9 +1170,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       answeredAt: DateTime.formatIso(yield* DateTime.now),
     };
     let sender = (yield* store.mailSender(options.id)) ?? arrived;
-    // One signal per wait: a wait another signal took first sends this one to the next.
+    const answeredQuestion = typeof source === "object" ? source : undefined;
+    // Generic signals can wait for the next opening, but an answer only belongs to this asking.
     while (true) {
       const wait = yield* store.waitAt(address);
+      if (
+        answeredQuestion !== undefined &&
+        (wait?.token !== answeredQuestion.token || wait.opened_at !== answeredQuestion.opened_at)
+      ) {
+        return "delivered" as const;
+      }
       if (wait === undefined) break;
       if (wait.quota_json !== null) {
         return yield* new WorkflowInputError({
@@ -1179,7 +1188,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
       // Looked at on the wait itself: a queue step is written before its wait opens, so one
       // that opened since the sender was checked is still seen here.
-      if (!grant && (yield* store.queuesForPlace(wait.run_id, wait.name))) {
+      if (source !== "grant" && (yield* store.queuesForPlace(wait.run_id, wait.name))) {
         return yield* notForQueue(wait.name);
       }
       const answered = yield* answerOf(wait, value, sender);
@@ -1193,7 +1202,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           problem: `The value does not fit what ${wait.name} waits for. ${rejectionText(checked.failure)}`,
         });
       }
-      if (yield* store.waitSignalled(wait.run_id, wait.name, answered ?? woke, options.id)) {
+      if (
+        yield* store.waitSignalled(
+          wait.run_id,
+          wait.name,
+          answered ?? woke,
+          options.id,
+          answeredQuestion,
+        )
+      ) {
         yield* wake(wait, answered ?? woke);
         return "delivered" as const;
       }
@@ -1257,12 +1274,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       // Answered already, or never asked: kept, it would answer whatever asks there next.
       if (wait === undefined || wait.request_json === null) return;
       // Named by this asking of the question, so every answer to it is one signal.
-      yield* signal({ runId, wait: name }, value, {
-        id: `answer:${wait.token}`,
-        ...(answeredBy === undefined
-          ? {}
-          : { answeredBy: answeredBy.label, answeredBySession: answeredBy.sessionId }),
-      });
+      yield* signalWait(
+        { runId, wait: name },
+        value,
+        {
+          id: `answer:${wait.token}`,
+          ...(answeredBy === undefined
+            ? {}
+            : { answeredBy: answeredBy.label, answeredBySession: answeredBy.sessionId }),
+        },
+        wait,
+      );
     },
   );
   const withdraw: Workflows["Service"]["withdraw"] = Effect.fn("Workflows.withdraw")(
