@@ -186,6 +186,32 @@ describe("orchestration V2 wire projection", () => {
     });
   });
 
+  it.each([
+    ["🇺🇸", 147],
+    ["e\u0301", 149],
+    ["👩‍💻", 147],
+  ])("keeps a whole grapheme at the dynamic tool summary boundary: %s", (cluster, count) => {
+    const prefix = "a".repeat(count);
+    const input = { text: prefix + cluster + "b".repeat(17_000) };
+    const projected = projectTurnItemForWire({ ...base, input });
+
+    expect(projected.type === "dynamic_tool" ? projected.input : null).toEqual({
+      summary: '{"text":"' + prefix + "…",
+      truncated: true,
+    });
+    expect(input.text).toBe(prefix + cluster + "b".repeat(17_000));
+  });
+
+  it("still omits an unmatched high surrogate at the summary boundary", () => {
+    const prefix = "a".repeat(158);
+    const input = prefix + "\ud83d" + "b".repeat(17_000);
+    const projected = projectTurnItemForWire({ ...base, input });
+    expect(projected.type === "dynamic_tool" ? projected.input : null).toEqual({
+      summary: prefix + "…",
+      truncated: true,
+    });
+  });
+
   it("truncates detail at a UTF-8 boundary without changing the source", () => {
     const marker = "\n… output truncated for transport";
     const prefixBytes = 32_768 - Buffer.byteLength(marker);

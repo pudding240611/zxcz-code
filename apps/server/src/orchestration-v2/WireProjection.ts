@@ -27,6 +27,8 @@ import {
 const MAX_WIRE_CHECKPOINT_FILES = 200;
 const MAX_DETAIL_STRING_BYTES = 32_768;
 const MAX_DYNAMIC_VALUE_BYTES = 16_384;
+const MAX_DYNAMIC_SUMMARY_LENGTH = 160;
+const summaryGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const MAX_ON_DEMAND_BYTES = 256 * 1024;
 const TRUNCATION_MARKER = "\n… output truncated for transport";
 const TRUNCATION_MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
@@ -96,12 +98,20 @@ function summarizeDynamicValue(value: unknown): unknown {
     if (pendingSpace) firstLine += " ";
     firstLine += character;
     pendingSpace = false;
-    if (firstLine.length > 160) break;
+    if (firstLine.length > MAX_DYNAMIC_SUMMARY_LENGTH) break;
   }
-  const last = firstLine.charCodeAt(158);
-  const end = last >= 0xd800 && last <= 0xdbff ? 158 : 159;
+  if (firstLine.length <= MAX_DYNAMIC_SUMMARY_LENGTH) {
+    return { summary: firstLine, truncated: true };
+  }
+  const limit = MAX_DYNAMIC_SUMMARY_LENGTH - 1;
+  const graphemeEnd = /[\u0080-\u{10FFFF}]/u.test(firstLine)
+    ? (summaryGraphemes.segment(firstLine).containing(limit)?.index ?? limit)
+    : limit;
+  const last = firstLine.charCodeAt(limit - 1);
+  const surrogateEnd = last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+  const end = Math.min(graphemeEnd, surrogateEnd);
   return {
-    summary: firstLine.length <= 160 ? firstLine : `${firstLine.slice(0, end).trimEnd()}…`,
+    summary: `${firstLine.slice(0, end).trimEnd()}…`,
     truncated: true,
   };
 }
