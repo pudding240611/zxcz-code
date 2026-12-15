@@ -47,6 +47,10 @@ const QUOTED_FILE_PATH_PATTERN =
 // The `:line` or `:line:col` that grep, ripgrep and Ruby backtraces follow with a colon and text.
 const POSITION_BEFORE_TEXT_PATTERN = /^.+?(?::\d+){1,2}(?=:)/u;
 const POSITIONS_ONLY_PATTERN = /^(?::\d+)+$/u;
+// Sass stack frames indent the path and separate the location from the member with two spaces.
+const SASS_FRAME_INDENT = /^[ \t]+(?=\S)/u;
+const SASS_FRAME_POSITION =
+  /^ (?<position>(?<row>[1-9]\d{0,15}):(?<column>[1-9]\d{0,15}))(?= {2,}\S)/u;
 // The `(line)` or `(line,col)` that MSBuild, MSVC and PHP stack frames put right after a file name.
 const PARENTHESIZED_POSITION_PATTERN = /(?<![\\/])\((\d+)(?:,(\d+))?\)$/u;
 const TRAILING_PUNCTUATION_PATTERN = /[.,;!?]+$/;
@@ -96,6 +100,7 @@ function collectMatches(
   existing: TerminalLinkMatch[],
 ): TerminalLinkMatch[] {
   const matches: TerminalLinkMatch[] = [];
+  const sassPathStart = kind === "path" ? SASS_FRAME_INDENT.exec(line)?.[0].length : undefined;
   pattern.lastIndex = 0;
 
   for (const rawMatch of line.matchAll(pattern)) {
@@ -118,10 +123,24 @@ function collectMatches(
       cut !== undefined && !POSITIONS_ONLY_PATTERN.test(trimmed.slice(cut.length))
         ? cut
         : undefined;
+    const afterPath = kind === "path" ? line.slice(start + trimmed.length) : "";
+    const sassLocation =
+      start === sassPathStart && quotedPath === undefined && /\.s[ac]ss$/iu.test(trimmed)
+        ? SASS_FRAME_POSITION.exec(afterPath)?.groups
+        : undefined;
+    // An unsafe number can round or become a non-decimal suffix in the shared resolver.
+    const sassPosition =
+      sassLocation &&
+      Number.isSafeInteger(Number(sassLocation.row)) &&
+      Number.isSafeInteger(Number(sassLocation.column))
+        ? sassLocation.position
+        : undefined;
     const text =
-      kind === "path" && /^:\s+(?:error|warning) TS\d+:/u.test(line.slice(start + trimmed.length))
-        ? trimmed.replace(/\((\d+),(\d+)\)$/, ":$1:$2")
-        : trimmed;
+      sassPosition !== undefined
+        ? trimmed + ":" + sassPosition
+        : kind === "path" && /^:\s+(?:error|warning) TS\d+:/u.test(afterPath)
+          ? trimmed.replace(/\((\d+),(\d+)\)$/, ":$1:$2")
+          : trimmed;
     const located =
       kind === "path" && quotedPath === undefined
         ? text.replace(PARENTHESIZED_POSITION_PATTERN, (_, row: string, column?: string) =>

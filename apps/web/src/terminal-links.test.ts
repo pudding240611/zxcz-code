@@ -18,6 +18,37 @@ function createBufferLine(text: string, isWrapped = false): TerminalBufferLineLi
 
 describe("extractTerminalLinks", () => {
   it.each([
+    ["  src/styles/partials/_mix.scss 1:19  mix()", "src/styles/partials/_mix.scss", "1:19"],
+    [
+      "  /fixture/src/styles/main.sass 2:6  root stylesheet",
+      "/fixture/src/styles/main.sass",
+      "2:6",
+    ],
+  ])("keeps the Sass stack location in %j", (line, path, position) => {
+    const start = line.indexOf(path);
+    const links = extractTerminalLinks(line);
+    expect(links).toEqual([
+      { kind: "path", text: `${path}:${position}`, start, end: start + path.length },
+    ]);
+    const file = path.startsWith("/") ? path : `/fixture/${path}`;
+    expect(resolveTerminalLinkTarget(links[0]!.text, "/fixture")).toBe(`${file}:${position}`);
+  });
+
+  it.each([
+    ["  src/styles/main.scss 2:6 times", "src/styles/main.scss"],
+    ["compiled src/styles/main.scss 2:6  times", "src/styles/main.scss"],
+    ["  src/styles/main.css 2:6  times", "src/styles/main.css"],
+    ["  src/styles/main.scss:4:7  details", "src/styles/main.scss:4:7"],
+    [`  src/styles/main.scss ${Number.MAX_SAFE_INTEGER + 1}:6  mix()`, "src/styles/main.scss"],
+    [`  src/styles/main.scss 2:${Number.MAX_SAFE_INTEGER + 1}  mix()`, "src/styles/main.scss"],
+  ])("does not add an inferred Sass location in %j", (line, path) => {
+    const start = line.indexOf(path);
+    expect(extractTerminalLinks(line)).toEqual([
+      { kind: "path", text: path, start, end: start + path.length },
+    ]);
+  });
+
+  it.each([
     String.raw`C:\dev\ai-test\dir 1`,
     String.raw`C:\dev\ai-test\dir 1\test`,
     "C:\\",
