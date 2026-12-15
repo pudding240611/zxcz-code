@@ -188,6 +188,7 @@ function makeContext(onClose?: (context: BrowserContext) => void, initialUrl = "
     on: (name: string, callback: (...args: unknown[]) => void) => events.on(name, callback),
     once: (name: string, callback: (...args: unknown[]) => void) => events.once(name, callback),
     off: (name: string, callback: (...args: unknown[]) => void) => events.off(name, callback),
+    listenerCount: (name: string) => events.listenerCount(name),
     emit: (name: string, ...args: unknown[]) => events.emit(name, ...args),
     nativeFileChooser,
     setChooserFiles,
@@ -254,13 +255,13 @@ function makeContext(onClose?: (context: BrowserContext) => void, initialUrl = "
     unloadGate: null as PromiseWithResolvers<void> | null,
     removed: false,
     pagehideBinding: null as (() => void) | null,
-    pagehideWatched: Promise.withResolvers<void>(),
+    closeRequested: Promise.withResolvers<void>(),
     exposeFunction: vi.fn(async (_name: string, callback: () => void) => {
       page.pagehideBinding = callback;
-      page.pagehideWatched.resolve();
     }),
     close: vi.fn(async (options?: { runBeforeUnload?: boolean }) => {
       if (closed) return;
+      if (options?.runBeforeUnload) page.closeRequested.resolve();
       const finish = () => {
         if (closed || page.removed) return;
         page.unloadEvents.push("pagehide");
@@ -1946,7 +1947,7 @@ it.effect("closing a desktop tab during setup unloads its page before disconnect
       expect(page.isClosed()).toBe(false);
       gate.resolve();
       yield* Effect.promise(() =>
-        Promise.race([page.pagehideWatched.promise, desktopReleased.promise]),
+        Promise.race([page.closeRequested.promise, desktopReleased.promise]),
       );
       expect((yield* manager.list({ threadId: testThread.threadId })).sessions).toEqual(
         expect.arrayContaining([expect.objectContaining({ tabId: session.tabId })]),
@@ -1958,6 +1959,8 @@ it.effect("closing a desktop tab during setup unloads its page before disconnect
       expect(page.unloadEvents).toEqual(["beforeunload", "pagehide", "visibilitychange"]);
       expect(page.isClosed()).toBe(true);
       expect(browser.close).toHaveBeenCalled();
+      expect(page.exposeFunction).not.toHaveBeenCalled();
+      expect(page.listenerCount("close")).toBe(0);
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -1998,9 +2001,9 @@ it.effect.each(["agent", "client", "all", "concurrent"] as const)(
                 ? Effect.all([close(), close()], { concurrency: "unbounded", discard: true })
                 : close()
         ).pipe(Effect.forkScoped);
-        // The page finishes unloading once the server listens for it, or too late if it never does.
+        // The page can finish unloading after its close request, or too late if it never starts.
         yield* Effect.promise(() =>
-          Promise.race([page.pagehideWatched.promise, sessionClosed.promise]),
+          Promise.race([page.closeRequested.promise, sessionClosed.promise]),
         );
         expect(browser.close).not.toHaveBeenCalled();
         const openedDuringClose =
@@ -4417,7 +4420,7 @@ it.effect("a full server takes back the slot of the longest idle agent tab nobod
       yield* Effect.addFinalizer(() => Effect.sync(() => closeSpy.mockRestore()));
       const firstOpen = yield* open("agent-concurrent").pipe(Effect.forkScoped);
       yield* Queue.take(closeRequests);
-      yield* Effect.promise(() => closingPage.pagehideWatched.promise);
+      yield* Effect.promise(() => closingPage.closeRequested.promise);
       const secondOpen = yield* open("agent-concurrent").pipe(Effect.forkScoped);
       yield* Queue.take(closeRequests);
       closingPage.unloadGate.resolve();

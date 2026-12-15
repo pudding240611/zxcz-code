@@ -1069,26 +1069,21 @@ const make = Effect.gen(function* () {
 
   const sessionOpen = (tab: ServerTab) => !closedSessions.has(tabKey(tab.threadId, tab.tabId));
 
-  // Closing the session makes the desktop destroy its webview, which drops an unload still in
-  // progress, and `runBeforeUnload` resolves before it runs. So wait for the page's `pagehide`.
+  // runBeforeUnload requests a close but does not wait for unload. Observe the
+  // wrapper's close event rather than installing a callback in a page that may be tearing down.
   const unloadDesktopPage = async (page: Page) => {
-    const unloaded = Promise.withResolvers<void>();
-    const timeout = setTimeout(unloaded.resolve, PAGE_CLOSE_GRACE_MS);
-    const binding = `__t3PreviewUnloaded${NodeCrypto.randomUUID().replaceAll("-", "")}`;
-    void (async () => {
-      await page.exposeFunction(binding, unloaded.resolve);
-      await page.evaluate((name) => {
-        const target = globalThis as unknown as {
-          addEventListener: (type: string, listener: () => void) => void;
-        };
-        target.addEventListener("pagehide", () =>
-          Reflect.apply(Reflect.get(target, name), target, []),
-        );
-      }, binding);
-      await page.close({ runBeforeUnload: true });
-    })().catch(unloaded.resolve);
-    await unloaded.promise;
-    clearTimeout(timeout);
+    if (page.isClosed()) return;
+    const closed = Promise.withResolvers<void>();
+    const complete = () => closed.resolve();
+    const timeout = setTimeout(complete, PAGE_CLOSE_GRACE_MS);
+    page.on("close", complete);
+    try {
+      void (async () => page.close({ runBeforeUnload: true }))().catch(complete);
+      await closed.promise;
+    } finally {
+      clearTimeout(timeout);
+      page.off("close", complete);
+    }
   };
 
   const unloadingTabs = new WeakMap<ServerTab, Promise<void>>();
