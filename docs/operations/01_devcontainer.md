@@ -9,7 +9,7 @@
 
 ## State and caching
 
-`T3CODE_HOME` points at the workspace's gitignored `.t3`. Named Docker volumes hold the pnpm store and root `node_modules` so container rebuilds stay fast and off slow host bind mounts. The host sees an empty `node_modules`; run tooling inside the container.
+`ZXCZ_HOME` is the data-directory override. The checked-in container sets its supported legacy alias `T3CODE_HOME` to the workspace's gitignored `.t3`. An explicit `--home-dir` still wins. Named Docker volumes hold the pnpm store and root `node_modules` so container rebuilds stay fast and off slow host bind mounts. The host sees an empty `node_modules`; run tooling inside the container.
 
 ## Out of scope
 
