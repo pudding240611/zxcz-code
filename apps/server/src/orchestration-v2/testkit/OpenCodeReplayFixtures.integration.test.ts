@@ -1,8 +1,13 @@
 import { describe, it } from "@effect/vitest";
 import type { ProviderReplayEntry } from "@t3tools/contracts";
+import { OPENCODE_PROVIDER, OPENCODE_SDK_PROTOCOL } from "@t3tools/provider-opencode/testing";
 import * as Effect from "effect/Effect";
+import { expect } from "vite-plus/test";
 
-import { OpenCodeOrchestratorReplayHarness } from "../Adapters/OpenCodeAdapterV2.testkit.ts";
+import {
+  OpenCodeOrchestratorReplayHarness,
+  OpenCodeReplayController,
+} from "../Adapters/OpenCodeAdapterV2.testkit.ts";
 import {
   OPENCODE2_HTTP_PROTOCOL,
   OpenCode2OrchestratorReplayHarness,
@@ -28,6 +33,23 @@ function runOpenCodeReplayFixture(input: ReplayFixtureCase) {
 
 describe("OpenCode replay fixtures", () => {
   itRunsReplayFixtures("opencode", runOpenCodeReplayFixture);
+
+  it("keeps the first mismatched request when session cleanup follows", async () => {
+    const expected = { type: "session.children", input: { sessionID: "root" } };
+    const replay = new OpenCodeReplayController({
+      provider: OPENCODE_PROVIDER,
+      protocol: OPENCODE_SDK_PROTOCOL,
+      version: "1",
+      scenario: "preflight",
+      entries: [{ type: "expect_outbound", frame: expected }],
+    });
+    const actual = { type: "session.children", input: { sessionID: "other" } };
+    const mismatch = { _tag: "OpenCodeReplayMismatchError", cursor: 0, expected, actual };
+    await expect(replay.expectOutbound(actual)).rejects.toMatchObject(mismatch);
+    await expect(
+      replay.expectOutbound({ type: "session.abort", input: expected.input }),
+    ).rejects.toMatchObject(mismatch);
+  });
 
   it.effect.each(
     (
