@@ -120,24 +120,69 @@ describe("project removal confirmation", () => {
       hasOtherMembers: false,
       displayName: "Repo",
       threads: [
-        { environmentId: local.environmentId, projectId: local.id, lineage: listed },
+        { id: parentId, environmentId: local.environmentId, projectId: local.id, lineage: listed },
         {
           environmentId: local.environmentId,
           projectId: local.id,
+          id: ThreadId.make("subagent"),
           lineage: { ...child, relationshipToParent: "subagent" },
         },
         {
           environmentId: local.environmentId,
           projectId: local.id,
+          id: ThreadId.make("side-chat"),
           lineage: { ...child, relationshipToParent: "fork", sideChat: true },
         },
-        { environmentId: remote.environmentId, projectId: remote.id, lineage: listed },
+        {
+          id: parentId,
+          environmentId: remote.environmentId,
+          projectId: remote.id,
+          lineage: listed,
+        },
       ],
     });
     expect(plan.projectThreads).toHaveLength(3);
     expect(plan.confirmationMessage).toBe(
       'Remove checkout "Repo" and delete its 1 thread?\nPath: /work/repo\nEnvironment: Local\nThose threads and any archived threads are deleted from zxcz Code. Provider sessions are kept.\nOther entries in this grouped project are unaffected.\nThis action cannot be undone.',
     );
+  });
+
+  it("freezes the listed threads and sequence confirmed for each checkout", () => {
+    const remoteThreadId = ThreadId.make("remote-thread");
+    const updatedThreadId = ThreadId.make("added-while-confirming");
+    const localThread = {
+      id: parentId,
+      environmentId: local.environmentId,
+      projectId: local.id,
+      lineage: listed,
+    };
+    const threads = [
+      localThread,
+      { ...localThread, id: remoteThreadId, environmentId: remote.environmentId },
+    ];
+    const sequences = new Map([
+      [local.environmentId, 10],
+      [remote.environmentId, 20],
+    ]);
+    const plan = planProjectRemoval({
+      members: [local, remote],
+      groupMemberCount: 2,
+      hasOtherMembers: false,
+      displayName: "Repo",
+      threads,
+      snapshotSequence: (environmentId) => sequences.get(environmentId),
+    });
+
+    threads.push({ ...localThread, id: updatedThreadId });
+    sequences.set(local.environmentId, 11);
+    expect(plan.confirmedThreads(local)).toEqual({
+      expectedThreadIds: [parentId],
+      snapshotSequence: 10,
+    });
+    expect(plan.confirmedThreads(remote)).toEqual({
+      expectedThreadIds: [remoteThreadId],
+      snapshotSequence: 20,
+    });
   });
 
   it("keeps an environment-filtered group scoped to its selected checkout", () => {
@@ -149,6 +194,7 @@ describe("project removal confirmation", () => {
       threads: [],
     });
     expect(plan.targetKind).toBe("checkout");
+    expect(plan.confirmedThreads(remote)).toEqual({ expectedThreadIds: [], snapshotSequence: 0 });
     expect(plan.confirmationMessage).toContain("Environment: Remote");
     expect(plan.confirmationMessage).toContain(
       "Other entries in this grouped project are unaffected.",
