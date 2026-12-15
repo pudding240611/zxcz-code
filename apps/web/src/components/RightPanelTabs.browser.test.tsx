@@ -237,6 +237,38 @@ it("keeps the active right panel tab visible in forced colors without outlining 
     expect(getComputedStyle(inactive).outlineStyle).toBe("solid");
   }));
 
+it("shows keyboard focus when the system suppresses shadows", () =>
+  withForcedColors(async () => {
+    await using screen = await render(
+      <>
+        <button
+          type="button"
+          className="outline-none focus-visible:ring-2 focus-visible:ring-inset"
+        >
+          Test control
+        </button>
+        <div className="composer-tiptap">
+          <div className="ProseMirror" role="textbox" aria-label="Composer" tabIndex={0} />
+        </div>
+        <button type="button" data-slot="popover-popup">
+          Popup wrapper
+        </button>
+      </>,
+    );
+    const button = screen.getByRole("button", { name: "Test control" });
+    const editor = screen.getByRole("textbox", { name: "Composer" });
+    await userEvent.tab();
+    await expect.element(button).toHaveFocus();
+    expect(getComputedStyle(button.element()).outlineStyle).toBe("solid");
+    await userEvent.tab();
+    await expect.element(editor).toHaveFocus();
+    expect(getComputedStyle(editor.element()).outlineStyle).toBe("solid");
+    const popup = screen.getByRole("button", { name: "Popup wrapper" });
+    await userEvent.tab();
+    await expect.element(popup).toHaveFocus();
+    expect(getComputedStyle(popup.element()).outlineStyle).toBe("none");
+  }));
+
 it("drags a Shift-clicked range and closes it from a selected tab's menu", async () => {
   const files: RightPanelSurface = { id: "files", kind: "files" };
   const linkedItems: RightPanelSurface = { id: "pull-requests", kind: "pull-requests" };
