@@ -8277,7 +8277,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             isWorkspaceImagePreviewPath(readPath)
               ? readPath
               : undefined;
-          const itemType = input.classification.itemType;
+          // Present a recorded PowerShell call as a command without changing native task handling.
+          const itemType =
+            input.classification.normalizedName === "powershell"
+              ? "command_execution"
+              : input.classification.itemType;
           const webSearchPatterns = webSearchPatternsFromClaudeTool({
             toolInput: input.toolInput,
             output: input.output,
