@@ -37,7 +37,7 @@ export function isRemotePlaceholderPath(cwd: string | null | undefined): boolean
   return typeof cwd === "string" && cwd.split(/[\\/]/).includes(".zxcz-remote");
 }
 
-export function isValidPlaceholderPath(cwd: string | undefined, projectId: string): boolean {
+function isValidPlaceholderPath(cwd: string | undefined, projectId: string): boolean {
   if (
     typeof cwd !== "string" ||
     !SAFE_PROJECT_ID.test(projectId) ||
