@@ -6,18 +6,18 @@ Use a **scheduled task** for a single prompt on a timer or webhook; use a **work
 
 ## Enable workflows
 
-Turn on **Settings → Labs → Workflows** on the server that will run them (or set `"workflowsEnabled": true` in `~/.t3/userdata/settings.json` on headless servers). Existing runs pause while disabled and resume when re-enabled.
+Turn on **Settings → Labs → Workflows** on the server that will run them (or set `"workflowsEnabled": true` in `userdata/settings.json` under the zxcz Code home on headless servers). Existing runs pause while disabled and resume when re-enabled.
 
 ## Create a workflow
 
-Place `.ts` files in `~/.t3/workflows/` (or the path in `ZXCZ_WORKFLOWS`). The server watches the folder and hot-reloads valid edits.
+Place `.ts` files in the `workflows` folder of the server’s zxcz Code home. The home defaults to `~/.t3`; if the server starts with `ZXCZ_HOME` or `--base-dir`, use that home. Set `ZXCZ_WORKFLOWS` on the server to override the default with another directory or one definition file. The server watches the path and reloads valid edits.
 
 For the three `ZXCZ_*` workflow and proposal variables in this guide, the corresponding `T3CODE_*` alias is used when the new value is unset or blank.
 
 - **With an agent (recommended)**: Copy the [`t3-workflows` skill](https://github.com/pudding240611/zxcz-code/blob/main/skills/t3-workflows/SKILL.md) into your agent's skills folder (e.g. `~/.claude/skills/` or `~/.agents/skills/`) and describe what you want.
-- **Directly**: Edit files in `~/.t3/workflows/` or use **Definitions** on the Workflows page (**Open workflows** in the command palette; saving/deleting in the app requires terminal access).
+- **Directly**: Edit files in the workflows folder or use **Definitions** on the Workflows page (**Open workflows** in the command palette; saving/deleting in the app requires terminal access).
 
-Example (`~/.t3/workflows/release.ts`):
+Example (`release.ts` in the workflows folder):
 
 ```ts
 const { workflow, step, ask, stop, title } = T3;
@@ -62,12 +62,12 @@ Save this JSON as `development.json` and edit the project path, requirement, mod
 ```
 
 ```sh
-t3 workflow start personal-development --input "$(cat development.json)" --key project-name-validation
+zxcz workflow start personal-development --input "$(cat development.json)" --key project-name-validation
 ```
 
 - `review` mode returns a plan after parallel reviews. `develop` requires the registered absolute project path without symlink aliases. It implements the plan, runs `verification` in the project directory, and asks a separate instance to audit the resulting files and test output. After a failed check or a request for changes, it makes one revision and runs both checks again. After cancellation, the workspace stays reserved until cleanup can confirm the implementation agent has settled.
 - Set `implementer` or `auditor` to choose a different instance and model. By default, the lead implements and an available reviewer audits. An optional `leadFallback` takes over planning after a confirmed usage limit and must be a different instance from the lead and all reviewers. An optional `implementerFallback` takes over a quota-limited implementation only after you approve the handoff. Use a separate auditor when your reviewer is also a backup implementer.
-- For `lead`, `implementer`, or `auditor`, pass a non-empty array to choose from an ordered list just before that role starts. For example, `"lead": [{"instanceId":"codex","model":"your-model","when":"surplus","options":[{"id":"reasoningEffort","value":"high"}]},{"instanceId":"codex","model":"your-model"},{"instanceId":"claude","model":"your-claude-model"}]` tries high reasoning effort when there is surplus quota, then the normal configurations in order. For a lead that shares a weekly pool, put the expensive model behind `"when":"paced"` and follow it with a cheaper model at lower effort. For execution, list the high-effort options for your preferred pools with `"when":"surplus"`, followed by ordinary fallbacks. Single model objects use the specified model directly. Inspect the selected candidate and its reason with `t3 workflow show <run> --json`.
+- For `lead`, `implementer`, or `auditor`, pass a non-empty array to choose from an ordered list just before that role starts. For example, `"lead": [{"instanceId":"codex","model":"your-model","when":"surplus","options":[{"id":"reasoningEffort","value":"high"}]},{"instanceId":"codex","model":"your-model"},{"instanceId":"claude","model":"your-claude-model"}]` tries high reasoning effort when there is surplus quota, then the normal configurations in order. For a lead that shares a weekly pool, put the expensive model behind `"when":"paced"` and follow it with a cheaper model at lower effort. For execution, list the high-effort options for your preferred pools with `"when":"surplus"`, followed by ordinary fallbacks. Single model objects use the specified model directly. Inspect the selected candidate and its reason with `zxcz workflow show <run> --json`.
 - The definition provides `git-diff-check` for unstaged whitespace errors, `workflow-tests` for zxcz Code's workflow tests, and `server-typecheck` for its server typecheck. Select a recipe ID in `verification`. The `workflow-tests` and `server-typecheck` recipes execute checkout code and require `"implementationMode": "full-access"` and plan approval. Development verification runs on a POSIX server with a five-minute deadline. Each check records its recipe, attempt, Git HEAD, and a fingerprint of the local changes. The audit must still match that revision for development to complete. The step result gives the full log path outside the project and the last lines on failure.
 - The workflow writes to the registered directory and leaves the changes there for review. It reserves the workspace against other runs of this workflow until completion or cancellation. Avoid editing the same files from other threads during a run.
 - Follow the run and answer approvals in **Workflows**. With `git-diff-check`, set `requirePlanApproval` to `false` if starting the run already approves implementation. Provider command and file permissions still apply. `implementationMode` defaults to `approval-required` and can be set to `auto` or `auto-accept-edits` where the implementation provider supports it. Review, planning, and audit prefer native Plan mode with `reviewMode` (Supervised by default). Providers without advertised native Plan support receive the read-only brief in their default interaction mode with Supervised permissions.
@@ -76,7 +76,7 @@ t3 workflow start personal-development --input "$(cat development.json)" --key p
 
 Optimization proposals are suggestions for a registered project. Submit one yourself or collect them from a bot. The proposal keeps its sources together so you can review the evidence before starting work.
 
-Open **Optimization proposals** in Project Settings for the checkout that owns the proposal, or open **Dispatch console** (**Open dispatch console** in the command palette) to review proposals, active iterations, upstream radar scans, and memory hygiene in one place. Review the description, evidence, and sources, then accept or dismiss the proposal. Reopen a dismissed proposal to return it to **New**. If an autonomous iteration ends as **Reverted** or **Needs attention**, retry it from the proposal view or with `t3 proposals triage <proposal-id> --project <project-id> --revision <n> --disposition accepted --retry`.
+Open **Optimization proposals** in Project Settings for the checkout that owns the proposal, or open **Dispatch console** (**Open dispatch console** in the command palette) to review proposals, active iterations, upstream radar scans, and memory hygiene in one place. Review the description, evidence, and sources, then accept or dismiss the proposal. Reopen a dismissed proposal to return it to **New**. If an autonomous iteration ends as **Reverted** or **Needs attention**, retry it from the proposal view or with `zxcz proposals triage <proposal-id> --project <project-id> --revision <n> --disposition accepted --retry`.
 
 Hand off an accepted proposal to a model from any enabled coding agent, or to a workflow on the checkout's environment if you have terminal access. To use `personal-development`, register the workflow as [described above](#run-multi-agent-development-on-one-machine) and choose lead and reviewer models from different provider instances. The workflow starts in review mode. You can open the resulting thread or run from the proposal's handoff history.
 
@@ -85,9 +85,9 @@ Hand off an accepted proposal to a model from any enabled coding agent, or to a 
 For local projects, **Upstream radar** inspects configured upstream git remotes, scores candidate fixes, and ingests them as deduplicated optimization proposals while tracking the last scanned commit per remote.
 
 ```sh
-t3 radar sources --project your-project-id
-t3 radar scan --project your-project-id --fetch --dry-run
-t3 radar scan --project your-project-id --fetch
+zxcz radar sources --project your-project-id
+zxcz radar scan --project your-project-id --fetch --dry-run
+zxcz radar scan --project your-project-id --fetch
 ```
 
 ### Collect from OpenSWE Muse Bot
@@ -102,7 +102,7 @@ Install the [OpenSWE `muse-bot`](https://github.com/OpenSWE/muse-bot) CLI on the
 Choose which sources to pull in Project Settings, or run this on the server with your registered project ID.
 
 ```sh
-t3 proposals pull-muse --project your-project-id --sources ideas,goals,feed --json
+zxcz proposals pull-muse --project your-project-id --sources ideas,goals,feed --json
 ```
 
 If the result sets `authRequired`, sign in to the Muse CLI on the server and retry. To collect hourly, enable Workflows, copy [`collect-proposals.ts`](../../apps/server/examples/workflows/collect-proposals.ts) into the server's workflows directory, and set `defaultProjectId` to your registered project ID.
@@ -116,25 +116,25 @@ If the result sets `authRequired`, sign in to the Muse CLI on the server and ret
 - For a script running on the server host, use the local CLI.
 
 ```sh
-t3 proposals submit --project your-project-id --title "Reuse build outputs" \
+zxcz proposals submit --project your-project-id --title "Reuse build outputs" \
   --body "Cache the build artifacts used by these checks." --external-id bridge-message-123 --json
 ```
 
 ## CLI commands
 
 ```sh
-t3 workflow start <name> --input '<json>' --key <key>
-t3 workflow list [--status paused] [--tag <tag>] [--subject <url or id>]
-t3 workflow show <run> [--json]
-t3 workflow resume <run>
-t3 workflow cancel <run> [--reason '<why>']
-t3 workflow questions [--kind <kind>]
-t3 workflow signal '{"choice":"yes"}' --run <run> --wait <name>
-t3 workflow signal '<json>' --workflow <name> --channel <channel>
-t3 workflow withdraw --run <run> --wait <name> [--reason '<why>']
-t3 workflow hooks
-t3 workflow store list
-t3 workflow store set <key> '<json>'
+zxcz workflow start <name> --input '<json>' --key <key>
+zxcz workflow list [--status paused] [--tag <tag>] [--subject <url or id>]
+zxcz workflow show <run> [--json]
+zxcz workflow resume <run>
+zxcz workflow cancel <run> [--reason '<why>']
+zxcz workflow questions [--kind <kind>]
+zxcz workflow signal '{"choice":"yes"}' --run <run> --wait <name>
+zxcz workflow signal '<json>' --workflow <name> --channel <channel>
+zxcz workflow withdraw --run <run> --wait <name> [--reason '<why>']
+zxcz workflow hooks
+zxcz workflow store list
+zxcz workflow store set <key> '<json>'
 ```
 
 - `--key` deduplicates starts across retries and version bumps.
@@ -166,13 +166,13 @@ For custom routing, call `T3.quota.read({ instanceIds?, refresh? })` inside a `s
 
 Use `strategy: "codex-pace"` to rank Codex candidates by available headroom and time to renewal. Set `workload: "heavy"` for a step that needs fresh readings from both the five-hour and weekly windows. Reset cards can affect the ranking, and redemption remains manual.
 
-A workflow can opt in to `T3.quota.waitForAvailability` after an exhausted selection or a confirmed usage-limit failure. A parked run shows **Waiting for quota**, survives a server restart, and checks the current quota when it wakes. Use **Resume now** or `t3 workflow resume <run>` to check early. Cancel ends the run and removes the scheduled wake.
+A workflow can opt in to `T3.quota.waitForAvailability` after an exhausted selection or a confirmed usage-limit failure. A parked run shows **Waiting for quota**, survives a server restart, and checks the current quota when it wakes. Use **Resume now** or `zxcz workflow resume <run>` to check early. Cancel ends the run and removes the scheduled wake.
 
 ## Questions, tags, and subjects
 
-- **Question kinds & tags**: Declare `asks: { kindKey: "Label" }` in workflow options and pass `kind` to `ask(...)` to filter open questions under **Needs you** (and `t3 workflow questions --kind <kind>`). Use `tags([...])` to label runs for filtering.
+- **Question kinds & tags**: Declare `asks: { kindKey: "Label" }` in workflow options and pass `kind` to `ask(...)` to filter open questions under **Needs you** (and `zxcz workflow questions --kind <kind>`). Use `tags([...])` to label runs for filtering.
 - **Rich choices & links**: Pass `links: [{ label, url }]` and choice objects `{ value, description, requireReason }` to require an explanation before answering. Answers record `answeredAt` and `answeredBy`.
-- **Subjects**: Call `subject(issueOrPrOrThreadOrUrl)` (or pass `{ subject }` to `start(...)`) to display and link the target item in run lists, issue/PR views, and `t3 workflow list --subject <url>`.
+- **Subjects**: Call `subject(issueOrPrOrThreadOrUrl)` (or pass `{ subject }` to `start(...)`) to display and link the target item in run lists, issue/PR views, and `zxcz workflow list --subject <url>`.
 
 ## Concurrency limits
 
@@ -183,7 +183,7 @@ A workflow can opt in to `T3.quota.waitForAvailability` after an exhausted selec
 ## Triggers
 
 - **Schedules**: `every` runs on an interval; `daily` runs at a local time of day (skipped if missed by >10 minutes while offline).
-- **Webhooks**: Run `t3 workflow hooks` to get each hook's secret path (prepend your server URL). Deduplicates retries by delivery header (e.g. `X-GitHub-Delivery`), rejects bodies >1 MiB, and rate-limits to 60 runs/min (`429`). Blocked if managed policy disables webhooks.
+- **Webhooks**: Run `zxcz workflow hooks` to get each hook's secret path (prepend your server URL). Deduplicates retries by delivery header (e.g. `X-GitHub-Delivery`), rejects bodies >1 MiB, and rate-limits to 60 runs/min (`429`). Blocked if managed policy disables webhooks.
 - **Issues & PRs**: Triggers automatically on new issues or PRs via **Settings → Source control & issues** (polled ~every minute; only items opened after the workflow first loads).
 
 ## Follow runs, agent threads, and failures
