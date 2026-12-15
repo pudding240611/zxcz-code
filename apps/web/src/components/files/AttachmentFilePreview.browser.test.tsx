@@ -294,6 +294,35 @@ describe("bounded binary previews", () => {
     }
   });
 
+  it("uses the file name direction for an archive entry and its preview heading", async () => {
+    const rtlName = "דוח שנתי מפורט לשנה הקודמת.txt";
+    const src = URL.createObjectURL(
+      await new JSZip()
+        .file(rtlName, "שלום")
+        .file("readme.txt", "hello")
+        .generateAsync({ type: "blob" }),
+    );
+    try {
+      await using screen = await render(<BinaryViewer src={src} name="docs.zip" kind="archive" />);
+      const names = () => Array.from(screen.container.querySelectorAll("tbody button > span"));
+      await vi.waitFor(() => expect(names()).toHaveLength(2), 10_000);
+      const rtl = names().find((name) => name.textContent === rtlName)!;
+      const ltr = names().find((name) => name.textContent === "readme.txt")!;
+      expect(getComputedStyle(rtl).direction).toBe("rtl");
+      expect(getComputedStyle(ltr).direction).toBe("ltr");
+      await act(() => rtl.closest("button")!.click());
+      await vi.waitFor(() =>
+        expect(screen.container.querySelector("pre")?.textContent).toBe("שלום"),
+      );
+      const title = Array.from(screen.container.querySelectorAll("span")).find(
+        (span) => span.textContent === rtlName,
+      )!;
+      expect(getComputedStyle(title).direction).toBe("rtl");
+    } finally {
+      URL.revokeObjectURL(src);
+    }
+  });
+
   it("shows 0 bytes for empty archive entries and folders", async () => {
     const zip = new JSZip();
     zip.file("empty.txt", "");
