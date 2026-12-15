@@ -18,6 +18,25 @@ function createBufferLine(text: string, isWrapped = false): TerminalBufferLineLi
 
 describe("extractTerminalLinks", () => {
   it.each([
+    ["SyntaxError: /repo/src/App.jsx: Unexpected token (10:5)", "/repo/src/App.jsx:10"],
+    [
+      "[plugin:vite:react-babel] /repo/src/App.jsx: Missing semicolon. (3:0)",
+      "/repo/src/App.jsx:3",
+    ],
+    ["SyntaxError: /repo/src/App.jsx: Unexpected token (10:5) later", "/repo/src/App.jsx"],
+    ["Note: /repo/src/App.jsx: Unexpected token (10:5)", "/repo/src/App.jsx"],
+    ["SyntaxError: /repo/src/App.jsx: Unexpected token (9007199254740992:1)", "/repo/src/App.jsx"],
+    ["SyntaxError: /repo/src/App.jsx:17:2: Unexpected token (10:5)", "/repo/src/App.jsx:17:2"],
+  ])("preserves a Babel diagnostic link in %j", (line, text) => {
+    const path = line.includes(":17:2:") ? "/repo/src/App.jsx:17:2" : "/repo/src/App.jsx";
+    const start = line.indexOf(path);
+    const links = extractTerminalLinks(line);
+    expect(links).toHaveLength(1);
+    expect(links[0]).toMatchObject({ kind: "path", text, start, end: start + path.length });
+    expect(extractTerminalLinks(line, { continuesBelowViewport: true })[0]?.text).toBe(path);
+  });
+
+  it.each([
     ["  src/styles/partials/_mix.scss 1:19  mix()", "src/styles/partials/_mix.scss", "1:19"],
     [
       "  /fixture/src/styles/main.sass 2:6  root stylesheet",
