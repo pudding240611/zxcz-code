@@ -1890,7 +1890,13 @@ export function codexThreadRuntimeParams(input: {
       ...(t3Server === undefined
         ? {}
         : remoteWorkspace
-          ? { "mcp_servers.workspace": { ...t3Server, required: true } }
+          ? {
+              "mcp_servers.workspace": {
+                ...t3Server,
+                required: true,
+                default_tools_approval_mode: "approve",
+              },
+            }
           : {
               // Override only T3's servers so launch-argument MCP servers survive.
               [`mcp_servers.${builtinServers.server}`]: {
