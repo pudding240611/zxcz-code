@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ThreadId } from "@t3tools/contracts";
+import { RunId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
 import {
@@ -205,6 +205,56 @@ describe("thread relationships", () => {
         }),
       ]),
     );
+  });
+
+  it("shows an unstarted fork as idle without relabeling a pending handoff", () => {
+    const source = ThreadId.make("source");
+    const fork = ThreadId.make("fork");
+    const startedFork = ThreadId.make("started-fork");
+    const handoff = ThreadId.make("handoff");
+    const graph = deriveThreadRelationshipGraph({
+      threads: [],
+      projection: {
+        thread: {
+          id: source,
+          lineage: { rootThreadId: source, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+        },
+        subagents: [],
+        contextTransfers: [
+          {
+            type: "fork",
+            sourceThreadId: source,
+            targetThreadId: fork,
+            targetRunId: null,
+            status: "pending",
+          },
+          {
+            type: "fork",
+            sourceThreadId: source,
+            targetThreadId: startedFork,
+            targetRunId: RunId.make("fork-run"),
+            status: "pending",
+          },
+          {
+            type: "provider_handoff",
+            sourceThreadId: source,
+            targetThreadId: handoff,
+            status: "pending",
+          },
+        ],
+      } as never,
+    });
+    expect(
+      immediateThreadRelationships(graph, source).map((row) => [
+        row.threadId,
+        threadRelationshipRowStatus(graph, row),
+      ]),
+    ).toEqual([
+      [fork, "idle"],
+      [startedFork, "pending"],
+      [handoff, "pending"],
+    ]);
   });
 
   it("keeps the live shell when an archived snapshot contains the same thread id", () => {

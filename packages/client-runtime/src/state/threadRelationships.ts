@@ -122,7 +122,11 @@ export function deriveThreadRelationshipGraph(input: {
         sourceThreadId: transfer.sourceThreadId,
         targetThreadId: transfer.targetThreadId,
         kind: "transfer",
-        status: transfer.status,
+        // The pending fork transfer does not represent a queued turn.
+        status:
+          transfer.type === "fork" && transfer.status === "pending" && transfer.targetRunId === null
+            ? "idle"
+            : transfer.status,
       });
     }
   }
