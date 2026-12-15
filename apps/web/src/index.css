@@ -771,6 +771,15 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
+/* Forced colors suppresses box-shadow rings. Keep explicit popup wrapper exceptions. */
+@media (forced-colors: active) {
+  :focus-visible:not(
+    :where([data-slot="menu-popup"], [data-slot="select-popup"], [data-slot="popover-popup"])
+  ) {
+    outline: 2px solid;
+  }
+}
+
 @layer components {
   /* AnimatedHeight owns resizing for its contents. Nested collapsibles must
      expose their final layout immediately, otherwise each animation frame
@@ -2588,9 +2597,12 @@ code {
   margin: 0;
 }
 
-.composer-tiptap:focus,
-.composer-tiptap .ProseMirror:focus {
-  outline: none;
+/* Preserve the shared keyboard focus outline when system colors are forced. */
+@media (forced-colors: none) {
+  .composer-tiptap:focus,
+  .composer-tiptap .ProseMirror:focus {
+    outline: none;
+  }
 }
 
 .composer-tiptap :not(pre) > code {
