@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { CommandId, type Project, ProjectId } from "@t3tools/contracts";
+import { CommandId, type Project, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -28,14 +28,26 @@ describe("mutateProjectWithClone", () => {
   it.effect("keeps the clone when deletion is rejected", () =>
     Effect.gen(function* () {
       const rejected = new ProjectNotEmptyError({ projectId });
+      const confirmation = {
+        expectedThreadIds: [ThreadId.make("thread-shown")],
+        snapshotSequence: 12,
+      };
       const result = yield* mutateProjectWithClone(
         {
           create: () => Effect.die("unused"),
           update: () => Effect.die("unused"),
-          delete: () => Effect.fail(rejected),
+          delete: (input) => {
+            expect(input).toMatchObject(confirmation);
+            return Effect.fail(rejected);
+          },
         },
         { discard: () => Effect.die("must not discard a project that still exists") },
-        { type: "project.delete", commandId: CommandId.make("rejected-delete"), projectId },
+        {
+          type: "project.delete",
+          commandId: CommandId.make("rejected-delete"),
+          projectId,
+          ...confirmation,
+        },
       ).pipe(Effect.flip);
 
       expect(result).toBe(rejected);
