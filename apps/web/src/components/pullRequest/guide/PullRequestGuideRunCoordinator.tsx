@@ -207,7 +207,11 @@ function watchGuideRun(
     { immediate: true },
   );
   subscribing = false;
-  const timer = setInterval(() => registry.refresh(atom), RUN_POLL_MS);
+  const timer = setInterval(() => {
+    // Refresh interrupts a read already in flight for this guide.
+    if (registry.get(atom).waiting) return;
+    registry.refresh(atom);
+  }, RUN_POLL_MS);
   return () => {
     clearInterval(timer);
     unsubscribe();
