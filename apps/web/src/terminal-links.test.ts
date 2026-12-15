@@ -274,6 +274,48 @@ describe("extractTerminalLinks", () => {
   });
 
   it.each([
+    [
+      "Fatal error: Unexpectedly found nil: file App/ContentView.swift, line 42",
+      "App/ContentView.swift",
+      42,
+    ],
+    ["Assertion failed: (x > 0), function main, file src/main.c, line 10.", "src/main.c", 10],
+    [
+      "Fatal error: unexpected state: file /fixture/App/Model.swift, line 7. ",
+      "/fixture/App/Model.swift",
+      7,
+    ],
+  ])("keeps the Swift or macOS runtime diagnostic line in %j", (line, path, row) => {
+    const start = line.indexOf(path);
+    expect(extractTerminalLinks(line)).toEqual([
+      { kind: "path", text: `${path}:${row}`, start, end: start + path.length },
+    ]);
+  });
+
+  it.each([
+    ["wrote file App/ContentView.swift, line 42", "App/ContentView.swift"],
+    ["Fatal error: looking at file App/ContentView.swift, line 42", "App/ContentView.swift"],
+    ["Fatal error: failed: file App/ContentView.swift, line 42 of output", "App/ContentView.swift"],
+    ["Fatal error: failed: file App/ContentView.swift, line 0", "App/ContentView.swift"],
+    [
+      "Fatal error: failed: file App/ContentView.swift, line 9007199254740992",
+      "App/ContentView.swift",
+    ],
+    ["Fatal error: failed: file App/ContentView.swift:5:3, line 42", "App/ContentView.swift:5:3"],
+  ])("leaves the existing runtime diagnostic link unchanged in %j", (line, path) => {
+    const start = line.indexOf(path);
+    expect(extractTerminalLinks(line)).toEqual([
+      { kind: "path", text: path, start, end: start + path.length },
+    ]);
+  });
+
+  it("does not add a runtime diagnostic link for a previously unrecognized file name", () => {
+    expect(extractTerminalLinks("Fatal error: failed: file ContentView.swift, line 42")).toEqual(
+      [],
+    );
+  });
+
+  it.each([
     ["./main.go:10:5: undefined: x", "./main.go:10:5"],
     ["/home/dev/app/src/main.c:10:5: error: expected ';'", "/home/dev/app/src/main.c:10:5"],
     ["C:\\dev\\app\\src\\main.c:10:5: error: expected ';'", "C:\\dev\\app\\src\\main.c:10:5"],

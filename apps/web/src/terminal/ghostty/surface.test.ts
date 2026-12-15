@@ -1051,6 +1051,17 @@ describe("terminalLinkAtPositionWithRange", () => {
     expect(terminalLinkAtPositionWithRange(tailCut, 0, 8)).toBeNull();
     const complete = [row("https://t3.codes", false), row("", false)];
     expect(terminalLinkAtPositionWithRange(complete, 0, 8)?.text).toBe("https://t3.codes");
+    const sourcePath = "App/ContentView.swift";
+    const swiftDiagnostic = `Fatal error: nil: file ${sourcePath}, line 4`;
+    const sourceColumn = swiftDiagnostic.indexOf(sourcePath);
+    const partialDiagnostic = [row(swiftDiagnostic, false, true)];
+    expect(terminalLinkAtPositionWithRange(partialDiagnostic, 0, sourceColumn)?.text).toBe(
+      sourcePath,
+    );
+    const completeDiagnostic = [...partialDiagnostic, row("2", true)];
+    expect(terminalLinkAtPositionWithRange(completeDiagnostic, 0, sourceColumn)?.text).toBe(
+      `${sourcePath}:42`,
+    );
     const wideFull: GhosttyRow = {
       cells: [
         { ...cell("🙂"), wide: 1 },

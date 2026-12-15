@@ -51,6 +51,9 @@ const POSITIONS_ONLY_PATTERN = /^(?::\d+)+$/u;
 const SASS_FRAME_INDENT = /^[ \t]+(?=\S)/u;
 const SASS_FRAME_POSITION =
   /^ (?<position>(?<row>[1-9]\d{0,15}):(?<column>[1-9]\d{0,15}))(?= {2,}\S)/u;
+// Swift traps and macOS C asserts put the line number after the source path.
+const RUNTIME_DIAGNOSTIC_ROW = /^, line ([1-9]\d{0,15})\.?[ \t]*$/u;
+const ASSERT_SOURCE_PATH = /\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|m|mm)$/iu;
 // The `(line)` or `(line,col)` that MSBuild, MSVC and PHP stack frames put right after a file name.
 const PARENTHESIZED_POSITION_PATTERN = /(?<![\\/])\((\d+)(?:,(\d+))?\)$/u;
 const TRAILING_PUNCTUATION_PATTERN = /[.,;!?]+$/;
@@ -98,9 +101,16 @@ function collectMatches(
   kind: TerminalLinkKind,
   pattern: RegExp,
   existing: TerminalLinkMatch[],
+  inferRuntimeRow = false,
 ): TerminalLinkMatch[] {
   const matches: TerminalLinkMatch[] = [];
   const sassPathStart = kind === "path" ? SASS_FRAME_INDENT.exec(line)?.[0].length : undefined;
+  const runtimeFilePrefix =
+    inferRuntimeRow && line.startsWith("Fatal error: ")
+      ? ": file "
+      : inferRuntimeRow && line.startsWith("Assertion failed: ")
+        ? ", file "
+        : undefined;
   pattern.lastIndex = 0;
 
   for (const rawMatch of line.matchAll(pattern)) {
@@ -135,9 +145,23 @@ function collectMatches(
       Number.isSafeInteger(Number(sassLocation.column))
         ? sassLocation.position
         : undefined;
+    const runtimeRow =
+      runtimeFilePrefix !== undefined &&
+      quotedPath === undefined &&
+      line.startsWith(runtimeFilePrefix, start - runtimeFilePrefix.length) &&
+      (runtimeFilePrefix === ": file "
+        ? /\.swift$/iu.test(trimmed)
+        : ASSERT_SOURCE_PATH.test(trimmed))
+        ? RUNTIME_DIAGNOSTIC_ROW.exec(afterPath)?.[1]
+        : undefined;
+    const position =
+      sassPosition ??
+      (runtimeRow !== undefined && Number.isSafeInteger(Number(runtimeRow))
+        ? runtimeRow
+        : undefined);
     const text =
-      sassPosition !== undefined
-        ? trimmed + ":" + sassPosition
+      position !== undefined
+        ? trimmed + ":" + position
         : kind === "path" && /^:\s+(?:error|warning) TS\d+:/u.test(afterPath)
           ? trimmed.replace(/\((\d+),(\d+)\)$/, ":$1:$2")
           : trimmed;
@@ -169,7 +193,10 @@ function collectMatches(
   return matches;
 }
 
-export function extractTerminalLinks(line: string): TerminalLinkMatch[] {
+export function extractTerminalLinks(
+  line: string,
+  { continuesBelowViewport = false }: { readonly continuesBelowViewport?: boolean } = {},
+): TerminalLinkMatch[] {
   const promptPath = POWERSHELL_PROMPT_PATH_PATTERN.exec(line)?.[1];
   const promptMatches: TerminalLinkMatch[] = promptPath
     ? [{ kind: "path", text: promptPath, start: 3, end: 3 + promptPath.length }]
@@ -187,11 +214,13 @@ export function extractTerminalLinks(line: string): TerminalLinkMatch[] {
     ...promptMatches,
     ...urlMatches,
   ]);
-  const pathMatches = collectMatches(line, "path", FILE_PATH_PATTERN, [
-    ...promptMatches,
-    ...urlMatches,
-    ...quotedMatches,
-  ]);
+  const pathMatches = collectMatches(
+    line,
+    "path",
+    FILE_PATH_PATTERN,
+    [...promptMatches, ...urlMatches, ...quotedMatches],
+    !continuesBelowViewport,
+  );
   return [...promptMatches, ...urlMatches, ...quotedMatches, ...pathMatches]
     .filter(
       (match) =>
