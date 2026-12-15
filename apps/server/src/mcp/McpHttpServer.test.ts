@@ -1646,6 +1646,24 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
           expect.soft(response.status, `${kind} ${scheme}`).toBe(200);
         }
       }
+      const release = registry.remoteRoutes!.bind(
+        threadId,
+        {
+          workspaceKind: "remote",
+          backend: "mcp",
+          mcpEndpoint: "http://127.0.0.1:18480/mcp",
+          remoteProject: "agent:seattle:repo",
+          runnerId: "seattle",
+          access: "read-only",
+        },
+        { handle: async () => ({ serverInfo: { name: "workspace" } }), close: () => {} },
+      );
+      const remoteResponse = yield* initialize(issued.config.authorizationHeader);
+      expect(yield* remoteResponse.json).toMatchObject({
+        result: { serverInfo: { name: "workspace" } },
+      });
+      release();
+      expect((yield* initialize(issued.config.authorizationHeader)).status).toBe(403);
       messages.length = 0;
       for (const [authorization, reason] of [
         [undefined, "missing_authorization_header"],

@@ -190,6 +190,15 @@ function startWithMissingWorktree(
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
         Layer.succeed(FileSystem.FileSystem, {
           exists: () => Effect.succeed(worktreeExists),
+          readFileString: (target: string) =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "readFileString",
+                pathOrDescriptor: target,
+              }),
+            ),
           lstat: (target: string) =>
             Effect.fail(
               PlatformError.systemError({

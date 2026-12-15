@@ -8,7 +8,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
+import { normalizedBinding } from "./RemoteBinding.ts";
 import { ServerConfig } from "../config.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -20,13 +20,6 @@ const HubPidRecord = Schema.Struct({
   procStartTime: Schema.optional(Schema.String),
 });
 const decodeHubPidRecord = Schema.decodeUnknownEffect(Schema.fromJsonString(HubPidRecord));
-
-const LegacyBindingFile = Schema.Struct({
-  projects: Schema.Record(Schema.String, Schema.Unknown),
-});
-const decodeLegacyBindingFile = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(LegacyBindingFile),
-);
 
 export const RETIRED_WEBCODEX_PROJECT_ERROR =
   "This project was bound to deprecated WebCodex remote workspace and cannot run against its placeholder checkout. Remove this project or create a native project on the host where the repository lives.";
@@ -157,24 +150,7 @@ export const cleanupRetiredWebCodexArtifacts = Effect.fn(
   }
 });
 
-/**
- * Returns true when `stateDir/remote-workspace.json` still records a retired
- * WebCodex binding for `projectId`, preventing silent fallback to a placeholder directory.
- */
-export const isRetiredWebCodexProject = Effect.fn("RetiredWebCodexGuard.isRetiredWebCodexProject")(
-  function* (projectId: ProjectId) {
-    const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
-    const path = yield* Effect.serviceOption(Path.Path);
-    const config = yield* Effect.serviceOption(ServerConfig);
-    if (Option.isNone(fs) || Option.isNone(path) || Option.isNone(config)) return false;
-    const bindingFile = path.value.join(config.value.stateDir, remoteWorkspaceBindingFile);
-
-    const raw = yield* fs.value.readFileString(bindingFile).pipe(Effect.option);
-    if (Option.isNone(raw)) return false;
-
-    const decoded = yield* decodeLegacyBindingFile(raw.value).pipe(Effect.option);
-    if (Option.isNone(decoded)) return false;
-
-    return Object.hasOwn(decoded.value.projects, projectId);
-  },
-);
+export const isRetiredWebCodexProject = (
+  projects: Readonly<Record<string, unknown>>,
+  projectId: ProjectId,
+) => Object.hasOwn(projects, projectId) && normalizedBinding(projects[projectId]) === undefined;

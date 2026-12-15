@@ -245,6 +245,8 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
 export interface ProviderSessionManagerV2Shape {
+  readonly remoteRoutes?: McpSessionRegistry.McpSessionRegistryShape["remoteRoutes"];
+  readonly remoteSupported?: (instance: ProviderInstanceId) => Effect.Effect<boolean>;
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
     readonly threadId: ThreadId;
@@ -3298,6 +3300,14 @@ export const layerWithOptions = (
       );
 
       return ProviderSessionManagerV2.of({
+        remoteRoutes: mcpSessionRegistry.remoteRoutes,
+        remoteSupported: (instance) =>
+          registry.get(instance).pipe(
+            Effect.map((adapter) =>
+              ["codex", "claudeAgent", "antigravity"].includes(adapter.driver),
+            ),
+            Effect.orElseSucceed(() => false),
+          ),
         shutdown,
         open: (input) =>
           sessionOpen.withLock(

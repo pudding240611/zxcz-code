@@ -2671,6 +2671,7 @@ const makeSubagentDeviceInstructions =
     });
 
 export function makeClaudeQueryOptions(input: {
+  readonly remoteWorkspace?: boolean | undefined;
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
   readonly nativeThreadId: string;
@@ -2803,6 +2804,7 @@ export function makeClaudeQueryOptions(input: {
     // T3 names threads; a supplied title skips Claude's redundant naming request.
     ...(input.title === undefined ? {} : { title: input.title }),
     tools: claudeAgentSdkQueryToolsForSdk(selectedTools),
+    ...(input.remoteWorkspace ? { strictMcpConfig: true } : {}),
     permissionMode:
       (launchArgPermissionMode as PermissionMode | null | undefined) ??
       (launchArgSkipPermissions === null || launchArgSkipPermissions === "true"
@@ -14517,11 +14519,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
             readOnlySandbox:
+              !turnInput.runtimePolicy.remoteWorkspace &&
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
             ...(queryPolicy.allowedTools === undefined
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
-            ...(existingMcpServerNames === undefined ? {} : { existingMcpServerNames }),
+            ...(turnInput.runtimePolicy.remoteWorkspace || existingMcpServerNames === undefined
+              ? {}
+              : { existingMcpServerNames }),
           });
           const builtinMcpServerName =
             mcpOverrides.mcpServers === undefined
@@ -14744,7 +14749,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : undefined,
               shouldResume,
             ),
-            tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+            remoteWorkspace: turnInput.runtimePolicy.remoteWorkspace,
+            tools: turnInput.runtimePolicy.remoteWorkspace
+              ? []
+              : (queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS),
             ...(mcpOverrides.allowedTools === undefined
               ? {}
               : { allowedTools: mcpOverrides.allowedTools }),

@@ -39,3 +39,35 @@ Keep deployment, runner upgrades and credentials outside the integration. Never 
 the managed Hub, installer or deep integration removed by PR #22. Legacy placeholder
 records remain blocked. Three-provider acceptance against `agent:seattle:renewal-radar`
 follows the Git and job work.
+
+## Provisioning the first two modules
+
+Use a dedicated server project ID. Set its workspace root to an existing, empty physical
+directory ending in `/.zxcz-remote/<project-id>`. Mount it read-only and remove all write
+bits. Keep the parent under administrator control. Never repurpose a native thread or
+point the binding at a checkout. Add an entry to the server's state-directory
+`remote-workspace.json`, preserving all retired entries.
+
+```json
+{
+  "projects": {
+    "example-id": {
+      "workspaceKind": "remote",
+      "backend": "mcp",
+      "mcpEndpoint": "http://127.0.0.1:18480/mcp",
+      "remoteProject": "agent:seattle:renewal-radar",
+      "runnerId": "seattle",
+      "access": "read-only"
+    }
+  }
+}
+```
+
+Store a project-scoped bearer token in `workspace-<project-id>.token` in the server's
+secrets directory with mode 0600. Keep this file out of the provider sandbox. The endpoint
+is pinned to the pilot loopback address. Start a fresh thread with built-in MCP enabled.
+Only a top-level full-access thread outside plan mode on a `write` binding may edit or
+execute commands. Children must use the same project and receive read-only access.
+Provision an immutable runner checkout before starting a blind review. In this phase the
+workbench writer lock covers one server process and one turn. Keep other writers out
+at the execution layer. Re-read source in a new turn before editing masked content.

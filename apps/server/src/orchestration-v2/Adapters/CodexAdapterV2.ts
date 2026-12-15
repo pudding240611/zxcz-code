@@ -1835,6 +1835,20 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(input.runtimePolicy?.remoteWorkspace
+        ? {
+            "features.shell_tool": false,
+            "features.unified_exec": false,
+            "features.apply_patch_freeform": false,
+            "features.multi_agent": false,
+            ...Object.fromEntries(
+              Array.from(input.configuredMcpServers ?? [], (name) => [
+                "mcp_servers." + name,
+                { enabled: false },
+              ]),
+            ),
+          }
+        : {}),
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
       ...(input.threadId === null
         ? {}
@@ -1850,20 +1864,22 @@ function codexThreadRuntimeParams(input: {
           }),
       ...(t3Server === undefined
         ? {}
-        : {
-            // Override only T3's servers so launch-argument MCP servers survive.
-            [`mcp_servers.${builtinServers.server}`]: {
-              ...t3Server,
-              disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
-            },
-            // Code Mode runs a blocking wait or delegate wait as a nested call, and the model
-            // keeps polling it. A second, direct-only registration makes it a plain tool call.
-            [`mcp_servers.${builtinServers.directServer}`]: {
-              ...t3Server,
-              enabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
-              omit_tools_from: ["code_mode", "deferred"],
-            },
-          }),
+        : input.runtimePolicy?.remoteWorkspace
+          ? { "mcp_servers.workspace": { ...t3Server, required: true } }
+          : {
+              // Override only T3's servers so launch-argument MCP servers survive.
+              [`mcp_servers.${builtinServers.server}`]: {
+                ...t3Server,
+                disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
+              },
+              // Code Mode runs a blocking wait or delegate wait as a nested call, and the model
+              // keeps polling it. A second, direct-only registration makes it a plain tool call.
+              [`mcp_servers.${builtinServers.directServer}`]: {
+                ...t3Server,
+                enabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
+                omit_tools_from: ["code_mode", "deferred"],
+              },
+            }),
     },
   };
 }

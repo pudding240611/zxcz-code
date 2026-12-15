@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import { loadBindings, prepareRemote, normalizedBinding } from "./RemoteBinding.ts";
 import { ServerConfig } from "../config.ts";
 import {
   cleanupRetiredWebCodexArtifacts,
@@ -32,12 +33,35 @@ it.effect("detects projects recorded in leftover remote-workspace.json", () =>
           url: "https://hub.example.test",
           projects: {
             "project-bound": "wc-proj-1",
+            "project-remote": {
+              workspaceKind: "remote",
+              backend: "mcp",
+              mcpEndpoint: "http://127.0.0.1:18480/mcp",
+              remoteProject: "agent:seattle:repo",
+              runnerId: "seattle",
+              access: "read-only",
+            },
           },
         }),
       );
 
-      assert.isTrue(yield* isRetiredWebCodexProject(ProjectId.make("project-bound")));
-      assert.isFalse(yield* isRetiredWebCodexProject(ProjectId.make("project-native")));
+      const bindings = yield* loadBindings();
+      assert.isTrue(isRetiredWebCodexProject(bindings, ProjectId.make("project-bound")));
+      assert.isFalse(isRetiredWebCodexProject(bindings, ProjectId.make("project-native")));
+      assert.isFalse(isRetiredWebCodexProject(bindings, ProjectId.make("project-remote")));
+      const binding = normalizedBinding(bindings["project-remote"]);
+      assert.isDefined(binding);
+      const placeholder = path.join(baseDir, ".zxcz-remote", "project-remote");
+      yield* fs.makeDirectory(placeholder, { recursive: true });
+      const attempt = prepareRemote(binding!, placeholder);
+      const writable = yield* Effect.flip(attempt);
+      assert.equal(writable._tag, "RemoteWorkspaceUnavailable");
+      yield* fs.writeFileString(path.join(placeholder, ".env"), "example");
+      yield* fs.chmod(placeholder, 0o555);
+      const occupied = yield* Effect.flip(attempt).pipe(
+        Effect.ensuring(fs.chmod(placeholder, 0o755).pipe(Effect.orDie)),
+      );
+      assert.equal(occupied._tag, "RemoteWorkspaceUnavailable");
     }).pipe(Effect.provide(makeTestLayer(baseDir)));
   }).pipe(Effect.provide(NodeServices.layer)),
 );

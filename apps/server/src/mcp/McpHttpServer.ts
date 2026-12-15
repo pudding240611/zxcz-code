@@ -99,6 +99,7 @@ import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
+import { RemoteRoutes, unavailable } from "../workspace/RemoteBinding.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
@@ -543,6 +544,32 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    const remote =
+      admitted.thread && registry.remoteRoutes instanceof RemoteRoutes
+        ? registry.remoteRoutes.get(admitted.thread.threadId)
+        : undefined;
+    if (remote !== undefined) {
+      if (!remote || request.method !== "POST") return HttpServerResponse.empty({ status: 403 });
+      const message = yield* request.json.pipe(Effect.orElseSucceed(() => undefined));
+      if (!Predicate.isObject(message) || !("id" in message))
+        return HttpServerResponse.empty({ status: 202 });
+      const id = message.id;
+      if (typeof id !== "string" && typeof id !== "number")
+        return HttpServerResponse.empty({ status: 400 });
+      const result = yield* Effect.tryPromise({
+        try: () => remote.handle(message),
+        catch: unavailable,
+      }).pipe(Effect.option);
+      return HttpServerResponse.jsonUnsafe(
+        Option.isSome(result)
+          ? { jsonrpc: "2.0", id, result: result.value }
+          : {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: "Remote workspace request denied or unavailable." },
+            },
+      );
+    }
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(

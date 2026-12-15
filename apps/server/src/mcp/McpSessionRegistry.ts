@@ -1,3 +1,4 @@
+import { RemoteRoutes } from "../workspace/RemoteBinding.ts";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -28,6 +29,7 @@ export interface McpIssuedCredential {
 }
 
 export interface McpSessionRegistryShape {
+  readonly remoteRoutes?: RemoteRoutes;
   readonly issue: (request: McpCredentialRequest) => Effect.Effect<McpIssuedCredential>;
   readonly resolve: (
     rawToken: string,
@@ -206,6 +208,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     }));
 
   return McpSessionRegistry.of({
+    remoteRoutes: new RemoteRoutes(),
     issue,
     resolve,
     touch,
