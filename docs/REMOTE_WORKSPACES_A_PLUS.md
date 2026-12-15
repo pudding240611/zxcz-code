@@ -41,9 +41,11 @@ records remain blocked.
 
 Modules 1 and 2 have passed live three-provider acceptance (Codex, Claude, and Antigravity)
 against `agent:seattle:renewal-radar` on `v0.1.14-fork.39` (PR #47-#50), including:
+
 - `webcodex v0.5.1` CLI surface tool allowlisting (`search_project_texts`) and startup probing (PR #48);
 - `default_tools_approval_mode: "approve"` scoped exclusively to remote `mcp_servers.workspace` under Codex `approvalPolicy: "never"` (PR #49);
 - copying `antigravity-oauth-token` and `installation_id` into isolated per-run `remote-gemini-home` profiles (PR #50).
+
 Remote Git Adapter (Module 3) and Remote Job Bridge (Module 4) remain the next phase.
 
 ## Provisioning the first two modules
