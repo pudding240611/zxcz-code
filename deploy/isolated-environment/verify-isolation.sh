@@ -79,10 +79,14 @@ identity() {
 }
 
 hostname_and_clock() {
-  local host
-  host=$(hostname) || return 1
-  [[ $host != devbox ]] || return 1
-  "$engine" exec "$server" sh -ec 'test "$(hostname)" = devbox && test "$TZ" = UTC && test "$(date +%Z)" = UTC'
+  local host configured
+  host=$(hostname | LC_ALL=C tr '[:upper:]' '[:lower:]') || return 1
+  configured=$("$engine" inspect --format '{{.Config.Hostname}}' "$server") || return 1
+  [[ -n $host && $configured =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
+  [[ $configured != "${host%%.*}" ]] || return 1
+  "$engine" exec "$server" sh -ec '
+    test "$(hostname)" = "$1" && test "$TZ" = UTC && test "$(date +%Z)" = UTC
+  ' sh "$configured"
 }
 
 sensitive_paths() {

@@ -6,7 +6,7 @@ services:
       context: .
       dockerfile: ${ZX_DOCKERFILE:-Dockerfile}
       target: server
-    hostname: devbox
+    hostname: ${ZXCZ_ENVIRONMENT_NAME:-devbox}
     init: true
     working_dir: /workspace/project
     environment:

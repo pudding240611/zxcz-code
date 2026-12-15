@@ -11,6 +11,8 @@
 1. **选引擎。** Linux 用 [rootless Docker](https://docs.docker.com/engine/security/rootless/) 和 Docker Compose v2，或 rootless Podman 加 Compose provider。Podman 的基本模式把下方 `docker compose` 换成 `podman compose`，自检前加 `ENGINE=podman`。Apple Silicon Mac 用 OrbStack 或 Colima 的 Linux VM，使用原生 ARM64。只共享专用检出，不额外挂载主目录。
 2. **授权目录。** 进入 `deploy/isolated-environment`，运行 `cp .env.example .env`。在 `.env` 为每个环境填写不同且稳定的 `COMPOSE_PROJECT_NAME`，需要时改 `HOST_PORT`。Compose 会为该项目创建专用状态卷，不要给不同的检出复用同一个项目名。用以下命令检查并设置项目路径，检查失败就不要启动。不要选包含个人密钥的目录，或 `.git` 指向授权目录之外的 linked worktree。
 
+   如需在「已链接环境」里区分多个容器，可在 `.env` 填 `ZXCZ_ENVIRONMENT_NAME=devbox-a` 或 `devbox-b`；留空仍为 `devbox`。使用 1–63 个小写字母、数字或连字符，首尾用字母或数字。请用中性代号，不要填真实主机名、用户名或域名。此项只改容器 hostname，不改 Compose 项目名和状态卷；`docker compose config` 可预览，容器重建后才生效。自检核对运行中容器的配置和实际 hostname，不读取未应用的编辑。
+
    ```sh
    PROJECT_DIR=$(bash verify-isolation.sh --check-project /absolute/path/to/project) &&
      export PROJECT_DIR
