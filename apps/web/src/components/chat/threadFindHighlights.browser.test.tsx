@@ -11,6 +11,15 @@ function row(html: string) {
 }
 
 describe("collectThreadFindRanges", () => {
+  it("highlights the whole decomposed match across inline spans", () => {
+    const container = row("café caf<span>e</span><span>\u0301</span>!");
+    const ranges = collectThreadFindRanges(container, "café");
+    expect(ranges.map(({ occurrence, range }) => [occurrence, range.toString()])).toEqual([
+      [0, "café"],
+      [1, "cafe\u0301"],
+    ]);
+  });
+
   it("finds matches split across inline token spans, in order", () => {
     const container = row(
       "<pre><code><span>con</span><span>st</span> a = <span>c</span>onst; const</code></pre>",

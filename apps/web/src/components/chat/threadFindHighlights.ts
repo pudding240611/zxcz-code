@@ -1,4 +1,4 @@
-import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
+import { forEachThreadSearchOccurrence } from "@t3tools/shared/threadSearch";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
 
@@ -32,20 +32,21 @@ export function collectThreadFindRanges(container: HTMLElement, query: string): 
     const flush = () => {
       let startIndex = 0;
       let endIndex = 0;
-      for (const offset of findThreadSearchOccurrences(text, query)) {
+      forEachThreadSearchOccurrence(text, query, (offset, length) => {
+        const endOffset = offset + length;
         while (startIndex < nodes.length && nodes[startIndex]!.end <= offset) startIndex++;
         if (endIndex < startIndex) endIndex = startIndex;
-        while (endIndex < nodes.length && nodes[endIndex]!.end < offset + query.length) endIndex++;
+        while (endIndex < nodes.length && nodes[endIndex]!.end < endOffset) endIndex++;
         const start = nodes[startIndex];
         const end = nodes[endIndex];
-        if (!start || !end) continue;
+        if (!start || !end) return;
         const range = container.ownerDocument.createRange();
         range.setStart(start.node, offset - start.start);
-        range.setEnd(end.node, offset + query.length - end.start);
+        range.setEnd(end.node, endOffset - end.start);
         const occurrence = occurrenceByRowId.get(rowId) ?? 0;
         ranges.push({ rowId, occurrence, range });
         occurrenceByRowId.set(rowId, occurrence + 1);
-      }
+      });
       text = "";
       nodes = [];
     };
