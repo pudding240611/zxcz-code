@@ -6912,7 +6912,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(ownRequest === undefined
                 ? { appName: described.appName }
                 : { pushHooks: ownRequest.pushHooks }),
-              options: described.options,
+              // A persisted Codex choice cannot outlive this thread's own MCP server override.
+              options:
+                ownRequest === undefined
+                  ? described.options
+                  : described.options.filter((option) => option.decision !== "acceptAlways"),
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
             yield* Ref.update(pendingRuntimeRequests, (current) => {

@@ -2163,11 +2163,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each([
+    { serverName: "workspace", asked: true, expected: { own: true } },
+    { serverName: "workspace-direct", asked: true, expected: { own: true } },
     { serverName: "t3-code", asked: true, expected: { own: true } },
-    { serverName: "t3-code-direct", asked: true, expected: { own: true } },
     // A server zxcz Code did not register, or a request zxcz Code did not make: named as ever.
     { serverName: "deploys", asked: true, expected: { own: false } },
-    { serverName: "t3-code", asked: false, expected: { own: false } },
+    { serverName: "workspace", asked: false, expected: { own: false } },
   ] as const)(
     "shows an approval from $serverName (asked by zxcz Code: $asked) as zxcz Code's own: $expected.own",
     ({ serverName, asked, expected }) =>
@@ -2202,6 +2203,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                     serverName,
                     mode: "form",
                     message,
+                    _meta: { persist: ["session", "always"] },
                     requestedSchema: { type: "object", properties: {} },
                   },
                 },
@@ -2249,6 +2251,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         const item = card?.type === "turn_item.updated" ? card.turnItem : undefined;
         assert.deepInclude(item, { prompt: message });
+        const decisions =
+          item?.type === "approval_request"
+            ? (item.options?.map((option) => option.decision) ?? [])
+            : [];
+        assert.include(decisions, "accept");
+        assert.include(decisions, "acceptForSession");
+        assert.equal(decisions.includes("acceptAlways"), !expected.own);
         if (expected.own) {
           assert.deepInclude(item, { pushHooks });
           assert.notProperty(item, "appName");
