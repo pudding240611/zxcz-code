@@ -14,6 +14,12 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { act, render } from "../../test/render";
 import { GitActionsControl, PublishRepositoryDialog } from "./GitActionsControl";
 
+const locale = vi.hoisted(() => ({ current: "en" }));
+vi.mock(import("~/i18n/I18nProvider"), async (original) => ({
+  ...(await original()),
+  useFormattingLocale: () => locale.current,
+}));
+
 const publish = vi.hoisted(() => ({ run: vi.fn() }));
 const commit = vi.hoisted(() => ({
   status: undefined as VcsStatusResult | undefined,
@@ -69,6 +75,66 @@ function setup() {
   publish.run.mockReset();
   publish.run.mockReturnValue(new Promise(() => {}));
 }
+
+it.each([
+  { locale: "de", counts: ["+1.234", "-2.345"], view: "row" },
+  { locale: "de", counts: ["+1.234", "-2.345"], view: "tooltip" },
+  { locale: "en", counts: ["+1,234", "-2,345"], view: "row" },
+])(
+  "formats Changes $view counts in the app language ($locale)",
+  async ({ locale: language, counts, view }) => {
+    setup();
+    locale.current = language;
+    commit.status = {
+      isRepo: true,
+      hasPrimaryRemote: false,
+      isDefaultRef: true,
+      refName: "main",
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [{ path: "fixture.ts", insertions: 1234, deletions: 2345 }],
+        insertions: 1234,
+        deletions: 2345,
+      },
+      hasUpstream: false,
+      aheadCount: 0,
+      behindCount: 0,
+      pr: null,
+    };
+    try {
+      await using screen = await render(
+        <GitActionsControl
+          threadRef={{ environmentId: EnvironmentId.make("test"), threadId: ThreadId.make("test") }}
+          target={{ key: "repo", cwd: "/repo", name: "Repo" }}
+          showActions={false}
+          onOpenChanges={() => {}}
+        />,
+      );
+      const changes = screen.getByRole("button", { name: /^Changes/ });
+      if (view === "row") {
+        expect(
+          Array.from(
+            changes.element().querySelectorAll(".tabular-nums span"),
+            (node) => node.textContent,
+          ),
+        ).toEqual(counts);
+        return;
+      }
+      await page.elementLocator(changes.element().querySelector(".tabular-nums")!).hover();
+      const total = page.getByText("Total", { exact: true });
+      await expect.element(total).toBeVisible();
+      expect(
+        Array.from(
+          total.element().parentElement!.querySelectorAll(".text-right"),
+          (node) => node.textContent,
+        ),
+      ).toEqual([...counts, ...counts]);
+    } finally {
+      locale.current = "en";
+      commit.status = undefined;
+    }
+  },
+);
 
 it("keeps composition Enter in the repository path from publishing", async () => {
   setup();
