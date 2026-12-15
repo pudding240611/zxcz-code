@@ -12,6 +12,9 @@ const GENERATED_FILE_NAMES = new Set([
   "bun.lockb",
   "Cargo.lock",
   "go.sum",
+  "go.work.sum",
+  "pixi.lock",
+  "MODULE.bazel.lock",
   "composer.lock",
   "Gemfile.lock",
 ]);

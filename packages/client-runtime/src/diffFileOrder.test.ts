@@ -17,6 +17,15 @@ function order(files: ReadonlyArray<TestFile>): Array<string> {
 }
 
 describe("orderDiffFilesForReview", () => {
+  it.each(["go.work.sum", "MODULE.bazel.lock", "pixi.lock"])(
+    "puts %s below source and test files without moving an unrelated path",
+    (lockfile) => {
+      expect(
+        order([lockfile, "feature.ts", "notes.lock", "feature.test.ts"].map((name) => file(name))),
+      ).toEqual(["feature.ts", "notes.lock", "feature.test.ts", lockfile]);
+    },
+  );
+
   it("places source before tests and generated files across path conventions", () => {
     const source = ["src/app.ts", "src/dist.ts", "src/testing.ts"];
     const tests = [
