@@ -1645,11 +1645,13 @@ export const layer = Layer.effect(
               return { token, secret, secretChanged };
             })
           : { token: null, secret: null, secretChanged: true };
-      // A folder that is not a Git repository, Scratch included, cannot hold a worktree.
+      // A plain folder cannot hold its own worktree; explicit tracked repositories
+      // can still get worktrees through the normal launch planner. Scratch remains root.
       const workspaceStrategy: ScheduledTask["workspaceStrategy"] =
         input.workspaceStrategy.type === "worktree" &&
         ((yield* managedFolders.isScratchProject(input.projectId)) ||
-          (yield* threadLaunch.isNonGitProject(input.projectId)))
+          ((input.workspaceStrategy.repositories?.length ?? 0) === 0 &&
+            (yield* threadLaunch.isNonGitProject(input.projectId))))
           ? { type: "root" }
           : input.workspaceStrategy;
       const scheduleUnchanged =
