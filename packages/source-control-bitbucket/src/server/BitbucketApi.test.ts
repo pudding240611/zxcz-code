@@ -1048,6 +1048,67 @@ it.effect("cuts a response short rather than reading an unbounded diff into memo
   ),
 );
 
+it.effect.each([
+  { credentialed: false, brokenBody: false },
+  { credentialed: false, brokenBody: true },
+  { credentialed: true, brokenBody: false },
+])(
+  "keeps retry timing while explaining anonymous Bitbucket 429s ($credentialed / $brokenBody)",
+  ({ credentialed, brokenBody }) => {
+    const { execute, layer } = makeLayer({
+      env: {
+        T3CODE_BITBUCKET_API_BASE_URL: "https://api.test.local/2.0",
+        ...(credentialed ? { T3CODE_BITBUCKET_ACCESS_TOKEN: "fixture-token" } : {}),
+      },
+      response: () =>
+        new Response(
+          brokenBody
+            ? new ReadableStream({
+                start: (controller) => controller.error(new Error("fixture read interrupted")),
+              })
+            : "fixture response body",
+          { status: 429, headers: { "retry-after": "60" } },
+        ),
+    });
+    return Effect.gen(function* () {
+      const bitbucket = yield* BitbucketApi.BitbucketApi;
+      const request = bitbucket.listPullRequests({
+        cwd: "/repo",
+        headSelector: "feature/a",
+        state: "all",
+      });
+      const error = yield* Effect.flip(request);
+      if (
+        error._tag !== "BitbucketResponseError" &&
+        error._tag !== "BitbucketResponseBodyReadError"
+      ) {
+        return yield* Effect.die(error);
+      }
+      assert.strictEqual(
+        error._tag,
+        brokenBody ? "BitbucketResponseBodyReadError" : "BitbucketResponseError",
+      );
+      assert.strictEqual(error.status, 429);
+      assert.strictEqual(error.retryAt, 60_000);
+      assert.strictEqual(
+        execute.mock.calls[0]?.[0].headers.authorization !== undefined,
+        credentialed,
+      );
+      assert.strictEqual(
+        error.detail,
+        credentialed
+          ? "Bitbucket returned HTTP 429."
+          : "Bitbucket rate-limited this anonymous request. To connect Bitbucket, add credentials in Settings → Source control & issues.",
+      );
+      assert.notInclude(error.message, "fixture-token");
+      assert.notInclude(error.message, "fixture response body");
+
+      assert.strictEqual((yield* Effect.flip(request))._tag, "SourceControlRateLimitPausedError");
+      assert.strictEqual(execute.mock.calls.length, 1);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
 it.effect("pauses background reads after a 429 until Bitbucket's retry-after passes", () => {
   let answered = 0;
   const { execute, layer } = makeLayer({
