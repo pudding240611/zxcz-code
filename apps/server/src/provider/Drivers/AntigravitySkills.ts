@@ -268,10 +268,54 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
     path,
     path.join(input.userHome, ".gemini"),
   );
-  const roots = [
-    { directory: configSkills, scope: "user" },
+  const [profileConfigSkills, profileCliSkills] = antigravityUserSkillDirectories(
+    path,
+    input.profileDirectory,
+  );
+  const directoryInfo = yield* readIfPresent(
+    fileSystem.lstat(input.profileDirectory),
+    input.profileDirectory,
+  );
+  const realProfile =
+    directoryInfo?.type === "Directory"
+      ? yield* readIfPresent(fileSystem.realPath(input.profileDirectory), input.profileDirectory)
+      : undefined;
+  const resolveScopedPath = Effect.fn("resolveAntigravitySkillPath")(function* (
+    candidate: string,
+    root: string | undefined,
+  ) {
+    if (root === undefined) return candidate;
+    const realPath = yield* readIfPresent(fileSystem.realPath(candidate), candidate);
+    if (realPath === undefined) return undefined;
+    const relative = path.relative(root, realPath);
+    return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+      ? undefined
+      : realPath;
+  });
+  // Setup may link empty placeholders to global roots. Scan only real, populated profile roots
+  // and keep reads from the newly discovered roots within the same instance.
+  const userSkillRoot = Effect.fn("antigravityUserSkillRoot")(function* (
+    profile: string,
+    global: string,
+  ) {
+    const fallback = { directory: global, scope: "user" };
+    if (realProfile === undefined) return fallback;
+    const info = yield* readIfPresent(fileSystem.lstat(profile), profile);
+    if (info?.type !== "Directory") return fallback;
+    const root = yield* resolveScopedPath(profile, realProfile);
+    if (root === undefined || root === realProfile) return fallback;
+    const entries = yield* readIfPresent(fileSystem.readDirectory(root), profile);
+    return entries?.length ? { directory: profile, scope: "user", profileRoot: root } : fallback;
+  });
+  const roots: ReadonlyArray<{
+    readonly directory: string;
+    readonly scope: string;
+    readonly agentRoot?: boolean;
+    readonly profileRoot?: string;
+  }> = [
+    yield* userSkillRoot(profileConfigSkills, configSkills),
     { directory: path.resolve(input.cwd, ".gemini", "skills"), scope: "project" },
-    { directory: cliSkills, scope: "user" },
+    yield* userSkillRoot(profileCliSkills, cliSkills),
     { directory: path.resolve(input.cwd, ".agents", "skills"), scope: "project", agentRoot: true },
     { directory: path.resolve(input.cwd, ".agent", "skills"), scope: "project", agentRoot: true },
   ];
@@ -285,16 +329,19 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
     skillPath: string,
     scope: string,
     pluginName?: string,
+    profileRoot?: string,
   ) {
     const fileName = path.basename(skillPath);
     if (fileName.toLowerCase() !== "skill.md" || !fileName.endsWith(".md")) return;
-    const contents = yield* readSkillFrontmatter(skillPath, budget);
+    const readablePath = yield* resolveScopedPath(skillPath, profileRoot);
+    if (readablePath === undefined) return;
+    const contents = yield* readSkillFrontmatter(readablePath, budget);
     if (contents === undefined) return;
     const skill = parseSkillFrontmatter(contents, fileName);
     if (!skill || skillsByName.has(skill.name)) return;
     skillsByName.set(skill.name, {
       ...skill,
-      path: skillPath,
+      path: readablePath,
       scope,
       enabled: true,
       ...(pluginName === undefined ? {} : { displayName: `${pluginName}:${skill.name}` }),
@@ -307,8 +354,11 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
     mode: "directory" | "agent-root" | "child" | "manifest",
     filter: SkillEntryFilter = EMPTY_SKILL_FILTER,
     pluginName?: string,
+    profileRoot?: string,
   ): Effect.fn.Return<void, AntigravitySkillsProbeError, FileSystem.FileSystem> {
-    const info = yield* readIfPresent(fileSystem.stat(directory), directory);
+    const readableDirectory = yield* resolveScopedPath(directory, profileRoot);
+    if (readableDirectory === undefined) return;
+    const info = yield* readIfPresent(fileSystem.stat(readableDirectory), directory);
     if (info?.type === "File" && mode === "manifest") {
       if (budget.remainingEntries === 0) {
         return yield* new AntigravitySkillsProbeError({
@@ -318,12 +368,12 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
       }
       budget.remainingEntries -= 1;
       if (matchesSkillFilter(path.basename(path.dirname(directory)), filter)) {
-        yield* addSkillFile(directory, scope, pluginName);
+        yield* addSkillFile(directory, scope, pluginName, profileRoot);
       }
       return;
     }
     if (info?.type !== "Directory") return;
-    const entries = yield* readIfPresent(fileSystem.readDirectory(directory), directory);
+    const entries = yield* readIfPresent(fileSystem.readDirectory(readableDirectory), directory);
     if (entries === undefined) return;
     if (entries.length > budget.remainingEntries) {
       return yield* new AntigravitySkillsProbeError({
@@ -338,7 +388,7 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
     // agy treats the automatic .agent(s)/skills roots as collections.
     if (skillFileName !== undefined && mode !== "agent-root") {
       if (matchesSkillFilter(path.basename(directory), filter)) {
-        yield* addSkillFile(path.join(directory, skillFileName), scope, pluginName);
+        yield* addSkillFile(path.join(directory, skillFileName), scope, pluginName, profileRoot);
       }
       return;
     }
@@ -356,6 +406,7 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
           "child",
           EMPTY_SKILL_FILTER,
           pluginName,
+          profileRoot,
         );
       }
     }
@@ -413,7 +464,14 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
   });
 
   for (const root of roots) {
-    yield* scanDirectory(root.directory, root.scope, root.agentRoot ? "agent-root" : "directory");
+    yield* scanDirectory(
+      root.directory,
+      root.scope,
+      root.agentRoot ? "agent-root" : "directory",
+      EMPTY_SKILL_FILTER,
+      undefined,
+      root.profileRoot,
+    );
   }
 
   for (const config of [
