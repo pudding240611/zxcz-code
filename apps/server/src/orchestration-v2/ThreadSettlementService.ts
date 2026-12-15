@@ -12,6 +12,7 @@ import {
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   type ThreadId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
@@ -795,11 +796,20 @@ export const make = Effect.gen(function* () {
 
   // Skip settle scripts in shared checkouts where other threads may still work.
   const cleanUpSettledThread = Effect.fn("ThreadSettlementServiceV2.cleanUpSettledThread")(
-    function* (threadId: ThreadId) {
-      const settled = yield* projections.getThread(threadId);
-      if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
+    function* (threadId: ThreadId, settled: OrchestrationV2AppThread) {
+      const { projectId, worktreePath } = settled;
+      const settledAtMs = toMillis(settled.settledAt);
+      if (settledAtMs === null) return;
+      // A queued event only applies to the settlement and checkout that emitted it.
+      const matchesSettlement = (thread: OrchestrationV2AppThread) =>
+        thread.deletedAt === null &&
+        thread.settledOverride === "settled" &&
+        thread.projectId === projectId &&
+        thread.worktreePath === worktreePath &&
+        toMillis(thread.settledAt) === settledAtMs;
+
+      if (!matchesSettlement(yield* projections.getThread(threadId))) return;
       yield* terminals.closeOnSettle({ threadId });
-      const worktreePath = settled.worktreePath;
       if (worktreePath === null) return;
       if (!(yield* fileSystem.exists(worktreePath))) {
         // A settle script that tears something down would otherwise be skipped with no trace.
@@ -815,11 +825,9 @@ export const make = Effect.gen(function* () {
         }
         return;
       }
-      // Recheck after closing and worktree I/O; only live, settled threads may run scripts.
+      // Closing terminals and checking the worktree can outlive the settlement.
       const thread = yield* projections.getThread(threadId);
-      if (thread.deletedAt !== null || thread.settledOverride !== "settled") return;
-      const settledAtMs = toMillis(thread.settledAt);
-      if (settledAtMs === null || settleActionRunAt.get(threadId) === settledAtMs) return;
+      if (!matchesSettlement(thread) || settleActionRunAt.get(threadId) === settledAtMs) return;
       // The parent's worktree belongs to the parent; shared-worktree children
       // skip duplicate cleanup there.
       if (
@@ -835,7 +843,7 @@ export const make = Effect.gen(function* () {
       }
       const run = yield* projectScripts.runForThread({
         threadId,
-        projectId: thread.projectId,
+        projectId,
         worktreePath,
         trigger: "settle",
         observeCompletion: {},
@@ -861,7 +869,9 @@ export const make = Effect.gen(function* () {
   const processEvent = (event: OrchestrationV2DomainEvent) => {
     switch (event.type) {
       case "thread.settled":
-        return cleanUpSettledThread(event.threadId).pipe(Effect.andThen(enqueueFullSweep()));
+        return cleanUpSettledThread(event.threadId, event.payload).pipe(
+          Effect.andThen(enqueueFullSweep()),
+        );
       case "thread.archived":
       case "thread.deleted":
         return enqueueFullSweep();
