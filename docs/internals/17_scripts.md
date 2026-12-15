@@ -20,6 +20,10 @@ Repository and package scripts are written in TypeScript with Effect and `effect
 
 - **References:** [`scripts/build-npm-launcher.ts`](../../scripts/build-npm-launcher.ts) and [`scripts/resolve-nightly-release.ts`](../../scripts/resolve-nightly-release.ts).
 
+## Typecheck diagnostics
+
+The server’s `vp run typecheck` prints compiler diagnostics after the compiler exits and counts `TS377141` (`schemaClassMissingBrand`) suggestions instead of printing each one. Type errors (including a `TS377141` promoted to error), other diagnostics, and the compiler’s exit status are preserved. The shared configuration and editor suggestions are unchanged.
+
 ## Exceptions
 
 Thin bootstrap shims that run before dependencies exist (such as `scripts/install.sh` / `scripts/install.ps1` and the zero-dependency `scripts/npm-launcher/t3.mjs`) and e2e test files under `scripts/scenarios/` (which run under the `e2e` runner) do not use `effect/cli`.
