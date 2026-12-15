@@ -104,12 +104,40 @@ jobs:
           swiftc -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -liconv -lz \
-            "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
+            "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" "$s/App/WorkbenchSession.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
             "$s/Diff/ThreadDiffState.swift" "$s/Platform/LoginKeychainStore.swift" \
             Tests/Support/MemoryKeychain.swift Tests/ClientConnection/main.swift \
             -o "$RUNNER_TEMP/native-connection-check"
           "$RUNNER_TEMP/native-connection-check"
+
+      - name: Capture compact session picker with synthetic titles
+        id: session_evidence
+        if: >-
+          github.repository == 'pudding240611/zxcz-code' && github.event.pull_request.number == 6 &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'dot/native-macos-client'
+        continue-on-error: true
+        working-directory: clients/macos/apple
+        timeout-minutes: 2
+        run: |
+          swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos15.0 Sources/ZxczMac/App/WorkbenchSession.swift \
+            Tests/ComponentSnapshot/ComponentSnapshot.swift Tests/SessionPickerSnapshot/SessionPickerSnapshot.swift \
+            -o "$RUNNER_TEMP/session-picker-check"
+          mkdir "$RUNNER_TEMP/session-picker"
+          "$RUNNER_TEMP/session-picker-check" "$RUNNER_TEMP/session-picker"
+
+      - name: Upload the two verified picker images
+        if: steps.session_evidence.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-session-picker-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/session-picker/before.png
+            ${{ runner.temp }}/session-picker/after.png
+          if-no-files-found: error
+          retention-days: 3
 
       # The migration PR has no native client on its base; compare the last pre-navigation revision.
       - name: Capture synthetic palette before and after

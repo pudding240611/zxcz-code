@@ -742,3 +742,21 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     }
     func onTelemetryUpdated(telemetry: FfiHostTelemetry) { deliver { $0.handleTelemetryUpdated(telemetry) } }
 }
+
+extension WorkbenchSession {
+    @MainActor func summary(in store: ClientStore) -> Summary {
+        let thread = self == .primary ? store.activeThread : store.secondaryThread
+        let threadId = self == .primary ? store.selectedThreadId : store.secondaryThreadId
+        let visit = self == .primary ? store.composer.visit : store.secondaryComposer.visit
+        guard let thread, let origin = visit?.origin, origin.thread == thread.threadId,
+              origin.thread == threadId, origin.environment == store.activeProfile?.environmentId else {
+            return Summary(status: .waiting, rawTitle: nil)
+        }
+        guard case .live(let environment, _) = store.connectionState, environment == origin.environment,
+              case .live = thread.status else {
+            return Summary(status: .notLive, rawTitle: thread.title)
+        }
+        let status: Status = !thread.pendingRequests.isEmpty ? .attention : (thread.activeRunId != nil ? .active : .ready)
+        return Summary(status: status, rawTitle: thread.title)
+    }
+}

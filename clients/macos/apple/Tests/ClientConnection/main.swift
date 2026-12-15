@@ -400,6 +400,27 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     observer.onThreadUpdated(view: leftDetail)
     await drainObserver()
     precondition(store.activeThread == leftDetail && store.secondaryThread == nil)
+    precondition(WorkbenchSession.secondary.summary(in: store).status == .waiting)
+    var running = leftDetail
+    running.activeRunId = "run"
+    running.pendingRequests = []
+    var waiting = rightDetail
+    waiting.activeRunId = "other-run"
+    waiting.title = "审阅\n改动"
+    observer.onThreadUpdated(view: running)
+    observer.onThreadUpdated(view: waiting)
+    await drainObserver()
+    let leftSession = WorkbenchSession.primary.summary(in: store)
+    let rightSession = WorkbenchSession.secondary.summary(in: store)
+    precondition(leftSession.status == .active && leftSession.title == "left")
+    precondition(rightSession.status == .attention && rightSession.title == "审阅 改动")
+    precondition(store.selectedThreadId == "left" && store.secondaryThreadId == "right")
+    waiting.pendingRequests = []
+    waiting.activeRunId = nil
+    observer.onThreadUpdated(view: waiting)
+    await drainObserver()
+    precondition(WorkbenchSession.secondary.summary(in: store).status == .ready)
+    observer.onThreadUpdated(view: leftDetail)
     observer.onThreadUpdated(view: rightDetail)
     await drainObserver()
     precondition(store.activeThread == leftDetail && store.secondaryThread == rightDetail)
@@ -407,6 +428,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
     await drainObserver()
     precondition(store.activeThread?.status == .cached && store.secondaryThread?.status == .cached)
+    precondition(WorkbenchSession.primary.summary(in: store).status == .notLive)
+    precondition(WorkbenchSession.secondary.summary(in: store).status == .notLive)
     store.respondSecondaryApproval(threadId: "right", requestId: "same-request-id", decision: "decline", on: generation)
     precondition(core.recordedApprovalTargets.isEmpty)
     observer.onSidebarUpdated(view: shell)
@@ -420,6 +443,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     observer.onThreadUpdated(view: rightDetail)
     await drainObserver()
     precondition(store.secondaryThread == nil && store.activeThread == leftDetail)
+    precondition(WorkbenchSession.secondary.summary(in: store).title == nil)
     await store.selectSecondaryThread("right")?.value
     precondition(store.secondaryComposer.text == "right draft")
     store.connectProfile(b)

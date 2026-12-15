@@ -1,8 +1,6 @@
 import SwiftUI
 
-enum WorkbenchSession: String, CaseIterable, Identifiable {
-    case primary, secondary
-    var id: Self { self }
+private extension WorkbenchSession {
     var label: LocalizedStringKey { self == .primary ? "Session 1" : "Session 2" }
 }
 
@@ -46,17 +44,11 @@ struct RemoteWorkbenchView: View {
                     }
                 } else {
                     VStack(spacing: 0) {
-                        Picker("Visible session", selection: $compactSession) {
-                            ForEach(WorkbenchSession.allCases) { lane in
-                                Text(lane.label).tag(lane)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(maxWidth: 260)
-                        .padding(10)
-                        .frame(maxWidth: .infinity)
-                        .background(.bar)
+                        CompactSessionPicker(
+                            selection: $compactSession,
+                            primary: WorkbenchSession.primary.summary(in: store),
+                            secondary: WorkbenchSession.secondary.summary(in: store)
+                        )
                         Divider()
                         pane(compactSession)
                     }
@@ -99,12 +91,8 @@ private struct WorkspaceSessionPane: View {
     private var diff: FfiParsedDiff? { isPrimary ? store.activeDiff : store.secondaryDiff }
     private var isLoadingDiff: Bool { isPrimary ? store.isLoadingDiff : store.isLoadingSecondaryDiff }
 
-    private var canAct: Bool {
-        guard case .live = store.connectionState, let thread, case .live = thread.status,
-              let origin = draft.visit?.origin, origin.thread == thread.threadId,
-              origin.thread == threadId, origin.environment == store.activeProfile?.environmentId else { return false }
-        return true
-    }
+    private var sessionStatus: WorkbenchSession.Status { lane.summary(in: store).status }
+    private var canAct: Bool { sessionStatus.canAct }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -205,18 +193,16 @@ private struct WorkspaceSessionPane: View {
     @ViewBuilder
     private var status: some View {
         Group {
-            if !canAct {
-                Label(thread == nil ? "Waiting" : "Not Live", systemImage: "clock")
-                    .foregroundStyle(.secondary)
-            } else if !(thread?.pendingRequests.isEmpty ?? true) {
-                Label("Needs Attention", systemImage: "hand.raised")
-                    .foregroundStyle(.orange)
-            } else if thread?.activeRunId != nil {
-                Label("Active Run", systemImage: "bolt")
-                    .foregroundStyle(Color.accentColor)
-            } else {
-                Label("Ready", systemImage: "circle")
-                    .foregroundStyle(.secondary)
+            let state = sessionStatus
+            switch state {
+            case .waiting, .notLive:
+                Label(state.rawValue, systemImage: "clock").foregroundStyle(.secondary)
+            case .attention:
+                Label(state.rawValue, systemImage: "hand.raised").foregroundStyle(.orange)
+            case .active:
+                Label(state.rawValue, systemImage: "bolt").foregroundStyle(Color.accentColor)
+            case .ready:
+                Label(state.rawValue, systemImage: "circle").foregroundStyle(.secondary)
             }
         }
         .font(.caption)
