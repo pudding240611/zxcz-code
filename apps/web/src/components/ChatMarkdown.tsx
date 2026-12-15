@@ -1011,6 +1011,7 @@ function useChatMarkdownState(
         fileLinkMeta.basename.slice(fileLinkMeta.basename.lastIndexOf(".")),
       ) !== null;
     const panelPath =
+      (canPreviewMedia ? null : fileLinkMeta.homePanelPath) ??
       fileLinkMeta.workspaceRelativePath ??
       (!canPreviewMedia && isHostPath(fileLinkMeta.filePath) ? fileLinkMeta.filePath : null);
 
