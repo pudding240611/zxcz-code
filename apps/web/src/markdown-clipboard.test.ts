@@ -47,6 +47,7 @@ class FakeText {
 class FakeElement {
   readonly nodeType = ELEMENT_NODE;
   checked = false;
+  private parent: FakeElement | null = null;
   readonly childNodes: Array<FakeElement | FakeText> = [];
   readonly classList = {
     contains: (name: string) => this.classNames.includes(name),
@@ -71,6 +72,9 @@ class FakeElement {
   }
 
   append(...children: Array<FakeElement | FakeText>): this {
+    for (const child of children) {
+      if (child instanceof FakeElement) child.parent = this;
+    }
     this.childNodes.push(...children);
     return this;
   }
@@ -83,8 +87,10 @@ class FakeElement {
     return Object.hasOwn(this.attributes, name);
   }
 
-  closest(): FakeElement | null {
-    return null;
+  closest(selector: string): FakeElement | null {
+    if (selector !== "[hidden]" && selector !== "li") return null;
+    if (selector === "[hidden]" ? this.hasAttribute("hidden") : this.tagName === "LI") return this;
+    return this.parent?.closest(selector) ?? null;
   }
 
   querySelector(selector: string): FakeElement | null {
@@ -745,6 +751,48 @@ describe("copying a table as CSV", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps table checkbox states as text and ignores other controls", () => {
+    const checked = new FakeElement("INPUT", [], { type: "checkbox" });
+    checked.checked = true;
+    const table = new FakeElement("TABLE").append(
+      row(td(new FakeText("Done")), td(new FakeText("Label"))),
+      row(td(checked), td(new FakeText("checked"))),
+      row(td(new FakeElement("INPUT", [], { type: "checkbox" })), td(new FakeText("unchecked"))),
+      row(
+        td(new FakeElement("INPUT", [], { type: "text", value: "form text" })),
+        td(new FakeText("text input")),
+      ),
+      row(
+        td(new FakeElement("INPUT", [], { type: "checkbox", "aria-hidden": "true" })),
+        td(new FakeText("hidden checkbox")),
+      ),
+      row(
+        td(new FakeElement("INPUT", [], { type: "checkbox", hidden: "" })),
+        td(new FakeText("hidden input")),
+      ),
+      row(
+        td(
+          new FakeElement("SPAN", [], { hidden: "" }).append(
+            new FakeElement("INPUT", [], { type: "checkbox" }),
+          ),
+        ),
+        td(new FakeText("hidden wrapper")),
+      ),
+    ) as unknown as Element;
+
+    expect(serializeTableElementToCsv(table)).toBe(
+      "Done,Label\n[x],checked\n[ ],unchecked\n,text input\n,hidden checkbox\n,hidden input\n,hidden wrapper",
+    );
+    expect(serializeTableElementToMarkdown(table)).toBe(
+      "| Done | Label |\n| --- | --- |\n| [x] | checked |\n| [ ] | unchecked |\n|  | text input |\n|  | hidden checkbox |\n|  | hidden input |\n|  | hidden wrapper |",
+    );
+    const html = serializeTableElementToHtml(table);
+    expect(html.includes(">[x]</td>")).toBe(true);
+    expect(html.includes(">[ ]</td>")).toBe(true);
+    expect(html.match(/\[[x ]\]/g)?.length).toBe(2);
+    expect(/<input|form text/.test(html)).toBe(false);
   });
 
   it("separates line breaks and block edges, and leaves out hidden elements", () => {

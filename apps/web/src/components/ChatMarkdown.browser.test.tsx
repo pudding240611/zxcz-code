@@ -898,6 +898,49 @@ describe("ChatMarkdown inline code selection", () => {
 });
 
 describe("ChatMarkdown copy", () => {
+  it.each([
+    [
+      "> first quoted line\n>\n> second quoted line",
+      "quoted line",
+      "second quoted",
+      "> quoted line\n>\n> second quoted",
+    ],
+    [
+      "> - quoted item a\n> - quoted item b",
+      "item a",
+      "quoted item b",
+      "> - item a\n> - quoted item b",
+    ],
+    [
+      "> outer\n>\n> > inner one\n> >\n> > inner two",
+      "inner one",
+      "inner two",
+      "> > inner one\n> >\n> > inner two",
+    ],
+    ["> first quoted line\n>\n> second quoted line", "quoted", "quoted", "quoted"],
+  ])("keeps the quote when copying %j from %j to %j", async (source, from, to, text) => {
+    setup();
+    await using screen = await renderText(source);
+    const walker = document.createTreeWalker(screen.container, NodeFilter.SHOW_TEXT);
+    const texts: Text[] = [];
+    while (walker.nextNode()) texts.push(walker.currentNode as Text);
+    const start = texts.find((node) => node.data.includes(from))!;
+    const end = texts.find((node) => node.data.includes(to))!;
+    const range = document.createRange();
+    range.setStart(start, start.data.indexOf(from));
+    range.setEnd(end, end.data.indexOf(to) + to.length);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const payload = chatMarkdownClipboardPayload(selection);
+    expect(payload?.text).toBe(text);
+    expect(
+      serializeRenderedMarkdownFragment(
+        new DOMParser().parseFromString(payload!.html, "text/html").body,
+      ),
+    ).toBe(text);
+  });
+
   it("copies a fully selected callout as alert Markdown and a partial one as text", async () => {
     setup();
     await using screen = await renderText("> [!WARNING]\n> Back up first.");
