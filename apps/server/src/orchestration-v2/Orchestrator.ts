@@ -16926,13 +16926,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
-  const finalizeDelegatedCompletionDelivery = Effect.fn(
-    "Orchestrator.finalizeDelegatedCompletionDelivery",
-  )(function* (threadId: ThreadId, runId: RunId) {
-    // Ordinary turns do not own a delegated delivery. Read just their input
-    // before loading the cohort state needed to settle an actual delivery.
-    const message = yield* projectionStore.getRunMessage(threadId, runId);
-    if (message?.delegatedCompletion === undefined) return;
+  const finalizeDelegatedCompletionMessage = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    runId: RunId,
+    message: OrchestrationV2ConversationMessage,
+    clearedSteer = false,
+  ) {
+    if (message.delegatedCompletion === undefined) return;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "messages", "subagents", "providerTurns"],
@@ -16943,12 +16943,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     );
     const deliveryRun = projection.runs.find((candidate) => candidate.id === runId);
-    const deliveryMessage =
-      deliveryRun === undefined
-        ? undefined
-        : projection.messages.find((candidate) => candidate.id === deliveryRun.userMessageId);
+    const deliveryMessage = projection.messages.find((candidate) => candidate.id === message.id);
     const messageOwnership = deliveryMessage?.delegatedCompletion;
-    if (deliveryRun === undefined || messageOwnership === undefined) {
+    if (
+      deliveryRun === undefined ||
+      messageOwnership === undefined ||
+      (!clearedSteer && deliveryRun.userMessageId !== message.id)
+    ) {
       return;
     }
     const parentRun = projection.runs.find(
@@ -16959,6 +16960,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (parentRun === undefined || cohort === undefined) {
       return;
     }
+    // A steer into an ordinary run can leave an open cohort without a delivery after
+    // a scoped Stop. Only its exact cleared generation can reserve the survivors.
+    if (
+      clearedSteer &&
+      (deliveryMessage?.runId !== runId ||
+        delivery !== null ||
+        cohort.nextGeneration !== messageOwnership.generation + 1)
+    )
+      return;
     const deliveryMatches =
       delivery !== null &&
       delivery !== undefined &&
@@ -17083,6 +17093,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ]);
     if (nextDelivery !== null) {
       yield* offerDelegatedCompletionDelivery(threadId, parentRun.id);
+    }
+  });
+
+  const finalizeDelegatedCompletionDelivery = Effect.fn(
+    "Orchestrator.finalizeDelegatedCompletionDelivery",
+  )(function* (threadId: ThreadId, runId: RunId) {
+    const message = yield* projectionStore.getRunMessage(threadId, runId);
+    if (message === undefined) return;
+    if (message.delegatedCompletion !== undefined) {
+      yield* finalizeDelegatedCompletionMessage(threadId, runId, message);
+      return;
+    }
+    // Delegated steers are attached to an ordinary run, not stored as its main input.
+    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageRunIds: [runId],
+      messageRoles: ["user"],
+    });
+    for (const steer of messages) {
+      if (steer.delegatedCompletion !== undefined) {
+        yield* finalizeDelegatedCompletionMessage(threadId, runId, steer, true);
+      }
     }
   });
 
