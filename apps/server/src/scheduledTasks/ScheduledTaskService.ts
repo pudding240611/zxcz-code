@@ -370,6 +370,22 @@ function nextRunAfterRun(
   );
 }
 
+function nextRunAfterRestart(task: ScheduledTask, now: DateTime.Zoned): string | null {
+  const next = nextRunAfterRun(task, now);
+  if (task.schedule.type !== "fixed_time" || next === null || task.nextRunAt === null) return next;
+  const computed = DateTime.make(next);
+  const saved = DateTime.make(task.nextRunAt);
+  if (Option.isNone(computed) || Option.isNone(saved)) return next;
+  // A same-day time from a previous host zone is still today's slot. Do not replace a
+  // persisted later occurrence with an earlier one just because a running row was recovered.
+  const later = nextRunAt(task, DateTime.setZone(computed.value, now.zone));
+  const laterOccurrence = later === null ? Option.none() : DateTime.make(later);
+  return Option.isSome(laterOccurrence) &&
+    DateTime.isGreaterThanOrEqualTo(saved.value, laterOccurrence.value)
+    ? task.nextRunAt
+    : next;
+}
+
 /** An enabled one-time task with a past time would never run, so saving it is an error. */
 function requireFutureOnce(
   task: Pick<ScheduledTask, "enabled" | "schedule">,
@@ -1423,7 +1439,7 @@ export const layer = Layer.effect(
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',
                     last_run_error = 'Run was interrupted by a server restart.',
-                    next_run_at = ${nextRunAfterRun(decoded.success, now)},
+                    next_run_at = ${nextRunAfterRestart(decoded.success, now)},
                     updated_at = ${iso(now)},
                     run_count = run_count + CASE WHEN EXISTS (
                       SELECT 1 FROM scheduled_task_webhook_pending
