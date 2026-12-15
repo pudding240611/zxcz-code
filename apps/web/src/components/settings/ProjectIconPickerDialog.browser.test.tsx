@@ -48,3 +48,61 @@ it("Escape in the icon search clears it without closing the dialog", async () =>
   await userEvent.keyboard("{Escape}");
   expect(onOpenChange.mock.calls.map(([open]) => open)).toEqual([false]);
 });
+
+it.each([
+  {
+    current: { kind: "monogram", text: "P", color: "blue" },
+    name: "Letters",
+    value: "ZX",
+    saved: { kind: "monogram", text: "ZX", color: "blue" },
+  },
+  {
+    current: { kind: "emoji", emoji: "💻" },
+    name: "Custom emoji",
+    value: "🌱",
+    saved: { kind: "emoji", emoji: "🌱" },
+  },
+] as const)("saves $name only on a fresh plain Enter", async ({ current, name, value, saved }) => {
+  const onOpenChange = vi.fn();
+  const onSelect = vi.fn();
+  await using _screen = await render(
+    <ProjectIconPickerDialog
+      current={current}
+      projectName="Project"
+      open
+      onOpenChange={onOpenChange}
+      onSelect={onSelect}
+    />,
+  );
+  const input = page.getByRole("textbox", { name });
+  await userEvent.fill(input, current.kind === "monogram" ? "invalid" : "not an emoji");
+  await userEvent.keyboard("{Enter}");
+  expect(onSelect).not.toHaveBeenCalled();
+  await userEvent.fill(input, value);
+
+  for (const blocked of [
+    { isComposing: true, keyCode: 13 },
+    { isComposing: false, keyCode: 229 },
+    { repeat: true },
+    { shiftKey: true },
+    { altKey: true },
+    { ctrlKey: true },
+    { metaKey: true },
+  ]) {
+    await act(() => {
+      input.element().dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+          ...blocked,
+        }),
+      );
+    });
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+  }
+  await userEvent.keyboard("{Enter}");
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(saved);
+  expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+});
