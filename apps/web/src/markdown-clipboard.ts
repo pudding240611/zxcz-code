@@ -840,8 +840,18 @@ function emptyListBoundary(
   return boundary;
 }
 
-/** Clones the selection and restores the markers shown for its copied list items. */
-function cloneWithListMarkers(range: Range, container: Element): void {
+function isBlockquote(node: Node | null): node is HTMLQuoteElement {
+  return node instanceof Element && node.tagName === "BLOCKQUOTE";
+}
+
+function wrapClonedContents(container: Element, source: Element): void {
+  const wrapper = source.cloneNode(false) as Element;
+  wrapper.append(...container.childNodes);
+  container.replaceChildren(wrapper);
+}
+
+/** Clones the selection and restores the markers of copied lists and block quotes. */
+function cloneWithBlockMarkers(range: Range, container: Element): void {
   const originalAncestor = range.commonAncestorContainer;
   const start = emptyListBoundary(
     originalAncestor,
@@ -856,16 +866,12 @@ function cloneWithListMarkers(range: Range, container: Element): void {
     if (end) range.setEndBefore(end);
   }
   const ancestor = range.commonAncestorContainer;
-  const withinList = isList(ancestor);
+  const withinBlock = isList(ancestor) || isBlockquote(ancestor);
   container.appendChild(range.cloneContents());
-  if (withinList) {
-    // Items copied within one list clone without the list around them.
-    const list = ancestor.cloneNode(false) as Element;
-    list.append(...container.childNodes);
-    container.replaceChildren(list);
-  }
+  // Range clones the contents, not their shared list or quote.
+  if (withinBlock) wrapClonedContents(container, ancestor);
   // The start's ancestors below the cloned top clone as the fragment's first-child chain.
-  const top = withinList ? ancestor.parentNode : ancestor;
+  const top = withinBlock ? ancestor.parentNode : ancestor;
   const chain: Node[] = [];
   for (let node: Node | null = range.startContainer; node && node !== top; node = node.parentNode) {
     chain.unshift(node);
@@ -895,6 +901,12 @@ function cloneWithListMarkers(range: Range, container: Element): void {
       clone.setAttribute("start", String(shown.number));
     }
   }
+  if (withinBlock) {
+    // Restore enclosing quotes after following the selection's original first-child chain.
+    for (let parent = ancestor.parentNode; isBlockquote(parent); parent = parent.parentNode) {
+      wrapClonedContents(container, parent);
+    }
+  }
 }
 
 export function chatMarkdownClipboardPayload(
@@ -906,7 +918,7 @@ export function chatMarkdownClipboardPayload(
     const range = selection.getRangeAt(index);
     if (range.collapsed) continue;
     const container = document.createElement("div");
-    cloneWithListMarkers(range, container);
+    cloneWithBlockMarkers(range, container);
     // The indentation typed at a line start only shows; pasted, it would turn lines into code.
     for (const indentation of container.querySelectorAll("[data-leading-whitespace]")) {
       indentation.remove();
