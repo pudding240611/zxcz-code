@@ -69,6 +69,35 @@ describe("relative links inside a rendered host file", () => {
   });
 });
 
+describe("home-relative links in the file panel", () => {
+  it.each([
+    ["~/notes/report.md:12-15", "/home/team/account/project", "~/notes/report.md"],
+    [
+      String.raw`~\notes\report.md:12-15`,
+      String.raw`C:\Homes\team\account\project`,
+      "~/notes/report.md",
+    ],
+  ])(
+    "keeps %s symbolic for the destination instead of searching other roots",
+    (href, cwd, panelPath) => {
+      expect(resolveMarkdownFileLinkMeta(href, cwd)).toMatchObject({
+        homePanelPath: panelPath,
+        workspaceLookupPath: null,
+        line: 12,
+        endLine: 15,
+      });
+    },
+  );
+
+  it("still looks up an ordinary relative path in its workspace", () => {
+    expect(resolveMarkdownFileLinkMeta("docs/report.md:12", "/workspace")).toMatchObject({
+      homePanelPath: null,
+      workspaceLookupPath: "docs/report.md",
+      line: 12,
+    });
+  });
+});
+
 describe("resolveInlineCodeFileLinkMeta", () => {
   it("links bare filenames only when a line suffix marks them as file references", () => {
     expect(resolveInlineCodeFileLinkMeta("script.ts:10", "/Users/julius/project")).toMatchObject({

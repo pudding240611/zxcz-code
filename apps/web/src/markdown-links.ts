@@ -1,5 +1,10 @@
 import { isLocalEditorFileUrl } from "@t3tools/contracts";
-import { fileBasename, isAbsolutePath, workspaceRelativeFilePath } from "@t3tools/shared/path";
+import {
+  fileBasename,
+  isHostPath,
+  isWindowsAbsolutePath,
+  workspaceRelativeFilePath,
+} from "@t3tools/shared/path";
 import {
   inlineCodeFilePathCandidate,
   isRelativeFilePath,
@@ -13,6 +18,7 @@ import { isTerminalLinkActivation } from "./terminal-links";
 
 export interface MarkdownFileLinkMeta {
   filePath: string;
+  homePanelPath: string | null;
   workspaceLookupPath: string | null;
   targetPath: string;
   displayPath: string;
@@ -123,13 +129,20 @@ function resolveMarkdownFileLinkMetaUncached(
   } = resolved;
   return {
     filePath: path,
+    // The panel can pass an authored home path to the same environment's existing file reader.
+    // Do not infer the home from cwd or use it as a new search root.
+    homePanelPath:
+      sourcePath.startsWith("~/") ||
+      (isWindowsAbsolutePath(cwd ?? "") && sourcePath.startsWith("~\\"))
+        ? sourcePath
+        : null,
     targetPath,
     displayPath: formatWorkspaceRelativePath(targetPath, cwd),
     workspaceRelativePath: workspaceRelativeFilePath(path, cwd),
     basename: fileBasename(path),
     ...lines,
     workspaceLookupPath:
-      !isAbsolutePath(sourcePath) &&
+      !isHostPath(sourcePath) &&
       baseDir !== undefined &&
       workspaceRelativeFilePath(baseDir, cwd) === "."
         ? sourcePath
