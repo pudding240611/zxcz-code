@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
@@ -13,6 +14,37 @@ import { layerCollector, otherProjectId, projectId } from "./OptimizationProposa
 const proposal = { projectId, title: "Reduce redundant builds", body: "Share the build output." };
 const rpc = { kind: "rpc", identity: "session" } as const;
 const muse = { kind: "muse-bot", identity: "muse-bot" } as const;
+
+it.effect.each(["primary", "blank primary", "empty primary", "invalid primary"] as const)(
+  "selects proposal source enrollment with a %s value",
+  (mode) => {
+    const enrolled = JSON.stringify({ session: [projectId] });
+    const primary = {
+      primary: enrolled,
+      "blank primary": "  ",
+      "empty primary": "{}",
+      "invalid primary": "invalid JSON",
+    }[mode];
+    const env = ConfigProvider.layer(
+      ConfigProvider.fromEnv({
+        env: {
+          ZXCZ_PROPOSAL_SOURCE_PROJECTS: primary,
+          T3CODE_PROPOSAL_SOURCE_PROJECTS: mode === "primary" ? "{}" : enrolled,
+        },
+      }),
+    );
+    return Effect.gen(function* () {
+      const collector = yield* OptimizationProposals.OptimizationProposals;
+      const check = collector.checkEnrollment("session", projectId);
+      if (mode === "empty primary" || mode === "invalid primary") {
+        const refused = yield* Effect.flip(check);
+        assert.equal(refused.reason, "source_not_enrolled");
+      } else {
+        yield* check;
+      }
+    }).pipe(Effect.provide(layerCollector.pipe(Layer.provide(env))));
+  },
+);
 
 it.effect("serializes concurrent replay and keeps identical content isolated by project", () =>
   Effect.gen(function* () {

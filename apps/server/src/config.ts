@@ -1,9 +1,11 @@
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as LogLevel from "effect/LogLevel";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -28,6 +30,17 @@ import packageJson from "../package.json" with { type: "json" };
 declare const __T3CODE_TELEMETRY_CHANNEL__: ReleaseChannel | undefined;
 export const telemetryChannel: ReleaseChannel =
   typeof __T3CODE_TELEMETRY_CHANNEL__ === "undefined" ? "dev" : __T3CODE_TELEMETRY_CHANNEL__;
+
+/** A blank value is unset; nonblank values (including paths) retain their original whitespace. */
+export const optionalEnvStringWithAlias = (primary: string, legacy: string) =>
+  Config.all([
+    Config.String(primary).pipe(Config.option),
+    Config.String(legacy).pipe(Config.option),
+  ]).pipe(
+    Config.map((values) =>
+      Option.firstSomeOf(values.map(Option.filter((value: string) => value.trim() !== ""))),
+    ),
+  );
 
 export const DEFAULT_PORT = 3773;
 

@@ -10,7 +10,9 @@ Turn on **Settings → Labs → Workflows** on the server that will run them (or
 
 ## Create a workflow
 
-Place `.ts` files in `~/.t3/workflows/` (or the path in `T3CODE_WORKFLOWS`). The server watches the folder and hot-reloads valid edits.
+Place `.ts` files in `~/.t3/workflows/` (or the path in `ZXCZ_WORKFLOWS`). The server watches the folder and hot-reloads valid edits.
+
+For the three `ZXCZ_*` workflow and proposal variables in this guide, the corresponding `T3CODE_*` alias is used when the new value is unset or blank.
 
 - **With an agent (recommended)**: Copy the [`t3-workflows` skill](https://github.com/pudding240611/zxcz-code/blob/main/skills/t3-workflows/SKILL.md) into your agent's skills folder (e.g. `~/.claude/skills/` or `~/.agents/skills/`) and describe what you want.
 - **Directly**: Edit files in `~/.t3/workflows/` or use **Definitions** on the Workflows page (**Open workflows** in the command palette; saving/deleting in the app requires terminal access).
@@ -109,7 +111,7 @@ If the result sets `authRequired`, sign in to the Muse CLI on the server and ret
 
 [`yincongcyincong/MuseBot`](https://github.com/yincongcyincong/MuseBot), Feishu, Telegram or Discord bridges, and custom scripts can send a title and description. Supply a stable external ID to deduplicate retries. You can attach evidence when submitting over RPC or MCP.
 
-- For an external RPC client, grant `proposals:submit` and enroll its session for the intended projects. Set `T3CODE_PROPOSAL_SOURCE_PROJECTS` on the server to a JSON map of session IDs to project ID arrays, such as `{"bot-session-id":["your-project-id"]}`. Call `optimizationProposals.submit` with the destination `projectId`.
+- For an external RPC client, grant `proposals:submit` and enroll its session for the intended projects. Set `ZXCZ_PROPOSAL_SOURCE_PROJECTS` on the server to a JSON map of session IDs to project ID arrays, such as `{"bot-session-id":["your-project-id"]}`. Call `optimizationProposals.submit` with the destination `projectId`.
 - For an [approved MCP client](./outside-agents.md), enroll its session in the same map and call `submit_optimization_proposal` with the destination `projectId`. An agent already running inside a project can submit to that project.
 - For a script running on the server host, use the local CLI.
 
@@ -196,7 +198,7 @@ Open **Open workflows** from the command palette (web/desktop) to filter **Needs
 ## Iterate on accepted proposals
 
 Install [`autonomous-iteration.ts`](../../apps/server/examples/workflows/autonomous-iteration.ts)
-in the server's workflows directory. Set `T3CODE_WORKFLOW_PROJECTS` on the server to enroll
+in the server's workflows directory. Set `ZXCZ_WORKFLOW_PROJECTS` on the server to enroll
 the project's ID for this version, for example `{"autonomous-iteration@1":["my-project-id"]}`.
 
 Run it with the enrolled `projectId`, separate `planner`, `writer`, and `auditor` candidate lists
