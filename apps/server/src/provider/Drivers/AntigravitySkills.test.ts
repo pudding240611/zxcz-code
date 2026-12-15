@@ -94,6 +94,65 @@ it.layer(NodeServices.layer)("discoverAntigravitySkills", (it) => {
     }),
   );
 
+  it.effect("prefers skills installed in the active profile and falls back for an empty root", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const input = yield* makeWorkspace();
+      const global = path.join(input.userHome, ".gemini");
+      yield* writeSkill(
+        path.join(global, "config", "skills", "global-config"),
+        "---\nname: global-config\n---\n",
+      );
+      yield* writeSkill(
+        path.join(global, "antigravity-cli", "skills", "global-cli"),
+        "---\nname: global-cli\n---\n",
+      );
+      const profilePath = yield* writeSkill(
+        path.join(input.profileDirectory, "config", "skills", "active"),
+        "---\nname: active\n---\n",
+      );
+      yield* fileSystem.makeDirectory(
+        path.join(input.profileDirectory, "antigravity-cli", "skills"),
+        {
+          recursive: true,
+        },
+      );
+      const skills = yield* discoverAntigravitySkills(input);
+      assert.deepEqual(
+        skills.map(({ name }) => name),
+        ["active", "global-cli"],
+      );
+      assert.strictEqual(skills[0]?.path, yield* fileSystem.realPath(profilePath));
+    }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)("does not list another profile's linked skill", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const input = yield* makeWorkspace();
+      const root = path.join(input.profileDirectory, "config", "skills");
+      const separate = path.join(input.profileDirectory + "-other", "skills", "separate");
+      const separateFile = yield* writeSkill(separate, "---\nname: separate\n---\n");
+      yield* writeSkill(path.join(root, "active"), "---\nname: active\n---\n");
+      yield* fileSystem.symlink(separate, path.join(root, "alias-directory"));
+      const alias = path.join(root, "alias-file");
+      yield* fileSystem.makeDirectory(alias);
+      yield* fileSystem.symlink(separateFile, path.join(alias, "SKILL.md"));
+      const separateCli = path.join(input.profileDirectory + "-other", "antigravity-cli");
+      yield* writeSkill(
+        path.join(separateCli, "skills", "separate-cli"),
+        "---\nname: separate-cli\n---\n",
+      );
+      yield* fileSystem.symlink(separateCli, path.join(input.profileDirectory, "antigravity-cli"));
+      assert.deepEqual(
+        (yield* discoverAntigravitySkills(input)).map(({ name }) => name),
+        ["active"],
+      );
+    }),
+  );
+
   it.effect("reads skills from enabled plugins in the instance's Antigravity profile", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

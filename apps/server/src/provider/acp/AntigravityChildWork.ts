@@ -739,6 +739,45 @@ function transcriptToolCallToAcpState(input: {
   };
 }
 
+/** The launch tile already shows the assignment that follows the runtime's initial board wake. */
+function swarmOpeningAssignmentIndex(
+  steps: ReadonlyArray<TranscriptStep>,
+  launchPrompt: string,
+): number {
+  const first = steps[0];
+  if (first?.step_index !== 0 || first.type !== "SYSTEM_MESSAGE" || !launchPrompt) return -1;
+  const wake = first.content === undefined ? undefined : deliveredSystemMessageBody(first.content);
+  const wakeHeader = wake?.split(" content=", 1)[0];
+  if (
+    !wakeHeader?.endsWith(" sender=system priority=MESSAGE_PRIORITY_HIGH") ||
+    !wake?.startsWith(" content=[swarm] new board message #", wakeHeader.length)
+  ) {
+    return -1;
+  }
+
+  const index = steps.findIndex((step, index) => index > 0 && step.type !== "CHECKPOINT");
+  const assignment = steps[index];
+  if (assignment?.type !== "SYSTEM_MESSAGE") return -1;
+  const body = extractDeliveredSystemMessage(assignment.content);
+  if (!body?.startsWith("You have just started. Your assignment (recorded on the board as #")) {
+    return -1;
+  }
+  const headerEnd = body.indexOf("\n\n");
+  if (headerEnd === -1 || !body.slice(0, headerEnd).endsWith("):")) return -1;
+  const assignmentText = body.slice(headerEnd + 2).trim();
+  if (assignmentText === launchPrompt) return index;
+
+  // The runtime may prepend "Assigned slice: " and put the task before the shared brief.
+  // Require the complete launch text, rotating only on a paragraph boundary.
+  const slicePrefix = "Assigned slice: ";
+  if (!assignmentText.startsWith(slicePrefix)) return -1;
+  const taskFirst = assignmentText.slice(slicePrefix.length);
+  return taskFirst.length === launchPrompt.length &&
+    `\n\n${launchPrompt}\n\n${launchPrompt}\n\n`.includes(`\n\n${taskFirst}\n\n`)
+    ? index
+    : -1;
+}
+
 /**
  * Projects an Antigravity child conversation's `transcript.jsonl` into standard ACP subagent
  * timeline entries (thinking, typed tool calls paired with their results, follow-up user messages,
@@ -765,6 +804,7 @@ export function transcriptToSubagentEntries(
   const launchPrompt = options.prompt.trim();
   const entries: Array<AcpSubagentTranscriptEntry> = [];
   let headCutOff = options.truncated === true;
+  const swarmAssignment = headCutOff ? -1 : swarmOpeningAssignmentIndex(steps, launchPrompt);
 
   for (let index = 0; index < steps.length; index += 1) {
     const step = steps[index]!;
@@ -779,8 +819,10 @@ export function transcriptToSubagentEntries(
 
     if (step.type === "SYSTEM_MESSAGE") {
       if (
-        step.step_index === 0 &&
-        (launchPrompt === "" || step.content?.includes(launchPrompt) === true)
+        index === swarmAssignment ||
+        (index === 0 && swarmAssignment >= 0) ||
+        (step.step_index === 0 &&
+          (launchPrompt === "" || step.content?.includes(launchPrompt) === true))
       ) {
         continue;
       }
