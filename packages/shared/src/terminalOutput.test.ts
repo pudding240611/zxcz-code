@@ -26,6 +26,8 @@ describe("terminalOutputCollapseRedraws", () => {
     ["12345\r进度", "进度5"],
     ["a界b\rXY", "XY b"],
     ["e\u0301a\rZ", "Za"],
+    ["plain\t🙂\r\n\r\nprogress\rfinish\nlast", "plain\t🙂\n\nfinishss\nlast"],
+    ["plain\t🙂\r\nlast", "plain\t🙂\r\nlast"],
   ])("uses terminal columns for a saved redraw: %j", (input, expected) => {
     expect(terminalOutputCollapseRedraws(input)).toBe(expected);
   });
