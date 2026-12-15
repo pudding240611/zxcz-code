@@ -439,12 +439,26 @@ interface EncoderWindow {
   };
 }
 
+interface RecordingEncoderState {
+  crashed: boolean;
+  readonly didCrash: Promise<void>;
+}
+
 interface Recording {
   readonly encoder: Page;
+  readonly encoderState: RecordingEncoderState;
   readonly session: CDPSession;
   readonly startedAt: string;
   readonly framesInFlight: Set<Promise<void>>;
 }
+
+const recordingEncoderCrashed = (
+  stage: "while starting" | "during the recording" | "while finishing",
+) =>
+  new ServerBrowserPage.ServerBrowserOperationError({
+    tag: "PreviewAutomationExecutionError",
+    message: `The recording encoder crashed ${stage}; the recording was discarded.`,
+  });
 
 interface ServerTab {
   readonly threadId: ThreadId;
@@ -2363,11 +2377,44 @@ const make = Effect.gen(function* () {
     return run;
   };
 
+  const releaseRecordingResources = async (
+    encoder: Page,
+    session: CDPSession | null,
+    encoderState: RecordingEncoderState,
+  ) => {
+    const released = Promise.all([
+      session?.detach().catch(constVoid),
+      encoder.close().catch(constVoid),
+    ]);
+    // A dead renderer need not acknowledge cleanup to release the capture lock.
+    await Promise.race([released, encoderState.didCrash]);
+  };
+
+  const retireRecording = async (tab: ServerTab, recording: Recording, detachRequested = false) => {
+    if (tab.recording === recording) tab.recording = null;
+    await releaseRecordingResources(
+      recording.encoder,
+      detachRequested ? null : recording.session,
+      recording.encoderState,
+    );
+  };
+
   const startRecording = (tab: ServerTab): Promise<Recording> => {
     const started = withCaptureLock(tab, async () => {
+      if (tab.recording?.encoderState.crashed) {
+        await retireRecording(tab, tab.recording);
+        throw recordingEncoderCrashed("during the recording");
+      }
       if (tab.recording) return tab.recording;
       const encoder = await contexts.scratchPage();
+      const crash = Promise.withResolvers<void>();
+      const encoderState = { crashed: false, didCrash: crash.promise };
       let session: CDPSession | null = null;
+      encoder.once("crash", () => {
+        encoderState.crashed = true;
+        crash.resolve();
+        void session?.send("Page.stopScreencast").catch(constVoid);
+      });
       try {
         await encoder.evaluate(ServerBrowserPage.recordingEncoderScript(recordingFrameRate));
         // Seed idle pages before returning so an immediate stop has a frame to encode.
@@ -2387,7 +2434,7 @@ const make = Effect.gen(function* () {
         // slow encoder skip to the newest frame instead of throttling the capture.
         let pendingFrame: readonly [string, number] | null = null;
         const deliverPending = async () => {
-          while (pendingFrame) {
+          while (pendingFrame && !encoderState.crashed) {
             const next = pendingFrame;
             pendingFrame = null;
             const accepted = await encoder
@@ -2396,7 +2443,7 @@ const make = Effect.gen(function* () {
                   (globalThis as unknown as EncoderWindow).__t3Recorder.frame(data, width),
                 next,
               )
-              .catch(() => true);
+              .catch(() => !encoderState.crashed);
             if (!accepted) {
               pendingFrame = null;
               await opened.send("Page.stopScreencast").catch(constVoid);
@@ -2407,6 +2454,7 @@ const make = Effect.gen(function* () {
           void opened
             .send("Page.screencastFrameAck", { sessionId: frame.sessionId })
             .catch(constVoid);
+          if (encoderState.crashed) return;
           const cssWidth = tab.page.viewportSize()?.width ?? frame.metadata.deviceWidth;
           const delivering = framesInFlight.size > 0;
           pendingFrame = [frame.data, cssWidth];
@@ -2418,8 +2466,10 @@ const make = Effect.gen(function* () {
         });
         await opened.send("Page.startScreencast", RECORDING_SCREENCAST);
         if (tab.closing) throw new Error("The tab closed while the recording started.");
+        if (encoderState.crashed) throw recordingEncoderCrashed("while starting");
         const recording: Recording = {
           encoder,
+          encoderState,
           session: opened,
           startedAt: new Date().toISOString(),
           framesInFlight,
@@ -2427,9 +2477,8 @@ const make = Effect.gen(function* () {
         tab.recording = recording;
         return recording;
       } catch (cause) {
-        await encoder.close().catch(constVoid);
-        await session?.detach().catch(constVoid);
-        throw cause;
+        await releaseRecordingResources(encoder, session, encoderState);
+        throw encoderState.crashed ? recordingEncoderCrashed("while starting") : cause;
       }
     }).finally(() => {
       if (tab.recordingStart === started) tab.recordingStart = null;
@@ -2453,7 +2502,7 @@ const make = Effect.gen(function* () {
 
         await Promise.all([
           ...[...tab.viewers].map((viewer) => viewer.resume()),
-          recording && tab.recording === recording
+          recording && tab.recording === recording && !recording.encoderState.crashed
             ? recording.session.send("Page.startScreencast", RECORDING_SCREENCAST).catch(constVoid)
             : undefined,
         ]);
@@ -2469,10 +2518,23 @@ const make = Effect.gen(function* () {
           message: "No recording is active for this tab.",
         });
       }
+      const { encoderState } = recording;
+      const crashedBeforeStop = encoderState.crashed;
+      const waitForEncoder = async (operation: Promise<unknown>) => {
+        await Promise.race([operation, encoderState.didCrash]);
+        if (encoderState.crashed) throw recordingEncoderCrashed("while finishing");
+      };
+      let detachRequested = false;
       try {
-        await recording.session.send("Page.stopScreencast").catch(constVoid);
-        await Promise.all(recording.framesInFlight);
-        await recording.session.detach().catch(constVoid);
+        if (crashedBeforeStop) throw recordingEncoderCrashed("during the recording");
+        await waitForEncoder(
+          (async () => {
+            await recording.session.send("Page.stopScreencast").catch(constVoid);
+            await Promise.all(recording.framesInFlight);
+          })(),
+        );
+        detachRequested = true;
+        await waitForEncoder(recording.session.detach().catch(constVoid));
         // A screencast can miss the last paint when the page goes idle.
         if (!tab.closing && !tab.dialog) {
           const finalFrame = await ServerBrowserPage.captureFinalRecordingFrame(
@@ -2554,9 +2616,12 @@ const make = Effect.gen(function* () {
           createdAt: new Date().toISOString(),
           uploadedAttachmentId: pendingId,
         };
+      } catch (cause) {
+        throw !crashedBeforeStop && recording.encoderState.crashed
+          ? recordingEncoderCrashed("while finishing")
+          : cause;
       } finally {
-        await recording.encoder.close().catch(constVoid);
-        tab.recording = null;
+        await retireRecording(tab, recording, detachRequested);
       }
     });
 

@@ -1354,6 +1354,76 @@ it.effect("recordings ack screencast frames without waiting for the encoder to d
   ).pipe(Effect.provide(layer)),
 );
 
+it.effect.each(["during the recording", "while finishing"] as const)(
+  "reports a scratch encoder crash %s without exposing a raw browser error",
+  (when) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const encoder = makeEncoderPage();
+        encoderPageOverride = encoder as unknown as Page;
+        const { broker, tabId } = yield* ready;
+        yield* broker.invoke({ scope, tabId, operation: "recordingStart", input: {} });
+        const recordingSession = contexts[0]!.sessions.find((candidate) =>
+          candidate.send.mock.calls.some(([method]) => method === "Page.startScreencast"),
+        )!;
+        const rawError = new Error("page.evaluate: Target crashed");
+        if (when === "during the recording") {
+          encoder.evaluate.mockRejectedValue(rawError);
+          encoder.close.mockImplementationOnce(() => new Promise(() => {}));
+          encoder.emit("crash");
+        } else {
+          const evaluate = encoder.evaluate.getMockImplementation()!;
+          encoder.evaluate.mockImplementation(async (script, arg) => {
+            if (typeof script === "function" && script.toString().includes("__t3Recorder.stop()")) {
+              encoder.emit("crash");
+              throw rawError;
+            }
+            return evaluate(script, arg);
+          });
+        }
+        const failure = yield* broker
+          .invoke<void>({ scope, tabId, operation: "recordingStop", input: {} })
+          .pipe(Effect.flip);
+
+        expect(JSON.stringify(failure)).not.toContain("page.evaluate");
+        expect(JSON.stringify(failure)).toContain(`The recording encoder crashed ${when}`);
+        expect(recordingSession.send).toHaveBeenCalledWith("Page.stopScreencast");
+        expect(recordingSession.detach).toHaveBeenCalledOnce();
+        expect(encoder.close).toHaveBeenCalledOnce();
+        const status = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          tabId,
+          operation: "status",
+          input: {},
+        });
+        expect(status.tabId).toBe(tabId);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect("releases recording cleanup if the scratch encoder crashes while closing", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const encoder = makeEncoderPage();
+      encoderPageOverride = encoder as unknown as Page;
+      const closing = Promise.withResolvers<void>();
+      encoder.close.mockImplementationOnce(() => {
+        closing.resolve();
+        return new Promise(() => {});
+      });
+      const { broker, tabId } = yield* ready;
+      yield* broker.invoke({ scope, tabId, operation: "recordingStart", input: {} });
+      const stopping = yield* broker
+        .invoke<{ sizeBytes: number }>({ scope, tabId, operation: "recordingStop", input: {} })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => closing.promise);
+      encoder.emit("crash");
+      const artifact = yield* Fiber.join(stopping);
+      expect(artifact.sizeBytes).toBeGreaterThan(0);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.effect.each([{ truncated: false }, { truncated: true }])(
   "saves a large recording as a binary download and removes its staged file (truncated: $truncated)",
   ({ truncated }) =>
