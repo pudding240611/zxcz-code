@@ -186,6 +186,48 @@ describe("media path parsing", () => {
 
 describe("attachment preview classification", () => {
   it.each([
+    "main.pl",
+    "Example.pm",
+    "main.ZIG",
+    "sample.jl",
+    "app.nim",
+    "app.cr",
+    "main.gleam",
+    "Contract.sol",
+    "BUILD.bazel",
+    "defs.bzl",
+    "flake.nix",
+    "Card.astro",
+    "show.html.erb",
+    "versions/.java-version",
+    ".go-version",
+    ".terraform-version",
+    "fastlane/Fastfile",
+    "fastlane/Appfile",
+    "Example.code-workspace",
+  ])("previews developer attachment %s as text", (name) => {
+    expect(filePreviewKind({ name })).toBe("text");
+    expect(filePreviewKind({ name, mimeType: "application/octet-stream" })).toBe("text");
+  });
+
+  it("previews a developer attachment with the dedicated VS Code workspace MIME", () => {
+    expect(
+      filePreviewKind({ name: "Example.CODE-WORKSPACE", mimeType: "application/x-code-workspace" }),
+    ).toBe("text");
+  });
+
+  it("keeps explicit media, archive and unrelated MIME handling for developer attachments", () => {
+    expect(filePreviewKind({ name: "photo.sol", mimeType: "image/png" })).toBe("image");
+    expect(filePreviewKind({ name: "bundle.code-workspace", mimeType: "application/zip" })).toBe(
+      "archive",
+    );
+    expect(filePreviewKind({ name: "payload", mimeType: "application/x-code-workspace" })).toBe(
+      "unsupported",
+    );
+    expect(filePreviewKind({ name: "Fastfile.backup" })).toBe("unsupported");
+  });
+
+  it.each([
     ["example.json", "application/octet-stream", "text"],
     [".bash_logout", "", "text"],
     [".zlogout", "application/octet-stream", "text"],
