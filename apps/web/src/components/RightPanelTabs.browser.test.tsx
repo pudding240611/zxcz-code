@@ -3,7 +3,7 @@ import "~/index.css";
 import { EnvironmentId } from "@t3tools/contracts";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { commands, page, userEvent } from "vite-plus/test/browser";
+import { cdp, commands, page, userEvent } from "vite-plus/test/browser";
 
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import type { RightPanelSurface } from "~/rightPanelStore";
@@ -207,6 +207,67 @@ function panel(activeSurface: RightPanelSurface) {
   };
   return <RightPanelTabs {...props} />;
 }
+
+async function withForcedColors(check: () => Promise<void>): Promise<void> {
+  const session = cdp();
+  await session.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "forced-colors", value: "active" }],
+  });
+  try {
+    expect(matchMedia("(forced-colors: active)").matches).toBe(true);
+    await check();
+  } finally {
+    await session.send("Emulation.setEmulatedMedia", { features: [] });
+  }
+}
+
+it("keeps the active right panel tab visible in forced colors without outlining idle tabs", () =>
+  withForcedColors(async () => {
+    await using screen = await render(panel(DIFF_SURFACE));
+    const active = screen.container.querySelector('[data-active-tab="true"]')!;
+    const inactive = screen.container.querySelector('[data-active-tab="false"]')!;
+    expect(getComputedStyle(active).outlineStyle).toBe("solid");
+    expect(getComputedStyle(active).outlineWidth).toBe("2px");
+    expect(getComputedStyle(inactive).outlineStyle).toBe("none");
+    await userEvent.click(inactive.querySelector("button[aria-pressed]")!, {
+      modifiers: ["Shift"],
+    });
+    expect(inactive.getAttribute("data-active-tab")).toBe("false");
+    expect(inactive.getAttribute("data-selected-tab")).toBe("true");
+    expect(getComputedStyle(inactive).outlineStyle).toBe("solid");
+  }));
+
+it("shows keyboard focus when the system suppresses shadows", () =>
+  withForcedColors(async () => {
+    await using screen = await render(
+      <>
+        <button
+          type="button"
+          className="outline-none focus-visible:ring-2 focus-visible:ring-inset"
+        >
+          Test control
+        </button>
+        <div className="composer-tiptap">
+          <div className="ProseMirror" role="textbox" aria-label="Composer" tabIndex={0} />
+        </div>
+        <button type="button" data-slot="popover-popup">
+          Popup wrapper
+        </button>
+      </>,
+    );
+    const button = screen.getByRole("button", { name: "Test control" });
+    const editor = screen.getByRole("textbox", { name: "Composer" });
+    await userEvent.tab();
+    await expect.element(button).toHaveFocus();
+    expect(getComputedStyle(button.element()).outlineStyle).toBe("solid");
+    await userEvent.tab();
+    await expect.element(editor).toHaveFocus();
+    expect(getComputedStyle(editor.element()).outlineStyle).toBe("solid");
+    const popup = screen.getByRole("button", { name: "Popup wrapper" });
+    await userEvent.tab();
+    await expect.element(popup).toHaveFocus();
+    expect(getComputedStyle(popup.element()).outlineStyle).toBe("none");
+  }));
 
 it("drags a Shift-clicked range and closes it from a selected tab's menu", async () => {
   const files: RightPanelSurface = { id: "files", kind: "files" };
