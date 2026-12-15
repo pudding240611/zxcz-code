@@ -248,6 +248,19 @@ function commandOutput(result: ProviderMaintenanceCommandResult): string | null 
   return truncateText(output, UPDATE_OUTPUT_MAX_BYTES);
 }
 
+function npmFailureReason(stderr: ReadonlyArray<string>): string | undefined {
+  // Use known npm codes rather than copying an endpoint, path, or hint into the summary.
+  const codeLine = stderr.find((line) => /^npm (?:error|ERR!) code [A-Z0-9_]+$/.test(line));
+  const code = codeLine?.split(" ").at(-1);
+  switch (code) {
+    case "EACCES":
+    case "EPERM":
+      return `npm did not have permission to complete the update (${code})`;
+    default:
+      return undefined;
+  }
+}
+
 // Updaters report on stderr, but may follow their error with hints (`claude update`
 // ends with "Try running claude doctor"), so prefer the last line naming an error.
 function failureReason(result: ProviderMaintenanceCommandResult): string | null {
@@ -258,6 +271,7 @@ function failureReason(result: ProviderMaintenanceCommandResult): string | null 
       .filter((line) => line !== null),
   );
   return (
+    npmFailureReason(streams[0] ?? []) ??
     streams.map((lines) => lines.findLast((line) => /error|fail/i.test(line))).find(Boolean) ??
     streams.map((lines) => lines.at(-1)).find(Boolean) ??
     null
