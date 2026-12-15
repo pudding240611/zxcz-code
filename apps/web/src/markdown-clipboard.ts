@@ -21,8 +21,18 @@ export interface MarkdownClipboardPayload {
   html: string;
 }
 
-function isSkippedElement(element: Element): boolean {
-  if (SKIPPED_TAGS.has(element.tagName) || element.localName === "svg") return true;
+function checkboxMarker(element: Element): string {
+  return (element as HTMLInputElement).checked ? "[x]" : "[ ]";
+}
+
+function isSkippedElement(element: Element, allowTableCheckbox = false): boolean {
+  const tableCheckbox =
+    allowTableCheckbox &&
+    element.tagName === "INPUT" &&
+    element.getAttribute("type") === "checkbox" &&
+    !element.closest("[hidden]");
+  if ((SKIPPED_TAGS.has(element.tagName) && !tableCheckbox) || element.localName === "svg")
+    return true;
   if (element.getAttribute("aria-hidden") === "true") return true;
   return SKIPPED_CLASS_NAMES.some((className) => element.classList.contains(className));
 }
@@ -133,7 +143,7 @@ function serializeListItem(
   inTableCell: boolean,
 ): string {
   const checkbox = item.querySelector<HTMLInputElement>(LIST_ITEM_CHECKBOX);
-  const task = checkbox ? `[${checkbox.checked ? "x" : " "}] ` : "";
+  const task = checkbox ? `${checkboxMarker(checkbox)} ` : "";
   const bullet = ordered ? `${index}. ` : "- ";
   const marker = `${bullet}${task}`;
   let content = outsideCode(serializeChildren(item, inTableCell), (prose) =>
@@ -379,7 +389,13 @@ function serializeNode(node: Node, inTableCell = false): string {
       ? markdownCopy
       : escapeTablePipes(markdownCopy, inTableCell);
   }
-  if (isSkippedElement(element)) return "";
+  if (isSkippedElement(element, inTableCell)) return "";
+  if (element.tagName === "INPUT") {
+    // The task-list serializer already writes its own marker.
+    return element.closest("li")?.querySelector(LIST_ITEM_CHECKBOX) === element
+      ? ""
+      : checkboxMarker(element);
+  }
   const alert = element.getAttribute(ALERT_ATTRIBUTE);
   if (alert === "insight") return serializeInsight(element, inTableCell);
   if (alert !== null) return serializeBlockquote(element, inTableCell, `[!${alert.toUpperCase()}]`);
@@ -611,6 +627,10 @@ function collectHtmlCellText(node: Node, parts: string[], preformatted: boolean)
     }
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
     const element = child as Element;
+    if (element.tagName === "INPUT") {
+      if (!isSkippedElement(element, true)) parts.push(checkboxMarker(element));
+      continue;
+    }
     if (isSkippedElement(element) && !element.hasAttribute("data-markdown-copy")) continue;
     if (element.hasAttribute("data-markdown-math")) {
       parts.push(element.getAttribute("data-markdown-copy")?.trim() ?? "");
