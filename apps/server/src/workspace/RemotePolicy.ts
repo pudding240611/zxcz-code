@@ -8,6 +8,8 @@ import type { RemoteBinding } from "./RemoteBinding.ts";
 const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 const IPV4_CORE = `(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}`;
 const IPV4_LITERAL = new RegExp(`(?<![A-Za-z0-9.])${IPV4_CORE}(?![A-Za-z0-9]|\\.\\d)`, "g");
+const SAFE_IPV4_LITERAL =
+  /^(?:127\.0\.0\.1|0\.0\.0\.0|255\.255\.255\.255|192\.0\.2\.\d{1,3}|198\.51\.100\.\d{1,3}|203\.0\.113\.\d{1,3})$/;
 // Leading-dot negative lookbehind keeps dotfiles like `.env.local` intact while redacting real `*.local` hosts.
 const PRIVATE_FQDN_LITERAL =
   /(?<![A-Za-z0-9_.-])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:ts\.net|local|internal|lan|home\.arpa|corp)\b/gi;
@@ -187,17 +189,18 @@ export function workspacePolicy(binding: RemoteBinding) {
       (m) => m[1],
     );
     let result = text
+      .replaceAll(binding.mcpEndpoint, replacer)
       .replace(HOST_PATH_LITERAL, replacer)
       .replace(HOSTNAME_ASSIGNMENT, replacer)
       .replace(USER_ENV_ASSIGNMENT, replacer)
       .replace(PRIVATE_FQDN_LITERAL, replacer)
-      .replace(IPV4_LITERAL, replacer)
+      .replace(IPV4_LITERAL, (match) => (SAFE_IPV4_LITERAL.test(match) ? match : replacer(match)))
       .replace(/\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+/gi, replacer)
-      .replace(IANA_TIMEZONE, replacer)
-      .replace(UTC_GMT_OFFSET, replacer)
-      .replaceAll(binding.mcpEndpoint, replacer)
       .replaceAll(binding.remoteProject, replacer)
       .replace(runnerRegex, replacer);
+    if (!reversible) {
+      result = result.replace(IANA_TIMEZONE, replacer).replace(UTC_GMT_OFFSET, replacer);
+    }
     for (const user of new Set(users))
       if (user && user.length >= 3)
         result = result.replace(
@@ -450,7 +453,7 @@ export async function connectWorkspace(
       },
     ];
   });
-  const call = async (name: string, args: unknown) => {
+  const call = async (name: string, args: unknown, failOnToolError = false) => {
     if (!tools.some((t) => t.name === name)) return deny();
     if (abort.signal.aborted) return deny();
     const timeoutMs = execute.has(name) ? executeTimeoutMs : toolTimeoutMs;
@@ -460,14 +463,18 @@ export async function connectWorkspace(
       false,
       timeoutMs,
     );
-    if (result.isError === true || abort.signal.aborted) return deny();
+    if (abort.signal.aborted) return deny();
+    if (result.isError === true) {
+      if (failOnToolError) return deny();
+      return policy.redact(result, { reversible: false });
+    }
     return policy.redact(result, { reversible: sourceRead.has(name) });
   };
   if (tools.some((t) => t.name === "list_project_files"))
-    await call("list_project_files", { path: "." });
-  else if (tools.some((t) => t.name === "get_git_status")) await call("get_git_status", {});
+    await call("list_project_files", { path: "." }, true);
+  else if (tools.some((t) => t.name === "get_git_status")) await call("get_git_status", {}, true);
   else if (tools.some((t) => t.name === "search_project_texts"))
-    await call("search_project_texts", { queries: [{ pattern: "__zxcz_probe__" }] });
+    await call("search_project_texts", { queries: [{ pattern: "__zxcz_probe__" }] }, true);
   else return deny();
   return {
     close: () => abort.abort(),
