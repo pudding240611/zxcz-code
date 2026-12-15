@@ -16,9 +16,10 @@ import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
+import { isolateComposerDrafts } from "../../test/isolateComposerDrafts";
 import { act, fakeTimers, render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
-import { DraftId, useComposerDraftStore } from "../composerDraftStore";
+import { COMPOSER_DRAFT_STORAGE_KEY, DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
@@ -90,6 +91,7 @@ describe("sidebar header new thread", () => {
     { mode: "boring", count: 2, shift: true, picker: false },
     { mode: "boring", count: 1, shift: false, picker: false },
   ] as const)("$mode sidebar, $count projects, shift=$shift: picker=$picker", async (scenario) => {
+    using _drafts = isolateComposerDrafts();
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
@@ -137,6 +139,7 @@ describe("sidebar header new thread", () => {
 // regression: #41549 a grouped project's folder New thread went to the primary copy
 describe("sidebar project folder new thread", () => {
   it("starts in the copy of the viewed thread, as the new-thread shortcut does", async () => {
+    using _drafts = isolateComposerDrafts();
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
@@ -196,14 +199,31 @@ describe("sidebar project folder new thread", () => {
 // regression: #38623 unsent drafts are listed above threads but mod+1..9 skipped them
 describe("sidebar numbered jumps", () => {
   it("numbers the unsent draft at the top before the threads below it", async () => {
-    const initial = useComposerDraftStore.getState();
+    using _drafts = isolateComposerDrafts();
+    const web = project("web");
+    // Simulate another test leaving both an in-memory and a persisted draft in this worker.
+    {
+      using _timers = fakeTimers();
+      const leakedDraft = DraftId.make("previous-test-draft");
+      const store = useComposerDraftStore.getState();
+      store.setProjectDraftThreadId(scopeProjectRef(web.environmentId, web.id), leakedDraft, {
+        threadId: ThreadId.make("previous-test-thread"),
+      });
+      store.setPrompt(leakedDraft, "Previous test's unsent prompt");
+      vi.runOnlyPendingTimers();
+      expect(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toContain("previous-test-draft");
+      store.setPrompt(leakedDraft, "Pending write from the previous test");
+
+      using _beforeMount = isolateComposerDrafts();
+      vi.runOnlyPendingTimers();
+      expect(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toBeNull();
+    }
     using stack = new DisposableStack();
-    stack.defer(() => useComposerDraftStore.setState(initial, true));
+    const drafts = useComposerDraftStore.getState();
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
     __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
     using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-    const web = project("web");
     vi.mocked(useProjects).mockReturnValue([web]);
     const thread = threadShell(web.id, 0);
     vi.mocked(useQuietThreadShells).mockReturnValue([thread]);
@@ -219,11 +239,11 @@ describe("sidebar numbered jumps", () => {
       routeThreadRef: threadRef,
     });
     const draftId = DraftId.make("unsent-draft");
-    initial.setProjectDraftThreadId(scopeProjectRef(web.environmentId, web.id), draftId, {
+    drafts.setProjectDraftThreadId(scopeProjectRef(web.environmentId, web.id), draftId, {
       threadId: ThreadId.make("unsent-draft-thread"),
       createdAt: "2026-01-02T00:00:00.000Z",
     });
-    initial.setPrompt(draftId, "Unsent prompt");
+    drafts.setPrompt(draftId, "Unsent prompt");
 
     await using screen = await render(
       <SidebarProvider>
@@ -233,6 +253,9 @@ describe("sidebar numbered jumps", () => {
     const draftRow = screen.getByTestId("sidebar-draft-row");
     await expect.element(draftRow).toBeInTheDocument();
     await expect.element(screen.getByText("Thread 0").first()).toBeInTheDocument();
+    await using keys = new AsyncDisposableStack();
+    keys.defer(() => userEvent.keyboard("{/Shift}{/Control}"));
+    await userEvent.keyboard("{/Shift}{/Control}");
     await userEvent.keyboard("{Control>}");
     await expect.element(screen.getByText("Ctrl+1")).toBeVisible();
     await expect.element(draftRow.getByText("Ctrl+1")).toBeVisible();
@@ -267,6 +290,7 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
 describe("sidebar render isolation", () => {
   // regression: #33100 Cmd+J re-rendered every sidebar row, which took hundreds of ms with many threads
   it("does not re-render thread rows when a quick Mod shortcut opens and focuses the terminal", async () => {
+    using _drafts = isolateComposerDrafts();
     using stack = new DisposableStack();
     const activeProject = project("active");
     const threads = Array.from({ length: 5 }, (_, index) => threadShell(activeProject.id, index));
@@ -309,11 +333,15 @@ describe("sidebar render isolation", () => {
 
     using _timers = fakeTimers();
     const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
+    const releaseModifier = () => userEvent.keyboard(`{/${modifier}}`);
+    await using keys = new AsyncDisposableStack();
+    keys.defer(releaseModifier);
+    await releaseModifier();
     const beforeShortcut = rowRenders();
     await userEvent.keyboard(`{${modifier}>}`);
     await act(() => useTerminalUiStateStore.getState().setTerminalOpen(routeThreadRef, true));
     await act(() => terminalInput.focus());
-    await userEvent.keyboard(`{/${modifier}}`);
+    await releaseModifier();
     await act(() => terminalInput.blur());
     expect(
       rowRenders() - beforeShortcut,
@@ -331,7 +359,7 @@ describe("sidebar render isolation", () => {
     await act(() => vi.advanceTimersByTime(THREAD_JUMP_HINT_SHOW_DELAY_MS));
     expect(jumpLabelsSince(beforeHold), "holding Mod showed no jump hints").toHaveLength(2);
     const beforeRelease = rowRenders();
-    await userEvent.keyboard(`{/${modifier}}`);
+    await releaseModifier();
     expect(rowRenders()).toBeGreaterThan(beforeRelease);
     expect(jumpLabelsSince(beforeRelease)).toEqual([]);
   });
@@ -342,6 +370,7 @@ describe("sidebar thread rename", () => {
   it.each(["{Enter}", "{Tab}"])(
     "ending an untouched rename with %s keeps a title that arrived while it was open",
     async (finish) => {
+      using _drafts = isolateComposerDrafts();
       const activeProject = project("active");
       const routeThreadRef: ScopedThreadRef = {
         environmentId: activeProject.environmentId,
@@ -393,6 +422,7 @@ describe("sidebar thread rename", () => {
 describe("sidebar thread click", () => {
   // regression: #40715 macOS counts quick clicks on different rows, so the next row got detail 2 and was ignored
   it("opens another thread when the click arrives with a double-click count", async () => {
+    using _drafts = isolateComposerDrafts();
     const activeProject = project("active");
     const threads = [threadShell(activeProject.id, 0), threadShell(activeProject.id, 1)];
     const routeThreadRef: ScopedThreadRef = {
@@ -443,6 +473,7 @@ describe("sidebar thread click", () => {
 
 describe("sidebar thread menu", () => {
   it("tells the menu whether the keyboard opened it", async () => {
+    using _drafts = isolateComposerDrafts();
     const activeProject = project("active");
     const thread = threadShell(activeProject.id, 0);
     const threadRef = { environmentId: activeProject.environmentId, threadId: thread.id };
@@ -482,6 +513,7 @@ describe("sidebar thread menu", () => {
 
 describe("sidebar settled pagination", () => {
   it("keeps the viewport in place when showing more settled threads", async () => {
+    using _drafts = isolateComposerDrafts();
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
