@@ -49,6 +49,13 @@ vi.mock("../../../state/pull-requests", () => ({
     generateReviewGuide: { permissionAtom: () => "permission" },
   },
 }));
+vi.mock("../../../state/atom-registry", () => ({
+  appAtomRegistry: {
+    get: (number: number) => ({
+      waiting: number === 1 ? mocks.query.isPending : mocks.otherQuery.isPending,
+    }),
+  },
+}));
 vi.mock("../../../state/query", () => ({
   useEnvironmentQuery: (number: number) => ({ ...(number === 1 ? mocks.query : mocks.otherQuery) }),
 }));
@@ -163,7 +170,7 @@ it("preserves the polling deadline across rerenders and stops polling on blur or
   expect(mocks.query.refresh).toHaveBeenCalledTimes(1);
 
   act(() => vi.advanceTimersByTime(4_000));
-  mocks.query = { ...mocks.query, isPending: true, data: { run: { _tag: "Running" } } };
+  mocks.query = { ...mocks.query, data: { run: { _tag: "Running" } } };
   screen.render();
   expect(mocks.query.refresh).toHaveBeenCalledTimes(1);
   act(() => vi.advanceTimersByTime(1_000));
@@ -182,6 +189,23 @@ it("preserves the polling deadline across rerenders and stops polling on blur or
   const refreshesOnCompletion = mocks.query.refresh.mock.calls.length;
   act(() => vi.advanceTimersByTime(10_000));
   expect(mocks.query.refresh).toHaveBeenCalledTimes(refreshesOnCompletion);
+});
+
+it("lets an already pending guide read settle before a timer refresh, without a rerender", () => {
+  vi.useFakeTimers();
+  using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
+  using screen = setup();
+  mocks.query.data = { run: { _tag: "Running" } };
+  screen.render();
+  expect(mocks.query.refresh).toHaveBeenCalledTimes(1);
+
+  mocks.query.isPending = true;
+  act(() => vi.advanceTimersByTime(10_000));
+  expect(mocks.query.refresh).toHaveBeenCalledTimes(1);
+
+  mocks.query.isPending = false;
+  act(() => vi.advanceTimersByTime(5_000));
+  expect(mocks.query.refresh).toHaveBeenCalledTimes(2);
 });
 
 it("retires the old environment's polling on target change and clears polling on unmount", () => {
