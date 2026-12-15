@@ -260,6 +260,9 @@ export const ProjectMutation = Schema.Union([
     commandId: CommandId,
     projectId: ProjectId,
     force: Schema.optional(Schema.Boolean),
+    // The threads and the shell sequence from the confirmation dialog.
+    expectedThreadIds: Schema.optional(Schema.Array(ThreadId)),
+    snapshotSequence: Schema.optional(NonNegativeInt),
   }),
 ]);
 export type ProjectMutation = typeof ProjectMutation.Type;

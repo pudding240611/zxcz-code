@@ -1,5 +1,6 @@
 import {
   CommandId,
+  isListedThreadLineage,
   type OrchestrationProjectShell,
   PROJECT_TRACKED_FOLDERS_MAX,
   ProjectId,
@@ -77,6 +78,8 @@ export interface ProjectDeleteInput {
   readonly commandId: CommandId;
   readonly projectId: ProjectId;
   readonly force?: boolean;
+  readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
+  readonly snapshotSequence?: number;
 }
 
 export class ProjectNotFoundError extends Schema.TaggedError<ProjectNotFoundError>()(
@@ -802,6 +805,36 @@ export const make = Effect.gen(function* () {
     );
     if (projectThreads.length > 0 && input.force !== true) {
       return yield* new ProjectNotEmptyError({ projectId });
+    }
+    // Older clients may omit both fields. A confirmation from a newer client only
+    // covers listed threads and the settled threads already counted at its snapshot.
+    const { expectedThreadIds, snapshotSequence } = input;
+    if (expectedThreadIds !== undefined || snapshotSequence !== undefined) {
+      if (expectedThreadIds === undefined || snapshotSequence === undefined) {
+        return yield* new ProjectInvalidError({
+          projectId,
+          detail:
+            "The removal confirmation is no longer current. Review the project and try again.",
+        });
+      }
+      const counted = new Set(expectedThreadIds);
+      for (const thread of snapshot.threads) {
+        if (counted.has(thread.id) || !isListedThreadLineage(thread.lineage)) continue;
+        const sequence = yield* eventSink
+          .latestSequence({ threadId: thread.id })
+          .pipe(
+            Effect.mapError(
+              (cause) => new ProjectOperationError({ operation: "list-threads", projectId, cause }),
+            ),
+          );
+        if (sequence > snapshotSequence) {
+          return yield* new ProjectInvalidError({
+            projectId,
+            detail:
+              "The project has new threads since removal was confirmed. Review them and try again.",
+          });
+        }
+      }
     }
     // Delete children durably before the project so a failed cascade can be retried.
     yield* Effect.forEach(
