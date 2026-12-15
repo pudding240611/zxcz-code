@@ -134,6 +134,28 @@ class WorktreeSetupScriptFailedError extends Schema.TaggedError<WorktreeSetupScr
   }
 }
 
+class RemoteWorkspaceCapabilityError extends Schema.TaggedError<
+  RemoteWorkspaceCapabilityError,
+  { readonly brand: unique symbol }
+>()("RemoteWorkspaceCapabilityError", {
+  code: Schema.Literals([
+    "remote_mcp_disabled",
+    "remote_structured_output_unavailable",
+    "remote_provider_unavailable",
+  ]),
+}) {
+  override get message(): string {
+    switch (this.code) {
+      case "remote_mcp_disabled":
+        return "Remote workspaces require built-in MCP, which is disabled on this server.";
+      case "remote_structured_output_unavailable":
+        return "Remote workspaces don't support structured output. Retry without an output schema.";
+      case "remote_provider_unavailable":
+        return "The selected provider instance is unavailable for remote workspaces. Choose a supported instance.";
+    }
+  }
+}
+
 class RetiredWebCodexProjectError extends Schema.TaggedError<
   RetiredWebCodexProjectError,
   { readonly brand: unique symbol }
@@ -1079,22 +1101,23 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const remoteFailure = () =>
-        settleStartFailure({
-          signal: "remote-unavailable",
-          title: "Remote workspace unavailable",
-          error: new Error(
-            "Remote workspace unavailable or unauthorized. Check the binding, placeholder, access and runner.",
-          ),
-        });
       const bindings = yield* inWorkspace(RemoteBinding.loadBindings()).pipe(Effect.option);
       const routes =
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
           ? providerSessions.remoteRoutes
           : undefined;
-      const failRemote = () => {
+      const failRemote = (code?: RemoteWorkspaceCapabilityError["code"]) => {
         routes?.markRemote(threadId);
-        return remoteFailure();
+        return settleStartFailure({
+          signal: "remote-unavailable",
+          title: "Remote workspace unavailable",
+          error:
+            code === undefined
+              ? new Error(
+                  "Remote workspace unavailable or unauthorized. Check the binding, placeholder, access and runner.",
+                )
+              : new RemoteWorkspaceCapabilityError({ code }),
+        });
       };
       if (Option.isNone(bindings)) return yield* failRemote();
       const { projectId, lineage, worktreePath } = projection.thread;
@@ -1137,16 +1160,17 @@ export const layer: Layer.Layer<
       if (Option.isNone(selected)) return yield* failRemote();
       const remote = selected.value;
       if (!remote && routes?.isKnownRemote(threadId)) return yield* failRemote();
-      if (
-        remote &&
-        (!routes ||
-          !cwd ||
-          isBuiltinMcpDisabledByEnv() ||
-          run.outputSchema !== undefined ||
+      if (remote) {
+        if (!routes || !cwd) return yield* failRemote();
+        if (isBuiltinMcpDisabledByEnv()) return yield* failRemote("remote_mcp_disabled");
+        if (run.outputSchema !== undefined)
+          return yield* failRemote("remote_structured_output_unavailable");
+        if (
           !providerSessions.remoteSupported ||
-          !(yield* providerSessions.remoteSupported(run.providerInstanceId)))
-      )
-        return yield* failRemote();
+          !(yield* providerSessions.remoteSupported(run.providerInstanceId))
+        )
+          return yield* failRemote("remote_provider_unavailable");
+      }
       if (
         providerMessage.attachments.length === 0 &&
         providerMessage.text.trimStart().startsWith("/")
