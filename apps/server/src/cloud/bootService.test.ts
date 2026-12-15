@@ -184,6 +184,24 @@ it.each([
   expect(unsafe).toEqual([]);
 });
 
+it("names zxcz in the default service recovery commands", () => {
+  expect(BootService.formatBootServiceProblem("service-disabled")).toContain(
+    "`zxcz service install`",
+  );
+  expect(BootService.formatBootServiceProblem("restart-pending")).toContain(
+    "`zxcz service restart`",
+  );
+  expect(BootService.formatBootServiceProblem("user-manager-unavailable")).toContain(
+    "do not run zxcz Code with sudo",
+  );
+  expect(
+    new BootService.BootServiceOtherBaseDirError({
+      installedBaseDir: "/example/other",
+      baseDir: "/example/current",
+    }).message,
+  ).toContain("`zxcz service uninstall --base-dir '/example/other'`");
+});
+
 const macInstallerPath =
   "/opt/homebrew/bin:/Users/theo/.npm-global/bin:/Users/theo/.nvm/versions/node/v22.16.0/bin:/usr/bin:/bin";
 
@@ -648,13 +666,24 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
 
       const error = yield* next.install({ replaceLauncher: true }).pipe(Effect.flip);
 
-      expect(error.message).toContain("t3@1.2.4");
+      expect(error.message).toContain("zxcz@1.2.4");
       expect(error.message).toContain(
         problem === "without probation support" ? "probation-v1" : "runtime/versions",
       );
       expect(commands).not.toContain("systemctl --user stop zxcz.service");
       expect(yield* fs.readFileString(statePath)).toBe(state);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
+    }),
+  );
+
+  it.effect("names zxcz when pinned runtime verification fails", () =>
+    Effect.gen(function* () {
+      const { service, runtime, control } = yield* makeHarness();
+      control.failCommand = `${runtime.entryPath} --version`;
+      expect(yield* service.install().pipe(Effect.flip)).toMatchObject({
+        _tag: "BootServiceCommandError",
+        step: "verifying the pinned zxcz runtime",
+      });
     }),
   );
 
