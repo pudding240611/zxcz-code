@@ -23,14 +23,16 @@ Open **Settings → Maintenance → Diagnostics** (select an environment) to ins
 
 On mobile, **Settings → About zxcz Code → Diagnostics** shows startup crashes recorded on your device in the last 7 days. You can copy a report to share yourself.
 
-## Inspect local trace files (`t3 trace`)
+<a name="inspect-local-trace-files-t3-trace"></a>
+
+## Inspect local trace files (`zxcz trace`)
 
 Summarize latency, rates, interrupts, and failures from the server's rotated trace files directly from the host terminal:
 
 ```sh
-t3 trace summary                    # Top 25 busiest spans
-t3 trace summary --since 30m        # Spans ended in the last 30 minutes
-t3 trace summary --since 2h --limit 50
+zxcz trace summary                    # Top 25 busiest spans
+zxcz trace summary --since 30m        # Spans ended in the last 30 minutes
+zxcz trace summary --since 2h --limit 50
 ```
 
 Pass `--base-dir <path>` (or set `T3CODE_HOME`) for a non-default data directory.
