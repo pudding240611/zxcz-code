@@ -15,6 +15,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -1021,6 +1022,62 @@ describe("ThreadTitleRegenerationService", () => {
         assert.equal(harness.generateThreadTitle.mock.calls.length, 3);
       }).pipe(Effect.provide(harness.layer));
     }),
+  );
+
+  it.effect.each(["initial", "regenerate"] as const)(
+    "bounds only automatic title generation after 45 seconds: %s",
+    (type) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const harness = makeHarness({
+          generateTitle: () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Effect.sleep("46 seconds")),
+              Effect.as({ title: "Generated title" }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+          const prefix = `title:deadline:${type}`;
+          const threadId = yield* createThread({ command: `${prefix}:create`, thread: prefix });
+          yield* dispatchUserMessage({
+            command: `${prefix}:input`,
+            threadId,
+            text: "Review a sample change",
+          });
+          const requestId = yield* armRegeneration({ command: `${prefix}:arm`, threadId });
+          const messageId = MessageId.make(`${prefix}:input:message`);
+          const fiber = yield* Effect.forkChild(
+            service.execute({
+              threadId,
+              requestId,
+              kind: type === "initial" ? { type, messageId } : { type },
+            }),
+          );
+          yield* Deferred.await(started);
+          yield* TestClock.adjust("44 seconds");
+          const before = yield* threads.getThreadProjection(threadId);
+          assert.equal(before.thread.titleRegeneration?.requestId, requestId);
+
+          yield* TestClock.adjust("1 second");
+          const atDeadline = yield* threads.getThreadProjection(threadId);
+          assert.equal(
+            atDeadline.thread.titleRegeneration?.requestId,
+            type === "initial" ? undefined : requestId,
+          );
+
+          yield* TestClock.adjust("2 seconds");
+          yield* Fiber.join(fiber);
+          const after = yield* threads.getThreadProjection(threadId);
+          assert.equal(
+            after.thread.title,
+            type === "initial" ? before.thread.title : "Generated title",
+          );
+          assert.isNotOk(after.thread.titleRegeneration);
+          assert.equal(harness.generateThreadTitle.mock.calls.length, 1);
+        }).pipe(Effect.provide(harness.layer));
+      }),
   );
 
   it.effect("cuts a long failure message without splitting an emoji", () =>
