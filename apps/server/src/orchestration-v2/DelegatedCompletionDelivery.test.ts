@@ -30,6 +30,7 @@ import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
@@ -184,7 +185,7 @@ const seedParentWithTerminalTask = (input: {
   readonly parentRunStatus?: "running" | "completed";
   readonly siblingTasks?: ReadonlyArray<{
     readonly id: NodeId;
-    readonly deliveryState: "delivered" | "claimed";
+    readonly deliveryState: "delivered" | "claimed" | "disposed";
   }>;
   readonly now: DateTime.Utc;
 }) =>
@@ -2120,6 +2121,117 @@ it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
     }),
   );
 });
+
+it.live("reserves the surviving sibling after an ordinary steered run ends", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("ordinary-steer-parent");
+    const originRunId = RunId.make("ordinary-steer-origin");
+    const ordinaryRunId = RunId.make("ordinary-steer-run");
+    const survivor = NodeId.make("ordinary-steer-survivor");
+    const disposed = NodeId.make("ordinary-steer-disposed");
+    const ordinaryInput = MessageId.make("ordinary-steer-user-input");
+    // A completed sibling is still pending in this open cohort; the earlier delivery
+    // was removed by scoped Stop, but its steer was attached to the active ordinary run.
+    yield* seedParentWithTerminalTask({
+      threadId,
+      projectId: ProjectId.make("ordinary-steer-project"),
+      runId: originRunId,
+      rootNodeId: NodeId.make("ordinary-steer-root"),
+      taskId: survivor,
+      deliveryState: "pending",
+      siblingTasks: [{ id: disposed, deliveryState: "disposed" }],
+      parentRunStatus: "completed",
+      completionWake: "always",
+      now,
+    });
+    const ordinary = {
+      threadId,
+      runId: ordinaryRunId,
+      ordinal: 2,
+      now,
+      providerThreadId: parentProviderThreadId(threadId),
+      userMessageId: ordinaryInput,
+    } as const;
+    const message = {
+      threadId,
+      runId: ordinaryRunId,
+      nodeId: null,
+      role: "user",
+      attachments: [],
+      streaming: false,
+      createdAt: now,
+      updatedAt: now,
+    } as const;
+    yield* sink.write({
+      events: [
+        runEvent({ ...ordinary, status: "running" }),
+        {
+          id: EventId.make("event:ordinary-steer-input"),
+          type: "message.updated",
+          threadId,
+          runId: ordinaryRunId,
+          occurredAt: now,
+          payload: {
+            ...message,
+            id: ordinaryInput,
+            createdBy: "user",
+            creationSource: "web",
+            text: "Continue the existing work.",
+          },
+        },
+        {
+          id: EventId.make("event:ordinary-steer-delivered-input"),
+          type: "message.updated",
+          threadId,
+          runId: ordinaryRunId,
+          occurredAt: now,
+          payload: {
+            ...message,
+            id: MessageId.make("ordinary-steer-delivered-input"),
+            createdBy: "agent",
+            creationSource: "server",
+            text: "The previous sibling finished.",
+            delegatedCompletion: {
+              parentRunId: originRunId,
+              generation: 1,
+              taskIds: [disposed],
+            },
+          },
+        },
+      ],
+    });
+
+    const afterSequence = yield* sink.latestSequence();
+    const reserved = yield* sink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "subagent.updated" &&
+          event.threadId === threadId &&
+          event.payload.id === survivor &&
+          event.payload.completionDelivery?.state === "claimed",
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+      Effect.timeoutOption("1 second"),
+      Effect.forkScoped,
+    );
+    yield* sink.write({ events: [runEvent({ ...ordinary, status: "completed" })] });
+    assert.isTrue(Option.isSome(yield* Fiber.join(reserved)), "surviving sibling was not claimed");
+
+    const result = yield* orchestrator.getThreadProjection(threadId);
+    const cohort = result.runs.find((run) => run.id === originRunId)?.delegatedCompletion;
+    assert.deepEqual(cohort?.delivery?.taskIds, [survivor]);
+    assert.equal(cohort?.delivery?.generation, 2);
+    const states = new Map(
+      result.subagents.map((task) => [task.id, task.completionDelivery?.state]),
+    );
+    assert.equal(states.get(survivor), "claimed");
+    assert.equal(states.get(disposed), "disposed");
+  }).pipe(Effect.scoped, Effect.provide(layerTest)),
+);
 
 it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
   "subagent follow-ups",
