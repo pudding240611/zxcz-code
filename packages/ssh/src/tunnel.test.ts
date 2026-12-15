@@ -1953,6 +1953,18 @@ const canBind = (port) =>
   );
 });
 
+describe("SSH launcher input", () => {
+  it.effect("exits successfully after reporting readiness", () =>
+    Effect.gen(function* () {
+      const script = yield* captureLauncher;
+      // A local fixture sentinel makes an extra read observable without relying on timing.
+      const result = runLauncher(`${script}\nexit 86\n`, { allowFailure: true });
+      assert.equal(result.status, 0);
+      assert.deepEqual(result.output, { remotePort: 5999, serverKind: "managed" });
+    }),
+  );
+});
+
 describe("SSH launch during desktop update", () => {
   it.effect("archive launcher reuses the replacement without host Node", () =>
     Effect.gen(function* () {
