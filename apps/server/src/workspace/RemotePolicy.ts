@@ -27,6 +27,7 @@ const read = new Set([
   "list_project_files",
   "read_project_overview",
   "search_project_files",
+  "search_project_texts",
   "get_git_status",
 ]);
 const sourceRead = new Set(["read_files", "read_file"]);
@@ -464,7 +465,10 @@ export async function connectWorkspace(
   };
   if (tools.some((t) => t.name === "list_project_files"))
     await call("list_project_files", { path: "." });
-  else await call("get_git_status", {});
+  else if (tools.some((t) => t.name === "get_git_status")) await call("get_git_status", {});
+  else if (tools.some((t) => t.name === "search_project_texts"))
+    await call("search_project_texts", { queries: [{ pattern: "__zxcz_probe__" }] });
+  else return deny();
   return {
     close: () => abort.abort(),
     async handle(message: unknown) {
