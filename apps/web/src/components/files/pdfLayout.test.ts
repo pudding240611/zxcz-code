@@ -31,6 +31,17 @@ describe("stepPdfZoom", () => {
     expect(stepPdfZoom(0.3, -1)).toBe(0.25);
   });
 
+  it("returns to the manual limit when zooming out from a wide fit", () => {
+    const viewportWidth = 2500;
+    const pageWidth = 600;
+    const fit = pdfPageWidth(viewportWidth, pageWidth, null);
+    expect(fit.scale).toBeGreaterThan(3);
+    const zoom = stepPdfZoom(fit.scale, -1);
+    expect(zoom).toBe(3);
+    expect(pdfPageWidth(viewportWidth, pageWidth, zoom)).toEqual({ width: 1800, scale: 3 });
+    expect(stepPdfZoom(zoom, -1)).toBe(2.75);
+  });
+
   it("starts from the fit-width scale when no zoom is set", () => {
     const { scale } = pdfPageWidth(500, 612, null);
     expect(stepPdfZoom(scale, 1)).toBeCloseTo(468 / 612 + 0.25);
