@@ -54,6 +54,20 @@ describe("markdownTaskMarkerOffset", () => {
     expect(markdownTaskMarkerOffset("- [ ]\n  Task", 0, "Task", true)).toBe(2);
   });
 
+  it("matches an Android checkbox label truncated at an HTML closing break", () => {
+    const body = "- [ ] Install</br>then run\n- [ ] Other";
+    const offset = markdownTaskMarkerOffset(body, 0, "Install", true);
+    expect(offset).toBe(2);
+    expect(setMarkdownTaskChecked(body, offset ?? -1, true)).toBe(
+      "- [x] Install</br>then run\n- [ ] Other",
+    );
+    expect(markdownTaskMarkerOffset(body, 0, "Other", true)).toBeNull();
+    expect(markdownTaskMarkerOffset(body, 0, "Install", false)).toBeNull();
+    expect(
+      markdownTaskMarkerOffset("- [ ] Install<br-label>then run", 0, "Install", true),
+    ).toBeNull();
+  });
+
   it("skips next-line markers that the native renderer does not render as checkboxes", () => {
     const body = "-\n  [ ] Same\n\n```txt\nseparator\n```\n\n- [ ] Same";
     expect(markdownTaskMarkerOffset(body, 0, "Same", true)).toBe(body.lastIndexOf("[ ]"));
