@@ -253,9 +253,19 @@ function npmFailureReason(stderr: ReadonlyArray<string>): string | undefined {
   const codeLine = stderr.find((line) => /^npm (?:error|ERR!) code [A-Z0-9_]+$/.test(line));
   const code = codeLine?.split(" ").at(-1);
   switch (code) {
+    case "EAI_AGAIN":
+    case "ECONNREFUSED":
+    case "ECONNRESET":
+    case "EHOSTUNREACH":
+    case "ENETUNREACH":
+    case "ENOTFOUND":
+    case "ETIMEDOUT":
+      return `npm could not reach the registry (${code})`;
     case "EACCES":
     case "EPERM":
       return `npm did not have permission to complete the update (${code})`;
+    case "E404":
+      return "npm could not find the package in the configured registry (E404)";
     default:
       return undefined;
   }
