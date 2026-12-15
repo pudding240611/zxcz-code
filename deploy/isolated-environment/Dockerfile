@@ -1,6 +1,6 @@
 FROM node:26.13.1-trixie-slim AS source
-ARG ZX_VERSION=0.1.14-fork.34
-ARG ZX_REVISION=d059cb117470869744ba9505e97dead67c8aeba3
+ARG ZX_VERSION=0.1.14-fork.39
+ARG ZX_REVISION=d6b3c1ed20da0cfc58f2177f1562d2d7a8c8d7fd
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
