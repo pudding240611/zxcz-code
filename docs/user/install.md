@@ -8,23 +8,23 @@ You need at least one installed, authenticated coding agent (provider) before st
 
 ## Command line
 
-Start from the [source checkout](../../README.md) to run the fork on a computer or VPS. For a packaged installation, choose a zxcz Code [release](https://github.com/pudding240611/zxcz-code/releases) that contains a native archive for your platform and `SHA256SUMS`, then run `sh scripts/install.sh` or `./scripts/install.ps1` from this repository. Use `T3CODE_VERSION` to pin that release. The native CLI command is `t3`.
+Start from the [source checkout](../../README.md) to run the fork on a computer or VPS. For a packaged installation, choose a zxcz Code [release](https://github.com/pudding240611/zxcz-code/releases) that contains a native archive for your platform and `SHA256SUMS`, then run `sh scripts/install.sh` or `./scripts/install.ps1` from this repository. Use `T3CODE_VERSION` to pin that release. The native CLI command is `zxcz`.
 
-| Task                          | Command                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| Start server and open web app | `t3` (or `t3 ./my-project`)                                             |
-| Start server without browser  | `t3 serve`                                                              |
-| Set up remote access          | `t3 up` ([Remote access](./remote-access.md))                           |
-| Run in the background         | `t3 service install` ([Background service](./background-service.md))    |
-| Update                        | `t3 update`                                                             |
-| Reclaim database space        | `t3 doctor` ([Details](./background-service.md#reclaim-database-space)) |
-| Uninstall                     | `t3 uninstall`                                                          |
+| Task                          | Command                                                                   |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| Start server and open web app | `zxcz` (or `zxcz ./my-project`)                                           |
+| Start server without browser  | `zxcz serve`                                                              |
+| Set up remote access          | `zxcz up` ([Remote access](./remote-access.md))                           |
+| Run in the background         | `zxcz service install` ([Background service](./background-service.md))    |
+| Update                        | `zxcz update`                                                             |
+| Reclaim database space        | `zxcz doctor` ([Details](./background-service.md#reclaim-database-space)) |
+| Uninstall                     | `zxcz uninstall`                                                          |
 
-If `t3` reports a server is already running, connect with `t3 pair` or pass a separate `--base-dir`. Run `t3 --help` for all commands.
+If `zxcz` reports a server is already running, connect with `zxcz pair` or pass a separate `--base-dir`. Run `zxcz --help` for all commands.
 
 ### Intel Macs
 
-There is no standalone `t3` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](../operations/00_development.md#first-checkout)):
+There is no standalone `zxcz` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](../operations/00_development.md#first-checkout)):
 
 ```bash
 git clone https://github.com/pudding240611/zxcz-code
@@ -38,9 +38,9 @@ Use `vp run dev:desktop` from a [source checkout](../operations/00_development.m
 
 ### The `t3` command
 
-The desktop app bundles `t3` and sets it up on first launch (manage anytime under **Settings → About → t3 command**). Use **Add to PATH** if needed, then open a new terminal.
+The desktop app bundles `t3` and sets it up on first launch (manage anytime under **Settings → About → t3 command**). Use **Add to PATH** if needed, then open a new terminal. The bundled launcher is separate from the standalone `zxcz` command.
 
-- **Open a folder in the running desktop app**: Run `t3 app` (or `t3 app ../my-project`) from a terminal, or drag folders from your file manager onto the desktop sidebar.
+- **Open a folder in the running desktop app**: With the standalone CLI installed, run `zxcz app` (or `zxcz app ../my-project`) from a terminal, or drag folders from your file manager onto the desktop sidebar. If the desktop app uses a custom data directory, pass the same `--base-dir`.
 
 ### Windows Subsystem for Linux
 
@@ -77,7 +77,7 @@ Open **Settings → Providers** (web or desktop), select the environment, and en
 If a working CLI times out during zxcz Code's readiness check, increase its probe deadline (in milliseconds) in the server's environment (or systemd override / `service.env`) and restart:
 
 ```bash
-T3CODE_CODEX_PROBE_TIMEOUT_MS=60000 T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 t3 serve
+T3CODE_CODEX_PROBE_TIMEOUT_MS=60000 T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 zxcz serve
 ```
 
 | Provider     | Environment variable                   |

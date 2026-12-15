@@ -14,7 +14,7 @@ Click the **Update** button at the bottom of the sidebar (web or desktop) to upd
 
 In the desktop app, change **Settings → About → Update track** to switch connected machines together.
 
-- Moving a background service to an older Stable release requires running `t3 update --channel stable --allow-downgrade` on that host.
+- Moving a background service to an older Stable release requires running `zxcz update --channel stable --allow-downgrade` on that host.
 - A switch is blocked if the machine's database has schema changes the target track doesn't support yet. macOS desktop apps must switch on that Mac.
 
 ## Continue threads after restarts
@@ -27,12 +27,14 @@ In the desktop app, change **Settings → About → Update track** to switch con
 
 ## Update a connected server manually
 
-| Situation                           | Action                                                                                                |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Background service / desktop server | Click **Update server** in **Settings → Environments** (desktop hosts relaunch automatically).        |
-| Installed `t3` CLI                  | Run `t3 update <version>` on the host (then `t3 service restart` if you declined the restart prompt). |
-| `npx` server                        | Use the new version of your original launcher and registry, with the same flags and data directory.   |
-| Package manager (Nix, AUR)          | Update via your package manager.                                                                      |
+| Situation                           | Action                                                                                                    |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Background service / desktop server | Click **Update server** in **Settings → Environments** (desktop hosts relaunch automatically).            |
+| Installed `zxcz` CLI                | Run `zxcz update <version>` on the host (then `zxcz service restart` if you declined the restart prompt). |
+| `npx` server                        | Use the new version of your original launcher and registry, with the same flags and data directory.       |
+| Package manager (Nix, AUR)          | Update via your package manager.                                                                          |
+
+On Linux, when an update reinstalls and restarts the background service, it automatically migrates an old `t3code.service` for the same zxcz Code home to `zxcz.service`. If you still have the old unit, run `zxcz service install` to migrate it.
 
 By default, the server looks up zxcz Code versions in [this fork’s GitHub Releases](https://github.com/pudding240611/zxcz-code/releases). If you publish your own npm launcher and want the server to look up its versions there, set `ZXCZ_CODE_NPM_RELEASES=1` in the server environment. Provider updates use each server’s local registry and proxy settings.
 
@@ -44,8 +46,8 @@ installed on the host. Your organization may manage the setting.
 
 The service waits for active work to finish before it restarts for an update. The new server checks
 its health for ten minutes before it accepts work again. If the update repeatedly fails, the service
-can return to the prior version. On the host, run `t3 update quarantine` to see blocked versions.
-To allow a version to be tried again, run `t3 update --clear-quarantine <version>`.
+can return to the prior version. On the host, run `zxcz update quarantine` to see blocked versions.
+To allow a version to be tried again, run `zxcz update --clear-quarantine <version>`.
 
 ## Update providers
 
