@@ -17,6 +17,7 @@ import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 import {
+  formatShortcutKeyParts,
   formatShortcutLabel,
   shortcutConflictKey,
   shortcutForContext,
@@ -376,20 +377,63 @@ export function buildKeybindingRows(
   return rowsWithConflicts;
 }
 
+const shortcutSearchAliases = new Map([
+  ["cmd", "meta"],
+  ["command", "meta"],
+  ["⌘", "meta"],
+  ["control", "ctrl"],
+  ["⌃", "ctrl"],
+  ["option", "alt"],
+  ["⌥", "alt"],
+  ["⇧", "shift"],
+  ["escape", "esc"],
+]);
+
+function shortcutSearchToken(part: string): string {
+  const token = part.toLowerCase();
+  return shortcutSearchAliases.get(token) ?? token;
+}
+
+function shortcutMatchesQuery(
+  shortcut: KeybindingShortcut,
+  tokens: ReadonlyArray<string>,
+  platform: string,
+): boolean {
+  if (tokens.length === 0) return false;
+  const parts = [
+    ...shortcutToKeybindingParts(shortcut),
+    ...formatShortcutKeyParts(shortcut, platform),
+  ].map(shortcutSearchToken);
+  return tokens.every((token) => parts.includes(token));
+}
+
 export function filterKeybindingRows(
   rows: ReadonlyArray<KeybindingRow>,
   query: string,
   resolve: MessageResolver = m,
+  platform = typeof navigator === "undefined" ? "" : navigator.platform,
 ): ReadonlyArray<KeybindingRow> {
   const normalizedQuery = query.trim().toLowerCase();
   if (normalizedQuery.length === 0) return rows;
+  if (normalizedQuery === "+") return rows.filter((row) => row.binding?.shortcut.key === "+");
+  const matches = (text: string) => text.toLowerCase().includes(normalizedQuery);
+  const tokens = normalizedQuery
+    .replace(/[⌘⌃⌥⇧]/g, " $& ")
+    .split(/[+\s]+/)
+    .filter(Boolean)
+    .map(shortcutSearchToken);
+  // A leading +, a doubled separator (cmd++), or a trailing + in ⌘+ denotes the key itself.
+  if (/^\+|\+\s*\+|[⌘⌃⌥⇧]\s*\+$/.test(normalizedQuery)) tokens.push("+");
   return rows.filter((row) => {
     return (
-      row.command.toLowerCase().includes(normalizedQuery) ||
-      commandLabel(row.command, resolve).toLowerCase().includes(normalizedQuery) ||
-      row.key.toLowerCase().includes(normalizedQuery) ||
-      row.when.toLowerCase().includes(normalizedQuery) ||
-      row.source.toLowerCase().includes(normalizedQuery)
+      matches(row.command) ||
+      matches(commandLabel(row.command, resolve)) ||
+      matches(row.key) ||
+      (row.binding !== null &&
+        (matches(formatShortcutLabel(row.binding.shortcut, platform)) ||
+          shortcutMatchesQuery(row.binding.shortcut, tokens, platform))) ||
+      matches(row.when) ||
+      matches(row.source)
     );
   });
 }

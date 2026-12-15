@@ -2,7 +2,7 @@ import { deriveProjectIdentity } from "../../projectIdentity";
 import { ProjectMonogram } from "../ProjectMonogram";
 import type { ProjectIconColor, ProjectIconOverride } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
-import { createElement, useState } from "react";
+import { createElement, useState, type KeyboardEvent } from "react";
 import {
   filterProjectIconNames,
   firstEmoji,
@@ -111,6 +111,23 @@ function ProjectIconPickerBody({
           : { kind: "emoji", emoji },
     );
     onClose();
+  };
+  const saveOnEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (
+      event.defaultPrevented ||
+      event.key !== "Enter" ||
+      event.repeat ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229 ||
+      event.shiftKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey
+    )
+      return;
+    if (mode === "emoji" && customEmoji.trim() && !firstEmoji(customEmoji)) return;
+    event.preventDefault();
+    save();
   };
 
   return (
@@ -235,6 +252,7 @@ function ProjectIconPickerBody({
               </label>
               <Input
                 id="project-monogram"
+                onKeyDown={saveOnEnter}
                 value={letters}
                 onChange={(event) => setLetters(event.currentTarget.value)}
                 aria-describedby="project-monogram-hint"
@@ -273,6 +291,7 @@ function ProjectIconPickerBody({
               </div>
               <Input
                 value={customEmoji}
+                onKeyDown={saveOnEnter}
                 aria-label={gt("Custom emoji")}
                 placeholder={gt("Paste an emoji")}
                 onChange={(event) => {

@@ -13,6 +13,7 @@ import {
   buildKeybindingRows,
   buildWhenVariableOptions,
   commandLabel,
+  filterKeybindingRows,
   keybindingConflictLabels,
   keybindingFromKeyboardEvent,
   parseWhenExpressionDraft,
@@ -23,6 +24,27 @@ import {
 } from "./KeybindingsSettings.logic";
 
 describe("KeybindingsSettings.logic", () => {
+  it("finds displayed shortcuts in either order without treating separators as plus keys", () => {
+    const bindings = compileResolvedKeybindingsConfig([
+      { command: "chat.new", key: "mod+shift+k" },
+      { command: "terminal.toggle", key: "ctrl+alt+j" },
+      { command: "sidebar.toggle", key: "mod++" },
+    ]);
+    const keys = (query: string, platform: string) =>
+      filterKeybindingRows(buildKeybindingRows(bindings, platform), query, undefined, platform).map(
+        (row) => row.key,
+      );
+
+    expect(keys("k Shift Command", "MacIntel")).toEqual(["mod+shift+k"]);
+    expect(keys("⇧⌘K", "MacIntel")).toEqual(["mod+shift+k"]);
+    expect(keys("k control shift", "Linux x86_64")).toEqual(["mod+shift+k"]);
+    expect(keys("j Option Ctrl", "MacIntel")).toEqual(["ctrl+alt+j"]);
+    expect(keys("cmd++", "MacIntel")).toEqual(["mod++"]);
+    expect(keys("+", "MacIntel")).toEqual(["mod++"]);
+    expect(keys("ctrl shift k", "MacIntel")).toEqual([]);
+    expect(keys("terminal.toggle", "MacIntel")).toEqual(["ctrl+alt+j"]);
+  });
+
   it("keeps sibling row identities when a saved binding moves to the end", () => {
     const bindings = compileResolvedKeybindingsConfig([
       { command: "chat.new", key: "mod+n" },
