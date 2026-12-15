@@ -3,7 +3,7 @@ import "~/index.css";
 import { EnvironmentId } from "@t3tools/contracts";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { commands, page, userEvent } from "vite-plus/test/browser";
+import { cdp, commands, page, userEvent } from "vite-plus/test/browser";
 
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import type { RightPanelSurface } from "~/rightPanelStore";
@@ -207,6 +207,35 @@ function panel(activeSurface: RightPanelSurface) {
   };
   return <RightPanelTabs {...props} />;
 }
+
+async function withForcedColors(check: () => Promise<void>): Promise<void> {
+  const session = cdp();
+  await session.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "forced-colors", value: "active" }],
+  });
+  try {
+    expect(matchMedia("(forced-colors: active)").matches).toBe(true);
+    await check();
+  } finally {
+    await session.send("Emulation.setEmulatedMedia", { features: [] });
+  }
+}
+
+it("keeps the active right panel tab visible in forced colors without outlining idle tabs", () =>
+  withForcedColors(async () => {
+    await using screen = await render(panel(DIFF_SURFACE));
+    const active = screen.container.querySelector('[data-active-tab="true"]')!;
+    const inactive = screen.container.querySelector('[data-active-tab="false"]')!;
+    expect(getComputedStyle(active).outlineStyle).toBe("solid");
+    expect(getComputedStyle(active).outlineWidth).toBe("2px");
+    expect(getComputedStyle(inactive).outlineStyle).toBe("none");
+    await userEvent.click(inactive.querySelector("button[aria-pressed]")!, {
+      modifiers: ["Shift"],
+    });
+    expect(inactive.getAttribute("data-active-tab")).toBe("false");
+    expect(inactive.getAttribute("data-selected-tab")).toBe("true");
+    expect(getComputedStyle(inactive).outlineStyle).toBe("solid");
+  }));
 
 it("drags a Shift-clicked range and closes it from a selected tab's menu", async () => {
   const files: RightPanelSurface = { id: "files", kind: "files" };
