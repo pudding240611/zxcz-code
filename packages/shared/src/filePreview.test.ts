@@ -205,9 +205,19 @@ describe("attachment preview classification", () => {
     "fastlane/Fastfile",
     "fastlane/Appfile",
     "Example.code-workspace",
+    "player.gd",
+    "shaders/Water.GDSHADER",
+    "demo/project.godot",
   ])("previews developer attachment %s as text", (name) => {
     expect(filePreviewKind({ name })).toBe("text");
     expect(filePreviewKind({ name, mimeType: "application/octet-stream" })).toBe("text");
+  });
+
+  it("keeps explicit binary types and ignores other Godot project names", () => {
+    expect(filePreviewKind({ name: "player.gd", mimeType: "application/zip" })).toBe("archive");
+    expect(filePreviewKind({ name: "other.godot", mimeType: "application/octet-stream" })).toBe(
+      "unsupported",
+    );
   });
 
   it("previews a developer attachment with the dedicated VS Code workspace MIME", () => {
