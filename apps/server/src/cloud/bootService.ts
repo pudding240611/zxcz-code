@@ -686,13 +686,13 @@ type BootServiceProblem = typeof BootServiceProblem.Type;
 export function formatBootServiceProblem(
   problem: BootServiceProblem,
   commands: { readonly install: string; readonly restart: string } = {
-    install: "t3 service install",
-    restart: "t3 service restart",
+    install: "zxcz service install",
+    restart: "zxcz service restart",
   },
 ): string {
   switch (problem) {
     case "user-manager-unavailable":
-      return "Cannot reach the systemd user manager. Run `systemctl --user status` in a login session for the service user. Install your distribution's systemd user-session support if it is missing; do not run T3 with sudo.";
+      return "Cannot reach the systemd user manager. Run `systemctl --user status` in a login session for the service user. Install your distribution's systemd user-session support if it is missing; do not run zxcz Code with sudo.";
     case "linger-unavailable":
       return 'Cannot check whether this user can run services after logout. Run `loginctl show-user "$(id -un)" --property=Linger` and check that systemd-logind is available.';
     case "linger-disabled":
@@ -735,7 +735,7 @@ export class BootServiceDowngradeRefusedError extends Schema.TaggedError<BootSer
   },
 ) {
   override get message(): string {
-    return `Refusing to replace t3@${this.installedVersion} with older t3@${this.targetVersion}. Run the command again with --allow-downgrade to continue.`;
+    return `Refusing to replace zxcz@${this.installedVersion} with older zxcz@${this.targetVersion}. Run the command again with --allow-downgrade to continue.`;
   }
 }
 
@@ -750,7 +750,7 @@ export class BootServiceOtherBaseDirError extends Schema.TaggedError<BootService
   },
 ) {
   override get message(): string {
-    return `The zxcz Code service on this machine serves ${this.installedBaseDir}, not ${this.baseDir}. Pass ${formatBootServiceBaseDirOption(this.installedBaseDir)} to manage it, or run \`t3 service uninstall ${formatBootServiceBaseDirOption(this.installedBaseDir)}\` first to move it; both data directories are kept.`;
+    return `The zxcz Code service on this machine serves ${this.installedBaseDir}, not ${this.baseDir}. Pass ${formatBootServiceBaseDirOption(this.installedBaseDir)} to manage it, or run \`zxcz service uninstall ${formatBootServiceBaseDirOption(this.installedBaseDir)}\` first to move it; both data directories are kept.`;
   }
 
   // A refusal the user fixes by rerunning, so the CLI prints the message, not a stack trace.
@@ -783,11 +783,11 @@ class BootServiceLauncherReplacementError extends Schema.TaggedError<BootService
   override get message(): string {
     switch (this.reason) {
       case "not-installed":
-        return `Run --replace-launcher using the installed t3@${this.version} executable in this zxcz Code home's runtime/versions directory.`;
+        return `Run --replace-launcher using the installed zxcz@${this.version} executable in this zxcz Code home's runtime/versions directory.`;
       case "no-probation":
-        return `t3@${this.version} does not support probation-v1. Install a release with probation support before replacing the launcher.`;
+        return `zxcz@${this.version} does not support probation-v1. Install a release with probation support before replacing the launcher.`;
       case "preflight-failed":
-        return `t3@${this.version} failed service preflight. Check that the installed runtime supports probation-v1 and can read the service database.`;
+        return `zxcz@${this.version} failed service preflight. Check that the installed runtime supports probation-v1 and can read the service database.`;
     }
   }
 
@@ -1433,7 +1433,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }
       if (selected?.quarantine?.[input.cliVersion] !== undefined) {
         return yield* new BootServiceInstallError({
-          cause: `t3@${input.cliVersion} is quarantined. Use t3 update --clear-quarantine to retry it.`,
+          cause: `zxcz@${input.cliVersion} is quarantined. Use zxcz update --clear-quarantine to retry it.`,
         });
       }
       return selected;
@@ -1503,7 +1503,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             Effect.mapError(
               (cause) =>
                 new PinnedRuntimeInstallError({
-                  step: "verifying the pinned t3 runtime",
+                  step: "verifying the pinned zxcz runtime",
                   cause,
                 }),
             ),
@@ -1513,7 +1513,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                 ? Effect.void
                 : Effect.fail(
                     new PinnedRuntimeInstallError({
-                      step: "verifying the pinned t3 runtime",
+                      step: "verifying the pinned zxcz runtime",
                       exitCode: Number(result.code),
                       stdoutLength: result.stdout.length,
                       stderrLength: result.stderr.length,

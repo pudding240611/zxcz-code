@@ -30,9 +30,9 @@ it.each([1])("blocks legacy launcher protocol %i with exact recovery steps", (la
   expect(reason).toContain(
     "curl -fsSL https://raw.githubusercontent.com/pudding240611/zxcz-code/HEAD/scripts/install.sh | T3CODE_VERSION=9.8.7 sh",
   );
-  expect(reason).toContain("~/.local/bin/t3 service install");
-  expect(reason).toContain("t3 --version");
-  expect(reason).toContain("which -a t3");
+  expect(reason).toContain("~/.local/bin/zxcz service install");
+  expect(reason).toContain("zxcz --version");
+  expect(reason).toContain("which -a zxcz");
 });
 
 // regression: #34502 every installed launcher was protocol 3, so protocol 4 blocked every remote update
@@ -105,7 +105,9 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
       db.close();
       const result = preflight();
       expect(result.status).toBe("blocked");
-      expect(result.status === "blocked" ? result.reason : "").toContain(`${newerId}_FromNightly`);
+      const reason = result.status === "blocked" ? result.reason : "";
+      expect(reason).toContain(`${newerId}_FromNightly`);
+      expect(reason).toContain("migrations that zxcz@");
       // Servers report this head, so clients see a database a newer build migrated.
       expect(databaseMigrationHead(databasePath)).toBe(newerId);
 

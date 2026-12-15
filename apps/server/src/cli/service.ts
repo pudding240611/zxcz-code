@@ -161,9 +161,9 @@ export function formatServiceChange(
   result: Extract<ServiceReconcileResult, { readonly changed: true }>,
 ): string {
   if (result.plan.handedOff === true) {
-    return `Service update to t3@${packageJson.version} queued. This session will disconnect.\nLog: ${result.plan.logPath}`;
+    return `Service update to zxcz@${packageJson.version} queued. This session will disconnect.\nLog: ${result.plan.logPath}`;
   }
-  return `Service ${result.previouslyInstalled ? "updated" : "installed"} · t3@${packageJson.version}\nLog: ${result.plan.logPath}`;
+  return `Service ${result.previouslyInstalled ? "updated" : "installed"} · zxcz@${packageJson.version}\nLog: ${result.plan.logPath}`;
 }
 
 const MEMORY_CONTROLLER_DISABLED =
@@ -177,8 +177,8 @@ function formatProtection(
     !protection.memoryControllerAvailable
       ? `  Memory protection: unavailable, ${MEMORY_CONTROLLER_DISABLED}`
       : protection.unprotected === undefined
-        ? `  Memory protection: on${protection.setByProtect ? " (t3 service protect)" : ""}`
-        : `  Memory protection: off, ${protection.unprotected} grants none. Run \`t3 service protect\`.`,
+        ? `  Memory protection: on${protection.setByProtect ? " (zxcz service protect)" : ""}`
+        : `  Memory protection: off, ${protection.unprotected} grants none. Run \`zxcz service protect\`.`,
     ...(protection.oomScoreAdj === undefined ? [] : [`  OOM score: ${protection.oomScoreAdj}`]),
   ];
 }
@@ -217,13 +217,13 @@ function formatServiceStatus(
   const serviceStatus = status.current
     ? "installed"
     : newer
-      ? `installed (newer than this t3@${cliVersion} CLI)`
+      ? `installed (newer than this zxcz@${cliVersion} CLI)`
       : "needs an update or repair";
   return [
     "zxcz Code service",
     `  Status: ${serviceStatus}`,
-    `  Active version: ${installedVersion === undefined ? "unknown" : `t3@${installedVersion}`}`,
-    `  Launcher version: ${launcherVersion === undefined ? "unknown" : `t3@${launcherVersion}`}`,
+    `  Active version: ${installedVersion === undefined ? "unknown" : `zxcz@${installedVersion}`}`,
+    `  Launcher version: ${launcherVersion === undefined ? "unknown" : `zxcz@${launcherVersion}`}`,
     `  Unit: ${status.unitPath}`,
     `  Logs: ${status.logPath}`,
     ...formatProtection(protection),
@@ -266,13 +266,13 @@ const serviceInstallCommand = Command.make("install", {
   ...serviceReconcileFlags,
   replaceLauncher: Flag.Boolean("replace-launcher").pipe(
     Flag.withDescription(
-      "Replace the service launcher with this installed, probation-capable t3 version. Restarts the service.",
+      "Replace the service launcher with this installed, probation-capable zxcz version. Restarts the service.",
     ),
     Flag.withDefault(false),
   ),
 }).pipe(
   Command.withDescription(
-    "Install zxcz Code as a background service for this user. `t3 up` also chooses how your other devices reach it.",
+    "Install zxcz Code as a background service for this user. `zxcz up` also chooses how your other devices reach it.",
   ),
   Command.withHandler((flags) =>
     runServiceCommand(
@@ -284,7 +284,7 @@ const serviceInstallCommand = Command.make("install", {
         });
         if (!result.changed) {
           yield* Console.log(
-            `zxcz Code service is already installed with t3@${packageJson.version} (${yield* resolveEntryPath}).`,
+            `zxcz Code service is already installed with zxcz@${packageJson.version} (${yield* resolveEntryPath}).`,
           );
           return;
         }
@@ -299,19 +299,19 @@ const serviceInstallCommand = Command.make("install", {
 );
 
 const serviceUpdateCommand = Command.make("update", serviceReconcileFlags).pipe(
-  Command.withDescription("Deprecated. Run `t3 update` to move to a newer release."),
+  Command.withDescription("Deprecated. Run `zxcz update` to move to a newer release."),
   Command.unlisted,
   Command.withHandler((flags) =>
     runServiceCommand(
       flags,
       Effect.gen(function* () {
         yield* Console.log(
-          "`t3 service update` is deprecated: run `t3 update` to move to a newer release, or `t3 service install` to repair the service. Repairing now.",
+          "`zxcz service update` is deprecated: run `zxcz update` to move to a newer release, or `zxcz service install` to repair the service. Repairing now.",
         );
         const result = yield* reconcileService({ allowDowngrade: flags.allowDowngrade });
         if (!result.changed) {
           yield* Console.log(
-            `zxcz Code service is already using t3@${packageJson.version} (${yield* resolveEntryPath}).`,
+            `zxcz Code service is already using zxcz@${packageJson.version} (${yield* resolveEntryPath}).`,
           );
           return;
         }
@@ -323,7 +323,7 @@ const serviceUpdateCommand = Command.make("update", serviceReconcileFlags).pipe(
 
 const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe(
   Command.withDescription(
-    "Restart the background service. Picks up a version installed by `t3 update` that was not restarted at the time.",
+    "Restart the background service. Picks up a version installed by `zxcz update` that was not restarted at the time.",
   ),
   Command.withHandler((flags) =>
     runServiceCommand(
@@ -333,7 +333,7 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
         const status = yield* service.status;
         const outcome = yield* service.restart;
         const onVersion =
-          status.installedVersion === undefined ? "" : ` on t3@${status.installedVersion}`;
+          status.installedVersion === undefined ? "" : ` on zxcz@${status.installedVersion}`;
         yield* Console.log(
           outcome === "restarted"
             ? `Restarted the zxcz Code service${onVersion}.`
@@ -437,7 +437,7 @@ const serviceProtectCommand = Command.make("protect", {
       // Before resolving config, which creates T3 directories that root would then own.
       if ((yield* HostProcess.UserId) === 0) {
         return yield* Console.log(
-          "Run `t3 service protect` as the user that runs zxcz Code, without sudo. It asks for sudo when it needs root.",
+          "Run `zxcz service protect` as the user that runs zxcz Code, without sudo. It asks for sudo when it needs root.",
         );
       }
       return yield* runServiceCommand(
@@ -474,7 +474,7 @@ const serviceProtectCommand = Command.make("protect", {
             if (!(yield* confirm(flags.yes, "Remove zxcz Code service protection?"))) return;
             yield* ServiceProtection.removeProtection(installed);
             return yield* Console.log(
-              "Removed zxcz Code service protection. The server's OOM score returns to normal after `t3 service restart`.",
+              "Removed zxcz Code service protection. The server's OOM score returns to normal after `zxcz service restart`.",
             );
           }
 
@@ -483,7 +483,7 @@ const serviceProtectCommand = Command.make("protect", {
               "Keeps zxcz Code running when agents fill this machine's memory:",
               "  - reserves memory for the zxcz Code server, so the kernel takes memory from agents first",
               "  - makes the out-of-memory killer pick agents before the server",
-              "It adds systemd drop-in files and changes nothing else. Undo with `t3 service protect --undo`.",
+              "It adds systemd drop-in files and changes nothing else. Undo with `zxcz service protect --undo`.",
             ].join("\n"),
           );
           const names = remote.map((unit) => unit.replace(/\.service$/, "")).join(" and ");
@@ -514,8 +514,8 @@ const serviceProtectCommand = Command.make("protect", {
           yield* ServiceProtection.applyProtection(plan);
           yield* Console.log(
             memoryController
-              ? "Protected zxcz Code. Memory protection applies now; the server takes its OOM score after `t3 service restart`. Undo with `t3 service protect --undo`."
-              : "Protected zxcz Code's OOM score; the server takes it after `t3 service restart`. Memory protection applies once the kernel's memory controller is enabled. Undo with `t3 service protect --undo`.",
+              ? "Protected zxcz Code. Memory protection applies now; the server takes its OOM score after `zxcz service restart`. Undo with `zxcz service protect --undo`."
+              : "Protected zxcz Code's OOM score; the server takes it after `zxcz service restart`. Memory protection applies once the kernel's memory controller is enabled. Undo with `zxcz service protect --undo`.",
           );
         }).pipe(Effect.provide(ProcessRunner.layer)),
       );

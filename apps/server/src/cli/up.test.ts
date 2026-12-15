@@ -197,6 +197,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
     },
     {
       label: "a new service starts with its settings",
+      prints: [`Service installed · zxcz@${packageJson.version}`],
       installed: false,
       env: "",
       args: ["--lan"],

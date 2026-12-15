@@ -227,7 +227,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
             ),
           ),
         );
-        expect(output).toContain(`t3@${packageJson.version}`);
+        expect(output).toContain(`zxcz@${packageJson.version}`);
         expect(output).toContain(script);
         expect(installOptions).toEqual([]);
       }),
@@ -315,8 +315,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       const output = lines.join("\n");
       expect(output).toContain(`\`${next.command}\``);
       if (input.status === pinnedLauncherStatus) {
-        expect(output).toContain(`Active version: t3@${pinnedLauncherStatus.installedVersion}`);
-        expect(output).toContain(`Launcher version: t3@${pinnedLauncherStatus.launcherVersion}`);
+        expect(output).toContain(`Active version: zxcz@${pinnedLauncherStatus.installedVersion}`);
+        expect(output).toContain(`Launcher version: zxcz@${pinnedLauncherStatus.launcherVersion}`);
       }
     }),
   );
