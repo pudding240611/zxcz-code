@@ -38,4 +38,4 @@ Changing an environment's URL to a different origin automatically clears any sav
 
 - **Web browsers**: Do not configure a Service Token. Sign in normally through Cloudflare Access in your browser first; your browser's Cloudflare Access session cookie authorizes the connection.
 - **Desktop app**: Does not currently expose Cloudflare Access Service Token fields in its pairing or environment settings. Connect via [T3 Connect](./remote-access.md#t3-connect-recommended), [Tailscale HTTPS](./remote-access.md#tailscale-https), [desktop-managed SSH](./remote-access.md#desktop-managed-ssh), or a browser session instead.
-- **CLI (`t3`)**: Remote CLI commands (such as `t3 environment link`) do not currently accept Cloudflare Access Service Token headers. Use a direct LAN/Tailscale address or T3 Connect.
+- **CLI (`zxcz`)**: Remote CLI commands (such as `zxcz environment link`) do not currently accept Cloudflare Access Service Token headers. Use a direct LAN/Tailscale address or T3 Connect.

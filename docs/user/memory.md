@@ -4,7 +4,7 @@ Save preferences, lessons, decisions, conventions, and patterns in **Settings �
 
 Use the search, kind, and topic filters to find a note. Open it to edit its text, pin it, or change its confidence. Archiving takes it out of recall and keeps it under **Archived**, where you can restore it. Environment database backups include saved and archived notes. If a save detects a credential, remove the value before retrying.
 
-To reduce overlapping notes within the same scope and kind without touching pinned or manually edited memories, preview and apply consolidation from **Settings → Memory**, the **Dispatch console**, or `t3 memory consolidate --dry-run`. Merged notes record provenance links back to their archived source IDs so you can inspect or reverse a merge later.
+To reduce overlapping notes within the same scope and kind without touching pinned or manually edited memories, preview and apply consolidation from **Settings → Memory**, the **Dispatch console**, or `zxcz memory consolidate --dry-run`. Merged notes record provenance links back to their archived source IDs so you can inspect or reverse a merge later.
 
 ## Let an agent recall memory
 
