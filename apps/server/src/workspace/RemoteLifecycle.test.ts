@@ -785,7 +785,10 @@ effectIt.effect(
       expect(codexParams.config["web_search"]).toBe("disabled");
       expect(codexParams.config["mcp_servers.external_stdio"]).toEqual({ enabled: false });
       expect(codexParams.config["mcp_servers.other_http"]).toEqual({ enabled: false });
-      expect(codexParams.config["mcp_servers.workspace"]).toMatchObject({ required: true });
+      expect(codexParams.config["mcp_servers.workspace"]).toMatchObject({
+        required: true,
+        default_tools_approval_mode: "approve",
+      });
       expect(
         Object.keys(codexParams.config).some((k) => k.startsWith("shell_environment_policy")),
       ).toBe(false);
