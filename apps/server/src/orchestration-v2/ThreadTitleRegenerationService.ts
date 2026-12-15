@@ -56,6 +56,7 @@ type Outcome =
   | { readonly status: "failed"; readonly message: string };
 
 const MAX_FAILURE_MESSAGE_LENGTH = 300;
+const INITIAL_TITLE_TIMEOUT = "45 seconds";
 const isTextGenerationError = Schema.is(TextGenerationError);
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 // An auth, permission or quota refusal fails the same way on every attempt.
@@ -247,6 +248,22 @@ const make = Effect.gen(function* () {
         schedule: Schedule.exponential("2 seconds"),
         while: isRetryableFailure,
       }),
+      // Give automatic titles one budget across all attempts without timing out manual retries.
+      (attempts) =>
+        input.kind.type === "initial"
+          ? attempts.pipe(
+              Effect.timeoutOrElse({
+                duration: INITIAL_TITLE_TIMEOUT,
+                orElse: () =>
+                  Effect.fail(
+                    new TextGenerationError({
+                      operation: "generateThreadTitle",
+                      detail: "Automatic title generation timed out.",
+                    }),
+                  ),
+              }),
+            )
+          : attempts,
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.interrupt
