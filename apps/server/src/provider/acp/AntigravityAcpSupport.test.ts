@@ -151,6 +151,19 @@ describe("Antigravity Auto", () => {
         toolCall: { toolCallId: "call-1", title, kind: "execute", rawInput },
         options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
       });
+      const remote = { ...policy, remoteWorkspace: true };
+      const active = { builtinMcpServerName: "workspace" };
+      const read = request("Run mcp_workspace_read_files?");
+      expect(antigravityPermissionDisposition(remote, read, active)).toBe("allow");
+      expect(antigravityPermissionDisposition(remote, read)).toBe("deny");
+      expect(
+        antigravityPermissionDisposition(
+          remote,
+          request("Run mcp_workspace_delegate_task"),
+          active,
+        ),
+      ).toBe("deny");
+      expect(antigravityPermissionDisposition(remote, request("Shell"), active)).toBe("deny");
       for (const t3Call of [
         request("Run mcp_t3-code_t3_thread_list?"),
         request("Run mcp_t3-code_tool_search?"),

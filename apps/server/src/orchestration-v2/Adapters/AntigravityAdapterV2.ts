@@ -95,7 +95,10 @@ const AntigravityProviderCapabilitiesV2 = {
 export type AntigravityAdapterV2RuntimeInput = Omit<
   AntigravityAcpRuntimeInput,
   "spawn" | "childProcessSpawner"
-> & { readonly processEnvironment?: NodeJS.ProcessEnv };
+> & {
+  readonly processEnvironment?: NodeJS.ProcessEnv;
+  readonly remoteWorkspace?: boolean;
+};
 
 export interface AntigravityAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
@@ -171,9 +174,10 @@ export function makeAntigravityAcpAdapterFlavor(
     cwd === null ? [options.host.paths.attachmentsDir] : [cwd, options.host.paths.attachmentsDir];
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
+      const isRemote = input.runtimePolicy?.remoteWorkspace === true;
       const scope = yield* Scope.fork(yield* Effect.scope);
       const spawnedAt = yield* Clock.currentTimeMillis;
-      let profileMcpChecked = profileDirectory === undefined;
+      let profileMcpChecked = isRemote || profileDirectory === undefined;
       let cancelEpoch = 0;
       const pendingMcpWaits = new Set<Deferred.Deferred<void>>();
       const runtime = yield* options
@@ -181,8 +185,9 @@ export function makeAntigravityAcpAdapterFlavor(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
-            clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            remoteWorkspace: isRemote,
+            clientFileReads: !isRemote,
+            ...(isRemote ? {} : { sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS }),
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -344,7 +349,8 @@ export function makeAntigravityAcpAdapterFlavor(
         mapError: (cause) => cause,
       });
     }),
-    sessionModeForPolicy: (policy) => antigravityPermissionMode(policy.runtimeMode),
+    sessionModeForPolicy: (policy) =>
+      policy.remoteWorkspace === true ? "default" : antigravityPermissionMode(policy.runtimeMode),
     runtimeModeForSessionMode: antigravityRuntimeModeForSessionMode,
     clientFileSystem: {
       readTextFile: (request, cwd) =>

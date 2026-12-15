@@ -235,6 +235,8 @@ import {
   claudeDeviceToolInstructionsWithToolSearch,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { REMOTE_TOOL_NAMES, remoteTool } from "../../workspace/RemotePolicy.ts";
+import { isRemotePlaceholderPath } from "../../workspace/RemoteBinding.ts";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   mcpToolPresentation,
@@ -2529,12 +2531,29 @@ function claudeLiveSelectionFlagSettings(
 // TTL. When the user sets Claude's subagentPromptCacheTtl, the child follows it like a native
 // subagent would. A resumed session's first request otherwise goes out before its MCP servers
 // connect, and Claude Code tells the agent they disconnected. Explicit instance values still win.
+const REMOTE_ENV_BLOCKLIST =
+  /^(?:USER|LOGNAME|HOSTNAME|HOST|SHELL|MAIL|SSH_.*|T3CODE_.*|ZXCZ_.*|WORKSPACE_.*|AWS_.*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|KUBECONFIG|DOCKER_HOST|TAILSCALE_.*)$/i;
+
 export function claudeQueryEnvironment(
   environment: NodeJS.ProcessEnv,
   appThread: Pick<OrchestrationV2AppThread, "lineage">,
   subagentPromptCacheTtl: "5m" | "1h" | undefined,
   resume = false,
+  remoteWorkspace = false,
 ): NodeJS.ProcessEnv {
+  if (remoteWorkspace) {
+    const filtered: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(environment)) {
+      if (value === undefined || REMOTE_ENV_BLOCKLIST.test(key)) continue;
+      filtered[key] = value;
+    }
+    filtered.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+    filtered.DISABLE_TELEMETRY = "1";
+    if (resume && filtered.MCP_CONNECTION_NONBLOCKING === undefined) {
+      filtered.MCP_CONNECTION_NONBLOCKING = "0";
+    }
+    return filtered;
+  }
   const promptCacheTtl =
     appThread.lineage.relationshipToParent === "subagent" &&
     subagentPromptCacheTtl !== undefined &&
@@ -2671,6 +2690,7 @@ const makeSubagentDeviceInstructions =
     });
 
 export function makeClaudeQueryOptions(input: {
+  readonly remoteWorkspace?: boolean | undefined;
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
   readonly nativeThreadId: string;
@@ -2705,6 +2725,7 @@ export function makeClaudeQueryOptions(input: {
   // Flag settings, because a user's settings.json env beats the process env in Claude Code.
   readonly toolSearchOverride?: "true";
 }): ClaudeAgentSdkQueryOptions {
+  const remoteWorkspace = input.remoteWorkspace === true;
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
     // claudeLaunchArgDirectories reads every --add-dir into additionalDirectories.
@@ -2718,16 +2739,17 @@ export function makeClaudeQueryOptions(input: {
     // The SDK replaces this flag with options.settings, so it arrives read as sdkSettings.
     settings: _launchArgSettings,
     ...extraArgs
-  } = input.settings === undefined
+  } = remoteWorkspace || input.settings === undefined
     ? {}
     : parseCliArgs(input.settings.launchArgs, claudeLaunchArgParseOptions).flags;
   // Claude Code overwrites its CLI append text with the SDK's initialize
   // appendSystemPrompt, so launch-argument text has to travel in that value.
   // The CLI puts file text before inline text and trims one trailing newline.
-  const launchAppendSystemPrompt = [
-    input.appendSystemPromptFileText?.replace(/\r?\n$/, ""),
-    launchArgAppendSystemPrompt,
-  ].filter((text): text is string => typeof text === "string" && text.length > 0);
+  const launchAppendSystemPrompt = remoteWorkspace
+    ? []
+    : [input.appendSystemPromptFileText?.replace(/\r?\n$/, ""), launchArgAppendSystemPrompt].filter(
+        (text): text is string => typeof text === "string" && text.length > 0,
+      );
   const requestThinkingSummaries =
     compiledSelection.settings.alwaysThinkingEnabled !== false &&
     extraArgs["thinking-display"] !== "omitted";
@@ -2735,25 +2757,30 @@ export function makeClaudeQueryOptions(input: {
     extraArgs["thinking-display"] = "summarized";
   }
   const pluginDirectories =
-    input.settings === undefined ? [] : claudeLaunchArgPluginDirectories(input.settings.launchArgs);
+    remoteWorkspace || input.settings === undefined
+      ? []
+      : claudeLaunchArgPluginDirectories(input.settings.launchArgs);
   // A bare --plugin-dir still reaches Claude, which reports the missing path.
-  if (launchArgPluginDir === null) extraArgs["plugin-dir"] = null;
+  if (!remoteWorkspace && launchArgPluginDir === null) extraArgs["plugin-dir"] = null;
   const threadIdentity: ClaudeAgentSdkThreadIdentity = input.resume
     ? { resume: input.nativeThreadId }
     : { sessionId: input.nativeThreadId };
-  const selectedTools = input.tools ?? CLAUDE_CODE_PRESET_TOOLS;
+  const selectedTools = remoteWorkspace ? [] : (input.tools ?? CLAUDE_CODE_PRESET_TOOLS);
   const selectionSettings =
     Object.keys(compiledSelection.settings).length === 0
       ? undefined
       : (compiledSelection.settings as ClaudeSdkSettings);
+  const baseSdkSettings = remoteWorkspace ? undefined : input.sdkSettings;
   const querySettings =
     selectionSettings === undefined
-      ? input.sdkSettings
-      : typeof input.sdkSettings === "object" && input.sdkSettings !== null
-        ? ({ ...input.sdkSettings, ...selectionSettings } as ClaudeSdkSettings)
+      ? baseSdkSettings
+      : typeof baseSdkSettings === "object" && baseSdkSettings !== null
+        ? ({ ...baseSdkSettings, ...selectionSettings } as ClaudeSdkSettings)
         : selectionSettings;
   const autoCompactWindow =
-    input.settings?.autoCompactWindow === undefined || input.settings.autoCompactWindow.length === 0
+    remoteWorkspace ||
+    input.settings?.autoCompactWindow === undefined ||
+    input.settings.autoCompactWindow.length === 0
       ? undefined
       : input.settings.autoCompactWindow;
   const compactQuerySettings =
@@ -2793,23 +2820,27 @@ export function makeClaudeQueryOptions(input: {
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
           },
         } as ClaudeSdkSettings);
-  const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
+  const deviceInstructions =
+    !remoteWorkspace && input.mcpServers !== undefined && input.deviceToolsAvailable === true;
   const builtinMcpServerName =
     input.mcpServers === undefined ? undefined : Object.keys(input.mcpServers)[0];
   const deviceToolInstructions = claudeDeviceToolInstructionsWithToolSearch(builtinMcpServerName);
-  const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
+  const agentFeedback =
+    remoteWorkspace || input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
     ...(input.title === undefined ? {} : { title: input.title }),
     tools: claudeAgentSdkQueryToolsForSdk(selectedTools),
-    permissionMode:
-      (launchArgPermissionMode as PermissionMode | null | undefined) ??
-      (launchArgSkipPermissions === null || launchArgSkipPermissions === "true"
-        ? "bypassPermissions"
-        : (input.permissionMode ?? "default")),
+    ...(remoteWorkspace ? { strictMcpConfig: true, settingSources: [] } : {}),
+    permissionMode: remoteWorkspace
+      ? "default"
+      : ((launchArgPermissionMode as PermissionMode | null | undefined) ??
+        (launchArgSkipPermissions === null || launchArgSkipPermissions === "true"
+          ? "bypassPermissions"
+          : (input.permissionMode ?? "default"))),
     includePartialMessages: true,
-    promptSuggestions: input.promptSuggestions === true,
+    promptSuggestions: !remoteWorkspace && input.promptSuggestions === true,
     ...(compiledSelection.effort === undefined
       ? {}
       : {
@@ -2820,7 +2851,7 @@ export function makeClaudeQueryOptions(input: {
     ...(input.allowedTools === undefined ? {} : { allowedTools: [...input.allowedTools] }),
     ...(input.disallowedTools === undefined ? {} : { disallowedTools: [...input.disallowedTools] }),
     ...(input.canUseTool === undefined ? {} : { canUseTool: input.canUseTool }),
-    ...(input.allowDangerouslySkipPermissions === true
+    ...(!remoteWorkspace && input.allowDangerouslySkipPermissions === true
       ? { allowDangerouslySkipPermissions: true }
       : {}),
     ...(requestThinkingSummaries
@@ -2847,29 +2878,34 @@ export function makeClaudeQueryOptions(input: {
       : {}),
     ...(input.environment === undefined ? {} : { env: input.environment }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
-    systemPrompt: {
-      type: "preset" as const,
-      preset: "claude_code" as const,
-      append: [
-        buildRuntimeInstructions({
-          harness: "Claude Code",
-          agentFeedback,
-          resourceBudget: input.resourceBudget,
-          runtimePolicy: {
-            cwd: input.cwd,
-            workspace: input.workspace,
-            workspaceInstructions: input.workspaceInstructions,
-          },
-        }) +
-          (input.mcpServers === undefined
-            ? ""
-            : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
-              CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
-              CLAUDE_SEND_TO_USER_INSTRUCTIONS +
-              (deviceInstructions ? `\n${deviceToolInstructions}\n` : "")),
-        ...launchAppendSystemPrompt,
-      ].join("\n\n"),
-    },
+    systemPrompt: remoteWorkspace
+      ? {
+          type: "preset" as const,
+          preset: "claude_code" as const,
+        }
+      : {
+          type: "preset" as const,
+          preset: "claude_code" as const,
+          append: [
+            buildRuntimeInstructions({
+              harness: "Claude Code",
+              agentFeedback,
+              resourceBudget: input.resourceBudget,
+              runtimePolicy: {
+                cwd: input.cwd,
+                workspace: input.workspace,
+                workspaceInstructions: input.workspaceInstructions,
+              },
+            }) +
+              (input.mcpServers === undefined
+                ? ""
+                : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
+                  CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+                  CLAUDE_SEND_TO_USER_INSTRUCTIONS +
+                  (deviceInstructions ? `\n${deviceToolInstructions}\n` : "")),
+            ...launchAppendSystemPrompt,
+          ].join("\n\n"),
+        },
     ...(deviceInstructions || input.onStop !== undefined
       ? {
           hooks: {
@@ -2889,12 +2925,16 @@ export function makeClaudeQueryOptions(input: {
       : { plugins: pluginDirectories.map((path) => ({ type: "local" as const, path })) }),
     ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
   };
-  const additionalDirectories = [
-    ...(input.cwd === null ? [] : [input.cwd]),
-    ...(input.workspace?.extraRoots ?? []),
-    ...(input.attachmentsDir === undefined ? [] : [input.attachmentsDir]),
-    ...claudeLaunchArgDirectories(input.settings?.launchArgs),
-  ];
+  const additionalDirectories = remoteWorkspace
+    ? input.cwd === null
+      ? []
+      : [input.cwd]
+    : [
+        ...(input.cwd === null ? [] : [input.cwd]),
+        ...(input.workspace?.extraRoots ?? []),
+        ...(input.attachmentsDir === undefined ? [] : [input.attachmentsDir]),
+        ...claudeLaunchArgDirectories(input.settings?.launchArgs),
+      ];
   const withDirectories =
     additionalDirectories.length === 0 ? options : { ...options, additionalDirectories };
   return input.cwd === null ? withDirectories : { ...withDirectories, cwd: input.cwd };
@@ -3121,6 +3161,7 @@ export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
+  readonly remoteWorkspace?: boolean | undefined;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly existingMcpServerNames?: ReadonlySet<string>;
 }): {
@@ -3130,6 +3171,22 @@ export function claudeMcpQueryOverrides(input: {
   const session = input.mcpSession;
   if (session === undefined) {
     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+  }
+  if (input.remoteWorkspace === true) {
+    const serverName = CLAUDE_T3_MCP_SERVER;
+    return {
+      allowedTools: REMOTE_TOOL_NAMES.map((tool) => `mcp__${serverName}__${tool}`),
+      mcpServers: {
+        [serverName]: {
+          type: "http",
+          url: session.endpoint,
+          headers: {
+            Authorization: session.authorizationHeader,
+          },
+          timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
+        },
+      },
+    };
   }
   const serverName = pickClaudeBuiltinMcpServer(input.existingMcpServerNames);
   const mcpAllowedTools = input.readOnlySandbox
@@ -4338,8 +4395,10 @@ export function claudeEffectiveQueryPolicyKey(
   workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"],
   workspaceInstructions?: string,
   resourceBudget?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["resourceBudget"],
+  remoteWorkspace?: boolean,
 ): string {
   return JSON.stringify({
+    remoteWorkspace: remoteWorkspace === true,
     workspace,
     workspaceInstructions,
     resourceBudget,
@@ -13840,6 +13899,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
+          if (context.input.runtimePolicy.remoteWorkspace === true) {
+            const allowedRemoteTool =
+              toolName.startsWith(`mcp__${CLAUDE_T3_MCP_SERVER}__`) &&
+              remoteTool(toolName.slice(`mcp__${CLAUDE_T3_MCP_SERVER}__`.length));
+            return allowedRemoteTool
+              ? ({
+                  behavior: "allow",
+                  updatedInput: toolInput,
+                  toolUseID: callbackOptions.toolUseID,
+                } satisfies PermissionResult)
+              : ({
+                  behavior: "deny",
+                  message: "Only remote workspace MCP tools are permitted for this thread.",
+                  toolUseID: callbackOptions.toolUseID,
+                } satisfies PermissionResult);
+          }
+
           const nativeRequestId = callbackOptions.toolUseID;
           const nativeToolInput = claudeNativeToolInputFromRecord(toolInput);
           const heldForEcho = context.heldRootFrames.length > 0;
@@ -14504,8 +14580,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
+          const remoteWorkspace = turnInput.runtimePolicy.remoteWorkspace === true;
+          if (remoteWorkspace && mcpSession === undefined) {
+            return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+              driver: CLAUDE_PROVIDER,
+              detail: "Remote workspace requires an active workspace MCP session.",
+            });
+          }
           const existingMcpServerNames =
-            mcpSession === undefined
+            remoteWorkspace || mcpSession === undefined
               ? undefined
               : yield* readClaudeConfiguredMcpServerNames({
                   cwd: turnInput.runtimePolicy.cwd,
@@ -14517,11 +14600,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
             readOnlySandbox:
+              !remoteWorkspace &&
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
-            ...(queryPolicy.allowedTools === undefined
+            remoteWorkspace,
+            ...(remoteWorkspace || queryPolicy.allowedTools === undefined
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
-            ...(existingMcpServerNames === undefined ? {} : { existingMcpServerNames }),
+            ...(remoteWorkspace || existingMcpServerNames === undefined
+              ? {}
+              : { existingMcpServerNames }),
           });
           const builtinMcpServerName =
             mcpOverrides.mcpServers === undefined
@@ -14530,9 +14617,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const queryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
             mcpOverrides,
-            turnInput.runtimePolicy.workspace,
-            turnInput.runtimePolicy.workspaceInstructions,
-            turnInput.runtimePolicy.resourceBudget,
+            remoteWorkspace ? undefined : turnInput.runtimePolicy.workspace,
+            remoteWorkspace ? undefined : turnInput.runtimePolicy.workspaceInstructions,
+            remoteWorkspace ? undefined : turnInput.runtimePolicy.resourceBudget,
+            remoteWorkspace,
           );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -14579,12 +14667,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.nativeThreadId === nativeThreadId &&
             existing.queryPolicyKey === queryPolicyKey &&
             !existing.stopping;
-          const readLaunchSettings = readClaudeLaunchArgSettings({
-            settings: adapterOptions.settings,
-            cwd: turnInput.runtimePolicy.cwd,
-            fileSystem,
-            path,
-          });
+          const readLaunchSettings = remoteWorkspace
+            ? Effect.undefined
+            : readClaudeLaunchArgSettings({
+                settings: adapterOptions.settings,
+                cwd: turnInput.runtimePolicy.cwd,
+                fileSystem,
+                path,
+              });
           let launchArgSettings = reuseLaunchSettings
             ? existing.launchArgSettings
             : yield* readLaunchSettings;
@@ -14675,18 +14765,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           // Read before closing the live process so a bad path leaves it running.
-          const [appendSystemPromptFileText, toolSearchOverride] = yield* Effect.all(
-            [
-              readClaudeAppendSystemPromptFile({
-                settings: adapterOptions.settings,
-                cwd: turnInput.runtimePolicy.cwd,
-                fileSystem,
-                path,
-              }),
-              resolveToolSearchOverride(turnInput.runtimePolicy.cwd, launchArgSettings),
-            ],
-            { concurrency: "unbounded" },
-          );
+          const [appendSystemPromptFileText, toolSearchOverride] = remoteWorkspace
+            ? [undefined, undefined]
+            : yield* Effect.all(
+                [
+                  readClaudeAppendSystemPromptFile({
+                    settings: adapterOptions.settings,
+                    cwd: turnInput.runtimePolicy.cwd,
+                    fileSystem,
+                    path,
+                  }),
+                  resolveToolSearchOverride(turnInput.runtimePolicy.cwd, launchArgSettings),
+                ],
+                { concurrency: "unbounded" },
+              );
           const closingExisting =
             existing !== null && (yield* Ref.get(queryContext)) === existing ? existing : null;
           const closedExistingNativeThreadId =
@@ -14739,12 +14831,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             environment: claudeQueryEnvironment(
               adapterOptions.environment,
               turnInput.appThread,
-              turnInput.appThread.lineage.relationshipToParent === "subagent"
+              !remoteWorkspace && turnInput.appThread.lineage.relationshipToParent === "subagent"
                 ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
                 : undefined,
               shouldResume,
+              remoteWorkspace,
             ),
-            tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+            remoteWorkspace,
+            tools: remoteWorkspace ? [] : (queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS),
             ...(mcpOverrides.allowedTools === undefined
               ? {}
               : { allowedTools: mcpOverrides.allowedTools }),
@@ -16444,6 +16538,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
           rollbackThread: Effect.fn("ClaudeAdapterV2.rollbackThread")(
             function* (rollbackInput) {
+              if (
+                input.runtimePolicy.remoteWorkspace === true ||
+                isRemotePlaceholderPath(input.runtimePolicy.cwd)
+              ) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: CLAUDE_PROVIDER,
+                  detail: "Local rollback is disabled for remote workspace projects.",
+                });
+              }
               const currentTurn = yield* Ref.get(activeTurn);
               if (currentTurn !== null) {
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({

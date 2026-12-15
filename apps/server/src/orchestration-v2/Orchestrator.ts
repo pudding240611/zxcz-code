@@ -230,6 +230,9 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
+import * as ServerConfig from "../config.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import { REMOTE_ROLLBACK_DISABLED_MESSAGE } from "./CheckpointRollbackService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
@@ -1780,6 +1783,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
@@ -15862,6 +15866,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           commandType: command.type,
           cause: `Thread ${command.threadId} is deleted.`,
+        });
+      }
+      const rollbackProject = yield* projects.get(projection.thread.projectId).pipe(Effect.option);
+      const rollbackBindings = Option.isSome(serverConfig)
+        ? yield* RemoteBinding.loadBindings().pipe(
+            Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.option,
+          )
+        : Option.some<Readonly<Record<string, unknown>>>({});
+      if (
+        Option.isNone(rollbackProject) ||
+        Option.isNone(rollbackBindings) ||
+        RemoteBinding.isRemoteProjectOrPlaceholder(
+          rollbackBindings.value,
+          projection.thread.projectId,
+          Option.getOrUndefined(rollbackProject.value)?.workspaceRoot,
+          projection.thread.worktreePath,
+        )
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: REMOTE_ROLLBACK_DISABLED_MESSAGE,
         });
       }
       const providerThread = projection.providerThreads.find(

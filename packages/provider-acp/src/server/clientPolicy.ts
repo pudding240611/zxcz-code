@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 export interface AcpRuntimePolicy {
+  readonly remoteWorkspace?: boolean | undefined;
   readonly runtimeMode: RuntimeMode;
   readonly cwd: string | null;
   readonly approvalPolicy?: unknown;

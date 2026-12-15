@@ -13,17 +13,17 @@ Development sessions can run inside this workspace. Give each test instance its 
 
 ## North star
 
-zxcz Code builds on T3 Code's native multi-environment and peer-link architecture: each execution host runs a native server (optionally inside an isolated OS user, rootless container, or lightweight VM) with full native provider tools, while the target deployment uses a long-lived environment (typically on a VPS) as its control hub for always-on work, scheduled bots/automation, roaming configuration, and delegation over peer links—controlled from lightweight web, desktop, and mobile clients.
+For [A+ remote development](docs/REMOTE_WORKSPACES_A_PLUS.md), oracle-phi runs the sole TypeScript workbench (Web and native iOS), sessions, multi-agent orchestration, CPA, model selection and accounts for Codex, Claude and agy. Peer links remain optional for delegation between independent hubs.
 
 New features, settings, and surfaces should make "configure once, work seamlessly across isolated environments from any client" simpler or safer; otherwise they need maintainer sign-off (bug fixes and upstream syncs are exempt).
 
 - **Stay focused and low-cognitive-load.** Prefer smart defaults and hub-managed roaming setup over per-machine knobs or feature sprawl. Every new setting, mode, or surface must justify its ongoing mental cost.
-- **Native environments over proxy runners.** Prefer T3's native multi-environment + peer-link model (running threads, checkpoints, Git, and native provider tools where the workspace lives). WebCodex has been removed from this repository—do not reintroduce proxy runners.
+- **A+ remote workspaces.** On account-free Mac/VPS hosts run only the webcodex v0.5.1 runner inside an isolated container or VM, with zero AI CLIs or AI accounts. Use `X-WebCodex-MCP-Surface: cli`. Limit TypeScript integration to Remote Workspace Binding, MCP Policy & Redaction Adapter, Remote Git Adapter and Remote Job Bridge. Never restore the roughly 40,000 lines of deep integration removed in PR #22.
 - **Isolation over redaction.** Protect host files and host fingerprints through OS/container/VM boundaries, provider shadow homes, env sanitization, provider-specific opt-outs, and least-privilege per-environment credentials—never rely on prompt instructions or output scrubbing as the isolation boundary (credential scrubbing in logs, telemetry, and feedback remains as defense in depth).
 - **Enforce boundaries on both sides.** Server-side identity, scope, mode ceilings, and route authorization govern what can be called; host/container isolation governs what executing processes can touch. A capability that does not work for a target environment or peer-linked thread must fail or disable with a visible reason—never fall back silently to another host or placeholder checkout.
 - **Profile-scoped roaming.** Environment profiles (e.g. `work` vs. `personal`) are a proposed concept for carrying approved skills, non-secret MCP templates, and explicitly reviewed memory across environments keyed by repository identity. Recall never crosses profiles implicitly, and running threads stay pinned to their owning environment.
-- **Subtract at the product surface.** Hide or stop extending features outside the north star. Do not delete upstream code unless the maintainer has chosen to hard-fork that area; fork-only code (such as WebCodex) may be deleted outright.
-- **Local and desktop-hosted servers remain first-class.** The VPS hub + multi-environment topology is the target, not the only supported mode.
+- **Subtract at the product surface.** Hide or stop extending features outside the north star. Do not delete upstream code unless the maintainer has chosen to hard-fork that area; fork-only code may be deleted outright.
+- **Native projects remain first-class.** Local and desktop-hosted servers still support native projects.
 
 ## The three ways to hurt yourself
 

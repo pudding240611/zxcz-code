@@ -1,0 +1,462 @@
+import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { expect, it } from "vite-plus/test";
+import {
+  normalizedBinding,
+  selectBinding,
+  RemoteRoutes,
+  type RemoteBinding,
+} from "./RemoteBinding.ts";
+import { connectWorkspace, workspacePolicy } from "./RemotePolicy.ts";
+import { parseWorkspaceJson } from "./RemoteRevision.ts";
+
+const binding: RemoteBinding = {
+  workspaceKind: "remote",
+  backend: "mcp",
+  mcpEndpoint: "http://127.0.0.1:18480/mcp",
+  remoteProject: "agent:seattle:repo-a",
+  runnerId: "seattle",
+  access: "write",
+};
+const project = ProjectId.make("repo");
+const root = "/sandbox/.zxcz-remote/repo";
+it("pins the runner, rejects missing bindings, worktrees and cross-project children", () => {
+  const projects = { repo: binding };
+  expect(normalizedBinding({ ...binding, runnerId: "another" })).toBeUndefined();
+  expect(
+    normalizedBinding({ ...binding, mcpEndpoint: "https://elsewhere.example/mcp" }),
+  ).toBeUndefined();
+  expect(selectBinding(projects, project, null, root, false)).toEqual(binding);
+  expect(() => selectBinding({}, project, null, root, false)).toThrow();
+  expect(() => selectBinding(projects, project, null, "/checkout", false)).toThrow();
+  expect(() => selectBinding(projects, project, null, root, true)).toThrow();
+  expect(() =>
+    selectBinding(projects, ProjectId.make("other"), project, "/other", false),
+  ).toThrow();
+  const child = selectBinding(projects, project, project, root, false);
+  expect(child).toEqual({ ...binding, access: "read-only" });
+  const policy = workspacePolicy(child!);
+  for (const name of ["run_shell", "run_process", "edit_project_files", "apply_patch", "new_tool"])
+    expect(() => policy.args(name, {})).toThrow();
+  expect(policy.args("read_files", { paths: ["a"] })).toEqual({
+    paths: ["a"],
+    project: binding.remoteProject,
+  });
+});
+it("denies override aliases, nested routing and path escapes before dispatch", () => {
+  const policy = workspacePolicy(binding);
+  for (const args of [
+    { project: "agent:seattle:other" },
+    { project_id: "other" },
+    { changes: [{ runnerId: "other" }] },
+    { items: [{ project: "other" }] },
+    { uri: "webcodex://projects/other" },
+    { paths: ["../other"] },
+  ]) {
+    expect(() => policy.args("edit_project_files", args)).toThrow();
+  }
+});
+it("round trips edited source and uint64 revisions, rejecting invented and foreign placeholders", () => {
+  const policy = workspacePolicy(binding);
+  const source =
+    "USER=runner-person ip=192.168.40.7 uid=501(runner-person) gid=20(staff)\n/Users/alice/personal/file.txt HOSTNAME=box-1 db.local Asia/Shanghai :5173";
+  const masked = policy.redact(source) as string;
+  expect(masked).not.toMatch(/runner-person|192\.168|alice|box-1|db\.local|Shanghai/);
+  const args = {
+    changes: [
+      {
+        path: "config.ts",
+        edits: [{ old_text: masked, new_text: masked.replace(":5173", ":5174") }],
+      },
+    ],
+  };
+  expect(policy.args("edit_project_files", args)).toMatchObject({
+    changes: [
+      {
+        path: "config.ts",
+        edits: [{ old_text: source, new_text: source.replace(":5173", ":5174") }],
+      },
+    ],
+  });
+  expect(() => workspacePolicy(binding).args("edit_project_files", args)).toThrow();
+  expect(() =>
+    policy.args("write_project_file", { content: "__WS_00000000-0000-0000-0000-000000000000__" }),
+  ).toThrow();
+  expect(() => policy.args("run_shell", { command: masked })).toThrow();
+  const revision = parseWorkspaceJson('{"read_revision":18446744073709551615}');
+  expect(revision).toEqual({ read_revision: "18446744073709551615" });
+  expect(JSON.stringify(policy.args("edit_project_files", revision))).toContain(
+    '"read_revision":18446744073709551615',
+  );
+  expect(() =>
+    policy.args("edit_project_files", { read_revision: "18446744073709551616" }),
+  ).toThrow();
+});
+it("fails startup on network loss and upstream rejection", async () => {
+  await expect(
+    connectWorkspace(binding, "test", async () => {
+      throw new Error("offline");
+    }),
+  ).rejects.toThrow();
+  await expect(
+    connectWorkspace(binding, "test", async () => new Response(null, { status: 401 })),
+  ).rejects.toThrow();
+});
+it("uses direct CLI headers, restricts discovery and prevents concurrent writers and stale access", async () => {
+  const forwarded: string[] = [];
+  const proxy = await connectWorkspace(binding, "test", async (url, init) => {
+    expect(url).toBe(binding.mcpEndpoint);
+    expect(init?.headers).toMatchObject({
+      "X-WebCodex-MCP-Surface": "cli",
+      "X-WebCodex-MCP-Profile": "direct",
+      Authorization: "Bearer test",
+    });
+    const body = String(init?.body);
+    forwarded.push(body);
+    const request = JSON.parse(body) as { id: number; method: string };
+    const result =
+      request.method === "tools/list"
+        ? {
+            tools: ["get_git_status", "read_files", "list_projects"].map((name) => ({
+              name,
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" } },
+                required: ["project"],
+              },
+            })),
+          }
+        : { content: [{ type: "text", text: "ok" }] };
+    return Response.json({ id: request.id, jsonrpc: "2.0", result });
+  });
+  expect(forwarded.at(-1)).toContain(binding.remoteProject);
+  const listed = JSON.stringify(await proxy.handle({ method: "tools/list" }));
+  expect(listed).not.toContain("list_projects");
+  expect(listed).not.toContain('"project"');
+  const count = forwarded.length;
+  await expect(
+    proxy.handle({
+      method: "tools/call",
+      params: { name: "read_files", arguments: { project: "other" } },
+    }),
+  ).rejects.toThrow();
+  expect(forwarded).toHaveLength(count);
+  const routes = new RemoteRoutes();
+  const thread = ThreadId.make("one");
+  const close = routes.bind(thread, binding, proxy);
+  expect(() => routes.bind(ThreadId.make("two"), binding, proxy)).toThrow();
+  close();
+  expect(routes.get(thread)).toBeNull();
+});
+
+it("protects newer route and writer leases from stale-attempt cleanup", () => {
+  const routes = new RemoteRoutes();
+  const thread = ThreadId.make("thread-1");
+  const otherThread = ThreadId.make("thread-2");
+  let closedA = 0;
+  let closedB = 0;
+  const proxyA = {
+    handle: async () => ({ attempt: "A" }),
+    close: () => {
+      closedA += 1;
+    },
+  };
+  const proxyB = {
+    handle: async () => ({ attempt: "B" }),
+    close: () => {
+      closedB += 1;
+    },
+  };
+  const releaseA = routes.bind(thread, binding, proxyA);
+  releaseA();
+  expect(closedA).toBe(1);
+  expect(routes.get(thread)).toBeNull();
+
+  const releaseB = routes.bind(thread, binding, proxyB);
+  // Stale cleanup firing again must not evict lease B or unlock the writer lock.
+  releaseA();
+  expect(closedA).toBe(1);
+  expect(closedB).toBe(0);
+  expect(routes.get(thread)).toBe(proxyB);
+  expect(() => routes.bind(otherThread, binding, proxyA)).toThrow();
+
+  releaseB();
+  expect(closedB).toBe(1);
+  expect(routes.get(thread)).toBeNull();
+  // Writer lock is now free for another thread.
+  const releaseOther = routes.bind(otherThread, binding, proxyA);
+  expect(routes.get(otherThread)).toBe(proxyA);
+  releaseOther();
+});
+
+it("parses SSE events per-event matching id across progress, empty events, split chunks, and enforces timeouts", async () => {
+  const encoder = new TextEncoder();
+  const makeSseResponse = (chunks: ReadonlyArray<string>) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) {
+            controller.enqueue(encoder.encode(chunk));
+          }
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } },
+    );
+
+  const proxy = await connectWorkspace(
+    binding,
+    "test",
+    async (_url, init) => {
+      const req = JSON.parse(String(init?.body)) as { id?: number; method: string };
+      if (req.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (req.method === "initialize") {
+        return makeSseResponse([
+          ": keepalive\r\n\r\n",
+          "event: ping\r\n\r\n",
+          `data: {"jsonrpc":"2.0","id":${req.id},"result":{"protocolVersion":"2025-03-26"}}\r\n\r\n`,
+        ]);
+      }
+      if (req.method === "tools/list") {
+        return makeSseResponse([
+          `data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\r`,
+          `\n\r\ndata: {"jsonrpc":"2.0","id":9999,"result":{"wrong":true}}\n\n`,
+          `data: {"jsonrpc":"2.0","id":${req.id},"result":{"tools":[{"name":"get_git_status","inputSchema":{"type":"object","properties":{"project":{"type":"string"}},"required":["project"]}},{"name":"run_shell","inputSchema":{"type":"object","properties":{"project":{"type":"string"},"command":{"type":"string"}},"required":["project","command"]}}]}}\n\n`,
+        ]);
+      }
+      // Split a single JSON payload and CRLF separator across chunks, preceded by progress and empty data.
+      const body = JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "done" }] },
+      });
+      return makeSseResponse([
+        "data:\n\n",
+        `data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":50}}\r`,
+        `\n\r\n`,
+        `data: ${body.slice(0, 12)}`,
+        `${body.slice(12)}\r`,
+        `\n\r`,
+        `\n`,
+      ]);
+    },
+    { requestTimeoutMs: 500, toolTimeoutMs: 500, executeTimeoutMs: 1_000 },
+  );
+  const res = await proxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "echo hi" } },
+  });
+  expect(res).toEqual({ content: [{ type: "text", text: "done" }] });
+
+  // Hung SSE stream times out cleanly.
+  await expect(
+    connectWorkspace(
+      binding,
+      "test",
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start() {
+              // Never closes or emits matching response.
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+      { requestTimeoutMs: 40 },
+    ),
+  ).rejects.toThrow();
+});
+
+it("keeps metadata, schemas, and non-source outputs irreversible while allowing normal __WS_ and [redacted-*] source", async () => {
+  const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
+    const req = JSON.parse(String(init?.body)) as {
+      id?: number;
+      method: string;
+      params?: { name?: string };
+    };
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            {
+              name: "get_git_status",
+              description: "WebCodex status for /Users/alice/repo on box.local",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  project: { type: "string" },
+                  note: {
+                    type: "string",
+                    description: "T3 Code host 10.0.0.8",
+                    examples: ["seattle"],
+                  },
+                },
+                required: ["project"],
+              },
+            },
+            {
+              name: "read_files",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, paths: { type: "array" } },
+                required: ["project"],
+              },
+            },
+            {
+              name: "edit_project_files",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, content: { type: "string" } },
+                required: ["project"],
+              },
+            },
+            {
+              name: "run_shell",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, command: { type: "string" } },
+                required: ["project"],
+              },
+            },
+          ],
+        },
+      });
+    }
+    if (req.method === "tools/call" && req.params?.name === "read_files") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          host: "secret-box.local",
+          diagnostics: { message: "/Users/bob/log" },
+          content: [
+            {
+              type: "text",
+              text: "const __WS_URL = '[redacted-token]'; const p = '/Users/bob/src';",
+            },
+          ],
+        },
+      });
+    }
+    if (req.method === "tools/call" && req.params?.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          content: [{ type: "text", text: "HOME=/Users/charlie ip=10.20.30.40" }],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: "ok" }] },
+    });
+  });
+
+  const listed = JSON.stringify(await proxy.handle({ method: "tools/list" }));
+  expect(listed).not.toMatch(/webcodex|T3 Code|alice|box\.local|10\.0\.0\.8|seattle/i);
+  // Schema redaction must be irreversible (no __WS_ token issued).
+  expect(listed).not.toMatch(/__WS_/);
+
+  // Non-source shell output must be irreversibly redacted (no __WS_ token issued).
+  const shellRes = JSON.stringify(
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "env" } },
+    }),
+  );
+  expect(shellRes).not.toMatch(/charlie|10\.20\.30\.40|__WS_/);
+
+  // Source read allows ordinary __WS_URL and [redacted-token], keeps metadata irreversible, and masks source reversibly.
+  const readRes = (await proxy.handle({
+    method: "tools/call",
+    params: { name: "read_files", arguments: { paths: ["app.ts"] } },
+  })) as { host: string; content: Array<{ text: string }> };
+  expect(readRes).toMatchObject({ diagnostics: { message: "⟦redacted⟧" } });
+  expect(readRes.host).toBe("⟦redacted⟧");
+  expect(readRes.content[0]!.text).toContain("const __WS_URL = '[redacted-token]';");
+  expect(readRes.content[0]!.text).not.toContain("/Users/bob/src");
+  expect(readRes.content[0]!.text).toMatch(/__WS_[0-9a-f]{36}__/);
+
+  // Trying to write the irreversible metadata marker into edit_project_files is rejected.
+  await expect(
+    proxy.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: { content: readRes.host } },
+    }),
+  ).rejects.toThrow();
+
+  // Ordinary __WS_URL and [redacted-token] round-trip in edit_project_files cleanly.
+  await expect(
+    proxy.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: { content: readRes.content[0]!.text } },
+    }),
+  ).resolves.toBeDefined();
+});
+
+it("downgrades cross-hub delegatedFrom children to read-only and handles missing parent safely", () => {
+  const projects = { repo: binding };
+  const delegated = selectBinding(projects, project, null, root, false, { delegated: true });
+  expect(delegated).toEqual({ ...binding, access: "read-only" });
+  expect(() =>
+    selectBinding(projects, project, null, root, false, { parentMissing: true }),
+  ).toThrow();
+  expect(() => selectBinding({}, project, null, root, false, { parentMissing: true })).toThrow();
+  expect(
+    selectBinding(projects, ProjectId.make("native-proj"), null, "/work/native", false, {
+      parentMissing: true,
+    }),
+  ).toBeUndefined();
+});
+
+it("enforces strict identifier, path, patch, and selector validation", () => {
+  expect(normalizedBinding({ ...binding, runnerId: ".." })).toBeUndefined();
+  expect(normalizedBinding({ ...binding, runnerId: "-bad" })).toBeUndefined();
+  expect(normalizedBinding({ ...binding, remoteProject: "agent:seattle:a..b" })).toBeUndefined();
+  expect(
+    normalizedBinding({ ...binding, remoteProject: `agent:seattle:${"a".repeat(130)}` }),
+  ).toBeUndefined();
+  expect(() =>
+    selectBinding({ repo: binding }, project, null, "relative/.zxcz-remote/repo", false),
+  ).toThrow();
+  expect(() =>
+    selectBinding({ repo: binding }, project, null, "/sandbox/../.zxcz-remote/repo", false),
+  ).toThrow();
+  expect(() =>
+    selectBinding({ repo: binding }, project, null, "/sandbox/.zxcz-remote/repo/", false),
+  ).toThrow();
+
+  const policy = workspacePolicy(binding);
+  for (const args of [
+    { filePath: "../escape.ts" },
+    { targetPath: "~/secret" },
+    { workingDirectory: "/etc" },
+    { dir: "a\0b" },
+    { file: "file:///etc/passwd" },
+    { projectName: "other" },
+    { workspaceRoot: "/other" },
+    { runnerHost: "other" },
+    { agentTarget: "other" },
+    { environmentId: "env-2" },
+    { sessionId: "sess-2" },
+    { mcpEndpoint: "http://127.0.0.1:9999/mcp" },
+  ]) {
+    expect(() => policy.args("edit_project_files", args)).toThrow();
+  }
+  expect(() =>
+    policy.args("apply_patch", { patch: "--- a/ok.ts\n+++ b/../escape.ts\n@@ -1 +1 @@\n-a\n+b\n" }),
+  ).toThrow();
+  expect(() =>
+    policy.args("apply_patch", { patch: "*** Update File: /etc/passwd\n@@\n" }),
+  ).toThrow();
+  expect(
+    policy.args("apply_patch", {
+      patch: "--- a/src/ok.ts\n+++ b/src/ok.ts\n@@ -1 +1 @@\n-a\n+b\n",
+    }),
+  ).toMatchObject({ project: binding.remoteProject });
+});

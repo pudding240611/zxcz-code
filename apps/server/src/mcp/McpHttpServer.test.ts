@@ -1646,6 +1646,94 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
           expect.soft(response.status, `${kind} ${scheme}`).toBe(200);
         }
       }
+      let capturedRevisionMessage: unknown;
+      const release = registry.remoteRoutes!.bind(
+        threadId,
+        {
+          workspaceKind: "remote",
+          backend: "mcp",
+          mcpEndpoint: "http://127.0.0.1:18480/mcp",
+          remoteProject: "agent:seattle:repo",
+          runnerId: "seattle",
+          access: "read-only",
+        },
+        {
+          handle: async (message) => {
+            capturedRevisionMessage = message;
+            return { serverInfo: { name: "workspace" } };
+          },
+          close: () => {},
+        },
+      );
+      expect((yield* initialize(issued.config.authorizationHeader)).status).toBe(403);
+      const remoteIssued = yield* registry.issue({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        remoteWorkspace: true,
+      });
+      const remoteResponse = yield* initialize(remoteIssued.config.authorizationHeader);
+      expect(yield* remoteResponse.json).toMatchObject({
+        result: { serverInfo: { name: "workspace" } },
+      });
+      // Non-POST against an active remote route returns 405 with Allow: POST.
+      const getResponse = yield* httpClient.get("/mcp", {
+        headers: { authorization: remoteIssued.config.authorizationHeader },
+      });
+      expect(getResponse.status).toBe(405);
+      expect(getResponse.headers.allow).toBe("POST");
+      // Malformed JSON and invalid JSON-RPC payloads return 400 (never 202).
+      for (const badBody of [
+        "{broken-json",
+        "[]",
+        "{}",
+        '{"jsonrpc":"1.0","id":1,"method":"ping"}',
+        '{"jsonrpc":"2.0","method":"tools/list"}',
+        '{"jsonrpc":"2.0","id":1,"method":"notifications/initialized"}',
+        '{"jsonrpc":"2.0","id":null,"method":"ping"}',
+      ]) {
+        const badRes = yield* httpClient.post("/mcp", {
+          headers: { authorization: remoteIssued.config.authorizationHeader },
+          body: HttpBody.text(badBody, "application/json"),
+        });
+        expect.soft(badRes.status, badBody).toBe(400);
+      }
+      // Valid notification returns 202.
+      const notifyRes = yield* httpClient.post("/mcp", {
+        headers: { authorization: remoteIssued.config.authorizationHeader },
+        body: HttpBody.text(
+          '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
+          "application/json",
+        ),
+      });
+      expect(notifyRes.status).toBe(202);
+      // Inbound big integer read_revision preserves exact u64 digits without IEEE-754 rounding.
+      const revisionRes = yield* httpClient.post("/mcp", {
+        headers: { authorization: remoteIssued.config.authorizationHeader },
+        body: HttpBody.text(
+          '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"edit_project_files","arguments":{"read_revision":18446744073709551615,"expected_read_revision":9007199254740993}}}',
+          "application/json",
+        ),
+      });
+      expect(revisionRes.status).toBe(200);
+      expect(capturedRevisionMessage).toMatchObject({
+        params: {
+          arguments: {
+            read_revision: "18446744073709551615",
+            expected_read_revision: "9007199254740993",
+          },
+        },
+      });
+      release();
+      expect((yield* initialize(remoteIssued.config.authorizationHeader)).status).toBe(403);
+      // A token issued with remoteWorkspace=true fails closed (403) even when no route was ever bound.
+      const unboundRemoteThread = ThreadId.make("thread-unbound-remote-fail-closed");
+      const remoteOnlyCredential = yield* registry.issue({
+        threadId: unboundRemoteThread,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        remoteWorkspace: true,
+      });
+      expect((yield* initialize(remoteOnlyCredential.config.authorizationHeader)).status).toBe(403);
+      yield* registry.revokeThread(unboundRemoteThread);
       messages.length = 0;
       for (const [authorization, reason] of [
         [undefined, "missing_authorization_header"],

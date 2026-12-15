@@ -37,6 +37,8 @@ export interface McpThreadCaller {
   readonly attemptId?: RunAttemptId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** A remote-bound workspace thread; must never fall back to the local hub toolkit. */
+  readonly remoteWorkspace?: boolean;
 }
 
 export interface McpClientCaller {

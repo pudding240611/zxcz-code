@@ -1,6 +1,6 @@
 # Architecture
 
-T3 Code keeps execution in the environment that owns the workspace. Web, desktop, and mobile
+Native projects execute in their owning environment. A+ separates model orchestration from repository execution. Web, desktop, and mobile
 clients control it over authenticated RPC. A remote client must never substitute its own filesystem,
 provider credentials, or machine state for the environment's. The desktop app bundles a server,
 but its renderer follows the same boundary.
@@ -8,7 +8,7 @@ but its renderer follows the same boundary.
 ## Ownership boundaries
 
 - **Server (`apps/server`).** Owns provider processes, terminals, Git, checkpoints, durable state,
-  and project files.
+  and project files for native projects. A+ keeps the checkout and commands on the runner.
 - **Client runtime (`packages/client-runtime`).** Owns shared connection management and domain
   state across web, desktop, and mobile so reconnect and multi-environment behavior do not diverge.
   Clients supply platform services and UI. See [connection runtime](./09_connection-runtime.md) and
@@ -29,14 +29,11 @@ default or sync promise.
 
 ## Target multi-environment topology
 
-In the native topology, each execution environment owns its durable thread state, checkpoints,
-workspaces, and native provider credentials. In the target multi-environment deployment, a
-long-lived environment (typically on a VPS) acts as a control hub for always-on automation,
-delegation over peer links (see [remote environments](./05_remote.md)), and explicit, profile-scoped
-roaming of approved artifacts (skills, non-secret MCP templates, and explicitly reviewed memory).
-Roaming does not change settings ownership and never falls back across environments. Execution hosts
-run native environments inside OS/container/VM boundaries as needed for host privacy, and running
-threads stay pinned to their owning environment.
+For account-free Mac and VPS hosts, follow [A+](../REMOTE_WORKSPACES_A_PLUS.md).
+The workbench on oracle-phi owns provider credentials, automation and durable thread state.
+The isolated runner owns repository I/O. Losing either side stops remote work.
+Independent native hubs may delegate over [peer links](./05_remote.md). Profile-scoped roaming
+of approved artifacts never changes ownership or moves a running thread.
 
 ## Durable intent and side effects
 

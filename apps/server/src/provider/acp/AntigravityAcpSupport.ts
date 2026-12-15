@@ -1,3 +1,4 @@
+import { remoteTool } from "../../workspace/RemotePolicy.ts";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type AntigravityAuthMethod,
@@ -208,6 +209,7 @@ const isAntigravityT3McpTool = (
 function isAntigravityT3McpRequest(
   request: EffectAcpSchema.RequestPermissionRequest,
   allowedServerNames: ReadonlySet<string>,
+  accepts = isAntigravityT3McpTool,
 ): boolean {
   if (allowedServerNames.size === 0) return false;
   const title = request.toolCall.title?.trim() ?? "";
@@ -218,7 +220,7 @@ function isAntigravityT3McpRequest(
       typeof rawInput?.ServerName === "string" &&
       allowedServerNames.has(rawInput.ServerName) &&
       rawInput.ToolName === proxiedTool &&
-      isAntigravityT3McpTool(proxiedTool, unknownRecord(rawInput.Arguments))
+      accepts(proxiedTool, unknownRecord(rawInput.Arguments))
     );
   }
   if (typeof rawInput?.CommandLine === "string") return false;
@@ -229,7 +231,7 @@ function isAntigravityT3McpRequest(
     server !== undefined &&
     allowedServerNames.has(server) &&
     tool !== undefined &&
-    isAntigravityT3McpTool(tool, rawInput)
+    accepts(tool, rawInput)
   );
 }
 
@@ -243,6 +245,11 @@ export function antigravityPermissionDisposition(
   request: EffectAcpSchema.RequestPermissionRequest,
   context?: { readonly builtinMcpServerName?: string | undefined },
 ) {
+  if (policy.remoteWorkspace)
+    return context?.builtinMcpServerName === "workspace" &&
+      isAntigravityT3McpRequest(request, new Set(["workspace"]), remoteTool)
+      ? "allow"
+      : "deny";
   const disposition = acpPermissionDisposition(policy, request);
   if (disposition === "deny") return "deny";
   const allowedServerNames =
