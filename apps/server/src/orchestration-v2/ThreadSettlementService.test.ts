@@ -2517,6 +2517,42 @@ describe("ThreadSettlementServiceV2 terminals", () => {
       }),
   );
 
+  it.effect.each(["before handling", "while terminals close"] as const)(
+    "skips an old settle script if the worktree moved %s",
+    (when) =>
+      Effect.gen(function* () {
+        const settled = appThread("moving-thread", "settled", "/worktrees/original");
+        const moved = {
+          ...settled,
+          projectId: ProjectId.make("destination"),
+          worktreePath: "/worktrees/destination",
+        };
+        const marker = appThread("marker-thread", "settled", "/worktrees/marker");
+        const currentThreads = [when === "before handling" ? moved : settled, marker];
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([]),
+          currentThreads,
+          existingWorktreePaths: [
+            "/worktrees/original",
+            "/worktrees/destination",
+            "/worktrees/marker",
+          ],
+          onCloseIdle: () =>
+            Effect.sync(() => {
+              currentThreads[0] = moved;
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          yield* fixture.publishEvent(settledEvent(settled));
+          yield* fixture.publishEvent(settledEvent(marker));
+          assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, marker.id);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+  );
+
   it.effect("skips the settle script for a subagent in its parent's worktree", () =>
     Effect.gen(function* () {
       const parent = appThread("subagent-parent", "settled", "/worktrees/parent");

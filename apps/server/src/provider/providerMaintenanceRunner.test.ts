@@ -952,6 +952,47 @@ describe("providerMaintenanceRunner", () => {
           reason: "Failed to check for updates",
           hint: "npm whoami",
         },
+        {
+          stdout: "",
+          stderr: [
+            "npm error code ECONNREFUSED",
+            "npm error FetchError: unable to reach registry.example.invalid",
+            "npm error Review your proxy configuration",
+            "npm error A complete log of this run can be found in: /tmp/fake.log",
+          ].join("\n"),
+          reason: "npm could not reach the registry (ECONNREFUSED)",
+          hint: "registry.example.invalid",
+        },
+        {
+          stdout: "",
+          stderr: [
+            "npm ERR! code EACCES",
+            "npm ERR! Error: EACCES: access denied at /work/synthetic-install",
+            "npm ERR! A complete log of this run can be found in: /tmp/fake.log",
+          ].join("\n"),
+          reason: "npm did not have permission to complete the update (EACCES)",
+          hint: "/work/synthetic-install",
+        },
+        {
+          stdout: "",
+          stderr: [
+            "npm error code E404",
+            "npm error 404 from registry.example.invalid",
+            "npm error Try a tarball or a git URL.",
+          ].join("\n"),
+          reason: "npm could not find the package in the configured registry (E404)",
+          hint: "registry.example.invalid",
+        },
+        {
+          stdout: "",
+          stderr: [
+            "npm error code EUNKNOWN",
+            "Unknown npm error in the fixture",
+            "Please try again later",
+          ].join("\n"),
+          reason: "Unknown npm error in the fixture",
+          hint: "Please try again later",
+        },
       ],
       ({ stdout, stderr, reason, hint }) =>
         Effect.gen(function* () {
