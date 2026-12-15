@@ -16,7 +16,11 @@ import * as Path from "effect/Path";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
+import {
+  explicitBareRepositoryEnv,
+  gitVersionAtLeast,
+  unsetInheritedRepositoryEnv,
+} from "../vcs/VcsProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
@@ -54,12 +58,18 @@ function isLocalRemoteUrl(url: string): boolean {
 
 // `git remote -v` applies url.*.insteadOf, which can point a GitHub remote at a proxy or mirror.
 // A configured URL that names a forge wins; a shorthand like `gh:` is known only once rewritten.
-function parseConfiguredRemoteUrls(config: string): Map<string, string> {
+const configuredRemoteUrl = /^remote\.(\S+)\.url(?: (.*))?$/u;
+function parseConfiguredRemoteUrls(config: string, emptyClears: boolean): Map<string, string> {
   const urls = new Map<string, string>();
-  for (const line of config.split("\n")) {
-    const match = /^remote\.(\S+)\.url (.+)$/u.exec(line);
-    // Git fetches from the first of several configured URLs.
-    if (match?.[1] && match[2] && !urls.has(match[1])) urls.set(match[1], match[2]);
+  for (const line of config.split(/\r?\n/u)) {
+    const match = configuredRemoteUrl.exec(line);
+    if (!match?.[1]) continue;
+    // Git 2.46 and later clear preceding remote URLs at an empty value.
+    if (!match[2]) {
+      if (emptyClears) urls.delete(match[1]);
+    } else if (!urls.has(match[1])) {
+      urls.set(match[1], match[2]);
+    }
   }
   return urls;
 }
@@ -369,9 +379,20 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
   // Exits 1 when no key matches.
   const resolved =
     configResult._tag === "Some" && configResult.value.code === 0 ? configResult.value.stdout : "";
+  // Check the version only when the config actually contains an empty URL.
+  const version = resolved.split(/\r?\n/u).some((line) => {
+    const match = configuredRemoteUrl.exec(line);
+    return match !== null && !match[2];
+  })
+    ? yield* runGit(["version"])
+    : undefined;
+  const emptyClears =
+    version?._tag === "Some" &&
+    version.value.code === 0 &&
+    gitVersionAtLeast(version.value.stdout, 46);
   const remotes = parseRemoteFetchUrls(
     remoteResult.value.stdout,
-    parseConfiguredRemoteUrls(resolved),
+    parseConfiguredRemoteUrls(resolved, emptyClears),
   );
   const remote = pickPrimaryRemote(remotes, resolved);
   if (!remote) return null;

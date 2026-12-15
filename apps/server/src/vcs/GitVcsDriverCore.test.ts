@@ -4133,6 +4133,23 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("reads review commit subjects as UTF-8 whatever the log output encoding", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(cwd, ["checkout", "-b", "feature/latin1-log"]);
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "café"]);
+        yield* git(cwd, ["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+        const sha = yield* git(cwd, ["rev-parse", "HEAD"]);
+
+        const list = yield* driver.getReviewBranchCommits({ cwd, baseRef: initialBranch });
+        const preview = yield* driver.getReviewDiffPreview({ cwd, commitSha: sha });
+        assert.equal(list.commits[0]?.subject, "café");
+        assert.equal(preview.sources.find(({ kind }) => kind === "commit")?.commitSubject, "café");
+      }),
+    );
+
     it.effect("previews one selected commit, a merge against its first parent", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -6368,6 +6385,34 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("keeps the review working when an untracked file vanishes after it is listed", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const fileSystem = yield* FileSystem.FileSystem;
+        yield* writeTextFile(cwd, "README.md", "# tracked change\n");
+        yield* writeTextFile(cwd, "build-output.txt", "short-lived\n");
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            lstat: (path) =>
+              NodePath.basename(path) === "build-output.txt"
+                ? fileSystem
+                    .remove(path, { force: true })
+                    .pipe(Effect.andThen(fileSystem.lstat(path)))
+                : fileSystem.lstat(path),
+          }),
+          Effect.provide(layerServerConfig),
+        );
+
+        const preview = yield* driver.getReviewDiffPreview({ cwd, ignoreWhitespace: false });
+        const source = preview.sources.find((candidate) => candidate.kind === "working-tree");
+        assert.include(source?.diff ?? "", "+# tracked change");
+        assert.notInclude(source?.diff ?? "", "build-output.txt");
+        assert.isFalse(source?.truncated);
+      }),
+    );
+
     it.effect("keeps an oversized untracked file out of the review diff", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -6434,9 +6479,15 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           { path: "src/new.ts", insertions: 1, deletions: 0 },
           { path: "src/old.ts", insertions: 0, deletions: 0 },
         ]);
-        yield* driver.commit(cwd, "Commit selection", "", {
+        yield* git(cwd, ["config", "i18n.commitEncoding", "ISO-8859-1"]);
+        yield* driver.commit(cwd, "Update café notes", "Résumé", {
           stage: { filePaths: status.workingTree.files.map((file) => file.path) },
         });
+        assert.equal(
+          yield* git(cwd, ["log", "-1", "--encoding=UTF-8", "--format=%B"]),
+          "Update café notes\n\nRésumé",
+        );
+        assert.equal(yield* git(cwd, ["config", "--get", "i18n.commitEncoding"]), "ISO-8859-1");
         assert.equal(yield* git(cwd, ["status", "--porcelain"]), "");
       }),
     );
