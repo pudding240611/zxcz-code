@@ -74,6 +74,15 @@ describe("appendTerminalOutput", () => {
     expect(feed(["Waiting   | done\rOK\u001b[7", "X!"]).text).toBe("OK!       | done");
   });
 
+  it("keeps the retained line and saved column in budget when erasing a wide character", () => {
+    const state = feed(["界ab\u001b[3G\u001b7\r\u001b[2X"], 3);
+    expect(state.text).toBe(" ab");
+    expect(state.screen.lines[0]?.map((run) => run.text).join("")).toBe(" ab");
+    expect(state.screen.col).toBe(0);
+    expect(state.screen.saved?.col).toBe(1);
+    expect(feed([terminalOutputResumeText(state), "\u001b8!"], 3).text).toBe(" !b");
+  });
+
   it("moves to an absolute row without changing the column", () => {
     expect(feed(["first\nabcd\nXY\u001b[2d!"]).text).toBe("first\nab!d\nXY");
   });

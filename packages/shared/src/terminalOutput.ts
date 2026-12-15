@@ -446,9 +446,13 @@ class Terminal {
       lineLengths.set(line, units + text.length);
     } else {
       line = writeLine(line, this.col, text, this.pen);
-      this.owned.add(line);
     }
     this.col += width;
+    this.storeCurrentLine(line);
+  }
+
+  private storeCurrentLine(initial: Line): void {
+    let line = initial;
     if (line.length > MAX_LINE_RUNS) {
       // Flatten old runs so later trimming stays cheap.
       const keep = line.length - MAX_LINE_RUNS / 8;
@@ -461,8 +465,8 @@ class Terminal {
       line = [{ pen: "", text: plain }, ...line.slice(keep)];
       lineWidths.set(line, columns);
       lineLengths.set(line, units);
-      this.owned.add(line);
     }
+    this.owned.add(line);
     // The output budget is UTF-16 units; cursor positions are terminal columns.
     const current = lineLength(line);
     if (current > this.maxChars) {
@@ -549,7 +553,7 @@ class Terminal {
       case "X": {
         const line = this.lines[this.row]!;
         const width = Math.min(count, lineWidth(line) - this.col);
-        if (width > 0) this.lines[this.row] = writeLine(line, this.col, " ".repeat(width), "");
+        if (width > 0) this.storeCurrentLine(writeLine(line, this.col, " ".repeat(width), ""));
         return;
       }
       case "K":
