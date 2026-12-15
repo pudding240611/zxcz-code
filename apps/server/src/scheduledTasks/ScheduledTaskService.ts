@@ -470,13 +470,15 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
     const decoded = yield* Effect.result(decodeRow(row));
     if (Result.isSuccess(decoded)) {
       const task = decoded.success;
-      // next_run_at is freeform; skip unparseable values before they defect the poll.
-      if (task.nextRunAt === null || Option.isSome(DateTime.make(task.nextRunAt))) {
-        tasks.push(task);
-      } else {
+      if (task.nextRunAt === null) continue;
+      const dueAt = DateTime.make(task.nextRunAt);
+      if (Option.isNone(dueAt)) {
         yield* Effect.logWarning("Skipping schedule task row with invalid next_run_at", {
           taskId: row.task_id,
         });
+      } else if (DateTime.isLessThanOrEqualTo(dueAt.value, now)) {
+        // Expanded years such as +010000 sort before ordinary ISO dates in SQLite.
+        tasks.push(task);
       }
     } else {
       yield* Effect.logWarning("Skipping undecodable schedule task row", {
@@ -1359,7 +1361,7 @@ export const layer = Layer.effect(
           NodeSqliteClient.readOnly,
           Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
         );
-        // Compare as text like listDueTasks: expanded years (`+011533-…`) sort first but parse far ahead.
+        // This index check is coarse; listDueTasks also checks the decoded instants.
         const nextRunAt = next?.next_run_at ?? null;
         if (nextRunAt === null || nextRunAt > iso(now)) {
           const nextDueAt =
