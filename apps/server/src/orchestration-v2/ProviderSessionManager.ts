@@ -35,6 +35,7 @@ import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -54,6 +55,8 @@ import {
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ServerConfig from "../config.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -486,6 +489,76 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+      const pathService = yield* Effect.serviceOption(Path.Path);
+      const remoteDrivers = new Set(["codex", "claudeAgent", "antigravity"]);
+      const isThreadRemoteProject = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        cwd: string | null | undefined,
+      ) {
+        if (
+          mcpSessionRegistry.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+          mcpSessionRegistry.remoteRoutes.isKnownRemote(threadId)
+        ) {
+          return true;
+        }
+        if (RemoteBinding.isRemotePlaceholderPath(cwd)) return true;
+        const thread = yield* projectionStore.findThread(threadId).pipe(Effect.option);
+        if (Option.isNone(thread)) return true;
+        if (thread.value === null) return false;
+        if (RemoteBinding.isRemotePlaceholderPath(thread.value.worktreePath)) return true;
+        const projectCwd = Option.isSome(projectService)
+          ? yield* projectService.value
+              .getById(thread.value.projectId, { includeDeleted: true })
+              .pipe(
+                Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
+                Effect.option,
+              )
+          : Option.some<string | undefined>(undefined);
+        if (Option.isNone(projectCwd)) return true;
+        if (RemoteBinding.isRemotePlaceholderPath(projectCwd.value)) return true;
+        if (Option.isNone(serverConfig) || Option.isNone(pathService)) return false;
+        const bindings = yield* RemoteBinding.loadBindings().pipe(
+          Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService.value),
+          Effect.option,
+        );
+        if (Option.isNone(bindings)) return true;
+        return RemoteBinding.isRemoteProjectOrPlaceholder(
+          bindings.value,
+          thread.value.projectId,
+          projectCwd.value,
+          thread.value.worktreePath,
+        );
+      });
+      const verifyRemoteAccess = Effect.fnUntraced(function* (input: {
+        readonly threadId: ThreadId;
+        readonly driver: string;
+        readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined;
+      }) {
+        const remote =
+          input.runtimePolicy?.remoteWorkspace === true ||
+          (yield* isThreadRemoteProject(input.threadId, input.runtimePolicy?.cwd));
+        if (!remote) return { allowed: true as const, remoteWorkspace: false };
+        const sandboxType =
+          typeof input.runtimePolicy?.sandboxPolicy === "object" &&
+          input.runtimePolicy.sandboxPolicy !== null &&
+          "type" in input.runtimePolicy.sandboxPolicy
+            ? (input.runtimePolicy.sandboxPolicy as { readonly type?: unknown }).type
+            : undefined;
+        const ok =
+          input.runtimePolicy?.remoteWorkspace === true &&
+          remoteDrivers.has(input.driver) &&
+          input.runtimePolicy.runtimeMode === "approval-required" &&
+          input.runtimePolicy.approvalPolicy === "never" &&
+          sandboxType === "readOnly" &&
+          mcpSessionRegistry.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+          mcpSessionRegistry.remoteRoutes.hasActiveRoute(input.threadId);
+        return ok
+          ? ({ allowed: true as const, remoteWorkspace: true } as const)
+          : ({ allowed: false as const, remoteWorkspace: true } as const);
+      });
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
       const promptSuggestionStore = yield* SubscriptionRef.make<
@@ -632,6 +705,7 @@ export const layerWithOptions = (
       const prepareMcpSession = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
+        remoteWorkspace = false,
       ): Effect.Effect<PreparedMcpCredential> =>
         options.configureMcp === false ||
         (options.configureMcp !== true && isBuiltinMcpDisabledByEnv())
@@ -646,18 +720,27 @@ export const layerWithOptions = (
               Effect.gen(function* () {
                 // Live providers build MCP clients once; reuse credentials across workspace handoffs.
                 const { browser: browserToolsAvailable, device: deviceToolsAvailable } =
-                  yield* agentAccessSettings(threadId);
-                const capabilities = new Set<
-                  import("../mcp/McpInvocationContext.ts").McpCapability
-                >(["orchestration", "worktree", "pull-requests", "issues"]);
-                if (browserToolsAvailable) capabilities.add("preview");
-                if (deviceToolsAvailable) capabilities.add("device");
-                const backgroundWait = yield* registry.get(providerInstanceId).pipe(
-                  Effect.flatMap((adapter) => adapter.getCapabilities()),
-                  Effect.map((adapter) => adapter.tools.supportsBackgroundWait === true),
-                  Effect.option,
-                );
-                if (Option.getOrElse(backgroundWait, () => false)) {
+                  remoteWorkspace
+                    ? { browser: false, device: false }
+                    : yield* agentAccessSettings(threadId);
+                const capabilities = remoteWorkspace
+                  ? new Set<import("../mcp/McpInvocationContext.ts").McpCapability>()
+                  : new Set<import("../mcp/McpInvocationContext.ts").McpCapability>([
+                      "orchestration",
+                      "worktree",
+                      "pull-requests",
+                      "issues",
+                    ]);
+                if (!remoteWorkspace && browserToolsAvailable) capabilities.add("preview");
+                if (!remoteWorkspace && deviceToolsAvailable) capabilities.add("device");
+                const backgroundWait = remoteWorkspace
+                  ? Option.some(false)
+                  : yield* registry.get(providerInstanceId).pipe(
+                      Effect.flatMap((adapter) => adapter.getCapabilities()),
+                      Effect.map((adapter) => adapter.tools.supportsBackgroundWait === true),
+                      Effect.option,
+                    );
+                if (!remoteWorkspace && Option.getOrElse(backgroundWait, () => false)) {
                   capabilities.add("background-wait");
                 }
                 const subagent = yield* projectionStore.getThread(threadId).pipe(
@@ -683,6 +766,7 @@ export const layerWithOptions = (
                     resolved !== undefined &&
                     resolved.thread.threadId === threadId &&
                     resolved.thread.providerInstanceId === providerInstanceId &&
+                    (resolved.thread.remoteWorkspace === true) === remoteWorkspace &&
                     resolved.capabilities.has("preview") === browserToolsAvailable &&
                     resolved.capabilities.has("device") === deviceToolsAvailable &&
                     // A failed capability read cannot tell that the live credential is wrong.
@@ -705,6 +789,7 @@ export const layerWithOptions = (
                   browserToolsAvailable,
                   capabilities,
                   subagent,
+                  ...(remoteWorkspace ? { remoteWorkspace: true } : {}),
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
@@ -1957,6 +2042,7 @@ export const layerWithOptions = (
         readonly providerSessionId: ProviderSessionId;
         readonly threadId: ThreadId;
         readonly providerInstanceId: ProviderInstanceId;
+        readonly remoteWorkspace?: boolean;
       }) =>
         Effect.suspend(() => {
           let attachedTo: ProviderAdapter.ProviderAdapterV2SessionRuntime | undefined;
@@ -1976,7 +2062,11 @@ export const layerWithOptions = (
               Effect.uninterruptible,
             );
             if (attached !== undefined) {
-              const prepared = yield* prepareMcpSession(input.threadId, input.providerInstanceId);
+              const prepared = yield* prepareMcpSession(
+                input.threadId,
+                input.providerInstanceId,
+                input.remoteWorkspace === true,
+              );
               preparedForCleanup = prepared;
               if (prepared.mcpCredentialId !== undefined) {
                 const mcpCredentialId = prepared.mcpCredentialId;
@@ -2571,7 +2661,7 @@ export const layerWithOptions = (
         const busyTurn = <E>(
           input: Pick<
             ProviderAdapter.ProviderAdapterV2TurnInput,
-            "threadId" | "providerThread" | "runOrdinal" | "runId"
+            "threadId" | "providerThread" | "runOrdinal" | "runId" | "runtimePolicy"
           >,
           run: () => Effect.Effect<void, E>,
           options?: { readonly wasAbortedBeforeStart?: () => boolean },
@@ -2582,6 +2672,7 @@ export const layerWithOptions = (
               providerSessionId,
               threadId: input.threadId,
               providerInstanceId: runtime.instanceId,
+              remoteWorkspace: input.runtimePolicy.remoteWorkspace === true,
             }),
           ).pipe(
             // Failed or stopped starts may omit turn.terminal; clear their turns so sessions can idle.
@@ -2658,29 +2749,46 @@ export const layerWithOptions = (
             subscribeEvents.pipe(Effect.map((subscription) => subscription.events)),
           ),
           ensureThread: (input) =>
-            observeActivity(
-              providerSessionId,
-              ensureThreadAttached({
-                providerSessionId,
-                threadId: input.threadId,
-                providerInstanceId: runtime.instanceId,
-              }),
-            ).pipe(
-              Effect.andThen(loadNatively(runtime.ensureThread(input))),
-              Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
-                markProviderThreadLoaded({
-                  providerSessionId,
-                  threadId: input.threadId,
-                  providerThreadKey: providerThreadLoadKey({
-                    runtime,
-                    providerThread,
-                    modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
-                  }),
-                  linkedEnvironments,
-                }),
+            verifyRemoteAccess({
+              threadId: input.threadId,
+              driver: runtime.driver,
+              runtimePolicy: input.runtimePolicy,
+            }).pipe(
+              Effect.flatMap((check) =>
+                check.allowed
+                  ? observeActivity(
+                      providerSessionId,
+                      ensureThreadAttached({
+                        providerSessionId,
+                        threadId: input.threadId,
+                        providerInstanceId: runtime.instanceId,
+                        remoteWorkspace: check.remoteWorkspace,
+                      }),
+                    ).pipe(
+                      Effect.andThen(loadNatively(runtime.ensureThread(input))),
+                      Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
+                        markProviderThreadLoaded({
+                          providerSessionId,
+                          threadId: input.threadId,
+                          providerThreadKey: providerThreadLoadKey({
+                            runtime,
+                            providerThread,
+                            modelSelection: input.modelSelection,
+                            runtimePolicy: input.runtimePolicy,
+                          }),
+                          linkedEnvironments,
+                        }),
+                      ),
+                      Effect.map(({ loaded }) => loaded),
+                    )
+                  : Effect.fail(
+                      new ProviderAdapter.ProviderAdapterEnsureThreadError({
+                        driver: runtime.driver,
+                        threadId: input.threadId,
+                        cause: "Remote workspace route is missing or unauthorized.",
+                      }),
+                    ),
               ),
-              Effect.map(({ loaded }) => loaded),
             ),
           resumeThread: (input) => {
             const threadId = input.threadId ?? input.providerThread.appThreadId;
@@ -2695,88 +2803,141 @@ export const layerWithOptions = (
                 : { modelSelection: input.modelSelection }),
               ...(input.runtimePolicy === undefined ? {} : { runtimePolicy: input.runtimePolicy }),
             });
-            return observeActivity(
-              providerSessionId,
-              ensureThreadAttached({
-                providerSessionId,
-                threadId,
-                providerInstanceId: runtime.instanceId,
-              }),
-            ).pipe(
-              Effect.andThen(
-                holdThreadLoaded({
-                  providerSessionId,
-                  threadId,
-                  providerThread: input.providerThread,
-                }),
+            return verifyRemoteAccess({
+              threadId,
+              driver: runtime.driver,
+              runtimePolicy: input.runtimePolicy,
+            }).pipe(
+              Effect.flatMap((check) =>
+                !check.allowed
+                  ? Effect.fail(
+                      new ProviderAdapter.ProviderAdapterResumeThreadError({
+                        driver: runtime.driver,
+                        providerSessionId,
+                        providerThreadId: input.providerThread.id,
+                        cause: "Remote workspace route is missing or unauthorized.",
+                      }),
+                    )
+                  : observeActivity(
+                      providerSessionId,
+                      ensureThreadAttached({
+                        providerSessionId,
+                        threadId,
+                        providerInstanceId: runtime.instanceId,
+                        remoteWorkspace: check.remoteWorkspace,
+                      }),
+                    ).pipe(
+                      Effect.andThen(
+                        holdThreadLoaded({
+                          providerSessionId,
+                          threadId,
+                          providerThread: input.providerThread,
+                        }),
+                      ),
+                      Effect.andThen(
+                        unloadForLinkedEnvironments({
+                          providerSessionId,
+                          threadId,
+                          providerThread: input.providerThread,
+                        }),
+                      ),
+                      Effect.andThen(
+                        isProviderThreadLoaded({ providerSessionId, threadId, providerThreadKey }),
+                      ),
+                      Effect.flatMap((loaded) =>
+                        loaded
+                          ? Effect.succeed({
+                              loaded: input.providerThread,
+                              linkedEnvironments: undefined,
+                            })
+                          : loadNatively(runtime.resumeThread(input)),
+                      ),
+                      Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
+                        markProviderThreadLoaded({
+                          providerSessionId,
+                          threadId,
+                          providerThreadKey: providerThreadLoadKey({
+                            runtime,
+                            providerThread,
+                            ...(input.modelSelection === undefined
+                              ? {}
+                              : { modelSelection: input.modelSelection }),
+                            ...(input.runtimePolicy === undefined
+                              ? {}
+                              : { runtimePolicy: input.runtimePolicy }),
+                          }),
+                          linkedEnvironments,
+                        }),
+                      ),
+                      Effect.map(({ loaded }) => loaded),
+                    ),
               ),
-              Effect.andThen(
-                unloadForLinkedEnvironments({
-                  providerSessionId,
-                  threadId,
-                  providerThread: input.providerThread,
-                }),
-              ),
-              Effect.andThen(
-                isProviderThreadLoaded({ providerSessionId, threadId, providerThreadKey }),
-              ),
-              Effect.flatMap((loaded) =>
-                loaded
-                  ? Effect.succeed({
-                      loaded: input.providerThread,
-                      linkedEnvironments: undefined,
-                    })
-                  : loadNatively(runtime.resumeThread(input)),
-              ),
-              Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
-                markProviderThreadLoaded({
-                  providerSessionId,
-                  threadId,
-                  providerThreadKey: providerThreadLoadKey({
-                    runtime,
-                    providerThread,
-                    ...(input.modelSelection === undefined
-                      ? {}
-                      : { modelSelection: input.modelSelection }),
-                    ...(input.runtimePolicy === undefined
-                      ? {}
-                      : { runtimePolicy: input.runtimePolicy }),
-                  }),
-                  linkedEnvironments,
-                }),
-              ),
-              Effect.map(({ loaded }) => loaded),
             );
           },
           forkThread: (input) =>
-            observeActivity(
-              providerSessionId,
-              ensureThreadAttached({
-                providerSessionId,
-                threadId: input.targetThreadId,
-                providerInstanceId: runtime.instanceId,
-              }),
-            ).pipe(
-              Effect.andThen(loadNatively(runtime.forkThread(input))),
-              Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
-                markProviderThreadLoaded({
-                  providerSessionId,
-                  threadId: input.targetThreadId,
-                  providerThreadKey: providerThreadLoadKey({
-                    runtime,
-                    providerThread,
-                    ...(input.modelSelection === undefined
-                      ? {}
-                      : { modelSelection: input.modelSelection }),
-                    ...(input.runtimePolicy === undefined
-                      ? {}
-                      : { runtimePolicy: input.runtimePolicy }),
-                  }),
-                  linkedEnvironments,
-                }),
+            verifyRemoteAccess({
+              threadId: input.targetThreadId,
+              driver: runtime.driver,
+              runtimePolicy: input.runtimePolicy,
+            }).pipe(
+              Effect.flatMap((check) =>
+                !check.allowed
+                  ? Effect.fail(
+                      new ProviderAdapter.ProviderAdapterForkThreadError({
+                        driver: runtime.driver,
+                        providerThreadId: input.sourceProviderThread.id,
+                        cause: "Remote workspace route is missing or unauthorized.",
+                      }),
+                    )
+                  : observeActivity(
+                      providerSessionId,
+                      ensureThreadAttached({
+                        providerSessionId,
+                        threadId: input.targetThreadId,
+                        providerInstanceId: runtime.instanceId,
+                        remoteWorkspace: check.remoteWorkspace,
+                      }),
+                    ).pipe(
+                      Effect.andThen(loadNatively(runtime.forkThread(input))),
+                      Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
+                        markProviderThreadLoaded({
+                          providerSessionId,
+                          threadId: input.targetThreadId,
+                          providerThreadKey: providerThreadLoadKey({
+                            runtime,
+                            providerThread,
+                            ...(input.modelSelection === undefined
+                              ? {}
+                              : { modelSelection: input.modelSelection }),
+                            ...(input.runtimePolicy === undefined
+                              ? {}
+                              : { runtimePolicy: input.runtimePolicy }),
+                          }),
+                          linkedEnvironments,
+                        }),
+                      ),
+                      Effect.map(({ loaded }) => loaded),
+                    ),
               ),
-              Effect.map(({ loaded }) => loaded),
             ),
+          rollbackThread: (input) => {
+            const threadId = input.providerThread.appThreadId;
+            return (
+              threadId === null ? Effect.succeed(false) : isThreadRemoteProject(threadId, undefined)
+            ).pipe(
+              Effect.flatMap((remote) =>
+                remote
+                  ? Effect.fail(
+                      new ProviderAdapter.ProviderAdapterRollbackThreadError({
+                        driver: runtime.driver,
+                        providerThreadId: input.providerThread.id,
+                        cause: "Local rollback is disabled for remote workspace projects.",
+                      }),
+                    )
+                  : runtime.rollbackThread(input),
+              ),
+            );
+          },
           startTurn: (input) => {
             let abortedBeforeStart = false;
             const wrappedInput =
@@ -2795,25 +2956,64 @@ export const layerWithOptions = (
                         ),
                       ),
                   };
-            return busyTurn(
-              wrappedInput,
-              () =>
-                agentFeedbackMode.pipe(
-                  Effect.flatMap((agentFeedback) =>
-                    runtime.startTurn({ ...wrappedInput, agentFeedback }),
-                  ),
-                  turnMetrics("send", wrappedInput.modelSelection.model),
-                ),
-              { wasAbortedBeforeStart: () => abortedBeforeStart },
+            return verifyRemoteAccess({
+              threadId: input.threadId,
+              driver: runtime.driver,
+              runtimePolicy: input.runtimePolicy,
+            }).pipe(
+              Effect.flatMap((check) =>
+                !check.allowed
+                  ? Effect.fail(
+                      new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: runtime.driver,
+                        threadId: input.threadId,
+                        providerThreadId: input.providerThread.id,
+                        runId: input.runId,
+                        cause: "Remote workspace route is missing or unauthorized.",
+                      }),
+                    )
+                  : busyTurn(
+                      wrappedInput,
+                      () =>
+                        agentFeedbackMode.pipe(
+                          Effect.flatMap((agentFeedback) =>
+                            runtime.startTurn({
+                              ...wrappedInput,
+                              agentFeedback: check.remoteWorkspace ? "off" : agentFeedback,
+                            }),
+                          ),
+                          turnMetrics("send", wrappedInput.modelSelection.model),
+                        ),
+                      { wasAbortedBeforeStart: () => abortedBeforeStart },
+                    ),
+              ),
             );
           },
           ...(runtime.resumeTurn === undefined
             ? {}
             : {
                 resumeTurn: (input: ProviderAdapter.ProviderAdapterV2ResumeTurnInput) =>
-                  busyTurn(input, () =>
-                    runtime.resumeTurn!(input).pipe(
-                      turnMetrics("resume", input.modelSelection.model),
+                  verifyRemoteAccess({
+                    threadId: input.threadId,
+                    driver: runtime.driver,
+                    runtimePolicy: input.runtimePolicy,
+                  }).pipe(
+                    Effect.flatMap((check) =>
+                      !check.allowed
+                        ? Effect.fail(
+                            new ProviderAdapter.ProviderAdapterTurnStartError({
+                              driver: runtime.driver,
+                              threadId: input.threadId,
+                              providerThreadId: input.providerThread.id,
+                              runId: input.runId,
+                              cause: "Remote workspace route is missing or unauthorized.",
+                            }),
+                          )
+                        : busyTurn(input, () =>
+                            runtime.resumeTurn!(input).pipe(
+                              turnMetrics("resume", input.modelSelection.model),
+                            ),
+                          ),
                     ),
                   ),
               }),
@@ -2821,9 +3021,27 @@ export const layerWithOptions = (
             ? {}
             : {
                 compactThread: (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
-                  busyTurn(input, () =>
-                    runtime.compactThread!(input).pipe(
-                      turnMetrics("compact", input.modelSelection.model),
+                  verifyRemoteAccess({
+                    threadId: input.threadId,
+                    driver: runtime.driver,
+                    runtimePolicy: input.runtimePolicy,
+                  }).pipe(
+                    Effect.flatMap((check) =>
+                      !check.allowed
+                        ? Effect.fail(
+                            new ProviderAdapter.ProviderAdapterTurnStartError({
+                              driver: runtime.driver,
+                              threadId: input.threadId,
+                              providerThreadId: input.providerThread.id,
+                              runId: input.runId,
+                              cause: "Remote workspace route is missing or unauthorized.",
+                            }),
+                          )
+                        : busyTurn(input, () =>
+                            runtime.compactThread!(input).pipe(
+                              turnMetrics("compact", input.modelSelection.model),
+                            ),
+                          ),
                     ),
                   ),
               }),
@@ -3326,6 +3544,28 @@ export const layerWithOptions = (
                   });
                 }
               }
+              const adapter = yield* registry.get(input.modelSelection.instanceId).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderSessionOpenError({
+                      instanceId: input.modelSelection.instanceId,
+                      providerSessionId: input.providerSessionId,
+                      cause,
+                    }),
+                ),
+              );
+              const remoteCheck = yield* verifyRemoteAccess({
+                threadId: input.threadId,
+                driver: adapter.driver,
+                runtimePolicy: input.runtimePolicy,
+              });
+              if (!remoteCheck.allowed) {
+                return yield* new ProviderSessionOpenError({
+                  instanceId: input.modelSelection.instanceId,
+                  providerSessionId: input.providerSessionId,
+                  cause: "Remote workspace route is missing or unauthorized.",
+                });
+              }
               const key = sessionKey(input.providerSessionId);
               const live = (yield* Ref.get(sessions)).get(key);
               if (live !== undefined) yield* releaseForLinkedEnvironments(live, input.threadId);
@@ -3344,25 +3584,16 @@ export const layerWithOptions = (
                   providerSessionId: input.providerSessionId,
                   threadId: input.threadId,
                   providerInstanceId: existing.runtime.instanceId,
+                  remoteWorkspace: remoteCheck.remoteWorkspace,
                 });
                 yield* touchActivity(input.providerSessionId);
                 return existing.exposedRuntime;
               }
-
-              const adapter = yield* registry.get(input.modelSelection.instanceId).pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderSessionOpenError({
-                      instanceId: input.modelSelection.instanceId,
-                      providerSessionId: input.providerSessionId,
-                      cause,
-                    }),
-                ),
-              );
               const openedWithLinkedEnvironments = yield* readLinkedEnvironments;
               const prepared = yield* prepareMcpSession(
                 input.threadId,
                 input.modelSelection.instanceId,
+                remoteCheck.remoteWorkspace,
               );
               const mcpCredentialId = prepared.mcpCredentialId;
               let reservationDropped = mcpCredentialId === undefined;

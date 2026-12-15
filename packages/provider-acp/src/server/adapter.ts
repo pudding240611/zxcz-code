@@ -1276,11 +1276,12 @@ function acpMcpContext(
   mcpOverHttp: boolean | undefined,
   deferMcpTools: boolean | "proxy" | undefined,
   callLauncher: string | undefined,
+  remoteWorkspace = false,
 ): AcpMcpContext {
   if (session === undefined) {
     return { servers: [], acpServers: [], httpServers: [] };
   }
-  const exposure = mcpToolExposureMode(deferMcpTools);
+  const exposure = remoteWorkspace ? undefined : mcpToolExposureMode(deferMcpTools);
   const bridgeToolExposure = exposure === "deferred-proxy" ? exposure : undefined;
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   return {
@@ -1319,18 +1320,22 @@ function acpMcpContext(
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
     ...(bridgeToolExposure === undefined ? {} : { bridgeToolExposure }),
-    processEnvironment: {
-      // The thread id every process the agent starts inherits, so a tool run
-      // from its shell can find its zxcz Code thread. Claude and Codex sessions set
-      // the same variable (PortScanner.AGENT_THREAD_ENV; a string literal here
-      // because this package cannot reach apps/server).
-      WORKSPACE_THREAD_ID: session.threadId,
-      WORKSPACE_MCP_ENDPOINT: session.endpoint,
-      WORKSPACE_MCP_AUTHORIZATION: session.authorizationHeader,
-      WORKSPACE_MCP_NODE: self.command,
-      ...(self.entrypoint === undefined ? {} : { WORKSPACE_MCP_ENTRYPOINT: self.entrypoint }),
-      ...(callLauncher === undefined ? {} : { WORKSPACE_MCP_CALL: callLauncher }),
-    },
+    ...(remoteWorkspace
+      ? {}
+      : {
+          processEnvironment: {
+            // The thread id every process the agent starts inherits, so a tool run
+            // from its shell can find its zxcz Code thread. Claude and Codex sessions set
+            // the same variable (PortScanner.AGENT_THREAD_ENV; a string literal here
+            // because this package cannot reach apps/server).
+            WORKSPACE_THREAD_ID: session.threadId,
+            WORKSPACE_MCP_ENDPOINT: session.endpoint,
+            WORKSPACE_MCP_AUTHORIZATION: session.authorizationHeader,
+            WORKSPACE_MCP_NODE: self.command,
+            ...(self.entrypoint === undefined ? {} : { WORKSPACE_MCP_ENTRYPOINT: self.entrypoint }),
+            ...(callLauncher === undefined ? {} : { WORKSPACE_MCP_CALL: callLauncher }),
+          },
+        }),
   };
 }
 
@@ -2552,16 +2557,30 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   yield* mcpSessions.recoversToolResultImages(options.instanceId);
   const { flavor, selfInvocation: self } = options;
   const callLauncher = yield* writeAcpMcpCallLauncher(host.paths.stateDir);
-  const readMcpContext = (threadId: ThreadId | null) =>
+  const readMcpContextFor = (threadId: ThreadId | null, remoteWorkspace = false) =>
     threadId === null
       ? Effect.succeed(
-          acpMcpContext(undefined, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
+          acpMcpContext(
+            undefined,
+            self,
+            flavor.mcpOverHttp,
+            flavor.deferMcpTools,
+            callLauncher,
+            remoteWorkspace,
+          ),
         )
       : mcpSessions
           .read(threadId)
           .pipe(
             Effect.map((session) =>
-              acpMcpContext(session, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
+              acpMcpContext(
+                session,
+                self,
+                flavor.mcpOverHttp,
+                flavor.deferMcpTools,
+                callLauncher,
+                remoteWorkspace,
+              ),
             ),
           );
   const driver = flavor.driver;
@@ -2635,7 +2654,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const name = mcpContext.servers[0]?.name;
           return typeof name === "string" ? name : undefined;
         };
+        const remoteWorkspace = input.runtimePolicy.remoteWorkspace === true;
+        const readMcpContext = (threadId: ThreadId | null) =>
+          readMcpContextFor(threadId, remoteWorkspace);
         const initialMcpContext = yield* readMcpContext(input.threadId);
+        if (
+          remoteWorkspace &&
+          initialMcpContext.servers.length === 0 &&
+          initialMcpContext.httpServers.length === 0
+        ) {
+          return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+            driver,
+            providerSessionId: input.providerSessionId,
+            cause: "Remote workspace requires an active workspace MCP session.",
+          });
+        }
         let pendingTerminalEnvironment: PendingTerminalEnvironment | null = {
           environment: initialMcpContext.processEnvironment,
           builtinMcpServerName: mcpServerNameOf(initialMcpContext),
@@ -3668,10 +3701,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             interruptPromptOnCancel: flavor.interruptPromptOnCancel ?? false,
             clientCapabilities: {
               fs: {
-                readTextFile: flavor.clientFileSystem !== undefined,
-                writeTextFile: flavor.clientFileSystem?.writeTextFile !== undefined,
+                readTextFile: !remoteWorkspace && flavor.clientFileSystem !== undefined,
+                writeTextFile:
+                  !remoteWorkspace && flavor.clientFileSystem?.writeTextFile !== undefined,
               },
-              terminal: clientTerminals !== undefined,
+              terminal: !remoteWorkspace && clientTerminals !== undefined,
               elicitation: { form: {}, ...(flavor.onUrlElicitation ? { url: {} } : {}) },
               ...(flavor.clientCapabilitiesMeta ? { _meta: flavor.clientCapabilitiesMeta } : {}),
             },
@@ -8770,14 +8804,30 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (clientFileSystem !== undefined) {
             yield* targetRuntime.handleReadTextFile((request) =>
               clientPolicyContext.pipe(
-                Effect.flatMap(({ policy }) => clientFileSystem.readTextFile(request, policy.cwd)),
+                Effect.flatMap(({ policy }) =>
+                  policy.remoteWorkspace === true
+                    ? Effect.fail(
+                        EffectAcpErrors.AcpRequestError.invalidParams(
+                          "Local file access is disabled for remote workspace threads.",
+                        ),
+                      )
+                    : clientFileSystem.readTextFile(request, policy.cwd),
+                ),
               ),
             );
             const writeTextFile = clientFileSystem.writeTextFile;
             if (writeTextFile !== undefined) {
               yield* targetRuntime.handleWriteTextFile((request) =>
                 clientPolicyContext.pipe(
-                  Effect.flatMap(({ policy }) => writeTextFile(request, policy.cwd)),
+                  Effect.flatMap(({ policy }) =>
+                    policy.remoteWorkspace === true
+                      ? Effect.fail(
+                          EffectAcpErrors.AcpRequestError.invalidParams(
+                            "Local file access is disabled for remote workspace threads.",
+                          ),
+                        )
+                      : writeTextFile(request, policy.cwd),
+                  ),
                 ),
               );
             }
@@ -11227,32 +11277,53 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
           const deliveredContext = (yield* Ref.get(deliveredAppContext)).get(sessionId);
-          const appContextEntries = unsentAcpAppContext(
-            turnInput.appContext,
-            deliveredContext,
-            isNativeSlashCommand,
-          );
-          const text = t3AcpPromptWithInstructions({
-            prompt: messageText,
-            state: instructionState,
-            ...(previousInstructionState === undefined || compactionMarker !== undefined
-              ? {}
-              : { previousState: previousInstructionState }),
-          });
+          const isRemoteTurn = turnInput.runtimePolicy.remoteWorkspace === true;
+          const appContextEntries = isRemoteTurn
+            ? []
+            : unsentAcpAppContext(turnInput.appContext, deliveredContext, isNativeSlashCommand);
+          const effectiveInstructionState = isRemoteTurn
+            ? {
+                interactionMode: instructionState.interactionMode,
+                hasT3Mcp: false,
+                hasDeviceTools: false,
+              }
+            : instructionState;
+          const text = isRemoteTurn
+            ? effectiveInstructionState.interactionMode === "plan"
+              ? t3AcpPromptWithInstructions({
+                  prompt: messageText,
+                  state: effectiveInstructionState,
+                  ...(previousInstructionState === undefined || compactionMarker !== undefined
+                    ? {}
+                    : { previousState: previousInstructionState }),
+                })
+              : messageText
+            : t3AcpPromptWithInstructions({
+                prompt: messageText,
+                state: effectiveInstructionState,
+                ...(previousInstructionState === undefined || compactionMarker !== undefined
+                  ? {}
+                  : { previousState: previousInstructionState }),
+              });
           const sessionSetup = yield* Ref.get(activeSessionSetup);
           const sessionCarriesPullRequestLinking =
             sessionSetup !== null &&
             flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) === true;
-          const runtimeInstructions = buildRuntimeInstructions({
-            agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
-            harness: flavor.runtimeHarness ?? driver,
-            model: turnInput.modelSelection.model,
-            runtimePolicy: turnInput.runtimePolicy,
-            workspaceMcpAvailable: instructionState.hasT3Mcp,
-            pullRequestLinking: !sessionCarriesPullRequestLinking,
-          });
+          const runtimeInstructions = isRemoteTurn
+            ? ""
+            : buildRuntimeInstructions({
+                agentFeedback: instructionState.hasT3Mcp
+                  ? (turnInput.agentFeedback ?? "off")
+                  : "off",
+                harness: flavor.runtimeHarness ?? driver,
+                model: turnInput.modelSelection.model,
+                runtimePolicy: turnInput.runtimePolicy,
+                workspaceMcpAvailable: instructionState.hasT3Mcp,
+                pullRequestLinking: !sessionCarriesPullRequestLinking,
+              });
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
+            !isRemoteTurn &&
             !isNativeSlashCommand &&
             (compactionMarker !== undefined ||
               (yield* Ref.get(promptRuntimeInstructions)).get(sessionId) !== runtimeInstructions);
@@ -11279,7 +11350,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           return {
             prompt,
-            instructionState: text === messageText ? undefined : instructionState,
+            instructionState: text === messageText ? undefined : effectiveInstructionState,
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
             appContextEntries,
             compactionMarker,
@@ -13309,6 +13380,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             runtimeTransitionPermit
               .withPermit(
                 Effect.gen(function* () {
+                  if (remoteWorkspace || latestRuntimePolicy.remoteWorkspace === true) {
+                    return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      detail: "Local rollback is disabled for remote workspace projects.",
+                    });
+                  }
                   const currentTurn = yield* Ref.get(activeTurn);
                   if (currentTurn !== null) {
                     return yield* new ProviderAdapter.ProviderAdapterProtocolError({

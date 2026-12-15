@@ -876,7 +876,7 @@ export const layer: Layer.Layer<
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
       onAbortWriteFailed: () => void,
-      lease: { release?: () => void },
+      lease: { release?: () => void; transferred?: boolean },
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
@@ -1088,9 +1088,18 @@ export const layer: Layer.Layer<
           ),
         });
       const bindings = yield* inWorkspace(RemoteBinding.loadBindings()).pipe(Effect.option);
-      if (Option.isNone(bindings)) return yield* remoteFailure();
+      const routes =
+        providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+          ? providerSessions.remoteRoutes
+          : undefined;
+      const failRemote = () => {
+        routes?.markRemote(threadId);
+        return remoteFailure();
+      };
+      if (Option.isNone(bindings)) return yield* failRemote();
       const { projectId, lineage, worktreePath } = projection.thread;
       if (RetiredWebCodexGuard.isRetiredWebCodexProject(bindings.value, projectId)) {
+        routes?.markRemote(threadId);
         yield* settleStartFailure({
           signal: "retired-webcodex-project",
           title: "WebCodex remote workspace was removed",
@@ -1102,37 +1111,42 @@ export const layer: Layer.Layer<
       const cwd = yield* projects
         .getById(projectId, { includeDeleted: true })
         .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot));
-      const parentId =
-        lineage.parentThreadId === null || !Object.keys(bindings.value).length
-          ? null
-          : (yield* projectionStore.getThread(lineage.parentThreadId)).projectId;
+      const hasParent = lineage.parentThreadId !== null;
+      const parentThread =
+        hasParent &&
+        (Object.keys(bindings.value).length > 0 || RemoteBinding.isRemotePlaceholderPath(cwd))
+          ? yield* projectionStore
+              .findThread(lineage.parentThreadId!)
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
       const selected = yield* Effect.try({
         try: () =>
           RemoteBinding.selectBinding(
             bindings.value,
             projectId,
-            parentId,
+            parentThread?.projectId ?? null,
             cwd,
             worktreePath !== null,
+            {
+              delegated: projection.thread.delegatedFrom != null,
+              parentMissing: hasParent && parentThread === null,
+            },
           ),
         catch: RemoteBinding.unavailable,
       }).pipe(Effect.option);
-      if (Option.isNone(selected)) return yield* remoteFailure();
+      if (Option.isNone(selected)) return yield* failRemote();
       const remote = selected.value;
-      const routes =
-        providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
-          ? providerSessions.remoteRoutes
-          : undefined;
-      if (!remote && routes?.get(threadId) !== undefined) return yield* remoteFailure();
+      if (!remote && routes?.isKnownRemote(threadId)) return yield* failRemote();
       if (
         remote &&
         (!routes ||
           !cwd ||
           isBuiltinMcpDisabledByEnv() ||
+          run.outputSchema !== undefined ||
           !providerSessions.remoteSupported ||
           !(yield* providerSessions.remoteSupported(run.providerInstanceId)))
       )
-        return yield* remoteFailure();
+        return yield* failRemote();
       if (
         providerMessage.attachments.length === 0 &&
         providerMessage.text.trimStart().startsWith("/")
@@ -1403,16 +1417,15 @@ export const layer: Layer.Layer<
       const privateThread = continuation.success;
       if (remote && routes && cwd && !lease.release) {
         const policy = resolvedPolicy.success;
-        if (policy.cwd !== cwd || policy.workspace?.extraRoots.length)
-          return yield* remoteFailure();
+        if (policy.cwd !== cwd || policy.workspace?.extraRoots.length) return yield* failRemote();
         const effective =
           policy.runtimeMode === "full-access" && policy.interactionMode !== "plan"
             ? remote
             : { ...remote, access: "read-only" as const };
-        const prepared = yield* inWorkspace(RemoteBinding.prepareRemote(effective, cwd)).pipe(
-          Effect.option,
-        );
-        if (Option.isNone(prepared)) return yield* remoteFailure();
+        const prepared = yield* inWorkspace(
+          RemoteBinding.prepareRemote(effective, cwd, projectId),
+        ).pipe(Effect.option);
+        if (Option.isNone(prepared)) return yield* failRemote();
         const acquired = yield* Effect.try({
           try: () => {
             lease.release = routes.bind(threadId, effective, prepared.value);
@@ -1421,7 +1434,7 @@ export const layer: Layer.Layer<
         }).pipe(Effect.result);
         if (acquired._tag === "Failure") {
           prepared.value.close();
-          return yield* remoteFailure();
+          return yield* failRemote();
         }
       }
       const resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = remote
@@ -1509,12 +1522,14 @@ export const layer: Layer.Layer<
             .pipe(Effect.orElseSucceed(() => ({ checkpoints: [] }))),
       );
       // Opening a session does not prompt the provider, so the workspace is still unchanged.
-      const baseline = yield* runExecution.forkBaseline({
-        appThread: projection.thread,
-        run,
-        checkpointScope,
-        sourceOrdinalWithinScope,
-      });
+      const baseline = remote
+        ? Effect.void
+        : yield* runExecution.forkBaseline({
+            appThread: projection.thread,
+            run,
+            checkpointScope,
+            sourceOrdinalWithinScope,
+          });
       const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
@@ -2909,6 +2924,7 @@ export const layer: Layer.Layer<
         projectId: projection.thread.projectId,
       };
       const recallEligible =
+        !remote &&
         privateThread &&
         privateMemory !== undefined &&
         memoryBank !== undefined &&
@@ -3324,6 +3340,16 @@ export const layer: Layer.Layer<
         },
         modelSelection: run.modelSelection,
         runtimePolicy: turnRuntimePolicy,
+        ...(lease.release === undefined
+          ? {}
+          : {
+              remoteLease: {
+                release: lease.release,
+                accept: () => {
+                  lease.transferred = true;
+                },
+              },
+            }),
       });
     });
 
@@ -3331,7 +3357,7 @@ export const layer: Layer.Layer<
       "ProviderTurnStartService.start",
     )(
       function* (input) {
-        const lease: { release?: () => void } = {};
+        const lease: { release?: () => void; transferred?: boolean } = {};
         let startingRun: OrchestrationV2Run | undefined;
         const captureStartingRun = (run: OrchestrationV2Run) => {
           startingRun = run;
@@ -3386,7 +3412,11 @@ export const layer: Layer.Layer<
             );
           }
         }).pipe(
-          Effect.ensuring(Effect.sync(() => lease.release?.())),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (!lease.transferred) lease.release?.();
+            }),
+          ),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>

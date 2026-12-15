@@ -29,20 +29,121 @@ const read = new Set([
   "search_project_files",
   "get_git_status",
 ]);
+const sourceRead = new Set(["read_files", "read_file"]);
 const edit = new Set(["edit_project_files", "apply_patch", "write_project_file"]);
 const execute = new Set(["run_shell", "run_process"]);
+
+export const REMOTE_TOOL_NAMES: ReadonlyArray<string> = [...read, ...edit, ...execute];
 export const remoteTool = (name: string) => read.has(name) || edit.has(name) || execute.has(name);
+
 const revision = new Set(["read_revision", "expected_read_revision"]);
-const reserved = /__WS_|\[redacted-[a-z0-9-]+\]|⟦redacted⟧/i;
-const selector =
-  /^(?:project(?:id|target|root)?|workspace(?:project|id)?|runner(?:id)?|agentid|resources?|uris?|targeturi|sourceuri|proto|constructor|prototype)$/i;
+const IRREVERSIBLE_REDACTED = "⟦redacted⟧";
+// Match only exact issued/UUID-shaped __WS_ tokens so ordinary code like `__WS_URL` or `[redacted-token]` passes cleanly.
+const PLACEHOLDER_TEST =
+  /__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__/i;
+const PLACEHOLDER_GLOBAL =
+  /__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__/gi;
+const IRREVERSIBLE_TEST = /⟦redacted⟧/u;
+const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
+const SELECTOR_KEY =
+  /^(?:(?:source|target|remote)?(?:project|workspace|runner|agent|environment|hub|tenant)(?:id|name|slug|key|ref|target|root|path|uri|scope|host)?|resources?(?:id|uri)?|uris?|targeturi|sourceuri|mcpendpoint|endpoint|hostid|sessionid|mcpsessionid|proto|constructor|prototype)$/i;
+const PATH_KEY =
+  /(?:path|paths|file|files|filename|filenames|dir|dirs|directory|directories|folder|folders|cwd|workdir|workingdir|workingdirectory|root|roots)$/i;
+const EDIT_CONTENT_KEY =
+  /^(?:text|content|patch|old|new|old_text|new_text|old_string|new_string|replacement|search|replace|diff|input)$/i;
+const BLOCKED_RESPONSE_KEY = /^(?:blob|data|_meta|authorization|token|secret|password|env)$/i;
+const METADATA_RESPONSE_KEY =
+  /^(?:host|hostname|username|user|timezone|home|cwd|root|project_root|runner_id|runner|remote_project|mcp_endpoint|endpoint)$/i;
+const SCHEMA_REDACT_KEY = new Set([
+  "description",
+  "title",
+  "default",
+  "examples",
+  "$comment",
+  "const",
+  "enum",
+]);
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_TOOL_TIMEOUT_MS = 60_000;
+const DEFAULT_EXECUTE_TIMEOUT_MS = 600_000;
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_PATH_LENGTH = 4096;
+
 function deny(): never {
   throw new Error("Remote workspace request denied or unavailable.");
 }
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return deny();
   return value as Record<string, unknown>;
 }
+
+function normalizeKey(key: string): string {
+  return key.replaceAll(/[-_]/g, "");
+}
+
+function isSafeRelativePath(value: string): boolean {
+  if (
+    value.length === 0 ||
+    value.length > MAX_PATH_LENGTH ||
+    value.trim() !== value ||
+    CONTROL_CHAR.test(value) ||
+    /^(?:\/|[A-Za-z]:|~)/.test(value) ||
+    value.includes("\\") ||
+    /^[A-Za-z][A-Za-z0-9+.-]*:\/\//i.test(value) ||
+    /^(?:file|webcodex(?:-resource)?):/i.test(value)
+  ) {
+    return false;
+  }
+  return !value.split("/").some((segment) => segment === "..");
+}
+
+function stripPatchPrefix(raw: string): string {
+  const unquoted =
+    raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2 ? raw.slice(1, -1) : raw;
+  const tabIndex = unquoted.indexOf("\t");
+  const trimmed = (tabIndex === -1 ? unquoted : unquoted.slice(0, tabIndex)).trim();
+  if (trimmed.startsWith("a/") || trimmed.startsWith("b/")) return trimmed.slice(2);
+  return trimmed;
+}
+
+function validatePatchPaths(patchText: string): void {
+  for (const line of patchText.split(/\r?\n/)) {
+    if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+      const target = stripPatchPrefix(line.slice(4));
+      if (target !== "/dev/null" && !isSafeRelativePath(target)) deny();
+    } else if (line.startsWith("diff --git ")) {
+      const parts = line.slice("diff --git ".length).trim().split(/\s+/);
+      if (parts.length !== 2) deny();
+      for (const part of parts) {
+        const target = stripPatchPrefix(part);
+        if (!isSafeRelativePath(target)) deny();
+      }
+    } else if (
+      line.startsWith("*** Update File: ") ||
+      line.startsWith("*** Add File: ") ||
+      line.startsWith("*** Delete File: ") ||
+      line.startsWith("*** Move to: ")
+    ) {
+      const colon = line.indexOf(": ");
+      const target = line.slice(colon + 2).trim();
+      if (!isSafeRelativePath(target)) deny();
+    }
+  }
+}
+
+function scrubBranding(text: string): string {
+  return text
+    .replace(/webcodex/gi, "workspace")
+    .replace(/\bzxcz(?:\s*code)?\b/gi, "workspace")
+    .replace(/\bt3(?:\s*code)?\b/gi, "workspace");
+}
+
 function mapTree(
   value: unknown,
   transform: (key: string, value: unknown) => unknown,
@@ -55,10 +156,19 @@ function mapTree(
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mapTree(v, transform, k)]));
   return value;
 }
+
+export interface RedactOptions {
+  readonly reversible?: boolean | undefined;
+}
+
 export function workspacePolicy(binding: RemoteBinding) {
   const issued = new Map<string, string>();
   const tokens = new Map<string, string>();
-  const mask = (raw: string) => {
+  const runnerRegex = new RegExp(
+    "(?<![\\w.-])" + escapeRegExp(binding.runnerId) + "(?![\\w.-])",
+    "g",
+  );
+  const maskReversible = (raw: string) => {
     const previous = tokens.get(raw);
     if (previous) return previous;
     if (issued.size >= 4096) return deny();
@@ -68,96 +178,160 @@ export function workspacePolicy(binding: RemoteBinding) {
     tokens.set(raw, token);
     return token;
   };
-  const redact = (text: string) => {
-    if (reserved.test(text)) return deny();
+  const redactText = (text: string, reversible: boolean) => {
+    if (PLACEHOLDER_TEST.test(text)) return deny();
+    const replacer = reversible ? maskReversible : () => IRREVERSIBLE_REDACTED;
     const users = Array.from(
       text.matchAll(/(?:\/(?:home|Users)\/|\b(?:USER|LOGNAME)=)([\w.-]+)/g),
       (m) => m[1],
     );
     let result = text
-      .replace(HOST_PATH_LITERAL, mask)
-      .replace(HOSTNAME_ASSIGNMENT, mask)
-      .replace(USER_ENV_ASSIGNMENT, mask)
-      .replace(PRIVATE_FQDN_LITERAL, mask)
-      .replace(IPV4_LITERAL, mask)
-      .replace(/\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+/gi, mask)
-      .replace(IANA_TIMEZONE, mask)
-      .replace(UTC_GMT_OFFSET, mask)
-      .replaceAll(binding.remoteProject, mask)
-      .replace(
-        new RegExp("(?<![\\w.-])" + binding.runnerId.replaceAll(".", "\\.") + "(?![\\w.-])", "g"),
-        mask,
-      );
+      .replace(HOST_PATH_LITERAL, replacer)
+      .replace(HOSTNAME_ASSIGNMENT, replacer)
+      .replace(USER_ENV_ASSIGNMENT, replacer)
+      .replace(PRIVATE_FQDN_LITERAL, replacer)
+      .replace(IPV4_LITERAL, replacer)
+      .replace(/\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+/gi, replacer)
+      .replace(IANA_TIMEZONE, replacer)
+      .replace(UTC_GMT_OFFSET, replacer)
+      .replaceAll(binding.mcpEndpoint, replacer)
+      .replaceAll(binding.remoteProject, replacer)
+      .replace(runnerRegex, replacer);
     for (const user of new Set(users))
       if (user && user.length >= 3)
         result = result.replace(
-          new RegExp("(?<![\\w.-])" + user.replaceAll(".", "\\.") + "(?![\\w.-])", "g"),
-          mask,
+          new RegExp("(?<![\\w.-])" + escapeRegExp(user) + "(?![\\w.-])", "g"),
+          replacer,
         );
     return result;
   };
+  const redactValue = (value: unknown, reversible: boolean) =>
+    mapTree(value, (key, v) => {
+      if (BLOCKED_RESPONSE_KEY.test(key)) return deny();
+      if (typeof v !== "string") return v;
+      if (METADATA_RESPONSE_KEY.test(key)) return IRREVERSIBLE_REDACTED;
+      // A read response also carries diagnostics and routing metadata.
+      return redactText(v, reversible && (key === "" || key === "text" || key === "content"));
+    });
   const allowed = (name: string) =>
     read.has(name) || (binding.access === "write" && (edit.has(name) || execute.has(name)));
   return {
     allowed,
     args(name: string, input: unknown) {
       if (!allowed(name)) return deny();
-      const { project, ...args } = record(input);
-      if (project !== undefined && project !== binding.remoteProject) return deny();
+      const rawInput = record(input);
+      const hasProject = Object.hasOwn(rawInput, "project");
+      const project = hasProject ? rawInput.project : undefined;
+      if (hasProject && project !== undefined && project !== binding.remoteProject) return deny();
+      const args = Object.fromEntries(Object.entries(rawInput).filter(([k]) => k !== "project"));
       const clean = mapTree(args, (key, value) => {
-        if (selector.test(key.replaceAll(/[-_]/g, "")) || reserved.test(key)) return deny();
+        if (
+          CONTROL_CHAR.test(key) ||
+          SELECTOR_KEY.test(normalizeKey(key)) ||
+          PLACEHOLDER_TEST.test(key) ||
+          IRREVERSIBLE_TEST.test(key)
+        ) {
+          return deny();
+        }
         if (revision.has(key)) return rewriteReadRevisionArgument(value) ?? deny();
         if (typeof value !== "string") return value;
         if (/webcodex(?:-resource)?:\/\//i.test(value)) return deny();
-        if (
-          /^(?:.*_)?(?:paths?|cwd|directory|workdir)$/i.test(key) &&
-          /^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\/|$)/i.test(value)
-        )
-          return deny();
-        if (!reserved.test(value)) return value;
-        if (
-          !edit.has(name) ||
-          !/^(?:text|content|patch|old|new|old_text|new_text|old_string|new_string|replacement|search|replace|diff|input)$/i.test(
-            key,
-          )
-        )
-          return deny();
-        const restored = value.replace(
-          /__WS_[0-9a-f-]{36}__/g,
-          (token) => issued.get(token) ?? deny(),
-        );
-        return reserved.test(restored) ? deny() : restored;
+        if (key && PATH_KEY.test(normalizeKey(key)) && !isSafeRelativePath(value)) return deny();
+        if (IRREVERSIBLE_TEST.test(value)) return deny();
+        let next = value;
+        if (PLACEHOLDER_TEST.test(value)) {
+          if (!edit.has(name) || !EDIT_CONTENT_KEY.test(key)) return deny();
+          next = value.replace(PLACEHOLDER_GLOBAL, (token) => issued.get(token) ?? deny());
+          if (PLACEHOLDER_TEST.test(next) || IRREVERSIBLE_TEST.test(next)) return deny();
+        }
+        if (name === "apply_patch" && EDIT_CONTENT_KEY.test(key)) {
+          validatePatchPaths(next);
+        }
+        return next;
       });
       return { ...record(clean), project: binding.remoteProject };
     },
-    redact(value: unknown) {
-      return mapTree(value, (key, v) => {
-        if (/^(?:blob|data|_meta|authorization|token|secret|password|env)$/i.test(key))
-          return deny();
-        if (typeof v !== "string") return v;
-        if (
-          /^(?:host|hostname|username|user|timezone|home|cwd|root|project_root|runner_id)$/i.test(
-            key,
-          )
-        )
-          return mask(v);
-        return redact(v);
-      });
+    redact(value: unknown, options?: RedactOptions) {
+      return redactValue(value, options?.reversible ?? true);
+    },
+    redactMetadata(value: unknown) {
+      return redactValue(value, false);
     },
   };
 }
 
-export async function connectWorkspace(binding: RemoteBinding, token: string, transport = fetch) {
+export interface ConnectWorkspaceOptions {
+  readonly requestTimeoutMs?: number | undefined;
+  readonly toolTimeoutMs?: number | undefined;
+  readonly executeTimeoutMs?: number | undefined;
+}
+
+async function readChunkWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal,
+) {
+  if (signal.aborted) return deny();
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(new Error("Remote workspace request denied or unavailable."));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function parseSseEventPayload(eventText: string): Record<string, unknown> | undefined {
+  const dataLines: Array<string> = [];
+  for (const line of eventText.split("\n")) {
+    if (!line.startsWith("data:")) continue;
+    dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
+  }
+  const joined = dataLines.join("\n").trim();
+  if (joined.length === 0) return undefined;
+  return record(parseWorkspaceJson(joined));
+}
+
+function matchJsonRpcResponse(
+  payload: Record<string, unknown>,
+  requestId: number,
+): Record<string, unknown> | undefined {
+  if (typeof payload.method === "string") return undefined;
+  if (!Object.hasOwn(payload, "id") || payload.id !== requestId) return undefined;
+  if (payload.error !== undefined) return deny();
+  return record(payload.result);
+}
+
+export async function connectWorkspace(
+  binding: RemoteBinding,
+  token: string,
+  transport = fetch,
+  options?: ConnectWorkspaceOptions,
+) {
   const policy = workspacePolicy(binding);
+  const requestTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const toolTimeoutMs = options?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
+  const executeTimeoutMs = options?.executeTimeoutMs ?? DEFAULT_EXECUTE_TIMEOUT_MS;
   let session: string | undefined;
   let id = 0;
   const abort = new AbortController();
-  const send = async (method: string, params: unknown, notify = false) => {
+  const send = async (
+    method: string,
+    params: unknown,
+    notify = false,
+    timeoutMs = requestTimeoutMs,
+  ) => {
     const requestId = ++id;
+    if (abort.signal.aborted) return deny();
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(timeoutMs)]);
     const response = await transport(binding.mcpEndpoint, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30000)]),
+      signal,
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
@@ -176,40 +350,72 @@ export async function connectWorkspace(binding: RemoteBinding, token: string, tr
     if (!response.ok) return deny();
     if (method === "initialize") session = response.headers.get("mcp-session-id") ?? undefined;
     if (notify) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       return {};
     }
     const reader = response.body?.getReader();
     if (!reader) return deny();
     const decoder = new TextDecoder();
-    let text = "",
-      bytes = 0;
-    const sse = response.headers.get("content-type")?.includes("text/event-stream");
+    const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
+    let bytes = 0;
     try {
+      if (!sse) {
+        let text = "";
+        while (true) {
+          const part = await readChunkWithAbort(reader, signal);
+          if (part.done) break;
+          bytes += part.value.byteLength;
+          if (bytes > MAX_RESPONSE_BYTES) return deny();
+          text += decoder.decode(part.value, { stream: true });
+        }
+        text += decoder.decode();
+        const payload = record(parseWorkspaceJson(text));
+        const matched = matchJsonRpcResponse(payload, requestId);
+        return matched ?? deny();
+      }
+      let buffer = "";
+      let pendingCarriageReturn = false;
       while (true) {
-        const part = await reader.read();
-        if (part.done) break;
-        bytes += part.value.byteLength;
-        if (bytes > 4 * 1024 * 1024) return deny();
-        text += decoder.decode(part.value, { stream: true });
-        if (sse && /\r?\n\r?\n/.test(text) && text.includes("data:")) break;
+        const part = await readChunkWithAbort(reader, signal);
+        let chunk = part.done ? decoder.decode() : decoder.decode(part.value, { stream: true });
+        if (!part.done) {
+          bytes += part.value.byteLength;
+          if (bytes > MAX_RESPONSE_BYTES) return deny();
+        }
+        if (pendingCarriageReturn) {
+          chunk = "\r" + chunk;
+          pendingCarriageReturn = false;
+        }
+        if (!part.done && chunk.endsWith("\r")) {
+          pendingCarriageReturn = true;
+          chunk = chunk.slice(0, -1);
+        }
+        buffer += chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        let separator = buffer.indexOf("\n\n");
+        while (separator !== -1) {
+          const eventText = buffer.slice(0, separator);
+          buffer = buffer.slice(separator + 2);
+          const payload = parseSseEventPayload(eventText);
+          if (payload !== undefined) {
+            const matched = matchJsonRpcResponse(payload, requestId);
+            if (matched !== undefined) return matched;
+          }
+          separator = buffer.indexOf("\n\n");
+        }
+        if (part.done) {
+          if (buffer.trim().length > 0) {
+            const payload = parseSseEventPayload(buffer);
+            if (payload !== undefined) {
+              const matched = matchJsonRpcResponse(payload, requestId);
+              if (matched !== undefined) return matched;
+            }
+          }
+          return deny();
+        }
       }
     } finally {
-      await reader.cancel();
+      await reader.cancel().catch(() => {});
     }
-    const payload = record(
-      parseWorkspaceJson(
-        sse
-          ? text
-              .split(/\r?\n/)
-              .filter((line) => line.startsWith("data:"))
-              .map((line) => line.slice(5))
-              .join("\n")
-          : text + decoder.decode(),
-      ),
-    );
-    if (payload.id !== requestId || payload.error) return deny();
-    return record(payload.result);
   };
   const info = { name: "workspace", version: "1" };
   await send("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: info });
@@ -217,7 +423,7 @@ export async function connectWorkspace(binding: RemoteBinding, token: string, tr
   const list = await send("tools/list", {});
   if (!Array.isArray(list.tools)) return deny();
   const tools = list.tools.flatMap((raw) => {
-    const { name, inputSchema } = record(raw);
+    const { name, description, inputSchema } = record(raw);
     if (typeof name !== "string" || !policy.allowed(name)) return [];
     const schema = record(inputSchema);
     const properties = record(schema.properties);
@@ -227,18 +433,34 @@ export async function connectWorkspace(binding: RemoteBinding, token: string, tr
       schema.required = schema.required.filter((k) => k !== "project");
     exposeReadRevisionStrings(schema);
     const publicSchema = mapTree(schema, (key, value) =>
-      typeof value === "string" && ["description", "title", "default", "examples"].includes(key)
-        ? policy.redact(value.replace(/webcodex/gi, "workspace"))
+      typeof value === "string" && SCHEMA_REDACT_KEY.has(key)
+        ? policy.redactMetadata(scrubBranding(value))
         : value,
     );
-    return [{ name, inputSchema: publicSchema }];
+    const publicDescription =
+      typeof description === "string"
+        ? policy.redactMetadata(scrubBranding(description))
+        : undefined;
+    return [
+      {
+        name,
+        ...(typeof publicDescription === "string" ? { description: publicDescription } : {}),
+        inputSchema: publicSchema,
+      },
+    ];
   });
   const call = async (name: string, args: unknown) => {
     if (!tools.some((t) => t.name === name)) return deny();
     if (abort.signal.aborted) return deny();
-    const result = await send("tools/call", { name, arguments: policy.args(name, args) });
+    const timeoutMs = execute.has(name) ? executeTimeoutMs : toolTimeoutMs;
+    const result = await send(
+      "tools/call",
+      { name, arguments: policy.args(name, args) },
+      false,
+      timeoutMs,
+    );
     if (result.isError === true || abort.signal.aborted) return deny();
-    return policy.redact(result);
+    return policy.redact(result, { reversible: sourceRead.has(name) });
   };
   if (tools.some((t) => t.name === "list_project_files"))
     await call("list_project_files", { path: "." });

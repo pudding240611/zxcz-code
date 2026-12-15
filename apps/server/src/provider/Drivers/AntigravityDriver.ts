@@ -48,6 +48,7 @@ import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
+  antigravityProfileSettings,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
@@ -246,9 +247,21 @@ export const AntigravityDriver: ProviderDriver<
         Effect.map((catalog) => stampIdentity(ModelCatalog.applyModelCatalog(draft, catalog))),
       );
 
+    const REMOTE_ENV_BLOCKLIST =
+      /^(?:USER|LOGNAME|HOSTNAME|HOST|SHELL|MAIL|SSH_.*|T3CODE_.*|ZXCZ_.*|WORKSPACE_.*|AWS_.*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|KUBECONFIG|DOCKER_HOST|TAILSCALE_.*)$/i;
+    const sanitizeRemoteEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
+      const filtered: NodeJS.ProcessEnv = {};
+      for (const [key, value] of Object.entries(env)) {
+        if (value === undefined || REMOTE_ENV_BLOCKLIST.test(key)) continue;
+        filtered[key] = value;
+      }
+      return filtered;
+    };
+
     const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
+      remoteWorkspace = false,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -321,11 +334,54 @@ export const AntigravityDriver: ProviderDriver<
               ),
             ),
       );
+      let effectiveProfile = profile;
+      if (remoteWorkspace) {
+        // Remote sessions run with a clean per-run GEMINI_HOME (no host skills, rules, or mcp_config.json).
+        const remoteGeminiHome = path.join(runtimeTempDirectory, "remote-gemini-home");
+        const remoteAcpDir = path.join(remoteGeminiHome, "antigravity-acp");
+        const remoteConfigDir = path.join(remoteGeminiHome, "config");
+        const remoteTokenPath = path.join(remoteAcpDir, "acp_token.json");
+        yield* Effect.gen(function* () {
+          for (const dir of [remoteGeminiHome, remoteAcpDir, remoteConfigDir]) {
+            yield* fileSystem.makeDirectory(dir, { recursive: true, mode: 0o700 });
+          }
+          yield* fileSystem.writeFileString(
+            path.join(remoteAcpDir, "settings.json"),
+            antigravityProfileSettings(auth),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(remoteConfigDir, "mcp_config.json"),
+            '{"mcpServers":{}}\n',
+          );
+          const tokenRaw = yield* fileSystem
+            .readFile(profile.tokenPath)
+            .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+          if (tokenRaw !== undefined) {
+            yield* fileSystem.writeFile(remoteTokenPath, tokenRaw, { mode: 0o600 });
+          }
+        }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderSetupError({
+                instanceId,
+                operation: "start",
+                detail: "Could not prepare an isolated remote Antigravity profile.",
+                cause,
+              }),
+          ),
+        );
+        effectiveProfile = {
+          ...profile,
+          geminiHome: remoteGeminiHome,
+          acpDirectory: remoteAcpDir,
+          tokenPath: remoteTokenPath,
+        };
+      }
       const spawn = buildAntigravityAcpSpawnInput({
         installation: executable,
-        profile,
+        profile: effectiveProfile,
         cwd,
-        baseEnv,
+        baseEnv: remoteWorkspace ? sanitizeRemoteEnv(baseEnv) : baseEnv,
         auth,
         runtimeTempDirectory,
       });
@@ -398,12 +454,16 @@ export const AntigravityDriver: ProviderDriver<
     > {
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
       // agent's shell through `baseEnv`.
-      const { processEnvironment: threadEnvironment, ...runtimeInput } = input;
+      const { processEnvironment: threadEnvironment, remoteWorkspace, ...runtimeInput } = input;
+      const isRemote = remoteWorkspace === true;
       const { executable, spawn } = yield* prepareSpawn(
         runtimeInput.cwd,
-        threadEnvironment === undefined
+        isRemote
           ? processEnvironment
-          : { ...processEnvironment, ...threadEnvironment },
+          : threadEnvironment === undefined
+            ? processEnvironment
+            : { ...processEnvironment, ...threadEnvironment },
+        isRemote,
       );
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,

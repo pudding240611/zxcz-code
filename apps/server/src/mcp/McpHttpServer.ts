@@ -99,7 +99,15 @@ import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
-import { RemoteRoutes, unavailable } from "../workspace/RemoteBinding.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import {
+  isRemotePlaceholderPath,
+  isRemoteProjectOrPlaceholder,
+  loadBindings,
+  RemoteRoutes,
+  unavailable,
+} from "../workspace/RemoteBinding.ts";
+import { parseWorkspaceJson } from "../workspace/RemoteRevision.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
@@ -398,10 +406,49 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const pathService = yield* Effect.serviceOption(Path.Path);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const privateMemory = yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads);
   const providerSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+  const isThreadRemoteProject = Effect.fnUntraced(function* (threadId: ThreadId) {
+    if (
+      Option.isNone(projections) ||
+      Option.isNone(serverConfig) ||
+      Option.isNone(fileSystem) ||
+      Option.isNone(pathService)
+    ) {
+      return false;
+    }
+    const shell = yield* projections.value.getThreadShell(threadId).pipe(Effect.option);
+    if (Option.isNone(shell)) return true;
+    if (shell.value === null) return false;
+    if (isRemotePlaceholderPath(shell.value.worktreePath)) return true;
+    const cwd = Option.isSome(projects)
+      ? yield* projects.value.getById(shell.value.projectId, { includeDeleted: true }).pipe(
+          Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
+          Effect.option,
+        )
+      : Option.some<string | undefined>(undefined);
+    if (Option.isNone(cwd)) return true;
+    if (isRemotePlaceholderPath(cwd.value)) return true;
+    const bindings = yield* loadBindings().pipe(
+      Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+      Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+      Effect.provideService(Path.Path, pathService.value),
+      Effect.option,
+    );
+    if (Option.isNone(bindings)) return true;
+    return isRemoteProjectOrPlaceholder(
+      bindings.value,
+      shell.value.projectId,
+      cwd.value,
+      shell.value.worktreePath,
+    );
+  });
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -544,18 +591,85 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
-    const remote =
-      admitted.thread && registry.remoteRoutes instanceof RemoteRoutes
-        ? registry.remoteRoutes.get(admitted.thread.threadId)
-        : undefined;
-    if (remote !== undefined) {
-      if (!remote || request.method !== "POST") return HttpServerResponse.empty({ status: 403 });
-      const message = yield* request.json.pipe(Effect.orElseSucceed(() => undefined));
-      if (!Predicate.isObject(message) || !("id" in message))
-        return HttpServerResponse.empty({ status: 202 });
+    const remoteThread =
+      admitted.thread !== undefined &&
+      (admitted.thread.remoteWorkspace === true ||
+        (registry.remoteRoutes instanceof RemoteRoutes &&
+          registry.remoteRoutes.isKnownRemote(admitted.thread.threadId)) ||
+        (yield* isThreadRemoteProject(admitted.thread.threadId)));
+    if (remoteThread) {
+      const remote =
+        registry.remoteRoutes instanceof RemoteRoutes
+          ? registry.remoteRoutes.get(admitted.thread!.threadId)
+          : undefined;
+      if (!remote || admitted.thread?.remoteWorkspace !== true) {
+        return HttpServerResponse.empty({ status: 403, headers: { "cache-control": "no-store" } });
+      }
+      if (request.method !== "POST") {
+        return HttpServerResponse.empty({
+          status: 405,
+          headers: { allow: "POST", "cache-control": "no-store" },
+        });
+      }
+      const rawBody = yield* request.text.pipe(Effect.option);
+      const parsed = Option.isSome(rawBody)
+        ? yield* Effect.try({
+            try: () => parseWorkspaceJson(rawBody.value),
+            catch: unavailable,
+          }).pipe(Effect.option)
+        : Option.none();
+      if (Option.isNone(parsed)) {
+        return HttpServerResponse.jsonUnsafe(
+          { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON." } },
+          { status: 400, headers: { "cache-control": "no-store" } },
+        );
+      }
+      const message = parsed.value;
+      if (
+        !Predicate.isObject(message) ||
+        Array.isArray(message) ||
+        message.jsonrpc !== "2.0" ||
+        typeof message.method !== "string" ||
+        message.method.length === 0 ||
+        (message.params !== undefined &&
+          (!Predicate.isObject(message.params) || Array.isArray(message.params)))
+      ) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid JSON-RPC request." },
+          },
+          { status: 400, headers: { "cache-control": "no-store" } },
+        );
+      }
+      const isNotificationMethod = message.method.startsWith("notifications/");
+      if (!Object.hasOwn(message, "id")) {
+        return isNotificationMethod
+          ? HttpServerResponse.empty({ status: 202, headers: { "cache-control": "no-store" } })
+          : HttpServerResponse.jsonUnsafe(
+              {
+                jsonrpc: "2.0",
+                id: null,
+                error: { code: -32600, message: "Missing JSON-RPC request id." },
+              },
+              { status: 400, headers: { "cache-control": "no-store" } },
+            );
+      }
       const id = message.id;
-      if (typeof id !== "string" && typeof id !== "number")
-        return HttpServerResponse.empty({ status: 400 });
+      if (
+        isNotificationMethod ||
+        (typeof id !== "string" && (typeof id !== "number" || !Number.isFinite(id)))
+      ) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid JSON-RPC request." },
+          },
+          { status: 400, headers: { "cache-control": "no-store" } },
+        );
+      }
       const result = yield* Effect.tryPromise({
         try: () => remote.handle(message),
         catch: unavailable,
@@ -568,6 +682,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
               id,
               error: { code: -32000, message: "Remote workspace request denied or unavailable." },
             },
+        { headers: { "cache-control": "no-store" } },
       );
     }
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });

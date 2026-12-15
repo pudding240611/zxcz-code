@@ -67,7 +67,22 @@ Store a project-scoped bearer token in `workspace-<project-id>.token` in the ser
 secrets directory with mode 0600. Keep this file out of the provider sandbox. The endpoint
 is pinned to the pilot loopback address. Start a fresh thread with built-in MCP enabled.
 Only a top-level full-access thread outside plan mode on a `write` binding may edit or
-execute commands. Children must use the same project and receive read-only access.
-Provision an immutable runner checkout before starting a blind review. In this phase the
-workbench writer lock covers one server process and one turn. Keep other writers out
-at the execution layer. Re-read source in a new turn before editing masked content.
+execute commands. Children—including cross-hub `delegatedFrom` children—receive read-only
+access, and local checkpoints/rollback are disabled for remote projects. Provision an
+immutable runner checkout before starting a blind review. In this phase the workbench writer
+lock covers one server process and one turn. Keep other writers out at the execution layer.
+Re-read source in a new turn before editing masked content.
+
+### Application vs. OS deployment isolation
+
+- **Enforced by the server adapters:** strict `workspace`-only MCP routing (fail-closed across
+  startup, resume, rollback, session open, and `/mcp`), disabling built-in shell/edit/external-MCP
+  tooling on Codex and Claude, isolated per-run `GEMINI_HOME` with empty `mcp_config.json` and
+  disabled client file reads on Antigravity, stripped hub prompt/branding/resource-budget injection,
+  and sanitized provider environment variables.
+- **Requires OS/container deployment isolation on the hub:** provider CLIs run as the workbench OS
+  user unless placed in a dedicated OS account, container, or VM with restricted filesystem mounts,
+  a restricted provider home, and egress filtering. In particular, ACP has no protocol flag to strip
+  Antigravity's built-in read tools, and Codex shares an app-server process across threads on one
+  provider instance; deploy the workbench inside an isolated OS boundary whenever host files must
+  remain unreadable to provider processes.
