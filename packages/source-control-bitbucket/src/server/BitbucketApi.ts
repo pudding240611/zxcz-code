@@ -115,6 +115,13 @@ export class BitbucketRequestError extends Schema.TaggedError<BitbucketRequestEr
   }
 }
 
+function bitbucketResponseDetail(status: number, anonymousRateLimit: boolean | undefined): string {
+  if (status === 429 && anonymousRateLimit === true) {
+    return "Bitbucket rate-limited this anonymous request. To connect Bitbucket, add credentials in Settings → Source control & issues.";
+  }
+  return `Bitbucket returned HTTP ${status}.`;
+}
+
 export class BitbucketResponseError extends Schema.TaggedError<BitbucketResponseError>()(
   "BitbucketResponseError",
   {
@@ -122,11 +129,12 @@ export class BitbucketResponseError extends Schema.TaggedError<BitbucketResponse
     status: Schema.Int,
     responseBodyLength: NonNegativeInt,
     retryAt: Schema.optional(Schema.Number),
+    anonymousRateLimit: Schema.optional(Schema.Boolean),
     userFacingDetail: Schema.optional(Schema.String),
   },
 ) {
   get detail(): string {
-    return `Bitbucket returned HTTP ${this.status}.`;
+    return bitbucketResponseDetail(this.status, this.anonymousRateLimit);
   }
 
   override get message(): string {
@@ -140,11 +148,12 @@ export class BitbucketResponseBodyReadError extends Schema.TaggedError<Bitbucket
     operation: BitbucketApiOperation,
     status: Schema.Int,
     retryAt: Schema.optional(Schema.Number),
+    anonymousRateLimit: Schema.optional(Schema.Boolean),
     cause: Schema.Defect(),
   },
 ) {
   get detail(): string {
-    return `Bitbucket returned HTTP ${this.status}.`;
+    return bitbucketResponseDetail(this.status, this.anonymousRateLimit);
   }
 
   override get message(): string {
@@ -629,6 +638,14 @@ const responseError = Effect.fn("BitbucketApi.responseError")(function* (
 ): Effect.fn.Return<never, BitbucketApiError> {
   const now = yield* Clock.currentTimeMillis;
   const retryAt = SourceControlRateLimit.retryAtFromHeader(response.headers["retry-after"], now);
+  const result = {
+    operation,
+    status: response.status,
+    retryAt,
+    ...(response.status === 429 && response.request.headers.authorization === undefined
+      ? { anonymousRateLimit: true }
+      : {}),
+  };
   const collected = yield* collectUint8StreamText({
     stream: response.stream,
     maxBytes: DEFAULT_MAX_RESPONSE_BYTES,
@@ -636,18 +653,14 @@ const responseError = Effect.fn("BitbucketApi.responseError")(function* (
     Effect.mapError(
       (cause) =>
         new BitbucketResponseBodyReadError({
-          operation,
-          status: response.status,
-          retryAt,
+          ...result,
           cause,
         }),
     ),
   );
   return yield* new BitbucketResponseError({
-    operation,
-    status: response.status,
+    ...result,
     responseBodyLength: collected.text.length,
-    retryAt,
   });
 });
 
