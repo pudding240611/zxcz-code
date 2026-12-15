@@ -19,7 +19,13 @@ execution model.
 - Pull request routing trust covers the saved route set: adding or changing a route revokes trust;
   reordering does not.
 
-## Peer links
+## Direct repository execution
+
+Use [A+](../REMOTE_WORKSPACES_A_PLUS.md) for a Mac or VPS without AI accounts.
+Clients connect to the workbench. Only its authenticated adapter contacts the isolated runner
+through the MCP server. Project bindings are independent of client routes and peer identities.
+
+## Optional peer links between hubs
 
 A [peer link](../../apps/server/src/peer/PeerLinks.ts) lets one environment's agents work in another
 by signing in to the target's `/mcp` as an ordinary OAuth client (`t3code-peer-link`). The receiving
