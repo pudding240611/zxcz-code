@@ -49,6 +49,7 @@ import {
   threadWithQuestion,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
+import { isolateComposerDrafts } from "../../test/isolateComposerDrafts";
 import { act, fakeTimers, render } from "../../test/render";
 
 const PNG = Uint8Array.from(
@@ -160,6 +161,7 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
     title: "Keep tabs visible",
   };
   const grouped = threadWithHistory("issue-grouped", 1);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([
     first,
     {
@@ -319,6 +321,7 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
 it("a machine chip stashed in one thread restores with its machine in another", async () => {
   const other = threadWithHistory("thread-stash-restore", 1);
   const asking = threadWithQuestion("thread-stash-question", "Which file should change?");
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([other, asking]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -379,6 +382,7 @@ it("a question that opens while a stashed file is checked keeps a machine stash"
   const [request] = asking.runtimeRequests ?? [];
   const question = asking.items.at(-1);
   if (!request || !question) throw new Error("threadWithQuestion has no question");
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([thread]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -429,6 +433,7 @@ it("a question that opens while a stashed file is checked keeps a machine stash"
 });
 
 it("a new draft does not load its reserved thread before the server lists it", async () => {
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([]);
   using fetchSpy = vi.spyOn(globalThis, "fetch");
   __setClientSettingsForTests({
@@ -459,6 +464,7 @@ it("a new draft does not load its reserved thread before the server lists it", a
 });
 
 it("a failed image-only first send of a new thread keeps the new draft", async () => {
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -511,6 +517,7 @@ it.each(["new", "existing"] as const)(
   async (kind) => {
     const thread = threadWithHistory(`upload-wait-${kind}`, 1);
     const other = threadWithHistory(`upload-wait-other-${kind}`, 1);
+    using _drafts = isolateComposerDrafts();
     using _environment = installFakeEnvironment(kind === "existing" ? [thread, other] : [other], {
       acceptCommands: true,
     });
@@ -598,6 +605,7 @@ it.each(["new", "existing"] as const)(
 
 it("a file picked after the phone composer collapses still attaches", async () => {
   const thread = threadWithHistory("thread-40993", 1);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([thread]);
   await page.viewport(390, 844);
   __setClientSettingsForTests({
@@ -635,6 +643,7 @@ it("a file picked after the phone composer collapses still attaches", async () =
 
 it("opens the thread actions menu for an older settled thread the shell leaves out", async () => {
   const thread = { ...threadWithHistory("older-settled", 1), olderSettled: true as const };
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([thread]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -661,6 +670,7 @@ it("opens the thread actions menu for an older settled thread the shell leaves o
 it("retains each thread's diff selection when returning from another thread or Settings", async () => {
   const a = threadWithHistory("diff-selection-a", 1);
   const b = threadWithHistory("diff-selection-b", 1);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([a, b]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -723,6 +733,7 @@ it("retains each thread's diff selection when returning from another thread or S
 });
 
 it("a stashed prompt ending in a file chip restores with the chip", async () => {
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -758,6 +769,7 @@ it("a stashed prompt ending in a file chip restores with the chip", async () => 
 
 it("a rejected send leaves the timeline when a new draft was typed meanwhile", async () => {
   const thread = threadWithHistory("rejected-send", 1);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([thread], {
     acceptCommands: true,
     holdCommand: (command) => command.type === "message.dispatch",
@@ -796,6 +808,7 @@ it("Enter on an empty prompt resumes an interrupted thread", async () => {
   const history = threadWithHistory("interrupted", 1);
   const interruptedRun = { ...history.runs[0]!, status: "interrupted" as const };
   const thread = { ...history, runs: [interruptedRun] };
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([thread], { acceptCommands: true });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -828,6 +841,7 @@ it("opening a thread or returning to the window on a touch tablet does not focus
     .mockImplementation((query) => realMatchMedia(query === "(pointer: coarse)" ? "all" : query));
   const first = threadWithHistory("thread-29469-a", 1);
   const second = threadWithHistory("thread-29469-b", 1);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([first, second]);
   // iPad Pro 11 in landscape: the desktop layout, above max-sm.
   await page.viewport(1194, 834);
@@ -872,6 +886,7 @@ it("a mounted thread view lets go of the thread structures it has replaced", asy
   const items = [...history.items];
   const updated = { ...history, items };
   const other = threadWithHistory("other", 3);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([updated, other]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -921,6 +936,7 @@ it("a mounted thread view lets go of the thread structures it has replaced", asy
 it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel", async () => {
   await page.viewport(1280, 800);
   const thread = threadWithHistory("thread-panel-shortcut", 1);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([thread]);
   using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   __setClientSettingsForTests({
@@ -949,6 +965,7 @@ it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel"
 it("Cmd+W closes the selected right-panel tabs together", async () => {
   await page.viewport(1280, 800);
   const thread = threadWithHistory("thread-close-selected-tabs", 1);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([thread]);
   using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   __setClientSettingsForTests({
@@ -992,6 +1009,7 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
   const side = sideChat("focus-side");
   const otherSide = sideChat("focus-other-side");
   await page.viewport(1400, 900);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([parent, side, otherSide]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -1037,6 +1055,7 @@ it("a subagent tab shows its read-only bar under no header of its own", async ()
     olderSettled: true as const,
   };
   await page.viewport(1400, 900);
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([parent, subagent]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -1069,6 +1088,7 @@ it("/side sends the draft's attachments and context, and keeps them when it does
   await page.viewport(1400, 900);
   const thread = threadWithHistory("side-attachments", 1);
   let holdFork = false;
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([thread], {
     acceptCommands: true,
     holdCommand: (command) => holdFork && command.type === "thread.fork",
@@ -1162,6 +1182,7 @@ it("/side sends the draft's attachments and context, and keeps them when it does
 });
 
 it("opening Settings without a page event closes the composer model picker and permissions menu", async () => {
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -1203,6 +1224,7 @@ it("opening Settings without a page event closes the composer model picker and p
 });
 
 it("a new thread on a branch with changes opens them from thread details", async () => {
+  using _drafts = isolateComposerDrafts();
   using _environment = installFakeEnvironment([]);
   using _status = answerRpc(WS_METHODS.subscribeVcsStatus, () =>
     Stream.concat(
