@@ -63,9 +63,9 @@ it("round trips edited source and uint64 revisions, rejecting invented and forei
   expect(masked).not.toMatch(/runner-person|192\.168|alice|box-1|db\.local/);
   expect(masked).toContain("Asia/Shanghai");
   expect(policy.redactMetadata("tz=Asia/Shanghai host=127.0.0.1")).not.toContain("Shanghai");
-  expect(policy.redact("HOST=0.0.0.0 loopback=127.0.0.1 doc=192.0.2.10 lan=192.168.1.5")).toContain(
-    "HOST=0.0.0.0 loopback=127.0.0.1 doc=192.0.2.10",
-  );
+  expect(
+    policy.redact("HOST=0.0.0.0 loopback=127.0.0.1 doc=192.0.2.10 lan=192.168.1.5"),
+  ).toContain("HOST=0.0.0.0 loopback=127.0.0.1 doc=192.0.2.10");
   expect(policy.redact("lan=192.168.1.5")).not.toContain("192.168.1.5");
   const args = {
     changes: [
@@ -597,7 +597,9 @@ it("returns redacted isError tool results for run_shell while keeping startup pr
           jsonrpc: "2.0",
           id: body.id,
           result: {
-            content: [{ type: "text", text: "exit_code: 1\nTS2322 at /Users/alice/app.ts 192.168.1.9" }],
+            content: [
+              { type: "text", text: "exit_code: 1\nTS2322 at /Users/alice/app.ts 192.168.1.9" },
+            ],
             isError: true,
           },
         }),
