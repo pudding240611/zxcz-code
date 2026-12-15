@@ -54,6 +54,9 @@ const SASS_FRAME_POSITION =
 // Swift traps and macOS C asserts put the line number after the source path.
 const RUNTIME_DIAGNOSTIC_ROW = /^, line ([1-9]\d{0,15})\.?[ \t]*$/u;
 const ASSERT_SOURCE_PATH = /\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|m|mm)$/iu;
+const BABEL_PREFIX = /^(?:SyntaxError:|\[plugin:(?:babel|vite:react-babel)\]) /u;
+// Babel can report column zero, so infer a row only.
+const BABEL_ROW = /^: [^\r\n]*\(([1-9]\d{0,15}):\d{1,16}\)[ \t]*$/u;
 // The `(line)` or `(line,col)` that MSBuild, MSVC and PHP stack frames put right after a file name.
 const PARENTHESIZED_POSITION_PATTERN = /(?<![\\/])\((\d+)(?:,(\d+))?\)$/u;
 const TRAILING_PUNCTUATION_PATTERN = /[.,;!?]+$/;
@@ -111,6 +114,7 @@ function collectMatches(
       : inferRuntimeRow && line.startsWith("Assertion failed: ")
         ? ", file "
         : undefined;
+  const babelPathStart = inferRuntimeRow ? BABEL_PREFIX.exec(line)?.[0].length : undefined;
   pattern.lastIndex = 0;
 
   for (const rawMatch of line.matchAll(pattern)) {
@@ -154,11 +158,15 @@ function collectMatches(
         : ASSERT_SOURCE_PATH.test(trimmed))
         ? RUNTIME_DIAGNOSTIC_ROW.exec(afterPath)?.[1]
         : undefined;
-    const position =
-      sassPosition ??
-      (runtimeRow !== undefined && Number.isSafeInteger(Number(runtimeRow))
-        ? runtimeRow
+    const row =
+      runtimeRow ??
+      (start === babelPathStart &&
+      quotedPath === undefined &&
+      /\.(?:[jt]sx?|[cm][jt]s)$/iu.test(trimmed)
+        ? BABEL_ROW.exec(afterPath)?.[1]
         : undefined);
+    const position =
+      sassPosition ?? (row !== undefined && Number.isSafeInteger(Number(row)) ? row : undefined);
     const text =
       position !== undefined
         ? trimmed + ":" + position
