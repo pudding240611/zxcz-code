@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -42,6 +43,22 @@ it.effect("probes workflow storage without registering a runner or acquiring loc
   }).pipe(
     Effect.provide(Layer.merge(NodeSqliteClient.layer({ filename: ":memory:" }), NodeCrypto.layer)),
   ),
+);
+
+it.effect.each(["primary", "blank primary"])(
+  "selects the workflow definitions directory with a %s override",
+  (mode) =>
+    Effect.gen(function* () {
+      const primary = "/test/definitions ";
+      const legacy = "/test/legacy-definitions";
+      const env = ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: { ZXCZ_WORKFLOWS: mode === "primary" ? primary : "  ", T3CODE_WORKFLOWS: legacy },
+        }),
+      );
+      const path = yield* WorkflowRuntime.workflowDefinitionsOverride.pipe(Effect.provide(env));
+      assert.deepStrictEqual(path, Option.some(mode === "primary" ? primary : legacy));
+    }),
 );
 
 /** Waits to be let go. */

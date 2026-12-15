@@ -21,7 +21,6 @@ import {
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { stableStringify } from "@t3tools/shared/relaySigning";
-import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -35,6 +34,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
+import { optionalEnvStringWithAlias } from "../config.ts";
 import { hasSensitiveMemoryContent } from "../memory/MemoryContent.ts";
 import { GitRevision } from "../workflows/verificationRecord.ts";
 import {
@@ -203,8 +203,9 @@ const make = Effect.gen(function* () {
     return Hex.encode(result);
   });
   const handoffLock = yield* KeyedLock.make<string>();
-  const configuredEnrollments = yield* Config.String("T3CODE_PROPOSAL_SOURCE_PROJECTS").pipe(
-    Config.option,
+  const configuredEnrollments = yield* optionalEnvStringWithAlias(
+    "ZXCZ_PROPOSAL_SOURCE_PROJECTS",
+    "T3CODE_PROPOSAL_SOURCE_PROJECTS",
   );
   const enrollments = Option.flatMap(configuredEnrollments, decodeEnrollments);
 

@@ -51,6 +51,56 @@ const gitLayer = GitVcsDriver.layer.pipe(
 );
 const bank = WorkflowLessons.layer.pipe(Layer.provideMerge(data));
 const source = { kind: "workflow", identity: "test" } as const;
+
+it.effect.each(["primary", "blank primary", "empty primary", "invalid primary"] as const)(
+  "selects workflow project enrollment with a %s value",
+  (mode) => {
+    const enrolled = JSON.stringify({ "autonomous-iteration@1": [projectId] });
+    const primary = {
+      primary: enrolled,
+      "blank primary": "  ",
+      "empty primary": "{}",
+      "invalid primary": "invalid JSON",
+    }[mode];
+    const steps = IterationSteps.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(OptimizationProposals.OptimizationProposals)({
+            claimNextAccepted: () => Effect.succeed(null),
+          }),
+          Layer.mock(WorkflowLessons.WorkflowLessons)({}),
+          Layer.mock(IterationWorkspace.IterationWorkspace)({
+            base: () => Effect.succeed("a".repeat(40)),
+          }),
+          Layer.mock(RevisionVerification.RevisionVerification)({}),
+          Layer.mock(ServerEnvironment)({
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("test")),
+          }),
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: {
+                ZXCZ_WORKFLOW_PROJECTS: primary,
+                T3CODE_WORKFLOW_PROJECTS: mode === "primary" ? "{}" : enrolled,
+              },
+            }),
+          ),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const service = yield* IterationSteps.IterationSteps;
+      const owner = { runId: "test", workflow: "autonomous-iteration", version: 1 };
+      const claim = service.forRun(owner).claimNextAccepted({ projectId });
+      if (mode === "primary" || mode === "blank primary") {
+        assert.isNull(yield* claim);
+      } else {
+        const refused = yield* Effect.flip(claim);
+        assert.equal(refused.reason, "not_enrolled");
+      }
+    }).pipe(Effect.provide(steps));
+  },
+);
+
 const accepted = Effect.fn("AutonomousIterationTest.accepted")(function* (
   title: string,
   priority = 0,

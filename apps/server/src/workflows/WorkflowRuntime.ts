@@ -16,7 +16,6 @@ import type {
   WorkflowDefinitionProblem,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
-import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -45,7 +44,10 @@ import * as Workflows from "./Workflows.ts";
 import { IterationSteps } from "./IterationSteps.ts";
 import { layerProposals, ProposalSteps } from "./stepServices.ts";
 
-const definitionsOverride = Config.String("T3CODE_WORKFLOWS").pipe(Config.option);
+export const workflowDefinitionsOverride = ServerConfig.optionalEnvStringWithAlias(
+  "ZXCZ_WORKFLOWS",
+  "T3CODE_WORKFLOWS",
+);
 
 // An editor saves in several writes, and a save from here is followed by its own file event.
 const RELOAD_SETTLE = "300 millis";
@@ -955,12 +957,12 @@ export const gate = Effect.fn("WorkflowRuntime.gate")(function* <E, R>(
 
 /**
  * The workflow service for this server, and its definition files: those in the `workflows`
- * folder of the zxcz Code home, or wherever `T3CODE_WORKFLOWS` points instead. A file that does not
+ * folder of the zxcz Code home, or wherever `ZXCZ_WORKFLOWS` points instead. A file that does not
  * load is reported and never stops the server. Nothing runs until `workflowsEnabled` is on.
  */
 export const layer = Layer.effectContext(
   Effect.gen(function* () {
-    const override = yield* definitionsOverride;
+    const override = yield* workflowDefinitionsOverride;
     const config = yield* ServerConfig.ServerConfig;
     const forge = Layer.succeed(WorkflowForge.WorkflowForge, yield* WorkflowForge.WorkflowForge);
     const quota = Layer.succeed(WorkflowQuota.WorkflowQuota, yield* WorkflowQuota.WorkflowQuota);
