@@ -1,4 +1,4 @@
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 
@@ -34,4 +34,16 @@ it("a command its provider runs itself cannot be asked for a result", () => {
     assert.include(outputRequestProblem(open, { text }) ?? "", "command");
   }
   assert.isNull(outputRequestProblem(open, { text: "Review the changes" }));
+});
+
+it("names the canonical switch when built-in MCP prevents a structured result", () => {
+  vi.stubEnv("ZXCZ_DISABLE_BUILTIN_MCP", "1");
+  try {
+    assert.include(
+      outputRequestProblem(open, { text: "Review the changes" }) ?? "",
+      "(ZXCZ_DISABLE_BUILTIN_MCP=1)",
+    );
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

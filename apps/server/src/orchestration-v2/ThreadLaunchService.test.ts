@@ -897,7 +897,7 @@ it.effect(
           .pipe(Effect.flip);
         assert.include(
           `${refusedLaunch.message} ${String(refusedLaunch.cause)}`,
-          "T3CODE_DISABLE_BUILTIN_MCP",
+          "(ZXCZ_DISABLE_BUILTIN_MCP=1)",
         );
       } finally {
         vi.unstubAllEnvs();
@@ -927,7 +927,7 @@ it.effect(
         const refusedSend = yield* threads.sendToThread(sendInput).pipe(Effect.flip);
         assert.include(
           `${refusedSend.message} ${String(refusedSend.cause)}`,
-          "T3CODE_DISABLE_BUILTIN_MCP",
+          "(ZXCZ_DISABLE_BUILTIN_MCP=1)",
         );
       } finally {
         vi.unstubAllEnvs();

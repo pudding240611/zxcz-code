@@ -6,7 +6,6 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE } from "../orchestration-v2/runOutput.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
@@ -475,13 +474,13 @@ it.effect.each([true, false])(
     }),
 );
 
-it.effect(
-  "falls back without outputSchema only when allowJsonReply is enabled and the peer disables built-in MCP",
-  () =>
+it.effect.each(["ZXCZ_DISABLE_BUILTIN_MCP", "T3CODE_DISABLE_BUILTIN_MCP"])(
+  "falls back without outputSchema only when allowJsonReply is enabled and the peer names %s",
+  (variable) =>
     Effect.gen(function* () {
       const refusal = new OrchestratorMcpFailure({
         code: "invalid_request",
-        message: BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE,
+        message: `Structured output requires built-in workspace MCP tools, which are disabled on this server (${variable}=1).`,
       });
       const allowPeer = peer({
         thread_send: [
@@ -533,7 +532,7 @@ it.effect(
           strictPeer.layer,
         ),
       );
-      assert.include(failure.reason, "T3CODE_DISABLE_BUILTIN_MCP");
+      assert.include(failure.reason, `(${variable}=1)`);
       assert.lengthOf(strictPeer.calls, 1);
     }),
 );
