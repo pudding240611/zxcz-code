@@ -190,6 +190,7 @@ describe("attachment preview classification", () => {
     [".bash_logout", "", "text"],
     [".zlogout", "application/octet-stream", "text"],
     [".bash_logout.bak", "", "unsupported"],
+    [".mailmap", "application/octet-stream", "text"],
     ["report.pdf", "application/pdf", "pdf"],
     ["page.HTML", "", "html"],
     ["diagram.mmd", "", "mermaid"],
