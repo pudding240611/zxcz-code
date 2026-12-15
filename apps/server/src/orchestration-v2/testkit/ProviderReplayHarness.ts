@@ -75,7 +75,7 @@ import * as ThreadForkService from "../ThreadForkService.ts";
 import { ThreadWorktreeRestore } from "../../workspace/restoreMissingWorktree.ts";
 import {
   runOrchestratorV2Scenario,
-  type OrchestratorV2ScenarioStepError,
+  type OrchestratorV2ScenarioError,
   type OrchestratorV2Scenario,
   type OrchestratorV2ScenarioResult,
 } from "./OrchestratorScenario.ts";
@@ -201,10 +201,10 @@ export interface OrchestratorV2ProviderReplayHarness<
 
 export function runOrchestratorV2ProviderReplayScenario<
   Transcript extends ProviderReplayTranscript,
-  Error,
+  HarnessError,
 >(
   scenario: OrchestratorV2ProviderReplayScenario<Transcript>,
-  harness: OrchestratorV2ProviderReplayHarness<Transcript, Error>,
+  harness: OrchestratorV2ProviderReplayHarness<Transcript, HarnessError>,
   options: {
     readonly databaseLayer?: Layer.Layer<
       SqlClient.SqlClient,
@@ -222,9 +222,8 @@ export function runOrchestratorV2ProviderReplayScenario<
   } = {},
 ): Effect.Effect<
   OrchestratorV2ScenarioResult,
-  | Orchestrator.OrchestratorV2Error
-  | OrchestratorV2ScenarioStepError
-  | Error
+  | OrchestratorV2ScenarioError
+  | HarnessError
   | MigrationError
   | PlatformError.PlatformError
   | SqlError,
@@ -243,7 +242,9 @@ export function runOrchestratorV2ProviderReplayScenario<
   });
 
   return Effect.gen(function* () {
-    const result = yield* runOrchestratorV2Scenario(scenario, { replayGate });
+    const eventSink = yield* EventSink.EventSinkV2;
+    const replayAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
+    const result = yield* runOrchestratorV2Scenario(scenario, { replayGate, replayAfterSequence });
     const recorder = yield* CommandOutputRecorder.CommandOutputRecorder;
     return { ...result, commandOutput: yield* recorder.snapshot };
   }).pipe(Effect.provide(layer));

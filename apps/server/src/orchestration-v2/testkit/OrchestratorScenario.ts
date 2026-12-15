@@ -26,7 +26,10 @@ import { TestClock } from "effect/testing";
 
 import * as Orchestrator from "../Orchestrator.ts";
 import type { RecordedCommandOutput } from "./CommandOutputRecorder.ts";
-import type { ProviderReplayGate } from "@t3tools/provider-testing/replayGate";
+import type {
+  ProviderReplayFailure,
+  ProviderReplayGate,
+} from "@t3tools/provider-testing/replayGate";
 
 export type OrchestratorV2ScenarioStep =
   | {
@@ -134,6 +137,22 @@ export class OrchestratorV2ScenarioStepError extends Schema.TaggedError<Orchestr
     return `Invalid orchestrator scenario step ${this.step} in ${this.scenario}.`;
   }
 }
+
+class OrchestratorV2ReplaySessionError extends Schema.TaggedError<OrchestratorV2ReplaySessionError>()(
+  "OrchestratorV2ReplaySessionError",
+  { threadId: Schema.String, detail: Schema.String },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+type ScenarioWaitError =
+  | Orchestrator.OrchestratorV2Error
+  | OrchestratorV2ScenarioStepError
+  | OrchestratorV2ReplaySessionError;
+
+export type OrchestratorV2ScenarioError = ScenarioWaitError | ProviderReplayFailure;
 
 function commandThreadIds(command: OrchestrationV2Command): ReadonlyArray<ThreadId> {
   switch (command.type) {
@@ -268,13 +287,16 @@ export function runOrchestratorV2Scenario(
   scenario: OrchestratorV2Scenario,
   options: {
     readonly replayGate?: ProviderReplayGate;
+    readonly replayAfterSequence?: number;
     readonly afterSteps?: Effect.Effect<void>;
   } = {},
 ): Effect.Effect<
   OrchestratorV2ScenarioResult,
-  Orchestrator.OrchestratorV2Error | OrchestratorV2ScenarioStepError,
+  OrchestratorV2ScenarioError,
   Orchestrator.OrchestratorV2
 > {
+  const gate = options.replayGate;
+  const declaredThreadIds = collectProjectionThreadIds(scenario);
   return Effect.scoped(
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -283,9 +305,45 @@ export function runOrchestratorV2Scenario(
       let releaseWatch:
         | { readonly threadId: ThreadId; readonly released: Deferred.Deferred<void> }
         | undefined;
+      const sessionFailures = new Map<ThreadId, OrchestratorV2ReplaySessionError>();
+      let gateWait:
+        | {
+            readonly threadId: ThreadId;
+            readonly failed: Deferred.Deferred<never, OrchestratorV2ReplaySessionError>;
+          }
+        | undefined;
       yield* orchestrator.streamStoredEvents.pipe(
         Stream.runForEach((stored) =>
           Ref.update(observedStoredEvents, (existing) => [...existing, stored]).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                const event = stored.event;
+                if (
+                  gate === undefined ||
+                  stored.sequence <= (options.replayAfterSequence ?? 0) ||
+                  (event.type !== "provider-session.updated" &&
+                    event.type !== "provider-session.attached")
+                )
+                  return;
+                if (event.payload.status !== "error") {
+                  sessionFailures.delete(event.threadId);
+                  return;
+                }
+                // The persisted text is the best available cause for a session-only failure.
+                // Keep it separate from the original typed replay transport failure.
+                const error =
+                  sessionFailures.get(event.threadId) ??
+                  new OrchestratorV2ReplaySessionError({
+                    threadId: event.threadId,
+                    detail:
+                      event.payload.lastError ?? `Provider session ${event.payload.id} failed.`,
+                  });
+                sessionFailures.set(event.threadId, error);
+                if (gateWait?.threadId === event.threadId) {
+                  Deferred.doneUnsafe(gateWait.failed, Effect.fail(error));
+                }
+              }),
+            ),
             Effect.andThen(
               releaseWatch !== undefined &&
                 stored.event.type === "provider-session.updated" &&
@@ -318,21 +376,45 @@ export function runOrchestratorV2Scenario(
         storedEventGroups.push(events);
       });
 
+      const requireHealthySession = (
+        threadId: ThreadId,
+      ): Effect.Effect<void, OrchestratorV2ReplaySessionError> => {
+        const failed = sessionFailures.get(threadId);
+        return failed === undefined ? Effect.void : Effect.fail(failed);
+      };
+
+      const waitForGatedFrame = <A, E, R>(
+        wait: Effect.Effect<A, E, R>,
+        threadId: ThreadId,
+      ): Effect.Effect<A, E | OrchestratorV2ReplaySessionError, R> =>
+        gate === undefined
+          ? wait
+          : Effect.suspend(() => {
+              const previousFailure = sessionFailures.get(threadId);
+              if (previousFailure !== undefined) return Effect.fail(previousFailure);
+              const failed = Deferred.makeUnsafe<never, OrchestratorV2ReplaySessionError>();
+              gateWait = { failed, threadId };
+              return Effect.raceFirst(wait, Deferred.await(failed)).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    gateWait = undefined;
+                  }),
+                ),
+              );
+            });
+
       const waitForPendingRuntimeRequest = (
         threadId: ThreadId,
         attemptsRemaining = SCENARIO_WAIT_ATTEMPTS,
         deadlineAt = scenarioWaitDeadline(),
-      ): Effect.Effect<
-        OrchestrationV2RuntimeRequest,
-        Orchestrator.OrchestratorV2Error | OrchestratorV2ScenarioStepError,
-        never
-      > =>
+      ): Effect.Effect<OrchestrationV2RuntimeRequest, ScenarioWaitError, never> =>
         Effect.gen(function* () {
           const projection = yield* orchestrator.getThreadProjection(threadId);
           const request = findPendingRuntimeRequest(projection);
           if (request !== undefined) {
             return request;
           }
+          yield* requireHealthySession(threadId);
           if (scenarioWaitExhausted(attemptsRemaining, deadlineAt)) {
             const runState = projection.runs.map((run) => `${run.id}:${run.status}`).join(",");
             return yield* new OrchestratorV2ScenarioStepError({
@@ -407,11 +489,7 @@ export function runOrchestratorV2Scenario(
         runId: OrchestrationV2Run["id"],
         attemptsRemaining = SCENARIO_WAIT_ATTEMPTS,
         deadlineAt = scenarioWaitDeadline(),
-      ): Effect.Effect<
-        void,
-        Orchestrator.OrchestratorV2Error | OrchestratorV2ScenarioStepError,
-        never
-      > =>
+      ): Effect.Effect<void, ScenarioWaitError, never> =>
         Effect.gen(function* () {
           const projection = yield* orchestrator.getThreadProjection(threadId);
           const run = projection.runs.find((candidate) => candidate.id === runId);
@@ -424,6 +502,7 @@ export function runOrchestratorV2Scenario(
           if (run?.status === "running" && providerTurn !== undefined) {
             return;
           }
+          yield* requireHealthySession(threadId);
           if (scenarioWaitExhausted(attemptsRemaining, deadlineAt)) {
             return yield* new OrchestratorV2ScenarioStepError({
               scenario: scenario.name,
@@ -440,17 +519,14 @@ export function runOrchestratorV2Scenario(
         status: OrchestrationV2Run["status"],
         attemptsRemaining = SCENARIO_WAIT_ATTEMPTS,
         deadlineAt = scenarioWaitDeadline(),
-      ): Effect.Effect<
-        void,
-        Orchestrator.OrchestratorV2Error | OrchestratorV2ScenarioStepError,
-        never
-      > =>
+      ): Effect.Effect<void, ScenarioWaitError, never> =>
         Effect.gen(function* () {
           const projection = yield* orchestrator.getThreadProjection(threadId);
           const run = projection.runs.find((candidate) => candidate.id === runId);
           if (run?.status === status) {
             return;
           }
+          if (status !== "failed") yield* requireHealthySession(threadId);
           if (scenarioWaitExhausted(attemptsRemaining, deadlineAt)) {
             return yield* new OrchestratorV2ScenarioStepError({
               scenario: scenario.name,
@@ -475,11 +551,7 @@ export function runOrchestratorV2Scenario(
         inSubagentThreads: boolean,
         attemptsRemaining = SCENARIO_WAIT_ATTEMPTS,
         deadlineAt = scenarioWaitDeadline(),
-      ): Effect.Effect<
-        void,
-        Orchestrator.OrchestratorV2Error | OrchestratorV2ScenarioStepError,
-        never
-      > =>
+      ): Effect.Effect<void, ScenarioWaitError, never> =>
         Effect.gen(function* () {
           const projection = yield* orchestrator.getThreadProjection(threadId);
           const matches = (item: OrchestrationV2TurnItem) =>
@@ -493,6 +565,7 @@ export function runOrchestratorV2Scenario(
               if (child.turnItems.some(matches)) return;
             }
           }
+          yield* requireHealthySession(threadId);
           if (scenarioWaitExhausted(attemptsRemaining, deadlineAt)) {
             return yield* new OrchestratorV2ScenarioStepError({
               scenario: scenario.name,
@@ -516,11 +589,7 @@ export function runOrchestratorV2Scenario(
         threadId: ThreadId,
         runId: OrchestrationV2Run["id"],
         attemptsRemaining = SCENARIO_WAIT_ATTEMPTS,
-      ): Effect.Effect<
-        void,
-        Orchestrator.OrchestratorV2Error | OrchestratorV2ScenarioStepError,
-        never
-      > =>
+      ): Effect.Effect<void, ScenarioWaitError, never> =>
         Effect.gen(function* () {
           const projection = yield* orchestrator.getThreadProjection(threadId);
           const run = projection.runs.find((candidate) => candidate.id === runId);
@@ -539,6 +608,7 @@ export function runOrchestratorV2Scenario(
             yield* waitForProviderBackgroundTasksCleared(threadId, providerThread.id);
             return;
           }
+          yield* requireHealthySession(threadId);
           if (attemptsRemaining <= 0) {
             options.replayGate?.release(label);
             return yield* new OrchestratorV2ScenarioStepError({
@@ -606,12 +676,15 @@ export function runOrchestratorV2Scenario(
         }
         while (true) {
           // Only the latest debounce receipt settles the run; late frames rearm it.
-          const armed = yield* Effect.promise(() =>
+          const waitForArm = Effect.promise(() =>
             gate.waitForFinishArmed(consumedFinishReceipts),
           ).pipe(
             Effect.timeoutOption(Duration.millis(SCENARIO_WAIT_DEADLINE_MS)),
             Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
           );
+          const armed = yield* step.status === "failed"
+            ? waitForArm
+            : waitForGatedFrame(waitForArm, step.threadId);
           if (Option.isNone(armed)) {
             const projection = yield* orchestrator.getThreadProjection(step.threadId);
             const run = projection.runs.find((candidate) => candidate.id === step.runId);
@@ -637,8 +710,12 @@ export function runOrchestratorV2Scenario(
 
       const releaseReplayGate = Effect.fn("scenario.releaseReplayGate")(function* (label: string) {
         const gate = options.replayGate;
+        // Legacy labels do not name a thread. Only use session fallback when its owner is clear.
+        const onlyThread = declaredThreadIds.length === 1 ? declaredThreadIds[0] : undefined;
+        const wait = Effect.promise(() => gate?.waitForReached(label) ?? Promise.resolve(false));
         const reached =
-          gate === undefined ? false : yield* Effect.promise(() => gate.waitForReached(label));
+          gate?.hasReached(label) === true ||
+          (yield* onlyThread === undefined ? wait : waitForGatedFrame(wait, onlyThread));
         if (!reached) {
           return yield* new OrchestratorV2ScenarioStepError({
             scenario: scenario.name,
@@ -677,9 +754,12 @@ export function runOrchestratorV2Scenario(
             const released = yield* Deferred.make<void>();
             releaseWatch = { threadId: step.awaitProviderSessionRelease, released };
             yield* TestClock.adjust(step.duration);
-            const settled = yield* Deferred.await(released).pipe(
-              Effect.timeoutOption(Duration.millis(SCENARIO_WAIT_DEADLINE_MS)),
-              Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+            const settled = yield* waitForGatedFrame(
+              Deferred.await(released).pipe(
+                Effect.timeoutOption(Duration.millis(SCENARIO_WAIT_DEADLINE_MS)),
+                Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+              ),
+              step.awaitProviderSessionRelease,
             );
             releaseWatch = undefined;
             if (Option.isNone(settled)) {
@@ -761,7 +841,7 @@ export function runOrchestratorV2Scenario(
       }
 
       const shellSnapshot = yield* orchestrator.getShellSnapshot();
-      const projectionThreadIds = new Set(collectProjectionThreadIds(scenario));
+      const projectionThreadIds = new Set(declaredThreadIds);
       for (const thread of shellSnapshot.threads) {
         projectionThreadIds.add(thread.id);
       }
@@ -783,9 +863,13 @@ export function runOrchestratorV2Scenario(
         shellSnapshot,
         capturedShellSnapshots,
       };
-    }),
-  ).pipe(
-    // Release held provider frames before shutdown so teardown cannot block on gates.
-    Effect.ensuring(Effect.sync(() => options.replayGate?.releaseAll())),
+    }).pipe((run) =>
+      gate === undefined
+        ? run
+        : Effect.raceFirst(gate.failure, run).pipe(
+            // Release held provider frames before the scenario scope starts shutting down.
+            Effect.ensuring(Effect.sync(gate.releaseAll)),
+          ),
+    ),
   );
 }

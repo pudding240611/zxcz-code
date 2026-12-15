@@ -2,11 +2,13 @@ import { describe, it } from "@effect/vitest";
 import type { ProviderReplayEntry } from "@t3tools/contracts";
 import { OPENCODE_PROVIDER, OPENCODE_SDK_PROTOCOL } from "@t3tools/provider-opencode/testing";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import { expect } from "vite-plus/test";
 
 import {
   OpenCodeOrchestratorReplayHarness,
   OpenCodeReplayController,
+  OpenCodeReplayMismatchError,
 } from "../Adapters/OpenCodeAdapterV2.testkit.ts";
 import {
   OPENCODE2_HTTP_PROTOCOL,
@@ -33,6 +35,37 @@ function runOpenCodeReplayFixture(input: ReplayFixtureCase) {
 
 describe("OpenCode replay fixtures", () => {
   itRunsReplayFixtures("opencode", runOpenCodeReplayFixture);
+
+  it.effect("reports the transport mismatch through provider-scope cleanup", () =>
+    Effect.gen(function* () {
+      const fixture = findReplayFixture("opencode_background_wake");
+      const driver = fixture?.providers[0];
+      expect(fixture).toBeDefined();
+      expect(driver).toBeDefined();
+      if (fixture === undefined || driver === undefined) return;
+      const result = yield* runOpenCodeReplayFixture({
+        fixtureName: fixture.name,
+        buildInput: fixture.buildInput,
+        driver,
+        transformTranscript: (transcript) => ({
+          ...transcript,
+          entries: transcript.entries.map((entry, index) =>
+            index === 0 && entry.type === "expect_outbound"
+              ? { ...entry, frame: { type: "synthetic-mismatch" } }
+              : entry,
+          ),
+        }),
+      }).pipe(Effect.result);
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) {
+        expect(result.failure).toBeInstanceOf(OpenCodeReplayMismatchError);
+        expect(result.failure).toMatchObject({
+          cursor: 0,
+          expected: { type: "synthetic-mismatch" },
+        });
+      }
+    }),
+  );
 
   it("keeps the first mismatched request when session cleanup follows", async () => {
     const expected = { type: "session.children", input: { sessionID: "root" } };

@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -15,6 +16,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import type { ProviderReplayGate } from "@t3tools/provider-testing/replayGate";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProviderAdapterDriverCreateError } from "@t3tools/provider-core/server/adapterDriver";
@@ -191,8 +193,11 @@ export class PiReplayController {
   private readonly processes: Array<PiReplayProcess> = [];
   private readonly transcript: PiRpcReplayTranscript;
 
-  constructor(transcript: PiRpcReplayTranscript) {
+  private readonly replayGate: ProviderReplayGate | undefined;
+
+  constructor(transcript: PiRpcReplayTranscript, replayGate?: ProviderReplayGate) {
     this.transcript = transcript;
+    this.replayGate = replayGate;
   }
 
   spawn(
@@ -322,9 +327,10 @@ export class PiReplayController {
     return emitted;
   }
 
-  private fail(cause: unknown): void {
+  private fail(cause: PiReplayMismatchError): void {
     if (this.failure !== null) return;
     this.failure = cause;
+    this.replayGate?.recordFailure(cause);
     for (const process of this.processes) Queue.endUnsafe(process.stdout);
   }
 }
@@ -414,7 +420,7 @@ export const PiOrchestratorReplayHarness: OrchestratorV2ProviderReplayHarness<
           }),
       ),
     ),
-  makeProviderAdapterRegistryLayer: (transcript) =>
+  makeProviderAdapterRegistryLayer: (transcript, options) =>
     layer({
       scenario: transcript.scenario,
       binaryPath: "pi",
@@ -422,8 +428,14 @@ export const PiOrchestratorReplayHarness: OrchestratorV2ProviderReplayHarness<
       spawner: Layer.effect(
         ChildProcessSpawner.ChildProcessSpawner,
         Effect.gen(function* () {
-          const controller = new PiReplayController(transcript);
-          yield* Effect.addFinalizer(() => Effect.sync(() => controller.assertComplete()));
+          const controller = new PiReplayController(transcript, options?.replayGate);
+          yield* Effect.addFinalizer((exit) =>
+            Effect.sync(() => {
+              if (Exit.isSuccess(exit) || options?.replayGate?.hasFailure() !== true) {
+                controller.assertComplete();
+              }
+            }),
+          );
           return makePiReplaySpawner(controller);
         }),
       ),

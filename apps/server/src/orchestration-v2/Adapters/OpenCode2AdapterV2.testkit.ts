@@ -8,6 +8,7 @@ import {
   type ProviderReplayTranscript,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -236,11 +237,13 @@ export const replayServer = (
   },
 ) =>
   Effect.gen(function* () {
-    const controller = new OpenCodeReplayController(transcript);
-    yield* Effect.addFinalizer(() =>
+    const controller = new OpenCodeReplayController(transcript, options?.replayGate);
+    yield* Effect.addFinalizer((exit) =>
       Effect.sync(() => {
         options?.replayGate?.releaseAll();
-        controller.assertComplete();
+        if (Exit.isSuccess(exit) || options?.replayGate?.hasFailure() !== true) {
+          controller.assertComplete();
+        }
       }),
     );
     const opencode = yield* OpenCode2Client.make.pipe(
