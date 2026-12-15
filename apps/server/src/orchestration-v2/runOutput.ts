@@ -41,7 +41,7 @@ export const isProviderCommand = (message: {
 export { isBuiltinMcpDisabledByEnv };
 
 export const BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE =
-  "Structured output requires built-in workspace MCP tools, which are disabled on this server (T3CODE_DISABLE_BUILTIN_MCP=1).";
+  "Structured output requires built-in workspace MCP tools, which are disabled on this server (ZXCZ_DISABLE_BUILTIN_MCP=1).";
 
 /** Why a message cannot be asked for a result under this schema, or null when it can. */
 export const outputRequestProblem = (
