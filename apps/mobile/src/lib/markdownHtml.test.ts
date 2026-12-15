@@ -110,6 +110,34 @@ describe("HTML in native Markdown", () => {
   });
 
   it.each([
+    ["Line 1<BR/>\r\nLine 2", ["Line 1", "LineBreak", "Line 2"]],
+    ["Line 1\n<br>Line 2", ["Line 1", "LineBreak", "Line 2"]],
+    ["Line 1<br><br>Line 2", ["Line 1", "LineBreak", "LineBreak", "Line 2"]],
+    ["Line 1<br> <br>Line 2", ["Line 1", "LineBreak", "LineBreak", "Line 2"]],
+    ["Line 1<br>\n  </br>\n  Line 2", ["Line 1", "LineBreak", "LineBreak", "Line 2"]],
+  ])("keeps an HTML link whole when %j breaks its line", async (label, expected) => {
+    const first = "https://example.com/preview-a";
+    const second = "https://example.com/preview-b";
+    for (const [markdown, urls] of [
+      [`See <a href="${first}">${label}</a> and <a href="${second}">${label}</a>`, [first, second]],
+      [`<a href="${first}">\n  ${label}\n</a>`, [first]],
+    ] as const) {
+      const native = markdownForNativeRendering(markdown, ENRICHED_INLINE_FILE_LINK_REGEX);
+      const tree = await parseMarkdown(native);
+      expect(tree.children).toHaveLength(1);
+      const links = tree.children?.[0]?.children?.filter(({ type }) => type === "Link");
+      expect(links?.map((node) => node.attributes?.url)).toEqual(urls);
+      expect(
+        links?.map((node) =>
+          node.children
+            ?.filter(({ type }) => type !== "SoftBreak")
+            .map(({ type, content }) => (type === "Text" ? content : type)),
+        ),
+      ).toEqual(urls.map(() => expected));
+    }
+  });
+
+  it.each([
     "one<p>two</p>",
     "one<div>two</div>",
     "one<summary>two</summary>",
