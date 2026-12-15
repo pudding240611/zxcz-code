@@ -1,6 +1,17 @@
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
 import type * as Duration from "effect/Duration";
 
+/** Replay controllers can pass their typed error through without substituting a wrapper. */
+export interface ProviderReplayFailure extends Error {
+  readonly _tag: string;
+}
+
 export interface ProviderReplayGate {
+  /** The first transport or session failure ends the replay; cleanup errors cannot replace it. */
+  readonly failure: Effect.Effect<never, ProviderReplayFailure>;
+  readonly recordFailure: (cause: ProviderReplayFailure) => void;
+  readonly hasFailure: () => boolean;
   readonly beforeEmit: (label: string | undefined, signal?: AbortSignal) => Promise<void>;
   readonly waitForReached: (label: string) => Promise<boolean>;
   readonly hasReached: (label: string) => boolean;
@@ -45,10 +56,16 @@ export function makeProviderReplayGate(labels: ReadonlyArray<string>): ProviderR
     });
   }
 
+  const failure = Deferred.makeUnsafe<never, ProviderReplayFailure>();
   const finishArmed: Array<Duration.Input> = [];
   const finishArmedWaiters: Array<() => void> = [];
 
   return {
+    failure: Deferred.await(failure),
+    recordFailure: (cause) => {
+      Deferred.doneUnsafe(failure, Effect.fail(cause));
+    },
+    hasFailure: () => Deferred.isDoneUnsafe(failure),
     recordFinishArmed: (debounce) => {
       finishArmed.push(debounce);
       for (const wake of finishArmedWaiters.splice(0)) wake();

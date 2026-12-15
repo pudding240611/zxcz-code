@@ -1,13 +1,15 @@
 import type { OpencodeClient } from "@opencode-ai/sdk/v2";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderReplayEntry, type ProviderReplayTranscript } from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
 import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import { OpenCodeAdapterV2Driver } from "@t3tools/provider-opencode/server";
 import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
+import type { ProviderReplayGate } from "@t3tools/provider-testing/replayGate";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -129,6 +131,8 @@ function materializeMessageIds(value: unknown, messageIds: ReadonlyMap<string, s
   );
 }
 
+const isOpenCodeReplayMismatchError = Schema.is(OpenCodeReplayMismatchError);
+
 export class OpenCodeReplayController {
   private cursor = 0;
   exited = false;
@@ -141,8 +145,11 @@ export class OpenCodeReplayController {
   private readonly transcript: ProviderReplayTranscript;
   private messageIds = new Map<string, string>();
 
-  constructor(transcript: ProviderReplayTranscript) {
+  private readonly replayGate: ProviderReplayGate | undefined;
+
+  constructor(transcript: ProviderReplayTranscript, replayGate?: ProviderReplayGate) {
     this.transcript = transcript;
+    this.replayGate = replayGate;
   }
 
   async expectOutbound(actual: unknown): Promise<void> {
@@ -306,7 +313,9 @@ export class OpenCodeReplayController {
   }
 
   private fail(cause: unknown): void {
+    if (this.failure !== null) return;
     this.failure = cause;
+    if (isOpenCodeReplayMismatchError(cause)) this.replayGate?.recordFailure(cause);
     for (const waiter of this.waiters) waiter();
     this.waiters.clear();
   }
@@ -369,14 +378,18 @@ function makeReplayClient(controller: OpenCodeReplayController): OpencodeClient 
   } as unknown as OpencodeClient;
 }
 
-function layerOpenCodeReplayRuntime(transcript: OpenCodeSdkReplayTranscript) {
+function layerOpenCodeReplayRuntime(
+  transcript: OpenCodeSdkReplayTranscript,
+  replayGate?: ProviderReplayGate,
+) {
   return Layer.effect(
     OpenCodeRuntime.OpenCodeRuntime,
     Effect.gen(function* () {
-      const controller = new OpenCodeReplayController(transcript);
-      yield* Effect.addFinalizer(() =>
+      const controller = new OpenCodeReplayController(transcript, replayGate);
+      yield* Effect.addFinalizer((exit) =>
         Effect.sync(() => {
-          controller.assertComplete();
+          if (Exit.isSuccess(exit) || replayGate?.hasFailure() !== true)
+            controller.assertComplete();
         }),
       );
       const client = makeReplayClient(controller);
@@ -422,7 +435,10 @@ function layerOpenCodeReplayRuntime(transcript: OpenCodeSdkReplayTranscript) {
   );
 }
 
-function layerOpenCodeProviderAdapterRegistryReplay(transcript: OpenCodeSdkReplayTranscript) {
+function layerOpenCodeProviderAdapterRegistryReplay(
+  transcript: OpenCodeSdkReplayTranscript,
+  options?: { readonly replayGate?: ProviderReplayGate },
+) {
   return ProviderAdapterRegistry.layerFromAdaptersEffect(
     OpenCodeAdapterV2Driver.create({
       instanceId: OPENCODE_DEFAULT_INSTANCE_ID,
@@ -434,7 +450,7 @@ function layerOpenCodeProviderAdapterRegistryReplay(transcript: OpenCodeSdkRepla
   ).pipe(
     Layer.provide(
       Layer.mergeAll(
-        layerOpenCodeReplayRuntime(transcript),
+        layerOpenCodeReplayRuntime(transcript, options?.replayGate),
         TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
         NodeServices.layer,
         IdAllocator.layer,
