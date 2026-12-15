@@ -460,3 +460,86 @@ it("enforces strict identifier, path, patch, and selector validation", () => {
     }),
   ).toMatchObject({ project: binding.remoteProject });
 });
+
+it("probes search_project_texts under webcodex v0.5.1 cli surface", async () => {
+  const calls: string[] = [];
+  const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+    };
+    calls.push(body.method);
+    if (body.method === "initialize") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
+        }),
+        { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "s1" } },
+      );
+    }
+    if (body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (body.method === "tools/list") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: "list_projects",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "read_files",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "search_project_texts",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "edit_project_files",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "run_shell",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "call_runtime_tool",
+                inputSchema: { type: "object", properties: { tool: { type: "string" } } },
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { content: [{ type: "text", text: "==> query 0\n" }], isError: false },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  });
+  try {
+    const listed = (await proxy.handle({ method: "tools/list", params: {} })) as {
+      tools: Array<{ name: string }>;
+    };
+    expect(listed.tools.map((tool) => tool.name)).toEqual([
+      "read_files",
+      "search_project_texts",
+      "edit_project_files",
+      "run_shell",
+    ]);
+    expect(calls).toContain("tools/call");
+  } finally {
+    proxy.close();
+  }
+});
