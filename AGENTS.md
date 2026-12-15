@@ -83,7 +83,7 @@ The maintainer runs one autonomous contributor (currently OpenAI Dot) that keeps
 - Work on `dot/<topic>` branches cut from the latest `main`, one problem per PR, opened as a Draft. Never stack branches or push to `main`.
 - Pick work in this order: open issues labeled [`dot`](https://github.com/pudding240611/zxcz-code/issues?q=is%3Aissue+is%3Aopen+label%3Adot) (lowest number first, comment to claim one, `Closes #N` in the PR), then red CI on `main`, then bug fixes with a missing regression test. Do not start features, settings, or surfaces that need a product decision.
 - Do not wait for review or green CI before starting the next item. If CI fails on one of your PRs, fix it on the same branch, then continue.
-- Pause when five of your Draft PRs are open, and resume once the maintainer closes or merges some.
+- Pause when 20 of your Draft PRs are open, and resume once the maintainer closes or merges some. Upstream ports (`upstream(...)` issues) follow the porting notes in the issue.
 - Before starting, check open issues and the last 30 PRs so you do not duplicate work.
 
 ## Documentation
