@@ -466,6 +466,15 @@ function unavailableRequirement(
   return error.reason === "missing-tool" ? requirement.missing : requirement.unauthenticated;
 }
 
+function pausedRepositoryReadMessage(
+  repository: string,
+  error: PullRequestProviderError | null | undefined,
+): string | undefined {
+  return error?.reason === "rate-limited" && error.retryAt !== undefined
+    ? `Reads of ${repository} are paused due to a rate limit. ${SourceControlRateLimit.retryHint(error.retryAt)}`
+    : undefined;
+}
+
 function providerDetail(
   requirementOf: UnavailableRequirementOf,
   error: PullRequestProviderError,
@@ -1459,10 +1468,14 @@ export const make = Effect.gen(function* () {
     const readable = selected.filter(({ host }) => viewers[host] !== undefined);
     const unreadable = selected
       .filter(({ host }) => viewers[host] === undefined)
-      .map(({ project, repository }) => ({
+      .map(({ project, repository, host }) => ({
         projectId: project.id,
         projectTitle: project.title,
-        message: `${repository} could not be read.`,
+        message:
+          pausedRepositoryReadMessage(
+            repository,
+            viewerResults.find((result) => result.host === host)?.error,
+          ) ?? `${repository} could not be read.`,
       }));
     if (readable.length === 0) {
       const listResult: PullRequestListResult = {
@@ -1564,9 +1577,10 @@ export const make = Effect.gen(function* () {
                     projectId: project.project.id,
                     projectTitle: project.project.title,
                     message:
-                      error.accessHint === undefined
+                      pausedRepositoryReadMessage(project.repository, error) ??
+                      (error.accessHint === undefined
                         ? `${project.repository} could not be read.`
-                        : `${project.repository} could not be read. ${error.accessHint}`,
+                        : `${project.repository} could not be read. ${error.accessHint}`),
                   },
                 ],
                 truncated: false,
