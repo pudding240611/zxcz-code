@@ -37,16 +37,24 @@ The runner must independently enforce project scope and deny access outside its 
 
 Keep deployment, runner upgrades and credentials outside the integration. Never restore
 the managed Hub, installer or deep integration removed by PR #22. Legacy placeholder
-records remain blocked. Three-provider acceptance against `agent:seattle:renewal-radar`
-follows the Git and job work.
+records remain blocked.
+
+Modules 1 and 2 have passed live three-provider acceptance (Codex, Claude, and Antigravity)
+against `agent:seattle:renewal-radar` on `v0.1.14-fork.39` (PR #47-#50), including:
+- `webcodex v0.5.1` CLI surface tool allowlisting (`search_project_texts`) and startup probing (PR #48);
+- `default_tools_approval_mode: "approve"` scoped exclusively to remote `mcp_servers.workspace` under Codex `approvalPolicy: "never"` (PR #49);
+- copying `antigravity-oauth-token` and `installation_id` into isolated per-run `remote-gemini-home` profiles (PR #50).
+Remote Git Adapter (Module 3) and Remote Job Bridge (Module 4) remain the next phase.
 
 ## Provisioning the first two modules
 
-Use a dedicated server project ID. Set its workspace root to an existing, empty physical
-directory ending in `/.zxcz-remote/<project-id>`. Mount it read-only and remove all write
-bits. Keep the parent under administrator control. Never repurpose a native thread or
-point the binding at a checkout. Add an entry to the server's state-directory
-`remote-workspace.json`, preserving all retired entries.
+Use a dedicated server project ID (register via `POST /api/projects/mutate` with an explicit
+`projectId` so it matches the placeholder basename; `zxcz project add` generates a random UUID).
+Set its workspace root to an existing, empty physical directory ending in
+`/.zxcz-remote/<project-id>`. Mount it read-only and remove all write bits (`chmod 0555`).
+Keep the parent under administrator control. Never repurpose a native thread or point the
+binding at a checkout. Add an entry to the server's state-directory `remote-workspace.json`,
+preserving all retired entries.
 
 ```json
 {

@@ -1,5 +1,7 @@
 # 隔离环境部署
 
+> **提示：** 若目标是**无 AI 账号的远端 Mac / VPS 直接开发**，请优先使用 [A+ 远程工作区架构](../REMOTE_WORKSPACES_A_PLUS.md)（仅在远端容器运行 `webcodex v0.5.1` Runner，AI CLI 集中在主控工作台）。本文档仅适用于需要独立运行完整 `zxcz` 服务端的隔离环境。
+
 模板在 Linux 容器内直接运行原生 `t3 serve`，不需要远程 Runner。每个环境只挂载一个授权检出和一个独立状态卷。镜像从固定的本仓库提交构建 Linux x64 或 ARM64 CLI；不依赖发布页同时提供两种架构。
 
 ## 三步启动
@@ -41,7 +43,7 @@
 服务只发布到宿主机 loopback。将 `PAIR_BASE` 设为客户端可达的 URL，使用与启动时相同的 Compose 文件、profile 和工程名：
 
 ```sh
-docker compose exec server t3 auth pairing create --ttl 5m --base-url "$PAIR_BASE"
+docker compose exec server zxcz auth pairing create --ttl 5m --base-url "$PAIR_BASE"
 ```
 
 - **本机或有 SSH 的 Mac：** 本机使用已发布端口的 loopback URL。远程 Mac 可用普通 SSH 到宿主机的本地端口转发，再使用 Mac 的 loopback URL。不要使用可能在宿主机另启服务的桌面 SSH 安装流程。
