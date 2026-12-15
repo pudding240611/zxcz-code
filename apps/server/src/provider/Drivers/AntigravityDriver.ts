@@ -353,11 +353,23 @@ export const AntigravityDriver: ProviderDriver<
             path.join(remoteConfigDir, "mcp_config.json"),
             '{"mcpServers":{}}\n',
           );
-          const tokenRaw = yield* fileSystem
-            .readFile(profile.tokenPath)
-            .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
-          if (tokenRaw !== undefined) {
-            yield* fileSystem.writeFile(remoteTokenPath, tokenRaw, { mode: 0o600 });
+          for (const [src, dst] of [
+            [profile.tokenPath, remoteTokenPath],
+            [
+              path.join(profile.acpDirectory, "antigravity-oauth-token"),
+              path.join(remoteAcpDir, "antigravity-oauth-token"),
+            ],
+            [
+              path.join(profile.acpDirectory, "installation_id"),
+              path.join(remoteAcpDir, "installation_id"),
+            ],
+          ] as const) {
+            const raw = yield* fileSystem
+              .readFile(src)
+              .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+            if (raw !== undefined) {
+              yield* fileSystem.writeFile(dst, raw, { mode: 0o600 });
+            }
           }
         }).pipe(
           Effect.mapError(
