@@ -187,6 +187,9 @@ describe("media path parsing", () => {
 describe("attachment preview classification", () => {
   it.each([
     ["example.json", "application/octet-stream", "text"],
+    [".bash_logout", "", "text"],
+    [".zlogout", "application/octet-stream", "text"],
+    [".bash_logout.bak", "", "unsupported"],
     ["report.pdf", "application/pdf", "pdf"],
     ["page.HTML", "", "html"],
     ["diagram.mmd", "", "mermaid"],
