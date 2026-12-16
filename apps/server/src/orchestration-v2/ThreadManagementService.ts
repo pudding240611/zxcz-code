@@ -892,13 +892,6 @@ const make = Effect.gen(function* () {
     ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
-      Effect.tap(() =>
-        (command.type === "thread.stop" || command.type === "run.interrupt") &&
-        sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-        sessions.remoteRoutes.hasPendingStop(command.threadId)
-          ? RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, command.threadId)
-          : Effect.void,
-      ),
     );
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
@@ -1499,12 +1492,34 @@ const make = Effect.gen(function* () {
         runId: input.runId,
       });
     }
+    const latestStartedRun = target.runs
+      .filter((candidate) => candidate.status !== "queued")
+      .reduce<OrchestrationV2Run | undefined>(
+        (current, candidate) =>
+          current === undefined || candidate.ordinal > current.ordinal ? candidate : current,
+        undefined,
+      );
     if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
       if (
+        latestActiveRun(target) === undefined &&
+        explicitRun.id === latestStartedRun?.id &&
         sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-        sessions.remoteRoutes.hasPendingStop(input.threadId)
+        !sessions.remoteRoutes.hasActiveRoute(input.threadId) &&
+        sessions.remoteRoutes.matchesPendingStopRun(input.threadId, explicitRun.id) &&
+        sessions.remoteRoutes.hasPendingStop(input.threadId) &&
+        !(yield* hasReceipt(input.commandId))
       ) {
-        yield* RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, input.threadId);
+        const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
+          sessions.remoteRoutes,
+          input.threadId,
+        );
+        if (!remoteStop.confirmed) {
+          return yield* new Orchestrator.OrchestratorDispatchError({
+            commandId: input.commandId,
+            commandType: "run.interrupt",
+            cause: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+          });
+        }
       }
       return {
         type: "already_terminal",
@@ -1527,9 +1542,22 @@ const make = Effect.gen(function* () {
       if (input.runId === undefined) {
         if (
           sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-          sessions.remoteRoutes.hasPendingStop(input.threadId)
+          !sessions.remoteRoutes.hasActiveRoute(input.threadId) &&
+          sessions.remoteRoutes.hasPendingStop(input.threadId) &&
+          !(yield* hasReceipt(input.commandId))
         ) {
-          yield* RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, input.threadId);
+          const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
+            sessions.remoteRoutes,
+            input.threadId,
+          );
+          if (!remoteStop.confirmed) {
+            return yield* new Orchestrator.OrchestratorDispatchError({
+              commandId: input.commandId,
+              commandType: "run.interrupt",
+              cause:
+                remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+            });
+          }
         }
         return { type: "no_active_run" } as const;
       }

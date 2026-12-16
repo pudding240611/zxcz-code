@@ -548,6 +548,35 @@ export function createMcpHttpClient(clientInput: {
   };
 }
 
+function extractRequestedJobControlIds(
+  name: string,
+  args: Readonly<Record<string, unknown>>,
+): ReadonlyArray<string> {
+  const ids: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === "string" && !ids.includes(value)) {
+      ids.push(value);
+    }
+  };
+  if (name === "stop_job") {
+    push(args.job_id);
+  } else if (name === "observe_jobs") {
+    if (Array.isArray(args.items)) {
+      for (const item of args.items) {
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          push((item as Record<string, unknown>).job_id);
+        }
+      }
+    }
+    if (Array.isArray(args.job_ids)) {
+      for (const id of args.job_ids) {
+        push(id);
+      }
+    }
+  }
+  return ids;
+}
+
 export async function connectWorkspace(
   binding: RemoteBinding,
   token: string,
@@ -627,6 +656,9 @@ export async function connectWorkspace(
     const timeoutMs = execute.has(name) ? executeTimeoutMs : toolTimeoutMs;
     const isExecuteTool = execute.has(name);
     const preparedArgs = policy.args(name, args, { injectProject });
+    const requestedJobControlIds = jobControl.has(name)
+      ? extractRequestedJobControlIds(name, record(preparedArgs))
+      : [];
     const execSeq = isExecuteTool ? tracker.beginExecute() : 0;
     let receivedResponse = false;
     let result: Record<string, unknown>;
@@ -644,7 +676,7 @@ export async function connectWorkspace(
     if (isExecuteTool) {
       policy.recordOwnedJobs(tracker.ingestExecuteOutput(result));
     } else if (jobControl.has(name)) {
-      tracker.ingestJobControlOutput(result);
+      tracker.ingestJobControlOutput(result, requestedJobControlIds);
     }
     return policy.redact(result, { reversible: sourceRead.has(name) });
   };

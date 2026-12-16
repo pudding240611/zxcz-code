@@ -219,6 +219,7 @@ it.effect("resolves the thread baseline after a second root run replaces scope o
         Layer.mergeAll(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getCheckpointContext: () => Effect.succeed(context),
+            getThreadShell: () => Effect.succeed(null),
           }),
           Layer.mock(CheckpointStore.CheckpointStore)({
             listAuthoredPaths: () => Effect.succeed(null),

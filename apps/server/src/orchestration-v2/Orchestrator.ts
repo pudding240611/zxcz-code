@@ -14445,6 +14445,61 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
+  const recordUnconfirmedRemoteStop = Effect.fnUntraced(function* (input: {
+    readonly command: Extract<
+      OrchestrationV2ServerCommand,
+      { readonly type: "run.interrupt" | "thread.stop" }
+    >;
+    readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
+    readonly thread: OrchestrationV2AppThread;
+    readonly run: OrchestrationV2Run;
+    readonly detail: string;
+    readonly now: DateTime.Utc;
+  }) {
+    const { command, events, thread, run, detail, now } = input;
+    if (run.rootNodeId === null || run.providerThreadId === null) return;
+    const itemId = idAllocator.derive.runSignalTurnItem({
+      runId: run.id,
+      signal: "remote-stop-unconfirmed",
+    });
+    const pendingItems = (yield* Ref.get(events)).flatMap((event) =>
+      event.type === "turn-item.updated" ? [event.payload] : [],
+    );
+    if (pendingItems.some((item) => item.id === itemId)) return;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "turn-item.updated",
+      threadId: thread.id,
+      runId: run.id,
+      nodeId: run.rootNodeId,
+      providerInstanceId: run.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: itemId,
+        threadId: thread.id,
+        runId: run.id,
+        nodeId: run.rootNodeId,
+        providerThreadId: run.providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: yield* nextTurnItemOrdinal({ thread, turnItems: pendingItems }),
+        status: "failed",
+        title: "Remote job stop unconfirmed",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "error",
+        failure: makeProviderFailure({
+          class: "provider_error",
+          message: detail,
+        }),
+      },
+    });
+  });
+
   const holdStoppedThread = Effect.fn("Orchestrator.holdStoppedThread")(function* (input: {
     readonly command: Extract<
       OrchestrationV2ServerCommand,
@@ -15336,6 +15391,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
       }
+      if (
+        otherProviderInterrupts.length === 0 &&
+        providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+        providerSessions.remoteRoutes.hasPendingStop(command.threadId)
+      ) {
+        const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
+          providerSessions.remoteRoutes,
+          command.threadId,
+        );
+        if (!remoteStop.confirmed) {
+          yield* recordUnconfirmedRemoteStop({
+            command,
+            events,
+            thread: projection.thread,
+            run,
+            detail: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+            now,
+          });
+        }
+      }
       yield* stopRemainingWork();
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
       return {
@@ -15381,10 +15456,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
         providerSessions.remoteRoutes.hasPendingStop(command.threadId)
       ) {
-        yield* RemoteBinding.prepareRemoteStopEffect(
+        const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
           providerSessions.remoteRoutes,
           command.threadId,
         );
+        if (!remoteStop.confirmed) {
+          yield* recordUnconfirmedRemoteStop({
+            command,
+            events,
+            thread: projection.thread,
+            run,
+            detail: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+            now,
+          });
+        }
       }
       yield* stopRemainingWork();
       yield* settleInterruptedRun({ command, projection, providerTurn, events, effects, now });
@@ -15753,6 +15838,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       stopScope !== undefined &&
       target === undefined &&
+      !(
+        providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+        providerSessions.remoteRoutes.hasPendingStop(command.threadId)
+      ) &&
       !eligibleRuns.some(
         (run) => run.status === "queued" || run.delegatedCompletion?.delivery != null,
       ) &&
@@ -15813,13 +15902,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: interrupted.cause,
       });
     }
+    const now = yield* DateTime.now;
     if (
       providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
       providerSessions.remoteRoutes.hasPendingStop(command.threadId)
     ) {
-      yield* RemoteBinding.prepareRemoteStopEffect(providerSessions.remoteRoutes, command.threadId);
+      const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
+        providerSessions.remoteRoutes,
+        command.threadId,
+      );
+      if (!remoteStop.confirmed) {
+        const detail =
+          remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
+        if (target === undefined) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: detail,
+          });
+        }
+        yield* recordUnconfirmedRemoteStop({
+          command,
+          events,
+          thread: projection.thread,
+          run: target,
+          detail,
+          now,
+        });
+      }
     }
-    const now = yield* DateTime.now;
     // Record that Stop reached the turn it could not interrupt and the thread's last executed
     // run, so a late tool call from their agent starts nothing.
     const executed = latestExecutedRun(eligibleRuns);

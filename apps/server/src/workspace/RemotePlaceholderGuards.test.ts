@@ -22,6 +22,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeOS from "node:os";
 import { expect } from "vite-plus/test";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -39,6 +42,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProvisioningService from "../vcs/VcsProvisioningService.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -758,5 +762,95 @@ effectIt.effect(
         );
         expect(uncReadErr._tag).toBe("WorkspacePathOutsideRootError");
       }).pipe(Effect.provide(nestedWfsLayer));
+
+      // Managed worktree allocation (path: null) rejects remote placeholder and retired destinations
+      // before invoking `git worktree add`.
+      const nativeRepo = p.join(nativeParent, "real-repo");
+      yield* fs.makeDirectory(nativeRepo, { recursive: true });
+      const spawnedCommands: string[] = [];
+      const mockSpawner = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
+          spawnedCommands.push(args.join(" "));
+          const stdout = args.includes("--git-common-dir") ? ".git\n" : "";
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.encodeText(Stream.make(stdout)),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const driver = yield* makeGitVcsDriverCore();
+        for (const worktreesDirectory of [env.placeholder, env.retiredRoot]) {
+          const err = yield* Effect.flip(
+            driver.createWorktree(
+              { cwd: nativeRepo, refName: "main", newRefName: "feat-remote-dest", path: null },
+              { worktreesDirectory },
+            ),
+          );
+          expect(err._tag).toBe("GitCommandError");
+        }
+        expect(spawnedCommands.some((cmd) => cmd.includes("worktree add"))).toBe(false);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(env.baseDir, env.baseDir),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              list: () =>
+                Effect.succeed([
+                  {
+                    projectId: env.projectId,
+                    title: "remote",
+                    hasCustomTitle: false,
+                    workspaceRoot: env.placeholder,
+                    defaultModelSelection: null,
+                    defaultThreadEnvMode: null,
+                    autoPull: false,
+                    faviconPath: null,
+                    projectIcon: null,
+                    scripts: [],
+                    trackedFolders: [],
+                    pinnedAt: null,
+                    archivedAt: null,
+                    createdAt: "2026-12-15T00:00:00Z" as never,
+                    updatedAt: "2026-12-15T00:00:00Z" as never,
+                    deletedAt: null,
+                  },
+                  {
+                    projectId: env.retiredProjectId,
+                    title: "retired",
+                    hasCustomTitle: false,
+                    workspaceRoot: env.retiredRoot,
+                    defaultModelSelection: null,
+                    defaultThreadEnvMode: null,
+                    autoPull: false,
+                    faviconPath: null,
+                    projectIcon: null,
+                    scripts: [],
+                    trackedFolders: [],
+                    pinnedAt: null,
+                    archivedAt: null,
+                    createdAt: "2026-12-15T00:00:00Z" as never,
+                    updatedAt: "2026-12-15T00:00:00Z" as never,
+                    deletedAt: null,
+                  },
+                ]),
+            }),
+          ).pipe(
+            Layer.provideMerge(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, mockSpawner)),
+            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(NodeCrypto.layer),
+          ),
+        ),
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );

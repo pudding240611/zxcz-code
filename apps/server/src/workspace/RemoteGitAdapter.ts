@@ -312,22 +312,6 @@ export function parseReadWorkspaceChangesOutput(text: string): {
       }
       continue;
     }
-    const statusMatch =
-      /^(?:(?:\?\?|!!|[MARCUDT][ MARCUDT?]|[ MARCUDT?][MARCUDT])|[MARCUDT]) (.+)$/.exec(line);
-    if (statusMatch) {
-      let filePath = statusMatch[1]!.trim();
-      const renameIndex = filePath.indexOf(" -> ");
-      if (renameIndex !== -1) {
-        filePath = filePath.slice(renameIndex + 4).trim();
-      }
-      if (filePath.startsWith('"') && filePath.endsWith('"') && filePath.length >= 2) {
-        filePath = filePath.slice(1, -1);
-      }
-      if (filePath && isSafeRelativePath(filePath) && !statusPaths.includes(filePath)) {
-        statusPaths.push(filePath);
-      }
-      continue;
-    }
     const statMatch = /^ (.+?)\s+\|\s+(\d+)\s*([+-]*)$/.exec(line);
     if (statMatch) {
       const filePath = statMatch[1]!.trim();
@@ -343,6 +327,23 @@ export function parseReadWorkspaceChangesOutput(text: string): {
       } else {
         stats.set(filePath, { insertions: 0, deletions: 0 });
       }
+      continue;
+    }
+    const statusMatch =
+      /^(?:(?:\?\?|!!|[MARCUDT][ MARCUDT?]|[ MARCUDT?][MARCUDT])|[MARCUDT]) (.+)$/.exec(line);
+    if (statusMatch) {
+      let filePath = statusMatch[1]!.trim();
+      const renameIndex = filePath.indexOf(" -> ");
+      if (renameIndex !== -1) {
+        filePath = filePath.slice(renameIndex + 4).trim();
+      }
+      if (filePath.startsWith('"') && filePath.endsWith('"') && filePath.length >= 2) {
+        filePath = filePath.slice(1, -1);
+      }
+      if (filePath && isSafeRelativePath(filePath) && !statusPaths.includes(filePath)) {
+        statusPaths.push(filePath);
+      }
+      continue;
     }
   }
 
@@ -1456,19 +1457,24 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
           const headerMatch = /^==> .+?(?::(\d+)-(\d+))? of (\d+) \(read_revision [^)]+\)$/.exec(
             firstLine,
           );
-          if (firstLine.startsWith("==> ") && !headerMatch) {
-            throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
-          }
           const rawBodyLines = headerMatch ? lines.slice(1) : lines;
           const bodyLines = rawBodyLines.at(-1) === "" ? rawBodyLines.slice(0, -1) : rawBodyLines;
-          const startLine = headerMatch?.[1] !== undefined ? Number(headerMatch[1]) : undefined;
-          const endLine = headerMatch?.[2] !== undefined ? Number(headerMatch[2]) : undefined;
-          const totalLines = headerMatch?.[3] !== undefined ? Number(headerMatch[3]) : undefined;
+          if (
+            (firstLine.startsWith("==> ") && !headerMatch) ||
+            bodyLines.at(-1) === "more lines available"
+          ) {
+            throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+          }
+          if (!headerMatch) {
+            throw new Error("Remote file response missing header.");
+          }
+          const startLine = headerMatch[1] !== undefined ? Number(headerMatch[1]) : undefined;
+          const endLine = headerMatch[2] !== undefined ? Number(headerMatch[2]) : undefined;
+          const totalLines = Number(headerMatch[3]);
           if (
             (startLine !== undefined && startLine > 1) ||
-            (endLine !== undefined && totalLines !== undefined && endLine < totalLines) ||
-            bodyLines.at(-1) === "more lines available" ||
-            (totalLines !== undefined && totalLines > 0 && bodyLines.length < totalLines)
+            (endLine !== undefined && endLine < totalLines) ||
+            (totalLines > 0 && bodyLines.length < totalLines)
           ) {
             throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
           }

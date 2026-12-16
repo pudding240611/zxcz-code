@@ -1505,6 +1505,7 @@ export const layer: Layer.Layer<
             ? { ...remote, access: "read-only" as const }
             : undefined;
       if (
+        !lease.release &&
         routes &&
         (abandonedTurn !== undefined ||
           routes.hasUnconfirmedStop(threadId) ||
@@ -1542,7 +1543,7 @@ export const layer: Layer.Layer<
         if (Option.isNone(prepared)) return yield* failRemote();
         const acquired = yield* Effect.try({
           try: () => {
-            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value);
+            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id);
           },
           catch: RemoteBinding.unavailable,
         }).pipe(Effect.result);

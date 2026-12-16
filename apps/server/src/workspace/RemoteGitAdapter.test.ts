@@ -622,14 +622,18 @@ effectIt.effect(
       ).toThrow();
       expect(
         parseReadWorkspaceChangesOutput(
-          "  indented commit note not a status line\n M docs/seattle/notes.md\nM src/single.ts\nT  src/typechange.ts",
+          "  indented commit note not a status line\n M docs/seattle/notes.md\nM src/single.ts\nT  src/typechange.ts\n M | 2 +-\n A | 3 +++",
         ),
       ).toMatchObject({
         files: [
+          { path: "M", insertions: 1, deletions: 1 },
+          { path: "A", insertions: 3, deletions: 0 },
           { path: "docs/seattle/notes.md", insertions: 0, deletions: 0 },
           { path: "src/single.ts", insertions: 0, deletions: 0 },
           { path: "src/typechange.ts", insertions: 0, deletions: 0 },
         ],
+        insertions: 4,
+        deletions: 1,
       });
 
       const transport = makeMcpFetch((tool, args) => {
@@ -740,6 +744,9 @@ effectIt.effect(
           if (itemPath === "bad-header.ts") {
             return { text: "==> bad-header unexpected format\nline1" };
           }
+          if (itemPath === "no-header.ts") {
+            return { text: "unexpected runner output without header" };
+          }
           return { text: `ok ${leakedUuid}\n/home/seattleuser/secret` };
         }
         return { text: "" };
@@ -831,6 +838,21 @@ effectIt.effect(
           );
           expect(truncErr.detail).toBe("Remote file exceeds expansion preview byte limit.");
         }
+        const noHeaderErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "new",
+              baseRef: "HEAD",
+              headRef: null,
+              oldPath: "no-header.ts",
+              newPath: "no-header.ts",
+            },
+            { transport },
+          ),
+        );
+        expect(noHeaderErr.detail).toBe("Failed to read remote file contents.");
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

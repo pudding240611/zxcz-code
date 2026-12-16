@@ -1,4 +1,4 @@
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -145,6 +145,7 @@ interface RouteEntry {
   readonly binding: RemoteBinding;
   readonly proxy: Proxy;
   readonly lease: symbol;
+  readonly ownerRunId: RunId | undefined;
   released: boolean;
   stopping: Promise<RemoteStopResult> | undefined;
   unconfirmedStop: boolean;
@@ -214,6 +215,21 @@ export class RemoteRoutes {
           entry.stopping !== undefined
       : false;
   }
+  matchesPendingStopRun(thread: ThreadId, runId: RunId): boolean {
+    const active = this.routes.get(thread);
+    if (
+      active !== undefined &&
+      active !== null &&
+      active.ownerRunId !== undefined &&
+      active.ownerRunId !== runId
+    ) {
+      return false;
+    }
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    return entry !== undefined && (entry.ownerRunId === undefined || entry.ownerRunId === runId);
+  }
   retireConfirmedRoute(thread: ThreadId): void {
     const active = this.routes.get(thread);
     if (active === undefined || active === null) return;
@@ -262,8 +278,10 @@ export class RemoteRoutes {
         }))
         .then((result) => {
           entry.stopping = undefined;
-          entry.unconfirmedStop = !result.confirmed;
-          if (result.confirmed) {
+          const stillPending = Boolean(entry.proxy.hasPendingStopWork?.());
+          const confirmedClean = result.confirmed && !stillPending;
+          entry.unconfirmedStop = !confirmedClean;
+          if (confirmedClean) {
             if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
               this.pendingStopEntries.delete(thread);
             }
@@ -274,8 +292,13 @@ export class RemoteRoutes {
             ) {
               this.writers.delete(entry.binding.remoteProject);
             }
+            return result;
           }
-          return result;
+          return {
+            ...result,
+            confirmed: false,
+            detail: result.detail ?? "Remote workspace still has pending work.",
+          };
         })
         .finally(() => {
           entry.stopping = undefined;
@@ -283,7 +306,7 @@ export class RemoteRoutes {
     }
     return entry.stopping;
   }
-  bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy) {
+  bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy, ownerRunId?: RunId) {
     const target = binding.remoteProject;
     const current = this.routes.get(thread);
     const priorPending = this.pendingStopEntries.get(thread);
@@ -321,6 +344,7 @@ export class RemoteRoutes {
       binding,
       proxy,
       lease,
+      ownerRunId,
       released: false,
       stopping: undefined,
       unconfirmedStop: false,
