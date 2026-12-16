@@ -1669,6 +1669,63 @@ effectIt.effect(
         ]);
         expect(addedBr?.diff).toContain("--- /dev/null\n+++ b/chain-d.ts");
         expect(addedBr?.diff).not.toContain("rename from chain-c.ts");
+
+        // 5. Exhausted feature-branch log with no matching base ref marks incomplete and truncated instead of returning empty complete diff.
+        const divergentTransport = makeMcpFetch(
+          (toolName, args) => {
+            if (toolName === "read_git_log") {
+              return {
+                text: JSON.stringify({
+                  commits: [
+                    {
+                      hash: headSha,
+                      subject: "divergent feature commit",
+                      author_date: "2026-12-16T00:00:00Z",
+                      refs: ["HEAD", "feat/divergent"],
+                    },
+                  ],
+                  truncated: false,
+                }),
+              };
+            }
+            const requestedPaths = Array.isArray(args.paths)
+              ? (args.paths as Array<string>)
+              : undefined;
+            const wtFiles = [
+              {
+                path: "feat.ts",
+                old_path: null,
+                status: "modified",
+                kind: "tracked",
+                additions: 1,
+                deletions: 0,
+                hunks: [
+                  {
+                    diff: "@@ -1,0 +1,1 @@\n+divergent",
+                    header: "@@ -1,0 +1,1 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+            ].filter((f) => !requestedPaths || requestedPaths.includes(f.path));
+            return {
+              text: JSON.stringify({
+                diff: { files: wtFiles, has_more: false, truncated: false },
+                files: wtFiles,
+                summary: { branch: "feat/divergent", head_commit: headSha, non_git_project: false },
+              }),
+            };
+          },
+          ["call_runtime_tool", "list_project_files"],
+        );
+        const divergentPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport: divergentTransport },
+        );
+        const divergentBr = divergentPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(divergentPreview?.incomplete).toBe(true);
+        expect(divergentBr?.truncated).toBe(true);
+        expect(divergentBr?.mergeBase).toBeUndefined();
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

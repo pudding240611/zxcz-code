@@ -85,6 +85,7 @@ import {
   resolveProviderInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
   type ProviderSessionId,
+  NonNegativeInt,
   RunId,
   RuntimeMode,
   ThreadLinkedPullRequest,
@@ -156,7 +157,14 @@ import {
   resolveMessageDispatch,
   resolveMessageDispatchIntent,
 } from "./CommandPolicy.ts";
-import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
+import {
+  CommandReceiptStoreV2,
+  type CommandReceiptV2,
+  isOrchestratorPendingRemoteStopError,
+  normalizePendingStopReceiptError,
+  ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX,
+  parseOrchestratorPendingRemoteStopTarget,
+} from "./CommandReceiptStore.ts";
 import {
   ContextHandoffServiceV2,
   readForkHistoryItems,
@@ -15066,11 +15074,98 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return;
   });
 
+  const PRE_RESERVATION_WRITE_FAILED = Symbol("OrchestratorPreReservationWriteFailed");
+  const markPreReservationFailure = <T extends object>(err: T): T => {
+    Object.defineProperty(err, PRE_RESERVATION_WRITE_FAILED, { value: true });
+    return err;
+  };
+  const isPreReservationWriteError = (value: unknown): boolean =>
+    Boolean(
+      value &&
+      typeof value === "object" &&
+      (value as Record<symbol, unknown>)[PRE_RESERVATION_WRITE_FAILED] === true,
+    );
+
+  const reserveRemoteStopBeforeSideEffect = (input: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly commandType: OrchestrationV2ServerCommand["type"];
+    readonly targetRunId: RunId | undefined;
+    readonly now: DateTime.Utc;
+  }) =>
+    commandReceipts
+      .insertIfAbsent({
+        commandId: input.commandId,
+        threadId: input.threadId,
+        commandType: input.commandType,
+        acceptedAt: input.now,
+        resultSequence: NonNegativeInt.make(0),
+        status: "rejected",
+        error: `${ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX}${input.targetRunId ?? "none"}`,
+      })
+      .pipe(
+        Effect.mapError((cause) =>
+          markPreReservationFailure(
+            new OrchestratorDispatchError({
+              commandId: input.commandId,
+              commandType: input.commandType,
+              cause,
+            }),
+          ),
+        ),
+        Effect.flatMap((inserted) =>
+          inserted
+            ? Effect.void
+            : commandReceipts.getByCommandId(input.commandId).pipe(
+                Effect.mapError((cause) =>
+                  markPreReservationFailure(
+                    new OrchestratorDispatchError({
+                      commandId: input.commandId,
+                      commandType: input.commandType,
+                      cause,
+                    }),
+                  ),
+                ),
+                Effect.flatMap((existing) =>
+                  Effect.gen(function* () {
+                    if (
+                      Option.isSome(existing) &&
+                      existing.value.threadId === input.threadId &&
+                      isOrchestratorPendingRemoteStopError(existing.value.error)
+                    ) {
+                      return;
+                    }
+                    if (Option.isSome(existing) && existing.value.threadId !== input.threadId) {
+                      return yield* markPreReservationFailure(
+                        new OrchestratorCommandIdConflictError({
+                          commandId: input.commandId,
+                          commandType: input.commandType,
+                          receiptThreadId: existing.value.threadId,
+                          commandThreadId: input.threadId,
+                        }),
+                      );
+                    }
+                    return yield* markPreReservationFailure(
+                      new OrchestratorDispatchError({
+                        commandId: input.commandId,
+                        commandType: input.commandType,
+                        cause: Option.isNone(existing)
+                          ? "Conflicting receipt is not a thread command receipt."
+                          : "Conflicting command receipt already exists.",
+                      }),
+                    );
+                  }),
+                ),
+              ),
+        ),
+      );
+
   const dispatchRunInterrupt = Effect.fn("Orchestrator.dispatchRunInterrupt")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "run.interrupt" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     targetSubagentIdsOut?: Ref.Ref<ReadonlyArray<NodeId> | undefined>,
+    outerCommandType: OrchestrationV2ServerCommand["type"] = command.type,
   ) {
     const projection = yield* loadProjectionForCommand(
       command,
@@ -15403,6 +15498,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
         providerSessions.remoteRoutes.hasPendingStop(command.threadId)
       ) {
+        yield* reserveRemoteStopBeforeSideEffect({
+          commandId: command.commandId,
+          threadId: command.threadId,
+          commandType: outerCommandType,
+          targetRunId: run.id,
+          now,
+        });
         const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
           providerSessions.remoteRoutes,
           command.threadId,
@@ -15464,6 +15566,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
         providerSessions.remoteRoutes.hasPendingStop(command.threadId)
       ) {
+        yield* reserveRemoteStopBeforeSideEffect({
+          commandId: command.commandId,
+          threadId: command.threadId,
+          commandType: outerCommandType,
+          targetRunId: run.id,
+          now,
+        });
         const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
           providerSessions.remoteRoutes,
           command.threadId,
@@ -15722,11 +15831,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           interruptEvents,
           interruptEffects,
+          undefined,
+          command.type,
         ),
       );
       // A failed interrupt may have written part of its events, so they are kept apart.
       // The queued command then waits for the turn to end.
       if (Exit.isFailure(interrupted)) {
+        if (isPreReservationWriteError(Cause.squash(interrupted.cause))) {
+          return yield* Effect.failCause(interrupted.cause);
+        }
         yield* Effect.logWarning("queued command could not stop the running turn", {
           threadId: command.threadId,
           runId: targetRunId,
@@ -15893,6 +16007,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           interruptEvents,
           interruptEffects,
+          undefined,
+          command.type,
         ),
       );
       // A failed interrupt may have written part of its events, so they are kept apart.
@@ -15904,6 +16020,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* cancelIdleOrphans({ command, events, projection });
         yield* stopDelegatedTasks;
         return interrupted.value;
+      }
+      if (isPreReservationWriteError(Cause.squash(interrupted.cause))) {
+        return yield* Effect.failCause(interrupted.cause);
       }
       yield* Effect.logWarning("thread.stop could not interrupt the running turn", {
         threadId: command.threadId,
@@ -15923,6 +16042,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
       providerSessions.remoteRoutes.hasPendingStop(command.threadId)
     ) {
+      const stopOwnerRunId =
+        providerSessions.remoteRoutes.getStopTargetOwnerRunId(command.threadId) ??
+        target?.id ??
+        executed?.id ??
+        latestRun?.id ??
+        undefined;
+      yield* reserveRemoteStopBeforeSideEffect({
+        commandId: command.commandId,
+        threadId: command.threadId,
+        commandType: command.type,
+        targetRunId: stopOwnerRunId,
+        now,
+      });
       const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
         providerSessions.remoteRoutes,
         command.threadId,
@@ -17847,7 +17979,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
         commandType: command.type,
-        detail: receipt.error ?? "Previously rejected.",
+        detail: normalizePendingStopReceiptError(receipt.error) ?? "Previously rejected.",
       });
     }
     const dispatchThreadId = commandThreadId(command);
@@ -18045,7 +18177,55 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
     if (Option.isSome(existingReceipt)) {
-      return yield* replayCommandReceipt(command, existingReceipt.value);
+      if (isOrchestratorPendingRemoteStopError(existingReceipt.value.error)) {
+        const dispatchThreadId = commandThreadId(command);
+        if (existingReceipt.value.threadId !== dispatchThreadId) {
+          return yield* new OrchestratorCommandIdConflictError({
+            commandId: command.commandId,
+            commandType: command.type,
+            receiptThreadId: existingReceipt.value.threadId,
+            commandThreadId: dispatchThreadId,
+          });
+        }
+        const rawTarget = parseOrchestratorPendingRemoteStopTarget(existingReceipt.value.error);
+        const reservedRunId = rawTarget !== null ? RunId.make(rawTarget) : null;
+        let recoverable =
+          existingReceipt.value.commandType === command.type &&
+          reservedRunId !== null &&
+          (command.type === "thread.stop" ||
+            (command.type === "run.interrupt" && command.runId === reservedRunId));
+        if (recoverable) {
+          const currentRecords = yield* projectionStore
+            .getThreadRecords(dispatchThreadId, ["runs"])
+            .pipe(mapDispatchError(command));
+          const latestNonQueued = currentRecords.runs.findLast((r) => r.status !== "queued");
+          const routeOwner =
+            providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+            providerSessions.remoteRoutes.hasPendingStop(dispatchThreadId)
+              ? providerSessions.remoteRoutes.getStopTargetOwnerRunId(dispatchThreadId)
+              : undefined;
+          recoverable =
+            latestNonQueued?.id === reservedRunId &&
+            (routeOwner === undefined || routeOwner === reservedRunId || routeOwner === null);
+        }
+        if (!recoverable) {
+          const detail = "Remote runner did not confirm that running jobs stopped.";
+          yield* mapDispatchError(command)(
+            commandReceipts.upsert({
+              ...existingReceipt.value,
+              status: "rejected",
+              error: detail,
+            }),
+          );
+          return yield* new OrchestratorCommandPreviouslyRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            detail,
+          });
+        }
+      } else {
+        return yield* replayCommandReceipt(command, existingReceipt.value);
+      }
     }
 
     // Recheck under the lock; the user may have raised modes since sender preflight.
@@ -18119,6 +18299,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
+            isPreReservationWriteError(cause) ||
             (cause._tag === "OrchestratorDispatchError" &&
               cause.cause === BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE)
           ) {
@@ -18207,6 +18388,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandType: command.type,
             cause: "Conflicting receipt is not a thread command receipt.",
           });
+        }
+        if (
+          receipt.value.threadId === commandThreadId(command) &&
+          isOrchestratorPendingRemoteStopError(receipt.value.error)
+        ) {
+          yield* mapDispatchError(command)(
+            commandReceipts.upsert({
+              commandId: command.commandId,
+              threadId: commandThreadId(command),
+              commandType: command.type,
+              acceptedAt: yield* DateTime.now,
+              resultSequence,
+              status: "accepted",
+              error: null,
+            }),
+          );
+          return {
+            sequence: resultSequence,
+            storedEvents: [],
+          } satisfies OrchestratorV2DispatchResult;
         }
         return yield* replayCommandReceipt(command, receipt.value);
       }
@@ -18302,7 +18503,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
         commandType: command.type,
-        detail: committed.receipt.error ?? "Previously rejected.",
+        detail: normalizePendingStopReceiptError(committed.receipt.error) ?? "Previously rejected.",
       });
     }
     // A concurrent command with this id for another thread can commit first,

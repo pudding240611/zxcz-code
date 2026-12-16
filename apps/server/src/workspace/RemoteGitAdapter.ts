@@ -1909,7 +1909,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               }
 
               if (!explicitBaseRef && !baseCommit && headCommit) {
-                if (logExhausted) {
+                if (logExhausted && (branchLabel === "main" || branchLabel === "master")) {
                   resolvedBaseLabel = null;
                   baseCommit = headCommit;
                 } else {

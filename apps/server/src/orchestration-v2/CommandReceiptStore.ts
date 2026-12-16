@@ -40,6 +40,34 @@ export type CommandReceiptStoreV2Error = typeof CommandReceiptStoreV2Error.Type;
 export const CommandReceiptV2Status = Schema.Literals(["accepted", "rejected"]);
 export type CommandReceiptV2Status = typeof CommandReceiptV2Status.Type;
 
+export const IDLE_REMOTE_STOP_PENDING_PREFIX = "__zxcz_idle_remote_stop_pending__:";
+export const ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX = "__zxcz_remote_stop_pending__:";
+
+export const isIdlePendingRemoteStopError = (error: string | null): boolean =>
+  error !== null &&
+  (error === "__zxcz_idle_remote_stop_pending__" ||
+    error.startsWith(IDLE_REMOTE_STOP_PENDING_PREFIX));
+
+export const parseIdlePendingRemoteStopTarget = (error: string | null): string | null => {
+  if (error === null || !error.startsWith(IDLE_REMOTE_STOP_PENDING_PREFIX)) return null;
+  const raw = error.slice(IDLE_REMOTE_STOP_PENDING_PREFIX.length);
+  return raw.length > 0 && raw !== "none" ? raw : null;
+};
+
+export const isOrchestratorPendingRemoteStopError = (error: string | null): boolean =>
+  error !== null && error.startsWith(ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX);
+
+export const parseOrchestratorPendingRemoteStopTarget = (error: string | null): string | null => {
+  if (error === null || !error.startsWith(ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX)) return null;
+  const raw = error.slice(ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX.length);
+  return raw.length > 0 && raw !== "none" ? raw : null;
+};
+
+export const normalizePendingStopReceiptError = (error: string | null): string | null =>
+  isIdlePendingRemoteStopError(error) || isOrchestratorPendingRemoteStopError(error)
+    ? "Remote runner did not confirm that running jobs stopped."
+    : error;
+
 export const CommandReceiptV2 = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,

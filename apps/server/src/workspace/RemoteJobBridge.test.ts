@@ -1,5 +1,7 @@
 import {
   CommandId,
+  CheckpointScopeId,
+  MessageId,
   type ModelSelection,
   NodeId,
   NonNegativeInt,
@@ -15,6 +17,9 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -22,26 +27,41 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { it as effectIt } from "@effect/vitest";
 import { expect, it, vi } from "vite-plus/test";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as CheckpointService from "../orchestration-v2/CheckpointService.ts";
+import * as CommandPolicy from "../orchestration-v2/CommandPolicy.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
+import * as ProviderSwitchService from "../orchestration-v2/ProviderSwitchService.ts";
 import * as ProviderTurnControlService from "../orchestration-v2/ProviderTurnControlService.ts";
+import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
+import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadViewers from "../orchestration-v2/ThreadViewers.ts";
+import * as TurnItemPositionStore from "../orchestration-v2/TurnItemPositionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { prepareRemoteStopEffect, RemoteRoutes, type RemoteBinding } from "./RemoteBinding.ts";
 import { connectWorkspace } from "./RemotePolicy.ts";
+import * as TaskFolderStore from "./TaskFolderStore.ts";
 
 const binding: RemoteBinding = {
   workspaceKind: "remote",
@@ -5120,3 +5140,722 @@ it("treats malformed JSON-RPC error envelopes and empty execute results as ambig
     nowSpy.mockRestore();
   }
 });
+
+it("retains writer exclusion on ambiguous/leading-newline/truncated execute outputs, strict jsonrpc 2.0 violations, and queued FIFO order", async () => {
+  const routes = new RemoteRoutes();
+  const thread1 = ThreadId.make("thread-ambig-exec-1");
+  const thread2 = ThreadId.make("thread-ambig-exec-2");
+  const editOrder: string[] = [];
+  const stoppedIds: string[] = [];
+  let releaseFirstEdit!: () => void;
+  let firstEditEntered!: () => void;
+  const firstEditEnteredPromise = new Promise<void>((res) => {
+    firstEditEntered = res;
+  });
+  let mode:
+    | "leading-newline-running"
+    | "truncated-json"
+    | "missing-jsonrpc"
+    | "jsonrpc-1"
+    | "error-false"
+    | "error-float-code"
+    | "fifo-edits" = "leading-newline-running";
+
+  const makeProxy = async (sessionId: string) =>
+    connectWorkspace(
+      binding,
+      "tok",
+      async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: number;
+          method: string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        if (req.method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            },
+            { headers: { "mcp-session-id": sessionId } },
+          );
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              tools: [
+                ...ALL_TOOLS,
+                {
+                  name: "edit_project_files",
+                  inputSchema: {
+                    type: "object",
+                    properties: { project: { type: "string" }, content: { type: "string" } },
+                  },
+                },
+              ],
+            },
+          });
+        }
+        if (req.params?.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text:
+                    mode === "leading-newline-running"
+                      ? "\npending\njob_id: wc_job_bg\ncommand_execution_state: running\n"
+                      : '{"status":"running",',
+                },
+              ],
+            },
+          });
+        }
+        if (req.params?.name === "edit_project_files") {
+          if (mode === "missing-jsonrpc") {
+            return Response.json({
+              id: req.id,
+              result: { content: [{ type: "text", text: "ok" }] },
+            });
+          }
+          if (mode === "jsonrpc-1") {
+            return Response.json({
+              jsonrpc: "1.0",
+              id: req.id,
+              result: { content: [{ type: "text", text: "ok" }] },
+            });
+          }
+          if (mode === "error-false") {
+            return Response.json({ jsonrpc: "2.0", id: req.id, error: false });
+          }
+          if (mode === "error-float-code") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: { code: 1.5, message: "bad code" },
+            });
+          }
+          const tag = String(req.params.arguments?.content ?? "");
+          editOrder.push(tag);
+          if (tag === "M0") {
+            firstEditEntered();
+            await new Promise<void>((res) => {
+              releaseFirstEdit = res;
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text: `edited ${tag}` }] },
+          });
+        }
+        if (
+          req.params?.name === "call_runtime_tool" &&
+          req.params.arguments?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: stoppedIds.includes("wc_job_bg")
+                    ? "No jobs.\n"
+                    : "wc_job_bg | running | sleep 30\nproject: agent:seattle:renewal-radar",
+                },
+              ],
+            },
+          });
+        }
+        if (req.params?.name === "stop_job") {
+          const id = String(req.params.arguments?.job_id ?? "");
+          stoppedIds.push(id);
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        }
+        if (req.params?.name === "observe_jobs") {
+          const id = String(
+            (req.params.arguments?.items as Array<{ job_id: string }> | undefined)?.[0]?.job_id ??
+              "",
+          );
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: `stopped\njob_id: ${id}\ncommand_execution_state: stopped\n`,
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { content: [{ type: "text", text: "==> query 0\n" }] },
+        });
+      },
+      { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: 2_000 },
+    );
+
+  // 1. Leading newline / truncated JSON execute outputs keep exclusion until stopped via list_jobs.
+  for (const execMode of ["leading-newline-running", "truncated-json"] as const) {
+    mode = execMode;
+    stoppedIds.length = 0;
+    const pExec = await makeProxy(`s-${execMode}`);
+    const rel = routes.bind(thread1, binding, pExec);
+    await pExec.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: execMode } },
+    });
+    expect(pExec.hasPendingStopWork()).toBe(true);
+    rel();
+    expect(() => routes.bind(thread2, binding, pExec)).toThrow(/busy/i);
+    const stopRes = await routes.prepareStop(thread1);
+    expect(stopRes.confirmed).toBe(true);
+    if (execMode === "leading-newline-running") {
+      expect(stoppedIds).toContain("wc_job_bg");
+    }
+    pExec.close();
+  }
+
+  // 2. Missing jsonrpc, jsonrpc: "1.0", error: false, and non-integer error code keep exclusion.
+  let virtualNow = 20_000;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+  try {
+    for (const badRpcMode of [
+      "missing-jsonrpc",
+      "jsonrpc-1",
+      "error-false",
+      "error-float-code",
+    ] as const) {
+      mode = badRpcMode;
+      const badProxy = await makeProxy(`s-${badRpcMode}`);
+      const rel = routes.bind(thread1, binding, badProxy);
+      await expect(
+        badProxy.handle({
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: { content: "x" } },
+        }),
+      ).rejects.toThrow(/denied or unavailable/i);
+      expect(badProxy.hasPendingStopWork()).toBe(true);
+      rel();
+      expect(() => routes.bind(thread2, binding, badProxy)).toThrow(/busy/i);
+      expect((await routes.prepareStop(thread1)).confirmed).toBe(false);
+      virtualNow += 5_000;
+      expect((await routes.prepareStop(thread1)).confirmed).toBe(true);
+      badProxy.close();
+    }
+  } finally {
+    nowSpy.mockRestore();
+  }
+
+  // 3. Queued waiter B acquires write slot ahead of newcomer C arriving when M0 resolves.
+  mode = "fifo-edits";
+  const fifoProxy = await makeProxy("s-fifo");
+  const editM0 = fifoProxy.handle({
+    method: "tools/call",
+    params: { name: "edit_project_files", arguments: { content: "M0" } },
+  });
+  await firstEditEnteredPromise;
+  const editB = fifoProxy.handle({
+    method: "tools/call",
+    params: { name: "edit_project_files", arguments: { content: "B" } },
+  });
+  await Promise.resolve();
+  releaseFirstEdit();
+  const editC = fifoProxy.handle({
+    method: "tools/call",
+    params: { name: "edit_project_files", arguments: { content: "C" } },
+  });
+  await Promise.all([editM0, editB, editC]);
+  expect(editOrder).toEqual(["M0", "B", "C"]);
+  fifoProxy.close();
+});
+
+effectIt.effect(
+  "enforces target run ownership on SQLite idle interrupt recovery and pre-admission reservation for thread.stop",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("p-sqlite-stop");
+      const stoppedJobs: string[] = [];
+
+      const makeJobProxy = (jobId: string, sessionId: string) =>
+        Effect.promise(() =>
+          connectWorkspace(
+            binding,
+            "tok",
+            async (_url, init) => {
+              const req = JSON.parse(String(init?.body ?? "{}")) as {
+                id?: number;
+                method: string;
+                params?: { name?: string; arguments?: Record<string, unknown> };
+              };
+              if (req.method === "initialize") {
+                return Response.json(
+                  {
+                    jsonrpc: "2.0",
+                    id: req.id,
+                    result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+                  },
+                  { headers: { "mcp-session-id": sessionId } },
+                );
+              }
+              if (req.method === "notifications/initialized") {
+                return new Response(null, { status: 202 });
+              }
+              if (req.method === "tools/list") {
+                return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
+              }
+              if (req.params?.name === "run_shell") {
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    content: [
+                      {
+                        type: "text",
+                        text: `pending\njob_id: ${jobId}\ncommand_execution_state: running\n`,
+                      },
+                    ],
+                  },
+                });
+              }
+              if (req.params?.name === "stop_job") {
+                stoppedJobs.push(String(req.params.arguments?.job_id ?? ""));
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+                });
+              }
+              if (req.params?.name === "observe_jobs") {
+                const observedId = String(
+                  (req.params.arguments?.items as Array<{ job_id: string }> | undefined)?.[0]
+                    ?.job_id ?? "",
+                );
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    content: [
+                      {
+                        type: "text",
+                        text: `stopped\njob_id: ${observedId}\ncommand_execution_state: stopped\n`,
+                      },
+                    ],
+                  },
+                });
+              }
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { content: [{ type: "text", text: "==> query 0\n" }] },
+              });
+            },
+            { stopTimeoutMs: 1_000 },
+          ),
+        );
+
+      // 1. Real SQLite idle interrupt recovery: after Run A's reservation upsert fails and Run B completes with wc_job_B,
+      //    retrying A's commandId (without runId) after reconstructing ThreadManagementService refuses to stop wc_job_B.
+      const dbIdle = SqlitePersistence.layerMemory;
+      const sharedIdleLayer = Layer.fresh(
+        CommandReceiptStore.layer.pipe(Layer.provideMerge(dbIdle)),
+      );
+      const tIdle = ThreadId.make("thread-idle-target-run");
+      const runA = RunId.make("run-idle-a");
+      const runB = RunId.make("run-idle-b");
+      let currentIdleRuns: Array<{
+        id: RunId;
+        ordinal: number;
+        status: "running" | "completed" | "queued";
+      }> = [{ id: runA, ordinal: 1, status: "completed" }];
+      const routes1 = new RemoteRoutes();
+      const routes2 = new RemoteRoutes();
+
+      const makeIdleTmLayer = (
+        routes: RemoteRoutes,
+        receiptsService: CommandReceiptStore.CommandReceiptStoreV2["Service"],
+      ) =>
+        Layer.fresh(
+          Layer.fresh(ThreadManagementService.layer).pipe(
+            Layer.provide(
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ remoteRoutes: routes }),
+            ),
+            Layer.provide(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: {
+                      id: tIdle,
+                      projectId,
+                      deletedAt: null,
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                    },
+                    runs: currentIdleRuns,
+                    providerThreads: [],
+                    providerTurns: [],
+                  } as unknown as OrchestrationV2ThreadProjection),
+                dispatch: () =>
+                  Effect.succeed({ sequence: NonNegativeInt.make(1), storedEvents: [] }),
+              }),
+            ),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(
+              Layer.succeed(CommandReceiptStore.CommandReceiptStoreV2, receiptsService),
+            ),
+          ),
+        );
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const sharedReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        const pA = yield* makeJobProxy("wc_job_A", "s-idle-a");
+        const relA = routes1.bind(tIdle, binding, pA, runA);
+        yield* Effect.promise(() =>
+          pA.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_A" } },
+          }),
+        );
+        relA();
+
+        yield* sql`
+          CREATE TEMP TRIGGER reject_idle_receipt_update
+          BEFORE UPDATE ON orchestration_command_receipts
+          BEGIN
+            SELECT RAISE(ABORT, 'upsert blocked');
+          END;
+        `;
+        const cmdIdleA = CommandId.make("cmd:idle-run-a");
+        yield* Effect.gen(function* () {
+          const tm1 = yield* ThreadManagementService.ThreadManagementService;
+          const err = yield* Effect.flip(
+            tm1.interruptThread({ projectId, commandId: cmdIdleA, threadId: tIdle }),
+          );
+          expect(err._tag).toBe("OrchestratorDispatchError");
+        }).pipe(Effect.provide(makeIdleTmLayer(routes1, sharedReceipts)));
+        expect(stoppedJobs).toEqual(["wc_job_A"]);
+
+        yield* sql`DROP TRIGGER reject_idle_receipt_update;`;
+
+        currentIdleRuns = [
+          { id: runA, ordinal: 1, status: "completed" },
+          { id: runB, ordinal: 2, status: "completed" },
+        ];
+        const pB = yield* makeJobProxy("wc_job_B", "s-idle-b");
+        const relB = routes2.bind(tIdle, binding, pB, runB);
+        yield* Effect.promise(() =>
+          pB.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_B" } },
+          }),
+        );
+        relB();
+
+        yield* Effect.gen(function* () {
+          const tm2 = yield* ThreadManagementService.ThreadManagementService;
+          const errReplay = yield* Effect.flip(
+            tm2.interruptThread({ projectId, commandId: cmdIdleA, threadId: tIdle }),
+          );
+          expect(errReplay._tag).toBe("OrchestratorDispatchError");
+        }).pipe(Effect.provide(makeIdleTmLayer(routes2, sharedReceipts)));
+        expect(stoppedJobs).toEqual(["wc_job_A"]);
+        pB.close();
+      }).pipe(Effect.provide(sharedIdleLayer));
+
+      // 2. Real Orchestrator + SqlitePersistence.layerMemory: pre-admission reservation & project collision on thread.stop.
+      stoppedJobs.length = 0;
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+      const adapter = {
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("Runs here never reach a provider"),
+      } as ProviderAdapter.ProviderAdapterV2["Service"];
+      const orchRoutes = new RemoteRoutes();
+      const orchDbLayer = SqlitePersistence.layerMemory;
+      const orchStoresLayer = Layer.mergeAll(
+        EventStore.layer,
+        ProjectionStore.layer,
+        ProjectStore.layer,
+        CommandReceiptStore.layer,
+        EffectOutbox.layer,
+        TurnItemPositionStore.layer,
+      ).pipe(Layer.provide(orchDbLayer));
+      const orchEventSinkLayer = EventSink.layerFromStores.pipe(
+        Layer.provide(Layer.mergeAll(orchStoresLayer, orchDbLayer, ThreadViewers.layer)),
+      );
+      const orchLayer = Orchestrator.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            CommandPolicy.layer,
+            orchStoresLayer,
+            orchEventSinkLayer,
+            IdAllocator.layer,
+            ProviderAdapterRegistry.layerFromAdapters([adapter]).pipe(
+              Layer.provide(McpProviderSessions.layer),
+            ),
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              prepareRootRunScope: (input) =>
+                Effect.succeed({
+                  id: CheckpointScopeId.make(`scope:${input.runId}`),
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  nodeId: input.rootNodeId,
+                  parentScopeId: null,
+                  providerThreadId: input.providerThreadId,
+                  kind: "root_run",
+                  ordinalWithinParent: 0,
+                  advancesAppRunCount: true,
+                  cwd: input.cwd,
+                  createdAt: input.createdAt,
+                }),
+            }),
+            Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              remoteRoutes: orchRoutes,
+              get: () => Effect.succeedNone,
+            }),
+            Layer.mock(ProviderSwitchService.ProviderSwitchServiceV2)({}),
+            Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+              resolve: (input) =>
+                Effect.succeed({
+                  runtimeMode: input.thread.runtimeMode,
+                  interactionMode: input.thread.interactionMode,
+                  cwd: input.thread.worktreePath ?? "/tmp/remote-orch-test",
+                }),
+            }),
+            ServerSettings.layerTest(),
+            Layer.mock(TaskFolderStore.TaskFolderStore)({}),
+            Layer.mock(ThreadForkService.ThreadForkServiceV2)({}),
+          ),
+        ),
+      );
+      const orchTestLayer = Layer.fresh(Layer.mergeAll(orchDbLayer, orchStoresLayer, orchLayer));
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const tOrch = ThreadId.make("thread-orch-stop-reserve");
+        const tCol = ThreadId.make("thread-orch-stop-collision");
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:orch-stop"),
+          threadId: tOrch,
+          projectId,
+          title: "Orch stop",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:orch-a"),
+          threadId: tOrch,
+          messageId: MessageId.make("msg:orch-a"),
+          text: "run A",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runOrchA = (yield* orchestrator.getThreadProjection(tOrch)).runs.at(-1)!;
+        const pOrchA = yield* makeJobProxy("wc_job_orch_A", "s-orch-a");
+        const relOrchA = orchRoutes.bind(tOrch, binding, pOrchA, runOrchA.id);
+        yield* Effect.promise(() =>
+          pOrchA.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_orch_A" } },
+          }),
+        );
+        relOrchA();
+
+        // 2a. Receipt INSERT failure rejects BEFORE issuing stop_job on wc_job_orch_A.
+        yield* sql`
+          CREATE TEMP TRIGGER reject_orch_receipt_insert
+          BEFORE INSERT ON orchestration_command_receipts
+          BEGIN
+            SELECT RAISE(ABORT, 'insert blocked');
+          END;
+        `;
+        const cmdStopFailInsert = CommandId.make("cmd:orch-stop-insert-fail");
+        const insertErr = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: cmdStopFailInsert,
+            threadId: tOrch,
+          }),
+        );
+        expect(insertErr._tag).toBe("OrchestratorDispatchError");
+        expect(stoppedJobs).toEqual([]);
+        yield* sql`DROP TRIGGER reject_orch_receipt_insert;`;
+
+        // 2b. Receipt final UPDATE failure preserves pending reservation for runOrchA;
+        //     after Run B starts, retrying the same thread.stop rejects without stopping wc_job_orch_B.
+        yield* sql`
+          CREATE TEMP TRIGGER reject_orch_receipt_update
+          BEFORE UPDATE ON orchestration_command_receipts
+          BEGIN
+            SELECT RAISE(ABORT, 'update blocked');
+          END;
+        `;
+        const cmdStopFailUpdate = CommandId.make("cmd:orch-stop-update-fail");
+        const updateErr = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: cmdStopFailUpdate,
+            threadId: tOrch,
+          }),
+        );
+        expect(updateErr._tag).toBe("OrchestratorDispatchError");
+        expect(stoppedJobs).toEqual(["wc_job_orch_A"]);
+        yield* sql`DROP TRIGGER reject_orch_receipt_update;`;
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("cmd:orch-settle-a"),
+          threadId: tOrch,
+        });
+
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:orch-b"),
+          threadId: tOrch,
+          messageId: MessageId.make("msg:orch-b"),
+          text: "run B",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runOrchB = (yield* orchestrator.getThreadProjection(tOrch)).runs.at(-1)!;
+        const pOrchB = yield* makeJobProxy("wc_job_orch_B", "s-orch-b");
+        const relOrchB = orchRoutes.bind(tOrch, binding, pOrchB, runOrchB.id);
+        yield* Effect.promise(() =>
+          pOrchB.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_orch_B" } },
+          }),
+        );
+        relOrchB();
+
+        const replayUpdateErr = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: cmdStopFailUpdate,
+            threadId: tOrch,
+          }),
+        );
+        expect(replayUpdateErr._tag).toBe("OrchestratorCommandPreviouslyRejectedError");
+        expect(stoppedJobs).toEqual(["wc_job_orch_A"]);
+
+        // 2c. Project receipt collision on thread.stop fails BEFORE stopping remote jobs.
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:orch-col"),
+          threadId: tCol,
+          projectId,
+          title: "Orch collision",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:orch-col"),
+          threadId: tCol,
+          messageId: MessageId.make("msg:orch-col"),
+          text: "run col",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runCol = (yield* orchestrator.getThreadProjection(tCol)).runs.at(-1)!;
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("cmd:orch-settle-col"),
+          threadId: tCol,
+        });
+        const pCol = yield* makeJobProxy("wc_job_orch_col", "s-orch-col");
+        const relCol = orchRoutes.bind(
+          tCol,
+          { ...binding, remoteProject: "agent:seattle:orch-col" },
+          pCol,
+          runCol.id,
+        );
+        yield* Effect.promise(() =>
+          pCol.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_orch_col" } },
+          }),
+        );
+        relCol();
+
+        const cmdOrchProjCol = CommandId.make("cmd:orch-proj-col");
+        yield* receipts.insertIfAbsent({
+          commandId: cmdOrchProjCol,
+          projectId,
+          commandType: "project.create",
+          acceptedAt: DateTime.makeUnsafe("2026-12-16T00:00:00Z"),
+          resultSequence: NonNegativeInt.make(1),
+          status: "accepted",
+          error: null,
+        });
+        const colErr = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: cmdOrchProjCol,
+            threadId: tCol,
+          }),
+        );
+        expect(colErr._tag).toBe("OrchestratorDispatchError");
+        expect(stoppedJobs).toEqual(["wc_job_orch_A"]);
+
+        const cmdOrchCleanCol = CommandId.make("cmd:orch-clean-col");
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: cmdOrchCleanCol,
+          threadId: tCol,
+        });
+        expect(stoppedJobs).toEqual(["wc_job_orch_A", "wc_job_orch_col"]);
+        const cleanColReceipt = yield* receipts.getByCommandId(cmdOrchCleanCol);
+        expect(Option.isSome(cleanColReceipt)).toBe(true);
+        if (Option.isSome(cleanColReceipt)) {
+          expect(cleanColReceipt.value.status).toBe("accepted");
+          expect(cleanColReceipt.value.error).toBeNull();
+        }
+        pOrchB.close();
+        pCol.close();
+      }).pipe(Effect.provide(orchTestLayer));
+    }),
+);

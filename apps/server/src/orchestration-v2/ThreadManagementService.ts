@@ -732,11 +732,6 @@ const make = Effect.gen(function* () {
     );
 
   const MAX_IDLE_INTERRUPT_RECEIPTS = 4_096;
-  const IDLE_STOP_PENDING_ERROR = "__zxcz_idle_remote_stop_pending__";
-  const normalizeIdleReceiptError = (error: string | null) =>
-    error === IDLE_STOP_PENDING_ERROR
-      ? "Remote runner did not confirm that running jobs stopped."
-      : error;
   interface IdleOutcomeRecord {
     readonly threadId: ThreadId;
     readonly status: "accepted" | "rejected";
@@ -896,7 +891,7 @@ const make = Effect.gen(function* () {
       recordPersistedIdleOutcome(commandId, {
         threadId,
         status: existing.value.status,
-        error: normalizeIdleReceiptError(existing.value.error),
+        error: CommandReceiptStore.normalizePendingStopReceiptError(existing.value.error),
       });
       return;
     }
@@ -909,7 +904,7 @@ const make = Effect.gen(function* () {
 
   const reserveIdleInterruptReceipt = Effect.fn(
     "ThreadManagementService.reserveIdleInterruptReceipt",
-  )(function* (commandId: CommandId, threadId: ThreadId) {
+  )(function* (commandId: CommandId, threadId: ThreadId, targetRunId: RunId | undefined) {
     const acceptedAt = yield* DateTime.now;
     const inserted = yield* receipts
       .insertIfAbsent({
@@ -919,7 +914,7 @@ const make = Effect.gen(function* () {
         acceptedAt,
         resultSequence: NonNegativeInt.make(0),
         status: "rejected",
-        error: IDLE_STOP_PENDING_ERROR,
+        error: `${CommandReceiptStore.IDLE_REMOTE_STOP_PENDING_PREFIX}${targetRunId ?? "none"}`,
       })
       .pipe(
         Effect.mapError(
@@ -1069,7 +1064,7 @@ const make = Effect.gen(function* () {
                 cause: `Command ID was already used for ${existing.value.commandType}.`,
               });
             }
-            if (existing.value.error === IDLE_STOP_PENDING_ERROR) {
+            if (CommandReceiptStore.isIdlePendingRemoteStopError(existing.value.error)) {
               if (unpersisted !== undefined) {
                 yield* finalizeReservedIdleInterruptReceipt(params.commandId, params.threadId, {
                   status: unpersisted.status,
@@ -1084,6 +1079,10 @@ const make = Effect.gen(function* () {
                 }
                 return;
               }
+              const rawReservedRunId = CommandReceiptStore.parseIdlePendingRemoteStopTarget(
+                existing.value.error,
+              );
+              const reservedRunId = rawReservedRunId !== null ? RunId.make(rawReservedRunId) : null;
               const currentTarget = yield* getProjectThreadRecords(
                 { projectId: params.projectId, threadId: params.threadId },
                 ["runs", "providerTurns"],
@@ -1103,20 +1102,28 @@ const make = Effect.gen(function* () {
                 sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
                   ? sessions.remoteRoutes
                   : undefined;
+              const pendingOwner = remoteRoutes?.getIdleStopOwnerRunId(params.threadId);
               if (
+                reservedRunId !== null &&
                 activeNow === undefined &&
+                currentLatestStartedRun?.id === reservedRunId &&
+                (params.expectedRunId === undefined || params.expectedRunId === reservedRunId) &&
                 remoteRoutes !== undefined &&
-                params.expectedRunId !== null &&
-                (params.expectedRunId === undefined ||
-                  currentLatestStartedRun?.id === params.expectedRunId) &&
-                remoteRoutes.hasIdleStopTarget(params.threadId, params.expectedRunId)
+                (pendingOwner === reservedRunId || pendingOwner === null) &&
+                remoteRoutes.hasIdleStopTarget(params.threadId, reservedRunId)
               ) {
                 const remoteStop = yield* RemoteBinding.prepareIdleRemoteStopEffect(
                   remoteRoutes,
                   params.threadId,
-                  params.expectedRunId,
+                  reservedRunId,
                 );
                 if (remoteStop === undefined || remoteStop.confirmed) {
+                  unpersistedIdleOutcomes.set(params.commandId, {
+                    threadId: params.threadId,
+                    status: "accepted",
+                    error: null,
+                    reserved: true,
+                  });
                   yield* finalizeReservedIdleInterruptReceipt(params.commandId, params.threadId, {
                     status: "accepted",
                     error: null,
@@ -1125,6 +1132,12 @@ const make = Effect.gen(function* () {
                 }
                 const detail =
                   remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
+                unpersistedIdleOutcomes.set(params.commandId, {
+                  threadId: params.threadId,
+                  status: "rejected",
+                  error: detail,
+                  reserved: true,
+                });
                 yield* finalizeReservedIdleInterruptReceipt(params.commandId, params.threadId, {
                   status: "rejected",
                   error: detail,
@@ -1136,6 +1149,12 @@ const make = Effect.gen(function* () {
                 });
               }
               const detail = "Remote runner did not confirm that running jobs stopped.";
+              unpersistedIdleOutcomes.set(params.commandId, {
+                threadId: params.threadId,
+                status: "rejected",
+                error: detail,
+                reserved: true,
+              });
               yield* finalizeReservedIdleInterruptReceipt(params.commandId, params.threadId, {
                 status: "rejected",
                 error: detail,
@@ -1146,7 +1165,9 @@ const make = Effect.gen(function* () {
                 cause: detail,
               });
             }
-            const normalizedError = normalizeIdleReceiptError(existing.value.error);
+            const normalizedError = CommandReceiptStore.normalizePendingStopReceiptError(
+              existing.value.error,
+            );
             recordPersistedIdleOutcome(params.commandId, {
               threadId: params.threadId,
               status: existing.value.status,
@@ -1231,7 +1252,11 @@ const make = Effect.gen(function* () {
               currentLatestStartedRun?.id === params.expectedRunId) &&
             remoteRoutes.hasIdleStopTarget(params.threadId, params.expectedRunId)
           ) {
-            yield* reserveIdleInterruptReceipt(params.commandId, params.threadId);
+            const targetRunId =
+              remoteRoutes.getIdleStopOwnerRunId(params.threadId) ??
+              currentLatestStartedRun?.id ??
+              undefined;
+            yield* reserveIdleInterruptReceipt(params.commandId, params.threadId, targetRunId);
             const remoteStop = yield* RemoteBinding.prepareIdleRemoteStopEffect(
               remoteRoutes,
               params.threadId,
@@ -1462,7 +1487,8 @@ const make = Effect.gen(function* () {
             yield* writeIdleOutcome(
               command.commandId,
               command.threadId,
-              (Option.isSome(prior) && prior.value.error === IDLE_STOP_PENDING_ERROR) ||
+              (Option.isSome(prior) &&
+                CommandReceiptStore.isIdlePendingRemoteStopError(prior.value.error)) ||
                 unpersisted.reserved === true,
               { status: "accepted", error: null },
             );
@@ -1480,7 +1506,9 @@ const make = Effect.gen(function* () {
               return yield* new Orchestrator.OrchestratorDispatchError({
                 commandId: command.commandId,
                 commandType: command.type,
-                cause: normalizeIdleReceiptError(prior.value.error) ?? "Command rejected",
+                cause:
+                  CommandReceiptStore.normalizePendingStopReceiptError(prior.value.error) ??
+                  "Command rejected",
               });
             }
             if (Number(prior.value.resultSequence) === 0) {
@@ -2147,7 +2175,7 @@ const make = Effect.gen(function* () {
           });
         }
         if (Option.isSome(priorIdle) && priorIdle.value.commandType === "run.interrupt") {
-          if (priorIdle.value.error === IDLE_STOP_PENDING_ERROR) {
+          if (CommandReceiptStore.isIdlePendingRemoteStopError(priorIdle.value.error)) {
             const recoveryExpectedRunId =
               input.runId === undefined
                 ? undefined
@@ -2174,7 +2202,9 @@ const make = Effect.gen(function* () {
             return yield* new Orchestrator.OrchestratorDispatchError({
               commandId: input.commandId,
               commandType: "run.interrupt",
-              cause: normalizeIdleReceiptError(priorIdle.value.error) ?? "Command rejected",
+              cause:
+                CommandReceiptStore.normalizePendingStopReceiptError(priorIdle.value.error) ??
+                "Command rejected",
             });
           }
           if (Number(priorIdle.value.resultSequence) === 0) {

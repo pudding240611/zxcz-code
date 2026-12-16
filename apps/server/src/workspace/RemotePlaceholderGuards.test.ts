@@ -968,5 +968,25 @@ effectIt.effect(
         ),
       );
       expect(deepRealNativeInspected.kind).toBe("native");
+
+      // Direct shallow dangling symlink to a missing `.zxcz-remote/<id>` placeholder fails closed even with empty bindings.
+      const missingPlaceholderTarget = p.join(
+        emptyCfgBase,
+        ".zxcz-remote",
+        "dangling-missing-proj",
+      );
+      const shallowDanglingSymlink = p.join(emptyCfgBase, "shallow-dangling-alias");
+      yield* fs.symlink(missingPlaceholderTarget, shallowDanglingSymlink);
+      const shallowDanglingInspected = yield* inspectRemoteWorkspaceCwd(
+        shallowDanglingSymlink,
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(shallowDanglingInspected.kind).toBe("remote-invalid");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

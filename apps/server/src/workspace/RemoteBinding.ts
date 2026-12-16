@@ -325,6 +325,22 @@ export class RemoteRoutes {
       this.pendingStopEntries.get(thread);
     return entry ? this.stopRouteEntry(thread, entry) : NOOP_STOP_RESULT;
   }
+  getIdleStopOwnerRunId(thread: ThreadId): RunId | null | undefined {
+    this.pruneSettledPendingEntries();
+    if (this.hasActiveRoute(thread)) return undefined;
+    const pending = this.pendingStopEntries.get(thread);
+    if (!pending) return undefined;
+    return pending.ownerRunId ?? null;
+  }
+  getStopTargetOwnerRunId(thread: ThreadId): RunId | null | undefined {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    if (!entry) return undefined;
+    return entry.ownerRunId ?? null;
+  }
   hasIdleStopTarget(thread: ThreadId, expectedRunId?: RunId): boolean {
     this.pruneSettledPendingEntries();
     if (this.hasActiveRoute(thread)) return false;
@@ -520,6 +536,19 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
             : path.join(resolved.value, ...trailingSegments.toReversed()),
         exhausted: false,
       } as const;
+    }
+    const linkTarget = yield* fs.readLink(current).pipe(Effect.option);
+    if (Option.isSome(linkTarget)) {
+      const resolvedLink = path.resolve(path.dirname(current), linkTarget.value);
+      if (isRemotePlaceholderPath(linkTarget.value) || isRemotePlaceholderPath(resolvedLink)) {
+        return {
+          resolvedPath:
+            trailingSegments.length === 0
+              ? resolvedLink
+              : path.join(resolvedLink, ...trailingSegments.toReversed()),
+          exhausted: false,
+        } as const;
+      }
     }
     const parent = path.dirname(current);
     if (parent === current) {

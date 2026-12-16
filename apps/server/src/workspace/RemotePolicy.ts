@@ -463,14 +463,12 @@ function matchJsonRpcResponse(
 ): Record<string, unknown> | undefined {
   if (typeof payload.method === "string") return undefined;
   if (!Object.hasOwn(payload, "id") || payload.id !== requestId) return undefined;
-  if (Object.hasOwn(payload, "jsonrpc") && payload.jsonrpc !== "2.0") return deny();
+  if (payload.jsonrpc !== "2.0") return deny();
   const hasResult = Object.hasOwn(payload, "result");
   const hasError = Object.hasOwn(payload, "error");
   if (hasResult === hasError) return deny();
   if (hasError) {
-    return payload.jsonrpc === "2.0" && isValidJsonRpcErrorObject(payload.error)
-      ? denyDefinitive()
-      : deny();
+    return isValidJsonRpcErrorObject(payload.error) ? denyDefinitive() : deny();
   }
   return record(payload.result);
 }

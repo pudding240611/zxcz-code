@@ -847,7 +847,14 @@ const layerBase: Layer.Layer<
           });
           if (!reserved) {
             const existing = yield* existingCommandResult(input.commandId);
-            return { ...existing, committed: false as const, cancelledEffectIds: [] };
+            if (
+              !(
+                existing.receipt.threadId === input.threadId &&
+                CommandReceiptStore.isOrchestratorPendingRemoteStopError(existing.receipt.error)
+              )
+            ) {
+              return { ...existing, committed: false as const, cancelledEffectIds: [] };
+            }
           }
 
           // Planning does not lock the source. Once deletion commits, maintenance
@@ -992,6 +999,14 @@ const layerBase: Layer.Layer<
             return receipt;
           }
           const existing = yield* commandReceipts.getByCommandId(input.commandId);
+          if (
+            Option.isSome(existing) &&
+            existing.value.threadId === input.threadId &&
+            CommandReceiptStore.isOrchestratorPendingRemoteStopError(existing.value.error)
+          ) {
+            yield* commandReceipts.upsert(receipt);
+            return receipt;
+          }
           return Option.getOrElse(existing, () => receipt);
         }),
       );

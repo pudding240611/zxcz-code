@@ -767,13 +767,9 @@ export function createRemoteJobTracker(input: {
       } else if (text.trim().length > 0) {
         const headerLines = extractLeadingHeaderBlock(text.split(/\r?\n/));
         const headerState = classifyHeaderState(headerLines);
-        if (headerState === "active") {
-          uncertainExecute = true;
-        } else if (
-          result.isError === true &&
-          headerState !== "terminal" &&
-          !hasHeaderExitCode(headerLines)
-        ) {
+        const hasAffirmativeTerminalHeader =
+          headerState === "terminal" || hasHeaderExitCode(headerLines);
+        if (headerState === "active" || !hasAffirmativeTerminalHeader) {
           uncertainExecute = true;
         }
       } else {
