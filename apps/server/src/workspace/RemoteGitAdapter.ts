@@ -312,6 +312,14 @@ export function parseReadWorkspaceChangesOutput(text: string): {
       }
       continue;
     }
+    const binaryStatMatch = /^ (.+?)\s+\|\s+Bin\s+\d+\s+->\s+\d+\s+bytes(?:\s.*)?$/i.exec(line);
+    if (binaryStatMatch) {
+      const filePath = binaryStatMatch[1]!.trim();
+      if (isSafeRelativePath(filePath)) {
+        stats.set(filePath, { insertions: 0, deletions: 0 });
+      }
+      continue;
+    }
     const statMatch = /^ (.+?)\s+\|\s+(\d+)\s*([+-]*)$/.exec(line);
     if (statMatch) {
       const filePath = statMatch[1]!.trim();

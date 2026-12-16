@@ -788,9 +788,18 @@ effectIt.effect(
           });
         }),
       );
+      const retiredSymlinkDir = p.join(nativeParent, "worktrees-to-retired");
+      const remoteSymlinkDir = p.join(nativeParent, "worktrees-to-placeholder");
+      yield* fs.symlink(env.retiredRoot, retiredSymlinkDir);
+      yield* fs.symlink(env.placeholder, remoteSymlinkDir);
       yield* Effect.gen(function* () {
         const driver = yield* makeGitVcsDriverCore();
-        for (const worktreesDirectory of [env.placeholder, env.retiredRoot]) {
+        for (const worktreesDirectory of [
+          env.placeholder,
+          env.retiredRoot,
+          retiredSymlinkDir,
+          remoteSymlinkDir,
+        ]) {
           const err = yield* Effect.flip(
             driver.createWorktree(
               { cwd: nativeRepo, refName: "main", newRefName: "feat-remote-dest", path: null },

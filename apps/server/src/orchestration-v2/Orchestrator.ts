@@ -14453,10 +14453,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
     readonly thread: OrchestrationV2AppThread;
     readonly run: OrchestrationV2Run;
+    readonly existingTurnItems?: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
     readonly detail: string;
     readonly now: DateTime.Utc;
   }) {
-    const { command, events, thread, run, detail, now } = input;
+    const { command, events, thread, run, existingTurnItems, detail, now } = input;
     if (run.rootNodeId === null || run.providerThreadId === null) return;
     const itemId = idAllocator.derive.runSignalTurnItem({
       runId: run.id,
@@ -14466,6 +14467,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       event.type === "turn-item.updated" ? [event.payload] : [],
     );
     if (pendingItems.some((item) => item.id === itemId)) return;
+    const existingItem = existingTurnItems?.find((item) => item.id === itemId);
     yield* emit(
       events,
       command,
@@ -14485,10 +14487,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerTurnId: null,
         nativeItemRef: null,
         parentItemId: null,
-        ordinal: yield* nextTurnItemOrdinal({ thread, turnItems: pendingItems }),
+        ordinal: existingItem
+          ? existingItem.ordinal
+          : yield* nextTurnItemOrdinal({ thread, turnItems: pendingItems }),
         status: "failed",
         title: "Remote job stop unconfirmed",
-        startedAt: now,
+        startedAt: existingItem?.startedAt ?? now,
         completedAt: now,
         updatedAt: now,
         type: "error",
@@ -15406,6 +15410,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             events,
             thread: projection.thread,
             run,
+            existingTurnItems: projection.turnItems,
             detail: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
             now,
           });
@@ -15466,6 +15471,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             events,
             thread: projection.thread,
             run,
+            existingTurnItems: projection.turnItems,
             detail: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
             now,
           });
@@ -15903,6 +15909,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const now = yield* DateTime.now;
+    const executed = latestExecutedRun(eligibleRuns);
+    const warnRun = [target, executed ?? undefined, latestRun].find(
+      (candidate): candidate is OrchestrationV2Run =>
+        candidate !== undefined &&
+        candidate.rootNodeId !== null &&
+        candidate.providerThreadId !== null,
+    );
     if (
       providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
       providerSessions.remoteRoutes.hasPendingStop(command.threadId)
@@ -15914,7 +15927,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (!remoteStop.confirmed) {
         const detail =
           remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
-        if (target === undefined) {
+        if (warnRun === undefined) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,
@@ -15925,7 +15938,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command,
           events,
           thread: projection.thread,
-          run: target,
+          run: warnRun,
+          existingTurnItems: projection.turnItems,
           detail,
           now,
         });
@@ -15933,7 +15947,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Record that Stop reached the turn it could not interrupt and the thread's last executed
     // run, so a late tool call from their agent starts nothing.
-    const executed = latestExecutedRun(eligibleRuns);
     const reached = new Map<RunId, OrchestrationV2Run>();
     if (target !== undefined) reached.set(target.id, target);
     if (executed !== null && !hasLiveRun({ runs: [executed] })) reached.set(executed.id, executed);

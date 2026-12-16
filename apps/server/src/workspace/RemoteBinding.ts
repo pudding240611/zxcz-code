@@ -183,6 +183,17 @@ export function prepareRemoteStopEffect(
   }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
 }
 
+export function prepareIdleRemoteStopEffect(
+  routes: RemoteRoutes,
+  thread: ThreadId,
+  expectedRunId?: RunId,
+): Effect.Effect<RemoteStopResult | undefined> {
+  return Effect.suspend(() => {
+    const stopPromise = routes.prepareIdleStop(thread, expectedRunId);
+    return stopPromise === undefined ? Effect.undefined : awaitRemoteStopEffect(stopPromise);
+  });
+}
+
 export class RemoteRoutes {
   private readonly routes = new Map<ThreadId, RouteEntry | null>();
   private readonly pendingStopEntries = new Map<ThreadId, RouteEntry>();
@@ -259,12 +270,7 @@ export class RemoteRoutes {
       this.routes.set(thread, null);
     }
   }
-  async prepareStop(thread: ThreadId): Promise<RemoteStopResult> {
-    const active = this.routes.get(thread);
-    const entry =
-      (active !== undefined && active !== null ? active : undefined) ??
-      this.pendingStopEntries.get(thread);
-    if (!entry) return NOOP_STOP_RESULT;
+  private stopRouteEntry(thread: ThreadId, entry: RouteEntry): Promise<RemoteStopResult> {
     entry.proxy.fenceStop?.();
     if (!entry.stopping) {
       entry.stopping = (
@@ -305,6 +311,30 @@ export class RemoteRoutes {
         });
     }
     return entry.stopping;
+  }
+  async prepareStop(thread: ThreadId): Promise<RemoteStopResult> {
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    return entry ? this.stopRouteEntry(thread, entry) : NOOP_STOP_RESULT;
+  }
+  prepareIdleStop(thread: ThreadId, expectedRunId?: RunId): Promise<RemoteStopResult> | undefined {
+    if (this.hasActiveRoute(thread)) return undefined;
+    const pending = this.pendingStopEntries.get(thread);
+    if (!pending) return undefined;
+    if (
+      expectedRunId !== undefined &&
+      pending.ownerRunId !== undefined &&
+      pending.ownerRunId !== expectedRunId
+    ) {
+      return undefined;
+    }
+    const pendingWork =
+      Boolean(pending.proxy.hasPendingStopWork?.()) ||
+      pending.unconfirmedStop ||
+      pending.stopping !== undefined;
+    return pendingWork ? this.stopRouteEntry(thread, pending) : undefined;
   }
   bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy, ownerRunId?: RunId) {
     const target = binding.remoteProject;
@@ -452,6 +482,36 @@ function isSameOrInsidePath(path: Path.Path, root: string, candidate: string): b
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
+function extractPlaceholderProjectId(candidate: string): ProjectId | undefined {
+  const match = /(?:^|[\\/])\.zxcz-remote[\\/]([^\\/]+)/.exec(candidate);
+  const projectId = match?.[1];
+  return projectId && projectId !== "." && projectId !== ".."
+    ? (projectId as ProjectId)
+    : undefined;
+}
+
+const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPath")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  targetPath: string,
+) {
+  let current = targetPath;
+  const trailingSegments: string[] = [];
+  for (let depth = 0; depth < 64; depth += 1) {
+    const resolved = yield* fs.realPath(current).pipe(Effect.option);
+    if (Option.isSome(resolved)) {
+      return trailingSegments.length === 0
+        ? resolved.value
+        : path.join(resolved.value, ...trailingSegments.toReversed());
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    trailingSegments.push(path.basename(current));
+    current = parent;
+  }
+  return targetPath;
+});
+
 export interface CapturedRemoteServices {
   readonly fileSystem: Option.Option<FileSystem.FileSystem>;
   readonly path: Option.Option<Path.Path>;
@@ -496,7 +556,7 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
   const networkPath = isNetworkPath(rawCwd) || isNetworkPath(normalizedCwd);
   const realCwd =
     path.isAbsolute(normalizedCwd) && !networkPath
-      ? yield* fs.realPath(normalizedCwd).pipe(Effect.orElseSucceed(() => normalizedCwd))
+      ? yield* resolveRealPathOrNearestAncestor(fs, path, normalizedCwd)
       : normalizedCwd;
   const placeholderDetected =
     isRemotePlaceholderPath(rawCwd) ||
@@ -553,9 +613,9 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
 
   const resolvedProjectId =
     matchedProject?.projectId ??
-    (placeholderDetected && path.isAbsolute(normalizedCwd)
-      ? (path.basename(normalizedCwd) as ProjectId)
-      : undefined);
+    extractPlaceholderProjectId(realCwd) ??
+    extractPlaceholderProjectId(normalizedCwd) ??
+    extractPlaceholderProjectId(rawCwd);
 
   const boundInConfig =
     resolvedProjectId !== undefined && Object.hasOwn(bindings, resolvedProjectId);

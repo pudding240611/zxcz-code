@@ -10,6 +10,7 @@ export interface RemoteStopResult {
 export interface RemotePendingWorkState {
   readonly activeJobIds: ReadonlyArray<string>;
   readonly uncertainExecute: boolean;
+  readonly inFlightExecutes?: ReadonlyArray<Promise<void>> | undefined;
 }
 
 interface RemoteJobTracker {
@@ -49,7 +50,7 @@ const TERMINAL_STATES = new Set([
 ]);
 
 const DEFAULT_STOP_TIMEOUT_MS = 8_000;
-const OBSERVE_BATCH_SIZE = 8;
+const OBSERVE_BATCH_SIZE = 1;
 
 function isValidRemoteJobId(jobId: string): boolean {
   return SAFE_JOB_ID_PATTERN.test(jobId) && !/__WS_/i.test(jobId) && !jobId.includes("\u27e6");
@@ -234,13 +235,13 @@ function parseObservedJobStates(
 
   const headerBlocks = collectMultiJobHeaderBlocks(text, candidateIds);
   for (const jobId of candidateIds) {
-    for (const headerLines of headerBlocks.get(jobId) ?? []) {
-      const classified = classifyHeaderState(headerLines);
+    for (const block of headerBlocks.get(jobId) ?? []) {
+      const classified = classifyHeaderState(block.lines);
       if (classified === "active") {
         states.set(jobId, "active");
         break;
       }
-      if (classified === "terminal" && !states.has(jobId)) {
+      if (classified === "terminal" && block.leadingSection && !states.has(jobId)) {
         states.set(jobId, "terminal");
       }
     }
@@ -251,25 +252,35 @@ function parseObservedJobStates(
 function collectMultiJobHeaderBlocks(
   text: string,
   jobIds: ReadonlyArray<string>,
-): Map<string, Array<ReadonlyArray<string>>> {
-  const blocks = new Map<string, Array<ReadonlyArray<string>>>();
-  const pushBlock = (jobId: string, headerLines: ReadonlyArray<string>) => {
+): Map<string, Array<{ readonly lines: ReadonlyArray<string>; readonly leadingSection: boolean }>> {
+  const blocks = new Map<
+    string,
+    Array<{ readonly lines: ReadonlyArray<string>; readonly leadingSection: boolean }>
+  >();
+  const pushBlock = (jobId: string, lines: ReadonlyArray<string>, leadingSection: boolean) => {
     const existing = blocks.get(jobId);
+    const entry = { lines, leadingSection };
     if (existing) {
-      existing.push(headerLines);
+      existing.push(entry);
     } else {
-      blocks.set(jobId, [headerLines]);
+      blocks.set(jobId, [entry]);
     }
   };
   const lines = text.split(/\r?\n/);
+  let sawHeaderLine = false;
+  let sawBlankLineAfterHeader = false;
+  let sawNonHeaderLine = false;
   for (let i = 0; i < lines.length; i += 1) {
     const trimmed = lines[i]!.trim();
-    if (
-      !trimmed ||
-      (!TOP_STATUS_HEADER_PATTERN.test(trimmed) && !STRUCTURED_HEADER_LINE_PATTERN.test(trimmed))
-    ) {
+    if (!trimmed) {
+      if (sawHeaderLine) sawBlankLineAfterHeader = true;
       continue;
     }
+    if (!TOP_STATUS_HEADER_PATTERN.test(trimmed) && !STRUCTURED_HEADER_LINE_PATTERN.test(trimmed)) {
+      sawNonHeaderLine = true;
+      continue;
+    }
+    sawHeaderLine = true;
     const block: string[] = [lines[i]!];
     let seenJobId = /^job_id:\s*/.test(trimmed);
     const blockIds = new Set(extractJobIdsFromHeaderLines([lines[i]!]));
@@ -287,9 +298,10 @@ function collectMultiJobHeaderBlocks(
       j += 1;
     }
     i = j - 1;
+    const leadingSection = !sawBlankLineAfterHeader && !sawNonHeaderLine;
     for (const id of extractJobIdsFromHeaderLines(block)) {
       if (jobIds.includes(id)) {
-        pushBlock(id, block);
+        pushBlock(id, block, leadingSection);
       }
     }
   }
@@ -306,12 +318,33 @@ function isFailedListEnvelope(record: Readonly<Record<string, unknown>>): boolea
     record.success === false ||
     record.ok === false ||
     record.isError === true ||
+    (record.exit_code !== undefined && record.exit_code !== null && record.exit_code !== 0) ||
     (record.error !== undefined &&
       record.error !== null &&
       record.error !== false &&
       record.error !== "") ||
     (typeof record.status === "string" && /^(?:error|failed|failure)$/i.test(record.status))
   );
+}
+
+function hasContradictoryMatchedCount(
+  rawValue: unknown,
+  rowCount: number,
+  truncated: boolean,
+): boolean {
+  if (rawValue === undefined || rawValue === null) return false;
+  let expected: number;
+  if (typeof rawValue === "number") {
+    if (!Number.isInteger(rawValue) || rawValue < 0) return true;
+    expected = rawValue;
+  } else if (typeof rawValue === "string") {
+    const trimmed = rawValue.trim();
+    if (!/^\d+$/.test(trimmed)) return true;
+    expected = Number(trimmed);
+  } else {
+    return true;
+  }
+  return truncated ? expected < rowCount : expected !== rowCount;
 }
 
 function isTruncatedListEnvelope(record: Readonly<Record<string, unknown>>): boolean {
@@ -331,11 +364,14 @@ function parsePlainListJobsText(sourceText: string): {
   readonly ok: boolean;
   readonly truncated: boolean;
   readonly ids: ReadonlyArray<string>;
+  readonly totalRowCount: number;
 } {
   const ids: string[] = [];
   let truncated = false;
   let sawRow = false;
+  let totalRowCount = 0;
   let sawNoJobs = false;
+  let matchedCountRaw: string | undefined;
   for (const rawLine of sourceText.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
@@ -343,14 +379,15 @@ function parsePlainListJobsText(sourceText: string): {
     if (rowMatch?.[1] && rowMatch[2]) {
       const id = rowMatch[1];
       if (!isValidRemoteJobId(id)) {
-        return { available: true, ok: false, truncated: false, ids: [] };
+        return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
       sawRow = true;
+      totalRowCount += 1;
       const state = rowMatch[2].toLowerCase();
       if (ACTIVE_STATES.has(state) && !ids.includes(id)) {
         ids.push(id);
       } else if (!ACTIVE_STATES.has(state) && !TERMINAL_STATES.has(state)) {
-        return { available: true, ok: false, truncated: false, ids: [] };
+        return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
       continue;
     }
@@ -367,16 +404,29 @@ function parsePlainListJobsText(sourceText: string): {
       } else if (key === "continuation" && val !== "" && !/^(?:null|none)$/i.test(val)) {
         truncated = true;
       } else if (key === "status" && /^(?:error|failed|failure)$/i.test(val)) {
-        return { available: true, ok: false, truncated: false, ids: [] };
+        return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+      } else if (key === "exit_code" && !/^0$/.test(val)) {
+        return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+      } else if (key === "matched_count") {
+        if (matchedCountRaw !== undefined && matchedCountRaw !== val) {
+          return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+        }
+        matchedCountRaw = val;
       }
       continue;
     }
-    return { available: true, ok: false, truncated: false, ids: [] };
+    return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
   }
   if ((!sawRow && !sawNoJobs) || (sawRow && sawNoJobs)) {
-    return { available: true, ok: false, truncated: false, ids: [] };
+    return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
   }
-  return { available: true, ok: true, truncated, ids };
+  if (
+    (sawNoJobs && hasContradictoryMatchedCount(matchedCountRaw, 0, false)) ||
+    (sawRow && hasContradictoryMatchedCount(matchedCountRaw, totalRowCount, truncated))
+  ) {
+    return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+  }
+  return { available: true, ok: true, truncated, ids, totalRowCount };
 }
 
 function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
@@ -404,10 +454,25 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
     const outerTruncated = isTruncatedListEnvelope(root);
     if (typeof root.output === "string") {
       const inner = parsePlainListJobsText(root.output);
-      return { ...inner, truncated: outerTruncated || inner.truncated };
+      const combinedTruncated = outerTruncated || inner.truncated;
+      if (
+        !inner.ok ||
+        hasContradictoryMatchedCount(root.matched_count, inner.totalRowCount, combinedTruncated)
+      ) {
+        return { available: true, ok: false, truncated: false, ids: [] };
+      }
+      return { available: true, ok: true, truncated: combinedTruncated, ids: inner.ids };
     }
     const data = asJsonRecord(root.output) ?? root;
     if ((data !== root && isFailedListEnvelope(data)) || !Array.isArray(data.jobs)) {
+      return { available: true, ok: false, truncated: false, ids: [] };
+    }
+    const finalTruncated = outerTruncated || isTruncatedListEnvelope(data);
+    if (
+      hasContradictoryMatchedCount(data.matched_count, data.jobs.length, finalTruncated) ||
+      (data !== root &&
+        hasContradictoryMatchedCount(root.matched_count, data.jobs.length, finalTruncated))
+    ) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
     const ids: string[] = [];
@@ -436,12 +501,18 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
     return {
       available: true,
       ok: true,
-      truncated: outerTruncated || isTruncatedListEnvelope(data),
+      truncated: finalTruncated,
       ids,
     };
   }
 
-  return parsePlainListJobsText(text);
+  const plain = parsePlainListJobsText(text);
+  return {
+    available: plain.available,
+    ok: plain.ok,
+    truncated: plain.truncated,
+    ids: plain.ids,
+  };
 }
 
 export function createRemoteJobTracker(input: {
@@ -462,10 +533,17 @@ export function createRemoteJobTracker(input: {
     number,
     { readonly promise: Promise<void>; readonly resolve: () => void }
   >();
+  const inheritedExecutes = new Set<Promise<void>>();
   let uncertainExecute = false;
   let inFlightStop: Promise<RemoteStopResult> | undefined;
 
   const stopTimeoutMs = Math.max(1_000, input.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS);
+
+  const hasUnsettledExecutes = () => activeExecutes.size > 0 || inheritedExecutes.size > 0;
+  const currentInFlightPromises = (): ReadonlyArray<Promise<void>> => [
+    ...Array.from(activeExecutes.values(), (entry) => entry.promise),
+    ...inheritedExecutes,
+  ];
 
   const safeDetail = (text: string) => {
     try {
@@ -477,7 +555,7 @@ export function createRemoteJobTracker(input: {
 
   const hasPendingStopWork = () => {
     if (input.binding.access !== "write") return false;
-    if (uncertainExecute || activeExecutes.size > 0) return true;
+    if (uncertainExecute || hasUnsettledExecutes()) return true;
     for (const state of jobs.values()) {
       if (state === "active") return true;
     }
@@ -519,9 +597,11 @@ export function createRemoteJobTracker(input: {
     for (const [id, state] of jobs.entries()) {
       if (state === "active") activeJobIds.push(id);
     }
+    const unsettled = currentInFlightPromises();
     return {
       activeJobIds,
-      uncertainExecute: uncertainExecute || activeExecutes.size > 0,
+      uncertainExecute: uncertainExecute || unsettled.length > 0,
+      ...(unsettled.length > 0 ? { inFlightExecutes: unsettled } : {}),
     };
   };
 
@@ -533,6 +613,14 @@ export function createRemoteJobTracker(input: {
     }
     if (state.uncertainExecute) {
       uncertainExecute = true;
+    }
+    for (const pending of state.inFlightExecutes ?? []) {
+      let tracked!: Promise<void>;
+      tracked = Promise.resolve(pending).finally(() => {
+        inheritedExecutes.delete(tracked);
+        uncertainExecute = true;
+      });
+      inheritedExecutes.add(tracked);
     }
   };
 
@@ -579,10 +667,10 @@ export function createRemoteJobTracker(input: {
     const deadlineMs = performance.now() + stopTimeoutMs;
     const remainingMs = () => Math.max(250, Math.floor(deadlineMs - performance.now()));
     // Wait briefly for fenced execute RPCs to reject and flush uncertainty before discovery.
-    if (activeExecutes.size > 0) {
+    if (hasUnsettledExecutes()) {
       const waitMs = Math.min(1_500, Math.max(100, Math.floor(remainingMs() / 3)));
       await Promise.race([
-        Promise.all(Array.from(activeExecutes.values(), (entry) => entry.promise)),
+        Promise.all(currentInFlightPromises()),
         new Promise<void>((resolve) => {
           AbortSignal.timeout(waitMs).addEventListener("abort", () => resolve(), { once: true });
         }),
@@ -590,26 +678,128 @@ export function createRemoteJobTracker(input: {
     }
 
     const stopSnapshotSeq = nextExecuteSeq;
-    const hadUncertainExecute = uncertainExecute || activeExecutes.size > 0;
+    const hadUncertainExecute = uncertainExecute || hasUnsettledExecutes();
     const targets = new Set<string>();
     for (const [id, state] of jobs.entries()) {
       if (state === "active") targets.add(id);
     }
 
     let discoveryFailed = false;
+    let discoveryConfirmedAfterSettle = !hadUncertainExecute;
     if (hadUncertainExecute) {
+      const unsettledBeforeInitialDiscovery = hasUnsettledExecutes();
       const runningList = await listRunningJobs(Math.min(4_000, remainingMs()));
       discoveryFailed = !runningList.available || !runningList.ok || runningList.truncated;
+      discoveryConfirmedAfterSettle =
+        !discoveryFailed && !unsettledBeforeInitialDiscovery && !hasUnsettledExecutes();
       for (const id of runningList.ids) {
         targets.add(id);
         if (jobs.get(id) !== "terminal") {
           jobs.set(id, "active");
         }
       }
+      if (unsettledBeforeInitialDiscovery && !hasUnsettledExecutes()) {
+        // An in-flight execute settled during initial discovery; require a fresh scan afterward.
+        const settledBeforeRescan = !hasUnsettledExecutes();
+        const postSettle = await listRunningJobs(Math.min(3_000, remainingMs()));
+        discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
+        discoveryConfirmedAfterSettle =
+          !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
+        for (const id of postSettle.ids) {
+          targets.add(id);
+          if (jobs.get(id) !== "terminal") {
+            jobs.set(id, "active");
+          }
+        }
+      }
     }
 
+    const confirmedIds = new Set<string>();
+    const unconfirmedIds = new Set<string>();
+
+    const stopAndVerifyTargets = async (batchIds: ReadonlyArray<string>): Promise<boolean> => {
+      if (batchIds.length === 0) return true;
+      if (!input.rawToolNames.has("stop_job")) {
+        for (const id of batchIds) unconfirmedIds.add(id);
+        return false;
+      }
+      for (const id of batchIds) unconfirmedIds.add(id);
+
+      for (const jobId of batchIds) {
+        try {
+          await input.sendControl(
+            "tools/call",
+            {
+              name: "stop_job",
+              arguments: {
+                project: input.binding.remoteProject,
+                job_id: jobId,
+              },
+            },
+            Math.min(4_000, remainingMs()),
+          );
+        } catch {
+          // Observe below decides which jobs are actually terminal.
+        }
+      }
+
+      const activelyObserved = new Set<string>();
+      if (input.rawToolNames.has("observe_jobs")) {
+        for (let offset = 0; offset < batchIds.length; offset += OBSERVE_BATCH_SIZE) {
+          const batch = batchIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
+          const budget = remainingMs();
+          const waitSecs = Math.max(1, Math.min(5, Math.floor(budget / 1_000)));
+          try {
+            const observed = await input.sendControl(
+              "tools/call",
+              {
+                name: "observe_jobs",
+                arguments: {
+                  items: batch.map((jobId) => ({ job_id: jobId })),
+                  wait_secs: waitSecs,
+                  wake_on: "all_terminal",
+                },
+              },
+              Math.max(1_000, budget),
+            );
+            if (observed.isError !== true) {
+              const parsed = parseObservedJobStates(extractRemoteJobText(observed), batch);
+              for (const jobId of batch) {
+                const observedState = parsed.get(jobId);
+                if (observedState === "terminal") {
+                  jobs.set(jobId, "terminal");
+                  confirmedIds.add(jobId);
+                  unconfirmedIds.delete(jobId);
+                } else if (observedState === "active") {
+                  activelyObserved.add(jobId);
+                }
+              }
+            }
+          } catch {
+            // Fall through to running-jobs verification.
+          }
+        }
+      }
+
+      const batchStillUnconfirmed = batchIds.filter((id) => unconfirmedIds.has(id));
+      if (batchStillUnconfirmed.length > 0 && input.rawToolNames.has("call_runtime_tool")) {
+        const recheck = await listRunningJobs(Math.min(3_000, remainingMs()));
+        if (recheck.ok && !recheck.truncated) {
+          const stillRunning = new Set(recheck.ids);
+          for (const jobId of batchStillUnconfirmed) {
+            if (!activelyObserved.has(jobId) && !stillRunning.has(jobId)) {
+              jobs.set(jobId, "terminal");
+              confirmedIds.add(jobId);
+              unconfirmedIds.delete(jobId);
+            }
+          }
+        }
+      }
+      return true;
+    };
+
     if (targets.size === 0) {
-      if (activeExecutes.size > 0) {
+      if (hasUnsettledExecutes()) {
         return {
           attempted: true,
           confirmed: false,
@@ -619,7 +809,7 @@ export function createRemoteJobTracker(input: {
           ),
         };
       }
-      if (hadUncertainExecute && discoveryFailed) {
+      if (hadUncertainExecute && (discoveryFailed || !discoveryConfirmedAfterSettle)) {
         return {
           attempted: true,
           confirmed: false,
@@ -636,93 +826,53 @@ export function createRemoteJobTracker(input: {
       return { attempted: hadUncertainExecute, confirmed: true, stoppedJobIds: [] };
     }
 
-    const targetIds = Array.from(targets);
-    if (!input.rawToolNames.has("stop_job")) {
+    const initialTargets = Array.from(targets);
+    const hasStopTool = await stopAndVerifyTargets(initialTargets);
+    if (!hasStopTool) {
       return {
         attempted: true,
         confirmed: false,
         stoppedJobIds: [],
         detail: safeDetail(
-          `Remote runner cannot stop ${targetIds.length} job(s): stop_job is unavailable.`,
+          `Remote runner cannot stop ${initialTargets.length} job(s): stop_job is unavailable.`,
         ),
       };
     }
 
-    for (const jobId of targetIds) {
-      try {
-        await input.sendControl(
-          "tools/call",
-          {
-            name: "stop_job",
-            arguments: {
-              project: input.binding.remoteProject,
-              job_id: jobId,
-            },
-          },
-          Math.min(4_000, remainingMs()),
-        );
-      } catch {
-        // Observe below decides which jobs are actually terminal.
-      }
-    }
-
-    const confirmedIds = new Set<string>();
-    const unconfirmedIds = new Set<string>(targetIds);
-    const activelyObserved = new Set<string>();
-
-    if (input.rawToolNames.has("observe_jobs")) {
-      for (let offset = 0; offset < targetIds.length; offset += OBSERVE_BATCH_SIZE) {
-        const batch = targetIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
-        const budget = remainingMs();
-        const waitSecs = Math.max(1, Math.min(5, Math.floor(budget / 1_000)));
-        try {
-          const observed = await input.sendControl(
-            "tools/call",
-            {
-              name: "observe_jobs",
-              arguments: {
-                items: batch.map((jobId) => ({ job_id: jobId })),
-                wait_secs: waitSecs,
-                wake_on: "all_terminal",
-              },
-            },
-            Math.max(1_000, budget),
-          );
-          if (observed.isError !== true) {
-            const parsed = parseObservedJobStates(extractRemoteJobText(observed), batch);
-            for (const jobId of batch) {
-              const observedState = parsed.get(jobId);
-              if (observedState === "terminal") {
-                jobs.set(jobId, "terminal");
-                confirmedIds.add(jobId);
-                unconfirmedIds.delete(jobId);
-              } else if (observedState === "active") {
-                activelyObserved.add(jobId);
-              }
+    // If an uncertain execute settled while stopping known targets, scan once more post-settlement.
+    if (
+      unconfirmedIds.size === 0 &&
+      !discoveryFailed &&
+      !hasUnsettledExecutes() &&
+      hadUncertainExecute &&
+      !discoveryConfirmedAfterSettle
+    ) {
+      const settledBeforeRescan = !hasUnsettledExecutes();
+      const postSettle = await listRunningJobs(Math.min(3_000, remainingMs()));
+      discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
+      discoveryConfirmedAfterSettle =
+        !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
+      if (!discoveryFailed) {
+        const extraIds = postSettle.ids.filter((id) => !confirmedIds.has(id));
+        if (extraIds.length > 0) {
+          for (const id of extraIds) {
+            if (jobs.get(id) !== "terminal") {
+              jobs.set(id, "active");
             }
           }
-        } catch {
-          // Fall through to running-jobs verification.
-        }
-      }
-    }
-
-    if (unconfirmedIds.size > 0 && input.rawToolNames.has("call_runtime_tool")) {
-      const recheck = await listRunningJobs(Math.min(3_000, remainingMs()));
-      if (recheck.ok && !recheck.truncated) {
-        const stillRunning = new Set(recheck.ids);
-        for (const jobId of Array.from(unconfirmedIds)) {
-          if (!activelyObserved.has(jobId) && !stillRunning.has(jobId)) {
-            jobs.set(jobId, "terminal");
-            confirmedIds.add(jobId);
-            unconfirmedIds.delete(jobId);
-          }
+          await stopAndVerifyTargets(extraIds);
         }
       }
     }
 
     const stoppedJobIds = Array.from(confirmedIds);
-    if (unconfirmedIds.size === 0 && !discoveryFailed && activeExecutes.size === 0) {
+    const allUncertainResolved = !hadUncertainExecute || discoveryConfirmedAfterSettle;
+    if (
+      unconfirmedIds.size === 0 &&
+      !discoveryFailed &&
+      !hasUnsettledExecutes() &&
+      allUncertainResolved
+    ) {
       uncertainExecute = false;
       lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
       return {
@@ -732,12 +882,11 @@ export function createRemoteJobTracker(input: {
       };
     }
 
-    const reason =
-      activeExecutes.size > 0
-        ? "Remote command execution is still in flight; could not confirm workspace is idle."
-        : discoveryFailed
-          ? "Remote runner could not confirm whether the interrupted command left a running job."
-          : `Remote runner did not confirm stop for ${unconfirmedIds.size} job(s): ${Array.from(unconfirmedIds).join(", ")}.`;
+    const reason = hasUnsettledExecutes()
+      ? "Remote command execution is still in flight; could not confirm workspace is idle."
+      : discoveryFailed || !allUncertainResolved
+        ? "Remote runner could not confirm whether the interrupted command left a running job."
+        : `Remote runner did not confirm stop for ${unconfirmedIds.size} job(s): ${Array.from(unconfirmedIds).join(", ")}.`;
     return {
       attempted: true,
       confirmed: false,
@@ -759,10 +908,10 @@ export function createRemoteJobTracker(input: {
     endExecute: (tokenSeq, transportFailed) => {
       const entry = activeExecutes.get(tokenSeq);
       activeExecutes.delete(tokenSeq);
-      entry?.resolve();
       if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
         uncertainExecute = true;
       }
+      entry?.resolve();
     },
     ingestExecuteOutput,
     ingestJobControlOutput,
@@ -770,7 +919,7 @@ export function createRemoteJobTracker(input: {
     adoptPendingState,
     hasPendingStopWork,
     fence: () => {
-      if (activeExecutes.size > 0) {
+      if (hasUnsettledExecutes()) {
         uncertainExecute = true;
       }
     },

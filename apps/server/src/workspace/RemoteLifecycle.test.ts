@@ -133,7 +133,9 @@ effectIt.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-lease-lifecycle-" });
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "remote-lease-lifecycle-" }),
+      );
       const projectId = ProjectId.make("proj-remote");
       const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
       const threadId = ThreadId.make("thread-remote-lifecycle");
@@ -537,7 +539,9 @@ effectIt.effect("fails closed on CheckpointRollbackService for remote projects",
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-rollback-deny-" });
+    const baseDir = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "remote-rollback-deny-" }),
+    );
     const projectId = ProjectId.make("proj-remote-rb");
     const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
     const threadId = ThreadId.make("thread-rb");
@@ -639,7 +643,9 @@ effectIt.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-open-fail-closed-" });
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "remote-open-fail-closed-" }),
+      );
       const projectId = ProjectId.make("proj-remote-open");
       const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
       const threadId = ThreadId.make("thread-remote-open");
@@ -923,7 +929,9 @@ effectIt.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-lease-fail-" });
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "remote-lease-fail-" }),
+      );
       const projectId = ProjectId.make("proj-remote-fail");
       const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
       const threadId = ThreadId.make("thread-remote-fail-start");
@@ -1341,7 +1349,9 @@ effectIt.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-cut-reentry-" });
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "remote-cut-reentry-" }),
+      );
       const projectId = ProjectId.make("proj-remote-cut");
       const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
       const threadId = ThreadId.make("thread-remote-cut");

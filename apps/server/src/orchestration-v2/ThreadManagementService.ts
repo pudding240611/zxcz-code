@@ -17,6 +17,7 @@ import {
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
   MessageId,
+  NonNegativeInt,
   OrchestrationV2StopWorkflowError,
   type OrchestrationV2StopWorkflowInput,
   OrchestrationV2ForceStopThreadError,
@@ -728,6 +729,86 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => Option.none()),
       Effect.map(Option.isSome),
     );
+
+  const MAX_IDLE_INTERRUPT_RECEIPTS = 1_024;
+  const completedIdleInterruptIds = new Set<CommandId>();
+  const recordCompletedIdleInterruptId = (commandId: CommandId) => {
+    if (completedIdleInterruptIds.size >= MAX_IDLE_INTERRUPT_RECEIPTS) {
+      const oldest = completedIdleInterruptIds.values().next().value;
+      if (oldest !== undefined) completedIdleInterruptIds.delete(oldest);
+    }
+    completedIdleInterruptIds.add(commandId);
+  };
+
+  const stopIdleRemoteWorkOnce = (params: {
+    readonly projectId: ProjectId;
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly expectedRunId?: RunId | undefined;
+  }) => {
+    const { remoteRoutes } = sessions;
+    if (!(remoteRoutes instanceof RemoteBinding.RemoteRoutes)) {
+      return Effect.void;
+    }
+    return threadDispatch.withLock(
+      params.threadId,
+      Effect.gen(function* () {
+        if (
+          completedIdleInterruptIds.has(params.commandId) ||
+          (yield* hasReceipt(params.commandId))
+        ) {
+          return;
+        }
+        const currentTarget = yield* getProjectThreadRecords(
+          { projectId: params.projectId, threadId: params.threadId },
+          ["runs", "providerTurns"],
+        );
+        if (latestActiveRun(currentTarget) !== undefined) {
+          return;
+        }
+        if (params.expectedRunId !== undefined) {
+          const currentLatestStartedRun = currentTarget.runs
+            .filter((candidate) => candidate.status !== "queued")
+            .reduce<OrchestrationV2Run | undefined>(
+              (current, candidate) =>
+                current === undefined || candidate.ordinal > current.ordinal ? candidate : current,
+              undefined,
+            );
+          if (currentLatestStartedRun?.id !== params.expectedRunId) {
+            return;
+          }
+        }
+        const remoteStop = yield* RemoteBinding.prepareIdleRemoteStopEffect(
+          remoteRoutes,
+          params.threadId,
+          params.expectedRunId,
+        );
+        if (remoteStop === undefined) {
+          return;
+        }
+        if (!remoteStop.confirmed) {
+          return yield* new Orchestrator.OrchestratorDispatchError({
+            commandId: params.commandId,
+            commandType: "run.interrupt",
+            cause: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+          });
+        }
+        recordCompletedIdleInterruptId(params.commandId);
+        const acceptedAt = yield* DateTime.now;
+        yield* Effect.suspend(() =>
+          receipts.insertIfAbsent({
+            commandId: params.commandId,
+            threadId: params.threadId,
+            commandType: "run.interrupt",
+            acceptedAt,
+            resultSequence: NonNegativeInt.make(0),
+            status: "accepted",
+            error: null,
+          }),
+        ).pipe(Effect.catchCause(() => Effect.void));
+      }),
+    );
+  };
 
   const ensureLegacyTranscript = Effect.fn(
     "orchestrationV2.threadManagement.ensureLegacyTranscript",
@@ -1500,26 +1581,13 @@ const make = Effect.gen(function* () {
         undefined,
       );
     if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
-      if (
-        latestActiveRun(target) === undefined &&
-        explicitRun.id === latestStartedRun?.id &&
-        sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-        !sessions.remoteRoutes.hasActiveRoute(input.threadId) &&
-        sessions.remoteRoutes.matchesPendingStopRun(input.threadId, explicitRun.id) &&
-        sessions.remoteRoutes.hasPendingStop(input.threadId) &&
-        !(yield* hasReceipt(input.commandId))
-      ) {
-        const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
-          sessions.remoteRoutes,
-          input.threadId,
-        );
-        if (!remoteStop.confirmed) {
-          return yield* new Orchestrator.OrchestratorDispatchError({
-            commandId: input.commandId,
-            commandType: "run.interrupt",
-            cause: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
-          });
-        }
+      if (latestActiveRun(target) === undefined && explicitRun.id === latestStartedRun?.id) {
+        yield* stopIdleRemoteWorkOnce({
+          projectId: input.projectId,
+          commandId: input.commandId,
+          threadId: input.threadId,
+          expectedRunId: explicitRun.id,
+        });
       }
       return {
         type: "already_terminal",
@@ -1540,25 +1608,11 @@ const make = Effect.gen(function* () {
     const interruptibleRun = latestActiveRun(target);
     if (interruptibleRun === undefined) {
       if (input.runId === undefined) {
-        if (
-          sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-          !sessions.remoteRoutes.hasActiveRoute(input.threadId) &&
-          sessions.remoteRoutes.hasPendingStop(input.threadId) &&
-          !(yield* hasReceipt(input.commandId))
-        ) {
-          const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
-            sessions.remoteRoutes,
-            input.threadId,
-          );
-          if (!remoteStop.confirmed) {
-            return yield* new Orchestrator.OrchestratorDispatchError({
-              commandId: input.commandId,
-              commandType: "run.interrupt",
-              cause:
-                remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
-            });
-          }
-        }
+        yield* stopIdleRemoteWorkOnce({
+          projectId: input.projectId,
+          commandId: input.commandId,
+          threadId: input.threadId,
+        });
         return { type: "no_active_run" } as const;
       }
       return yield* new ThreadManagementThreadNotInterruptibleError({

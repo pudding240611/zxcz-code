@@ -622,12 +622,13 @@ effectIt.effect(
       ).toThrow();
       expect(
         parseReadWorkspaceChangesOutput(
-          "  indented commit note not a status line\n M docs/seattle/notes.md\nM src/single.ts\nT  src/typechange.ts\n M | 2 +-\n A | 3 +++",
+          "  indented commit note not a status line\n M docs/seattle/notes.md\nM src/single.ts\nT  src/typechange.ts\n M | 2 +-\n A | 3 +++\n C | Bin 0 -> 12 bytes",
         ),
       ).toMatchObject({
         files: [
           { path: "M", insertions: 1, deletions: 1 },
           { path: "A", insertions: 3, deletions: 0 },
+          { path: "C", insertions: 0, deletions: 0 },
           { path: "docs/seattle/notes.md", insertions: 0, deletions: 0 },
           { path: "src/single.ts", insertions: 0, deletions: 0 },
           { path: "src/typechange.ts", insertions: 0, deletions: 0 },

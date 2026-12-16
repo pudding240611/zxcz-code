@@ -315,7 +315,9 @@ export const layer: Layer.Layer<
                 runId: targetRun.id,
                 signal: "remote-stop-unconfirmed",
               });
+              const existingItem = records.value.turnItems.find((item) => item.id === itemId);
               const ordinal =
+                existingItem?.ordinal ??
                 Math.max(
                   0,
                   ...records.value.turnItems
@@ -345,7 +347,7 @@ export const layer: Layer.Layer<
                       parentItemId: null,
                       ordinal,
                       status: "failed",
-                      startedAt: now,
+                      startedAt: existingItem?.startedAt ?? now,
                       completedAt: now,
                       updatedAt: now,
                       type: "error",
@@ -361,6 +363,13 @@ export const layer: Layer.Layer<
             },
             (effect) => Effect.ignoreCause(effect),
           );
+          const unconfirmedDetail =
+            input.subagent === undefined && remoteStop && !remoteStop.confirmed
+              ? (remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.")
+              : undefined;
+          if (unconfirmedDetail !== undefined) {
+            yield* recordUnconfirmedRemoteStop(unconfirmedDetail);
+          }
           if (Option.isNone(session)) {
             if (input.subagent !== undefined) {
               return yield* new ProviderTurnControlError({
@@ -370,16 +379,13 @@ export const layer: Layer.Layer<
                 cause: "No live provider session can confirm this subagent's outcome.",
               });
             }
-            if (remoteStop && !remoteStop.confirmed) {
-              const detail =
-                remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
-              yield* recordUnconfirmedRemoteStop(detail);
+            if (unconfirmedDetail !== undefined) {
               return yield* new ProviderTurnControlError({
                 threadId: input.threadId,
                 operation: "interrupt",
                 providerTurnId: input.providerTurnId,
                 unresponsive: true,
-                cause: new Error(detail),
+                cause: new Error(unconfirmedDetail),
               });
             }
             return;
@@ -431,16 +437,13 @@ export const layer: Layer.Layer<
               ...(runAttemptId === null ? {} : { attemptId: runAttemptId }),
             }).pipe(Effect.timeoutOption("2 seconds"));
           }
-          if (remoteStop && !remoteStop.confirmed) {
-            const detail =
-              remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
-            yield* recordUnconfirmedRemoteStop(detail);
+          if (unconfirmedDetail !== undefined) {
             return yield* new ProviderTurnControlError({
               threadId: input.threadId,
               operation: "interrupt",
               providerTurnId: input.providerTurnId,
               unresponsive: true,
-              cause: new Error(detail),
+              cause: new Error(unconfirmedDetail),
             });
           }
         },

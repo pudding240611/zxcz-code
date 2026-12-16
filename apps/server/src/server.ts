@@ -974,8 +974,9 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provideMerge(RemoteOpenTargets.layer),
   Layer.provideMerge(DirectEndpoints.layer.pipe(Layer.provide(layerServerEnvironment))),
   Layer.provideMerge(ServerLifecycleEvents.layer),
-  // GitVcsDriver.layer is memoized and some of its build sites live outside this file, so the
-  // fetch interval goes in context here, before the first build captures it.
+  // GitVcsDriver.layer is memoized and some of its build sites live outside this file, so both
+  // ProjectStore and the fetch interval go in context here before the first build captures them.
+  Layer.provideMerge(ProjectStore.layer.pipe(Layer.provide(layerPersistence))),
   Layer.provideMerge(VcsAutomaticFetchInterval.layer.pipe(Layer.provide(layerServerSettings))),
   Layer.provide(NetService.layer),
 );
