@@ -1,0 +1,10 @@
+/target/
+/dist/
+/apple/.build/
+/apple/Generated/
+/apple/Sources/ZxczMac/Generated/
+**/*.rs.bk
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
