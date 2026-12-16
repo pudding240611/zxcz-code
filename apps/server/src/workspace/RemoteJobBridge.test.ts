@@ -12718,6 +12718,215 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
         pxSplitDiag.close();
       }
     }
+
+    // (t) Trailing horizontal-whitespace lines reject split-header coalescing, and JSON-prefixed
+    // plain-text items neither confirm termination nor grant execution ownership.
+    {
+      for (const [label, obsItems] of [
+        [
+          "trailing-space-coalesce",
+          [
+            { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_live\n\ndone" },
+            { type: "text", text: "elapsed_secs: 1\n " },
+            { type: "text", text: "status: running" },
+          ],
+        ],
+        [
+          "json-prefixed-plain-obs",
+          [
+            { type: "text", text: "{}" },
+            { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_live" },
+          ],
+        ],
+      ] as const) {
+        const rObs = new RemoteRoutes();
+        const tidObs = ThreadId.make(`thread-r31-${label}`);
+        const pxObs = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "running\njob_id: wc_job_live" }] },
+            });
+          }
+          if (params.name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: obsItems },
+            });
+          }
+          if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "list_jobs"
+          ) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "No jobs.\n" }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relObs = rObs.bind(tidObs, binding, pxObs);
+        await pxObs.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        relObs();
+        expect((await rObs.prepareStop(tidObs)).confirmed).toBe(false);
+        expect(() => rObs.bind(ThreadId.make(`other-r31-${label}`), binding, pxObs)).toThrow(
+          "Remote workspace busy",
+        );
+        pxObs.close();
+      }
+
+      for (const [label, wsTail] of [
+        ["space", " "],
+        ["tab", "\t"],
+      ] as const) {
+        const rCoalesceNext = new RemoteRoutes();
+        const tidCoalesceNext = ThreadId.make(`thread-r31-next-ws-${label}`);
+        const pxCoalesceNext = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  { type: "text", text: `completed; exit_code: 0\n${wsTail}` },
+                  { type: "text", text: 'next: observe_jobs items=[{"job_id":"wc_job_live"}]' },
+                ],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relCoalesceNext = rCoalesceNext.bind(tidCoalesceNext, binding, pxCoalesceNext);
+        await pxCoalesceNext.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        expect(pxCoalesceNext.exportPendingState().uncertainExecute).toBe(true);
+        expect(pxCoalesceNext.hasPendingStopWork?.()).toBe(true);
+        relCoalesceNext();
+        pxCoalesceNext.close();
+      }
+
+      const rJsonPrefExec = new RemoteRoutes();
+      const tidJsonPrefExec = ThreadId.make("thread-r31-json-pref-exec");
+      const pxJsonPrefExec = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "{}" },
+                { type: "text", text: "running\njob_id: wc_job_foreign" },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relJsonPrefExec = rJsonPrefExec.bind(tidJsonPrefExec, binding, pxJsonPrefExec);
+      await pxJsonPrefExec.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "json-pref-exec" } },
+      });
+      expect(pxJsonPrefExec.exportPendingState()).toMatchObject({
+        activeJobIds: ["wc_job_foreign"],
+        uncertainExecute: true,
+      });
+      expect(pxJsonPrefExec.exportPendingState().ownedJobIds).toBeUndefined();
+      relJsonPrefExec();
+      pxJsonPrefExec.close();
+    }
+
+    // (u) Non-leading `job_id:` lines inside split trailing stdout do not create phantom stop targets.
+    {
+      for (const [label, execItems] of [
+        [
+          "split-stdout-phantom-idless",
+          [
+            { type: "text", text: "completed; exit_code: 0\n\n" },
+            { type: "text", text: "Build output\njob_id: wc_job_other" },
+          ],
+        ],
+        [
+          "split-stdout-phantom-explicit",
+          [
+            { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_self\n\n" },
+            { type: "text", text: "Build output\njob_id: wc_job_other" },
+          ],
+        ],
+      ] as const) {
+        const rPhantom = new RemoteRoutes();
+        const tidPhantom = ThreadId.make(`thread-r31-${label}`);
+        const stopCalledIds: string[] = [];
+        const makePhantomProxy = (items: ReadonlyArray<Record<string, unknown>>) =>
+          makeSimpleProxy((_m, params, id) => {
+            if (params.name === "run_shell") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id,
+                result: { content: items },
+              });
+            }
+            if (
+              params.name === "call_runtime_tool" &&
+              (params.arguments as { tool?: string })?.tool === "stop_job"
+            ) {
+              const targetId = (params.arguments as { arguments?: { job_id?: string } })?.arguments
+                ?.job_id;
+              if (targetId) stopCalledIds.push(targetId);
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+            });
+          });
+        const pxPhantom = await makePhantomProxy(execItems);
+        const relPhantom = rPhantom.bind(tidPhantom, binding, pxPhantom);
+        await pxPhantom.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        expect(pxPhantom.exportPendingState().activeJobIds).toEqual([]);
+        expect(pxPhantom.exportPendingState().uncertainExecute).toBe(false);
+        relPhantom();
+        expect((await rPhantom.prepareStop(tidPhantom)).confirmed).toBe(true);
+        expect(stopCalledIds).not.toContain("wc_job_other");
+        pxPhantom.close();
+
+        const tidPhantomNext = ThreadId.make(`thread-r31-${label}-next`);
+        const pxPhantomNext = await makePhantomProxy([
+          { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_next" },
+        ]);
+        const relPhantomNext = rPhantom.bind(tidPhantomNext, binding, pxPhantomNext);
+        await pxPhantomNext.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: `${label}-next` } },
+        });
+        relPhantomNext();
+        expect((await rPhantom.prepareStop(tidPhantomNext)).confirmed).toBe(true);
+        pxPhantomNext.close();
+      }
+    }
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });

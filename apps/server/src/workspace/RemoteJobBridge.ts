@@ -1392,7 +1392,7 @@ function canCoalesceSplitPlainTextHeader(prev: string, curr: string): boolean {
   ) {
     return false;
   }
-  const prevLines = prevTrimmed.split(/\r?\n/);
+  const prevLines = prev.replace(/\r?\n$/, "").split(/\r?\n/);
   if (
     prevLines.some((line) => line.trim().length === 0) ||
     extractLeadingHeaderBlock(prevLines).length !== prevLines.length
@@ -1426,7 +1426,7 @@ function coalescePlainTextContentItems(rawItems: ReadonlyArray<string>): Readonl
   for (const item of rawItems) {
     const lastIdx = coalesced.length - 1;
     if (lastIdx >= 0 && canCoalesceSplitPlainTextHeader(coalesced[lastIdx]!, item)) {
-      coalesced[lastIdx] = `${coalesced[lastIdx]!.replace(/(?:\r?\n)+$/, "")}\n${item}`;
+      coalesced[lastIdx] = `${coalesced[lastIdx]!.replace(/\r?\n$/, "")}\n${item}`;
     } else {
       coalesced.push(item);
     }
@@ -1552,20 +1552,14 @@ function evaluateMcpResultObservedJobStatesDetailed(
     readonly text: string;
     readonly disallowPlainTextTerminal: boolean;
   }> = [];
-  let plainTextTerminalStillAllowed = true;
-  for (const itemText of repr.textItems) {
-    if (itemText.trim().length === 0) {
-      plainTextTerminalStillAllowed = false;
-      continue;
-    }
+  for (let itemIndex = 0; itemIndex < repr.textItems.length; itemIndex += 1) {
+    const itemText = repr.textItems[itemIndex]!;
+    if (itemText.trim().length === 0) continue;
     const isJsonItem = repr.getEnvelope(itemText) !== undefined;
     inputsToEvaluate.push({
       text: itemText,
-      disallowPlainTextTerminal: !isJsonItem && !plainTextTerminalStillAllowed,
+      disallowPlainTextTerminal: !isJsonItem && itemIndex !== 0,
     });
-    if (!isJsonItem) {
-      plainTextTerminalStillAllowed = false;
-    }
   }
   for (const jsonStr of repr.structuredJsonPayloads) {
     inputsToEvaluate.push({ text: jsonStr, disallowPlainTextTerminal: false });
@@ -2880,6 +2874,7 @@ export function createRemoteJobTracker(input: {
       const partEnv = repr.getEnvelope(textInput);
       if (partEnv === undefined && !allowPlainLeading) {
         for (const block of scanPlainTextHeaderBlocks(textInput)) {
+          if (!block.leadingSection) continue;
           for (const hid of extractJobIdsFromHeaderLines(block.lines, {
             allowNextHintFallback: true,
           })) {
@@ -2913,27 +2908,11 @@ export function createRemoteJobTracker(input: {
         }
       }
     };
-    let plainTextLeadingStillOpen = true;
-    let sawEmptyPlainSlot = false;
-    let sawAnyNonEmptyPlain = false;
-    let plainLeadingBrokenByEmpty = false;
-    for (const itemText of repr.textItems) {
-      if (!itemText.trim()) {
-        plainTextLeadingStillOpen = false;
-        sawEmptyPlainSlot = true;
-        continue;
-      }
+    for (let itemIndex = 0; itemIndex < repr.textItems.length; itemIndex += 1) {
+      const itemText = repr.textItems[itemIndex]!;
+      if (!itemText.trim()) continue;
       const isJsonItem = repr.getEnvelope(itemText) !== undefined;
-      if (!isJsonItem) {
-        if (!sawAnyNonEmptyPlain && sawEmptyPlainSlot) {
-          plainLeadingBrokenByEmpty = true;
-        }
-        sawAnyNonEmptyPlain = true;
-      }
-      collectFromInput(itemText, isJsonItem || plainTextLeadingStillOpen);
-      if (!isJsonItem) {
-        plainTextLeadingStillOpen = false;
-      }
+      collectFromInput(itemText, isJsonItem || itemIndex === 0);
     }
     for (const structJson of repr.structuredJsonPayloads) {
       if (!structJson.trim()) continue;
@@ -2970,10 +2949,12 @@ export function createRemoteJobTracker(input: {
       }
     }
 
+    const firstItemIsPlainText =
+      repr.textItems.length > 0 &&
+      repr.textItems[0]!.trim().length > 0 &&
+      repr.getEnvelope(repr.textItems[0]!) === undefined;
     const isHeaderBearingPlainItem = (item: string): boolean =>
-      scanPlainTextHeaderBlocks(item).some(
-        (block) => block.leadingSection || block.explicitIds.length > 0,
-      );
+      scanPlainTextHeaderBlocks(item).some((block) => block.leadingSection);
 
     if (ids.length === 0) {
       if (repr.malformed) {
@@ -3002,10 +2983,10 @@ export function createRemoteJobTracker(input: {
       if (plainTextItems.length > 0) {
         const headerBearingItems = plainTextItems.filter(isHeaderBearingPlainItem);
         if (
-          plainLeadingBrokenByEmpty ||
+          !firstItemIsPlainText ||
           payloadEnvelopes.length > 0 ||
           headerBearingItems.length !== 1 ||
-          headerBearingItems[0] !== plainTextItems[0] ||
+          !isHeaderBearingPlainItem(plainTextItems[0]!) ||
           plainTextItems.some((item) => hasPlainTextControlErrorEnvelope(item, false))
         ) {
           uncertainExecute = true;
@@ -3060,9 +3041,9 @@ export function createRemoteJobTracker(input: {
     if (plainTextItems.length > 0) {
       const headerBearingItems = plainTextItems.filter(isHeaderBearingPlainItem);
       if (
-        plainLeadingBrokenByEmpty ||
+        !firstItemIsPlainText ||
         headerBearingItems.length !== 1 ||
-        headerBearingItems[0] !== plainTextItems[0] ||
+        !isHeaderBearingPlainItem(plainTextItems[0]!) ||
         plainTextItems.some((item) => hasPlainTextControlErrorEnvelope(item, false))
       ) {
         plainTextUncertain = true;
