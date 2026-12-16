@@ -488,23 +488,29 @@ export const layer: Layer.Layer<
             "ProviderTurnControlService.recordUnconfirmedRemoteStop",
           )(
             function* (detail: string) {
-              const records = yield* projections
-                .getThreadRecords(input.threadId, ["runs", "turnItems"])
-                .pipe(Effect.option);
-              if (Option.isNone(records)) return;
+              const records = yield* projections.getThreadRecords(input.threadId, [
+                "runs",
+                "turnItems",
+              ]);
               const targetRun =
-                records.value.runs.find(
+                records.runs.find(
                   (run) =>
                     loaded.providerTurn.runAttemptId !== null &&
                     run.activeAttemptId === loaded.providerTurn.runAttemptId,
-                ) ?? records.value.runs.at(-1);
-              if (!targetRun) return;
+                ) ?? records.runs.at(-1);
+              if (!targetRun) {
+                yield* Effect.logWarning("Remote job stop unconfirmed", {
+                  threadId: input.threadId,
+                  detail,
+                });
+                return;
+              }
               yield* writeRemoteStopUnconfirmedTurnItem({
                 eventSink,
                 threadId: input.threadId,
                 targetRun,
                 providerTurnId: loaded.providerTurn.id,
-                turnItems: records.value.turnItems,
+                turnItems: records.turnItems,
                 detail,
               });
             },

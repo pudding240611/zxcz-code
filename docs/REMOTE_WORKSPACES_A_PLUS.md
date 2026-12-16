@@ -37,7 +37,7 @@ The runner must independently enforce project scope and deny access outside its 
    state before releasing the exclusive writer lock. Enforce exclusive writes on the runner even
    after a disconnect or workbench restart. Synchronous file mutations hold writer exclusion
    until settled (or, if transport drops mid-edit, until the tool-timeout grace window elapses
-   and a runner control probe succeeds, while definitive runner rejections release immediately).
+   and a runner control probe succeeds, while definitive pre-execution rejections release immediately).
 
 Keep deployment, runner upgrades and credentials outside the integration. Never restore
 the managed Hub, installer or deep integration removed by PR #22. Legacy placeholder

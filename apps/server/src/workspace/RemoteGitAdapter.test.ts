@@ -1932,6 +1932,232 @@ effectIt.effect(
           ),
         );
         expect(snakeDiffErr._tag).toBe("GitCommandError");
+
+        // 8. Branch-range retains newly added files emptied in workspace, and honors ignoreWhitespace.
+        const wsParentSha = "c".repeat(40);
+        const wsHeadSha = "d".repeat(40);
+        const emptyAddedAndWsTransport = makeMcpFetch((tool, args) => {
+          if (tool === "read_git_log") {
+            return {
+              text: [
+                "commits:",
+                "  [0]",
+                `    hash: ${wsHeadSha}`,
+                "    author_date: 2026-12-15T10:00:00Z",
+                "    subject: feat commit",
+                "    refs:",
+                "        HEAD -> feat/demo",
+                "  [1]",
+                `    hash: ${wsParentSha}`,
+                "    author_date: 2026-12-14T10:00:00Z",
+                "    subject: base commit",
+                "    refs:",
+                "        origin/main",
+                "truncated: false",
+              ].join("\n"),
+            };
+          }
+          if (tool === "review_changes") {
+            const scope = args.scope as { kind?: string } | undefined;
+            const defer =
+              Array.isArray(args.paths) && args.paths.includes(".zxcz-review-stat-only");
+            if (scope?.kind === "committed") {
+              const files = [
+                {
+                  path: "empty-added.txt",
+                  old_path: null,
+                  status: "added",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 0,
+                  hunks: [
+                    {
+                      diff: "@@ -0,0 +1 @@\n+temporary line",
+                      header: "@@ -0,0 +1 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+                {
+                  path: "ws-only.ts",
+                  old_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 1,
+                  hunks: [
+                    {
+                      diff: "@@ -1 +1 @@\n-const x = 1;\n+  const   x  =  1 ;",
+                      header: "@@ -1 +1 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+              ];
+              return {
+                text: JSON.stringify({
+                  diff: {
+                    files: defer ? [] : files,
+                    has_more: false,
+                    truncated: false,
+                  },
+                  files: files.map((f) => ({
+                    path: f.path,
+                    previous_path: f.old_path,
+                    status: f.status,
+                    kind: f.kind,
+                    additions: f.additions,
+                    deletions: f.deletions,
+                  })),
+                  summary: {
+                    branch: "feat/demo",
+                    head: { commit: wsHeadSha },
+                    non_git_project: false,
+                  },
+                }),
+              };
+            }
+            const wsFiles = [
+              {
+                path: "empty-added.txt",
+                old_path: null,
+                status: "modified",
+                kind: "tracked",
+                additions: 0,
+                deletions: 1,
+                hunks: [
+                  {
+                    diff: "@@ -1 +0,0 @@\n-temporary line",
+                    header: "@@ -1 +0,0 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+              {
+                path: "mixed-ws.ts",
+                old_path: null,
+                status: "modified",
+                kind: "tracked",
+                additions: 2,
+                deletions: 2,
+                hunks: [
+                  {
+                    diff: "@@ -1,2 +1,2 @@\n-  const a = 1;\n-  const b = 2;\n+    const a = 1;\n+    const b = 3;",
+                    header: "@@ -1,2 +1,2 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+              {
+                path: "wt-ws-only.ts",
+                old_path: null,
+                status: "modified",
+                kind: "tracked",
+                additions: 1,
+                deletions: 1,
+                hunks: [
+                  {
+                    diff: "@@ -1 +1 @@\n-const y = 2;\n+  const y = 2;",
+                    header: "@@ -1 +1 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+            ];
+            return {
+              text: JSON.stringify({
+                diff: {
+                  files: defer ? [] : wsFiles,
+                  has_more: false,
+                  truncated: false,
+                },
+                files: wsFiles.map((f) => ({
+                  path: f.path,
+                  previous_path: f.old_path,
+                  status: f.status,
+                  kind: f.kind,
+                  additions: f.additions,
+                  deletions: f.deletions,
+                })),
+                summary: {
+                  branch: "feat/demo",
+                  head: { commit: wsHeadSha },
+                  non_git_project: false,
+                },
+              }),
+            };
+          }
+          return { text: "" };
+        });
+
+        const normalBranchPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, ignoreWhitespace: false },
+          { transport: emptyAddedAndWsTransport },
+        );
+        const normalBranch = normalBranchPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(normalBranch?.files).toContainEqual({
+          path: "empty-added.txt",
+          previousPath: null,
+          changeType: "new",
+          additions: 0,
+          deletions: 0,
+        });
+        expect(normalBranch?.diff).toContain(
+          "diff --git a/empty-added.txt b/empty-added.txt\nnew file mode 100644",
+        );
+        expect((normalBranch?.files ?? []).map((f) => f.path)).toContain("ws-only.ts");
+
+        const wsIgnoredPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, ignoreWhitespace: true },
+          { transport: emptyAddedAndWsTransport },
+        );
+        const wsIgnoredWt = wsIgnoredPreview?.sources.find((s) => s.kind === "working-tree");
+        const wsIgnoredBranch = wsIgnoredPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(wsIgnoredWt?.files).toEqual([
+          {
+            path: "empty-added.txt",
+            previousPath: null,
+            changeType: "change",
+            additions: 0,
+            deletions: 1,
+          },
+          {
+            path: "mixed-ws.ts",
+            previousPath: null,
+            changeType: "change",
+            additions: 1,
+            deletions: 1,
+          },
+        ]);
+        expect(wsIgnoredWt?.diff).not.toContain("wt-ws-only.ts");
+        expect(wsIgnoredWt?.diff).not.toContain("-  const a = 1;");
+        expect(wsIgnoredWt?.diff).toContain("+    const b = 3;");
+        expect(wsIgnoredBranch?.files).toEqual([
+          {
+            path: "empty-added.txt",
+            previousPath: null,
+            changeType: "new",
+            additions: 0,
+            deletions: 0,
+          },
+          {
+            path: "mixed-ws.ts",
+            previousPath: null,
+            changeType: "change",
+            additions: 1,
+            deletions: 1,
+          },
+        ]);
+        expect(wsIgnoredBranch?.diffHash).not.toBe(normalBranch?.diffHash);
+
+        const metaEmptyAndWs = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, metadataOnly: true, ignoreWhitespace: true },
+          { transport: emptyAddedAndWsTransport },
+        );
+        const metaBranch = metaEmptyAndWs?.sources.find((s) => s.kind === "branch-range");
+        expect(metaBranch?.patchesDeferred).toBe(true);
+        expect(metaBranch?.diff).toBe("");
+        expect(metaBranch?.files).toEqual(wsIgnoredBranch?.files);
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

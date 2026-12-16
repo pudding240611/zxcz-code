@@ -447,12 +447,12 @@ function parseSseEventPayload(eventText: string): Record<string, unknown> | unde
   return record(parseWorkspaceJson(joined));
 }
 
-function isValidJsonRpcErrorObject(value: unknown): boolean {
+function isDefinitiveJsonRpcRejectionError(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const candidate = value as Record<string, unknown>;
   return (
     typeof candidate.code === "number" &&
-    Number.isInteger(candidate.code) &&
+    (candidate.code === -32600 || candidate.code === -32601 || candidate.code === -32602) &&
     typeof candidate.message === "string"
   );
 }
@@ -468,7 +468,7 @@ function matchJsonRpcResponse(
   const hasError = Object.hasOwn(payload, "error");
   if (hasResult === hasError) return deny();
   if (hasError) {
-    return isValidJsonRpcErrorObject(payload.error) ? denyDefinitive() : deny();
+    return isDefinitiveJsonRpcRejectionError(payload.error) ? denyDefinitive() : deny();
   }
   return record(payload.result);
 }
@@ -708,6 +708,7 @@ export async function connectWorkspace(
     const jobControlEpoch = jobControl.has(name) ? tracker.snapshotExecuteEpoch() : undefined;
     let effectiveTimeoutMs = timeoutMs;
     let opSeq = 0;
+    let opEpoch: number | undefined;
     if (isEditTool || isExecuteTool) {
       const waitStart = performance.now();
       const slot = await tracker.acquireWriteSlot(
@@ -728,6 +729,9 @@ export async function connectWorkspace(
         return denyDefinitive();
       }
       opSeq = slot.seq;
+      if (isExecuteTool) {
+        opEpoch = slot.epoch;
+      }
       effectiveTimeoutMs = Math.max(1, timeoutMs - Math.floor(performance.now() - waitStart));
     }
     let receivedResponse = false;
@@ -752,7 +756,7 @@ export async function connectWorkspace(
       }
     }
     if (isExecuteTool) {
-      policy.recordOwnedJobs(tracker.ingestExecuteOutput(result));
+      policy.recordOwnedJobs(tracker.ingestExecuteOutput(result, opEpoch));
     }
     if (abort.signal.aborted) return deny();
     if (result.isError === true || result.is_error === true) {

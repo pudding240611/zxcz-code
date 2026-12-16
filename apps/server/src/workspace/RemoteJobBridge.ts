@@ -22,7 +22,7 @@ interface RemoteJobTracker {
     timeoutMs: number,
     signal?: AbortSignal,
   ) => Promise<
-    | { readonly ok: true; readonly seq: number }
+    | { readonly ok: true; readonly seq: number; readonly epoch: number }
     | { readonly ok: false; readonly reason: "uncertain_mutation" | "fenced_or_timeout" }
   >;
   readonly endExecute: (tokenSeq: number, transportFailed: boolean) => void;
@@ -30,6 +30,7 @@ interface RemoteJobTracker {
   readonly isFenced: () => boolean;
   readonly ingestExecuteOutput: (
     result: Readonly<Record<string, unknown>>,
+    startedAtEpoch?: number,
   ) => ReadonlyArray<string>;
   readonly snapshotExecuteEpoch: () => number;
   readonly ingestJobControlOutput: (
@@ -414,6 +415,17 @@ function collectExecuteJobIdsFromText(
         candidateRecords.push({ record: asJsonRecord(entry), isWrapper: false });
       }
     }
+    let envelopeHasDirectId = false;
+    for (const { record, isWrapper } of candidateRecords) {
+      if (!record) continue;
+      if (
+        hasInvalidRecordIdField(record, isWrapper) ||
+        extractValidRecordId(record) !== undefined
+      ) {
+        envelopeHasDirectId = true;
+        break;
+      }
+    }
     for (const { record, isWrapper } of candidateRecords) {
       if (!record) continue;
       const invalidId = hasInvalidRecordIdField(record, isWrapper);
@@ -424,6 +436,7 @@ function collectExecuteJobIdsFromText(
       if (
         !invalidId &&
         validId === undefined &&
+        (!isWrapper || !envelopeHasDirectId) &&
         typeof record.output === "string" &&
         record.output.trim()
       ) {
@@ -820,6 +833,7 @@ function evaluateObservedJobStates(
               mergeEvaluatedJobState(states, id, nestedState);
             } else if (
               nestedState === "terminal" &&
+              allJsonExplicitIds.size === 0 &&
               jobClass !== "active" &&
               jobClass !== "invalid" &&
               !recordFailed
@@ -1323,7 +1337,7 @@ export function createRemoteJobTracker(input: {
 
   const allocateWriteSlot = (
     kind: "mutation" | "execute",
-  ): { readonly ok: true; readonly seq: number } => {
+  ): { readonly ok: true; readonly seq: number; readonly epoch: number } => {
     if (kind === "mutation") {
       const seq = ++nextMutationSeq;
       let resolve!: () => void;
@@ -1334,16 +1348,16 @@ export function createRemoteJobTracker(input: {
       });
       promise.catch(() => undefined);
       activeMutations.set(seq, { promise, resolve, reject });
-      return { ok: true, seq };
+      return { ok: true, seq, epoch: currentExecuteEpoch };
     }
-    currentExecuteEpoch += 1;
+    const epoch = ++currentExecuteEpoch;
     const seq = ++nextExecuteSeq;
     let resolve!: () => void;
     const promise = new Promise<void>((res) => {
       resolve = res;
     });
     activeExecutes.set(seq, { promise, resolve });
-    return { ok: true, seq };
+    return { ok: true, seq, epoch };
   };
 
   const hasUnsettledExecutes = () => activeExecutes.size > 0 || inheritedExecutes.size > 0;
@@ -1399,6 +1413,7 @@ export function createRemoteJobTracker(input: {
     readonly allAttributedActive: boolean;
     readonly hasUnattributedWrapperActive: boolean;
     readonly hasUnattributedNestedActive: boolean;
+    readonly hasConflictingActiveWrapperOutput: boolean;
     readonly wrapperTextOutputs: ReadonlyArray<string>;
   }
 
@@ -1422,6 +1437,7 @@ export function createRemoteJobTracker(input: {
         allAttributedActive: false,
         hasUnattributedWrapperActive: false,
         hasUnattributedNestedActive: false,
+        hasConflictingActiveWrapperOutput: false,
         wrapperTextOutputs: [],
       };
     }
@@ -1481,6 +1497,9 @@ export function createRemoteJobTracker(input: {
     let hasUnattributedWrapperActive = false;
     let sawAttributedRecord = false;
     let allAttributedActive = true;
+    const allAttributedIds = new Set<string>();
+    const activeWrapperTextOutputs: string[] = [];
+    let hasConflictingActiveWrapperOutput = false;
     const wrapperTextOutputs: string[] = [];
 
     for (const { rec, isWrapper, isJobsItem } of typedRecords) {
@@ -1510,6 +1529,7 @@ export function createRemoteJobTracker(input: {
       }
       if (validId !== undefined) {
         sawAttributedRecord = true;
+        allAttributedIds.add(validId);
         if (recClass !== "active" || recFailed) {
           allAttributedActive = false;
         }
@@ -1517,16 +1537,29 @@ export function createRemoteJobTracker(input: {
         if (isJobsItem) {
           hasUnattributedJobItems = true;
         } else if (!isWrapper) {
+          const innerOutput = typeof rec.output === "string" ? rec.output : undefined;
           const innerIdInfo =
-            typeof rec.output === "string"
-              ? extractExecuteJobIdInfoFromText(rec.output, depth + 1)
+            innerOutput !== undefined
+              ? extractExecuteJobIdInfoFromText(innerOutput, depth + 1)
               : undefined;
-          if (!innerIdInfo || !innerIdInfo.explicit) {
+          if (
+            !innerIdInfo ||
+            !innerIdInfo.explicit ||
+            innerIdInfo.ids.length === 0 ||
+            (recClass === "active" &&
+              innerOutput !== undefined &&
+              !innerIdInfo.ids.every(
+                (id) => evaluateObservedJobStates(innerOutput, [id]).get(id) === "active",
+              ))
+          ) {
             hasUnattributedJobItems = true;
           }
         }
         if (recClass === "active") {
           hasUnattributedWrapperActive = true;
+          if (isWrapper && typeof rec.output === "string" && rec.output.trim().length > 0) {
+            activeWrapperTextOutputs.push(rec.output);
+          }
         }
         if (typeof rec.output === "string" && rec.output.trim().length > 0) {
           wrapperTextOutputs.push(rec.output);
@@ -1535,6 +1568,31 @@ export function createRemoteJobTracker(input: {
     }
     if (!sawAttributedRecord) {
       allAttributedActive = false;
+    } else if (activeWrapperTextOutputs.length > 0) {
+      for (const out of activeWrapperTextOutputs) {
+        const innerIds = extractExecuteJobIdInfoFromText(out, depth + 1).ids;
+        const nestedAnalysis = parseGatewayJsonEnvelope(out)
+          ? analyzeExecutePayload(out, depth + 1)
+          : undefined;
+        const blocks = extractLeadingHeaderBlocks(out);
+        if (
+          innerIds.some((id) => !allAttributedIds.has(id)) ||
+          (nestedAnalysis !== undefined &&
+            (nestedAnalysis.hasTerminalState ||
+              nestedAnalysis.hasExitCode ||
+              nestedAnalysis.hasUnattributedWrapperActive ||
+              nestedAnalysis.hasUnattributedJobItems)) ||
+          blocks.some(
+            (block) =>
+              classifyHeaderState(block.lines) === "terminal" ||
+              hasHeaderExitCode(block.lines) ||
+              block.explicitIds.some((id) => !allAttributedIds.has(id)),
+          )
+        ) {
+          hasConflictingActiveWrapperOutput = true;
+          break;
+        }
+      }
     }
 
     const hasFailedEntry = [
@@ -1634,7 +1692,10 @@ export function createRemoteJobTracker(input: {
           if (block.explicitIds.length === 0 && blockState === "active") {
             hasUnattributedNestedActive = true;
           }
-          if (recOwnId !== undefined && block.explicitIds.some((id) => id !== recOwnId)) {
+          if (
+            (recOwnId !== undefined && block.explicitIds.some((id) => id !== recOwnId)) ||
+            (allAttributedIds.size > 0 && block.explicitIds.some((id) => !allAttributedIds.has(id)))
+          ) {
             hasUncertainNestedWork = true;
           }
         }
@@ -1652,10 +1713,28 @@ export function createRemoteJobTracker(input: {
           hasUnattributedNestedActive = true;
         }
       }
-      if (includeTopErrorProof && headerLines.length > 0 && !headerInvalid) {
-        if (headerState === "terminal") hasNestedTerminalHeader = true;
-        if (hasHeaderExitCode(headerLines)) hasNestedExitHeader = true;
-        if (headerState === "terminal" || hasHeaderExitCode(headerLines)) {
+      const leadingBlocks = extractLeadingHeaderBlocks(nestedText);
+      const leadingClean =
+        leadingBlocks.length > 0 &&
+        !leadingBlocks.some((block) => {
+          const st = classifyHeaderState(block.lines);
+          const inv =
+            hasInvalidStateHeaderLine(block.lines) ||
+            hasHeaderGatewayFailureLine(block.lines) ||
+            (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
+          return st === "active" || inv;
+        });
+      if (includeTopErrorProof && !headerInvalid && leadingClean) {
+        if (
+          leadingBlocks.every(
+            (block) =>
+              classifyHeaderState(block.lines) === "terminal" || hasHeaderExitCode(block.lines),
+          )
+        ) {
+          hasNestedTerminalHeader = true;
+        }
+        if (leadingBlocks.every((block) => hasHeaderExitCode(block.lines))) {
+          hasNestedExitHeader = true;
           hasNestedHeaderErrorProof = true;
         }
       }
@@ -1711,12 +1790,14 @@ export function createRemoteJobTracker(input: {
       allAttributedActive,
       hasUnattributedWrapperActive,
       hasUnattributedNestedActive,
+      hasConflictingActiveWrapperOutput,
       wrapperTextOutputs,
     };
   }
 
   const ingestExecuteOutput = (
     result: Readonly<Record<string, unknown>>,
+    startedAtEpoch?: number,
   ): ReadonlyArray<string> => {
     currentExecuteEpoch += 1;
     const idInfo = extractExecuteJobIdInfo(result);
@@ -1755,10 +1836,12 @@ export function createRemoteJobTracker(input: {
               (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
             return blockState === "active" || blockInvalid;
           }) ||
-          !leadingBlocks.some(
-            (block) =>
-              classifyHeaderState(block.lines) === "terminal" || hasHeaderExitCode(block.lines),
-          )
+          (isErrorFlag(result)
+            ? !leadingBlocks.every((block) => hasHeaderExitCode(block.lines))
+            : !leadingBlocks.every(
+                (block) =>
+                  classifyHeaderState(block.lines) === "terminal" || hasHeaderExitCode(block.lines),
+              ))
         ) {
           uncertainExecute = true;
         }
@@ -1811,7 +1894,7 @@ export function createRemoteJobTracker(input: {
           recordHasActiveState(dataJob)));
     const wrapperActiveMatchesExtracted = analysis
       ? analysis.sawAttributedRecord
-        ? analysis.allAttributedActive
+        ? analysis.allAttributedActive && !analysis.hasConflictingActiveWrapperOutput
         : analysis.wrapperTextOutputs.length > 0 &&
           ids.every((id) =>
             analysis.wrapperTextOutputs.some(
@@ -1847,7 +1930,9 @@ export function createRemoteJobTracker(input: {
       if (isAffirmativeActive) {
         setJobActive(id);
       } else if (isAffirmativeTerminal) {
-        jobs.set(id, "terminal");
+        if (startedAtEpoch === undefined || (jobActiveEpoch.get(id) ?? 0) <= startedAtEpoch) {
+          jobs.set(id, "terminal");
+        }
       } else {
         uncertainExecute = true;
         if (jobs.get(id) !== "terminal") {

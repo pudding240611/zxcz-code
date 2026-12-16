@@ -1062,16 +1062,21 @@ function formatReviewHunkBlock(block: ParsedReviewHunkBlock): ParsedReviewHunk {
 function computeLineOps(
   aLines: ReadonlyArray<string>,
   dLines: ReadonlyArray<string>,
+  equalLine: (a: string, d: string) => boolean = (a, d) => a === d,
 ): ReadonlyArray<ParsedHunkLine> {
   let prefix = 0;
-  while (prefix < aLines.length && prefix < dLines.length && aLines[prefix] === dLines[prefix]) {
+  while (
+    prefix < aLines.length &&
+    prefix < dLines.length &&
+    equalLine(aLines[prefix]!, dLines[prefix]!)
+  ) {
     prefix += 1;
   }
   let suffix = 0;
   while (
     suffix < aLines.length - prefix &&
     suffix < dLines.length - prefix &&
-    aLines[aLines.length - 1 - suffix] === dLines[dLines.length - 1 - suffix]
+    equalLine(aLines[aLines.length - 1 - suffix]!, dLines[dLines.length - 1 - suffix]!)
   ) {
     suffix += 1;
   }
@@ -1079,7 +1084,7 @@ function computeLineOps(
   const dMid = dLines.slice(prefix, dLines.length - suffix);
   const ops: ParsedHunkLine[] = [];
   for (let i = 0; i < prefix; i += 1) {
-    ops.push({ op: " ", text: aLines[i]! });
+    ops.push({ op: " ", text: dLines[i]! });
   }
   if (aMid.length * dMid.length > 250_000) {
     for (const text of aMid) ops.push({ op: "-", text });
@@ -1092,14 +1097,16 @@ function computeLineOps(
       const row = dp[i]!;
       const nextRow = dp[i + 1]!;
       for (let j = n - 1; j >= 0; j -= 1) {
-        row[j] = aMid[i] === dMid[j] ? nextRow[j + 1]! + 1 : Math.max(nextRow[j]!, row[j + 1]!);
+        row[j] = equalLine(aMid[i]!, dMid[j]!)
+          ? nextRow[j + 1]! + 1
+          : Math.max(nextRow[j]!, row[j + 1]!);
       }
     }
     let i = 0;
     let j = 0;
     while (i < m && j < n) {
-      if (aMid[i] === dMid[j]) {
-        ops.push({ op: " ", text: aMid[i]! });
+      if (equalLine(aMid[i]!, dMid[j]!)) {
+        ops.push({ op: " ", text: dMid[j]! });
         i += 1;
         j += 1;
       } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
@@ -1119,8 +1126,8 @@ function computeLineOps(
       j += 1;
     }
   }
-  for (let i = aLines.length - suffix; i < aLines.length; i += 1) {
-    ops.push({ op: " ", text: aLines[i]! });
+  for (let i = dLines.length - suffix; i < dLines.length; i += 1) {
+    ops.push({ op: " ", text: dLines[i]! });
   }
   return ops;
 }
@@ -1209,6 +1216,144 @@ function buildHunksFromOps(
     );
   }
   return hunks;
+}
+
+function stripAllWhitespace(line: string): string {
+  return line.replace(/\s+/g, "");
+}
+
+function linesEqualModuloWhitespace(a: string, d: string): boolean {
+  return stripAllWhitespace(a) === stripAllWhitespace(d);
+}
+
+function applyIgnoreWhitespaceToReviewFiles(
+  fileStats: ReadonlyArray<ReviewDiffFileStat>,
+  diffFiles: ReadonlyArray<ParsedReviewDiffFile>,
+  anyTruncated: boolean,
+): {
+  readonly fileStats: ReviewDiffFileStat[];
+  readonly diffFiles: ParsedReviewDiffFile[];
+} {
+  const diffByPath = new Map<string, ParsedReviewDiffFile>();
+  for (const df of diffFiles) {
+    diffByPath.set(df.path, df);
+  }
+  const filteredDiffByPath = new Map<
+    string,
+    {
+      readonly file: ParsedReviewDiffFile;
+      readonly unfilteredHunk: boolean;
+      readonly additions: number;
+      readonly deletions: number;
+    }
+  >();
+  for (const df of diffFiles) {
+    const nextHunks: ParsedReviewHunk[] = [];
+    let unfilteredHunk = false;
+    for (const hunk of df.hunks) {
+      const block = parseReviewHunkBlock(hunk);
+      if (!block || hunk.truncated) {
+        unfilteredHunk = true;
+        nextHunks.push(hunk);
+        continue;
+      }
+      const aLines: string[] = [];
+      const dLines: string[] = [];
+      for (const line of block.lines) {
+        if (line.op === " ") {
+          aLines.push(line.text);
+          dLines.push(line.text);
+        } else if (line.op === "-") {
+          aLines.push(line.text);
+        } else {
+          dLines.push(line.text);
+        }
+      }
+      const ops = computeLineOps(aLines, dLines, linesEqualModuloWhitespace);
+      nextHunks.push(...buildHunksFromOps(ops, block.oldStart, block.newStart, block.truncated));
+    }
+    const counts = countHunkDiffChanges(nextHunks);
+    filteredDiffByPath.set(df.path, {
+      file: { ...df, hunks: nextHunks },
+      unfilteredHunk,
+      additions: counts.additions,
+      deletions: counts.deletions,
+    });
+  }
+
+  const outStats: ReviewDiffFileStat[] = [];
+  for (const stat of fileStats) {
+    const filtered = filteredDiffByPath.get(stat.path);
+    if (!filtered) {
+      if (
+        anyTruncated ||
+        (stat.changeType !== "change" && stat.changeType !== undefined) ||
+        (stat.additions === 0 && stat.deletions === 0) ||
+        (stat.previousPath !== null && stat.previousPath !== stat.path)
+      ) {
+        outStats.push(stat);
+      }
+      continue;
+    }
+    const origDf = diffByPath.get(stat.path);
+    const isPureInPlaceModify =
+      (stat.changeType === "change" || stat.changeType === undefined) &&
+      (stat.previousPath === null || stat.previousPath === stat.path) &&
+      origDf?.status !== "added" &&
+      origDf?.status !== "untracked" &&
+      origDf?.status !== "deleted";
+    if (
+      (origDf?.hunks.length ?? 0) > 0 &&
+      filtered.file.hunks.length === 0 &&
+      !filtered.unfilteredHunk &&
+      isPureInPlaceModify
+    ) {
+      filteredDiffByPath.delete(stat.path);
+      continue;
+    }
+    const nextAdditions = filtered.unfilteredHunk ? stat.additions : filtered.additions;
+    const nextDeletions = filtered.unfilteredHunk ? stat.deletions : filtered.deletions;
+    const nextChangeType =
+      (stat.changeType === "rename-changed" || stat.changeType === "rename-pure") &&
+      !filtered.unfilteredHunk
+        ? nextAdditions > 0 || nextDeletions > 0
+          ? ("rename-changed" as const)
+          : ("rename-pure" as const)
+        : stat.changeType;
+    outStats.push({
+      ...stat,
+      ...(nextChangeType === undefined ? {} : { changeType: nextChangeType }),
+      additions: nextAdditions,
+      deletions: nextDeletions,
+    });
+  }
+
+  const keptPaths = new Set(outStats.map((s) => s.path));
+  const outDiffFiles: ParsedReviewDiffFile[] = [];
+  for (const df of diffFiles) {
+    const filtered = filteredDiffByPath.get(df.path);
+    if (!filtered) continue;
+    if (
+      keptPaths.size > 0 &&
+      !keptPaths.has(df.path) &&
+      fileStats.some((s) => s.path === df.path)
+    ) {
+      continue;
+    }
+    if (
+      df.hunks.length > 0 &&
+      filtered.file.hunks.length === 0 &&
+      !filtered.unfilteredHunk &&
+      df.status !== "added" &&
+      df.status !== "untracked" &&
+      df.status !== "deleted" &&
+      (df.oldPath === null || df.oldPath === df.path)
+    ) {
+      continue;
+    }
+    outDiffFiles.push(filtered.file);
+  }
+  return { fileStats: outStats, diffFiles: outDiffFiles };
 }
 
 function composeOverlappingDiffFiles(
@@ -1964,6 +2109,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         )
       : undefined;
     const deferPatches = input.metadataOnly === true && input.file === undefined;
+    const ignoreWhitespace = input.ignoreWhitespace === true;
 
     const rawResult = yield* Effect.tryPromise({
       try: () =>
@@ -1974,7 +2120,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             forcePatches = false,
           ) => {
             const effectiveFilter = overridePathsFilter ?? pathsFilter;
-            const effectiveDeferPatches = forcePatches ? false : deferPatches;
+            const effectiveDeferPatches = forcePatches || ignoreWhitespace ? false : deferPatches;
             const allDiffFiles = new Map<
               string,
               { path: string; oldPath: string | null; status: string; hunks: ParsedReviewHunk[] }
@@ -2061,7 +2207,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 return { ...entry, additions };
               },
             );
-            const fileStats: ReviewDiffFileStat[] = rawStatFiles.map((entry) => ({
+            const baseFileStats: ReviewDiffFileStat[] = rawStatFiles.map((entry) => ({
               path: entry.path,
               previousPath:
                 entry.oldPath !== null && isSafeRelativePath(entry.oldPath) ? entry.oldPath : null,
@@ -2070,17 +2216,21 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               deletions: entry.deletions,
             }));
             const rawDiffFiles = Array.from(allDiffFiles.values());
-            const redactedDiffFiles = redactDiffFiles(rawDiffFiles, (text) =>
+            const wsAdjusted = ignoreWhitespace
+              ? applyIgnoreWhitespaceToReviewFiles(baseFileStats, rawDiffFiles, anyTruncated)
+              : { fileStats: baseFileStats, diffFiles: rawDiffFiles };
+            const redactedDiffFiles = redactDiffFiles(wsAdjusted.diffFiles, (text) =>
               client.redactDisplayText(text),
             );
-            const synthesized = effectiveDeferPatches
+            const shouldOmitReturnedDiff = !forcePatches && deferPatches;
+            const synthesized = shouldOmitReturnedDiff
               ? { diff: "", truncated: false }
               : synthesizeUnifiedDiff(redactedDiffFiles);
             return {
               summary: firstPage!,
               rawStatFiles,
               rawDiffFiles,
-              fileStats,
+              fileStats: wsAdjusted.fileStats,
               diff: synthesized.diff,
               truncated: anyTruncated || synthesized.truncated,
             };
@@ -2308,7 +2458,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               let overlapCommittedDiffs = cDiffByHead;
               let overlapWorkspaceDiffs = wDiffByHead;
               let overlapTruncated = false;
-              if (deferPatches && overlappingHeadPaths.length > 0) {
+              if (deferPatches && !ignoreWhitespace && overlappingHeadPaths.length > 0) {
                 const maxOverlapPaths = 256;
                 const overlapChunkSize = 64;
                 if (overlappingHeadPaths.length > maxOverlapPaths) {
@@ -2431,6 +2581,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       finalStatus,
                     );
                     if (
+                      finalStatus === "modified" &&
                       composed.file.hunks.length === 0 &&
                       finalOldPath === finalNewPath &&
                       composed.additions === 0 &&
@@ -2453,7 +2604,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       additions: composed.additions,
                       deletions: composed.deletions,
                     });
-                    if (!deferPatches) {
+                    if (!deferPatches || ignoreWhitespace) {
                       combinedDiffFiles.push(composed.file);
                     }
                   } else {
@@ -2485,7 +2636,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   deletions: rStat.deletions,
                 });
                 const rDf = recreatedAtOriginDiffs.get(rStat.path);
-                if (rDf && !deferPatches) combinedDiffFiles.push(rDf);
+                if (rDf && (!deferPatches || ignoreWhitespace)) combinedDiffFiles.push(rDf);
               }
 
               const filteredFileStats =
@@ -2505,13 +2656,22 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     )
                   : combinedDiffFiles;
 
-              const redactedCombinedDiffs = redactDiffFiles(filteredDiffFiles, (text) =>
+              const branchAnyTruncated =
+                branchDiff.truncated || branchWorkspaceTruncated || overlapTruncated;
+              const finalBranchView = ignoreWhitespace
+                ? applyIgnoreWhitespaceToReviewFiles(
+                    filteredFileStats,
+                    filteredDiffFiles,
+                    branchAnyTruncated,
+                  )
+                : { fileStats: filteredFileStats, diffFiles: filteredDiffFiles };
+              const redactedCombinedDiffs = redactDiffFiles(finalBranchView.diffFiles, (text) =>
                 client.redactDisplayText(text),
               );
               const synthesized = deferPatches
                 ? { diff: "", truncated: false }
                 : synthesizeUnifiedDiff(redactedCombinedDiffs);
-              const diffHash = hashReviewSource(synthesized.diff, filteredFileStats);
+              const diffHash = hashReviewSource(synthesized.diff, finalBranchView.fileStats);
               sources.push({
                 id: "branch-range",
                 kind: "branch-range",
@@ -2520,7 +2680,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 headRef: branchLabel ?? headCommit,
                 ...(HEX_COMMIT_PATTERN.test(baseCommit) ? { mergeBase: baseCommit } : {}),
                 diff: synthesized.diff,
-                files: filteredFileStats,
+                files: finalBranchView.fileStats,
                 diffHash,
                 truncated:
                   branchDiff.truncated ||
