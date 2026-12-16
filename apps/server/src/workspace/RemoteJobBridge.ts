@@ -606,6 +606,24 @@ function collectExecuteJobIdsFromText(
     return;
   }
   const leadingBlocks = extractLeadingHeaderBlocks(text);
+  if (leadingBlocks.length === 0) {
+    for (const block of scanPlainTextHeaderBlocks(text)) {
+      if (!block.leadingSection) continue;
+      const blockState = classifyHeaderState(block.lines);
+      const blockInvalid =
+        hasInvalidStateHeaderLine(block.lines) ||
+        hasHeaderGatewayFailureLine(block.lines) ||
+        (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
+      if (blockState === "active" || blockInvalid) {
+        for (const id of extractJobIdsFromHeaderLines(block.lines, {
+          allowNextHintFallback: true,
+        })) {
+          pushValid(hintIds, hintSet, id);
+        }
+      }
+    }
+    return;
+  }
   leadingBlocks.forEach((block, blockIndex) => {
     const blockExplicit = extractJobIdsFromHeaderLines(block.lines, {
       allowNextHintFallback: false,
@@ -1196,7 +1214,8 @@ function evaluateObservedJobStatesInternal(
       if (block.leadingSection && block.explicitIds.length === 0) {
         if (classified === "active") {
           markAllCandidates("active");
-        } else if (blockInvalid) {
+        }
+        if (blockInvalid) {
           markAllCandidates("invalid");
         }
         continue;
@@ -1222,7 +1241,8 @@ function evaluateObservedJobStatesInternal(
   }
 
   if (!options?.requireExplicitJobIdForAllStates) {
-    const leadingBlocks = extractLeadingHeaderBlocks(text);
+    const hasLeadingBlankLine = (text.split(/\r?\n/)[0] ?? "").trim().length === 0;
+    const leadingBlocks = scannedBlocks.filter((block) => block.leadingSection);
     for (const block of leadingBlocks) {
       const hintHeaderIds = extractJobIdsFromHeaderLines(block.lines, {
         allowNextHintFallback: true,
@@ -1247,6 +1267,7 @@ function evaluateObservedJobStatesInternal(
       if (headerInvalid || leadingBlocks.length > 1) {
         markAllCandidates("invalid");
       } else if (
+        !hasLeadingBlankLine &&
         classified !== "active" &&
         classified === "terminal" &&
         leadingBlocks.length === 1 &&
@@ -2917,28 +2938,42 @@ export function createRemoteJobTracker(input: {
         }
       }
       if (plainTextItems.length > 0) {
-        const plainSource =
-          payloadEnvelopes.length === 0 ? repr.joinedText : plainTextItems.join("\n");
-        const leadingBlocks = extractLeadingHeaderBlocks(plainSource);
+        const headerBearingItems = plainTextItems.filter(
+          (item) => scanPlainTextHeaderBlocks(item).length > 0,
+        );
         if (
-          (payloadEnvelopes.length > 0 && plainTextItems.some((p) => p.trim().length > 0)) ||
-          leadingBlocks.length !== 1 ||
-          leadingBlocks.some((block) => {
-            const blockState = classifyHeaderState(block.lines);
-            const blockInvalid =
-              hasInvalidStateHeaderLine(block.lines) ||
-              hasHeaderGatewayFailureLine(block.lines) ||
-              (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
-            return blockState === "active" || blockInvalid;
-          }) ||
-          (isMcpResultFailure(result)
-            ? !leadingBlocks.every((block) => hasHeaderExitCode(block.lines))
-            : !leadingBlocks.every(
-                (block) =>
-                  classifyHeaderState(block.lines) === "terminal" || hasHeaderExitCode(block.lines),
-              ))
+          payloadEnvelopes.length > 0 ||
+          headerBearingItems.length !== 1 ||
+          plainTextItems.some((item) => hasPlainTextControlErrorEnvelope(item, false))
         ) {
           uncertainExecute = true;
+        } else {
+          const solePlainItem = headerBearingItems[0]!;
+          const leadingBlocks = extractLeadingHeaderBlocks(solePlainItem);
+          const allLeadingBlocks = scanPlainTextHeaderBlocks(solePlainItem).filter(
+            (block) => block.leadingSection,
+          );
+          if (
+            leadingBlocks.length !== 1 ||
+            allLeadingBlocks.length !== 1 ||
+            leadingBlocks.some((block) => {
+              const blockState = classifyHeaderState(block.lines);
+              const blockInvalid =
+                hasInvalidStateHeaderLine(block.lines) ||
+                hasHeaderGatewayFailureLine(block.lines) ||
+                (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
+              return blockState === "active" || blockInvalid;
+            }) ||
+            (isMcpResultFailure(result)
+              ? !leadingBlocks.every((block) => hasHeaderExitCode(block.lines))
+              : !leadingBlocks.every(
+                  (block) =>
+                    classifyHeaderState(block.lines) === "terminal" ||
+                    hasHeaderExitCode(block.lines),
+                ))
+          ) {
+            uncertainExecute = true;
+          }
         }
       } else if (payloadEnvelopes.length === 0) {
         uncertainExecute = true;
@@ -2964,11 +2999,18 @@ export function createRemoteJobTracker(input: {
       const headerBearingItems = plainTextItems.filter(
         (item) => scanPlainTextHeaderBlocks(item).length > 0,
       );
-      if (headerBearingItems.length !== 1) {
+      if (
+        headerBearingItems.length !== 1 ||
+        plainTextItems.some((item) => hasPlainTextControlErrorEnvelope(item, false))
+      ) {
         plainTextUncertain = true;
       } else {
-        const leadingBlocks = extractLeadingHeaderBlocks(headerBearingItems[0]!);
-        if (leadingBlocks.length !== 1) {
+        const solePlainItem = headerBearingItems[0]!;
+        const leadingBlocks = extractLeadingHeaderBlocks(solePlainItem);
+        const allLeadingBlocks = scanPlainTextHeaderBlocks(solePlainItem).filter(
+          (block) => block.leadingSection,
+        );
+        if (leadingBlocks.length !== 1 || allLeadingBlocks.length !== 1) {
           plainTextUncertain = true;
         } else {
           for (const block of leadingBlocks) {

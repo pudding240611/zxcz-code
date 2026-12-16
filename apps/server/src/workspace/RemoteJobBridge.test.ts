@@ -12343,6 +12343,176 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       );
       pxSplitBad.close();
     }
+
+    // (p) Leading-whitespace unattributed active item `\nstatus: running` paired with a terminal
+    // item preserves contradiction across retries and keeps blocking new writers.
+    {
+      const rLeadWs = new RemoteRoutes();
+      const tidLeadWs = ThreadId.make("thread-r29-leading-ws");
+      let obsStep = 0;
+      const pxLeadWs = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "running\njob_id: wc_job_live" }] },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          obsStep += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result:
+              obsStep === 1
+                ? {
+                    content: [
+                      { type: "text", text: "\nstatus: running" },
+                      { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_live" },
+                    ],
+                  }
+                : { content: [{ type: "text", text: "error: job not found" }] },
+          });
+        }
+        if (
+          params.name === "call_runtime_tool" &&
+          (params.arguments as { tool?: string })?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relLeadWs = rLeadWs.bind(tidLeadWs, binding, pxLeadWs);
+      await pxLeadWs.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "lead-ws" } },
+      });
+      relLeadWs();
+      expect((await rLeadWs.prepareStop(tidLeadWs)).confirmed).toBe(false);
+      expect((await rLeadWs.prepareStop(tidLeadWs)).confirmed).toBe(false);
+      expect(() => rLeadWs.bind(ThreadId.make("other-lead-ws"), binding, pxLeadWs)).toThrow(
+        "Remote workspace busy",
+      );
+      pxLeadWs.close();
+    }
+
+    // (q) ID-less execute responses isolate contradictory/error second items without `joinedText` masking,
+    // while complementary split ID-less terminal headers still confirm cleanly.
+    {
+      for (const [label, items] of [
+        [
+          "idless-active-after-body",
+          [
+            { type: "text", text: "completed; exit_code: 0\n\nstdout" },
+            { type: "text", text: "running" },
+          ],
+        ],
+        [
+          "idless-gateway-err-after-body",
+          [
+            { type: "text", text: "completed; exit_code: 0\n\nstdout" },
+            { type: "text", text: "ok: false\nerror: gateway failed" },
+          ],
+        ],
+        [
+          "idless-bogus-after-body",
+          [
+            { type: "text", text: "completed; exit_code: 0\n\nstdout" },
+            { type: "text", text: "status: bogus_state" },
+          ],
+        ],
+        [
+          "idless-err-second-item",
+          [
+            { type: "text", text: "completed; exit_code: 0" },
+            { type: "text", text: "error: gateway failed" },
+          ],
+        ],
+      ] as const) {
+        const rIdlessBad = new RemoteRoutes();
+        const tidIdlessBad = ThreadId.make(`thread-r29-${label}`);
+        let listJobsCalls = 0;
+        const pxIdlessBad = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: items },
+            });
+          }
+          if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "list_jobs"
+          ) {
+            listJobsCalls += 1;
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { isError: true, content: [{ type: "text", text: "error: unavailable" }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relIdlessBad = rIdlessBad.bind(tidIdlessBad, binding, pxIdlessBad);
+        await pxIdlessBad.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        expect(pxIdlessBad.exportPendingState().uncertainExecute).toBe(true);
+        expect(pxIdlessBad.hasPendingStopWork?.()).toBe(true);
+        relIdlessBad();
+        expect((await rIdlessBad.prepareStop(tidIdlessBad)).confirmed).toBe(false);
+        expect(listJobsCalls).toBe(1);
+        pxIdlessBad.close();
+      }
+
+      const rIdlessSplitClean = new RemoteRoutes();
+      const tidIdlessSplitClean = ThreadId.make("thread-r29-idless-split-clean");
+      const pxIdlessSplitClean = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "completed" },
+                { type: "text", text: "exit_code: 0\n\nstdout" },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relIdlessSplitClean = rIdlessSplitClean.bind(
+        tidIdlessSplitClean,
+        binding,
+        pxIdlessSplitClean,
+      );
+      await pxIdlessSplitClean.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "idless-split-clean" } },
+      });
+      expect(pxIdlessSplitClean.exportPendingState().uncertainExecute).toBe(false);
+      relIdlessSplitClean();
+      expect((await rIdlessSplitClean.prepareStop(tidIdlessSplitClean)).confirmed).toBe(true);
+      pxIdlessSplitClean.close();
+    }
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });
