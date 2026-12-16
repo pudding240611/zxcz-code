@@ -1062,36 +1062,38 @@ function formatReviewHunkBlock(block: ParsedReviewHunkBlock): ParsedReviewHunk {
 function computeLineOps(
   aLines: ReadonlyArray<string>,
   dLines: ReadonlyArray<string>,
-  equalLine: (a: string, d: string) => boolean = (a, d) => a === d,
+  normalizeLine?: (line: string) => string,
 ): ReadonlyArray<ParsedHunkLine> {
+  const aKeys = normalizeLine ? aLines.map(normalizeLine) : aLines;
+  const dKeys = normalizeLine ? dLines.map(normalizeLine) : dLines;
   let prefix = 0;
-  while (
-    prefix < aLines.length &&
-    prefix < dLines.length &&
-    equalLine(aLines[prefix]!, dLines[prefix]!)
-  ) {
+  while (prefix < aLines.length && prefix < dLines.length && aKeys[prefix] === dKeys[prefix]) {
     prefix += 1;
   }
   let suffix = 0;
   while (
     suffix < aLines.length - prefix &&
     suffix < dLines.length - prefix &&
-    equalLine(aLines[aLines.length - 1 - suffix]!, dLines[dLines.length - 1 - suffix]!)
+    aKeys[aLines.length - 1 - suffix] === dKeys[dLines.length - 1 - suffix]
   ) {
     suffix += 1;
   }
   const aMid = aLines.slice(prefix, aLines.length - suffix);
   const dMid = dLines.slice(prefix, dLines.length - suffix);
+  const aKeyMid = aKeys.slice(prefix, aLines.length - suffix);
+  const dKeyMid = dKeys.slice(prefix, dLines.length - suffix);
   const ops: ParsedHunkLine[] = [];
   for (let i = 0; i < prefix; i += 1) {
     ops.push({ op: " ", text: dLines[i]! });
   }
-  if (aMid.length * dMid.length > 4_000_000) {
+  const m = aMid.length;
+  const n = dMid.length;
+  if (m > 2_500 || n > 2_500 || m * n > 1_000_000) {
     let i = 0;
     let j = 0;
     const lookahead = 64;
-    while (i < aMid.length && j < dMid.length) {
-      if (equalLine(aMid[i]!, dMid[j]!)) {
+    while (i < m && j < n) {
+      if (aKeyMid[i] === dKeyMid[j]) {
         ops.push({ op: " ", text: dMid[j]! });
         i += 1;
         j += 1;
@@ -1100,14 +1102,15 @@ function computeLineOps(
       let bestDist = Infinity;
       let matchAi = -1;
       let matchDj = -1;
-      const maxAi = Math.min(aMid.length, i + lookahead);
-      const maxDj = Math.min(dMid.length, j + lookahead);
+      const maxAi = Math.min(m, i + lookahead);
+      const maxDj = Math.min(n, j + lookahead);
       for (let di = i; di < maxAi; di += 1) {
         if (di - i >= bestDist) break;
+        const aKey = aKeyMid[di]!;
         for (let dj = j; dj < maxDj; dj += 1) {
           const dist = di - i + (dj - j);
           if (dist >= bestDist) break;
-          if (equalLine(aMid[di]!, dMid[dj]!)) {
+          if (aKey === dKeyMid[dj]) {
             bestDist = dist;
             matchAi = di;
             matchDj = dj;
@@ -1134,35 +1137,36 @@ function computeLineOps(
         j += 1;
       }
     }
-    while (i < aMid.length) {
+    while (i < m) {
       ops.push({ op: "-", text: aMid[i]! });
       i += 1;
     }
-    while (j < dMid.length) {
+    while (j < n) {
       ops.push({ op: "+", text: dMid[j]! });
       j += 1;
     }
   } else {
-    const m = aMid.length;
-    const n = dMid.length;
-    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    const stride = n + 1;
+    const dp = new Uint32Array((m + 1) * stride);
     for (let i = m - 1; i >= 0; i -= 1) {
-      const row = dp[i]!;
-      const nextRow = dp[i + 1]!;
+      const rowOffset = i * stride;
+      const nextRowOffset = (i + 1) * stride;
+      const aKey = aKeyMid[i]!;
       for (let j = n - 1; j >= 0; j -= 1) {
-        row[j] = equalLine(aMid[i]!, dMid[j]!)
-          ? nextRow[j + 1]! + 1
-          : Math.max(nextRow[j]!, row[j + 1]!);
+        dp[rowOffset + j] =
+          aKey === dKeyMid[j]
+            ? dp[nextRowOffset + j + 1]! + 1
+            : Math.max(dp[nextRowOffset + j]!, dp[rowOffset + j + 1]!);
       }
     }
     let i = 0;
     let j = 0;
     while (i < m && j < n) {
-      if (equalLine(aMid[i]!, dMid[j]!)) {
+      if (aKeyMid[i] === dKeyMid[j]) {
         ops.push({ op: " ", text: dMid[j]! });
         i += 1;
         j += 1;
-      } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + j + 1]!) {
         ops.push({ op: "-", text: aMid[i]! });
         i += 1;
       } else {
@@ -1272,11 +1276,7 @@ function buildHunksFromOps(
 }
 
 function stripAllWhitespace(line: string): string {
-  return line.replace(/[ \t\r\n\v\f]+/g, "");
-}
-
-function linesEqualModuloWhitespace(a: string, d: string): boolean {
-  return stripAllWhitespace(a) === stripAllWhitespace(d);
+  return line.replace(/[ \t\r\n]+/g, "");
 }
 
 function applyIgnoreWhitespaceToReviewFiles(
@@ -1322,7 +1322,7 @@ function applyIgnoreWhitespaceToReviewFiles(
           dLines.push(line.text);
         }
       }
-      const ops = computeLineOps(aLines, dLines, linesEqualModuloWhitespace);
+      const ops = computeLineOps(aLines, dLines, stripAllWhitespace);
       const startOld = block.oldCount === 0 ? block.oldStart + 1 : block.oldStart;
       const startNew = block.newCount === 0 ? block.newStart + 1 : block.newStart;
       nextHunks.push(...buildHunksFromOps(ops, startOld, startNew, block.truncated));
@@ -1388,15 +1388,14 @@ function applyIgnoreWhitespaceToReviewFiles(
   }
 
   const keptPaths = new Set(outStats.map((s) => s.path));
+  const statPaths = new Set(fileStats.map((s) => s.path));
   const outDiffFiles: ParsedReviewDiffFile[] = [];
   for (const df of diffFiles) {
     const filtered = filteredDiffByPath.get(df.path);
     if (!filtered) continue;
-    if (
-      keptPaths.size > 0 &&
-      !keptPaths.has(df.path) &&
-      fileStats.some((s) => s.path === df.path)
-    ) {
+    if (statPaths.has(df.path)) {
+      if (!keptPaths.has(df.path)) continue;
+      outDiffFiles.push(filtered.file);
       continue;
     }
     if (
@@ -1747,7 +1746,11 @@ async function withReadOnlyMcpClient<A>(
 
   try {
     const isMcpErrorResult = (res: Readonly<Record<string, unknown>>) =>
-      res.isError === true || res.is_error === true || res.ok === false || res.success === false;
+      res.isError === true ||
+      res.is_error === true ||
+      res.ok === false ||
+      res.success === false ||
+      (res.error !== undefined && res.error !== null && res.error !== false && res.error !== "");
     const initRes = await send("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
@@ -2635,6 +2638,35 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   const cDf = overlapCommittedDiffs.get(headPath);
                   const wDf = overlapWorkspaceDiffs.get(headPath);
                   if (cDf || wDf) {
+                    const cRawCounts = cDf
+                      ? countHunkDiffChanges(cDf.hunks)
+                      : { additions: 0, deletions: 0 };
+                    const wRawCounts = wDf
+                      ? countHunkDiffChanges(wDf.hunks)
+                      : { additions: 0, deletions: 0 };
+                    const cStatAdditions = cStat.status === "deleted" ? 0 : cStat.additions;
+                    const cStatDeletions =
+                      cStat.status === "added" || cStat.kind === "untracked" ? 0 : cStat.deletions;
+                    const wStatAdditions = wStat.status === "deleted" ? 0 : wStat.additions;
+                    const wStatDeletions =
+                      wStat.status === "added" || wStat.kind === "untracked" ? 0 : wStat.deletions;
+                    const cPatchComplete =
+                      (cDf ? !cDf.hunks.some((h) => h.truncated) : true) &&
+                      cRawCounts.additions >= cStatAdditions &&
+                      cRawCounts.deletions >= cStatDeletions;
+                    const wPatchComplete =
+                      (wDf ? !wDf.hunks.some((h) => h.truncated) : true) &&
+                      wRawCounts.additions >= wStatAdditions &&
+                      wRawCounts.deletions >= wStatDeletions;
+                    if (!cPatchComplete || !wPatchComplete) {
+                      resultIncomplete = true;
+                    }
+                    const unseenAdditions =
+                      Math.max(0, cStatAdditions - cRawCounts.additions) +
+                      Math.max(0, wStatAdditions - wRawCounts.additions);
+                    const unseenDeletions =
+                      Math.max(0, cStatDeletions - cRawCounts.deletions) +
+                      Math.max(0, wStatDeletions - wRawCounts.deletions);
                     const composed = composeOverlappingDiffFiles(
                       cDf,
                       wDf,
@@ -2642,12 +2674,16 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       finalNewPath,
                       finalStatus,
                     );
+                    const totalAdditions = composed.additions + unseenAdditions;
+                    const totalDeletions = composed.deletions + unseenDeletions;
                     if (
+                      cPatchComplete &&
+                      wPatchComplete &&
                       finalStatus === "modified" &&
                       composed.file.hunks.length === 0 &&
                       finalOldPath === finalNewPath &&
-                      composed.additions === 0 &&
-                      composed.deletions === 0
+                      totalAdditions === 0 &&
+                      totalDeletions === 0
                     ) {
                       continue;
                     }
@@ -2656,15 +2692,15 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       oldPath: finalOldPath !== finalNewPath ? finalOldPath : null,
                       status: finalStatus,
                       kind: cStat.kind,
-                      additions: composed.additions,
-                      deletions: composed.deletions,
+                      additions: totalAdditions,
+                      deletions: totalDeletions,
                     };
                     combinedFileStats.push({
                       path: finalNewPath,
                       previousPath: statEntry.oldPath,
                       changeType: mapReviewChangeType(statEntry),
-                      additions: composed.additions,
-                      deletions: composed.deletions,
+                      additions: totalAdditions,
+                      deletions: totalDeletions,
                     });
                     if (!deferPatches || ignoreWhitespace) {
                       combinedDiffFiles.push(composed.file);

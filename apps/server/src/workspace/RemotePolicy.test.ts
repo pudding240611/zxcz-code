@@ -1054,3 +1054,106 @@ it("SSE matched response with non-object result rejects immediately without wait
     proxy.close();
   }
 });
+
+it("fails closed and redacts irreversibly on outer error envelopes", async () => {
+  for (const phase of ["initialize", "tools/list", "probe"] as const) {
+    await expect(
+      connectWorkspace(binding, "test-token", async (_input, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}"));
+        if (req.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              ...(phase === "initialize" ? { error: "init rejected" } : {}),
+              capabilities: {},
+            },
+          });
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              ...(phase === "tools/list" ? { error: "list rejected" } : {}),
+              tools: [
+                {
+                  name: "list_project_files",
+                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { error: "project denied", content: [] },
+        });
+      }),
+    ).rejects.toThrow();
+  }
+
+  const readProxy = await connectWorkspace(binding, "test-token", async (_input, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}"));
+    if (req.method === "initialize") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { capabilities: {} },
+      });
+    }
+    if (req.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            {
+              name: "list_project_files",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "read_files",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, paths: { type: "array" } },
+              },
+            },
+          ],
+        },
+      });
+    }
+    if (req.params?.name === "list_project_files") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        error: "access denied",
+        content: [{ type: "text", text: "denied /Users/alice/secret.txt" }],
+      },
+    });
+  });
+  try {
+    const res = (await readProxy.handle({
+      method: "tools/call",
+      params: { name: "read_files", arguments: { paths: ["secret.txt"] } },
+    })) as { content: Array<{ text: string }> };
+    expect(res.content[0]?.text).not.toContain("/Users/alice");
+    expect(res.content[0]?.text).not.toMatch(/__WS_/);
+  } finally {
+    readProxy.close();
+  }
+});

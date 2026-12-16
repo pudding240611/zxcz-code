@@ -2308,7 +2308,325 @@ effectIt.effect(
           ]);
           if (!metadataOnly) {
             expect(wt?.diff).toContain("@@ -5,0 +6 @@\n+insertedLine()");
+            expect(wt?.diff).toContain("diff --git a/partial-ws.ts b/partial-ws.ts");
           }
+        }
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "fails closed on outer MCP error envelopes, preserves \\v/\\f and truncated overlapping branch patches, and handles 2000x2000 ignoreWhitespace hunks",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      const baseSha = "c".repeat(40);
+      const headSha = "d".repeat(40);
+
+      yield* Effect.gen(function* () {
+        // 1. Outer MCP `error` envelopes fail closed across initialize, tools/list, call_runtime_tool, and read_files.
+        for (const phase of ["initialize", "tools/list", "gateway", "read_files"] as const) {
+          const errTransport: typeof fetch = async (_url, init) => {
+            const req = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: number;
+              method: string;
+              params?: { name?: string };
+            };
+            if (req.method === "initialize") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  ...(phase === "initialize" ? { error: "init denied" } : {}),
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                },
+              });
+            }
+            if (req.method === "notifications/initialized") {
+              return new Response(null, { status: 202 });
+            }
+            if (req.method === "tools/list") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  ...(phase === "tools/list" ? { error: "list denied" } : {}),
+                  tools: [
+                    {
+                      name: "call_runtime_tool",
+                      inputSchema: { type: "object", properties: {} },
+                    },
+                    {
+                      name: "read_files",
+                      inputSchema: { type: "object", properties: {} },
+                    },
+                  ],
+                },
+              });
+            }
+            if (req.params?.name === "read_files") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  ...(phase === "read_files" ? { error: "read denied" } : {}),
+                  content: [
+                    { type: "text", text: "files:\n  [0]\n    content: ok\n    path: a.ts\n" },
+                  ],
+                },
+              });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                ...(phase === "gateway" ? { error: "gateway denied" } : {}),
+                content: [{ type: "text", text: "status: clean\n## main\n" }],
+              },
+            });
+          };
+
+          if (phase === "read_files") {
+            const fileErr = yield* Effect.flip(
+              readRemoteDiffFileContentsIfRemote(
+                {
+                  cwd: fixture.placeholder,
+                  sourceKind: "working-tree",
+                  changeType: "change",
+                  baseRef: null,
+                  headRef: null,
+                  oldPath: "a.ts",
+                  newPath: "a.ts",
+                },
+                { transport: errTransport },
+              ),
+            );
+            expect(fileErr._tag).toBe("GitCommandError");
+          } else {
+            const localErr = yield* Effect.flip(
+              readRemoteLocalStatusIfRemote(fixture.placeholder, { transport: errTransport }),
+            );
+            expect(localErr._tag).toBe("GitCommandError");
+          }
+        }
+
+        // 2. \v and \f remain visible under ignoreWhitespace (matching git diff -w) and 2000x2000 hunks scale cleanly.
+        const largeOld = Array.from({ length: 2000 }, (_, i) => `-old_${i}`);
+        const largeNew = Array.from({ length: 2000 }, (_, i) => `+new_${i}`);
+        const wsEdgeTransport = makeMcpFetch((tool) => {
+          if (tool === "read_git_log") {
+            return {
+              text: [
+                "commits:",
+                "  [0]",
+                `    hash: ${headSha}`,
+                "    author_date: 2026-12-16T00:00:00Z",
+                "    subject: head",
+                "    refs:",
+                "      [0]",
+                "        HEAD",
+                "      [1]",
+                "        main",
+                "truncated: false",
+              ].join("\n"),
+            };
+          }
+          if (tool === "review_changes") {
+            return {
+              text: JSON.stringify({
+                diff: {
+                  has_more: false,
+                  truncated: false,
+                  files: [
+                    {
+                      path: "ctrl-chars.txt",
+                      old_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      hunks: [
+                        {
+                          diff: "@@ -1,2 +1,2 @@\n-ab\n+a\vb\n-cd\n+c\fd",
+                          header: "@@ -1,2 +1,2 @@",
+                          truncated: false,
+                        },
+                      ],
+                    },
+                    {
+                      path: "big-2k.txt",
+                      old_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      hunks: [
+                        {
+                          diff: [
+                            `@@ -1,${largeOld.length} +1,${largeNew.length} @@`,
+                            ...largeOld,
+                            ...largeNew,
+                          ].join("\n"),
+                          header: `@@ -1,${largeOld.length} +1,${largeNew.length} @@`,
+                          truncated: false,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                files: [
+                  {
+                    path: "ctrl-chars.txt",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 2,
+                    deletions: 2,
+                  },
+                  {
+                    path: "big-2k.txt",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 2000,
+                    deletions: 2000,
+                  },
+                ],
+                summary: { branch: "main", head: { commit: headSha }, non_git_project: false },
+              }),
+            };
+          }
+          return { text: "" };
+        });
+
+        const wsCtrlRes = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", ignoreWhitespace: true },
+          { transport: wsEdgeTransport },
+        );
+        const wsCtrlWt = wsCtrlRes?.sources.find((s) => s.kind === "working-tree");
+        expect(wsCtrlWt?.files).toContainEqual({
+          path: "ctrl-chars.txt",
+          previousPath: null,
+          changeType: "change",
+          additions: 2,
+          deletions: 2,
+        });
+        expect(wsCtrlWt?.diff).toContain("+a\vb");
+        expect(wsCtrlWt?.diff).toContain("+c\fd");
+
+        // 3. Truncated overlapping branch patches keep the file and unseen stats across both whitespace modes.
+        const overlapTruncTransport = makeMcpFetch((tool, args) => {
+          if (tool === "read_git_log") {
+            return {
+              text: [
+                "commits:",
+                "  [0]",
+                `    hash: ${headSha}`,
+                "    author_date: 2026-12-16T00:00:00Z",
+                "    subject: feat",
+                "    refs:",
+                "      [0]",
+                "        HEAD",
+                "      [1]",
+                "        feat/trunc-overlap",
+                "  [1]",
+                `    hash: ${baseSha}`,
+                "    author_date: 2026-12-15T00:00:00Z",
+                "    subject: base",
+                "    refs:",
+                "      [0]",
+                "        main",
+                "count: 2",
+                "truncated: false",
+              ].join("\n"),
+            };
+          }
+          const scope = args.scope as { kind?: string } | undefined;
+          if (scope?.kind === "committed") {
+            return {
+              text: JSON.stringify({
+                diff: {
+                  has_more: false,
+                  truncated: false,
+                  files: [
+                    {
+                      path: "overlap.txt",
+                      old_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      hunks: [
+                        { diff: "@@ -1 +1 @@\n-a\n+b", header: "@@ -1 +1 @@", truncated: false },
+                      ],
+                    },
+                  ],
+                },
+                files: [
+                  {
+                    path: "overlap.txt",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 1,
+                  },
+                ],
+                summary: {
+                  branch: "feat/trunc-overlap",
+                  head: { commit: headSha },
+                  non_git_project: false,
+                },
+              }),
+            };
+          }
+          return {
+            text: JSON.stringify({
+              diff: {
+                has_more: false,
+                truncated: false,
+                files: [
+                  {
+                    path: "overlap.txt",
+                    old_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    hunks: [
+                      { diff: "@@ -1 +1 @@\n-b\n+a", header: "@@ -1 +1 @@", truncated: false },
+                    ],
+                  },
+                ],
+              },
+              files: [
+                {
+                  path: "overlap.txt",
+                  previous_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 4,
+                  deletions: 1,
+                },
+              ],
+              summary: {
+                branch: "feat/trunc-overlap",
+                head: { commit: headSha },
+                non_git_project: false,
+              },
+            }),
+          };
+        });
+
+        for (const ignoreWhitespace of [false, true] as const) {
+          const overlapPreview = yield* readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder, sourceKind: "branch-range", ignoreWhitespace },
+            { transport: overlapTruncTransport },
+          );
+          const br = overlapPreview?.sources.find((s) => s.kind === "branch-range");
+          expect(br?.files).toEqual([
+            {
+              path: "overlap.txt",
+              previousPath: null,
+              changeType: "change",
+              additions: 3,
+              deletions: 0,
+            },
+          ]);
+          expect(br?.diff).toContain("diff --git a/overlap.txt b/overlap.txt");
         }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),

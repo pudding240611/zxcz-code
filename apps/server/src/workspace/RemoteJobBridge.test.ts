@@ -10129,5 +10129,344 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
     ).rejects.toThrow(/denied/i);
     pxOwn.close();
   }
+
+  // 4. Plain-text ID-less headers followed by stdout cannot clear active wc_job_bg or claim ownership.
+  for (const [label, followText, checkForeignId] of [
+    [
+      "completed-exit-plus-jobid-status",
+      "completed; exit_code: 0\njob_id: wc_job_bg\nstatus: completed",
+      true,
+    ],
+    [
+      "completed-header-plus-jobid-status",
+      "completed\ncommand_execution_state: completed\nexit_code: 0\njob_id: wc_job_bg\nstatus: completed",
+      true,
+    ],
+    ["completed-exit-plus-jobid-only", "completed; exit_code: 0\njob_id: wc_job_bg", true],
+    [
+      "completed-exit-plus-running-status",
+      "completed; exit_code: 0\njob_id: wc_job_bg\nstatus: running",
+      true,
+    ],
+  ] as const) {
+    const tidPlain = ThreadId.make(`thread-r21-${label}`);
+    const rPlain = new RemoteRoutes();
+    let stepPlain = 0;
+    const pxPlain = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        stepPlain += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text:
+                  stepPlain === 1
+                    ? "running\njob_id: wc_job_bg\ncommand_execution_state: running"
+                    : followText,
+              },
+            ],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: "running\njob_id: wc_job_bg\nstatus: running" }],
+          },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_bg | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relPlain = rPlain.bind(tidPlain, binding, pxPlain);
+    await pxPlain.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "bg" } },
+    });
+    await pxPlain.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "echo spoof" } },
+    });
+    expect(pxPlain.hasPendingStopWork?.()).toBe(true);
+    expect(pxPlain.exportPendingState().activeJobIds).toContain("wc_job_bg");
+    expect((await rPlain.prepareStop(tidPlain)!).confirmed).toBe(false);
+    relPlain();
+    pxPlain.close();
+
+    if (checkForeignId) {
+      let foreignControlCalled = false;
+      const pxPlainOwn = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: followText.replaceAll("wc_job_bg", "wc_job_foreign") },
+              ],
+            },
+          });
+        }
+        if (params.name === "observe_jobs" || params.name === "stop_job") {
+          foreignControlCalled = true;
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "ok" }] },
+        });
+      });
+      await pxPlainOwn.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "own-check" } },
+      });
+      await expect(
+        pxPlainOwn.handle({
+          method: "tools/call",
+          params: { name: "stop_job", arguments: { job_id: "wc_job_foreign" } },
+        }),
+      ).rejects.toThrow(/denied/i);
+      await expect(
+        pxPlainOwn.handle({
+          method: "tools/call",
+          params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_foreign" }] } },
+        }),
+      ).rejects.toThrow(/denied/i);
+      expect(foreignControlCalled).toBe(false);
+      pxPlainOwn.close();
+    }
+  }
+
+  // 5. Direct object-valued terminal wrapper conflicts retain uncertainExecute and run list_jobs.
+  {
+    let listCalledDirectObj = false;
+    const rDirectObj = new RemoteRoutes();
+    const tidDirectObj = ThreadId.make("thread-r21-direct-obj-conflict");
+    const pxDirectObj = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  status: "running",
+                  jobs: [{ job_id: "wc_job_a", status: "running" }],
+                  output: { status: "completed", exit_code: 0 },
+                }),
+              },
+            ],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stopped; exit_code: 15\njob_id: wc_job_a" }] },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        listCalledDirectObj = true;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_unseen | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relDirectObj = rDirectObj.bind(tidDirectObj, binding, pxDirectObj);
+    await pxDirectObj.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "direct-obj" } },
+    });
+    expect(pxDirectObj.exportPendingState().uncertainExecute).toBe(true);
+    const stopDirectObj = await rDirectObj.prepareStop(tidDirectObj);
+    expect(listCalledDirectObj).toBe(true);
+    expect(stopDirectObj.confirmed).toBe(false);
+    relDirectObj();
+    pxDirectObj.close();
+  }
+
+  // 6. Pending-state adoption transfers stop tracking without promoting output hints to job-control authority.
+  for (const [label, hintPayload] of [
+    [
+      "json-output-hint",
+      JSON.stringify({
+        status: "completed",
+        exit_code: 0,
+        output: "job_id: wc_job_hint\nstatus: running",
+      }),
+    ],
+    [
+      "secondary-plain-block",
+      "completed; exit_code: 0\njob_id: wc_job_done\nrunning\njob_id: wc_job_hint",
+    ],
+    ["owned-active-handoff", "pending\njob_id: wc_job_real\ncommand_execution_state: running"],
+  ] as const) {
+    const rHandoff = new RemoteRoutes();
+    const tidHandoff = ThreadId.make(`thread-r21-handoff-${label}`);
+    const makeHandoffProxy = () =>
+      makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: hintPayload }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "running\njob_id: wc_job_real" }] },
+        });
+      });
+    const pxTurn1 = await makeHandoffProxy();
+    const relTurn1 = rHandoff.bind(tidHandoff, binding, pxTurn1);
+    await pxTurn1.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    if (label === "owned-active-handoff") {
+      expect(pxTurn1.exportPendingState().ownedJobIds).toEqual(["wc_job_real"]);
+    } else {
+      expect(pxTurn1.exportPendingState().activeJobIds).toContain("wc_job_hint");
+      expect(pxTurn1.exportPendingState().ownedJobIds).toBeUndefined();
+    }
+    await expect(
+      pxTurn1.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_hint" }] } },
+      }),
+    ).rejects.toThrow(/denied/i);
+    relTurn1();
+    pxTurn1.close();
+
+    const pxTurn2 = await makeHandoffProxy();
+    const relTurn2 = rHandoff.bind(tidHandoff, binding, pxTurn2);
+    expect(pxTurn2.hasPendingStopWork?.()).toBe(true);
+    await expect(
+      pxTurn2.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_hint" }] } },
+      }),
+    ).rejects.toThrow(/denied/i);
+    if (label === "owned-active-handoff") {
+      await expect(
+        pxTurn2.handle({
+          method: "tools/call",
+          params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_real" }] } },
+        }),
+      ).resolves.toBeDefined();
+    }
+    relTurn2();
+    pxTurn2.close();
+  }
+
+  // 7. ID-less JSON failure wrapper with stringified attributed terminal output & outer error+exit_code on control tools.
+  {
+    const pxNestedAttr = await makeSimpleProxy((_m, _p, id) =>
+      Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                error: "timeout",
+                output: JSON.stringify({ job_id: "wc_job_bg", status: "completed", exit_code: 0 }),
+              }),
+            },
+          ],
+        },
+      }),
+    );
+    await pxNestedAttr.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "timeout" } },
+    });
+    expect(pxNestedAttr.hasPendingStopWork?.()).toBe(true);
+    pxNestedAttr.close();
+
+    const rCtrlErr = new RemoteRoutes();
+    const tidCtrlErr = ThreadId.make("thread-r21-ctrl-error-exit");
+    const pxCtrlErr = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "empty?" }] },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            error: "list_jobs failed",
+            exit_code: 1,
+            content: [{ type: "text", text: "No jobs." }],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            error: "observe_jobs failed",
+            exit_code: 1,
+            content: [{ type: "text", text: "completed\njob_id: wc_job_bg" }],
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      });
+    });
+    const relCtrlErr = rCtrlErr.bind(tidCtrlErr, binding, pxCtrlErr);
+    await pxCtrlErr.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "uncertain" } },
+    });
+    expect((await rCtrlErr.prepareStop(tidCtrlErr)!).confirmed).toBe(false);
+    relCtrlErr();
+    pxCtrlErr.close();
+  }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });

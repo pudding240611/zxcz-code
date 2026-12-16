@@ -621,7 +621,11 @@ function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): bo
     result.isError === true ||
     result.is_error === true ||
     result.ok === false ||
-    result.success === false
+    result.success === false ||
+    (result.error !== undefined &&
+      result.error !== null &&
+      result.error !== false &&
+      result.error !== "")
   );
 }
 
@@ -794,7 +798,7 @@ export async function connectWorkspace(
     exportPendingState: () => tracker.exportPendingState(),
     adoptPendingState: (state: RemotePendingWorkState) => {
       tracker.adoptPendingState(state);
-      policy.recordOwnedJobs(state.activeJobIds);
+      policy.recordOwnedJobs(state.ownedJobIds ?? []);
     },
     async handle(message: unknown) {
       const { method, params } = record(message);
