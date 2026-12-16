@@ -44,16 +44,34 @@ export const IDLE_REMOTE_STOP_PENDING_PREFIX = "__zxcz_idle_remote_stop_pending_
 export const IDLE_FINALIZED_TARGET_PREFIX = "__zxcz_idle_target__:";
 export const ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX = "__zxcz_remote_stop_pending__:";
 
+const encodeRunIdTargetToken = (targetRunId: RunId | null | undefined): string =>
+  targetRunId === null || targetRunId === undefined ? "0" : `1=${encodeURIComponent(targetRunId)}`;
+
+const decodePendingRemoteStopTarget = (error: string | null, prefix: string): string | null => {
+  if (error === null || !error.startsWith(prefix)) return null;
+  const raw = error.slice(prefix.length);
+  if (raw === "0" || raw === "none" || raw.length === 0) return null;
+  if (raw.startsWith("1=")) {
+    try {
+      const decoded = decodeURIComponent(raw.slice(2));
+      return decoded.length > 0 ? decoded : null;
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+};
+
+export const encodeIdlePendingRemoteStopTarget = (targetRunId: RunId | null | undefined): string =>
+  `${IDLE_REMOTE_STOP_PENDING_PREFIX}${encodeRunIdTargetToken(targetRunId)}`;
+
 export const isIdlePendingRemoteStopError = (error: string | null): boolean =>
   error !== null &&
   (error === "__zxcz_idle_remote_stop_pending__" ||
     error.startsWith(IDLE_REMOTE_STOP_PENDING_PREFIX));
 
-export const parseIdlePendingRemoteStopTarget = (error: string | null): string | null => {
-  if (error === null || !error.startsWith(IDLE_REMOTE_STOP_PENDING_PREFIX)) return null;
-  const raw = error.slice(IDLE_REMOTE_STOP_PENDING_PREFIX.length);
-  return raw.length > 0 && raw !== "none" ? raw : null;
-};
+export const parseIdlePendingRemoteStopTarget = (error: string | null): string | null =>
+  decodePendingRemoteStopTarget(error, IDLE_REMOTE_STOP_PENDING_PREFIX);
 
 export const encodeIdleFinalizedTarget = (
   targetRunId: RunId | null | undefined,
@@ -61,7 +79,7 @@ export const encodeIdleFinalizedTarget = (
 ): string | null =>
   targetRunId === undefined
     ? error
-    : `${IDLE_FINALIZED_TARGET_PREFIX}${encodeURIComponent(targetRunId ?? "none")}:${error ?? ""}`;
+    : `${IDLE_FINALIZED_TARGET_PREFIX}${encodeRunIdTargetToken(targetRunId)}:${error ?? ""}`;
 
 export const parseIdleFinalizedTarget = (
   encoded: string | null,
@@ -78,17 +96,30 @@ export const parseIdleFinalizedTarget = (
   if (sepIndex === -1) {
     return { hasTarget: false, targetRunId: null, error: encoded };
   }
-  let decodedTarget: string;
-  try {
-    decodedTarget = decodeURIComponent(rest.slice(0, sepIndex));
-  } catch {
-    return { hasTarget: false, targetRunId: null, error: encoded };
-  }
+  const rawToken = rest.slice(0, sepIndex);
   const rawError = rest.slice(sepIndex + 1);
+  let targetRunId: RunId | null;
+  if (rawToken === "0") {
+    targetRunId = null;
+  } else if (rawToken.startsWith("1=")) {
+    try {
+      const decoded = decodeURIComponent(rawToken.slice(2));
+      targetRunId = decoded.length > 0 ? RunId.make(decoded) : null;
+    } catch {
+      return { hasTarget: false, targetRunId: null, error: encoded };
+    }
+  } else {
+    try {
+      const decodedTarget = decodeURIComponent(rawToken);
+      targetRunId =
+        decodedTarget.length > 0 && decodedTarget !== "none" ? RunId.make(decodedTarget) : null;
+    } catch {
+      return { hasTarget: false, targetRunId: null, error: encoded };
+    }
+  }
   return {
     hasTarget: true,
-    targetRunId:
-      decodedTarget.length > 0 && decodedTarget !== "none" ? RunId.make(decodedTarget) : null,
+    targetRunId,
     error: rawError.length > 0 ? rawError : null,
   };
 };
@@ -96,11 +127,8 @@ export const parseIdleFinalizedTarget = (
 export const isOrchestratorPendingRemoteStopError = (error: string | null): boolean =>
   error !== null && error.startsWith(ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX);
 
-export const parseOrchestratorPendingRemoteStopTarget = (error: string | null): string | null => {
-  if (error === null || !error.startsWith(ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX)) return null;
-  const raw = error.slice(ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX.length);
-  return raw.length > 0 && raw !== "none" ? raw : null;
-};
+export const parseOrchestratorPendingRemoteStopTarget = (error: string | null): string | null =>
+  decodePendingRemoteStopTarget(error, ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX);
 
 export const normalizePendingStopReceiptError = (error: string | null): string | null => {
   if (isIdlePendingRemoteStopError(error) || isOrchestratorPendingRemoteStopError(error)) {

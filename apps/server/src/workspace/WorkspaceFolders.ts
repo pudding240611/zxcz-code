@@ -631,13 +631,16 @@ const make = Effect.gen(function* () {
 
   const scan: WorkspaceFolders["Service"]["scan"] = Effect.fn("WorkspaceFolders.scan")(
     function* (input) {
-      const root = path.resolve(
-        expandHomePath(input.workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
-      );
-      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
-        root,
+      const trimmed = input.workspaceRoot.trim();
+      const rawInspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        trimmed,
         capturedRemoteServices,
       );
+      const root = path.resolve(expandHomePath(trimmed, yield* HostProcess.HomeDirectory));
+      const inspected =
+        rawInspected.kind !== "native" || root === trimmed
+          ? rawInspected
+          : yield* RemoteBinding.inspectRemoteWorkspaceCwd(root, capturedRemoteServices);
       if (inspected.kind !== "native") {
         return yield* new WorkspaceFoldersError({
           operation: "scan",

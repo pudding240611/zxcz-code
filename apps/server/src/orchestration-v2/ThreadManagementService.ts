@@ -970,7 +970,7 @@ const make = Effect.gen(function* () {
         acceptedAt,
         resultSequence: NonNegativeInt.make(0),
         status: "rejected",
-        error: `${CommandReceiptStore.IDLE_REMOTE_STOP_PENDING_PREFIX}${targetRunId ?? "none"}`,
+        error: CommandReceiptStore.encodeIdlePendingRemoteStopTarget(targetRunId),
       })
       .pipe(
         Effect.mapError(
@@ -2372,7 +2372,8 @@ const make = Effect.gen(function* () {
               return { type: "interrupt_requested", run: activeNow, dispatch } as const;
             }
             const detail = "Remote runner did not confirm that running jobs stopped.";
-            const preservedTargetRunId = cachedOutcomeBefore?.targetRunId ?? input.runId;
+            const preservedTargetRunId =
+              cachedOutcomeBefore?.targetRunId ?? reservedOrchRunId ?? input.runId;
             yield* receipts
               .upsert({
                 ...priorIdle.value,

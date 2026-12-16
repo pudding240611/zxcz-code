@@ -14,6 +14,7 @@ import {
   type TurnItemId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -199,7 +200,18 @@ const writeRemoteStopUnconfirmedTurnItem = Effect.fn(
         },
       ],
     }),
-  ).pipe(Effect.ignoreCause);
+  ).pipe(
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.failCause(cause as Cause.Cause<never>)
+        : Effect.logWarning("Failed to persist remote stop unconfirmed turn item", {
+            threadId: input.threadId,
+            runId: input.targetRun.id,
+            detail: input.detail,
+            cause: Cause.pretty(cause),
+          }),
+    ),
+  );
 });
 
 export const executeCommittedRemoteWorkspaceStop = Effect.fn(

@@ -8083,3 +8083,580 @@ it("blocks JSON execute hint ownership hijacking, hint-only active downgrade, co
     px.close();
   }
 });
+
+it("retains uncertainty for mixed/nested execute replies, multi-target foreign wrappers, snake_case is_error, and none RunId encoding", async () => {
+  const makeMockProxy = (
+    handler: (
+      method: string,
+      params: Record<string, unknown>,
+      id: unknown,
+    ) => Response | Promise<Response>,
+  ) =>
+    connectWorkspace(
+      binding,
+      "tok",
+      async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: unknown;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        if (req.method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            },
+            { headers: { "mcp-session-id": "s-r17" } },
+          );
+        }
+        if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (req.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { tools: ALL_TOOLS },
+          });
+        }
+        return handler(String(req.method), req.params ?? {}, req.id);
+      },
+      { stopTimeoutMs: 1_000 },
+    );
+
+  // 1. Mixed attributed + unattributed jobs[] still triggers list_jobs even after named job confirms terminal.
+  for (const [label, secondEntry] of [
+    ["unattr", { status: "running" }],
+    ["invalid-id", { job_id: "bad id", status: "running" }],
+  ] as const) {
+    let listCalls = 0;
+    let listRunning = true;
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  jobs: [{ job_id: "wc_job_a", status: "completed", exit_code: 0 }, secondEntry],
+                }),
+              },
+            ],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        const obsId = (params.arguments as { items?: Array<{ job_id?: string }> })?.items?.[0]
+          ?.job_id;
+        const obsCompleted = obsId === "wc_job_a" || !listRunning;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: obsCompleted
+                  ? `completed\njob_id: ${obsId}\ncommand_execution_state: completed`
+                  : `running\njob_id: ${obsId}\ncommand_execution_state: running`,
+              },
+            ],
+          },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        listCalls += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: listRunning ? "wc_job_b | running | sleep 5" : "No jobs.",
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const tid = ThreadId.make(`thread-r17-mix-${label}`);
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "mix" } },
+    });
+    expect(px.hasPendingStopWork()).toBe(true);
+    const firstStop = await routes.prepareStop(tid)!;
+    expect(listCalls).toBeGreaterThanOrEqual(1);
+    expect(firstStop.confirmed).toBe(false);
+    expect(() => routes.bind(ThreadId.make(`other-r17-mix-${label}`), binding, px)).toThrow(
+      "Remote workspace busy",
+    );
+    listRunning = false;
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(true);
+    rel();
+    px.close();
+  }
+
+  // 2. Nested execute payloads, conflicting id/job_id, and non-record root.output keep writer exclusion.
+  const nestedExecPayloads = [
+    [
+      "nested-data-output-1",
+      JSON.stringify({
+        ok: true,
+        output: { exit_code: 0, output: "job_id: wc_job_nested_1\nrunning" },
+      }),
+    ],
+    [
+      "nested-data-output-2",
+      JSON.stringify({
+        ok: true,
+        output: { status: "completed", output: "job_id: wc_job_nested_2\nstatus: running" },
+      }),
+    ],
+    [
+      "nested-job-output-4",
+      JSON.stringify({
+        ok: true,
+        job: { status: "completed", output: "job_id: wc_job_nested_4\nrunning" },
+      }),
+    ],
+    [
+      "nested-data-anon-running",
+      JSON.stringify({
+        ok: true,
+        output: { exit_code: 0, output: "status: running" },
+      }),
+    ],
+    [
+      "conflict-job-id",
+      JSON.stringify({
+        job_id: "wc_job_a",
+        id: "wc_job_b",
+        status: "completed",
+        exit_code: 0,
+      }),
+    ],
+    [
+      "array-root-output",
+      JSON.stringify({
+        status: "completed",
+        exit_code: 0,
+        output: [{ job_id: "wc_job_arr", status: "running" }],
+      }),
+    ],
+  ] as const;
+
+  for (const [label, payload] of nestedExecPayloads) {
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: payload }] },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return new Response(null, { status: 503 });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "status: running" }] },
+      });
+    });
+    const tid = ThreadId.make(`thread-r17-nested-${label}`);
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    expect(px.hasPendingStopWork()).toBe(true);
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    expect(() => routes.bind(ThreadId.make(`other-r17-nested-${label}`), binding, px)).toThrow(
+      "Remote workspace busy",
+    );
+    rel();
+    px.close();
+  }
+
+  // 3. 1-target & 2-target observe_jobs payloads with foreign wrapper IDs or nested unattributed running fail closed.
+  const obsCases = [
+    {
+      label: "1target-foreign-wrapper-text",
+      twoJobs: false,
+      payload: JSON.stringify({
+        job_id: "wc_job_other",
+        jobs: [{ job_id: "wc_job_1", status: "completed" }],
+        output: "job_id: wc_job_1\nrunning",
+      }),
+    },
+    {
+      label: "2target-foreign-job-nested-running",
+      twoJobs: true,
+      payload: JSON.stringify({
+        job: { job_id: "wc_job_other", status: "completed" },
+        output: { status: "running", jobs: [{ job_id: "wc_job_1", status: "completed" }] },
+      }),
+    },
+    {
+      label: "2target-bogus-root-foreign-job",
+      twoJobs: true,
+      payload: JSON.stringify({
+        status: "bogus_invalid",
+        job: { job_id: "wc_job_other", status: "completed" },
+        jobs: [{ job_id: "wc_job_1", status: "completed" }],
+      }),
+    },
+    {
+      label: "2target-nested-data-output-running",
+      twoJobs: true,
+      payload: JSON.stringify({
+        output: { output: "running" },
+        jobs: [{ job_id: "wc_job_1", status: "completed" }],
+      }),
+    },
+  ] as const;
+
+  for (const item of obsCases) {
+    const routes = new RemoteRoutes();
+    let seq = 0;
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        seq += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: `pending\njob_id: wc_job_${seq}\ncommand_execution_state: running`,
+              },
+            ],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: item.payload }] },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_1 | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const tid = ThreadId.make(`thread-r17-obs-${item.label}`);
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "one" } },
+    });
+    if (item.twoJobs) {
+      await px.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "two" } },
+      });
+    }
+    await px.handle({
+      method: "tools/call",
+      params: {
+        name: "observe_jobs",
+        arguments: {
+          items: item.twoJobs
+            ? [{ job_id: "wc_job_1" }, { job_id: "wc_job_2" }]
+            : [{ job_id: "wc_job_1" }],
+        },
+      },
+    });
+    expect(px.hasPendingStopWork()).toBe(true);
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    rel();
+    px.close();
+  }
+
+  // 4. Snake-case is_error:true (on observe_jobs & list_jobs) and list_jobs output:null fail closed.
+  for (const listMode of ["is_error_result", "is_error_json", "output_null"] as const) {
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: "pending\ncommand_execution_state: running\n" }],
+          },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        if (listMode === "is_error_result") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { is_error: true, content: [{ type: "text", text: "No jobs." }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text:
+                  listMode === "is_error_json"
+                    ? JSON.stringify({ jobs: [], is_error: true })
+                    : JSON.stringify({ jobs: [], output: null }),
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          is_error: true,
+          content: [{ type: "text", text: "completed\njob_id: wc_job_1" }],
+        },
+      });
+    });
+    const tid = ThreadId.make(`thread-r17-list-${listMode}`);
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: listMode } },
+    });
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    rel();
+    px.close();
+  }
+
+  const routesObsErr = new RemoteRoutes();
+  const pxObsErr = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            { type: "text", text: "pending\njob_id: wc_job_snk\ncommand_execution_state: running" },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          is_error: true,
+          content: [
+            {
+              type: "text",
+              text: "completed\njob_id: wc_job_snk\ncommand_execution_state: completed",
+            },
+          ],
+        },
+      });
+    }
+    if (
+      params.name === "call_runtime_tool" &&
+      (params.arguments as { tool?: string })?.tool === "list_jobs"
+    ) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "wc_job_snk | running\n" }] },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const tidObsErr = ThreadId.make("thread-r17-obs-snake-is-error");
+  const relObsErr = routesObsErr.bind(tidObsErr, binding, pxObsErr);
+  await pxObsErr.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "snk" } },
+  });
+  await pxObsErr.handle({
+    method: "tools/call",
+    params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_snk" }] } },
+  });
+  expect(pxObsErr.hasPendingStopWork()).toBe(true);
+  expect((await routesObsErr.prepareStop(tidObsErr)!).confirmed).toBe(false);
+  relObsErr();
+  pxObsErr.close();
+
+  // 5. CommandReceiptStore literal "none" RunId round-trips without colliding with null.
+  const noneRunId = RunId.make("none");
+  const encodedFinalizedNone = CommandReceiptStore.encodeIdleFinalizedTarget(noneRunId, null);
+  expect(CommandReceiptStore.parseIdleFinalizedTarget(encodedFinalizedNone)).toEqual({
+    hasTarget: true,
+    targetRunId: noneRunId,
+    error: null,
+  });
+  expect(
+    CommandReceiptStore.parseIdleFinalizedTarget(
+      CommandReceiptStore.encodeIdleFinalizedTarget(null, "err"),
+    ),
+  ).toEqual({
+    hasTarget: true,
+    targetRunId: null,
+    error: "err",
+  });
+  expect(
+    CommandReceiptStore.parseIdlePendingRemoteStopTarget(
+      CommandReceiptStore.encodeIdlePendingRemoteStopTarget(noneRunId),
+    ),
+  ).toBe("none");
+  expect(
+    CommandReceiptStore.parseIdlePendingRemoteStopTarget(
+      CommandReceiptStore.encodeIdlePendingRemoteStopTarget(null),
+    ),
+  ).toBeNull();
+
+  // 6. Plain-text mixed execute with invalid job_id and reused completed job_id receiving bogus_invalid stay uncertain.
+  let plainMixListCalls = 0;
+  const routesPlainMix = new RemoteRoutes();
+  const pxPlainMix = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "completed; exit_code: 0\njob_id: wc_job_a\nrunning\njob_id: bad id",
+            },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "completed\njob_id: wc_job_a\ncommand_execution_state: completed",
+            },
+          ],
+        },
+      });
+    }
+    if (
+      params.name === "call_runtime_tool" &&
+      (params.arguments as { tool?: string })?.tool === "list_jobs"
+    ) {
+      plainMixListCalls += 1;
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "wc_job_b | running\n" }] },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const tidPlainMix = ThreadId.make("thread-r17-plain-mix");
+  const relPlainMix = routesPlainMix.bind(tidPlainMix, binding, pxPlainMix);
+  await pxPlainMix.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "plain-mix" } },
+  });
+  expect(pxPlainMix.hasPendingStopWork()).toBe(true);
+  expect((await routesPlainMix.prepareStop(tidPlainMix)!).confirmed).toBe(false);
+  expect(plainMixListCalls).toBeGreaterThanOrEqual(1);
+  relPlainMix();
+  pxPlainMix.close();
+
+  let reuseStep = 0;
+  const routesReuseInvalid = new RemoteRoutes();
+  const pxReuseInvalid = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      reuseStep += 1;
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                reuseStep === 1
+                  ? { job_id: "wc_job_done", status: "completed", exit_code: 0 }
+                  : { job_id: "wc_job_done", status: "bogus_invalid" },
+              ),
+            },
+          ],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const relReuseInvalid = routesReuseInvalid.bind(
+    ThreadId.make("thread-r17-reuse-invalid"),
+    binding,
+    pxReuseInvalid,
+  );
+  await pxReuseInvalid.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "first" } },
+  });
+  expect(pxReuseInvalid.hasPendingStopWork()).toBe(false);
+  await pxReuseInvalid.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "second" } },
+  });
+  expect(pxReuseInvalid.hasPendingStopWork()).toBe(true);
+  relReuseInvalid();
+  pxReuseInvalid.close();
+});

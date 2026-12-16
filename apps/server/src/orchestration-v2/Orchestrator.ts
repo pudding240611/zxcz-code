@@ -17873,7 +17873,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>,
   ) =>
     settlement.pipe(
-      Effect.retry({ schedule: Schedule.spaced("100 millis"), while: isOutboxLockTimeout }),
+      Effect.retry({
+        schedule: Schedule.spaced("100 millis"),
+        while: isOutboxLockTimeout,
+        times: 50,
+      }),
       Effect.retry(outboxSettleRetry),
     );
   const forkOutboxLeaseRelease = (
