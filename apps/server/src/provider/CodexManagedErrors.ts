@@ -79,6 +79,14 @@ function sharingCode(value: unknown) {
   return isManagedCode(code) ? code : undefined;
 }
 
+/** A rejected audio input can leave the native history unable to accept the next turn. */
+export function isCodexRejectedAudioInput(failure: { code: string | null; message: string }) {
+  return (
+    failure.code === "badRequest" &&
+    /^The audio input is too long(?:\.|$)/.test(failure.message.trim())
+  );
+}
+
 export function classifyCodexManagedError(value: unknown) {
   const error = unwrapError(value);
   const messages =

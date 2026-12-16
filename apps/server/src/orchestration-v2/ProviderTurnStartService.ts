@@ -6,7 +6,10 @@ import {
   quotaThreadBlocked,
   quotaThreadClosed,
 } from "./usageLimitRecovery.ts";
-import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
+import {
+  classifyCodexManagedError,
+  isCodexRejectedAudioInput,
+} from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -2288,6 +2291,17 @@ export const layer: Layer.Layer<
             )
           )
             return false;
+          // Do not recover an audio-rejected session through an automated follow-up or replay.
+          const newUserPrompt =
+            message.createdBy === "user" &&
+            (message.creationSource === "web" || message.creationSource === "mobile") &&
+            message.scheduledTaskId === undefined &&
+            attempt.reason === "initial" &&
+            !manualResume &&
+            run.restartContinuationOfRunId === undefined &&
+            run.usageLimitContinuationOfRunId === undefined &&
+            run.workflowOwner === undefined &&
+            run.delegatedTaskId === undefined;
           // The native resume RPC can succeed while persisted input still rejects every turn.
           return (yield* projectionStore.getTurnStartHistory(input.threadId, [previous.id])).some(
             (item) =>
@@ -2295,7 +2309,8 @@ export const layer: Layer.Layer<
               item.nodeId === previous.rootNodeId &&
               (item.failure.code === "invalid_encrypted_content" ||
                 classifyCodexManagedError(item.failure.message)?.code ===
-                  "invalid_encrypted_content"),
+                  "invalid_encrypted_content" ||
+                (newUserPrompt && isCodexRejectedAudioInput(item.failure))),
           );
         });
         // A fresh session would orphan background work still running on the native thread.
