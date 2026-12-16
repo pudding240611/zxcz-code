@@ -13187,6 +13187,300 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
         pxDoneExec.close();
       }
     }
+
+    // (w) Leading-blank-line nested JSON inside record.output cannot satisfy terminal/error-exit
+    // proofs, create phantom stop targets, or wedge clean outer terminal confirmations.
+    {
+      for (const [label, resultPayload] of [
+        [
+          "nested-ok-leading-nl",
+          {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: true,
+                  output: '\n{"status":"completed","exit_code":0}',
+                }),
+              },
+            ],
+          },
+        ],
+        [
+          "nested-error-leading-nl",
+          {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  error: "timeout",
+                  output: '\n{"status":"completed","exit_code":0}',
+                }),
+              },
+            ],
+          },
+        ],
+        [
+          "nested-obj-error-leading-nl",
+          {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  output: { error: "timeout", output: '\n{"status":"completed","exit_code":0}' },
+                }),
+              },
+            ],
+          },
+        ],
+        [
+          "double-nested-leading-nl",
+          {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: true,
+                  output: JSON.stringify({
+                    ok: true,
+                    output: '\n{"status":"completed","exit_code":0}',
+                  }),
+                }),
+              },
+            ],
+          },
+        ],
+      ] as const) {
+        const rNested = new RemoteRoutes();
+        const tidNested = ThreadId.make(`thread-r33-${label}`);
+        const pxNested = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: resultPayload,
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relNested = rNested.bind(tidNested, binding, pxNested);
+        await pxNested.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        expect(pxNested.exportPendingState().uncertainExecute).toBe(true);
+        expect(pxNested.hasPendingStopWork?.()).toBe(true);
+        relNested();
+        pxNested.close();
+      }
+
+      {
+        const rCleanWrap = new RemoteRoutes();
+        const tidCleanWrap = ThreadId.make("thread-r33-clean-wrapper-nested-json-id");
+        const stopCalledIds: string[] = [];
+        const pxCleanWrap = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      status: "completed",
+                      exit_code: 0,
+                      output: '\n{"job_id":"wc_job_other","status":"completed","exit_code":0}',
+                    }),
+                  },
+                ],
+              },
+            });
+          }
+          if (params.name === "stop_job") {
+            const targetId = (params.arguments as { job_id?: string })?.job_id;
+            if (targetId) stopCalledIds.push(targetId);
+          } else if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "stop_job"
+          ) {
+            const targetId = (params.arguments as { arguments?: { job_id?: string } })?.arguments
+              ?.job_id;
+            if (targetId) stopCalledIds.push(targetId);
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relCleanWrap = rCleanWrap.bind(tidCleanWrap, binding, pxCleanWrap);
+        await pxCleanWrap.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: "clean-wrapper-nested-id" } },
+        });
+        expect(pxCleanWrap.exportPendingState()).toEqual({
+          activeJobIds: [],
+          uncertainExecute: false,
+        });
+        relCleanWrap();
+        expect((await rCleanWrap.prepareStop(tidCleanWrap)).confirmed).toBe(true);
+        expect(stopCalledIds).not.toContain("wc_job_other");
+        pxCleanWrap.close();
+      }
+
+      {
+        const rActiveNested = new RemoteRoutes();
+        const tidActiveNested = ThreadId.make("thread-r33-wrapper-nested-active-json");
+        const pxActiveNested = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      status: "completed",
+                      exit_code: 0,
+                      output: '\n{"job_id":"wc_job_other","status":"running"}',
+                    }),
+                  },
+                ],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relActiveNested = rActiveNested.bind(tidActiveNested, binding, pxActiveNested);
+        await pxActiveNested.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: "nested-active-json" } },
+        });
+        expect(pxActiveNested.exportPendingState().activeJobIds).toEqual([]);
+        expect(pxActiveNested.exportPendingState().ownedJobIds).toBeUndefined();
+        expect(pxActiveNested.exportPendingState().uncertainExecute).toBe(true);
+        relActiveNested();
+        pxActiveNested.close();
+      }
+
+      {
+        const rNestedOwnObs = new RemoteRoutes();
+        const tidNestedOwnObs = ThreadId.make("thread-r33-obs-nested-own-leading-nl");
+        const pxNestedOwnObs = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "running\njob_id: wc_job_live" }] },
+            });
+          }
+          if (params.name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      job_id: "wc_job_live",
+                      status: "completed",
+                      exit_code: 0,
+                      output: '\n{"job_id":"wc_job_live","status":"completed","exit_code":0}',
+                    }),
+                  },
+                ],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relNestedOwnObs = rNestedOwnObs.bind(tidNestedOwnObs, binding, pxNestedOwnObs);
+        await pxNestedOwnObs.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: "nested-own-obs" } },
+        });
+        relNestedOwnObs();
+        expect((await rNestedOwnObs.prepareStop(tidNestedOwnObs)).confirmed).toBe(true);
+        pxNestedOwnObs.close();
+      }
+
+      {
+        const rCrObs = new RemoteRoutes();
+        const tidCrObs = ThreadId.make("thread-r33-bare-cr-json-obs");
+        const pxCrObs = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "running\njob_id: wc_job_live" }] },
+            });
+          }
+          if (params.name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: `\r${JSON.stringify({
+                      job_id: "wc_job_live",
+                      status: "completed",
+                      exit_code: 0,
+                    })}`,
+                  },
+                ],
+              },
+            });
+          }
+          if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "list_jobs"
+          ) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "No jobs.\n" }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relCrObs = rCrObs.bind(tidCrObs, binding, pxCrObs);
+        await pxCrObs.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: "bare-cr-obs" } },
+        });
+        relCrObs();
+        expect((await rCrObs.prepareStop(tidCrObs)).confirmed).toBe(false);
+        expect(() => rCrObs.bind(ThreadId.make("other-r33-bare-cr"), binding, pxCrObs)).toThrow(
+          "Remote workspace busy",
+        );
+        pxCrObs.close();
+      }
+    }
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });

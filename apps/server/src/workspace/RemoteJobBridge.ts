@@ -206,6 +206,10 @@ function hasFiniteExitCode(record: Record<string, unknown> | undefined): boolean
   );
 }
 
+function hasLeadingBlankLine(text: string): boolean {
+  return text.trim().length === 0 || /^[^\S\r\n]*[\r\n]/.test(text);
+}
+
 function hasHeaderExitCode(headerLines: ReadonlyArray<string>): boolean {
   return headerLines.some((line) => {
     const trimmed = line.trim();
@@ -535,10 +539,10 @@ function collectExecuteJobIdsFromText(
       target.push(trimmed);
     }
   };
-  const hasLeadingBlankLine = (text.split(/\r?\n/)[0] ?? "").trim().length === 0;
   const envelope =
     preparsedEnvelope !== undefined ? preparsedEnvelope : parseGatewayJsonEnvelope(text);
   if (envelope) {
+    if (hasLeadingBlankLine(text)) return;
     const rootJob = asJsonRecord(envelope.root.job);
     const dataJob = envelope.data !== envelope.root ? asJsonRecord(envelope.data.job) : undefined;
     const candidateRecords: Array<{
@@ -564,12 +568,8 @@ function collectExecuteJobIdsFromText(
       const invalidId = hasInvalidRecordIdField(record, isWrapper);
       const validId = invalidId ? undefined : extractValidRecordId(record);
       if (validId !== undefined) {
-        if (!hasLeadingBlankLine) {
-          pushValid(explicitIds, explicitSet, validId);
-          if (allowOwned) pushValid(ownedIds, ownedSet, validId);
-        } else {
-          pushValid(hintIds, hintSet, validId);
-        }
+        pushValid(explicitIds, explicitSet, validId);
+        if (allowOwned) pushValid(ownedIds, ownedSet, validId);
       }
       if (
         !invalidId &&
@@ -800,7 +800,7 @@ function scanPlainTextHeaderBlocks(text: string): ReadonlyArray<ScannedHeaderBlo
 }
 
 function extractLeadingHeaderBlocks(text: string): ReadonlyArray<ScannedHeaderBlock> {
-  if ((text.split(/\r?\n/)[0] ?? "").trim().length === 0) return [];
+  if (hasLeadingBlankLine(text)) return [];
   return scanPlainTextHeaderBlocks(text).filter((block) => block.leadingSection);
 }
 
@@ -912,8 +912,8 @@ function evaluateObservedJobStatesInternal(
     return { states, seenMasks, activeExcluded, invalidExcluded };
   }
 
-  const hasLeadingBlankLine = (text.split(/\r?\n/)[0] ?? "").trim().length === 0;
-  const allowTerminalConfirmation = !hasLeadingBlankLine && !options?.disallowTerminalConfirmation;
+  const allowTerminalConfirmation =
+    !hasLeadingBlankLine(text) && !options?.disallowTerminalConfirmation;
   const envelope =
     preparsedEnvelope !== undefined ? preparsedEnvelope : parseGatewayJsonEnvelope(text);
   if (envelope) {
@@ -1046,10 +1046,11 @@ function evaluateObservedJobStatesInternal(
             jobClass !== "active" &&
             (jobClass === "terminal" || (jobClass === "none" && hasFiniteExitCode(record)))
           ) {
-            recordCandidateState(
-              explicitRecordId,
-              allowTerminalConfirmation ? "terminal" : "invalid",
-            );
+            if (allowTerminalConfirmation) {
+              recordCandidateState(explicitRecordId, "terminal");
+            } else if (depth === 0) {
+              recordCandidateState(explicitRecordId, "invalid");
+            }
           }
         }
         if (recordOutput !== undefined) {
@@ -1118,7 +1119,7 @@ function evaluateObservedJobStatesInternal(
         ) {
           if (allowTerminalConfirmation) {
             recordCandidateState(soleCandidateId, "terminal");
-          } else {
+          } else if (depth === 0) {
             markAllCandidates("invalid");
           }
         }
@@ -1163,10 +1164,11 @@ function evaluateObservedJobStatesInternal(
           (jobClass === "terminal" || (jobClass === "none" && hasFiniteExitCode(record))) &&
           hasCandidate(explicitRecordId)
         ) {
-          recordCandidateState(
-            explicitRecordId,
-            allowTerminalConfirmation ? "terminal" : "invalid",
-          );
+          if (allowTerminalConfirmation) {
+            recordCandidateState(explicitRecordId, "terminal");
+          } else if (depth === 0) {
+            recordCandidateState(explicitRecordId, "invalid");
+          }
         }
         if (recordOutput !== undefined) {
           if (hasCandidate(explicitRecordId)) {
@@ -1570,10 +1572,9 @@ function evaluateMcpResultObservedJobStatesDetailed(
   for (let itemIndex = 0; itemIndex < repr.textItems.length; itemIndex += 1) {
     const itemText = repr.textItems[itemIndex]!;
     if (itemText.trim().length === 0) continue;
-    const hasLeadingBlankLine = (itemText.split(/\r?\n/)[0] ?? "").trim().length === 0;
     inputsToEvaluate.push({
       text: itemText,
-      disallowTerminalConfirmation: itemIndex !== 0 || hasLeadingBlankLine,
+      disallowTerminalConfirmation: itemIndex !== 0 || hasLeadingBlankLine(itemText),
     });
   }
   for (const jsonStr of repr.structuredJsonPayloads) {
@@ -2409,6 +2410,7 @@ export function createRemoteJobTracker(input: {
     const envelope =
       preparsedEnvelope !== undefined ? preparsedEnvelope : parseGatewayJsonEnvelope(text);
     if (!envelope) return undefined;
+    const leadingBlank = hasLeadingBlankLine(text);
 
     const rootJob = asJsonRecord(envelope.root.job);
     const dataJob = envelope.data !== envelope.root ? asJsonRecord(envelope.data.job) : undefined;
@@ -2831,15 +2833,18 @@ export function createRemoteJobTracker(input: {
     const rootClass = classifyWrapperState(envelope.root);
     const dataClass = classifyWrapperState(envelope.data);
     const hasExitCode =
-      inspectedRecords.some((rec) => hasFiniteExitCode(rec)) || hasNestedExitHeader;
+      !leadingBlank &&
+      (inspectedRecords.some((rec) => hasFiniteExitCode(rec)) || hasNestedExitHeader);
     const hasTerminalState =
-      hasNestedTerminalHeader ||
-      hasNestedExitHeader ||
-      rootClass === "terminal" ||
-      dataClass === "terminal" ||
-      classifyRecordExplicitState(rootJob) === "terminal" ||
-      classifyRecordExplicitState(dataJob) === "terminal";
+      !leadingBlank &&
+      (hasNestedTerminalHeader ||
+        hasNestedExitHeader ||
+        rootClass === "terminal" ||
+        dataClass === "terminal" ||
+        classifyRecordExplicitState(rootJob) === "terminal" ||
+        classifyRecordExplicitState(dataJob) === "terminal");
     const hasErrorExitProof =
+      !leadingBlank &&
       !hasActiveOrInvalidNested &&
       !hasInvalidJsonState &&
       !hasInvalidNested &&
@@ -2931,8 +2936,7 @@ export function createRemoteJobTracker(input: {
     for (let itemIndex = 0; itemIndex < repr.textItems.length; itemIndex += 1) {
       const itemText = repr.textItems[itemIndex]!;
       if (!itemText.trim()) continue;
-      const hasLeadingBlankLine = (itemText.split(/\r?\n/)[0] ?? "").trim().length === 0;
-      collectFromInput(itemText, itemIndex === 0 && !hasLeadingBlankLine);
+      collectFromInput(itemText, itemIndex === 0 && !hasLeadingBlankLine(itemText));
     }
     for (const structJson of repr.structuredJsonPayloads) {
       if (!structJson.trim()) continue;
