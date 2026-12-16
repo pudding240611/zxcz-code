@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Statement from "effect/sql/Statement";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
@@ -270,12 +271,24 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
         stoppedThere: "ran-out",
       });
       for (const count of [1, 2]) {
-        yield* orchestrator.dispatch({
-          type: "delegated_task.remote.stop",
-          parentThreadId: parent.threadId,
-          taskId: task.id,
-          commandId: CommandId.make(`command:stop-generation:${count}`),
-        });
+        const stopReads: Array<ReadonlyArray<unknown>> = [];
+        yield* orchestrator
+          .dispatch({
+            type: "delegated_task.remote.stop",
+            parentThreadId: parent.threadId,
+            taskId: task.id,
+            commandId: CommandId.make(`command:stop-generation:${count}`),
+          })
+          .pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) => {
+              const [query, parameters] = statement.compile();
+              if (query.includes("FROM orchestration_v2_projection_subagents AS subagent")) {
+                stopReads.push(parameters);
+              }
+              return Effect.succeed(statement);
+            }),
+          );
+        assert.deepEqual(stopReads, [[parent.threadId, JSON.stringify([task.id])]]);
       }
       // Reports from before generation tracking cannot clear a later numbered Stop either.
       for (const stopCount of [undefined, 1]) {
