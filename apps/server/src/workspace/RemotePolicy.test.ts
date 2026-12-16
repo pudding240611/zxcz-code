@@ -107,6 +107,54 @@ it("fails startup on network loss and upstream rejection", async () => {
     connectWorkspace(binding, "test", async () => new Response(null, { status: 401 })),
   ).rejects.toThrow();
 });
+it("releases the response body when a read-only runner is unavailable", async () => {
+  let reads = 0;
+  let released = 0;
+  const proxy = await connectWorkspace(
+    { ...binding, access: "read-only" },
+    "test",
+    async (_url, init) => {
+      const request = JSON.parse(String(init?.body)) as {
+        readonly id: number;
+        readonly method: string;
+      };
+      if (request.method === "notifications/initialized")
+        return new Response(null, { status: 202 });
+      if (request.method === "tools/call" && ++reads === 2) {
+        return new Response(
+          new ReadableStream({
+            cancel: () => {
+              released++;
+            },
+          }),
+          { status: 503 },
+        );
+      }
+      const result =
+        request.method === "tools/list"
+          ? {
+              tools: [
+                {
+                  name: "get_git_status",
+                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                },
+              ],
+            }
+          : {};
+      return Response.json({ jsonrpc: "2.0", id: request.id, result });
+    },
+  );
+  try {
+    await expect(
+      proxy.handle({ method: "tools/call", params: { name: "get_git_status", arguments: {} } }),
+    ).rejects.toThrow("Remote workspace request denied or unavailable.");
+    expect(released).toBe(1);
+    expect(reads).toBe(2);
+  } finally {
+    proxy.close();
+  }
+});
+
 it("uses direct CLI headers, restricts discovery and prevents concurrent writers and stale access", async () => {
   const forwarded: string[] = [];
   const proxy = await connectWorkspace(binding, "test", async (url, init) => {
