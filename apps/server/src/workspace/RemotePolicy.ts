@@ -773,7 +773,7 @@ export async function connectWorkspace(
     }
     if (abort.signal.aborted) return deny();
     if (jobControl.has(name)) {
-      tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch);
+      tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch, name);
     }
     if (isMcpResultErrorEnvelope(result)) {
       if (failOnToolError) return deny();

@@ -11382,6 +11382,372 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       expect((await rTrans.prepareStop(tidTrans)).confirmed).toBe(true);
       pxTrans.close();
     }
+
+    // (e) Cross-record contradictions (`job` active + `jobs[0]` terminal/invalid) persist across retries and handoffs.
+    for (const [label, crossPayload] of [
+      [
+        "job-running-jobs-completed",
+        JSON.stringify({
+          job: { job_id: "wc_job_obs", status: "running" },
+          jobs: [{ job_id: "wc_job_obs", status: "completed" }],
+        }),
+      ],
+      [
+        "job-running-jobs-invalid",
+        JSON.stringify({
+          job: { job_id: "wc_job_obs", status: "running" },
+          jobs: [{ job_id: "wc_job_obs", status: "queued", exit_code: 0 }],
+        }),
+      ],
+    ] as const) {
+      const rCrossRetry = new RemoteRoutes();
+      const tidCrossRetry = ThreadId.make(`thread-r26-cross-retry-${label}`);
+      let crossObsRound = 0;
+      const pxCrossRetry = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          crossObsRound += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result:
+              crossObsRound === 1
+                ? { content: [{ type: "text", text: crossPayload }] }
+                : { isError: true, content: [{ type: "text", text: "temporary error" }] },
+          });
+        }
+        if (
+          params.name === "call_runtime_tool" &&
+          (params.arguments as { tool?: string })?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relCrossRetry = rCrossRetry.bind(tidCrossRetry, binding, pxCrossRetry);
+      await pxCrossRetry.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: label } },
+      });
+      relCrossRetry();
+      expect((await rCrossRetry.prepareStop(tidCrossRetry)).confirmed).toBe(false);
+      expect((await rCrossRetry.prepareStop(tidCrossRetry)).confirmed).toBe(false);
+      expect(() =>
+        rCrossRetry.bind(ThreadId.make(`other-cross-retry-${label}`), binding, pxCrossRetry),
+      ).toThrow("Remote workspace busy");
+      pxCrossRetry.close();
+
+      const rCrossHandoff = new RemoteRoutes();
+      const tidCrossHandoff = ThreadId.make(`thread-r26-cross-handoff-${label}`);
+      const makeCrossHandoffProxy = () =>
+        makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+            });
+          }
+          if (params.name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result:
+                params.arguments &&
+                (params.arguments as { wake_on?: string }).wake_on === "all_terminal"
+                  ? { isError: true, content: [{ type: "text", text: "temporary error" }] }
+                  : { content: [{ type: "text", text: crossPayload }] },
+            });
+          }
+          if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "list_jobs"
+          ) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "No jobs.\n" }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+      const pxCross1 = await makeCrossHandoffProxy();
+      const relCross1 = rCrossHandoff.bind(tidCrossHandoff, binding, pxCross1);
+      await pxCross1.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: label } },
+      });
+      await pxCross1.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs" }] } },
+      });
+      expect(pxCross1.exportPendingState().contradictedJobIds).toContain("wc_job_obs");
+      relCross1();
+      const pxCross2 = await makeCrossHandoffProxy();
+      const relCross2 = rCrossHandoff.bind(tidCrossHandoff, binding, pxCross2);
+      relCross2();
+      expect((await rCrossHandoff.prepareStop(tidCrossHandoff)).confirmed).toBe(false);
+      expect(() =>
+        rCrossHandoff.bind(ThreadId.make(`other-cross-handoff-${label}`), binding, pxCross2),
+      ).toThrow("Remote workspace busy");
+      pxCross1.close();
+      pxCross2.close();
+    }
+
+    // (f) Truncated, foreign-ID, stateless, and malformed-ID observations refuse `list_jobs` absence recovery.
+    for (const [label, obsResult] of [
+      [
+        "truncated-json-isError",
+        {
+          isError: true,
+          content: [{ type: "text", text: '{"job_id":"wc_job_obs","status":"running"' }],
+        },
+      ],
+      [
+        "foreign-completed-record",
+        {
+          content: [
+            { type: "text", text: JSON.stringify({ job_id: "wc_job_other", status: "completed" }) },
+          ],
+        },
+      ],
+      [
+        "stateless-record",
+        { content: [{ type: "text", text: JSON.stringify({ job_id: "wc_job_obs" }) }] },
+      ],
+      [
+        "invalid-job-id-error-envelope",
+        {
+          isError: true,
+          content: [{ type: "text", text: '{"ok":false,"job_id":123,"error":"bad"}' }],
+        },
+      ],
+    ] as const) {
+      const rIneligible = new RemoteRoutes();
+      const tidIneligible = ThreadId.make(`thread-r26-ineligible-${label}`);
+      let ineligibleRound = 0;
+      const pxIneligible = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          ineligibleRound += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result:
+              ineligibleRound === 1
+                ? obsResult
+                : { isError: true, content: [{ type: "text", text: "temporary error" }] },
+          });
+        }
+        if (
+          params.name === "call_runtime_tool" &&
+          (params.arguments as { tool?: string })?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relIneligible = rIneligible.bind(tidIneligible, binding, pxIneligible);
+      await pxIneligible.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: label } },
+      });
+      relIneligible();
+      expect((await rIneligible.prepareStop(tidIneligible)).confirmed).toBe(false);
+      expect((await rIneligible.prepareStop(tidIneligible)).confirmed).toBe(false);
+      expect(() =>
+        rIneligible.bind(ThreadId.make(`other-ineligible-${label}`), binding, pxIneligible),
+      ).toThrow("Remote workspace busy");
+      pxIneligible.close();
+    }
+
+    // (g) Delayed older direct observation cannot clear a newer contradiction.
+    {
+      const rConc = new RemoteRoutes();
+      const tidConc = ThreadId.make("thread-r26-concurrent-observe");
+      let obsCallCount = 0;
+      let releaseOlderObserve!: () => void;
+      const olderObserveGate = new Promise<void>((res) => {
+        releaseOlderObserve = res;
+      });
+      let markOlderStarted!: () => void;
+      const olderStarted = new Promise<void>((res) => {
+        markOlderStarted = res;
+      });
+      let stopObsRound = 0;
+      const pxConc = await makeSimpleProxy(async (_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          if (
+            params.arguments &&
+            (params.arguments as { wake_on?: string }).wake_on === "all_terminal"
+          ) {
+            stopObsRound += 1;
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result:
+                stopObsRound === 1
+                  ? { isError: true, content: [{ type: "text", text: "temporary error" }] }
+                  : {
+                      content: [
+                        { type: "text", text: "stopped; exit_code: 15\njob_id: wc_job_obs" },
+                      ],
+                    },
+            });
+          }
+          obsCallCount += 1;
+          if (obsCallCount === 1) {
+            markOlderStarted();
+            await olderObserveGate;
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: "stopped; exit_code: 15\njob_id: wc_job_obs" }],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ job_id: "wc_job_obs", status: "queued", exit_code: 0 }),
+                },
+              ],
+            },
+          });
+        }
+        if (
+          params.name === "call_runtime_tool" &&
+          (params.arguments as { tool?: string })?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relConc = rConc.bind(tidConc, binding, pxConc);
+      await pxConc.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "conc" } },
+      });
+      const olderObsPromise = pxConc.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs" }] } },
+      });
+      await olderStarted;
+      await pxConc.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs" }] } },
+      });
+      expect(pxConc.exportPendingState().contradictedJobIds).toContain("wc_job_obs");
+      releaseOlderObserve();
+      await olderObsPromise;
+      expect(pxConc.exportPendingState().contradictedJobIds).toContain("wc_job_obs");
+      relConc();
+      expect(() => rConc.bind(ThreadId.make("other-conc"), binding, pxConc)).toThrow(
+        "Remote workspace busy",
+      );
+      expect((await rConc.prepareStop(tidConc)).confirmed).toBe(false);
+      expect((await rConc.prepareStop(tidConc)).confirmed).toBe(true);
+      const relAfterConc = rConc.bind(ThreadId.make("after-conc"), binding, pxConc);
+      relAfterConc();
+      pxConc.close();
+    }
+
+    // (h) Plain-text `isError: true` not-found error recovers via clean `list_jobs` absence.
+    {
+      const rPlainNotFound = new RemoteRoutes();
+      const tidPlainNotFound = ThreadId.make("thread-r26-plain-not-found");
+      const pxPlainNotFound = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { isError: true, content: [{ type: "text", text: "error: job not found" }] },
+          });
+        }
+        if (
+          params.name === "call_runtime_tool" &&
+          (params.arguments as { tool?: string })?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relPlainNotFound = rPlainNotFound.bind(tidPlainNotFound, binding, pxPlainNotFound);
+      await pxPlainNotFound.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "not-found" } },
+      });
+      relPlainNotFound();
+      expect((await rPlainNotFound.prepareStop(tidPlainNotFound)).confirmed).toBe(true);
+      pxPlainNotFound.close();
+    }
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });

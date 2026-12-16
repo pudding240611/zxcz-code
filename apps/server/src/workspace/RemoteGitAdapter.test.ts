@@ -2992,6 +2992,121 @@ effectIt.effect(
             }
           }
         }
+
+        // 13. Overlapping EOF newline removal (`a\n` -> `b\n` -> `a`) is preserved across all metadataOnly x ignoreWhitespace combinations,
+        //     while a true symmetric no-newline round-trip (`a` -> `b` -> `a`) still cancels cleanly.
+        for (const [caseName, expectCancelled, committedDiff, workspaceDiff] of [
+          [
+            "eof-newline-removed",
+            false,
+            "@@ -1 +1 @@\n-a\n+b",
+            "@@ -1 +1 @@\n-b\n+a\n\\ No newline at end of file",
+          ],
+          [
+            "symmetric-no-eof-newline",
+            true,
+            "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file",
+            "@@ -1 +1 @@\n-b\n\\ No newline at end of file\n+a\n\\ No newline at end of file",
+          ],
+        ] as const) {
+          const eofTransport = makeMcpFetch((toolName, args) => {
+            if (toolName === "read_git_log") {
+              return {
+                text: [
+                  "commits:",
+                  "  [0]",
+                  `    hash: ${headSha}`,
+                  "    author_date: 2026-12-15T01:00:00Z",
+                  `    subject: ${caseName}`,
+                  "    refs:",
+                  "      [0]",
+                  "        HEAD",
+                  "      [1]",
+                  `        feat/${caseName}`,
+                  "  [1]",
+                  `    hash: ${baseSha}`,
+                  "    author_date: 2026-12-15T00:00:00Z",
+                  "    subject: base",
+                  "    refs:",
+                  "      [0]",
+                  "        main",
+                  "count: 2",
+                  "truncated: false",
+                ].join("\n"),
+              };
+            }
+            const scope = args.scope as { kind?: string } | undefined;
+            const hunkDiff = scope?.kind === "committed" ? committedDiff : workspaceDiff;
+            return {
+              text: JSON.stringify({
+                diff: {
+                  has_more: false,
+                  truncated: false,
+                  files: [
+                    {
+                      path: "eof.txt",
+                      old_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      hunks: [{ diff: hunkDiff, header: "@@ -1 +1 @@", truncated: false }],
+                    },
+                  ],
+                },
+                files: [
+                  {
+                    path: "eof.txt",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 1,
+                  },
+                ],
+                summary: {
+                  branch: `feat/${caseName}`,
+                  head: { commit: headSha },
+                  non_git_project: false,
+                },
+              }),
+            };
+          });
+
+          for (const metadataOnly of [false, true] as const) {
+            for (const ignoreWhitespace of [false, true] as const) {
+              const eofPreview = yield* readRemoteDiffPreviewIfRemote(
+                {
+                  cwd: fixture.placeholder,
+                  sourceKind: "branch-range",
+                  metadataOnly,
+                  ignoreWhitespace,
+                },
+                { transport: eofTransport },
+              );
+              const br = eofPreview?.sources.find((s) => s.kind === "branch-range");
+              expect(br?.truncated).toBe(false);
+              expect(eofPreview?.incomplete).toBeUndefined();
+              if (expectCancelled) {
+                expect(br?.files).toEqual([]);
+                if (!metadataOnly) {
+                  expect(br?.diff).toBe("");
+                }
+              } else {
+                expect(br?.files).toEqual([
+                  {
+                    path: "eof.txt",
+                    previousPath: null,
+                    changeType: "change",
+                    additions: 1,
+                    deletions: 1,
+                  },
+                ]);
+                if (!metadataOnly) {
+                  expect(br?.diff).toContain("\\ No newline at end of file");
+                }
+              }
+            }
+          }
+        }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

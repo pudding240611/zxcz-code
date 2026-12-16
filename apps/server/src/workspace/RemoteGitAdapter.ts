@@ -988,6 +988,12 @@ function hashReviewSource(diff: string, files: ReadonlyArray<ReviewDiffFileStat>
 interface ParsedHunkLine {
   readonly op: " " | "-" | "+";
   readonly text: string;
+  readonly noNewline?: boolean | undefined;
+}
+
+interface HunkContentLine {
+  readonly text: string;
+  readonly noNewline?: boolean | undefined;
 }
 
 interface ParsedReviewHunkBlock {
@@ -1014,7 +1020,14 @@ function parseReviewHunkBlock(hunk: ParsedReviewHunk): ParsedReviewHunkBlock | n
   const lines: ParsedHunkLine[] = [];
   for (let i = 1; i < rawLines.length; i += 1) {
     const line = rawLines[i]!;
-    if (line.length === 0 || line.startsWith("\\ No newline at end of file")) continue;
+    if (line.length === 0) continue;
+    if (line.startsWith("\\ No newline at end of file")) {
+      const prev = lines.at(-1);
+      if (prev) {
+        lines[lines.length - 1] = { ...prev, noNewline: true };
+      }
+      continue;
+    }
     const prefix = line[0];
     if (prefix === " " || prefix === "-" || prefix === "+") {
       lines.push({ op: prefix, text: line.slice(1) });
@@ -1051,7 +1064,13 @@ function formatReviewHunkBlock(block: ParsedReviewHunkBlock): ParsedReviewHunk {
     block.newCount,
     block.suffix,
   );
-  const body = block.lines.map((line) => `${line.op}${line.text}`);
+  const body: string[] = [];
+  for (const line of block.lines) {
+    body.push(`${line.op}${line.text}`);
+    if (line.noNewline) {
+      body.push("\\ No newline at end of file");
+    }
+  }
   return {
     header,
     diff: [header, ...body].join("\n"),
@@ -1060,12 +1079,18 @@ function formatReviewHunkBlock(block: ParsedReviewHunkBlock): ParsedReviewHunk {
 }
 
 function computeLineOps(
-  aLines: ReadonlyArray<string>,
-  dLines: ReadonlyArray<string>,
+  aLines: ReadonlyArray<HunkContentLine>,
+  dLines: ReadonlyArray<HunkContentLine>,
   normalizeLine?: (line: string) => string,
 ): ReadonlyArray<ParsedHunkLine> {
-  const aKeys = normalizeLine ? aLines.map(normalizeLine) : aLines;
-  const dKeys = normalizeLine ? dLines.map(normalizeLine) : dLines;
+  const toKey = (entry: HunkContentLine): string => {
+    const base = normalizeLine ? normalizeLine(entry.text) : entry.text;
+    return entry.noNewline ? `${base}\0noeol` : base;
+  };
+  const toOp = (op: " " | "-" | "+", entry: HunkContentLine): ParsedHunkLine =>
+    entry.noNewline ? { op, text: entry.text, noNewline: true } : { op, text: entry.text };
+  const aKeys = aLines.map(toKey);
+  const dKeys = dLines.map(toKey);
   let prefix = 0;
   while (prefix < aLines.length && prefix < dLines.length && aKeys[prefix] === dKeys[prefix]) {
     prefix += 1;
@@ -1084,7 +1109,7 @@ function computeLineOps(
   const dKeyMid = dKeys.slice(prefix, dLines.length - suffix);
   const ops: ParsedHunkLine[] = [];
   for (let i = 0; i < prefix; i += 1) {
-    ops.push({ op: " ", text: dLines[i]! });
+    ops.push(toOp(" ", dLines[i]!));
   }
   const m = aMid.length;
   const n = dMid.length;
@@ -1094,7 +1119,7 @@ function computeLineOps(
     const lookahead = 64;
     while (i < m && j < n) {
       if (aKeyMid[i] === dKeyMid[j]) {
-        ops.push({ op: " ", text: dMid[j]! });
+        ops.push(toOp(" ", dMid[j]!));
         i += 1;
         j += 1;
         continue;
@@ -1120,29 +1145,29 @@ function computeLineOps(
       }
       if (matchAi !== -1) {
         while (i < matchAi) {
-          ops.push({ op: "-", text: aMid[i]! });
+          ops.push(toOp("-", aMid[i]!));
           i += 1;
         }
         while (j < matchDj) {
-          ops.push({ op: "+", text: dMid[j]! });
+          ops.push(toOp("+", dMid[j]!));
           j += 1;
         }
-        ops.push({ op: " ", text: dMid[j]! });
+        ops.push(toOp(" ", dMid[j]!));
         i += 1;
         j += 1;
       } else {
-        ops.push({ op: "-", text: aMid[i]! });
-        ops.push({ op: "+", text: dMid[j]! });
+        ops.push(toOp("-", aMid[i]!));
+        ops.push(toOp("+", dMid[j]!));
         i += 1;
         j += 1;
       }
     }
     while (i < m) {
-      ops.push({ op: "-", text: aMid[i]! });
+      ops.push(toOp("-", aMid[i]!));
       i += 1;
     }
     while (j < n) {
-      ops.push({ op: "+", text: dMid[j]! });
+      ops.push(toOp("+", dMid[j]!));
       j += 1;
     }
   } else {
@@ -1163,28 +1188,28 @@ function computeLineOps(
     let j = 0;
     while (i < m && j < n) {
       if (aKeyMid[i] === dKeyMid[j]) {
-        ops.push({ op: " ", text: dMid[j]! });
+        ops.push(toOp(" ", dMid[j]!));
         i += 1;
         j += 1;
       } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + j + 1]!) {
-        ops.push({ op: "-", text: aMid[i]! });
+        ops.push(toOp("-", aMid[i]!));
         i += 1;
       } else {
-        ops.push({ op: "+", text: dMid[j]! });
+        ops.push(toOp("+", dMid[j]!));
         j += 1;
       }
     }
     while (i < m) {
-      ops.push({ op: "-", text: aMid[i]! });
+      ops.push(toOp("-", aMid[i]!));
       i += 1;
     }
     while (j < n) {
-      ops.push({ op: "+", text: dMid[j]! });
+      ops.push(toOp("+", dMid[j]!));
       j += 1;
     }
   }
   for (let i = dLines.length - suffix; i < dLines.length; i += 1) {
-    ops.push({ op: " ", text: dLines[i]! });
+    ops.push(toOp(" ", dLines[i]!));
   }
   return ops;
 }
@@ -1310,16 +1335,19 @@ function applyIgnoreWhitespaceToReviewFiles(
         nextHunks.push(hunk);
         continue;
       }
-      const aLines: string[] = [];
-      const dLines: string[] = [];
+      const aLines: HunkContentLine[] = [];
+      const dLines: HunkContentLine[] = [];
       for (const line of block.lines) {
+        const entry: HunkContentLine = line.noNewline
+          ? { text: line.text, noNewline: true }
+          : { text: line.text };
         if (line.op === " ") {
-          aLines.push(line.text);
-          dLines.push(line.text);
+          aLines.push(entry);
+          dLines.push(entry);
         } else if (line.op === "-") {
-          aLines.push(line.text);
+          aLines.push(entry);
         } else {
-          dLines.push(line.text);
+          dLines.push(entry);
         }
       }
       const ops = computeLineOps(aLines, dLines, stripAllWhitespace);
@@ -1547,67 +1575,77 @@ function composeOverlappingDiffFiles(
         outHunks.push(formatReviewHunkBlock({ ...item.block, oldStart: adjOldStart }));
       }
     } else {
-      const bLineText = new Map<number, string>();
+      const bLineEntry = new Map<number, HunkContentLine>();
+      const setBLine = (lineNo: number, line: ParsedHunkLine) => {
+        const prev = bLineEntry.get(lineNo);
+        const noNewline = Boolean(prev?.noNewline || line.noNewline);
+        bLineEntry.set(
+          lineNo,
+          noNewline ? { text: line.text, noNewline: true } : { text: line.text },
+        );
+      };
+      const toContentLine = (line: ParsedHunkLine): HunkContentLine =>
+        line.noNewline ? { text: line.text, noNewline: true } : { text: line.text };
       const cInsertedB = new Set<number>();
-      const cDeletionsAfter = new Map<number, string[]>();
+      const cDeletionsAfter = new Map<number, HunkContentLine[]>();
       for (const item of clusterCs) {
         let curB = item.block.newStart;
         let gapAnchor = item.block.newCount === 0 ? item.block.newStart : item.block.newStart - 1;
         for (const line of item.block.lines) {
           if (line.op === " ") {
-            bLineText.set(curB, line.text);
+            setBLine(curB, line);
             gapAnchor = curB;
             curB += 1;
           } else if (line.op === "+") {
-            bLineText.set(curB, line.text);
+            setBLine(curB, line);
             cInsertedB.add(curB);
             gapAnchor = curB;
             curB += 1;
           } else {
             const list = cDeletionsAfter.get(gapAnchor) ?? [];
-            list.push(line.text);
+            list.push(toContentLine(line));
             cDeletionsAfter.set(gapAnchor, list);
           }
         }
       }
 
       const wDeletedB = new Set<number>();
-      const wInsertionsAfter = new Map<number, string[]>();
+      const wInsertionsAfter = new Map<number, HunkContentLine[]>();
       for (const item of clusterWs) {
         let curB = item.block.oldStart;
         let gapAnchor = item.block.oldCount === 0 ? item.block.oldStart : item.block.oldStart - 1;
         for (const line of item.block.lines) {
           if (line.op === " ") {
-            bLineText.set(curB, line.text);
+            setBLine(curB, line);
             gapAnchor = curB;
             curB += 1;
           } else if (line.op === "-") {
-            bLineText.set(curB, line.text);
+            setBLine(curB, line);
             wDeletedB.add(curB);
             gapAnchor = curB;
             curB += 1;
           } else {
             const list = wInsertionsAfter.get(gapAnchor) ?? [];
-            list.push(line.text);
+            list.push(toContentLine(line));
             wInsertionsAfter.set(gapAnchor, list);
           }
         }
       }
 
       const allAnchors = Array.from(
-        new Set([...bLineText.keys(), ...cDeletionsAfter.keys(), ...wInsertionsAfter.keys()]),
+        new Set([...bLineEntry.keys(), ...cDeletionsAfter.keys(), ...wInsertionsAfter.keys()]),
       ).toSorted((a, b) => a - b);
-      const bNumbers = Array.from(bLineText.keys()).toSorted((a, b) => a - b);
+      const bNumbers = Array.from(bLineEntry.keys()).toSorted((a, b) => a - b);
       const minB = bNumbers[0] ?? 1;
       const minAnchor = allAnchors[0] ?? 0;
       const maxAnchor = allAnchors.at(-1) ?? 0;
-      const aLines: string[] = [];
-      const dLines: string[] = [];
+      const aLines: HunkContentLine[] = [];
+      const dLines: HunkContentLine[] = [];
       const appendCDel = (anchor: number) => {
-        for (const text of cDeletionsAfter.get(anchor) ?? []) aLines.push(text);
+        for (const entry of cDeletionsAfter.get(anchor) ?? []) aLines.push(entry);
       };
       const appendWIns = (anchor: number) => {
-        for (const text of wInsertionsAfter.get(anchor) ?? []) dLines.push(text);
+        for (const entry of wInsertionsAfter.get(anchor) ?? []) dLines.push(entry);
       };
 
       if (allAnchors.length === 0) {
@@ -1615,10 +1653,10 @@ function composeOverlappingDiffFiles(
         appendWIns(0);
       } else {
         for (let anchor = minAnchor; anchor <= maxAnchor; anchor += 1) {
-          const text = bLineText.get(anchor);
-          if (text !== undefined) {
-            if (!cInsertedB.has(anchor)) aLines.push(text);
-            if (!wDeletedB.has(anchor)) dLines.push(text);
+          const entry = bLineEntry.get(anchor);
+          if (entry !== undefined) {
+            if (!cInsertedB.has(anchor)) aLines.push(entry);
+            if (!wDeletedB.has(anchor)) dLines.push(entry);
           }
           appendCDel(anchor);
           appendWIns(anchor);
