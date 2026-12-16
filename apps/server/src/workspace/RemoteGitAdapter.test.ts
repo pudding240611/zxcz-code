@@ -2758,7 +2758,7 @@ effectIt.effect(
           expect(br?.diff).not.toContain("+b");
         }
 
-        // 5. Dual-missing overlapping patches with nonzero stats mark truncated & incomplete across whitespace modes.
+        // 5. Dual-missing overlapping patches (including 0/0 binary/mode-only files) preserve files and mark truncated & incomplete across all whitespace and metadataOnly modes.
         const dualMissingTransport = makeMcpFetch((tool, args) => {
           if (tool === "read_git_log") {
             return {
@@ -2807,6 +2807,14 @@ effectIt.effect(
                     additions: 2,
                     deletions: 0,
                   },
+                  {
+                    path: "c.bin",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 0,
+                    deletions: 0,
+                  },
                 ],
                 summary: {
                   branch: "feat/dual-missing",
@@ -2836,6 +2844,14 @@ effectIt.effect(
                   additions: 1,
                   deletions: 1,
                 },
+                {
+                  path: "c.bin",
+                  previous_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 0,
+                  deletions: 0,
+                },
               ],
               summary: {
                 branch: "feat/dual-missing",
@@ -2846,30 +2862,44 @@ effectIt.effect(
           };
         });
 
-        for (const ignoreWhitespace of [false, true] as const) {
-          const dualMissingPreview = yield* readRemoteDiffPreviewIfRemote(
-            { cwd: fixture.placeholder, sourceKind: "branch-range", ignoreWhitespace },
-            { transport: dualMissingTransport },
-          );
-          const br = dualMissingPreview?.sources.find((s) => s.kind === "branch-range");
-          expect(br?.files).toEqual([
-            {
-              path: "a.txt",
-              previousPath: null,
-              changeType: "deleted",
-              additions: 0,
-              deletions: 2,
-            },
-            {
-              path: "b.txt",
-              previousPath: null,
-              changeType: "new",
-              additions: 2,
-              deletions: 0,
-            },
-          ]);
-          expect(br?.truncated).toBe(true);
-          expect(dualMissingPreview?.incomplete).toBe(true);
+        for (const metadataOnly of [false, true] as const) {
+          for (const ignoreWhitespace of [false, true] as const) {
+            const dualMissingPreview = yield* readRemoteDiffPreviewIfRemote(
+              {
+                cwd: fixture.placeholder,
+                sourceKind: "branch-range",
+                metadataOnly,
+                ignoreWhitespace,
+              },
+              { transport: dualMissingTransport },
+            );
+            const br = dualMissingPreview?.sources.find((s) => s.kind === "branch-range");
+            expect(br?.files).toEqual([
+              {
+                path: "a.txt",
+                previousPath: null,
+                changeType: "deleted",
+                additions: 0,
+                deletions: 2,
+              },
+              {
+                path: "b.txt",
+                previousPath: null,
+                changeType: "new",
+                additions: 2,
+                deletions: 0,
+              },
+              {
+                path: "c.bin",
+                previousPath: null,
+                changeType: "change",
+                additions: 0,
+                deletions: 0,
+              },
+            ]);
+            expect(br?.truncated).toBe(true);
+            expect(dualMissingPreview?.incomplete).toBe(true);
+          }
         }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),

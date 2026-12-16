@@ -10664,6 +10664,61 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
         output: "running\njob_id: wc_job_a\ncompleted; exit_code: 0",
       }),
     ],
+    [
+      "neon-active-wrapper-json-msg-and-job",
+      JSON.stringify({
+        status: "running",
+        output: JSON.stringify({ message: "hello" }),
+        job: { output: "running\njob_id: wc_job_a" },
+      }),
+    ],
+    [
+      "neon-ok-nested-active-json-empty-and-job",
+      JSON.stringify({
+        status: "ok",
+        output: { status: "running", output: "{}" },
+        job: { output: "running\njob_id: wc_job_a" },
+      }),
+    ],
+    [
+      "neon-active-root-obj-plain-and-job",
+      JSON.stringify({
+        status: "running",
+        output: {
+          output: "hello plain text",
+          job: { output: "running\njob_id: wc_job_a" },
+        },
+      }),
+    ],
+    [
+      "neon-active-root-obj-json-and-job",
+      JSON.stringify({
+        status: "running",
+        output: {
+          output: JSON.stringify({ message: "hello" }),
+          job: { output: "running\njob_id: wc_job_a" },
+        },
+      }),
+    ],
+    [
+      "neon-active-root-obj-ok-plain-and-job",
+      JSON.stringify({
+        status: "running",
+        output: {
+          status: "ok",
+          output: "plain text",
+          job: { output: "running\njob_id: wc_job_a" },
+        },
+      }),
+    ],
+    [
+      "neon-disjoint-root-and-job",
+      JSON.stringify({
+        status: "running",
+        output: "running\njob_id: wc_job_a",
+        job: { output: "running\njob_id: wc_job_b" },
+      }),
+    ],
   ] as const) {
     let listCalledConflict = false;
     const rConflict = new RemoteRoutes();
@@ -10781,16 +10836,29 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
     const bulkJobs = Array.from({ length: 250 }, (_, idx) => ({
       job_id: `wc_job_bulk_${idx}`,
       status: "running",
+      output: "ok",
     }));
     const bulkPayload = JSON.stringify({
       status: "running",
       output: JSON.stringify({ jobs: bulkJobs }),
     });
+    const bulkObsPayload = JSON.stringify({ jobs: bulkJobs });
     const pxBulk = await makeSimpleProxy((_m, _p, id) =>
       Response.json({
         jsonrpc: "2.0",
         id,
-        result: { content: [{ type: "text", text: bulkPayload }] },
+        result: {
+          content: [{ type: "text", text: bulkPayload }],
+        },
+      }),
+    );
+    const pxBulkCtrl = await makeSimpleProxy((_m, _p, id) =>
+      Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: bulkObsPayload }],
+        },
       }),
     );
     const parseSpy = vi.spyOn(JSON, "parse");
@@ -10799,7 +10867,13 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       searchElement: unknown,
       fromIndex?: number,
     ) => boolean;
+    const origFilter = Array.prototype.filter as <T>(
+      this: T[],
+      predicate: (value: T, index: number, array: T[]) => unknown,
+      thisArg?: unknown,
+    ) => T[];
     let bulkIncludesCalls = 0;
+    let bulkFilterCalls = 0;
     const includesSpy = vi.spyOn(Array.prototype, "includes").mockImplementation(function (
       this: unknown[],
       searchElement: unknown,
@@ -10810,22 +10884,150 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       }
       return origIncludes.call(this, searchElement, fromIndex);
     });
+    const filterSpy = vi.spyOn(Array.prototype, "filter").mockImplementation(function (
+      this: unknown[],
+      predicate: (value: unknown, index: number, array: unknown[]) => unknown,
+      thisArg?: unknown,
+    ) {
+      if (typeof this[0] === "string" && this[0].startsWith("wc_job_bulk_")) {
+        bulkFilterCalls += 1;
+      }
+      return origFilter.call(this, predicate, thisArg);
+    });
+    let nestedParses = 0;
+    let ctrlParses = 0;
+    let execIncludesCalls = 0;
+    let obsIncludesCalls = 0;
     try {
       await pxBulk.handle({
         method: "tools/call",
         params: { name: "run_shell", arguments: { command: "bulk-250" } },
       });
-    } finally {
-      const nestedParses = parseSpy.mock.calls.filter(([arg]) =>
+      nestedParses = parseSpy.mock.calls.filter(([arg]) =>
         String(arg).includes("wc_job_bulk_0"),
       ).length;
+      parseSpy.mockClear();
+      await pxBulkCtrl.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "bulk-250-ctrl" } },
+      });
+      execIncludesCalls = bulkIncludesCalls;
+      bulkIncludesCalls = 0;
+      await pxBulkCtrl.handle({
+        method: "tools/call",
+        params: {
+          name: "observe_jobs",
+          arguments: { items: bulkJobs.slice(0, 8).map((job) => ({ job_id: job.job_id })) },
+        },
+      });
+      obsIncludesCalls = bulkIncludesCalls;
+      ctrlParses = parseSpy.mock.calls.filter(([arg]) =>
+        String(arg).includes("wc_job_bulk_0"),
+      ).length;
+    } finally {
+      filterSpy.mockRestore();
       includesSpy.mockRestore();
       parseSpy.mockRestore();
       expect(nestedParses).toBeLessThanOrEqual(8);
-      expect(bulkIncludesCalls).toBe(0);
+      expect(ctrlParses).toBeLessThanOrEqual(8);
+      expect(execIncludesCalls).toBe(0);
+      expect(obsIncludesCalls).toBeLessThanOrEqual(8);
+      expect(bulkFilterCalls).toBeLessThanOrEqual(4);
     }
     expect(pxBulk.exportPendingState().activeJobIds).toHaveLength(250);
+    expect(pxBulkCtrl.exportPendingState().ownedJobIds).toHaveLength(250);
     pxBulk.close();
+    pxBulkCtrl.close();
+  }
+
+  // 9. Contradictory `observe_jobs` responses preserve exclusion even when `list_jobs` returns empty, and zero-ID multi-block nested terminal headers stay uncertain.
+  for (const [label, obsResponse] of [
+    ["queued-with-exit", JSON.stringify({ job_id: "wc_job_obs", status: "queued", exit_code: 0 })],
+    [
+      "running-with-completed",
+      JSON.stringify({ job_id: "wc_job_obs", status: "running", state: "completed" }),
+    ],
+    [
+      "running-with-failed",
+      JSON.stringify({
+        job_id: "wc_job_obs",
+        command_execution_state: "running",
+        status: "failed",
+      }),
+    ],
+    ["plain-running-with-exit", "status: running; exit_code: 0\njob_id: wc_job_obs"],
+  ] as const) {
+    const rObs = new RemoteRoutes();
+    const tidObs = ThreadId.make(`thread-r24-obs-${label}`);
+    const pxObs = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: obsResponse }] },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "No jobs.\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relObs = rObs.bind(tidObs, binding, pxObs);
+    await pxObs.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    relObs();
+    const stopObs = await rObs.prepareStop(tidObs);
+    expect(stopObs.confirmed).toBe(false);
+    expect(() => rObs.bind(ThreadId.make(`next-${label}`), binding, pxObs)).toThrow(
+      "Remote workspace busy",
+    );
+    pxObs.close();
+  }
+
+  for (const [label, zeroIdPayload] of [
+    ["standalone", "completed; exit_code: 0\ncompleted; exit_code: 1"],
+    [
+      "wrapped",
+      JSON.stringify({
+        status: "completed",
+        exit_code: 0,
+        output: "completed; exit_code: 0\ncompleted; exit_code: 1",
+      }),
+    ],
+  ] as const) {
+    const pxZeroMulti = await makeSimpleProxy((_m, _p, id) =>
+      Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: zeroIdPayload }] },
+      }),
+    );
+    await pxZeroMulti.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: `zero-${label}` } },
+    });
+    expect(pxZeroMulti.exportPendingState().uncertainExecute).toBe(true);
+    pxZeroMulti.close();
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });

@@ -2737,17 +2737,8 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       combinedDiffFiles.push(outFile);
                     }
                   } else {
-                    if (
-                      cStatAdditions > 0 ||
-                      cStatDeletions > 0 ||
-                      wStatAdditions > 0 ||
-                      wStatDeletions > 0
-                    ) {
-                      overlapTruncated = true;
-                      resultIncomplete = true;
-                    } else if (finalStatus === "modified" && finalOldPath === finalNewPath) {
-                      continue;
-                    }
+                    overlapTruncated = true;
+                    resultIncomplete = true;
                     const totalAdditions =
                       finalStatus === "deleted"
                         ? 0
