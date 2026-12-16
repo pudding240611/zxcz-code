@@ -351,7 +351,11 @@ export async function connectWorkspace(
         params,
       }),
     });
-    if (!response.ok) return deny();
+    if (!response.ok) {
+      // Release the failed response without waiting for its stream to shut down.
+      void response.body?.cancel().catch(() => {});
+      return deny();
+    }
     if (method === "initialize") session = response.headers.get("mcp-session-id") ?? undefined;
     if (notify) {
       await response.body?.cancel().catch(() => {});
