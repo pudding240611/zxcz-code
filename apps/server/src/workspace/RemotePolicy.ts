@@ -616,6 +616,15 @@ function extractRequestedJobControlIds(
   return ids;
 }
 
+function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): boolean {
+  return (
+    result.isError === true ||
+    result.is_error === true ||
+    result.ok === false ||
+    result.success === false
+  );
+}
+
 export async function connectWorkspace(
   binding: RemoteBinding,
   token: string,
@@ -647,10 +656,10 @@ export async function connectWorkspace(
     capabilities: {},
     clientInfo: info,
   });
-  if (initRes.isError === true || initRes.is_error === true) return deny();
+  if (isMcpResultErrorEnvelope(initRes)) return deny();
   await send("notifications/initialized", {}, true);
   const list = await send("tools/list", {});
-  if (list.isError === true || list.is_error === true || !Array.isArray(list.tools)) return deny();
+  if (isMcpResultErrorEnvelope(list) || !Array.isArray(list.tools)) return deny();
   const rawToolNames = new Set<string>();
   const toolInjectProject = new Map<string, boolean>();
   const tools = list.tools.flatMap((raw) => {
@@ -759,7 +768,7 @@ export async function connectWorkspace(
       policy.recordOwnedJobs(tracker.ingestExecuteOutput(result, opEpoch));
     }
     if (abort.signal.aborted) return deny();
-    if (result.isError === true || result.is_error === true) {
+    if (isMcpResultErrorEnvelope(result)) {
       if (failOnToolError) return deny();
       return policy.redact(result, { reversible: false });
     }

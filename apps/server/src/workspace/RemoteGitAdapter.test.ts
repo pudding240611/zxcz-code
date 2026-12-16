@@ -2158,6 +2158,158 @@ effectIt.effect(
         expect(metaBranch?.patchesDeferred).toBe(true);
         expect(metaBranch?.diff).toBe("");
         expect(metaBranch?.files).toEqual(wsIgnoredBranch?.files);
+
+        // 9. Large (>500-line) mixed hunks, zero-count hunk coords, and incomplete truncated patch files.
+        const hugeOldLines = [
+          ...Array.from({ length: 250 }, (_, idx) => `-  const indentOnlyA_${idx} = ${idx};`),
+          "-  const realChangeA = 1;",
+          ...Array.from({ length: 253 }, (_, idx) => `-  const indentOnlyB_${idx} = ${idx};`),
+          "-  const realChangeB = 2;",
+        ];
+        const hugeNewLines = [
+          ...Array.from({ length: 250 }, (_, idx) => `+    const indentOnlyA_${idx} = ${idx};`),
+          "+    const realChangeA = 10;",
+          ...Array.from({ length: 253 }, (_, idx) => `+    const indentOnlyB_${idx} = ${idx};`),
+          "+    const realChangeB = 20;",
+        ];
+        const edgeWsTransport = makeMcpFetch((tool) => {
+          if (tool === "read_git_log") {
+            return {
+              text: [
+                "commits:",
+                "  [0]",
+                `    hash: ${wsHeadSha}`,
+                "    author_date: 2026-12-15T10:00:00Z",
+                "    subject: edge commit",
+                "    refs:",
+                "        HEAD -> main",
+                "truncated: false",
+              ].join("\n"),
+            };
+          }
+          if (tool === "review_changes") {
+            return {
+              text: JSON.stringify({
+                diff: {
+                  has_more: false,
+                  truncated: true,
+                  files: [
+                    {
+                      path: "large-mixed.ts",
+                      old_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      hunks: [
+                        {
+                          diff: [
+                            `@@ -1,${hugeOldLines.length} +1,${hugeNewLines.length} @@`,
+                            ...hugeOldLines,
+                            ...hugeNewLines,
+                          ].join("\n"),
+                          header: `@@ -1,${hugeOldLines.length} +1,${hugeNewLines.length} @@`,
+                          truncated: false,
+                        },
+                      ],
+                    },
+                    {
+                      path: "zero-insert.ts",
+                      old_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      hunks: [
+                        {
+                          diff: "@@ -5,0 +6 @@\n+insertedLine()",
+                          header: "@@ -5,0 +6 @@",
+                          truncated: false,
+                        },
+                      ],
+                    },
+                    {
+                      path: "partial-ws.ts",
+                      old_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      hunks: [
+                        {
+                          diff: "@@ -1 +1 @@\n-const onlyWs = 1;\n+  const onlyWs = 1;",
+                          header: "@@ -1 +1 @@",
+                          truncated: false,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                files: [
+                  {
+                    path: "large-mixed.ts",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: hugeNewLines.length,
+                    deletions: hugeOldLines.length,
+                  },
+                  {
+                    path: "zero-insert.ts",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 0,
+                  },
+                  {
+                    path: "partial-ws.ts",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 4,
+                    deletions: 4,
+                  },
+                ],
+                summary: { branch: "main", head: { commit: wsHeadSha }, non_git_project: false },
+              }),
+            };
+          }
+          return { text: "" };
+        });
+
+        for (const metadataOnly of [false, true] as const) {
+          const edgeRes = yield* readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              ignoreWhitespace: true,
+              metadataOnly,
+            },
+            { transport: edgeWsTransport },
+          );
+          const wt = edgeRes?.sources[0];
+          expect(wt?.files).toEqual([
+            {
+              path: "large-mixed.ts",
+              previousPath: null,
+              changeType: "change",
+              additions: 2,
+              deletions: 2,
+            },
+            {
+              path: "zero-insert.ts",
+              previousPath: null,
+              changeType: "change",
+              additions: 1,
+              deletions: 0,
+            },
+            {
+              path: "partial-ws.ts",
+              previousPath: null,
+              changeType: "change",
+              additions: 3,
+              deletions: 3,
+            },
+          ]);
+          if (!metadataOnly) {
+            expect(wt?.diff).toContain("@@ -5,0 +6 @@\n+insertedLine()");
+          }
+        }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

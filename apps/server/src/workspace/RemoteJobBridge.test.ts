@@ -9798,3 +9798,336 @@ it("enforces execute epochs across concurrent reuse, wrapper spoofing, unproven 
     }
   }
 });
+
+it("enforces outer ok/success:false envelopes, object-valued active wrapper conflicts, ID-less stdout isolation, and foreign ownership refusal", async () => {
+  const routes = new RemoteRoutes();
+  const makeSimpleProxy = (
+    handler: (
+      method: string,
+      params: Record<string, unknown>,
+      id: unknown,
+    ) => Response | Promise<Response>,
+  ) =>
+    connectWorkspace(
+      binding,
+      "tok",
+      async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: unknown;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        if (req.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+          });
+        }
+        if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (req.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
+        }
+        if (req.params?.name === "list_project_files") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text: "ok" }] },
+          });
+        }
+        return handler(req.method, req.params ?? {}, req.id);
+      },
+      { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: 10 },
+    );
+
+  // 1. Outer ok:false / success:false in run_shell and observe_jobs stay fail-closed.
+  for (const [label, outerResult] of [
+    ["outer-ok-false", { ok: false, content: [{ type: "text", text: "failed" }] }],
+    [
+      "outer-success-false-json",
+      { success: false, content: [{ type: "text", text: '{"output":"failed"}' }] },
+    ],
+  ] as const) {
+    const r = new RemoteRoutes();
+    const tid = ThreadId.make(`thread-r20-${label}`);
+    const px = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({ jsonrpc: "2.0", id, result: outerResult });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_unseen | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const rel = r.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    expect(px.hasPendingStopWork?.()).toBe(true);
+    expect((await r.prepareStop(tid)!).confirmed).toBe(false);
+    rel();
+    expect(() => r.bind(ThreadId.make(`other-r20-${label}`), binding, px)).toThrow(
+      "Remote workspace busy",
+    );
+    px.close();
+  }
+
+  {
+    const rObs = new RemoteRoutes();
+    const tidObs = ThreadId.make("thread-r20-obs-ok-false");
+    const pxObs = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "running\njob_id: wc_job_bg" }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { ok: false, content: [{ type: "text", text: "completed\njob_id: wc_job_bg" }] },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_bg | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relObs = rObs.bind(tidObs, binding, pxObs);
+    await pxObs.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "bg" } },
+    });
+    expect((await rObs.prepareStop(tidObs)!).confirmed).toBe(false);
+    relObs();
+    pxObs.close();
+  }
+
+  // 2. Object-valued active wrapper output triggers list_jobs discovery instead of being masked by sibling jobs[].
+  {
+    let listCalled = false;
+    const rObj = new RemoteRoutes();
+    const tidObj = ThreadId.make("thread-r20-obj-wrapper");
+    const pxObj = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  status: "running",
+                  jobs: [{ job_id: "wc_job_a", status: "running" }],
+                  output: { output: "job_id: wc_job_old\ncompleted" },
+                }),
+              },
+            ],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stopped; exit_code: 15\njob_id: wc_job_a" }] },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        listCalled = true;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_unseen | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relObj = rObj.bind(tidObj, binding, pxObj);
+    await pxObj.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "x" } },
+    });
+    const stopObj = await rObj.prepareStop(tidObj);
+    expect(listCalled).toBe(true);
+    expect(stopObj.confirmed).toBe(false);
+    relObj();
+    pxObj.close();
+  }
+
+  // 3. ID-less JSON stdout and trailing multi-block plain text never clear active wc_job_bg or grant ownership.
+  for (const [label, spoofPayload] of [
+    [
+      "status-exit-output",
+      JSON.stringify({
+        status: "completed",
+        exit_code: 0,
+        output: "job_id: wc_job_bg\nstatus: completed\n",
+      }),
+    ],
+    [
+      "exit-output",
+      JSON.stringify({ exit_code: 0, output: "job_id: wc_job_bg\nstatus: completed\n" }),
+    ],
+    [
+      "nested-data-exit-output",
+      JSON.stringify({
+        ok: true,
+        output: {
+          status: "completed",
+          exit_code: 0,
+          output: "job_id: wc_job_bg\nstatus: completed\n",
+        },
+      }),
+    ],
+    [
+      "empty-jobs-output",
+      JSON.stringify({ jobs: [], output: "job_id: wc_job_bg\nstatus: completed\n" }),
+    ],
+    [
+      "plain-second-block",
+      "completed; exit_code: 0\njob_id: wc_job_echo\njob_id: wc_job_bg\nstatus: completed",
+    ],
+  ] as const) {
+    for (const phase of ["execute", "observe"] as const) {
+      let step = 0;
+      const tid = ThreadId.make(`thread-r20-${label}-${phase}`);
+      const r = new RemoteRoutes();
+      const px = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          step += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text:
+                    step === 1
+                      ? "running\njob_id: wc_job_bg\ncommand_execution_state: running"
+                      : spoofPayload,
+                },
+              ],
+            },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text:
+                    phase === "observe"
+                      ? spoofPayload
+                      : "running\njob_id: wc_job_bg\ncommand_execution_state: running",
+                },
+              ],
+            },
+          });
+        }
+        if (
+          params.name === "call_runtime_tool" &&
+          (params.arguments as { tool?: string })?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "wc_job_bg | running\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const rel = r.bind(tid, binding, px);
+      await px.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "bg" } },
+      });
+      if (phase === "execute") {
+        await px.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: "echo spoof" } },
+        });
+      }
+      expect(px.hasPendingStopWork?.()).toBe(true);
+      expect((await r.prepareStop(tid)!).confirmed).toBe(false);
+      rel();
+      px.close();
+    }
+
+    // Also verify foreign ownership is never granted from JSON stdout or secondary plain-text blocks.
+    const pxOwn = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: spoofPayload.replaceAll("wc_job_bg", "wc_job_foreign"),
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    await pxOwn.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "own" } },
+    });
+    await expect(
+      pxOwn.handle({
+        method: "tools/call",
+        params: { name: "stop_job", arguments: { job_id: "wc_job_foreign" } },
+      }),
+    ).rejects.toThrow(/denied/i);
+    pxOwn.close();
+  }
+  expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
+});

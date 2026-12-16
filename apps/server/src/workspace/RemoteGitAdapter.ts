@@ -1086,9 +1086,62 @@ function computeLineOps(
   for (let i = 0; i < prefix; i += 1) {
     ops.push({ op: " ", text: dLines[i]! });
   }
-  if (aMid.length * dMid.length > 250_000) {
-    for (const text of aMid) ops.push({ op: "-", text });
-    for (const text of dMid) ops.push({ op: "+", text });
+  if (aMid.length * dMid.length > 4_000_000) {
+    let i = 0;
+    let j = 0;
+    const lookahead = 64;
+    while (i < aMid.length && j < dMid.length) {
+      if (equalLine(aMid[i]!, dMid[j]!)) {
+        ops.push({ op: " ", text: dMid[j]! });
+        i += 1;
+        j += 1;
+        continue;
+      }
+      let bestDist = Infinity;
+      let matchAi = -1;
+      let matchDj = -1;
+      const maxAi = Math.min(aMid.length, i + lookahead);
+      const maxDj = Math.min(dMid.length, j + lookahead);
+      for (let di = i; di < maxAi; di += 1) {
+        if (di - i >= bestDist) break;
+        for (let dj = j; dj < maxDj; dj += 1) {
+          const dist = di - i + (dj - j);
+          if (dist >= bestDist) break;
+          if (equalLine(aMid[di]!, dMid[dj]!)) {
+            bestDist = dist;
+            matchAi = di;
+            matchDj = dj;
+            break;
+          }
+        }
+      }
+      if (matchAi !== -1) {
+        while (i < matchAi) {
+          ops.push({ op: "-", text: aMid[i]! });
+          i += 1;
+        }
+        while (j < matchDj) {
+          ops.push({ op: "+", text: dMid[j]! });
+          j += 1;
+        }
+        ops.push({ op: " ", text: dMid[j]! });
+        i += 1;
+        j += 1;
+      } else {
+        ops.push({ op: "-", text: aMid[i]! });
+        ops.push({ op: "+", text: dMid[j]! });
+        i += 1;
+        j += 1;
+      }
+    }
+    while (i < aMid.length) {
+      ops.push({ op: "-", text: aMid[i]! });
+      i += 1;
+    }
+    while (j < dMid.length) {
+      ops.push({ op: "+", text: dMid[j]! });
+      j += 1;
+    }
   } else {
     const m = aMid.length;
     const n = dMid.length;
@@ -1219,7 +1272,7 @@ function buildHunksFromOps(
 }
 
 function stripAllWhitespace(line: string): string {
-  return line.replace(/\s+/g, "");
+  return line.replace(/[ \t\r\n\v\f]+/g, "");
 }
 
 function linesEqualModuloWhitespace(a: string, d: string): boolean {
@@ -1270,7 +1323,9 @@ function applyIgnoreWhitespaceToReviewFiles(
         }
       }
       const ops = computeLineOps(aLines, dLines, linesEqualModuloWhitespace);
-      nextHunks.push(...buildHunksFromOps(ops, block.oldStart, block.newStart, block.truncated));
+      const startOld = block.oldCount === 0 ? block.oldStart + 1 : block.oldStart;
+      const startNew = block.newCount === 0 ? block.newStart + 1 : block.newStart;
+      nextHunks.push(...buildHunksFromOps(ops, startOld, startNew, block.truncated));
     }
     const counts = countHunkDiffChanges(nextHunks);
     filteredDiffByPath.set(df.path, {
@@ -1285,17 +1340,16 @@ function applyIgnoreWhitespaceToReviewFiles(
   for (const stat of fileStats) {
     const filtered = filteredDiffByPath.get(stat.path);
     if (!filtered) {
-      if (
-        anyTruncated ||
-        (stat.changeType !== "change" && stat.changeType !== undefined) ||
-        (stat.additions === 0 && stat.deletions === 0) ||
-        (stat.previousPath !== null && stat.previousPath !== stat.path)
-      ) {
-        outStats.push(stat);
-      }
+      outStats.push(stat);
       continue;
     }
     const origDf = diffByPath.get(stat.path);
+    const origCounts = origDf ? countHunkDiffChanges(origDf.hunks) : { additions: 0, deletions: 0 };
+    const patchComplete =
+      !anyTruncated &&
+      !filtered.unfilteredHunk &&
+      origCounts.additions >= stat.additions &&
+      origCounts.deletions >= stat.deletions;
     const isPureInPlaceModify =
       (stat.changeType === "change" || stat.changeType === undefined) &&
       (stat.previousPath === null || stat.previousPath === stat.path) &&
@@ -1303,19 +1357,24 @@ function applyIgnoreWhitespaceToReviewFiles(
       origDf?.status !== "untracked" &&
       origDf?.status !== "deleted";
     if (
+      patchComplete &&
       (origDf?.hunks.length ?? 0) > 0 &&
       filtered.file.hunks.length === 0 &&
-      !filtered.unfilteredHunk &&
       isPureInPlaceModify
     ) {
       filteredDiffByPath.delete(stat.path);
       continue;
     }
-    const nextAdditions = filtered.unfilteredHunk ? stat.additions : filtered.additions;
-    const nextDeletions = filtered.unfilteredHunk ? stat.deletions : filtered.deletions;
+    const eliminatedAdd = Math.max(0, origCounts.additions - filtered.additions);
+    const eliminatedDel = Math.max(0, origCounts.deletions - filtered.deletions);
+    const nextAdditions = patchComplete
+      ? filtered.additions
+      : Math.max(0, stat.additions - eliminatedAdd);
+    const nextDeletions = patchComplete
+      ? filtered.deletions
+      : Math.max(0, stat.deletions - eliminatedDel);
     const nextChangeType =
-      (stat.changeType === "rename-changed" || stat.changeType === "rename-pure") &&
-      !filtered.unfilteredHunk
+      (stat.changeType === "rename-changed" || stat.changeType === "rename-pure") && patchComplete
         ? nextAdditions > 0 || nextDeletions > 0
           ? ("rename-changed" as const)
           : ("rename-pure" as const)
@@ -1341,6 +1400,7 @@ function applyIgnoreWhitespaceToReviewFiles(
       continue;
     }
     if (
+      !anyTruncated &&
       df.hunks.length > 0 &&
       filtered.file.hunks.length === 0 &&
       !filtered.unfilteredHunk &&
@@ -1686,17 +1746,19 @@ async function withReadOnlyMcpClient<A>(
   };
 
   try {
+    const isMcpErrorResult = (res: Readonly<Record<string, unknown>>) =>
+      res.isError === true || res.is_error === true || res.ok === false || res.success === false;
     const initRes = await send("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
       clientInfo: { name: "workspace-git", version: "1" },
     });
-    if (initRes.isError === true || initRes.is_error === true) {
+    if (isMcpErrorResult(initRes)) {
       throw new Error("Remote runner rejected workspace initialization.");
     }
     await send("notifications/initialized", {}, true);
     const listed = await send("tools/list", {});
-    if (listed.isError === true || listed.is_error === true || !Array.isArray(listed.tools)) {
+    if (isMcpErrorResult(listed) || !Array.isArray(listed.tools)) {
       throw new Error("Remote runner failed to list tools.");
     }
     const rawTools = new Set<string>();
@@ -1720,7 +1782,7 @@ async function withReadOnlyMcpClient<A>(
         },
       });
       const text = extractTextContent(res);
-      if (res.isError === true || res.is_error === true) {
+      if (isMcpErrorResult(res)) {
         throw new Error(`Remote gateway tool '${tool}' returned an error.`);
       }
       return text;
@@ -1735,7 +1797,7 @@ async function withReadOnlyMcpClient<A>(
         arguments: policy.args("read_files", args),
       });
       const text = extractTextContent(res);
-      if (res.isError === true || res.is_error === true) {
+      if (isMcpErrorResult(res)) {
         throw new Error("Remote file read failed.");
       }
       return text;

@@ -16,6 +16,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -23,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
@@ -544,6 +546,18 @@ it.effect(
           }),
         },
       );
+      let turnStatus: "running" | "interrupted" = "running";
+      let interruptCalls = 0;
+      const runtime = {
+        instanceId: providerInstanceId,
+        driver,
+        providerSessionId: sessionId,
+        interruptTurn: () =>
+          Effect.sync(() => {
+            interruptCalls += 1;
+            turnStatus = "interrupted";
+          }),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
       const failingRecordsProjectionLayer = layerProjectionStore(
         () =>
           Effect.succeed({
@@ -559,9 +573,9 @@ it.effect(
                 strength: "strong",
               },
               ordinal: 1,
-              status: "completed" as const,
+              status: turnStatus,
               startedAt: now,
-              completedAt: now,
+              completedAt: turnStatus === "interrupted" ? now : null,
             },
             attempt: makeProjection({
               now,
@@ -581,17 +595,13 @@ it.effect(
             }),
           ),
       );
-      const sessionManagerWithRoutes = layerSessions(
-        sessionId,
-        {} as ProviderAdapter.ProviderAdapterV2SessionRuntime,
-        remoteRoutes,
-      );
+      const sessionManagerWithRoutes = layerSessions(sessionId, runtime, remoteRoutes);
       const layerControl = ProviderTurnControlService.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             failingRecordsProjectionLayer,
             sessionManagerWithRoutes,
-            Layer.mock(EventSink.EventSinkV2)({}),
+            Layer.mock(EventSink.EventSinkV2)({ latestSequence: () => Effect.succeed(0) }),
             McpAppModelContext.layerEmpty,
           ),
         ),
@@ -611,7 +621,16 @@ it.effect(
           );
         }).pipe(Effect.provide(layerControl));
 
+        assert.equal(interruptCalls, 1);
         assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit)) {
+          const squashed = Cause.squash(exit.cause);
+          const isControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
+          assert.isTrue(isControlError(squashed));
+          if (isControlError(squashed)) {
+            assert.isTrue(squashed.unresponsive);
+          }
+        }
         assert.isTrue(
           warnings.some((entry) => entry.includes("Failed to record unconfirmed remote stop")),
         );
