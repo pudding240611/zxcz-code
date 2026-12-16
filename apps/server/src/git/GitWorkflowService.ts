@@ -40,6 +40,7 @@ import { findNearestLocalGitMetadata } from "../vcs/worktreeRemoval.ts";
 import {
   captureOptionalRemoteServices,
   inspectRemoteWorkspaceCwd,
+  isWindowsNetworkPath,
 } from "../workspace/RemoteBinding.ts";
 import { readRemoteLocalStatusIfRemote } from "../workspace/RemoteGitAdapter.ts";
 
@@ -565,10 +566,10 @@ export const make = Effect.gen(function* () {
       const destinationPath =
         input.path === null
           ? null
-          : isNetworkPath(input.path)
+          : isWindowsNetworkPath(input.path, path)
             ? input.path
             : path.resolve(input.cwd, input.path);
-      if (destinationPath !== null && !isNetworkPath(destinationPath)) {
+      if (destinationPath !== null && !isWindowsNetworkPath(destinationPath, path)) {
         const destinationInspected = yield* inspectRemoteWorkspaceCwd(
           destinationPath,
           capturedRemoteServices,
@@ -645,7 +646,7 @@ export const make = Effect.gen(function* () {
       },
     ),
     removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function* (input) {
-      const targetPath = isNetworkPath(input.path)
+      const targetPath = isWindowsNetworkPath(input.path, path)
         ? input.path
         : path.resolve(input.cwd, input.path);
       const targetInspected = yield* inspectRemoteWorkspaceCwd(targetPath, capturedRemoteServices);

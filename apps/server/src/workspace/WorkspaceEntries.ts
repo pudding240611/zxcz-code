@@ -186,9 +186,15 @@ export const make = Effect.gen(function* () {
   const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
 
   const isRemotePath = Effect.fnUntraced(function* (candidatePath: string) {
-    if (RemoteBinding.isRemotePlaceholderPath(candidatePath)) return true;
+    const expanded = expandHomePath(candidatePath.trim(), yield* HostProcess.HomeDirectory);
+    if (
+      RemoteBinding.isRemotePlaceholderPath(candidatePath) ||
+      RemoteBinding.isRemotePlaceholderPath(expanded)
+    ) {
+      return true;
+    }
     const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
-      candidatePath,
+      expanded,
       capturedRemoteServices,
     );
     return inspected.kind !== "native";
@@ -205,7 +211,16 @@ export const make = Effect.gen(function* () {
         cause: new Error("Local workspace indexing is disabled for remote workspaces."),
       });
     }
-    return yield* workspacePaths.normalizeWorkspaceRoot(cwd);
+    const normalized = yield* workspacePaths.normalizeWorkspaceRoot(cwd);
+    if (yield* isRemotePath(normalized)) {
+      return yield* new WorkspaceEntriesReadDirectoryError({
+        cwd,
+        partialPath: ".",
+        parentPath: normalized,
+        cause: new Error("Local workspace indexing is disabled for remote workspaces."),
+      });
+    }
+    return normalized;
   });
 
   // Refreshing goes through `get`, which restarts the map's idle timer, so idleness is measured

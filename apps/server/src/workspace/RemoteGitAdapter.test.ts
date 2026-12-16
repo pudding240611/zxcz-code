@@ -1831,6 +1831,8 @@ effectIt.effect(
           JSON.stringify({ status: 500, commits: [] }),
           JSON.stringify({ status: 500, output: "## main" }),
           "error: runner failed\ncommits:",
+          "summary:\n  error: runner unavailable\nfiles:",
+          "state: failed\nfiles:",
         ]) {
           const badTransport = makeMcpFetch(() => ({ text: badPayload }));
           const localErr = yield* Effect.flip(
@@ -1852,6 +1854,32 @@ effectIt.effect(
           );
           expect(previewErr._tag).toBe("GitCommandError");
         }
+
+        // Fallback read_workspace_changes returning `exit_code: 1` fails closed even with `## main`,
+        // while `status: clean` succeeds cleanly.
+        const fallbackErr = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote(fixture.placeholder, {
+            transport: makeMcpFetch((toolName) =>
+              toolName === "review_changes"
+                ? { text: "error: review unavailable" }
+                : { text: "exit_code: 1\n## main\n" },
+            ),
+          }),
+        );
+        expect(fallbackErr._tag).toBe("GitCommandError");
+
+        const cleanStatus = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: makeMcpFetch((toolName) =>
+            toolName === "review_changes"
+              ? { text: "error: review unavailable" }
+              : { text: "status: clean\n## main\n" },
+          ),
+        });
+        expect(cleanStatus).toMatchObject({
+          isRepo: true,
+          refName: "main",
+          hasWorkingTreeChanges: false,
+        });
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -163,9 +163,35 @@ function hasGatewayErrorRecord(record: Readonly<Record<string, unknown>>): boole
   for (const key of ["status", "state", "command_execution_state"] as const) {
     const val = record[key];
     if (val === undefined || val === null) continue;
-    if (typeof val !== "string" || !/^(?:ok|success|succeeded|completed)$/i.test(val.trim())) {
+    if (
+      typeof val !== "string" ||
+      !/^(?:ok|success|succeeded|completed|clean)$/i.test(val.trim())
+    ) {
       return true;
     }
+  }
+  return false;
+}
+
+function hasPlainTextGatewayErrorLine(trimmedLine: string): boolean {
+  const errorMatch = /^(?:error|fatal):\s*(.*)$/i.exec(trimmedLine);
+  if (errorMatch) {
+    const value = (errorMatch[1] ?? "").trim().toLowerCase();
+    return value.length === 0 || (value !== "none" && value !== "null" && value !== "false");
+  }
+  const flagMatch = /^(?:success|ok|is_error|isError):\s*(.*)$/i.exec(trimmedLine);
+  if (flagMatch) {
+    const key = trimmedLine.slice(0, trimmedLine.indexOf(":")).trim().toLowerCase();
+    const value = (flagMatch[1] ?? "").trim().toLowerCase();
+    return key === "success" || key === "ok" ? value !== "true" : value !== "false";
+  }
+  const exitMatch = /^(?:exit_code|exitCode):\s*(.*)$/i.exec(trimmedLine);
+  if (exitMatch) {
+    return (exitMatch[1] ?? "").trim() !== "0";
+  }
+  const stateMatch = /^(?:status|state|command_execution_state):\s*(.*)$/i.exec(trimmedLine);
+  if (stateMatch) {
+    return !/^(?:ok|success|succeeded|completed|clean)$/i.test((stateMatch[1] ?? "").trim());
   }
   return false;
 }
@@ -280,14 +306,7 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
       inCommits = false;
     }
     if (!inCommits) {
-      const trimmedTop = line.trim();
-      if (
-        /^(?:error|fatal):/i.test(trimmedTop) ||
-        (trimmedTop.startsWith("exit_code:") &&
-          trimmedTop.slice("exit_code:".length).trim() !== "0") ||
-        (trimmedTop.startsWith("status:") &&
-          !/^(?:ok|success|succeeded|completed)$/i.test(trimmedTop.slice("status:".length).trim()))
-      ) {
+      if (hasPlainTextGatewayErrorLine(line.trim())) {
         throw new Error("Remote git log query returned an error.");
       }
       if (line.startsWith("truncated: ")) {
@@ -364,7 +383,7 @@ export function parseReadWorkspaceChangesOutput(text: string): {
   const statusPaths: string[] = [];
 
   for (const line of lines) {
-    if (/^(?:error|fatal):/i.test(line.trim())) {
+    if (hasPlainTextGatewayErrorLine(line.trim())) {
       throw new Error("Remote workspace changes query returned an error.");
     }
     if (line.startsWith("## ")) {
@@ -662,14 +681,7 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       flushFileStat();
       inDiffFiles = false;
       inSummaryHead = false;
-      const trimmedTop = line.trim();
-      if (
-        /^(?:error|fatal):/i.test(trimmedTop) ||
-        (trimmedTop.startsWith("exit_code:") &&
-          trimmedTop.slice("exit_code:".length).trim() !== "0") ||
-        (trimmedTop.startsWith("status:") &&
-          !/^(?:ok|success|succeeded|completed)$/i.test(trimmedTop.slice("status:".length).trim()))
-      ) {
+      if (hasPlainTextGatewayErrorLine(line.trim())) {
         throw new Error("Remote review_changes returned an error.");
       }
       if (line.startsWith("continuation: ")) {
@@ -699,16 +711,7 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
         flushDiffFile();
         inDiffFiles = false;
         const body = line.slice(2);
-        const trimmedBody = body.trim();
-        if (
-          /^(?:error|fatal):/i.test(trimmedBody) ||
-          (trimmedBody.startsWith("exit_code:") &&
-            trimmedBody.slice("exit_code:".length).trim() !== "0") ||
-          (trimmedBody.startsWith("status:") &&
-            !/^(?:ok|success|succeeded|completed)$/i.test(
-              trimmedBody.slice("status:".length).trim(),
-            ))
-        ) {
+        if (hasPlainTextGatewayErrorLine(body.trim())) {
           throw new Error("Remote review_changes diff returned an error.");
         }
         if (body.startsWith("has_more: ")) {
@@ -777,6 +780,11 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
     }
 
     if (section === "files") {
+      if (line.startsWith("  ") && !line.startsWith("    ") && !/^  \[\d+\]$/.test(line)) {
+        if (hasPlainTextGatewayErrorLine(line.slice(2).trim())) {
+          throw new Error("Remote review_changes files returned an error.");
+        }
+      }
       if (/^  \[\d+\]$/.test(line)) {
         flushFileStat();
         currentFileStat = {
@@ -818,6 +826,9 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       if (line.startsWith("  ") && !line.startsWith("    ")) {
         inSummaryHead = false;
         const body = line.slice(2);
+        if (hasPlainTextGatewayErrorLine(body.trim())) {
+          throw new Error("Remote review_changes summary returned an error.");
+        }
         if (body.startsWith("branch: ")) branch = stripOptionalNull(body.slice("branch: ".length));
         else if (body.startsWith("non_git_project: "))
           nonGitProject = body.slice("non_git_project: ".length).trim() === "true";
@@ -825,6 +836,9 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       }
       if (inSummaryHead && line.startsWith("    ") && !line.startsWith("      ")) {
         const body = line.slice(4);
+        if (hasPlainTextGatewayErrorLine(body.trim())) {
+          throw new Error("Remote review_changes summary returned an error.");
+        }
         if (body.startsWith("commit: ")) {
           const val = stripOptionalNull(body.slice("commit: ".length));
           if (val && HEX_COMMIT_PATTERN.test(val)) headCommit = val;

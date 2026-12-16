@@ -3630,7 +3630,7 @@ export const layerWsRpc = (
           const destinationPath =
             input.path === null
               ? null
-              : isNetworkPath(input.path)
+              : RemoteBinding.isWindowsNetworkPath(input.path, path)
                 ? input.path
                 : path.resolve(input.cwd, input.path);
           const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
@@ -3638,7 +3638,7 @@ export const layerWsRpc = (
             capturedRemoteServicesForGuards,
           );
           const destinationInspected =
-            destinationPath === null || isNetworkPath(destinationPath)
+            destinationPath === null || RemoteBinding.isWindowsNetworkPath(destinationPath, path)
               ? ({ kind: "native" } as const)
               : yield* RemoteBinding.inspectRemoteWorkspaceCwd(
                   destinationPath,

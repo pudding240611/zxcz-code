@@ -26,6 +26,8 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeOS from "node:os";
+import * as NodePath from "@effect/platform-node/NodePath";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect } from "vite-plus/test";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
@@ -1088,5 +1090,168 @@ effectIt.effect(
         Effect.provide(guardLayer),
       );
       expect(doubleSlashIsRemote).toBe(true);
+
+      // Physical `alias/../child` still fails closed even when an ordinary sibling `child` exists,
+      // both directly and via symlink target, and POSIX symlink filenames with literal `\` stay intact.
+      const nativeSiblingChild = p.join(emptyCfgBase, "child");
+      const remoteSiblingChild = p.join(emptyCfgBase, ".zxcz-remote", "child");
+      yield* fs.makeDirectory(nativeSiblingChild, { recursive: true });
+      yield* fs.makeDirectory(remoteSiblingChild, { recursive: true });
+      const siblingDotDotPath = `${p.join(emptyCfgBase, "posix-alias")}/../child`;
+      const siblingDotDotInspected = yield* inspectRemoteWorkspaceCwd(siblingDotDotPath).pipe(
+        Effect.provide(guardLayer),
+      );
+      expect(siblingDotDotInspected.kind).toBe("remote-invalid");
+
+      const linkToSiblingDotDot = p.join(emptyCfgBase, "link-to-sibling-dotdot");
+      yield* fs.symlink("posix-alias/../child", linkToSiblingDotDot);
+      const linkDotDotInspected = yield* inspectRemoteWorkspaceCwd(linkToSiblingDotDot).pipe(
+        Effect.provide(guardLayer),
+      );
+      expect(linkDotDotInspected.kind).toBe("remote-invalid");
+
+      const backslashSymlink = p.join(emptyCfgBase, "alias\\with\\backslash");
+      yield* fs.symlink(existsPlaceholder, backslashSymlink);
+      const backslashInspected = yield* inspectRemoteWorkspaceCwd(
+        p.join(backslashSymlink, "missing.txt"),
+      ).pipe(Effect.provide(guardLayer));
+      expect(backslashInspected.kind).toBe("remote-invalid");
+
+      // Home-relative `~/home-alias` fails closed in both inspectRemoteWorkspaceCwd and WorkspaceEntries.listIgnoredFiles
+      // before invoking local Git, and POSIX `//...` symlink targets fail closed in WorkspaceFileSystem readFile & writeFile.
+      const homeAlias = p.join(emptyCfgBase, "home-alias");
+      yield* fs.symlink(existsPlaceholder, homeAlias);
+      const mockHomeInspected = yield* inspectRemoteWorkspaceCwd("~/home-alias").pipe(
+        Effect.provide(guardLayer),
+        Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),
+      );
+      expect(mockHomeInspected.kind).toBe("remote-invalid");
+
+      const entryGitCalls: string[] = [];
+      const mockEntriesSpawner = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          const args = ChildProcess.isStandardCommand(command) ? command.args.map(String) : [];
+          entryGitCalls.push(args.join(" "));
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.empty,
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }),
+      );
+      const nativeWfsRoot = p.join(emptyCfgBase, "native-wfs-root");
+      yield* fs.makeDirectory(nativeWfsRoot, { recursive: true });
+      const insideNativeAlias = p.join(nativeWfsRoot, "posix-alias");
+      yield* fs.symlink(existsPlaceholder, insideNativeAlias);
+      const entriesWfsConfigLayer = guardLayer.pipe(
+        Layer.provideMerge(
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, mockEntriesSpawner),
+        ),
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(NodeCrypto.layer),
+      );
+      const entriesLayer = WorkspaceEntries.layer.pipe(
+        Layer.provideMerge(WorkspacePaths.layer),
+        Layer.provideMerge(entriesWfsConfigLayer),
+      );
+      const wfsGuardLayer = WorkspaceFileSystem.layer.pipe(
+        Layer.provideMerge(entriesLayer),
+        Layer.provideMerge(WorkspacePaths.layer),
+        Layer.provideMerge(
+          Layer.mock(KnownWorkspaces.KnownWorkspaces)({
+            contains: () => Effect.succeed(true),
+            assertContains: () => Effect.void,
+          }),
+        ),
+        Layer.provideMerge(entriesWfsConfigLayer),
+      );
+      yield* Effect.gen(function* () {
+        const entries = yield* WorkspaceEntries.WorkspaceEntries;
+        const wfs = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const homeIgnoredErr = yield* Effect.flip(
+          entries.listIgnoredFiles({ cwd: "~/home-alias" }),
+        );
+        expect(homeIgnoredErr._tag).toBe("WorkspaceEntriesReadDirectoryError");
+        expect(entryGitCalls).toEqual([]);
+
+        const doubleSlashRelPath = `/${insideNativeAlias}/missing.txt`;
+        const readRelErr = yield* Effect.flip(
+          wfs.readFile({
+            cwd: nativeWfsRoot,
+            relativePath: doubleSlashRelPath,
+            allowMissing: true,
+          }),
+        );
+        expect(readRelErr._tag).toBe("WorkspaceFileSystemOperationError");
+        const readBothErr = yield* Effect.flip(
+          wfs.readFile({
+            cwd: `/${insideNativeAlias}`,
+            relativePath: doubleSlashRelPath,
+            allowMissing: true,
+          }),
+        );
+        expect(readBothErr._tag).toBe("WorkspaceFileSystemOperationError");
+        const writeRelErr = yield* Effect.flip(
+          wfs.writeFile({
+            cwd: nativeWfsRoot,
+            relativePath: doubleSlashRelPath,
+            contents: "nope",
+          }),
+        );
+        expect(["WorkspaceFileSystemOperationError", "WorkspacePathOutsideRootError"]).toContain(
+          writeRelErr._tag,
+        );
+      }).pipe(
+        Effect.provide(Layer.mergeAll(entriesLayer, wfsGuardLayer)),
+        Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),
+      );
+
+      // Windows 2-hop absolute symlink chain to `.zxcz-remote/<id>` fails closed without duplicating the drive root,
+      // and a local symlink pointing to a UNC target fails closed without calling realPath on UNC.
+      const winRealPathCalls: string[] = [];
+      const winLinks = new Map<string, string>([
+        ["C:\\work\\link1", "C:\\dir1\\link2"],
+        ["C:\\dir1\\link2", "C:\\dir2\\.zxcz-remote\\win-proj"],
+        ["C:\\work\\unc-link", "\\\\evil\\share\\repo"],
+      ]);
+      const winMockFs = {
+        ...fs,
+        readLink: (target: string) => {
+          const hit = winLinks.get(target);
+          return hit !== undefined
+            ? Effect.succeed(hit)
+            : Effect.fail({ _tag: "PlatformError", reason: { _tag: "NotFound" } } as never);
+        },
+        realPath: (target: string) => {
+          winRealPathCalls.push(target);
+          if (target === "C:\\dir2\\.zxcz-remote\\win-proj") {
+            return Effect.succeed(target);
+          }
+          return Effect.fail({ _tag: "PlatformError", reason: { _tag: "NotFound" } } as never);
+        },
+      } as unknown as FileSystem.FileSystem;
+      const winGuardLayer = Layer.mergeAll(
+        ServerConfig.layerTest(emptyCfgBase, emptyCfgBase).pipe(Layer.provide(NodeServices.layer)),
+        Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+        Layer.succeed(FileSystem.FileSystem, winMockFs),
+        NodePath.layerWin32,
+      );
+      const winChainInspected = yield* inspectRemoteWorkspaceCwd("C:\\work\\link1\\missing").pipe(
+        Effect.provide(winGuardLayer),
+      );
+      expect(winChainInspected.kind).toBe("remote-invalid");
+      const winUncInspected = yield* inspectRemoteWorkspaceCwd("C:\\work\\unc-link\\sub").pipe(
+        Effect.provide(winGuardLayer),
+      );
+      expect(winUncInspected.kind).toBe("remote-invalid");
+      expect(winRealPathCalls.some((c) => c.includes("evil"))).toBe(false);
     }).pipe(Effect.provide(NodeServices.layer)),
 );

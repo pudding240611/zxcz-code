@@ -6721,7 +6721,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     // Later steps run git inside the worktree, so resolve a relative path the way worktree add does.
     worktreePath = path.resolve(input.cwd, worktreePath);
-    if (!isNetworkPath(worktreePath)) {
+    if (!RemoteBinding.isWindowsNetworkPath(worktreePath, path)) {
       const destInspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
         worktreePath,
         capturedRemoteServices,

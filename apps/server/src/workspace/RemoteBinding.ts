@@ -1,4 +1,6 @@
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -519,9 +521,44 @@ function extractPlaceholderProjectId(candidate: string): ProjectId | undefined {
     : undefined;
 }
 
-function isWindowsNetworkPath(value: string, path: Path.Path): boolean {
+export function isWindowsNetworkPath(value: string, path: Path.Path): boolean {
   return isUncPath(value) || (path.sep === "\\" && isNetworkPath(value));
 }
+
+function splitPathSegments(path: Path.Path, raw: string): string[] {
+  return (path.sep === "\\" ? raw.split(/[\\/]+/) : raw.split(/\/+/)).filter(
+    (segment) => segment.length > 0 && segment !== ".",
+  );
+}
+
+function expandHomeIfPresent(value: string, homeDirectory: string): string {
+  const trimmed = value.trim();
+  return trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+    ? expandHomePath(trimmed, homeDirectory)
+    : value;
+}
+
+const safeReadLink = (fs: FileSystem.FileSystem, target: string) =>
+  typeof fs.readLink === "function"
+    ? Effect.suspend(() => fs.readLink(target)).pipe(
+        Effect.option,
+        Effect.catchDefect(() => Effect.succeed(Option.none<string>())),
+      )
+    : Effect.succeed(Option.none<string>());
+
+const safeRealPath = (fs: FileSystem.FileSystem, target: string) =>
+  typeof fs.realPath === "function"
+    ? Effect.suspend(() => fs.realPath(target)).pipe(
+        Effect.option,
+        Effect.catchDefect(() => Effect.succeed(Option.none<string>())),
+      )
+    : typeof fs.exists === "function"
+      ? Effect.suspend(() => fs.exists(target)).pipe(
+          Effect.map((exists) => (exists ? Option.some(target) : Option.none<string>())),
+          Effect.orElseSucceed(() => Option.none<string>()),
+          Effect.catchDefect(() => Effect.succeed(Option.none<string>())),
+        )
+      : Effect.succeed(Option.none<string>());
 
 const MAX_SYMLINK_HOPS = 40;
 const MAX_RESOLVE_STEPS = 4_096;
@@ -532,21 +569,18 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
   rawTargetPath: string,
 ) {
   if (rawTargetPath.length > MAX_RESOLVE_STEPS) {
-    return { resolvedPath: rawTargetPath, exhausted: true, symlinkExhausted: false } as const;
-  }
-  const direct = yield* fs.realPath(rawTargetPath).pipe(Effect.option);
-  if (Option.isSome(direct)) {
-    return { resolvedPath: direct.value, exhausted: false, symlinkExhausted: false } as const;
+    return {
+      resolvedPath: rawTargetPath,
+      exhausted: true,
+      symlinkExhausted: false,
+      hitNetworkPath: false,
+    } as const;
   }
   const parsed = path.parse(rawTargetPath);
   let current = parsed.root || path.sep;
-  const queue = rawTargetPath
-    .slice(parsed.root.length)
-    .split(/[\\/]+/)
-    .filter((segment) => segment.length > 0 && segment !== ".");
+  const queue = splitPathSegments(path, rawTargetPath.slice(parsed.root.length));
   let hops = 0;
   let steps = 0;
-  let missingDepth = 0;
   while (queue.length > 0) {
     steps += 1;
     if (steps > MAX_RESOLVE_STEPS) {
@@ -554,49 +588,64 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
         resolvedPath: rawTargetPath,
         exhausted: true,
         symlinkExhausted: hops > 0,
+        hitNetworkPath: false,
       } as const;
     }
     const segment = queue.shift()!;
     if (segment === "..") {
       current = path.dirname(current);
-      if (missingDepth > 0) {
-        missingDepth -= 1;
-      }
       continue;
     }
     const nextPath = path.join(current, segment);
-    if (missingDepth > 0) {
-      current = nextPath;
-      missingDepth += 1;
-      continue;
-    }
-    const linkOpt = yield* fs.readLink(nextPath).pipe(Effect.option);
+    const linkOpt = yield* safeReadLink(fs, nextPath);
     if (Option.isSome(linkOpt)) {
       hops += 1;
       if (hops > MAX_SYMLINK_HOPS) {
-        return { resolvedPath: rawTargetPath, exhausted: true, symlinkExhausted: true } as const;
+        return {
+          resolvedPath: rawTargetPath,
+          exhausted: true,
+          symlinkExhausted: true,
+          hitNetworkPath: false,
+        } as const;
       }
       const linkTarget = linkOpt.value;
-      const linkSegments = linkTarget
-        .split(/[\\/]+/)
-        .filter((part) => part.length > 0 && part !== ".");
-      if (path.isAbsolute(linkTarget)) {
-        current = path.parse(linkTarget).root || path.sep;
-        missingDepth = 0;
+      if (isWindowsNetworkPath(linkTarget, path)) {
+        return {
+          resolvedPath: rawTargetPath,
+          exhausted: false,
+          symlinkExhausted: false,
+          hitNetworkPath: true,
+        } as const;
       }
-      queue.unshift(...linkSegments);
+      if (path.isAbsolute(linkTarget)) {
+        const parsedLink = path.parse(linkTarget);
+        if (isWindowsNetworkPath(parsedLink.root, path)) {
+          return {
+            resolvedPath: rawTargetPath,
+            exhausted: false,
+            symlinkExhausted: false,
+            hitNetworkPath: true,
+          } as const;
+        }
+        current =
+          parsedLink.root === path.sep && path.sep === "\\"
+            ? path.parse(current).root || parsedLink.root
+            : parsedLink.root || path.sep;
+        queue.unshift(...splitPathSegments(path, linkTarget.slice(parsedLink.root.length)));
+      } else {
+        queue.unshift(...splitPathSegments(path, linkTarget));
+      }
       continue;
     }
-    const realNext = yield* fs.realPath(nextPath).pipe(Effect.option);
-    if (Option.isSome(realNext)) {
-      current = realNext.value;
-      missingDepth = 0;
-    } else {
-      current = nextPath;
-      missingDepth = 1;
-    }
+    const realNext = yield* safeRealPath(fs, nextPath);
+    current = Option.isSome(realNext) ? realNext.value : nextPath;
   }
-  return { resolvedPath: current, exhausted: false, symlinkExhausted: false } as const;
+  return {
+    resolvedPath: current,
+    exhausted: false,
+    symlinkExhausted: false,
+    hitNetworkPath: false,
+  } as const;
 });
 
 const hasRemotePlaceholderPrefix = Effect.fn("RemoteBinding.hasPlaceholderPrefix")(function* (
@@ -606,7 +655,11 @@ const hasRemotePlaceholderPrefix = Effect.fn("RemoteBinding.hasPlaceholderPrefix
 ) {
   if (rawTargetPath.length > MAX_RESOLVE_STEPS) return true;
   const resolved = yield* resolveRealPathOrNearestAncestor(fs, path, rawTargetPath);
-  return resolved.symlinkExhausted || isRemotePlaceholderPath(resolved.resolvedPath);
+  return (
+    resolved.symlinkExhausted ||
+    resolved.hitNetworkPath ||
+    isRemotePlaceholderPath(resolved.resolvedPath)
+  );
 });
 
 export interface CapturedRemoteServices {
@@ -614,6 +667,7 @@ export interface CapturedRemoteServices {
   readonly path: Option.Option<Path.Path>;
   readonly serverConfig: Option.Option<ServerConfig["Service"]>;
   readonly projectStore: Option.Option<ProjectStore.ProjectStoreV2["Service"]>;
+  readonly homeDirectory?: string | undefined;
 }
 
 export const captureOptionalRemoteServices = (): Effect.Effect<CapturedRemoteServices> =>
@@ -622,10 +676,11 @@ export const captureOptionalRemoteServices = (): Effect.Effect<CapturedRemoteSer
     path: Effect.serviceOption(Path.Path),
     serverConfig: Effect.serviceOption(ServerConfig),
     projectStore: Effect.serviceOption(ProjectStore.ProjectStoreV2),
+    homeDirectory: HostProcess.HomeDirectory,
   });
 
 export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(function* (
-  rawCwd: string,
+  rawInputCwd: string,
   captured?: CapturedRemoteServices | undefined,
 ): Effect.fn.Return<RemoteWorkspaceInspection> {
   const fsOpt = Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () =>
@@ -641,8 +696,13 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
     captured ? captured.projectStore : Option.none(),
   );
 
+  const callHome = yield* HostProcess.HomeDirectory;
+  const defaultHome = HostProcess.HomeDirectory.defaultValue();
+  const effectiveHome = callHome !== defaultHome ? callHome : (captured?.homeDirectory ?? callHome);
+  const rawCwd = expandHomeIfPresent(rawInputCwd, effectiveHome);
+
   if (Option.isNone(fsOpt) || Option.isNone(pathOpt) || Option.isNone(configOpt)) {
-    return isRemotePlaceholderPath(rawCwd)
+    return isRemotePlaceholderPath(rawInputCwd) || isRemotePlaceholderPath(rawCwd)
       ? { kind: "remote-invalid", detail: "Remote workspace configuration is unavailable." }
       : { kind: "native" };
   }
@@ -673,10 +733,17 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
   let realCwd = normalizedCwd;
   if (!networkPath && path.isAbsolute(uncollapsedCwd)) {
     const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, uncollapsedCwd);
+    if (resolvedCwd.hitNetworkPath) {
+      return {
+        kind: "remote-invalid",
+        detail: "Workspace symlink targets an unsupported network path.",
+      };
+    }
     if (resolvedCwd.exhausted) {
       if (
         !resolvedCwd.symlinkExhausted &&
         !hasBindings &&
+        !isRemotePlaceholderPath(rawInputCwd) &&
         !isRemotePlaceholderPath(rawCwd) &&
         !isRemotePlaceholderPath(normalizedCwd) &&
         !(yield* hasRemotePlaceholderPrefix(fs, path, uncollapsedCwd))
@@ -693,6 +760,7 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
     realCwd = resolvedCwd.resolvedPath;
   }
   const placeholderDetected =
+    isRemotePlaceholderPath(rawInputCwd) ||
     isRemotePlaceholderPath(rawCwd) ||
     isRemotePlaceholderPath(normalizedCwd) ||
     isRemotePlaceholderPath(realCwd);
@@ -713,19 +781,28 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
     const boundRealRoots = new Map<ProjectId, string>();
     for (const row of allRows) {
       if (Object.hasOwn(bindings, row.projectId) && !boundRealRoots.has(row.projectId)) {
-        const root = path.resolve(row.workspaceRoot);
+        const expandedRowRoot = expandHomeIfPresent(row.workspaceRoot, effectiveHome);
+        const root = isWindowsNetworkPath(expandedRowRoot, path)
+          ? expandedRowRoot
+          : path.resolve(expandedRowRoot);
+        const uncollapsedRowRoot = isWindowsNetworkPath(expandedRowRoot, path)
+          ? expandedRowRoot
+          : path.isAbsolute(expandedRowRoot)
+            ? expandedRowRoot
+            : `${path.resolve(".")}${path.sep}${expandedRowRoot}`;
         const resolvedRoot =
-          path.isAbsolute(root) && !isWindowsNetworkPath(root, path)
-            ? (yield* resolveRealPathOrNearestAncestor(fs, path, row.workspaceRoot)).resolvedPath
+          path.isAbsolute(root) && !isWindowsNetworkPath(expandedRowRoot, path)
+            ? (yield* resolveRealPathOrNearestAncestor(fs, path, uncollapsedRowRoot)).resolvedPath
             : root;
         boundRealRoots.set(row.projectId, resolvedRoot);
       }
     }
     const rowMatches = (row: ProjectStore.ProjectRow) => {
-      const root = path.resolve(row.workspaceRoot);
+      const root = path.resolve(expandHomeIfPresent(row.workspaceRoot, effectiveHome));
       const realRoot = boundRealRoots.get(row.projectId) ?? root;
       return (
         row.workspaceRoot === rawCwd ||
+        row.workspaceRoot === rawInputCwd ||
         root === normalizedCwd ||
         root === realCwd ||
         realRoot === normalizedCwd ||
@@ -775,7 +852,10 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
       detail: "Remote workspace root must be an unescaped .zxcz-remote placeholder directory.",
     };
   }
-  if (matchedProject && path.resolve(matchedProject.workspaceRoot) !== normalizedCwd) {
+  if (
+    matchedProject &&
+    path.resolve(expandHomeIfPresent(matchedProject.workspaceRoot, effectiveHome)) !== normalizedCwd
+  ) {
     return {
       kind: "remote-invalid",
       detail: "Remote workspace project root does not match its placeholder directory.",
@@ -844,11 +924,20 @@ export const isRemoteThreadOrCwdTarget = Effect.fn("RemoteBinding.isRemoteThread
       Effect.result,
     );
     if (bindingsResult._tag === "Failure") return true;
-    return isRemoteProjectOrPlaceholder(
-      bindingsResult.success,
-      input.thread.projectId,
-      projectRoot,
-      input.thread.worktreePath,
-    );
+    if (
+      isRemoteProjectOrPlaceholder(
+        bindingsResult.success,
+        input.thread.projectId,
+        projectRoot,
+        input.thread.worktreePath,
+      )
+    ) {
+      return true;
+    }
+    if (typeof projectRoot === "string") {
+      const rootInspected = yield* inspectRemoteWorkspaceCwd(projectRoot, input.captured);
+      if (rootInspected.kind !== "native") return true;
+    }
+    return false;
   },
 );

@@ -933,7 +933,7 @@ const make = Effect.gen(function* () {
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
     for (const target of [parent, base]) {
-      if (isNetworkPath(target)) continue;
+      if (RemoteBinding.isWindowsNetworkPath(target, path)) continue;
       const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
         target,
         capturedRemoteServices,

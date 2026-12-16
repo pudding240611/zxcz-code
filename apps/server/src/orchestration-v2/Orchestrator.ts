@@ -85,7 +85,6 @@ import {
   resolveProviderInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
   type ProviderSessionId,
-  NonNegativeInt,
   RunId,
   RuntimeMode,
   ThreadLinkedPullRequest,
@@ -162,7 +161,6 @@ import {
   type CommandReceiptV2,
   isOrchestratorPendingRemoteStopError,
   normalizePendingStopReceiptError,
-  ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX,
   parseOrchestratorPendingRemoteStopTarget,
 } from "./CommandReceiptStore.ts";
 import {
@@ -188,6 +186,7 @@ import {
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
 import { EventSinkV2 } from "./EventSink.ts";
+import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -497,6 +496,12 @@ export interface OrchestratorV2Shape {
     commandId: CommandId,
     run: (progress: DelegatedTasksStopProgress) => Effect.Effect<void, E>,
   ) => Effect.Effect<void, E | OrchestratorDispatchError | OrchestratorThreadAboveModeLimitError>;
+  /** Claims and settles any committed `remote-workspace.stop` outbox effect for a command. */
+  readonly settleCommittedRemoteWorkspaceStop?: (input: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly explicitTargetRunId?: RunId | undefined;
+  }) => Effect.Effect<void, OrchestratorDispatchError | OrchestratorCommandIdConflictError>;
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
@@ -14473,68 +14478,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
-  const recordUnconfirmedRemoteStop = Effect.fnUntraced(function* (input: {
-    readonly command: Extract<
-      OrchestrationV2ServerCommand,
-      { readonly type: "run.interrupt" | "thread.stop" }
-    >;
-    readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
-    readonly thread: OrchestrationV2AppThread;
-    readonly run: OrchestrationV2Run;
-    readonly existingTurnItems?: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
-    readonly detail: string;
-    readonly now: DateTime.Utc;
-  }) {
-    const { command, events, thread, run, existingTurnItems, detail, now } = input;
-    if (run.rootNodeId === null || run.providerThreadId === null) return;
-    const itemId = idAllocator.derive.runSignalTurnItem({
-      runId: run.id,
-      signal: "remote-stop-unconfirmed",
-    });
-    const pendingItems = (yield* Ref.get(events)).flatMap((event) =>
-      event.type === "turn-item.updated" ? [event.payload] : [],
-    );
-    if (pendingItems.some((item) => item.id === itemId)) return;
-    const storedItem = yield* Effect.suspend(() =>
-      projectionStore.getTurnItem({ threadId: thread.id, itemId }),
-    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
-    const existingItem = storedItem ?? existingTurnItems?.find((item) => item.id === itemId);
-    yield* emit(
-      events,
-      command,
-    )({
-      type: "turn-item.updated",
-      threadId: thread.id,
-      runId: run.id,
-      nodeId: run.rootNodeId,
-      providerInstanceId: run.providerInstanceId,
-      occurredAt: now,
-      payload: {
-        id: itemId,
-        threadId: thread.id,
-        runId: run.id,
-        nodeId: run.rootNodeId,
-        providerThreadId: run.providerThreadId,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: existingItem
-          ? existingItem.ordinal
-          : yield* nextTurnItemOrdinal({ thread, turnItems: pendingItems }),
-        status: "failed",
-        title: "Remote job stop unconfirmed",
-        startedAt: existingItem?.startedAt ?? now,
-        completedAt: now,
-        updatedAt: now,
-        type: "error",
-        failure: makeProviderFailure({
-          class: "provider_error",
-          message: detail,
-        }),
-      },
-    });
-  });
-
   const holdStoppedThread = Effect.fn("Orchestrator.holdStoppedThread")(function* (input: {
     readonly command: Extract<
       OrchestrationV2ServerCommand,
@@ -15094,99 +15037,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return;
   });
 
-  const PRE_RESERVATION_WRITE_FAILED = Symbol("OrchestratorPreReservationWriteFailed");
-  const markPreReservationFailure = <T extends object>(err: T): T => {
-    Object.defineProperty(err, PRE_RESERVATION_WRITE_FAILED, { value: true });
-    return err;
-  };
-  const isPreReservationWriteError = (value: unknown): boolean =>
-    Boolean(
-      value &&
-      typeof value === "object" &&
-      (value as Record<symbol, unknown>)[PRE_RESERVATION_WRITE_FAILED] === true,
-    );
-
-  const reserveRemoteStopBeforeSideEffect = (input: {
+  const enqueueRemoteWorkspaceStopEffect = (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
-    readonly commandType: OrchestrationV2ServerCommand["type"];
-    readonly targetRunId: RunId | undefined;
-    readonly now: DateTime.Utc;
+    readonly effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>;
+    readonly targetRunId?: RunId | undefined;
+    readonly warnRunId?: RunId | undefined;
   }) =>
-    commandReceipts
-      .insertIfAbsent({
-        commandId: input.commandId,
-        threadId: input.threadId,
-        commandType: input.commandType,
-        acceptedAt: input.now,
-        resultSequence: NonNegativeInt.make(0),
-        status: "rejected",
-        error: `${ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX}${input.targetRunId ?? "none"}`,
-      })
-      .pipe(
-        Effect.mapError((cause) =>
-          markPreReservationFailure(
-            new OrchestratorDispatchError({
-              commandId: input.commandId,
-              commandType: input.commandType,
-              cause,
-            }),
-          ),
-        ),
-        Effect.flatMap((inserted) =>
-          inserted
-            ? Effect.void
-            : commandReceipts.getByCommandId(input.commandId).pipe(
-                Effect.mapError((cause) =>
-                  markPreReservationFailure(
-                    new OrchestratorDispatchError({
-                      commandId: input.commandId,
-                      commandType: input.commandType,
-                      cause,
-                    }),
-                  ),
-                ),
-                Effect.flatMap((existing) =>
-                  Effect.gen(function* () {
-                    if (
-                      Option.isSome(existing) &&
-                      existing.value.threadId === input.threadId &&
-                      existing.value.commandType === input.commandType &&
-                      isOrchestratorPendingRemoteStopError(existing.value.error)
-                    ) {
-                      return;
-                    }
-                    if (Option.isSome(existing) && existing.value.threadId !== input.threadId) {
-                      return yield* markPreReservationFailure(
-                        new OrchestratorCommandIdConflictError({
-                          commandId: input.commandId,
-                          commandType: input.commandType,
-                          receiptThreadId: existing.value.threadId,
-                          commandThreadId: input.threadId,
-                        }),
-                      );
-                    }
-                    return yield* markPreReservationFailure(
-                      new OrchestratorDispatchError({
-                        commandId: input.commandId,
-                        commandType: input.commandType,
-                        cause: Option.isNone(existing)
-                          ? "Conflicting receipt is not a thread command receipt."
-                          : "Conflicting command receipt already exists.",
-                      }),
-                    );
-                  }),
-                ),
-              ),
-        ),
-      );
+    Ref.update(input.effects, (existing) => {
+      const id = `effect:${input.commandId}:remote-workspace.stop`;
+      if (existing.some((effect) => effect.id === id)) return existing;
+      return [
+        ...existing,
+        {
+          id,
+          commandId: input.commandId,
+          threadId: input.threadId,
+          request: {
+            type: "remote-workspace.stop" as const,
+            ...(input.targetRunId === undefined ? {} : { targetRunId: input.targetRunId }),
+            ...(input.warnRunId === undefined ? {} : { warnRunId: input.warnRunId }),
+          },
+        } satisfies PendingOrchestrationEffectV2,
+      ];
+    });
 
   const dispatchRunInterrupt = Effect.fn("Orchestrator.dispatchRunInterrupt")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "run.interrupt" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     targetSubagentIdsOut?: Ref.Ref<ReadonlyArray<NodeId> | undefined>,
-    outerCommandType: OrchestrationV2ServerCommand["type"] = command.type,
   ) {
     const projection = yield* loadProjectionForCommand(
       command,
@@ -15519,28 +15399,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
         providerSessions.remoteRoutes.hasPendingStop(command.threadId)
       ) {
-        yield* reserveRemoteStopBeforeSideEffect({
+        yield* enqueueRemoteWorkspaceStopEffect({
           commandId: command.commandId,
           threadId: command.threadId,
-          commandType: outerCommandType,
+          effects,
           targetRunId: run.id,
-          now,
+          warnRunId: run.rootNodeId !== null && run.providerThreadId !== null ? run.id : undefined,
         });
-        const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
-          providerSessions.remoteRoutes,
-          command.threadId,
-        );
-        if (!remoteStop.confirmed) {
-          yield* recordUnconfirmedRemoteStop({
-            command,
-            events,
-            thread: projection.thread,
-            run,
-            existingTurnItems: projection.turnItems,
-            detail: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
-            now,
-          });
-        }
       }
       yield* stopRemainingWork();
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
@@ -15587,28 +15452,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
         providerSessions.remoteRoutes.hasPendingStop(command.threadId)
       ) {
-        yield* reserveRemoteStopBeforeSideEffect({
+        yield* enqueueRemoteWorkspaceStopEffect({
           commandId: command.commandId,
           threadId: command.threadId,
-          commandType: outerCommandType,
+          effects,
           targetRunId: run.id,
-          now,
+          warnRunId: run.rootNodeId !== null && run.providerThreadId !== null ? run.id : undefined,
         });
-        const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
-          providerSessions.remoteRoutes,
-          command.threadId,
-        );
-        if (!remoteStop.confirmed) {
-          yield* recordUnconfirmedRemoteStop({
-            command,
-            events,
-            thread: projection.thread,
-            run,
-            existingTurnItems: projection.turnItems,
-            detail: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
-            now,
-          });
-        }
       }
       yield* stopRemainingWork();
       yield* settleInterruptedRun({ command, projection, providerTurn, events, effects, now });
@@ -15852,16 +15702,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           interruptEvents,
           interruptEffects,
-          undefined,
-          command.type,
         ),
       );
       // A failed interrupt may have written part of its events, so they are kept apart.
       // The queued command then waits for the turn to end.
       if (Exit.isFailure(interrupted)) {
-        if (isPreReservationWriteError(Cause.squash(interrupted.cause))) {
-          return yield* Effect.failCause(interrupted.cause);
-        }
         yield* Effect.logWarning("queued command could not stop the running turn", {
           threadId: command.threadId,
           runId: targetRunId,
@@ -16028,8 +15873,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           interruptEvents,
           interruptEffects,
-          undefined,
-          command.type,
         ),
       );
       // A failed interrupt may have written part of its events, so they are kept apart.
@@ -16041,9 +15884,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* cancelIdleOrphans({ command, events, projection });
         yield* stopDelegatedTasks;
         return interrupted.value;
-      }
-      if (isPreReservationWriteError(Cause.squash(interrupted.cause))) {
-        return yield* Effect.failCause(interrupted.cause);
       }
       yield* Effect.logWarning("thread.stop could not interrupt the running turn", {
         threadId: command.threadId,
@@ -16069,37 +15909,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         executed?.id ??
         latestRun?.id ??
         undefined;
-      yield* reserveRemoteStopBeforeSideEffect({
+      yield* enqueueRemoteWorkspaceStopEffect({
         commandId: command.commandId,
         threadId: command.threadId,
-        commandType: command.type,
+        effects,
         targetRunId: stopOwnerRunId,
-        now,
+        warnRunId: warnRun?.id,
       });
-      const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
-        providerSessions.remoteRoutes,
-        command.threadId,
-      );
-      if (!remoteStop.confirmed) {
-        const detail =
-          remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
-        if (warnRun === undefined) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: detail,
-          });
-        }
-        yield* recordUnconfirmedRemoteStop({
-          command,
-          events,
-          thread: projection.thread,
-          run: warnRun,
-          existingTurnItems: projection.turnItems,
-          detail,
-          now,
-        });
-      }
     }
     // Record that Stop reached the turn it could not interrupt and the thread's last executed
     // run, so a late tool call from their agent starts nothing.
@@ -17992,6 +17808,127 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     };
   });
 
+  const explicitCommandTargetRunId = (command: OrchestrationV2ServerCommand): RunId | undefined =>
+    command.type === "run.interrupt"
+      ? command.runId
+      : command.type === "queued-message.promote-to-steer"
+        ? command.targetRunId
+        : command.type === "message.dispatch" &&
+            (command.dispatchMode?.type === "steer_active" ||
+              command.dispatchMode?.type === "restart_active")
+          ? command.dispatchMode.targetRunId
+          : undefined;
+
+  const settleCommittedRemoteWorkspaceStop = Effect.fn(
+    "Orchestrator.settleCommittedRemoteWorkspaceStop",
+  )(function* (input: {
+    readonly commandId: CommandId;
+    readonly commandType?: OrchestrationV2ServerCommand["type"] | undefined;
+    readonly threadId: ThreadId;
+    readonly explicitTargetRunId?: RunId | undefined;
+  }) {
+    const commandType = input.commandType ?? "run.interrupt";
+    if (typeof effectOutbox.get !== "function" || typeof effectOutbox.claimById !== "function") {
+      return;
+    }
+    const effectId = `effect:${input.commandId}:remote-workspace.stop`;
+    const workerId = `inline-remote-stop:${input.commandId}`;
+    const mapOutboxError = (cause: EffectOutbox.EffectOutboxError) =>
+      new OrchestratorDispatchError({
+        commandId: input.commandId,
+        commandType,
+        cause,
+      });
+
+    let claimedEffect: EffectOutbox.OrchestrationEffectV2 | undefined;
+    for (;;) {
+      const existing = yield* effectOutbox.get(effectId).pipe(Effect.mapError(mapOutboxError));
+      if (Option.isNone(existing)) return;
+      if (existing.value.threadId !== input.threadId) {
+        return yield* new OrchestratorCommandIdConflictError({
+          commandId: input.commandId,
+          commandType,
+          receiptThreadId: existing.value.threadId,
+          commandThreadId: input.threadId,
+        });
+      }
+      if (
+        input.explicitTargetRunId !== undefined &&
+        existing.value.request.type === "remote-workspace.stop" &&
+        existing.value.request.targetRunId !== undefined &&
+        existing.value.request.targetRunId !== input.explicitTargetRunId
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: input.commandId,
+          commandType,
+          cause: "Conflicting command receipt already exists.",
+        });
+      }
+      if (existing.value.status === "succeeded" || existing.value.status === "cancelled") {
+        return;
+      }
+      if (existing.value.status === "running") {
+        yield* effectOutbox.awaitNotRunning(effectId).pipe(Effect.mapError(mapOutboxError));
+        continue;
+      }
+      const claimed = yield* effectOutbox
+        .claimById({ effectId, workerId })
+        .pipe(Effect.mapError(mapOutboxError));
+      if (Option.isSome(claimed)) {
+        claimedEffect = claimed.value;
+        break;
+      }
+    }
+
+    if (claimedEffect === undefined || claimedEffect.request.type !== "remote-workspace.stop") {
+      return;
+    }
+
+    const request = claimedEffect.request;
+    const stopWork =
+      providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+        ? ProviderTurnControlService.executeCommittedRemoteWorkspaceStop({
+            remoteRoutes: providerSessions.remoteRoutes,
+            projections: projectionStore,
+            eventSink,
+            threadId: input.threadId,
+            targetRunId: request.targetRunId,
+            warnRunId: request.warnRunId,
+          })
+        : Effect.void;
+
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const stopExit = yield* Effect.exit(restore(stopWork));
+        if (Exit.isFailure(stopExit) && Cause.hasInterruptsOnly(stopExit.cause)) {
+          yield* effectOutbox
+            .retry({
+              effectId,
+              workerId,
+              error: "Inline remote-workspace.stop was interrupted.",
+              delayMs: 0,
+              request,
+            })
+            .pipe(Effect.ignoreCause);
+          return yield* Effect.failCause(stopExit.cause);
+        }
+        const settled = yield* effectOutbox.succeed({ effectId, workerId }).pipe(Effect.result);
+        if (settled._tag === "Failure") {
+          yield* effectOutbox
+            .retry({
+              effectId,
+              workerId,
+              error: "Inline remote-workspace.stop succeed write failed.",
+              delayMs: 0,
+              request,
+            })
+            .pipe(Effect.ignoreCause);
+          return yield* mapOutboxError(settled.failure);
+        }
+      }),
+    );
+  });
+
   const replayCommandReceipt = Effect.fn("orchestrationV2.dispatch.replayReceipt")(function* (
     command: OrchestrationV2ServerCommand,
     receipt: CommandReceiptV2,
@@ -18013,6 +17950,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandThreadId: dispatchThreadId,
       });
     }
+    if (receipt.commandType !== command.type) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Conflicting command receipt already exists.",
+      });
+    }
     const storedEvents = yield* eventSink.readByCommandId({ commandId: command.commandId }).pipe(
       Stream.runCollect,
       Effect.map((events): ReadonlyArray<OrchestrationV2StoredEvent> => Array.from(events)),
@@ -18025,6 +17969,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
       ),
     );
+    yield* settleCommittedRemoteWorkspaceStop({
+      commandId: command.commandId,
+      commandType: command.type,
+      threadId: dispatchThreadId,
+      explicitTargetRunId: explicitCommandTargetRunId(command),
+    });
     if (command.type === "queue.resume" || command.type === "queued-run.start") {
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, {
@@ -18210,16 +18160,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         const rawTarget = parseOrchestratorPendingRemoteStopTarget(existingReceipt.value.error);
         const reservedRunId = rawTarget !== null ? RunId.make(rawTarget) : null;
-        const commandExplicitTargetRunId =
-          command.type === "run.interrupt"
-            ? command.runId
-            : command.type === "queued-message.promote-to-steer"
-              ? command.targetRunId
-              : command.type === "message.dispatch" &&
-                  (command.dispatchMode?.type === "steer_active" ||
-                    command.dispatchMode?.type === "restart_active")
-                ? command.dispatchMode.targetRunId
-                : undefined;
+        const commandExplicitTargetRunId = explicitCommandTargetRunId(command);
         if (
           existingReceipt.value.commandType !== command.type ||
           (commandExplicitTargetRunId !== undefined &&
@@ -18343,7 +18284,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
-            isPreReservationWriteError(cause) ||
             (cause._tag === "OrchestratorDispatchError" &&
               cause.cause === BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE)
           ) {
@@ -18559,6 +18499,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         receiptThreadId: committed.receipt.threadId,
         commandThreadId: commandThreadId(command),
+      });
+    }
+    if (!committed.committed && committed.receipt.commandType !== command.type) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Conflicting command receipt already exists.",
+      });
+    }
+    if (
+      plan.effects.some((effect) => effect.request.type === "remote-workspace.stop") ||
+      !committed.committed
+    ) {
+      yield* settleCommittedRemoteWorkspaceStop({
+        commandId: command.commandId,
+        commandType: command.type,
+        threadId: commandThreadId(command),
+        explicitTargetRunId: explicitCommandTargetRunId(command),
       });
     }
     if (
@@ -19524,6 +19482,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }),
+    settleCommittedRemoteWorkspaceStop,
     dispatch: Effect.fn("OrchestratorV2.admitDispatch")((command) =>
       withUpdateAdmission(dispatchWithReceipt(command)),
     ),

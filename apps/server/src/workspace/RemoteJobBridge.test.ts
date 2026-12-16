@@ -5688,7 +5688,149 @@ effectIt.effect(
         pFsA.close();
       }).pipe(Effect.provide(sharedIdleLayer));
 
-      // 2. Real Orchestrator + SqlitePersistence.layerMemory: pre-admission reservation & project collision on thread.stop.
+      // 1d. Same-instance interruptThread replay preserves targetRunId and historical explicit target run.
+      stoppedJobs.length = 0;
+      const tHist = ThreadId.make("thread-idle-hist");
+      const runHistA = RunId.make("run-hist-a");
+      const runHistB = RunId.make("run-hist-b");
+      let histRuns: Array<{
+        id: RunId;
+        ordinal: number;
+        status: "completed" | "running" | "cancelled";
+        startedAt?: string | null;
+      }> = [
+        { id: runHistA, ordinal: 1, status: "completed", startedAt: "2026-12-16T00:00:00Z" },
+        { id: runHistB, ordinal: 2, status: "completed", startedAt: "2026-12-16T00:01:00Z" },
+      ];
+      const histRoutes = new RemoteRoutes();
+      const pHistB = yield* makeJobProxy("wc_job_hist_B", "s-hist-b");
+      const relHistB = histRoutes.bind(tHist, binding, pHistB, runHistB);
+      yield* Effect.promise(() =>
+        pHistB.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: "wc_job_hist_B" } },
+        }),
+      );
+      relHistB();
+
+      const histDbLayer = Layer.fresh(SqlitePersistence.layerMemory);
+      const histReceiptsLayer = CommandReceiptStore.layer.pipe(Layer.provide(histDbLayer));
+      const histLayer = Layer.fresh(
+        ThreadManagementService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest(),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                remoteRoutes: histRoutes,
+                get: () => Effect.succeedNone,
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: {
+                      id: tHist,
+                      projectId,
+                      deletedAt: null,
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                    },
+                    runs: histRuns,
+                    providerThreads: [],
+                    providerTurns: [],
+                  } as unknown as OrchestrationV2ThreadProjection),
+                dispatch: () =>
+                  Effect.succeed({ sequence: NonNegativeInt.make(1), storedEvents: [] }),
+              }),
+            ),
+          ),
+          Layer.provideMerge(histReceiptsLayer),
+          Layer.provideMerge(histDbLayer),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const tm = yield* ThreadManagementService.ThreadManagementService;
+        const cmdHistA = CommandId.make("cmd:idle-hist-a");
+        const firstHistA = yield* tm.interruptThread({
+          projectId,
+          commandId: cmdHistA,
+          threadId: tHist,
+          runId: runHistA,
+        });
+        expect(firstHistA.type).toBe("already_terminal");
+        expect(stoppedJobs).toEqual([]);
+
+        const replayHistA = yield* tm.interruptThread({
+          projectId,
+          commandId: cmdHistA,
+          threadId: tHist,
+          runId: runHistA,
+        });
+        expect(replayHistA.type).toBe("already_terminal");
+        if (replayHistA.type === "already_terminal") {
+          expect(replayHistA.run.id).toBe(runHistA);
+        }
+
+        const conflictHistB = yield* Effect.flip(
+          tm.interruptThread({
+            projectId,
+            commandId: cmdHistA,
+            threadId: tHist,
+            runId: runHistB,
+          }),
+        );
+        expect(conflictHistB._tag).toBe("OrchestratorDispatchError");
+
+        const cmdHistB = CommandId.make("cmd:idle-hist-b");
+        const firstHistB = yield* tm.interruptThread({
+          projectId,
+          commandId: cmdHistB,
+          threadId: tHist,
+          runId: runHistB,
+        });
+        expect(firstHistB.type).toBe("already_terminal");
+        expect(stoppedJobs).toEqual(["wc_job_hist_B"]);
+
+        const wrongBeforeReplayA = yield* Effect.flip(
+          tm.interruptThread({
+            projectId,
+            commandId: cmdHistB,
+            threadId: tHist,
+            runId: runHistA,
+          }),
+        );
+        expect(wrongBeforeReplayA._tag).toBe("OrchestratorDispatchError");
+
+        const replayHistB = yield* tm.interruptThread({
+          projectId,
+          commandId: cmdHistB,
+          threadId: tHist,
+          runId: runHistB,
+        });
+        expect(replayHistB.type).toBe("already_terminal");
+
+        const wrongAfterReplayA = yield* Effect.flip(
+          tm.interruptThread({
+            projectId,
+            commandId: cmdHistB,
+            threadId: tHist,
+            runId: runHistA,
+          }),
+        );
+        expect(wrongAfterReplayA._tag).toBe("OrchestratorDispatchError");
+
+        const dispWrongAfterReplayA = yield* Effect.flip(
+          tm.dispatch({
+            type: "run.interrupt",
+            commandId: cmdHistB,
+            threadId: tHist,
+            runId: runHistA,
+          }),
+        );
+        expect(dispWrongAfterReplayA._tag).toBe("OrchestratorDispatchError");
+      }).pipe(Effect.provide(histLayer));
+      pHistB.close();
+
+      // 2. Real Orchestrator + SqlitePersistence.layerMemory: post-commit outbox & zero pre-commit I/O.
       stoppedJobs.length = 0;
       const instanceId = ProviderInstanceId.make("codex");
       const modelSelection = { instanceId, model: "gpt-5.1-codex" };
@@ -5767,12 +5909,13 @@ effectIt.effect(
         ),
       );
       const orchTestLayer = Layer.fresh(
-        Layer.mergeAll(orchDbLayer, orchStoresLayer, orchLayer, orchTmLayer),
+        Layer.mergeAll(orchDbLayer, orchStoresLayer, orchEventSinkLayer, orchLayer, orchTmLayer),
       );
 
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const tm = yield* ThreadManagementService.ThreadManagementService;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
         const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
         const sql = yield* SqlClient.SqlClient;
         const tOrch = ThreadId.make("thread-orch-stop-reserve");
@@ -5814,7 +5957,7 @@ effectIt.effect(
         );
         relOrchA();
 
-        // 2a. Receipt INSERT failure rejects BEFORE issuing stop_job on wc_job_orch_A.
+        // 2a. Receipt INSERT or outbox INSERT failure rejects in commitCommand BEFORE issuing stop_job.
         yield* sql`
           CREATE TEMP TRIGGER reject_orch_receipt_insert
           BEFORE INSERT ON orchestration_command_receipts
@@ -5834,13 +5977,33 @@ effectIt.effect(
         expect(stoppedJobs).toEqual([]);
         yield* sql`DROP TRIGGER reject_orch_receipt_insert;`;
 
-        // 2b. Receipt final UPDATE failure preserves pending reservation for runOrchA;
-        //     after Run B starts, retrying the same thread.stop rejects without stopping wc_job_orch_B.
         yield* sql`
-          CREATE TEMP TRIGGER reject_orch_receipt_update
-          BEFORE UPDATE ON orchestration_command_receipts
+          CREATE TEMP TRIGGER reject_orch_outbox_insert
+          BEFORE INSERT ON orchestration_v2_effect_outbox
           BEGIN
-            SELECT RAISE(ABORT, 'update blocked');
+            SELECT RAISE(ABORT, 'outbox insert blocked');
+          END;
+        `;
+        const cmdStopOutboxInsertFail = CommandId.make("cmd:orch-stop-outbox-insert-fail");
+        const outboxInsertErr = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: cmdStopOutboxInsertFail,
+            threadId: tOrch,
+          }),
+        );
+        expect(outboxInsertErr._tag).toBe("OrchestratorDispatchError");
+        expect(stoppedJobs).toEqual([]);
+        yield* sql`DROP TRIGGER reject_orch_outbox_insert;`;
+
+        // 2b. Post-commit outbox succeed failure preserves pending remote-workspace.stop for runOrchA;
+        //     after Run B starts, retrying the same thread.stop settles cleanly without stopping wc_job_orch_B.
+        yield* sql`
+          CREATE TEMP TRIGGER reject_orch_outbox_succeed
+          BEFORE UPDATE ON orchestration_v2_effect_outbox
+          WHEN NEW.status = 'succeeded'
+          BEGIN
+            SELECT RAISE(ABORT, 'outbox succeed blocked');
           END;
         `;
         const cmdStopFailUpdate = CommandId.make("cmd:orch-stop-update-fail");
@@ -5853,12 +6016,14 @@ effectIt.effect(
         );
         expect(updateErr._tag).toBe("OrchestratorDispatchError");
         expect(stoppedJobs).toEqual(["wc_job_orch_A"]);
-        yield* sql`DROP TRIGGER reject_orch_receipt_update;`;
-        yield* orchestrator.dispatch({
-          type: "thread.stop",
-          commandId: CommandId.make("cmd:orch-settle-a"),
-          threadId: tOrch,
-        });
+        yield* sql`DROP TRIGGER reject_orch_outbox_succeed;`;
+        const pendingOrchEffect = yield* outbox.get(
+          `effect:${cmdStopFailUpdate}:remote-workspace.stop`,
+        );
+        expect(Option.isSome(pendingOrchEffect)).toBe(true);
+        if (Option.isSome(pendingOrchEffect)) {
+          expect(pendingOrchEffect.value.status).toBe("pending");
+        }
 
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -5882,15 +6047,20 @@ effectIt.effect(
         );
         relOrchB();
 
-        const replayUpdateErr = yield* Effect.flip(
-          orchestrator.dispatch({
-            type: "thread.stop",
-            commandId: cmdStopFailUpdate,
-            threadId: tOrch,
-          }),
-        );
-        expect(replayUpdateErr._tag).toBe("OrchestratorCommandPreviouslyRejectedError");
+        const replaySupersededStop = yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: cmdStopFailUpdate,
+          threadId: tOrch,
+        });
+        expect(replaySupersededStop.replayed).toBe(true);
         expect(stoppedJobs).toEqual(["wc_job_orch_A"]);
+        const settledOrchEffect = yield* outbox.get(
+          `effect:${cmdStopFailUpdate}:remote-workspace.stop`,
+        );
+        expect(Option.isSome(settledOrchEffect)).toBe(true);
+        if (Option.isSome(settledOrchEffect)) {
+          expect(settledOrchEffect.value.status).toBe("succeeded");
+        }
 
         // 2c. Project receipt collision on thread.stop fails BEFORE stopping remote jobs.
         yield* orchestrator.dispatch({
@@ -6073,10 +6243,11 @@ effectIt.effect(
         );
 
         yield* sql`
-          CREATE TEMP TRIGGER reject_pub_receipt_update
-          BEFORE UPDATE ON orchestration_command_receipts
+          CREATE TEMP TRIGGER reject_pub_outbox_succeed
+          BEFORE UPDATE ON orchestration_v2_effect_outbox
+          WHEN NEW.status = 'succeeded'
           BEGIN
-            SELECT RAISE(ABORT, 'pub update blocked');
+            SELECT RAISE(ABORT, 'pub outbox succeed blocked');
           END;
         `;
         const cmdPubDisp = CommandId.make("cmd:pub-disp-recover");
@@ -6112,9 +6283,9 @@ effectIt.effect(
         );
         expect(supFail._tag).toBe("OrchestratorDispatchError");
         expect(stoppedJobs).toEqual(["wc_job_pub_disp", "wc_job_pub_int", "wc_job_pub_sup_a"]);
-        yield* sql`DROP TRIGGER reject_pub_receipt_update;`;
+        yield* sql`DROP TRIGGER reject_pub_outbox_succeed;`;
 
-        // Retry through ThreadManagementService.dispatch recovers Run A.
+        // Retry through ThreadManagementService.dispatch recovers and settles outbox row.
         yield* tm.dispatch({
           type: "run.interrupt",
           commandId: cmdPubDisp,
@@ -6124,24 +6295,27 @@ effectIt.effect(
         expect((yield* orchestrator.getThreadProjection(tPubDisp)).runs.at(-1)?.status).toBe(
           "interrupted",
         );
+        expect(
+          Option.getOrUndefined(yield* outbox.get(`effect:${cmdPubDisp}:remote-workspace.stop`))
+            ?.status,
+        ).toBe("succeeded");
 
-        // Retry through ThreadManagementService.interruptThread (with runId omitted) recovers Run A.
+        // Retry through ThreadManagementService.interruptThread (with runId omitted) settles outbox row.
         const intRecovered = yield* tm.interruptThread({
           projectId,
           commandId: cmdPubInt,
           threadId: tPubInt,
         });
-        expect(intRecovered.type).toBe("interrupt_requested");
+        expect(["already_terminal", "no_active_run"]).toContain(intRecovered.type);
         expect((yield* orchestrator.getThreadProjection(tPubInt)).runs.at(-1)?.status).toBe(
           "interrupted",
         );
+        expect(
+          Option.getOrUndefined(yield* outbox.get(`effect:${cmdPubInt}:remote-workspace.stop`))
+            ?.status,
+        ).toBe("succeeded");
 
-        // Settle superseded thread, start Run B with wc_job_pub_sup_b, then retry cmdPubSup via interruptThread.
-        yield* orchestrator.dispatch({
-          type: "thread.stop",
-          commandId: CommandId.make("cmd:pub-sup-settle-a"),
-          threadId: tPubSup,
-        });
+        // Start Run B with wc_job_pub_sup_b, then retry cmdPubSup via interruptThread (explicit wrong & omitted runId).
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make("send:pub:sup:b"),
@@ -6170,17 +6344,16 @@ effectIt.effect(
         );
         expect(supRetryErr._tag).toBe("OrchestratorDispatchError");
         expect(stoppedJobs).toEqual(["wc_job_pub_disp", "wc_job_pub_int", "wc_job_pub_sup_a"]);
-        const supReceipt = yield* receipts.getByCommandId(cmdPubSup);
-        expect(Option.isSome(supReceipt)).toBe(true);
-        if (Option.isSome(supReceipt)) {
-          expect(supReceipt.value.status).toBe("rejected");
-          expect(supReceipt.value.error).toBe(
-            "Remote runner did not confirm that running jobs stopped.",
-          );
-        }
+        expect(
+          Option.getOrUndefined(yield* outbox.get(`effect:${cmdPubSup}:remote-workspace.stop`))
+            ?.status,
+        ).toBe("succeeded");
+        expect((yield* orchestrator.getThreadProjection(tPubSup)).runs.at(-1)?.status).toBe(
+          "starting",
+        );
 
-        // 2f. Cancelling a queued follow-up run does not break pending run.interrupt recovery across any retry path,
-        //     and a colliding thread.stop does not overwrite the pending run.interrupt reservation.
+        // 2f. Cancelling a queued follow-up run does not break pending remote-workspace.stop recovery,
+        //     and a colliding thread.stop does not overwrite or settle the run.interrupt outbox row.
         for (const [tag, withRunId] of [
           ["disp", true],
           ["int-with-id", true],
@@ -6213,33 +6386,6 @@ effectIt.effect(
             creationSource: "web",
           });
           const runCfA = (yield* orchestrator.getThreadProjection(tCancelFollow)).runs.at(-1)!;
-          const pxCfA = yield* bindAndRun(
-            tCancelFollow,
-            runCfA.id,
-            `wc_job_cf_${tag}`,
-            `s-cf-${tag}`,
-            `agent:seattle:cf-${tag}`,
-          );
-          yield* sql`
-            CREATE TEMP TRIGGER reject_cf_receipt_update
-            BEFORE UPDATE ON orchestration_command_receipts
-            BEGIN
-              SELECT RAISE(ABORT, 'cf update blocked');
-            END;
-          `;
-          const cmdCfInt = CommandId.make(`cmd:cf-int:${tag}`);
-          const cfFirstErr = yield* Effect.flip(
-            tm.interruptThread({
-              projectId,
-              commandId: cmdCfInt,
-              threadId: tCancelFollow,
-              runId: runCfA.id,
-            }),
-          );
-          expect(cfFirstErr._tag).toBe("OrchestratorDispatchError");
-          yield* sql`DROP TRIGGER reject_cf_receipt_update;`;
-
-          // Queue follow-up Run B, then cancel it before it ever starts.
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make(`send:cf:${tag}:b`),
@@ -6254,6 +6400,34 @@ effectIt.effect(
           const runCfB = (yield* orchestrator.getThreadProjection(tCancelFollow)).runs.find(
             (r) => r.status === "queued",
           )!;
+          const pxCfA = yield* bindAndRun(
+            tCancelFollow,
+            runCfA.id,
+            `wc_job_cf_${tag}`,
+            `s-cf-${tag}`,
+            `agent:seattle:cf-${tag}`,
+          );
+          yield* sql`
+            CREATE TEMP TRIGGER reject_cf_outbox_succeed
+            BEFORE UPDATE ON orchestration_v2_effect_outbox
+            WHEN NEW.status = 'succeeded'
+            BEGIN
+              SELECT RAISE(ABORT, 'cf outbox succeed blocked');
+            END;
+          `;
+          const cmdCfInt = CommandId.make(`cmd:cf-int:${tag}`);
+          const cfFirstErr = yield* Effect.flip(
+            tm.interruptThread({
+              projectId,
+              commandId: cmdCfInt,
+              threadId: tCancelFollow,
+              runId: runCfA.id,
+            }),
+          );
+          expect(cfFirstErr._tag).toBe("OrchestratorDispatchError");
+          yield* sql`DROP TRIGGER reject_cf_outbox_succeed;`;
+
+          // Cancel queued follow-up Run B before it ever starts.
           yield* orchestrator.dispatch({
             type: "queued-run.cancel",
             commandId: CommandId.make(`cancel:cf:${tag}:b`),
@@ -6261,7 +6435,7 @@ effectIt.effect(
             runId: runCfB.id,
           });
 
-          // Colliding thread.stop with cmdCfInt fails without destroying Run A's reservation.
+          // Colliding thread.stop with cmdCfInt fails without settling Run A's outbox row.
           const collideStopErr = yield* Effect.flip(
             orchestrator.dispatch({
               type: "thread.stop",
@@ -6270,14 +6444,10 @@ effectIt.effect(
             }),
           );
           expect(collideStopErr._tag).toBe("OrchestratorDispatchError");
-          const receiptBeforeRetry = yield* receipts.getByCommandId(cmdCfInt);
-          expect(Option.isSome(receiptBeforeRetry)).toBe(true);
-          if (Option.isSome(receiptBeforeRetry)) {
-            expect(
-              CommandReceiptStore.isOrchestratorPendingRemoteStopError(
-                receiptBeforeRetry.value.error,
-              ),
-            ).toBe(true);
+          const outboxBeforeRetry = yield* outbox.get(`effect:${cmdCfInt}:remote-workspace.stop`);
+          expect(Option.isSome(outboxBeforeRetry)).toBe(true);
+          if (Option.isSome(outboxBeforeRetry)) {
+            expect(outboxBeforeRetry.value.status).toBe("pending");
           }
 
           if (tag === "disp") {
@@ -6294,8 +6464,12 @@ effectIt.effect(
               threadId: tCancelFollow,
               ...(withRunId ? { runId: runCfA.id } : {}),
             });
-            expect(recovered.type).toBe("interrupt_requested");
+            expect(["already_terminal", "no_active_run"]).toContain(recovered.type);
           }
+          expect(
+            Option.getOrUndefined(yield* outbox.get(`effect:${cmdCfInt}:remote-workspace.stop`))
+              ?.status,
+          ).toBe("succeeded");
           expect(
             (yield* orchestrator.getThreadProjection(tCancelFollow)).runs.find(
               (r) => r.id === runCfA.id,
@@ -6304,7 +6478,7 @@ effectIt.effect(
           pxCfA.close();
         }
 
-        // 2g. queued-message.promote-to-steer pending stop receipt recovers on retry.
+        // 2g. queued-message.promote-to-steer pending remote-workspace.stop outbox recovers cleanly on retry.
         const tMsgRecover = ThreadId.make("thread-msg-dispatch-recover");
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -6354,10 +6528,11 @@ effectIt.effect(
           "agent:seattle:msg-rec",
         );
         yield* sql`
-          CREATE TEMP TRIGGER reject_msg_rec_update
-          BEFORE UPDATE ON orchestration_command_receipts
+          CREATE TEMP TRIGGER reject_msg_outbox_succeed
+          BEFORE UPDATE ON orchestration_v2_effect_outbox
+          WHEN NEW.status = 'succeeded'
           BEGIN
-            SELECT RAISE(ABORT, 'msg rec update blocked');
+            SELECT RAISE(ABORT, 'msg outbox succeed blocked');
           END;
         `;
         const cmdMsgRec = CommandId.make("cmd:msg-rec-steer");
@@ -6371,14 +6546,12 @@ effectIt.effect(
           }),
         );
         expect(msgFailErr._tag).toBe("OrchestratorDispatchError");
-        yield* sql`DROP TRIGGER reject_msg_rec_update;`;
+        yield* sql`DROP TRIGGER reject_msg_outbox_succeed;`;
 
-        const msgRecPending = yield* receipts.getByCommandId(cmdMsgRec);
-        expect(Option.isSome(msgRecPending)).toBe(true);
-        if (Option.isSome(msgRecPending)) {
-          expect(
-            CommandReceiptStore.isOrchestratorPendingRemoteStopError(msgRecPending.value.error),
-          ).toBe(true);
+        const msgRecOutboxPending = yield* outbox.get(`effect:${cmdMsgRec}:remote-workspace.stop`);
+        expect(Option.isSome(msgRecOutboxPending)).toBe(true);
+        if (Option.isSome(msgRecOutboxPending)) {
+          expect(msgRecOutboxPending.value.status).toBe("pending");
         }
 
         const wrongTargetErr = yield* Effect.flip(
@@ -6391,15 +6564,10 @@ effectIt.effect(
           }),
         );
         expect(wrongTargetErr._tag).toBe("OrchestratorDispatchError");
-        const msgRecStillPending = yield* receipts.getByCommandId(cmdMsgRec);
-        expect(Option.isSome(msgRecStillPending)).toBe(true);
-        if (Option.isSome(msgRecStillPending)) {
-          expect(
-            CommandReceiptStore.isOrchestratorPendingRemoteStopError(
-              msgRecStillPending.value.error,
-            ),
-          ).toBe(true);
-        }
+        expect(
+          Option.getOrUndefined(yield* outbox.get(`effect:${cmdMsgRec}:remote-workspace.stop`))
+            ?.status,
+        ).toBe("pending");
 
         yield* tm.dispatch({
           type: "queued-message.promote-to-steer",
@@ -6409,11 +6577,87 @@ effectIt.effect(
           targetRunId: runMsgA.id,
         });
         expect(
+          Option.getOrUndefined(yield* outbox.get(`effect:${cmdMsgRec}:remote-workspace.stop`))
+            ?.status,
+        ).toBe("succeeded");
+        expect(
           (yield* orchestrator.getThreadProjection(tMsgRecover)).runs.find(
             (r) => r.id === runMsgA.id,
           )?.status,
         ).toBe("interrupted");
         pxMsgA.close();
+
+        // 2h. Direct post-commit remote-workspace.stop worker execution stops owned runs and skips superseded runs.
+        const tWorker = ThreadId.make("thread-worker-stop");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:worker"),
+          threadId: tWorker,
+          projectId,
+          title: "Worker stop",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:worker:a"),
+          threadId: tWorker,
+          messageId: MessageId.make("msg:worker:a"),
+          text: "run A",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runWorkerA = (yield* orchestrator.getThreadProjection(tWorker)).runs.at(-1)!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:worker:b"),
+          threadId: tWorker,
+          messageId: MessageId.make("msg:worker:b"),
+          text: "run B",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runWorkerB = (yield* orchestrator.getThreadProjection(tWorker)).runs.at(-1)!;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        // Superseded targetRunId does not touch runWorkerB's job after binding runWorkerB.
+        const pxWorkerB = yield* bindAndRun(
+          tWorker,
+          runWorkerB.id,
+          "wc_job_worker_b",
+          "s-worker-b",
+          "agent:seattle:worker-b",
+        );
+        stoppedJobs.length = 0;
+        yield* ProviderTurnControlService.executeCommittedRemoteWorkspaceStop({
+          remoteRoutes: orchRoutes,
+          projections,
+          eventSink,
+          threadId: tWorker,
+          targetRunId: runWorkerA.id,
+          warnRunId: runWorkerA.id,
+        });
+        expect(stoppedJobs).toEqual([]);
+        // Matching targetRunId stops wc_job_worker_b cleanly.
+        yield* ProviderTurnControlService.executeCommittedRemoteWorkspaceStop({
+          remoteRoutes: orchRoutes,
+          projections,
+          eventSink,
+          threadId: tWorker,
+          targetRunId: runWorkerB.id,
+          warnRunId: runWorkerB.id,
+        });
+        expect(stoppedJobs).toEqual(["wc_job_worker_b"]);
+        pxWorkerB.close();
 
         pxDisp.close();
         pxInt.close();
@@ -7042,4 +7286,232 @@ it("keeps writer exclusion on trailing exit_code header junk, contradictory list
     rel();
     px.close();
   }
+});
+
+it("blocks JSON execute hint ownership hijacking, hint-only active downgrade, contradictory job/jobs[] and header errors, and dual list_jobs contradictions", async () => {
+  const makeMockProxy = (
+    handler: (
+      method: string,
+      params: Record<string, unknown>,
+      id: unknown,
+    ) => Response | Promise<Response>,
+  ) =>
+    connectWorkspace(
+      binding,
+      "test-token",
+      async (_input, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}"));
+        if (req.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: req.id, result: { capabilities: {} } });
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { tools: ALL_TOOLS },
+          });
+        }
+        return handler(String(req.method), req.params ?? {}, req.id);
+      },
+      { stopTimeoutMs: 1_000 },
+    );
+
+  // 1. JSON execute with explicit `wc_job_A` + hint referencing `wc_job_B` does not grant ownership of `wc_job_B`.
+  const stopCalls: string[] = [];
+  const pxHintHijack = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                job_id: "wc_job_A",
+                status: "running",
+                output: 'next: observe_jobs items=[{"job_id":"wc_job_B"}]',
+              }),
+            },
+          ],
+        },
+      });
+    }
+    if (params.name === "stop_job") {
+      stopCalls.push(String((params.arguments as { job_id?: string })?.job_id ?? ""));
+    }
+    return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+  });
+  await pxHintHijack.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 5" } },
+  });
+  await expect(
+    pxHintHijack.handle({
+      method: "tools/call",
+      params: { name: "stop_job", arguments: { job_id: "wc_job_B" } },
+    }),
+  ).rejects.toThrow();
+  expect(stopCalls).toEqual([]);
+  pxHintHijack.close();
+
+  // 2. Hint-only `completed; exit_code: 0` cannot downgrade an already tracked active job.
+  const routesHintDowngrade = new RemoteRoutes();
+  let hintPhase = 0;
+  const pxHintDowngrade = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      hintPhase += 1;
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text:
+                hintPhase === 1
+                  ? "running\njob_id: wc_job_A\ncommand_execution_state: running"
+                  : 'completed; exit_code: 0\nnext: observe_jobs items=[{"job_id":"wc_job_A"}]',
+            },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: "running\njob_id: wc_job_A" }],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const tHintDowngrade = ThreadId.make("thread-hint-downgrade");
+  const relHintDowngrade = routesHintDowngrade.bind(tHintDowngrade, binding, pxHintDowngrade);
+  await pxHintDowngrade.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "one" } },
+  });
+  await pxHintDowngrade.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "two" } },
+  });
+  expect(pxHintDowngrade.hasPendingStopWork()).toBe(true);
+  expect((await routesHintDowngrade.prepareStop(tHintDowngrade)!).confirmed).toBe(false);
+  relHintDowngrade();
+  pxHintDowngrade.close();
+
+  // 3. Contradictory `observe_jobs` (`job` running + `jobs[]` completed), plain-text `status: failed` + `error:`
+  //    without `exit_code`, consecutive `job_id:` bleed, and duplicate plain-text invalid block all hold exclusion.
+  for (const [label, obsText] of [
+    [
+      "job-vs-jobs",
+      JSON.stringify({
+        job: { job_id: "wc_job_A", status: "running" },
+        jobs: [{ job_id: "wc_job_A", status: "completed" }],
+      }),
+    ],
+    ["plain-failed-no-exit", "status: failed\njob_id: wc_job_A\nerror: cannot fetch status"],
+    [
+      "consecutive-jobid-bleed",
+      "job_id: wc_job_other\nstatus: completed\njob_id: wc_job_A\nelapsed_secs: 5",
+    ],
+    ["dup-plain-invalid", "job_id: wc_job_A\nstatus: completed\njob_id: wc_job_A\nstatus: bogus"],
+  ] as const) {
+    const tid = ThreadId.make(`thread-r15-obs-${label}`);
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              { type: "text", text: "pending\njob_id: wc_job_A\ncommand_execution_state: running" },
+            ],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: obsText }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 5" } },
+    });
+    await px.handle({
+      method: "tools/call",
+      params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_A" }] } },
+    });
+    expect(px.hasPendingStopWork()).toBe(true);
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    expect(() => routes.bind(ThreadId.make(`other-${label}`), binding, px)).toThrow(
+      "Remote workspace busy",
+    );
+    rel();
+    px.close();
+  }
+
+  // 4. Dual-field list_jobs containing running `jobs[]` alongside `output: "no jobs"` stays uncertain.
+  const tDualList = ThreadId.make("thread-dual-list");
+  const rDualList = new RemoteRoutes();
+  const pxDualList = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      return new Response(null, { status: 502 });
+    }
+    if (
+      params.name === "call_runtime_tool" &&
+      (params.arguments as { tool?: string })?.tool === "list_jobs"
+    ) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                jobs: [{ job_id: "wc_job_dual", status: "running" }],
+                output: "no jobs",
+              }),
+            },
+          ],
+        },
+      });
+    }
+    return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+  });
+  const relDualList = rDualList.bind(tDualList, binding, pxDualList);
+  await expect(
+    pxDualList.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "x" } },
+    }),
+  ).rejects.toThrow();
+  expect((await rDualList.prepareStop(tDualList)!).confirmed).toBe(false);
+  expect(() => rDualList.bind(ThreadId.make("other-dual-list"), binding, pxDualList)).toThrow(
+    "Remote workspace busy",
+  );
+  relDualList();
+  pxDualList.close();
 });
