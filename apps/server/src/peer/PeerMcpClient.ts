@@ -93,6 +93,12 @@ const linkedEnvironmentsOffThere = new OrchestratorMcpFailure({
     "The linked environment has Linked environments turned off. Turn it on in its Settings → Labs.",
 });
 
+const peerLinkRevoked = new OrchestratorMcpFailure({
+  code: "capability_denied",
+  message:
+    "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+});
+
 const stoppedAnswering = new OrchestratorMcpFailure({
   code: "orchestration_error",
   message: "The linked environment stopped answering.",
@@ -174,23 +180,29 @@ const make = Effect.gen(function* () {
         limitHeader,
       );
       const sessionId = initialized.headers["mcp-session-id"];
+      if (initialized.status === 401) return yield* peerLinkRevoked;
       if (initialized.status === 403) return yield* linkedEnvironmentsOffThere;
       if (initialized.status !== 200 || sessionId === undefined) {
         return yield* new OrchestratorMcpFailure({
-          code: initialized.status === 401 ? "capability_denied" : "orchestration_error",
-          message:
-            initialized.status === 401
-              ? "The linked environment no longer accepts this link. It may have been revoked there; link it again."
-              : `The linked environment refused to start an MCP session (HTTP ${initialized.status}).`,
+          code: "orchestration_error",
+          message: `The linked environment refused to start an MCP session (HTTP ${initialized.status}).`,
         });
       }
       yield* recordLinkExpiry(link, initialized.headers);
-      yield* post(
+      const acknowledged = yield* post(
         url,
         token,
         { jsonrpc: "2.0", method: "notifications/initialized" },
         { ...limitHeader, "mcp-session-id": sessionId, "mcp-protocol-version": PROTOCOL_VERSION },
       );
+      if (acknowledged.status === 401) return yield* peerLinkRevoked;
+      if (acknowledged.status === 403) return yield* linkedEnvironmentsOffThere;
+      if (acknowledged.status < 200 || acknowledged.status >= 300) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: `The linked environment did not acknowledge the MCP session (HTTP ${acknowledged.status}).`,
+        });
+      }
       return sessionId;
     },
     // Only the handshake is bounded: a forwarded tool call may wait for minutes.
@@ -256,13 +268,7 @@ const make = Effect.gen(function* () {
           });
           response = yield* callOnce(renewed, toolName);
         }
-        if (response.status === 401) {
-          return yield* new OrchestratorMcpFailure({
-            code: "capability_denied",
-            message:
-              "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
-          });
-        }
+        if (response.status === 401) return yield* peerLinkRevoked;
         if (response.status === 403) return yield* linkedEnvironmentsOffThere;
         if (response.status !== 200) {
           return yield* new OrchestratorMcpFailure({

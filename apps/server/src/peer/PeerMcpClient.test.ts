@@ -48,8 +48,8 @@ const toolkit = Toolkit.make(
   }),
 );
 
-/** One `probe` call to a linked peer at a remote address, answered by `http`. */
-const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
+/** A reusable `probe` call to a linked peer, answered by the synthetic HTTP client. */
+const makeProbeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
   const box = descriptorOf("environment-box", "Box");
   const context = yield* Layer.build(
     PeerMcpClient.layer.pipe(
@@ -79,18 +79,72 @@ const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
       ),
     ),
   );
-  return Context.get(context, PeerMcpClient.PeerMcpClient).call({
-    environmentId: box.environmentId,
-    tool: "probe",
-    arguments: {},
-    limits: { runtimeMode: "approval-required", interactionMode: "plan" },
-    success: Result,
-  });
+  return () =>
+    Context.get(context, PeerMcpClient.PeerMcpClient).call({
+      environmentId: box.environmentId,
+      tool: "probe",
+      arguments: {},
+      limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+      success: Result,
+    });
 });
+
+const probeThrough = (http: HttpClient.HttpClient) =>
+  makeProbeThrough(http).pipe(Effect.map((probe) => probe()));
 
 const probeResult = JSON.stringify({
   result: { content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }] },
 });
+
+it.effect("does not use a peer session after its initialization acknowledgement fails", () =>
+  Effect.gen(function* () {
+    const requests: Array<readonly [string, string | undefined]> = [];
+    let initialized = 0;
+    const http = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const body =
+          request.body._tag === "Uint8Array"
+            ? (JSON.parse(new TextDecoder().decode(request.body.body)) as {
+                readonly method: string;
+              })
+            : { method: "" };
+        const session = request.headers["mcp-session-id"];
+        requests.push([body.method, session]);
+        if (body.method === "initialize") {
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response("", { headers: { "mcp-session-id": `peer-${++initialized}` } }),
+          );
+        }
+        if (body.method === "notifications/initialized") {
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response("", { status: session === "peer-1" ? 503 : 202 }),
+          );
+        }
+        return HttpClientResponse.fromWeb(request, new Response(probeResult));
+      }),
+    );
+    const probe = yield* makeProbeThrough(http);
+    expect(yield* probe().pipe(Effect.result)).toMatchObject({
+      _tag: "Failure",
+      failure: { code: "orchestration_error" },
+    });
+    expect(requests).toEqual([
+      ["initialize", undefined],
+      ["notifications/initialized", "peer-1"],
+    ]);
+
+    expect(yield* probe()).toEqual({ modes: "approval-required/plan" });
+    expect(yield* probe()).toEqual({ modes: "approval-required/plan" });
+    expect(requests.slice(2)).toEqual([
+      ["initialize", undefined],
+      ["notifications/initialized", "peer-2"],
+      ["tools/call", "peer-2"],
+      ["tools/call", "peer-2"],
+    ]);
+  }),
+);
 
 const refusal = new OrchestratorMcpFailure({
   code: "thread_not_found",
