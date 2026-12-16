@@ -1675,9 +1675,12 @@ describe("orchestration v2 provider switching", () => {
     "legacy",
     "raw-error",
     "other-error",
+    "rejected-audio",
+    "rejected-audio-scheduled",
+    "other-bad-request",
     "repaired-native",
     "background",
-  ] as const)("recovers invalid encrypted Codex history on the next prompt: %s", (scenario) =>
+  ] as const)("recovers rejected Codex history on the next prompt: %s", (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
         const cwd = yield* checkpointWorkspace("codex-rejected-history");
@@ -1687,11 +1690,15 @@ describe("orchestration v2 provider switching", () => {
         const rejectedNativeThreads = yield* Ref.make<ReadonlySet<string>>(new Set());
         const pendingBackgroundWork = yield* Ref.make(false);
         const code =
-          scenario === "raw-error"
-            ? "other"
-            : scenario === "other-error"
-              ? "serverOverloaded"
-              : "invalid_encrypted_content";
+          scenario === "rejected-audio" ||
+          scenario === "rejected-audio-scheduled" ||
+          scenario === "other-bad-request"
+            ? "badRequest"
+            : scenario === "raw-error"
+              ? "other"
+              : scenario === "other-error"
+                ? "serverOverloaded"
+                : "invalid_encrypted_content";
         const registry = ProviderAdapterRegistry.layerFromAdapters([
           makeTestAdapter({
             instanceId: CODEX_MODEL_SELECTION.instanceId,
@@ -1708,14 +1715,18 @@ describe("orchestration v2 provider switching", () => {
             failure: makeProviderFailure({
               code,
               message:
-                scenario === "raw-error"
-                  ? JSON.stringify({
-                      error: {
-                        code: "invalid_encrypted_content",
-                        message: "Encrypted content could not be verified",
-                      },
-                    })
-                  : "Encrypted content could not be verified",
+                scenario === "rejected-audio" || scenario === "rejected-audio-scheduled"
+                  ? "The audio input is too long. Please remove or replace the affected audio attachment and try again."
+                  : scenario === "other-bad-request"
+                    ? 'Another input was rejected: "The audio input is too long"'
+                    : scenario === "raw-error"
+                      ? JSON.stringify({
+                          error: {
+                            code: "invalid_encrypted_content",
+                            message: "Encrypted content could not be verified",
+                          },
+                        })
+                      : "Encrypted content could not be verified",
               class: "provider_error",
             }),
             responseByRunOrdinal: { 1: "BASELINE_OK", 3: "RECOVERY_OK", 4: "FOLLOWUP_OK" },
@@ -1737,6 +1748,9 @@ describe("orchestration v2 provider switching", () => {
               creationSource: "web",
               text,
               attachments: [],
+              ...(ordinal === 3 && scenario === "rejected-audio-scheduled"
+                ? { scheduledTaskId: ScheduledTaskId.make("scheduled-codex-audio-followup") }
+                : {}),
               modelSelection: CODEX_MODEL_SELECTION,
               dispatchMode: { type: "start_immediately" },
             });
@@ -1770,11 +1784,17 @@ describe("orchestration v2 provider switching", () => {
             (yield* dispatch(1, "Reply BASELINE_OK; remember the constraint")).runs.at(-1)?.status,
             "completed",
           );
-          const failed = yield* dispatch(2, "Continue using encrypted history");
+          const failed = yield* dispatch(
+            2,
+            code === "badRequest"
+              ? "Follow up on a synthetic request"
+              : "Continue using encrypted history",
+          );
           assert.equal(failed.runs.at(-1)?.status, "failed");
           assert.isTrue(
             failed.turnItems.some((item) => item.type === "error" && item.failure.code === code),
           );
+          if (code === "badRequest") assert.lengthOf(yield* Ref.get(capturedTurns), 2);
           if (scenario === "legacy") {
             yield* orchestrator.dispatch({
               type: "provider-session.detach",
@@ -1825,7 +1845,12 @@ describe("orchestration v2 provider switching", () => {
             assert.lengthOf(recovered.contextHandoffs, 0);
             return;
           }
-          if (scenario === "other-error" || scenario === "background") {
+          if (
+            scenario === "other-error" ||
+            scenario === "other-bad-request" ||
+            scenario === "rejected-audio-scheduled" ||
+            scenario === "background"
+          ) {
             assert.equal(recovered.runs.at(-1)?.status, "failed");
             assert.equal(yield* Ref.get(generation), 1);
             assert.lengthOf(yield* Ref.get(capturedTurns), scenario === "background" ? 2 : 3);
