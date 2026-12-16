@@ -133,7 +133,9 @@ effectIt.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-lease-lifecycle-" });
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "remote-lease-lifecycle-" }),
+      );
       const projectId = ProjectId.make("proj-remote");
       const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
       const threadId = ThreadId.make("thread-remote-lifecycle");
@@ -423,6 +425,7 @@ effectIt.effect(
                     }),
                   findThread: () => Effect.succeed(projection.thread),
                   getTurnItem: () => Effect.succeed(null),
+                  getTurnStartHistory: () => Effect.succeed([]),
                   getForkSourceRunIds: () => Effect.succeed([]),
                   hasUnpairedRunInterruptRequest: () => Effect.succeed(false),
                 }),
@@ -536,7 +539,9 @@ effectIt.effect("fails closed on CheckpointRollbackService for remote projects",
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-rollback-deny-" });
+    const baseDir = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "remote-rollback-deny-" }),
+    );
     const projectId = ProjectId.make("proj-remote-rb");
     const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
     const threadId = ThreadId.make("thread-rb");
@@ -638,7 +643,9 @@ effectIt.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-open-fail-closed-" });
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "remote-open-fail-closed-" }),
+      );
       const projectId = ProjectId.make("proj-remote-open");
       const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
       const threadId = ThreadId.make("thread-remote-open");
@@ -922,7 +929,9 @@ effectIt.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "remote-lease-fail-" });
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "remote-lease-fail-" }),
+      );
       const projectId = ProjectId.make("proj-remote-fail");
       const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
       const threadId = ThreadId.make("thread-remote-fail-start");
@@ -1242,6 +1251,7 @@ effectIt.effect(
                             .thread,
                     ),
                   getTurnItem: () => Effect.succeed(null),
+                  getTurnStartHistory: () => Effect.succeed([]),
                   getForkSourceRunIds: () => Effect.succeed([]),
                   hasUnpairedRunInterruptRequest: () => Effect.succeed(false),
                 }),
@@ -1318,6 +1328,470 @@ effectIt.effect(
             expect(startTurnSpy).toHaveBeenCalledTimes(1);
             expect(routes.get(threadId)).toBeNull();
             const rel = routes.bind(ThreadId.make("writer-after-fail"), REMOTE_BINDING, {
+              handle: async () => ({}),
+              close: () => {},
+            });
+            rel();
+          }).pipe(Effect.provide(startLayer));
+        }).pipe(
+          Effect.ensuring(fs.chmod(placeholder, 0o755).pipe(Effect.ignore)),
+          Effect.provide(configLayer),
+        );
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "preserves the active remote route across CUT_TURN_SETTLED retry without self-fencing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "remote-cut-reentry-" }),
+      );
+      const projectId = ProjectId.make("proj-remote-cut");
+      const placeholder = path.join(baseDir, ".zxcz-remote", projectId);
+      const threadId = ThreadId.make("thread-remote-cut");
+      const prevRunId = RunId.make("run-remote-cut-prev");
+      const prevAttemptId = RunAttemptId.make("attempt-remote-cut-prev");
+      const runId = RunId.make("run-remote-cut-next");
+      const attemptId = RunAttemptId.make("attempt-remote-cut-next");
+      const rootNodeId = NodeId.make("node-remote-cut-next");
+      const providerThreadId = ProviderThreadId.make("pt-remote-cut");
+      const providerSessionId = ProviderSessionId.make("ps-remote-cut");
+      const providerTurnId = ProviderTurnId.make("pturn-remote-cut");
+      const prevProviderTurnId = ProviderTurnId.make("pturn-remote-cut-prev");
+      const messageId = MessageId.make("msg-remote-cut");
+      const checkpointScopeId = CheckpointScopeId.make("scope-remote-cut");
+      const instanceId = ProviderInstanceId.make("codex");
+      const driver = ProviderDriverKind.make("codex");
+      const now = yield* DateTime.now;
+
+      const configLayer = ServerConfig.layerTest(baseDir, { prefix: "remote-cut-cfg-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      );
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(makeMockUpstreamFetch() as never);
+
+      try {
+        yield* Effect.gen(function* () {
+          const { stateDir, secretsDir } = yield* ServerConfig.ServerConfig;
+          yield* fs.makeDirectory(stateDir, { recursive: true });
+          yield* fs.makeDirectory(secretsDir, { recursive: true, mode: 0o700 });
+          yield* fs.makeDirectory(placeholder, { recursive: true });
+          yield* fs.chmod(placeholder, 0o555);
+          yield* fs.writeFileString(
+            path.join(stateDir, "remote-workspace.json"),
+            JSON.stringify({ projects: { [projectId]: REMOTE_BINDING } }),
+          );
+          const tokenFile = path.join(secretsDir, `workspace-${projectId}.token`);
+          yield* fs.writeFileString(tokenFile, "test-project-bearer-token");
+          yield* fs.chmod(tokenFile, 0o600);
+
+          const routes = new RemoteRoutes();
+          const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+          const subscriptionClosed = yield* Deferred.make<void>();
+          let runStatus: "starting" | "running" = "starting";
+          let prevPromptDropped = false;
+          let routeDuringStartTurn: ReturnType<RemoteRoutes["get"]> = null;
+          let listFilesSucceededDuringTurn = false;
+
+          const makeProjection = (): OrchestrationV2ThreadProjection =>
+            ({
+              schemaVersion: 1,
+              snapshotSequence: 1,
+              thread: {
+                id: threadId,
+                projectId,
+                title: "Remote cut reentry",
+                providerInstanceId: instanceId,
+                modelSelection: { instanceId, model: "gpt-6" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: providerThreadId,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdBy: "user",
+                creationSource: "user",
+                createdAt: now,
+                updatedAt: now,
+                archivedAt: null,
+                deletedAt: null,
+              },
+              runs: [
+                {
+                  id: prevRunId,
+                  threadId,
+                  ordinal: 1,
+                  status: "interrupted",
+                  rootNodeId: NodeId.make("node-remote-cut-prev"),
+                  activeAttemptId: prevAttemptId,
+                  providerThreadId,
+                  providerInstanceId: instanceId,
+                  modelSelection: { instanceId, model: "gpt-6" },
+                  userMessageId: MessageId.make("msg-remote-cut-prev"),
+                  checkpointId: null,
+                  createdAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                },
+                {
+                  id: runId,
+                  threadId,
+                  ordinal: 2,
+                  status: runStatus,
+                  rootNodeId,
+                  activeAttemptId: attemptId,
+                  providerThreadId,
+                  providerInstanceId: instanceId,
+                  modelSelection: { instanceId, model: "gpt-6" },
+                  userMessageId: messageId,
+                  checkpointId: null,
+                  createdAt: now,
+                  startedAt: null,
+                  completedAt: null,
+                },
+              ],
+              nodes: [
+                {
+                  id: rootNodeId,
+                  threadId,
+                  runId,
+                  parentNodeId: null,
+                  kind: "root",
+                  status: "starting",
+                  providerThreadId,
+                  providerTurnId: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId,
+                  createdAt: now,
+                  startedAt: null,
+                  completedAt: null,
+                },
+              ],
+              attempts: [
+                {
+                  id: prevAttemptId,
+                  threadId,
+                  runId: prevRunId,
+                  attemptOrdinal: 1,
+                  reason: "initial",
+                  status: "interrupted",
+                  providerThreadId,
+                  providerTurnId: prevProviderTurnId,
+                  createdAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                },
+                {
+                  id: attemptId,
+                  threadId,
+                  runId,
+                  attemptOrdinal: 1,
+                  reason: "initial",
+                  status: "starting",
+                  providerThreadId,
+                  providerTurnId: null,
+                  createdAt: now,
+                  startedAt: null,
+                  completedAt: null,
+                },
+              ],
+              providerThreads: [
+                {
+                  id: providerThreadId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerSessionId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  nativeThreadRef: { driver, nativeId: "native-cut-1", strength: "strong" },
+                  nativeConversationHeadRef: null,
+                  status: "idle",
+                  firstRunOrdinal: 1,
+                  lastRunOrdinal: 1,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  contextUsage: null,
+                  nativeMetadata: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              ],
+              providerSessions: [],
+              providerTurns: [
+                {
+                  id: prevProviderTurnId,
+                  providerThreadId,
+                  nodeId: NodeId.make("node-remote-cut-prev"),
+                  runAttemptId: prevAttemptId,
+                  nativeThreadRef: { driver, nativeId: "native-cut-1", strength: "strong" },
+                  nativeTurnRef: { driver, nativeId: "native-cut-turn-1", strength: "strong" },
+                  ordinal: 1,
+                  status: "interrupted",
+                  ...(prevPromptDropped ? { promptDropped: true as const } : {}),
+                  startedAt: now,
+                  completedAt: now,
+                },
+              ],
+              messages: [
+                {
+                  id: messageId,
+                  threadId,
+                  role: "user",
+                  text: "Continue on remote workspace",
+                  attachments: [],
+                  createdBy: "user",
+                  creationSource: "user",
+                  createdAt: now,
+                },
+              ],
+              checkpointScopes: [
+                {
+                  id: checkpointScopeId,
+                  threadId,
+                  name: "root",
+                  cwd: placeholder,
+                  createdAt: now,
+                },
+              ],
+              checkpoints: [],
+              contextHandoffs: [],
+              contextTransfers: [],
+              turnItems: [],
+              subagents: [],
+              runtimeRequests: [],
+            }) as unknown as OrchestrationV2ThreadProjection;
+
+          const eventSinkMock = Layer.mock(EventSink.EventSinkV2)({
+            write: () => Effect.succeed({ storedEvents: [] } as never),
+            writeWithEffects: () =>
+              Effect.succeed({ storedEvents: [], storedEffects: [] } as never),
+            writeIfRunCurrent: (input) =>
+              Effect.sync(() => {
+                for (const event of input.events) {
+                  if (
+                    event.type === "provider-turn.updated" &&
+                    event.payload.promptDropped === true
+                  ) {
+                    prevPromptDropped = true;
+                  }
+                  if (
+                    event.type === "run.updated" &&
+                    event.payload.id === runId &&
+                    event.payload.status === "running"
+                  ) {
+                    runStatus = "running";
+                  }
+                }
+                return { committed: true, storedEvents: [], storedEffects: [] } as never;
+              }),
+            consumeProviderEvents: (stream, onEvent, shouldStop) =>
+              Stream.runForEachWhile(stream, (event) =>
+                onEvent(event).pipe(
+                  Effect.andThen(shouldStop),
+                  Effect.map((stop) => !stop),
+                ),
+              ),
+          });
+
+          const nativeTurnKept = vi.fn(() => Effect.succeed(false));
+          const startTurnSpy = vi.fn(() =>
+            Effect.gen(function* () {
+              routeDuringStartTurn = routes.get(threadId);
+              if (routeDuringStartTurn) {
+                const res = (yield* Effect.promise(() =>
+                  routeDuringStartTurn!.handle({
+                    jsonrpc: "2.0",
+                    id: 99,
+                    method: "tools/call",
+                    params: { name: "list_project_files", arguments: { path: "." } },
+                  }),
+                )) as { isError?: boolean; content?: Array<{ text?: string }> };
+                listFilesSucceededDuringTurn =
+                  res.isError !== true && res.content?.[0]?.text === "ok";
+              }
+              return {
+                id: providerTurnId,
+                providerThreadId,
+                nativeTurnRef: { driver, nativeId: "native-cut-turn-2", strength: "strong" },
+                ordinal: 2,
+                status: "completed" as const,
+                startedAt: now,
+                completedAt: now,
+              };
+            }),
+          );
+          const session: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+            instanceId,
+            driver,
+            providerSessionId,
+            providerSession: {
+              id: providerSessionId,
+              driver,
+              providerInstanceId: instanceId,
+              status: "ready",
+              cwd: placeholder,
+              model: "gpt-6",
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+            events: Stream.fromQueue(eventQueue),
+            subscribeEvents: Effect.succeed({
+              events: Stream.fromQueue(eventQueue),
+              close: Deferred.succeed(subscriptionClosed, undefined).pipe(Effect.asVoid),
+            }),
+            ensureThread: () => Effect.succeed(makeProjection().providerThreads[0]!),
+            resumeThread: () => Effect.succeed(makeProjection().providerThreads[0]!),
+            forkThread: () => Effect.succeed(makeProjection().providerThreads[0]!),
+            rollbackThread: () => Effect.die("unexpected rollback"),
+            nativeTurnKept,
+            startTurn: startTurnSpy as never,
+            steerTurn: () => Effect.void,
+            interruptTurn: () => Effect.void,
+            respondToRuntimeRequest: () => Effect.void,
+            readThreadSnapshot: () => Effect.die("unexpected readThreadSnapshot"),
+          };
+
+          const runExecutionLayer = RunExecutionService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(CheckpointService.CheckpointServiceV2)({
+                  captureBaseline: () => Effect.void,
+                }),
+                eventSinkMock,
+                IdAllocator.layer,
+                Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+                  ingestNormalized: () => Effect.succeed([]),
+                }),
+                ServerSettings.layerTest(),
+                Layer.mock(McpAppModelContext.McpAppModelContext)({
+                  forThread: () => Effect.succeed([]),
+                }),
+                Layer.mock(PreviewAgentActivity.PreviewAgentActivity)({
+                  begin: () => Effect.succeed(Effect.void),
+                }),
+                Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+                  allocate: () => Effect.succeed(1),
+                }),
+                ThreadCommandExecutor.layer,
+                Layer.mock(RunFinalizationService.RunFinalizationObserver)({
+                  refreshAfterTurn: () => Effect.void,
+                }),
+                Layer.mock(ProviderUsageAnalytics.ProviderTurnAnalytics)({
+                  runStarted: () => Effect.void,
+                  runSettled: () => Effect.void,
+                }),
+              ),
+            ),
+          );
+
+          const startLayer = ProviderTurnStart.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                configLayer,
+                ServerSettings.layerTest(),
+                eventSinkMock,
+                Layer.mock(ProviderUsageAnalytics.ProviderTurnAnalytics)({
+                  runStarted: () => Effect.void,
+                  runSettled: () => Effect.void,
+                }),
+                Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+                IdAllocator.layer,
+                Layer.mock(GitWorkflow.GitWorkflowService)({}),
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () => Effect.succeedSome({ workspaceRoot: placeholder } as never),
+                }),
+                Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
+                Layer.mock(ProviderAuthService.ProviderAuthService)({}),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadRecords: () => Effect.succeed(makeProjection()),
+                  getTurnStartContext: () =>
+                    Effect.succeed({ ...makeProjection(), hasConversation: true }),
+                  getInheritedBackgroundTurnItems: () => Effect.succeed([]),
+                  getRun: () => Effect.succeed(makeProjection().runs[1]!),
+                  findThread: () => Effect.succeed(makeProjection().thread),
+                  getTurnItem: () => Effect.succeed(null),
+                  getTurnStartHistory: () => Effect.succeed([]),
+                  getForkSourceRunIds: () => Effect.succeed([]),
+                  hasUnpairedRunInterruptRequest: () => Effect.succeed(false),
+                }),
+                Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                  remoteRoutes: routes,
+                  remoteSupported: () => Effect.succeed(true),
+                  open: () => Effect.succeed(session),
+                  isLive: () => Effect.succeed(false),
+                }),
+                runExecutionLayer,
+                Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+                  resolve: () =>
+                    Effect.succeed({
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                      cwd: placeholder,
+                    }),
+                }),
+                Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+                  allocate: () => Effect.succeed(1),
+                }),
+                layerNoTaskFolders,
+                Layer.mock(ThreadWorktreeRestore)({ takeRecreated: () => Effect.undefined }),
+                Layer.mock(AgentScope)({ resourceBudget: Effect.undefined }),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const turnStart = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+            yield* turnStart.start({ threadId, runId });
+            expect(prevPromptDropped).toBe(true);
+            expect(nativeTurnKept).toHaveBeenCalledTimes(1);
+            expect(startTurnSpy).toHaveBeenCalledTimes(1);
+            expect(routeDuringStartTurn).not.toBeNull();
+            expect(listFilesSucceededDuringTurn).toBe(true);
+
+            // Emit terminal event so providerEventFiber tears down and releases the remote writer lease.
+            yield* Queue.offer(eventQueue, {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: {
+                id: providerTurnId,
+                providerThreadId,
+                nodeId: rootNodeId,
+                runAttemptId: attemptId,
+                nativeTurnRef: { driver, nativeId: "native-cut-turn-2", strength: "strong" },
+                ordinal: 2,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            });
+            yield* Queue.offer(eventQueue, {
+              type: "turn.terminal",
+              driver,
+              providerThreadId,
+              providerTurnId,
+              runOrdinal: 2,
+              status: "completed",
+              failure: null,
+              threadDisposition: "reusable",
+            });
+            yield* Deferred.await(subscriptionClosed);
+
+            expect(routes.get(threadId)).toBeNull();
+            const rel = routes.bind(ThreadId.make("writer-after-cut"), REMOTE_BINDING, {
               handle: async () => ({}),
               close: () => {},
             });

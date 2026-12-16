@@ -270,6 +270,27 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          case "remote-workspace.stop":
+            return (
+              Object.prototype.hasOwnProperty.call(providerTurnControl, "stopRemoteWorkspace") &&
+              providerTurnControl.stopRemoteWorkspace !== undefined
+                ? providerTurnControl.stopRemoteWorkspace({
+                    threadId: effect.threadId,
+                    targetRunId: effect.request.targetRunId,
+                    routeOwnerRunId: effect.request.routeOwnerRunId,
+                    warnRunId: effect.request.warnRunId,
+                  })
+                : Effect.void
+            ).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
           case "provider-session.apply-thread-title":
             return providerTurnControl
               .applyThreadTitle({ threadId: effect.threadId, title: effect.request.title })

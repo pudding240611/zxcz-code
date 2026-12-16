@@ -59,6 +59,7 @@ import {
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
+import * as RemoteBinding from "./RemoteBinding.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
 import {
@@ -408,6 +409,7 @@ const make = Effect.gen(function* () {
   const onWindows = yield* HostProcess.isWindows;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const approvals = yield* LayoutCommandApprovals.LayoutCommandApprovals;
+  const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
   const layoutCommandsOffBy = ManagedPolicy.deniedBy(managedPolicy, "worktreeLayoutCommands");
   // Set when the administrator's limit leaves no thread in Full access: "Example Corp limits…".
@@ -930,6 +932,22 @@ const make = Effect.gen(function* () {
       path.basename(taskPlan.anchor) || "workspace",
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
+    for (const target of [parent, base]) {
+      if (RemoteBinding.isWindowsNetworkPath(target, path)) continue;
+      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        target,
+        capturedRemoteServices,
+      );
+      if (inspected.kind !== "native") {
+        return yield* new TaskFolderError({
+          operation: "create",
+          detail:
+            inspected.kind === "remote-invalid"
+              ? inspected.detail
+              : "Local worktree creation is disabled for remote workspaces.",
+        });
+      }
+    }
     const allocateFailed = fail("create", "Could not create the worktree folder");
     yield* fileSystem
       .makeDirectory(path.dirname(base), { recursive: true })

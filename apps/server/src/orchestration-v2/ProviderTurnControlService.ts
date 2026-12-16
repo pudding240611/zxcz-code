@@ -1,16 +1,21 @@
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
+  EventId,
   MessageId,
   type ModelSelection,
   type NodeId,
+  type ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  type RunId,
   ThreadId,
+  type TurnItemId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,11 +23,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+
+let remoteStopWarningEventSeq = 0;
 
 const yieldToRuntime = Effect.yieldNow.pipe(
   Effect.andThen(
@@ -104,7 +114,191 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerTurnId: ProviderTurnId;
     readonly interruptedAttemptId: RunAttemptId;
   }) => Effect.Effect<void, ProviderTurnControlError>;
+  readonly stopRemoteWorkspace?: (input: {
+    readonly threadId: ThreadId;
+    readonly targetRunId?: RunId | undefined;
+    readonly routeOwnerRunId?: RunId | undefined;
+    readonly warnRunId?: RunId | undefined;
+  }) => Effect.Effect<void, ProviderTurnControlError>;
 }
+
+const writeRemoteStopUnconfirmedTurnItem = Effect.fn(
+  "ProviderTurnControlService.writeRemoteStopUnconfirmedTurnItem",
+)(function* (input: {
+  readonly eventSink: EventSink.EventSinkV2["Service"];
+  readonly threadId: ThreadId;
+  readonly targetRun: {
+    readonly id: RunId;
+    readonly rootNodeId: NodeId | null;
+    readonly providerThreadId: ProviderThreadId | null;
+    readonly providerInstanceId: ProviderInstanceId;
+  };
+  readonly providerTurnId: ProviderTurnId | null;
+  readonly turnItems: ReadonlyArray<{
+    readonly id: TurnItemId;
+    readonly runId: RunId | null;
+    readonly ordinal: number;
+    readonly startedAt: DateTime.Utc | null;
+  }>;
+  readonly detail: string;
+}) {
+  if (input.targetRun.rootNodeId === null || input.targetRun.providerThreadId === null) {
+    yield* Effect.logWarning("Remote job stop unconfirmed", {
+      threadId: input.threadId,
+      detail: input.detail,
+    });
+    return;
+  }
+  const now = yield* DateTime.now;
+  const itemId = IdAllocator.derive.runSignalTurnItem({
+    runId: input.targetRun.id,
+    signal: "remote-stop-unconfirmed",
+  });
+  const existingItem = input.turnItems.find((item) => item.id === itemId);
+  const ordinal =
+    existingItem?.ordinal ??
+    Math.max(
+      0,
+      ...input.turnItems
+        .filter((item) => item.runId === input.targetRun.id)
+        .map((item) => item.ordinal),
+    ) + 1;
+  yield* Effect.suspend(() =>
+    input.eventSink.write({
+      events: [
+        {
+          id: EventId.make(
+            `event:remote-stop-unconfirmed:${input.targetRun.id}:${DateTime.toEpochMillis(now)}:${++remoteStopWarningEventSeq}`,
+          ),
+          type: "turn-item.updated",
+          threadId: input.threadId,
+          runId: input.targetRun.id,
+          nodeId: input.targetRun.rootNodeId!,
+          providerInstanceId: input.targetRun.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: itemId,
+            threadId: input.threadId,
+            runId: input.targetRun.id,
+            nodeId: input.targetRun.rootNodeId!,
+            providerThreadId: input.targetRun.providerThreadId!,
+            providerTurnId: input.providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "failed",
+            startedAt: existingItem?.startedAt ?? now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            title: "Remote job stop unconfirmed",
+            failure: makeProviderFailure({
+              class: "provider_error",
+              message: input.detail,
+            }),
+          },
+        },
+      ],
+    }),
+  ).pipe(
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.failCause(cause as Cause.Cause<never>)
+        : Effect.logWarning("Failed to persist remote stop unconfirmed turn item", {
+            threadId: input.threadId,
+            runId: input.targetRun.id,
+            detail: input.detail,
+            cause: Cause.pretty(cause),
+          }),
+    ),
+  );
+});
+
+export const executeCommittedRemoteWorkspaceStop = Effect.fn(
+  "ProviderTurnControlService.executeCommittedRemoteWorkspaceStop",
+)(function* (input: {
+  readonly remoteRoutes: RemoteBinding.RemoteRoutes;
+  readonly projections: ProjectionStore.ProjectionStoreV2["Service"];
+  readonly eventSink: EventSink.EventSinkV2["Service"];
+  readonly threadId: ThreadId;
+  readonly targetRunId?: RunId | undefined;
+  readonly routeOwnerRunId?: RunId | undefined;
+  readonly warnRunId?: RunId | undefined;
+}) {
+  if (!input.remoteRoutes.hasPendingStop(input.threadId)) return;
+  const recordsOpt = yield* Effect.suspend(() =>
+    input.projections.getThreadRecords(input.threadId, ["runs", "turnItems"]),
+  ).pipe(
+    Effect.option,
+    Effect.catchDefect(() => Effect.succeedNone),
+  );
+  const allowedRunIds = new Set<RunId>();
+  if (input.targetRunId !== undefined) allowedRunIds.add(input.targetRunId);
+  if (input.routeOwnerRunId !== undefined) allowedRunIds.add(input.routeOwnerRunId);
+
+  let unownedRouteAllowed = true;
+  if (allowedRunIds.size > 0) {
+    if (Option.isSome(recordsOpt)) {
+      const allowedRuns = recordsOpt.value.runs.filter((run) => allowedRunIds.has(run.id));
+      if (allowedRuns.length === 0) {
+        unownedRouteAllowed = false;
+      } else {
+        const maxAllowedOrdinal = Math.max(...allowedRuns.map((run) => run.ordinal));
+        unownedRouteAllowed = !recordsOpt.value.runs.some(
+          (run) =>
+            !allowedRunIds.has(run.id) &&
+            run.ordinal > maxAllowedOrdinal &&
+            (run.startedAt !== null || (run.status !== "queued" && run.status !== "cancelled")),
+        );
+      }
+    }
+  }
+
+  const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+    input.remoteRoutes,
+    input.threadId,
+    (actualOwner) =>
+      allowedRunIds.size === 0
+        ? true
+        : actualOwner !== undefined
+          ? allowedRunIds.has(actualOwner)
+          : unownedRouteAllowed,
+  );
+  if (!remoteStop.matchedOwner || remoteStop.confirmed) return;
+  const detail = remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
+  if (Option.isSome(recordsOpt)) {
+    const candidateRuns = [
+      ...(input.warnRunId === undefined
+        ? []
+        : recordsOpt.value.runs.filter((run) => run.id === input.warnRunId)),
+      ...(input.targetRunId === undefined
+        ? []
+        : recordsOpt.value.runs.filter((run) => run.id === input.targetRunId)),
+      ...(input.routeOwnerRunId === undefined
+        ? []
+        : recordsOpt.value.runs.filter((run) => run.id === input.routeOwnerRunId)),
+      ...[...recordsOpt.value.runs].toReversed(),
+    ];
+    const warnRun = candidateRuns.find(
+      (run) => run.rootNodeId !== null && run.providerThreadId !== null,
+    );
+    if (warnRun !== undefined) {
+      yield* writeRemoteStopUnconfirmedTurnItem({
+        eventSink: input.eventSink,
+        threadId: input.threadId,
+        targetRun: warnRun,
+        providerTurnId: null,
+        turnItems: recordsOpt.value.turnItems,
+        detail,
+      });
+      return;
+    }
+  }
+  yield* Effect.logWarning("Remote job stop unconfirmed", {
+    threadId: input.threadId,
+    detail,
+  });
+});
 
 export class ProviderTurnControlServiceV2 extends Context.Service<
   ProviderTurnControlServiceV2,
@@ -281,6 +475,62 @@ export const layer: Layer.Layer<
           const session = Option.isSome(loaded.session)
             ? loaded.session
             : yield* sessions.get(input.providerSessionId);
+          const remoteRoutes =
+            input.subagent === undefined &&
+            sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+              ? sessions.remoteRoutes
+              : undefined;
+          const remoteStop =
+            remoteRoutes !== undefined
+              ? yield* RemoteBinding.prepareRemoteStopEffect(remoteRoutes, input.threadId)
+              : undefined;
+          const recordUnconfirmedRemoteStop = Effect.fn(
+            "ProviderTurnControlService.recordUnconfirmedRemoteStop",
+          )(
+            function* (detail: string) {
+              const records = yield* projections.getThreadRecords(input.threadId, [
+                "runs",
+                "turnItems",
+              ]);
+              const targetRun =
+                records.runs.find(
+                  (run) =>
+                    loaded.providerTurn.runAttemptId !== null &&
+                    run.activeAttemptId === loaded.providerTurn.runAttemptId,
+                ) ?? records.runs.at(-1);
+              if (!targetRun) {
+                yield* Effect.logWarning("Remote job stop unconfirmed", {
+                  threadId: input.threadId,
+                  detail,
+                });
+                return;
+              }
+              yield* writeRemoteStopUnconfirmedTurnItem({
+                eventSink,
+                threadId: input.threadId,
+                targetRun,
+                providerTurnId: loaded.providerTurn.id,
+                turnItems: records.turnItems,
+                detail,
+              });
+            },
+            (effect) =>
+              Effect.catchCause(effect, (cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause as Cause.Cause<never>)
+                  : Effect.logWarning("Failed to record unconfirmed remote stop", {
+                      threadId: input.threadId,
+                      cause: Cause.pretty(cause),
+                    }),
+              ),
+          );
+          const unconfirmedDetail =
+            input.subagent === undefined && remoteStop && !remoteStop.confirmed
+              ? (remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.")
+              : undefined;
+          if (unconfirmedDetail !== undefined) {
+            yield* recordUnconfirmedRemoteStop(unconfirmedDetail);
+          }
           if (Option.isNone(session)) {
             if (input.subagent !== undefined) {
               return yield* new ProviderTurnControlError({
@@ -288,6 +538,15 @@ export const layer: Layer.Layer<
                 operation: "interrupt",
                 providerTurnId: input.providerTurnId,
                 cause: "No live provider session can confirm this subagent's outcome.",
+              });
+            }
+            if (unconfirmedDetail !== undefined) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "interrupt",
+                providerTurnId: input.providerTurnId,
+                unresponsive: true,
+                cause: new Error(unconfirmedDetail),
               });
             }
             return;
@@ -339,6 +598,15 @@ export const layer: Layer.Layer<
               ...(runAttemptId === null ? {} : { attemptId: runAttemptId }),
             }).pipe(Effect.timeoutOption("2 seconds"));
           }
+          if (unconfirmedDetail !== undefined) {
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "interrupt",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+              cause: new Error(unconfirmedDetail),
+            });
+          }
         },
         (effect, input) =>
           effect.pipe(
@@ -357,6 +625,29 @@ export const layer: Layer.Layer<
       interruptAndAwaitTerminal: Effect.fn("ProviderTurnControlService.interruptAndAwaitTerminal")(
         function* (input) {
           const loaded = yield* load({ ...input, operation: "restart" });
+          const remoteStop =
+            sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+              ? yield* RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, input.threadId)
+              : undefined;
+          if (remoteStop && !remoteStop.confirmed) {
+            if (Option.isSome(loaded.session)) {
+              yield* Effect.ignoreCause(
+                loaded.session.value.interruptTurn({
+                  providerThread: loaded.providerThread,
+                  providerTurnId: loaded.providerTurn.id,
+                }),
+              );
+            }
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "restart",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+              cause: new Error(
+                remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+              ),
+            });
+          }
           if (Option.isNone(loaded.session)) {
             // Without a live adapter, no terminal event can arrive; proceed to detach/start without polling.
             if (loaded.providerTurn.status === "running") {
@@ -527,6 +818,20 @@ export const layer: Layer.Layer<
                   }),
             ),
           ),
+      ),
+      stopRemoteWorkspace: Effect.fn("ProviderTurnControlService.stopRemoteWorkspace")(
+        function* (input) {
+          if (!(sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes)) return;
+          yield* executeCommittedRemoteWorkspaceStop({
+            remoteRoutes: sessions.remoteRoutes,
+            projections,
+            eventSink,
+            threadId: input.threadId,
+            targetRunId: input.targetRunId,
+            routeOwnerRunId: input.routeOwnerRunId,
+            warnRunId: input.warnRunId,
+          });
+        },
       ),
     });
   }),

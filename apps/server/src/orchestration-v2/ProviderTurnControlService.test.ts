@@ -16,13 +16,18 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
@@ -128,6 +133,8 @@ function makeProjection(input: {
 
 function layerProjectionStore(
   getProviderControlContext: ProjectionStore.ProjectionStoreV2["Service"]["getProviderControlContext"],
+  getThreadRecords: ProjectionStore.ProjectionStoreV2["Service"]["getThreadRecords"] = () =>
+    Effect.die("unused record read"),
 ) {
   return Layer.succeed(
     ProjectionStore.ProjectionStoreV2,
@@ -185,7 +192,7 @@ function layerProjectionStore(
       getNextTurnItemOrdinal: () => Effect.die("unused ordinal read"),
       getTurnItem: () => Effect.die("unused turn item read"),
       getMessagesById: () => Effect.die("unused getMessagesById"),
-      getThreadRecords: () => Effect.die("unused record read"),
+      getThreadRecords,
       getRuntimeRequest: () => Effect.die("unused getRuntimeRequest"),
       getRunningTurnContext: () => Effect.die("unused getRunningTurnContext"),
       getThreadProviderContext: () => Effect.die("unused getThreadProviderContext"),
@@ -213,6 +220,7 @@ function layerProjectionStore(
 function layerSessions(
   liveSessionId: ProviderSessionId,
   runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+  remoteRoutes?: RemoteBinding.RemoteRoutes,
 ) {
   return Layer.succeed(
     ProviderSessionManager.ProviderSessionManagerV2,
@@ -230,6 +238,7 @@ function layerSessions(
       releaseUnlessBusy: () => Effect.succeed(true),
       forgetLoadedProviderThread: () => Effect.void,
       subscribePromptSuggestion: () => Stream.empty,
+      ...(remoteRoutes === undefined ? {} : { remoteRoutes }),
     }),
   );
 }
@@ -478,4 +487,155 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
       },
     ]);
   }),
+);
+
+it.effect(
+  "logs a warning and still completes interrupt when getThreadRecords fails during an unconfirmed remote stop",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:interrupt-remote-log");
+      const sessionId = ProviderSessionId.make("provider-session:interrupt-remote-log");
+      const providerTurnId = ProviderTurnId.make("provider-turn:interrupt-remote-log");
+      const attemptId = RunAttemptId.make("run-attempt:interrupt-remote-log");
+      const providerThread: OrchestrationV2ProviderThread = {
+        id: ProviderThreadId.make("provider-thread:interrupt-remote-log"),
+        driver,
+        providerInstanceId,
+        providerSessionId: sessionId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver,
+          nativeId: "native-thread:interrupt-remote-log",
+          strength: "strong",
+        },
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const warnings: string[] = [];
+      const logger = Logger.make(({ logLevel, message }) => {
+        if (logLevel === "Warn") warnings.push(JSON.stringify(message));
+      });
+      const remoteRoutes = new RemoteBinding.RemoteRoutes();
+      const releaseRoute = remoteRoutes.bind(
+        threadId,
+        {
+          workspaceKind: "remote",
+          backend: "mcp",
+          mcpEndpoint: "http://127.0.0.1:18480/mcp",
+          remoteProject: "agent:seattle:renewal-radar",
+          runnerId: "seattle",
+          access: "write",
+        },
+        {
+          handle: async () => ({ content: [] }),
+          close: () => {},
+          hasPendingStopWork: () => true,
+          stopJobs: async () => ({
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: "Remote runner job stop unconfirmed.",
+          }),
+        },
+      );
+      let turnStatus: "running" | "interrupted" = "running";
+      let interruptCalls = 0;
+      const runtime = {
+        instanceId: providerInstanceId,
+        driver,
+        providerSessionId: sessionId,
+        interruptTurn: () =>
+          Effect.sync(() => {
+            interruptCalls += 1;
+            turnStatus = "interrupted";
+          }),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      const failingRecordsProjectionLayer = layerProjectionStore(
+        () =>
+          Effect.succeed({
+            providerThread,
+            providerTurn: {
+              id: providerTurnId,
+              providerThreadId: providerThread.id,
+              nodeId: NodeId.make("node:interrupt-remote-log"),
+              runAttemptId: attemptId,
+              nativeTurnRef: {
+                driver,
+                nativeId: "native-turn:interrupt-remote-log",
+                strength: "strong",
+              },
+              ordinal: 1,
+              status: turnStatus,
+              startedAt: now,
+              completedAt: turnStatus === "interrupted" ? now : null,
+            },
+            attempt: makeProjection({
+              now,
+              threadId,
+              providerThread,
+              providerTurnId,
+              attemptId,
+            }).attempts[0],
+            message: undefined,
+            run: undefined,
+          }),
+        () =>
+          Effect.fail(
+            new ProjectionStore.ProjectionStoreReadError({
+              threadId,
+              cause: new Error("simulated projection failure"),
+            }),
+          ),
+      );
+      const sessionManagerWithRoutes = layerSessions(sessionId, runtime, remoteRoutes);
+      const layerControl = ProviderTurnControlService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            failingRecordsProjectionLayer,
+            sessionManagerWithRoutes,
+            Layer.mock(EventSink.EventSinkV2)({ latestSequence: () => Effect.succeed(0) }),
+            McpAppModelContext.layerEmpty,
+          ),
+        ),
+        Layer.provideMerge(Logger.layer([logger], { mergeWithExisting: false })),
+      );
+
+      try {
+        const exit = yield* Effect.gen(function* () {
+          const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+          return yield* Effect.exit(
+            control.interrupt({
+              threadId,
+              providerSessionId: sessionId,
+              providerThreadId: providerThread.id,
+              providerTurnId,
+            }),
+          );
+        }).pipe(Effect.provide(layerControl));
+
+        assert.equal(interruptCalls, 1);
+        assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit)) {
+          const squashed = Cause.squash(exit.cause);
+          const isControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
+          assert.isTrue(isControlError(squashed));
+          if (isControlError(squashed)) {
+            assert.isTrue(squashed.unresponsive);
+          }
+        }
+        assert.isTrue(
+          warnings.some((entry) => entry.includes("Failed to record unconfirmed remote stop")),
+        );
+      } finally {
+        releaseRoute();
+      }
+    }),
 );

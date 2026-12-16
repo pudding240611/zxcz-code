@@ -26,6 +26,7 @@ import * as Schema from "effect/Schema";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
+import * as RemoteBinding from "./RemoteBinding.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 
 /** A tracked folder a thread works in, besides its own cwd. */
@@ -412,6 +413,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolders = yield* TaskFolderStore.TaskFolderStore;
+  const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
 
   const { exists, realPath, classify } = yield* folderProbes;
 
@@ -613,15 +615,44 @@ const make = Effect.gen(function* () {
   const list: WorkspaceFolders["Service"]["list"] = Effect.fn("WorkspaceFolders.list")(
     function* (input) {
       const project = yield* readProject(input.projectId);
+      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        project.workspaceRoot,
+        capturedRemoteServices,
+      );
+      if (inspected.kind !== "native") {
+        return yield* new WorkspaceFoldersError({
+          operation: "list",
+          detail: "Workspace folder listing is disabled for remote workspaces.",
+        });
+      }
       return { folders: yield* classifyAll(yield* foldersOf(project)) };
     },
   );
 
-  const scan: WorkspaceFolders["Service"]["scan"] = (input) =>
-    scanFolders(input).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-    );
+  const scan: WorkspaceFolders["Service"]["scan"] = Effect.fn("WorkspaceFolders.scan")(
+    function* (input) {
+      const trimmed = input.workspaceRoot.trim();
+      const rawInspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        trimmed,
+        capturedRemoteServices,
+      );
+      const root = path.resolve(expandHomePath(trimmed, yield* HostProcess.HomeDirectory));
+      const inspected =
+        rawInspected.kind !== "native" || root === trimmed
+          ? rawInspected
+          : yield* RemoteBinding.inspectRemoteWorkspaceCwd(root, capturedRemoteServices);
+      if (inspected.kind !== "native") {
+        return yield* new WorkspaceFoldersError({
+          operation: "scan",
+          detail: "Workspace folder scanning is disabled for remote workspaces.",
+        });
+      }
+      return yield* scanFolders(input).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+    },
+  );
 
   return WorkspaceFolders.of({ forThread, submodules, list, scan });
 });

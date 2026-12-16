@@ -37,6 +37,12 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import { expandSymlinkHops, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { findNearestLocalGitMetadata } from "../vcs/worktreeRemoval.ts";
+import {
+  captureOptionalRemoteServices,
+  inspectRemoteWorkspaceCwd,
+  isWindowsNetworkPath,
+} from "../workspace/RemoteBinding.ts";
+import { readRemoteLocalStatusIfRemote } from "../workspace/RemoteGitAdapter.ts";
 
 export class GitWorkflowService extends Context.Service<
   GitWorkflowService,
@@ -201,6 +207,7 @@ export const make = Effect.gen(function* () {
   const gitManager = yield* GitManager.GitManager;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const capturedRemoteServices = yield* captureOptionalRemoteServices();
 
   // Nested projects and path aliases must share the checkout's branch-mutation lease.
   const withCheckoutLease = <A, E, R>(rootPath: string, effect: Effect.Effect<A, E, R>) =>
@@ -213,6 +220,17 @@ export const make = Effect.gen(function* () {
     operation: string,
     cwd: string,
   ) {
+    const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+    if (inspected.kind !== "native") {
+      return yield* new GitManagerError({
+        operation,
+        cwd,
+        detail:
+          inspected.kind === "remote-invalid"
+            ? inspected.detail
+            : "Local Git operations are disabled for remote workspaces.",
+      });
+    }
     const handle = yield* registry.resolve({ cwd }).pipe(
       Effect.mapError(
         (cause) =>
@@ -231,6 +249,18 @@ export const make = Effect.gen(function* () {
     operation: string,
     cwd: string,
   ) {
+    const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+    if (inspected.kind !== "native") {
+      return yield* new GitCommandError({
+        operation,
+        command: "git",
+        cwd,
+        detail:
+          inspected.kind === "remote-invalid"
+            ? inspected.detail
+            : "Local Git operations are disabled for remote workspaces.",
+      });
+    }
     const handle = yield* registry.resolve({ cwd }).pipe(
       Effect.mapError(
         (cause) =>
@@ -269,6 +299,18 @@ export const make = Effect.gen(function* () {
   const detectGitRepositoryForCommand = Effect.fn(
     "GitWorkflowService.detectGitRepositoryForCommand",
   )(function* (operation: string, cwd: string) {
+    const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+    if (inspected.kind !== "native") {
+      return yield* new GitCommandError({
+        operation,
+        command: "git",
+        cwd,
+        detail:
+          inspected.kind === "remote-invalid"
+            ? inspected.detail
+            : "Local Git operations are disabled for remote workspaces.",
+      });
+    }
     const handle = yield* registry.detect({ cwd }).pipe(
       Effect.mapError(
         (cause) =>
@@ -296,8 +338,19 @@ export const make = Effect.gen(function* () {
       ensureGit(operation, input.cwd).pipe(Effect.andThen(run(input)));
 
   return GitWorkflowService.of({
-    repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function (cwd) {
-      return registry.detect({ cwd }).pipe(
+    repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function* (cwd) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      if (inspected.kind === "remote-valid") {
+        return inspected.cwd;
+      }
+      if (inspected.kind === "remote-invalid") {
+        return yield* new GitManagerError({
+          operation: "GitWorkflowService.repositoryRoot",
+          cwd,
+          detail: inspected.detail,
+        });
+      }
+      return yield* registry.detect({ cwd }).pipe(
         Effect.map((handle) => (handle?.kind === "git" ? handle.repository.rootPath : null)),
         Effect.mapError(
           (cause) =>
@@ -343,15 +396,34 @@ export const make = Effect.gen(function* () {
             Effect.map((result) => result.stdout.trim().length > 0),
           );
     }),
-    status: Effect.fn("GitWorkflowService.status")(function (input) {
-      return detectGitRepositoryForStatus("GitWorkflowService.status", input.cwd).pipe(
+    status: Effect.fn("GitWorkflowService.status")(function* (input) {
+      const remoteLocal = yield* readRemoteLocalStatusIfRemote(input.cwd, {
+        capturedServices: capturedRemoteServices,
+      });
+      if (remoteLocal !== null) {
+        return {
+          ...remoteLocal,
+          hasUpstream: false,
+          aheadCount: 0,
+          behindCount: 0,
+          aheadOfDefaultCount: 0,
+          pr: null,
+        };
+      }
+      return yield* detectGitRepositoryForStatus("GitWorkflowService.status", input.cwd).pipe(
         Effect.flatMap((isGitRepository) =>
           isGitRepository ? gitManager.status(input) : Effect.succeed(nonRepositoryStatus()),
         ),
       );
     }),
-    localStatus: Effect.fn("GitWorkflowService.localStatus")(function (input, options) {
-      return detectGitRepositoryForStatus("GitWorkflowService.localStatus", input.cwd).pipe(
+    localStatus: Effect.fn("GitWorkflowService.localStatus")(function* (input, options) {
+      const remoteLocal = yield* readRemoteLocalStatusIfRemote(input.cwd, {
+        capturedServices: capturedRemoteServices,
+      });
+      if (remoteLocal !== null) {
+        return remoteLocal;
+      }
+      return yield* detectGitRepositoryForStatus("GitWorkflowService.localStatus", input.cwd).pipe(
         Effect.flatMap((isGitRepository) =>
           isGitRepository
             ? gitManager.localStatus(input, options)
@@ -360,6 +432,12 @@ export const make = Effect.gen(function* () {
       );
     }),
     currentBranch: Effect.fn("GitWorkflowService.currentBranch")(function* (cwd) {
+      const remoteLocal = yield* readRemoteLocalStatusIfRemote(cwd, {
+        capturedServices: capturedRemoteServices,
+      });
+      if (remoteLocal !== null) {
+        return remoteLocal.refName;
+      }
       if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.currentBranch", cwd))) {
         return null;
       }
@@ -386,6 +464,8 @@ export const make = Effect.gen(function* () {
       });
     }),
     upstreamDivergence: Effect.fn("GitWorkflowService.upstreamDivergence")(function* (cwd) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      if (inspected.kind !== "native") return null;
       const details = yield* git.statusDetailsRemote(cwd, { refreshUpstream: false });
       return details.hasUpstream && details.branch !== null
         ? {
@@ -396,8 +476,10 @@ export const make = Effect.gen(function* () {
           }
         : null;
     }),
-    remoteStatus: Effect.fn("GitWorkflowService.remoteStatus")(function (input, options) {
-      return detectGitRepositoryForStatus("GitWorkflowService.remoteStatus", input.cwd).pipe(
+    remoteStatus: Effect.fn("GitWorkflowService.remoteStatus")(function* (input, options) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(input.cwd, capturedRemoteServices);
+      if (inspected.kind !== "native") return null;
+      return yield* detectGitRepositoryForStatus("GitWorkflowService.remoteStatus", input.cwd).pipe(
         Effect.flatMap((isGitRepository) =>
           isGitRepository ? gitManager.remoteStatus(input, options) : Effect.succeed(null),
         ),
@@ -405,11 +487,27 @@ export const make = Effect.gen(function* () {
     }),
     invalidateLocalStatus: gitManager.invalidateLocalStatus,
     invalidateRemoteStatus: gitManager.invalidateRemoteStatus,
-    readStatusRefreshRefs: git.readStatusRefreshRefs,
-    readStatusPoll: git.readStatusPoll,
-    readRefSnapshot: git.readRefSnapshot,
+    readStatusRefreshRefs: Effect.fn("GitWorkflowService.readStatusRefreshRefs")(function* (cwd) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      if (inspected.kind !== "native") return "remote";
+      return yield* git.readStatusRefreshRefs(cwd);
+    }),
+    readStatusPoll: Effect.fn("GitWorkflowService.readStatusPoll")(
+      function* (cwd, expectedBranch, refreshUpstream) {
+        const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+        if (inspected.kind !== "native") return null;
+        return yield* git.readStatusPoll(cwd, expectedBranch, refreshUpstream);
+      },
+    ),
+    readRefSnapshot: Effect.fn("GitWorkflowService.readRefSnapshot")(function* (cwd, refs) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      if (inspected.kind !== "native") return null;
+      return yield* git.readRefSnapshot(cwd, refs);
+    }),
     invalidateStatus: gitManager.invalidateStatus,
     headPath: Effect.fn("GitWorkflowService.headPath")(function* (cwd) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      if (inspected.kind !== "native") return null;
       // Clients keep watching threads whose worktree was removed; spawning there fails noisily.
       if (!(yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true)))) return null;
       return yield* git
@@ -464,8 +562,31 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
-    createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function (input, options) {
-      return ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
+    createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function* (input, options) {
+      const destinationPath =
+        input.path === null
+          ? null
+          : isWindowsNetworkPath(input.path, path)
+            ? input.path
+            : path.resolve(input.cwd, input.path);
+      if (destinationPath !== null && !isWindowsNetworkPath(destinationPath, path)) {
+        const destinationInspected = yield* inspectRemoteWorkspaceCwd(
+          destinationPath,
+          capturedRemoteServices,
+        );
+        if (destinationInspected.kind !== "native") {
+          return yield* new GitCommandError({
+            operation: "GitWorkflowService.createWorktree",
+            command: "git worktree add",
+            cwd: destinationPath,
+            detail:
+              destinationInspected.kind === "remote-invalid"
+                ? destinationInspected.detail
+                : "Local worktree creation is disabled for remote workspaces.",
+          });
+        }
+      }
+      return yield* ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
         Effect.andThen(gitManager.createWorktree(input, options)),
       );
     }),
@@ -525,9 +646,21 @@ export const make = Effect.gen(function* () {
       },
     ),
     removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function* (input) {
-      const targetPath = isNetworkPath(input.path)
+      const targetPath = isWindowsNetworkPath(input.path, path)
         ? input.path
         : path.resolve(input.cwd, input.path);
+      const targetInspected = yield* inspectRemoteWorkspaceCwd(targetPath, capturedRemoteServices);
+      if (targetInspected.kind !== "native") {
+        return yield* new GitCommandError({
+          operation: "GitWorkflowService.removeWorktree",
+          command: "git worktree remove",
+          cwd: input.cwd,
+          detail:
+            targetInspected.kind === "remote-invalid"
+              ? targetInspected.detail
+              : "Local worktree operations are disabled for remote workspaces.",
+        });
+      }
       const cwdMeta = yield* findNearestLocalGitMetadata(input.cwd).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),

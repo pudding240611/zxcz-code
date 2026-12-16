@@ -166,6 +166,12 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
       }),
     ),
   }),
+  Schema.Struct({
+    type: Schema.Literal("remote-workspace.stop"),
+    targetRunId: Schema.optional(RunId),
+    routeOwnerRunId: Schema.optional(RunId),
+    warnRunId: Schema.optional(RunId),
+  }),
 ]);
 export type OrchestrationEffectRequestV2 = typeof OrchestrationEffectRequestV2.Type;
 
@@ -191,6 +197,7 @@ export const PROCESS_BOUND_EFFECT_TYPES = [
   "provider-turn.steer",
   "provider-turn.restart",
   "runtime-request.respond",
+  "remote-workspace.stop",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
 export const OrchestrationEffectStatusV2 = Schema.Literals([

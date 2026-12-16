@@ -1,12 +1,16 @@
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { isNetworkPath, isUncPath } from "@t3tools/shared/path";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
-import { connectWorkspace } from "./RemotePolicy.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { type RemoteStopResult } from "./RemoteJobBridge.ts";
+import { connectWorkspace, type RemoteWorkspaceProxy } from "./RemotePolicy.ts";
 
 export const unavailable = () => ({ _tag: "RemoteWorkspaceUnavailable" as const });
 
@@ -26,7 +30,11 @@ const bindingSchema = Schema.Struct({
 export type RemoteBinding = typeof bindingSchema.Type;
 
 const decode = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Struct({ projects: Schema.Record(Schema.String, Schema.Unknown) })),
+  Schema.fromJsonString(
+    Schema.Struct({
+      projects: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+    }),
+  ),
 );
 
 function isSafeSegment(value: string): boolean {
@@ -93,7 +101,9 @@ export const loadBindings = Effect.fn("RemoteBinding.load")(function* () {
       () => Effect.undefined,
     ),
   );
-  return raw === undefined ? ({} as Record<string, unknown>) : (yield* decode(raw)).projects;
+  return raw === undefined
+    ? ({} as Record<string, unknown>)
+    : ((yield* decode(raw)).projects ?? {});
 });
 
 export interface SelectBindingOptions {
@@ -131,14 +141,78 @@ export function selectBinding(
   return isChild ? { ...binding, access: "read-only" as const } : binding;
 }
 
-type Proxy = Awaited<ReturnType<typeof connectWorkspace>>;
+type Proxy = RemoteWorkspaceProxy;
 interface RouteEntry {
+  readonly binding: RemoteBinding;
   readonly proxy: Proxy;
   readonly lease: symbol;
+  readonly ownerRunId: RunId | undefined;
+  released: boolean;
+  stopping: Promise<RemoteStopResult> | undefined;
+  unconfirmedStop: boolean;
+}
+
+const NOOP_STOP_RESULT: RemoteStopResult = {
+  attempted: false,
+  confirmed: true,
+  stoppedJobIds: [],
+};
+
+const UNCONFIRMED_STOP_RESULT: RemoteStopResult = {
+  attempted: true,
+  confirmed: false,
+  stoppedJobIds: [],
+  detail: "Remote runner did not confirm that running jobs stopped.",
+};
+
+export function awaitRemoteStopEffect(
+  stopPromise: Promise<RemoteStopResult>,
+): Effect.Effect<RemoteStopResult> {
+  return Effect.tryPromise({
+    try: () => stopPromise,
+    catch: () => UNCONFIRMED_STOP_RESULT,
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
+}
+
+export interface RemoteOwnedStopResult extends RemoteStopResult {
+  readonly matchedOwner: boolean;
+}
+
+export function prepareRemoteStopEffect(
+  routes: RemoteRoutes,
+  thread: ThreadId,
+): Effect.Effect<RemoteStopResult> {
+  return Effect.tryPromise({
+    try: () => routes.prepareStop(thread),
+    catch: () => UNCONFIRMED_STOP_RESULT,
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
+}
+
+export function prepareRemoteStopIfOwnedEffect(
+  routes: RemoteRoutes,
+  thread: ThreadId,
+  predicate: (ownerRunId: RunId | undefined) => boolean,
+): Effect.Effect<RemoteOwnedStopResult> {
+  return Effect.tryPromise({
+    try: () => routes.prepareStopIfOwned(thread, predicate),
+    catch: () => ({ ...UNCONFIRMED_STOP_RESULT, matchedOwner: true }),
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
+}
+
+export function prepareIdleRemoteStopEffect(
+  routes: RemoteRoutes,
+  thread: ThreadId,
+  expectedRunId?: RunId,
+): Effect.Effect<RemoteStopResult | undefined> {
+  return Effect.suspend(() => {
+    const stopPromise = routes.prepareIdleStop(thread, expectedRunId);
+    return stopPromise === undefined ? Effect.undefined : awaitRemoteStopEffect(stopPromise);
+  });
 }
 
 export class RemoteRoutes {
   private readonly routes = new Map<ThreadId, RouteEntry | null>();
+  private readonly pendingStopEntries = new Map<ThreadId, RouteEntry>();
   private readonly writers = new Map<string, symbol>();
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
@@ -151,38 +225,246 @@ export class RemoteRoutes {
   isKnownRemote(thread: ThreadId): boolean {
     return this.routes.has(thread);
   }
+  private pruneSettledPendingEntries(): void {
+    for (const [thread, pending] of this.pendingStopEntries.entries()) {
+      if (
+        pending.released &&
+        pending.stopping === undefined &&
+        !pending.unconfirmedStop &&
+        !pending.proxy.hasPendingStopWork?.()
+      ) {
+        this.pendingStopEntries.delete(thread);
+        if (
+          pending.binding.access === "write" &&
+          this.writers.get(pending.binding.remoteProject) === pending.lease
+        ) {
+          this.writers.delete(pending.binding.remoteProject);
+        }
+      }
+    }
+  }
+  hasUnconfirmedStop(thread: ThreadId): boolean {
+    this.pruneSettledPendingEntries();
+    return (
+      this.routes.get(thread)?.unconfirmedStop === true ||
+      this.pendingStopEntries.get(thread)?.unconfirmedStop === true
+    );
+  }
+  hasPendingStop(thread: ThreadId): boolean {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    return entry !== undefined
+      ? Boolean(entry.proxy.hasPendingStopWork?.()) ||
+          entry.unconfirmedStop ||
+          entry.stopping !== undefined
+      : false;
+  }
+  retireConfirmedRoute(thread: ThreadId): void {
+    const active = this.routes.get(thread);
+    if (active === undefined || active === null) return;
+    if (
+      active.stopping !== undefined ||
+      active.unconfirmedStop ||
+      Boolean(active.proxy.hasPendingStopWork?.())
+    ) {
+      return;
+    }
+    active.released = true;
+    active.proxy.fenceStop?.();
+    active.proxy.close();
+    this.routes.set(thread, null);
+    if (this.pendingStopEntries.get(thread)?.lease === active.lease) {
+      this.pendingStopEntries.delete(thread);
+    }
+    if (
+      active.binding.access === "write" &&
+      this.writers.get(active.binding.remoteProject) === active.lease
+    ) {
+      this.writers.delete(active.binding.remoteProject);
+    }
+  }
   markRemote(thread: ThreadId): void {
     if (!this.routes.has(thread)) {
       this.routes.set(thread, null);
     }
   }
-  bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy) {
+  private stopRouteEntry(thread: ThreadId, entry: RouteEntry): Promise<RemoteStopResult> {
+    entry.proxy.fenceStop?.();
+    if (!entry.stopping) {
+      entry.stopping = (
+        entry.proxy.stopJobs ? entry.proxy.stopJobs() : Promise.resolve(NOOP_STOP_RESULT)
+      )
+        .catch((): RemoteStopResult => ({
+          attempted: true,
+          confirmed: false,
+          stoppedJobIds: [],
+          detail: "Remote runner did not confirm that running jobs stopped.",
+        }))
+        .then((result) => {
+          entry.stopping = undefined;
+          const stillPending = Boolean(entry.proxy.hasPendingStopWork?.());
+          const confirmedClean = result.confirmed && !stillPending;
+          entry.unconfirmedStop = !confirmedClean;
+          if (confirmedClean) {
+            if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
+              this.pendingStopEntries.delete(thread);
+            }
+            if (
+              entry.released &&
+              entry.binding.access === "write" &&
+              this.writers.get(entry.binding.remoteProject) === entry.lease
+            ) {
+              this.writers.delete(entry.binding.remoteProject);
+            }
+            return result;
+          }
+          return {
+            ...result,
+            confirmed: false,
+            detail: result.detail ?? "Remote workspace still has pending work.",
+          };
+        })
+        .finally(() => {
+          entry.stopping = undefined;
+        });
+    }
+    return entry.stopping;
+  }
+  async prepareStop(thread: ThreadId): Promise<RemoteStopResult> {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    return entry ? this.stopRouteEntry(thread, entry) : NOOP_STOP_RESULT;
+  }
+  async prepareStopIfOwned(
+    thread: ThreadId,
+    predicate: (ownerRunId: RunId | undefined) => boolean,
+  ): Promise<RemoteOwnedStopResult> {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    if (!entry || !predicate(entry.ownerRunId)) {
+      return { ...NOOP_STOP_RESULT, matchedOwner: false };
+    }
+    const result = await this.stopRouteEntry(thread, entry);
+    return { ...result, matchedOwner: true };
+  }
+  getIdleStopOwnerRunId(thread: ThreadId): RunId | null | undefined {
+    this.pruneSettledPendingEntries();
+    if (this.hasActiveRoute(thread)) return undefined;
+    const pending = this.pendingStopEntries.get(thread);
+    if (!pending) return undefined;
+    return pending.ownerRunId ?? null;
+  }
+  getStopTargetOwnerRunId(thread: ThreadId): RunId | null | undefined {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    if (!entry) return undefined;
+    return entry.ownerRunId ?? null;
+  }
+  hasIdleStopTarget(thread: ThreadId, expectedRunId?: RunId): boolean {
+    this.pruneSettledPendingEntries();
+    if (this.hasActiveRoute(thread)) return false;
+    const pending = this.pendingStopEntries.get(thread);
+    if (!pending) return false;
+    if (
+      expectedRunId !== undefined &&
+      pending.ownerRunId !== undefined &&
+      pending.ownerRunId !== expectedRunId
+    ) {
+      return false;
+    }
+    return (
+      Boolean(pending.proxy.hasPendingStopWork?.()) ||
+      pending.unconfirmedStop ||
+      pending.stopping !== undefined
+    );
+  }
+  prepareIdleStop(thread: ThreadId, expectedRunId?: RunId): Promise<RemoteStopResult> | undefined {
+    if (!this.hasIdleStopTarget(thread, expectedRunId)) return undefined;
+    const pending = this.pendingStopEntries.get(thread);
+    return pending ? this.stopRouteEntry(thread, pending) : undefined;
+  }
+  bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy, ownerRunId?: RunId) {
+    this.pruneSettledPendingEntries();
     const target = binding.remoteProject;
     const current = this.routes.get(thread);
-    if (
-      (current !== undefined && current !== null) ||
-      (binding.access === "write" && this.writers.has(target))
-    )
+    const priorPending = this.pendingStopEntries.get(thread);
+    if (current !== undefined && current !== null) {
       throw new Error("Remote workspace busy");
+    }
+    if (
+      priorPending !== undefined &&
+      (priorPending.binding.remoteProject !== target ||
+        priorPending.stopping !== undefined ||
+        priorPending.unconfirmedStop ||
+        binding.access !== "write")
+    ) {
+      throw new Error("Remote workspace busy");
+    }
+    const writerLease = this.writers.get(target);
+    const writerOwnedByPriorSameThread =
+      priorPending !== undefined &&
+      (writerLease === undefined || writerLease === priorPending.lease);
+    if (binding.access === "write" && writerLease !== undefined && !writerOwnedByPriorSameThread) {
+      throw new Error("Remote workspace busy");
+    }
+    if (priorPending !== undefined) {
+      const pendingState = priorPending.proxy.exportPendingState?.();
+      if (pendingState) {
+        proxy.adoptPendingState?.(pendingState);
+      }
+      this.pendingStopEntries.delete(thread);
+    }
     const lease = Symbol("remote-route-lease");
-    if (binding.access === "write") this.writers.set(target, lease);
-    this.routes.set(thread, { proxy, lease });
-    let released = false;
+    if (binding.access === "write") {
+      this.writers.set(target, lease);
+    }
+    const entry: RouteEntry = {
+      binding,
+      proxy,
+      lease,
+      ownerRunId,
+      released: false,
+      stopping: undefined,
+      unconfirmedStop: false,
+    };
+    this.routes.set(thread, entry);
     return () => {
-      if (released) return;
-      released = true;
+      if (entry.released) return;
+      entry.released = true;
+      proxy.fenceStop?.();
       proxy.close();
       // Only clear if this lease still owns the route/writer lock so stale attempts cannot evict newer ones.
       if (this.routes.get(thread)?.lease === lease) this.routes.set(thread, null);
-      if (binding.access === "write" && this.writers.get(target) === lease) {
+      const hasPending = Boolean(proxy.hasPendingStopWork?.()) || entry.unconfirmedStop;
+      if (hasPending || entry.stopping) {
+        this.pendingStopEntries.set(thread, entry);
+      }
+      // Keep the exclusive writer lock until active/unconfirmed remote work settles cleanly.
+      if (
+        !entry.stopping &&
+        !hasPending &&
+        entry.binding.access === "write" &&
+        this.writers.get(target) === lease
+      ) {
         this.writers.delete(target);
       }
     };
   }
 }
 
-export const prepareRemote = Effect.fn("RemoteBinding.prepare")(function* (
-  binding: RemoteBinding,
+export const readValidatedRemoteToken = Effect.fn("RemoteBinding.validateTarget")(function* (
   cwd: string,
   projectId?: ProjectId,
 ) {
@@ -230,8 +512,490 @@ export const prepareRemote = Effect.fn("RemoteBinding.prepare")(function* (
   if (!SAFE_TOKEN.test(token)) {
     return yield* Effect.fail(unavailable());
   }
+  return token;
+});
+
+export const prepareRemote = Effect.fn("RemoteBinding.prepare")(function* (
+  binding: RemoteBinding,
+  cwd: string,
+  projectId?: ProjectId,
+) {
+  const token = yield* readValidatedRemoteToken(cwd, projectId);
   return yield* Effect.tryPromise({
     try: () => connectWorkspace(binding, token),
     catch: unavailable,
   });
 });
+
+type RemoteWorkspaceInspection =
+  | { readonly kind: "native" }
+  | { readonly kind: "remote-invalid"; readonly detail: string }
+  | {
+      readonly kind: "remote-valid";
+      readonly projectId: ProjectId;
+      readonly cwd: string;
+      readonly binding: RemoteBinding;
+    };
+
+function isSameOrInsidePath(path: Path.Path, root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function extractPlaceholderProjectId(candidate: string): ProjectId | undefined {
+  const match = /(?:^|[\\/])\.zxcz-remote[\\/]([^\\/]+)/.exec(candidate);
+  const projectId = match?.[1];
+  return projectId && projectId !== "." && projectId !== ".."
+    ? (projectId as ProjectId)
+    : undefined;
+}
+
+export function isWindowsNetworkPath(value: string, path: Path.Path): boolean {
+  return isUncPath(value) || (path.sep === "\\" && isNetworkPath(value));
+}
+
+function splitPathSegments(path: Path.Path, raw: string): string[] {
+  return (path.sep === "\\" ? raw.split(/[\\/]+/) : raw.split(/\/+/)).filter(
+    (segment) => segment.length > 0 && segment !== ".",
+  );
+}
+
+function expandHomeIfPresent(value: string, homeDirectory: string): string {
+  const trimmed = value.trim();
+  if (trimmed === "~") return homeDirectory;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    const trimmedBase =
+      homeDirectory !== "/" &&
+      !/^[a-zA-Z]:[\\/]$/.test(homeDirectory) &&
+      (homeDirectory.endsWith("/") || homeDirectory.endsWith("\\"))
+        ? homeDirectory.slice(0, -1)
+        : homeDirectory;
+    const needsSep = !trimmedBase.endsWith("/") && !trimmedBase.endsWith("\\");
+    return needsSep
+      ? `${trimmedBase}${trimmed[1]!}${trimmed.slice(2)}`
+      : `${trimmedBase}${trimmed.slice(2)}`;
+  }
+  return value;
+}
+
+type SafeReadLinkResult =
+  | { readonly kind: "link"; readonly target: string }
+  | { readonly kind: "not-found" }
+  | { readonly kind: "other" };
+
+const safeReadLink = (
+  fs: FileSystem.FileSystem,
+  target: string,
+): Effect.Effect<SafeReadLinkResult> =>
+  typeof fs.readLink === "function"
+    ? Effect.suspend(() => fs.readLink(target)).pipe(
+        Effect.result,
+        Effect.map((res): SafeReadLinkResult => {
+          if (res._tag === "Success") return { kind: "link", target: res.success };
+          const reasonTag = (res.failure as { readonly reason?: { readonly _tag?: string } })
+            ?.reason?._tag;
+          return reasonTag === "NotFound" ? { kind: "not-found" } : { kind: "other" };
+        }),
+        Effect.catchDefect(() => Effect.succeed<SafeReadLinkResult>({ kind: "other" })),
+      )
+    : Effect.succeed<SafeReadLinkResult>({ kind: "other" });
+
+const safeRealPath = (fs: FileSystem.FileSystem, target: string) =>
+  typeof fs.realPath === "function"
+    ? Effect.suspend(() => fs.realPath(target)).pipe(
+        Effect.option,
+        Effect.catchDefect(() => Effect.succeed(Option.none<string>())),
+      )
+    : typeof fs.exists === "function"
+      ? Effect.suspend(() => fs.exists(target)).pipe(
+          Effect.map((exists) => (exists ? Option.some(target) : Option.none<string>())),
+          Effect.orElseSucceed(() => Option.none<string>()),
+          Effect.catchDefect(() => Effect.succeed(Option.none<string>())),
+        )
+      : Effect.succeed(Option.none<string>());
+
+const MAX_SYMLINK_HOPS = 40;
+const MAX_RESOLVE_STEPS = 4_096;
+
+const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPath")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  rawTargetPath: string,
+) {
+  if (rawTargetPath.length > MAX_RESOLVE_STEPS) {
+    return {
+      resolvedPath: rawTargetPath,
+      exhausted: true,
+      symlinkExhausted: false,
+      hitNetworkPath: false,
+    } as const;
+  }
+  const parsed = path.parse(rawTargetPath);
+  let current = parsed.root || path.sep;
+  const queue = splitPathSegments(path, rawTargetPath.slice(parsed.root.length));
+  let hops = 0;
+  let steps = 0;
+  while (queue.length > 0) {
+    steps += 1;
+    if (steps > MAX_RESOLVE_STEPS) {
+      return {
+        resolvedPath: rawTargetPath,
+        exhausted: true,
+        symlinkExhausted: hops > 0,
+        hitNetworkPath: false,
+      } as const;
+    }
+    const segment = queue.shift()!;
+    if (segment === "..") {
+      current = path.dirname(current);
+      continue;
+    }
+    const nextPath = path.join(current, segment);
+    const linkRes = yield* safeReadLink(fs, nextPath);
+    if (linkRes.kind === "link") {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) {
+        return {
+          resolvedPath: rawTargetPath,
+          exhausted: true,
+          symlinkExhausted: true,
+          hitNetworkPath: false,
+        } as const;
+      }
+      const linkTarget = linkRes.target;
+      if (isWindowsNetworkPath(linkTarget, path)) {
+        return {
+          resolvedPath: rawTargetPath,
+          exhausted: false,
+          symlinkExhausted: false,
+          hitNetworkPath: true,
+        } as const;
+      }
+      if (path.isAbsolute(linkTarget)) {
+        const parsedLink = path.parse(linkTarget);
+        if (isWindowsNetworkPath(parsedLink.root, path)) {
+          return {
+            resolvedPath: rawTargetPath,
+            exhausted: false,
+            symlinkExhausted: false,
+            hitNetworkPath: true,
+          } as const;
+        }
+        current =
+          parsedLink.root === path.sep && path.sep === "\\"
+            ? path.parse(current).root || parsedLink.root
+            : parsedLink.root || path.sep;
+        queue.unshift(...splitPathSegments(path, linkTarget.slice(parsedLink.root.length)));
+      } else {
+        queue.unshift(...splitPathSegments(path, linkTarget));
+      }
+      continue;
+    }
+    if (linkRes.kind === "not-found") {
+      current = nextPath;
+      continue;
+    }
+    const realNext = yield* safeRealPath(fs, nextPath);
+    current = Option.isSome(realNext) ? realNext.value : nextPath;
+  }
+  return {
+    resolvedPath: current,
+    exhausted: false,
+    symlinkExhausted: false,
+    hitNetworkPath: false,
+  } as const;
+});
+
+const hasRemotePlaceholderPrefix = Effect.fn("RemoteBinding.hasPlaceholderPrefix")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  rawTargetPath: string,
+) {
+  if (rawTargetPath.length > MAX_RESOLVE_STEPS) return true;
+  const resolved = yield* resolveRealPathOrNearestAncestor(fs, path, rawTargetPath);
+  return (
+    resolved.symlinkExhausted ||
+    resolved.hitNetworkPath ||
+    isRemotePlaceholderPath(resolved.resolvedPath)
+  );
+});
+
+export interface CapturedRemoteServices {
+  readonly fileSystem: Option.Option<FileSystem.FileSystem>;
+  readonly path: Option.Option<Path.Path>;
+  readonly serverConfig: Option.Option<ServerConfig["Service"]>;
+  readonly projectStore: Option.Option<ProjectStore.ProjectStoreV2["Service"]>;
+  readonly homeDirectory?: string | undefined;
+}
+
+export const captureOptionalRemoteServices = (): Effect.Effect<CapturedRemoteServices> =>
+  Effect.all({
+    fileSystem: Effect.serviceOption(FileSystem.FileSystem),
+    path: Effect.serviceOption(Path.Path),
+    serverConfig: Effect.serviceOption(ServerConfig),
+    projectStore: Effect.serviceOption(ProjectStore.ProjectStoreV2),
+    homeDirectory: HostProcess.HomeDirectory,
+  });
+
+export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(function* (
+  rawInputCwd: string,
+  captured?: CapturedRemoteServices | undefined,
+): Effect.fn.Return<RemoteWorkspaceInspection> {
+  const fsOpt = Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () =>
+    captured ? captured.fileSystem : Option.none(),
+  );
+  const pathOpt = Option.orElse(yield* Effect.serviceOption(Path.Path), () =>
+    captured ? captured.path : Option.none(),
+  );
+  const configOpt = Option.orElse(yield* Effect.serviceOption(ServerConfig), () =>
+    captured ? captured.serverConfig : Option.none(),
+  );
+  const projectsOpt = Option.orElse(yield* Effect.serviceOption(ProjectStore.ProjectStoreV2), () =>
+    captured ? captured.projectStore : Option.none(),
+  );
+
+  const callHome = yield* HostProcess.HomeDirectory;
+  const defaultHome = HostProcess.HomeDirectory.defaultValue();
+  const effectiveHome = callHome !== defaultHome ? callHome : (captured?.homeDirectory ?? callHome);
+  const rawCwd = expandHomeIfPresent(rawInputCwd, effectiveHome);
+
+  if (Option.isNone(fsOpt) || Option.isNone(pathOpt) || Option.isNone(configOpt)) {
+    return isRemotePlaceholderPath(rawInputCwd) || isRemotePlaceholderPath(rawCwd)
+      ? { kind: "remote-invalid", detail: "Remote workspace configuration is unavailable." }
+      : { kind: "native" };
+  }
+
+  const fs = fsOpt.value;
+  const path = pathOpt.value;
+  const networkPath = isWindowsNetworkPath(rawCwd, path);
+  const normalizedCwd = networkPath ? rawCwd : path.resolve(rawCwd);
+  const uncollapsedCwd = networkPath
+    ? rawCwd
+    : path.isAbsolute(rawCwd)
+      ? rawCwd
+      : `${path.resolve(".")}${path.sep}${rawCwd}`;
+  const bindingsResult = yield* loadBindings().pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+    Effect.provideService(ServerConfig, configOpt.value),
+    Effect.result,
+  );
+  if (bindingsResult._tag === "Failure") {
+    return {
+      kind: "remote-invalid",
+      detail: "Remote workspace configuration is unreadable or invalid.",
+    };
+  }
+  const bindings = bindingsResult.success;
+  const hasBindings = Object.keys(bindings).length > 0;
+  let realCwd = normalizedCwd;
+  if (!networkPath && path.isAbsolute(uncollapsedCwd)) {
+    const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, uncollapsedCwd);
+    if (resolvedCwd.hitNetworkPath) {
+      return {
+        kind: "remote-invalid",
+        detail: "Workspace symlink targets an unsupported network path.",
+      };
+    }
+    if (resolvedCwd.exhausted) {
+      if (
+        !resolvedCwd.symlinkExhausted &&
+        !hasBindings &&
+        !isRemotePlaceholderPath(rawInputCwd) &&
+        !isRemotePlaceholderPath(rawCwd) &&
+        !isRemotePlaceholderPath(normalizedCwd) &&
+        !(yield* hasRemotePlaceholderPrefix(fs, path, uncollapsedCwd))
+      ) {
+        return { kind: "native" };
+      }
+      return {
+        kind: "remote-invalid",
+        detail: resolvedCwd.symlinkExhausted
+          ? "Workspace path exceeds maximum symlink resolution depth."
+          : "Workspace path exceeds maximum unresolved directory depth.",
+      };
+    }
+    realCwd = resolvedCwd.resolvedPath;
+  }
+  const placeholderDetected =
+    isRemotePlaceholderPath(rawInputCwd) ||
+    isRemotePlaceholderPath(rawCwd) ||
+    isRemotePlaceholderPath(normalizedCwd) ||
+    isRemotePlaceholderPath(realCwd);
+  if (!placeholderDetected && !hasBindings) {
+    return { kind: "native" };
+  }
+
+  let matchedProject: ProjectStore.ProjectRow | undefined;
+  if (Option.isSome(projectsOpt)) {
+    const listResult = yield* projectsOpt.value.list({ includeDeleted: true }).pipe(Effect.result);
+    if (listResult._tag === "Failure") {
+      return {
+        kind: "remote-invalid",
+        detail: "Remote workspace project store is unavailable.",
+      };
+    }
+    const allRows = listResult.success;
+    const boundRealRoots = new Map<ProjectId, string>();
+    for (const row of allRows) {
+      if (Object.hasOwn(bindings, row.projectId) && !boundRealRoots.has(row.projectId)) {
+        const expandedRowRoot = expandHomeIfPresent(row.workspaceRoot, effectiveHome);
+        const root = isWindowsNetworkPath(expandedRowRoot, path)
+          ? expandedRowRoot
+          : path.resolve(expandedRowRoot);
+        const uncollapsedRowRoot = isWindowsNetworkPath(expandedRowRoot, path)
+          ? expandedRowRoot
+          : path.isAbsolute(expandedRowRoot)
+            ? expandedRowRoot
+            : `${path.resolve(".")}${path.sep}${expandedRowRoot}`;
+        const resolvedRoot =
+          path.isAbsolute(root) && !isWindowsNetworkPath(expandedRowRoot, path)
+            ? (yield* resolveRealPathOrNearestAncestor(fs, path, uncollapsedRowRoot)).resolvedPath
+            : root;
+        boundRealRoots.set(row.projectId, resolvedRoot);
+      }
+    }
+    const rowMatches = (row: ProjectStore.ProjectRow) => {
+      const root = path.resolve(expandHomeIfPresent(row.workspaceRoot, effectiveHome));
+      const realRoot = boundRealRoots.get(row.projectId) ?? root;
+      return (
+        row.workspaceRoot === rawCwd ||
+        row.workspaceRoot === rawInputCwd ||
+        root === normalizedCwd ||
+        root === realCwd ||
+        realRoot === normalizedCwd ||
+        realRoot === realCwd ||
+        (Object.hasOwn(bindings, row.projectId) &&
+          (isSameOrInsidePath(path, root, normalizedCwd) ||
+            isSameOrInsidePath(path, root, realCwd) ||
+            isSameOrInsidePath(path, realRoot, normalizedCwd) ||
+            isSameOrInsidePath(path, realRoot, realCwd)))
+      );
+    };
+    matchedProject =
+      allRows.find(
+        (row) =>
+          row.deletedAt === null && Object.hasOwn(bindings, row.projectId) && rowMatches(row),
+      ) ??
+      allRows.find((row) => Object.hasOwn(bindings, row.projectId) && rowMatches(row)) ??
+      allRows.find((row) => row.deletedAt === null && rowMatches(row)) ??
+      allRows.find(rowMatches);
+  }
+
+  const resolvedProjectId =
+    matchedProject?.projectId ??
+    extractPlaceholderProjectId(realCwd) ??
+    extractPlaceholderProjectId(normalizedCwd) ??
+    extractPlaceholderProjectId(rawCwd);
+
+  const boundInConfig =
+    resolvedProjectId !== undefined && Object.hasOwn(bindings, resolvedProjectId);
+  if (!placeholderDetected && !boundInConfig) {
+    return { kind: "native" };
+  }
+
+  if (resolvedProjectId === undefined) {
+    return { kind: "remote-invalid", detail: "Remote workspace placeholder path is invalid." };
+  }
+  const binding = normalizedBinding(bindings[resolvedProjectId]);
+  if (!binding) {
+    return {
+      kind: "remote-invalid",
+      detail: "Remote workspace binding is missing, retired, or invalid.",
+    };
+  }
+  if (!isValidPlaceholderPath(normalizedCwd, resolvedProjectId) || normalizedCwd !== realCwd) {
+    return {
+      kind: "remote-invalid",
+      detail: "Remote workspace root must be an unescaped .zxcz-remote placeholder directory.",
+    };
+  }
+  if (
+    matchedProject &&
+    path.resolve(expandHomeIfPresent(matchedProject.workspaceRoot, effectiveHome)) !== normalizedCwd
+  ) {
+    return {
+      kind: "remote-invalid",
+      detail: "Remote workspace project root does not match its placeholder directory.",
+    };
+  }
+  return {
+    kind: "remote-valid",
+    projectId: resolvedProjectId,
+    cwd: normalizedCwd,
+    binding,
+  };
+});
+
+export const isRemoteThreadOrCwdTarget = Effect.fn("RemoteBinding.isRemoteThreadOrCwdTarget")(
+  function* (input: {
+    readonly thread?:
+      | { readonly projectId: ProjectId; readonly worktreePath: string | null }
+      | null
+      | undefined;
+    readonly cwd?: string | undefined;
+    readonly worktreePath?: string | null | undefined;
+    readonly captured?: CapturedRemoteServices | undefined;
+  }) {
+    if (isRemotePlaceholderPath(input.cwd) || isRemotePlaceholderPath(input.worktreePath)) {
+      return true;
+    }
+    if (input.cwd !== undefined) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(input.cwd, input.captured);
+      if (inspected.kind !== "native") return true;
+    }
+    if (typeof input.worktreePath === "string") {
+      const inspected = yield* inspectRemoteWorkspaceCwd(input.worktreePath, input.captured);
+      if (inspected.kind !== "native") return true;
+    }
+    if (!input.thread) return false;
+    if (isRemotePlaceholderPath(input.thread.worktreePath)) return true;
+    const fsOpt = Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () =>
+      input.captured ? input.captured.fileSystem : Option.none(),
+    );
+    const pathOpt = Option.orElse(yield* Effect.serviceOption(Path.Path), () =>
+      input.captured ? input.captured.path : Option.none(),
+    );
+    const configOpt = Option.orElse(yield* Effect.serviceOption(ServerConfig), () =>
+      input.captured ? input.captured.serverConfig : Option.none(),
+    );
+    const projectsOpt = Option.orElse(
+      yield* Effect.serviceOption(ProjectStore.ProjectStoreV2),
+      () => (input.captured ? input.captured.projectStore : Option.none()),
+    );
+    let projectRoot: string | undefined;
+    if (Option.isSome(projectsOpt)) {
+      const projectRow = yield* projectsOpt.value
+        .get(input.thread.projectId, { includeDeleted: true })
+        .pipe(Effect.result);
+      if (projectRow._tag === "Failure") return true;
+      projectRoot = Option.getOrUndefined(projectRow.success)?.workspaceRoot;
+    }
+    if (isRemotePlaceholderPath(projectRoot)) return true;
+    if (Option.isNone(configOpt) || Option.isNone(fsOpt) || Option.isNone(pathOpt)) {
+      return false;
+    }
+    const bindingsResult = yield* loadBindings().pipe(
+      Effect.provideService(ServerConfig, configOpt.value),
+      Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+      Effect.provideService(Path.Path, pathOpt.value),
+      Effect.result,
+    );
+    if (bindingsResult._tag === "Failure") return true;
+    if (
+      isRemoteProjectOrPlaceholder(
+        bindingsResult.success,
+        input.thread.projectId,
+        projectRoot,
+        input.thread.worktreePath,
+      )
+    ) {
+      return true;
+    }
+    if (typeof projectRoot === "string") {
+      const rootInspected = yield* inspectRemoteWorkspaceCwd(projectRoot, input.captured);
+      if (rootInspected.kind !== "native") return true;
+    }
+    return false;
+  },
+);

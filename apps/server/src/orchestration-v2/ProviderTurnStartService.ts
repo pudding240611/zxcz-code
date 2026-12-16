@@ -1442,46 +1442,6 @@ export const layer: Layer.Layer<
         return;
       }
       const privateThread = continuation.success;
-      if (remote && routes && cwd && !lease.release) {
-        const policy = resolvedPolicy.success;
-        if (policy.cwd !== cwd || policy.workspace?.extraRoots.length) return yield* failRemote();
-        const effective =
-          policy.runtimeMode === "full-access" && policy.interactionMode !== "plan"
-            ? remote
-            : { ...remote, access: "read-only" as const };
-        const prepared = yield* inWorkspace(
-          RemoteBinding.prepareRemote(effective, cwd, projectId),
-        ).pipe(Effect.option);
-        if (Option.isNone(prepared)) return yield* failRemote();
-        const acquired = yield* Effect.try({
-          try: () => {
-            lease.release = routes.bind(threadId, effective, prepared.value);
-          },
-          catch: RemoteBinding.unavailable,
-        }).pipe(Effect.result);
-        if (acquired._tag === "Failure") {
-          prepared.value.close();
-          return yield* failRemote();
-        }
-      }
-      const resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = remote
-        ? {
-            ...resolvedPolicy.success,
-            remoteWorkspace: true,
-            runtimeMode: "approval-required",
-            maxRuntimeMode: "approval-required",
-            sandboxPolicy: { type: "readOnly" },
-            approvalPolicy: "never",
-          }
-        : resolvedPolicy.success;
-      if (!(yield* isCurrentAttemptInStatus("starting"))) return;
-      const existingSessionProjection = projection.providerSessions.find(
-        (candidate) => candidate.id === providerSessionId,
-      );
-      // A run that ended without completing can leave its provider turn projected as
-      // running when the agent ignored Stop or an interrupt timed out. Every attempt
-      // of such a run owns a possible abandoned turn, including attempts a steering
-      // restart superseded, and the session cannot be reused until those turns stop.
       const abandonedTurns = abandonedProviderTurns(projection, run, providerThread.id);
       const abandonedTurn = abandonedTurns.at(-1)?.turn;
       let providerTurns = projection.providerTurns;
@@ -1490,7 +1450,7 @@ export const layer: Layer.Layer<
         if (Option.isSome(liveSession)) {
           // The run already ended without stopping its provider — a failed start, an
           // ignored Stop, or an interrupt that never confirmed. Recover that exact
-          // turn before reusing its native conversation.
+          // turn before stopping/binding remote routes or reusing its native conversation.
           const recovered = yield* Effect.result(
             liveSession.value.interruptTurn({
               providerThread,
@@ -1536,6 +1496,76 @@ export const layer: Layer.Layer<
         );
         providerTurns = providerTurns.map((turn) => repairedTurns.get(turn.id) ?? turn);
       }
+      const effectiveRemoteBinding =
+        remote &&
+        resolvedPolicy.success.runtimeMode === "full-access" &&
+        resolvedPolicy.success.interactionMode !== "plan"
+          ? remote
+          : remote
+            ? { ...remote, access: "read-only" as const }
+            : undefined;
+      if (
+        !lease.release &&
+        routes &&
+        (abandonedTurn !== undefined ||
+          routes.hasUnconfirmedStop(threadId) ||
+          routes.hasActiveRoute(threadId) ||
+          ((effectiveRemoteBinding === undefined || effectiveRemoteBinding.access !== "write") &&
+            routes.hasPendingStop(threadId)))
+      ) {
+        if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+        const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(routes, threadId);
+        if (!remoteStop.confirmed) {
+          const recoveryError = new ProviderTurnStartError({
+            runId: run.id,
+            attemptId: attempt.id,
+            rootNodeId: rootNode.id,
+            cause: new Error(
+              remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+            ),
+          });
+          if (input.willRetry === true) return yield* recoveryError;
+          yield* settleStartFailure({
+            signal: "provider-turn-recovery-failure",
+            title: "Provider turn recovery failed",
+            error: recoveryError,
+          });
+          return;
+        }
+        routes.retireConfirmedRoute(threadId);
+      }
+      if (effectiveRemoteBinding && routes && cwd && !lease.release) {
+        const policy = resolvedPolicy.success;
+        if (policy.cwd !== cwd || policy.workspace?.extraRoots.length) return yield* failRemote();
+        const prepared = yield* inWorkspace(
+          RemoteBinding.prepareRemote(effectiveRemoteBinding, cwd, projectId),
+        ).pipe(Effect.option);
+        if (Option.isNone(prepared)) return yield* failRemote();
+        const acquired = yield* Effect.try({
+          try: () => {
+            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id);
+          },
+          catch: RemoteBinding.unavailable,
+        }).pipe(Effect.result);
+        if (acquired._tag === "Failure") {
+          prepared.value.close();
+          return yield* failRemote();
+        }
+      }
+      const resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = remote
+        ? {
+            ...resolvedPolicy.success,
+            remoteWorkspace: true,
+            runtimeMode: "approval-required",
+            maxRuntimeMode: "approval-required",
+            sandboxPolicy: { type: "readOnly" },
+            approvalPolicy: "never",
+          }
+        : resolvedPolicy.success;
+      if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      const existingSessionProjection = projection.providerSessions.find(
+        (candidate) => candidate.id === providerSessionId,
+      );
       const sourceOrdinalWithinScope = yield* findBaselineSourceOrdinal(
         projection.runs,
         run,

@@ -819,6 +819,10 @@ const layerBase: Layer.Layer<
       Effect.fnUntraced(function* (commandId: CommandId) {
         const existing = yield* commandReceipts.getByCommandId(commandId);
         if (Option.isNone(existing)) {
+          const projectReceipt = yield* commandReceipts.getProjectByCommandId(commandId);
+          if (Option.isSome(projectReceipt)) {
+            return yield* Effect.fail("Conflicting receipt is not a thread command receipt.");
+          }
           return yield* Effect.die(
             new Error(`Command receipt ${commandId} disappeared during its transaction.`),
           );
@@ -847,7 +851,15 @@ const layerBase: Layer.Layer<
           });
           if (!reserved) {
             const existing = yield* existingCommandResult(input.commandId);
-            return { ...existing, committed: false as const, cancelledEffectIds: [] };
+            if (
+              !(
+                existing.receipt.threadId === input.threadId &&
+                existing.receipt.commandType === input.commandType &&
+                CommandReceiptStore.isOrchestratorPendingRemoteStopError(existing.receipt.error)
+              )
+            ) {
+              return { ...existing, committed: false as const, cancelledEffectIds: [] };
+            }
           }
 
           // Planning does not lock the source. Once deletion commits, maintenance
@@ -992,6 +1004,15 @@ const layerBase: Layer.Layer<
             return receipt;
           }
           const existing = yield* commandReceipts.getByCommandId(input.commandId);
+          if (
+            Option.isSome(existing) &&
+            existing.value.threadId === input.threadId &&
+            existing.value.commandType === input.commandType &&
+            CommandReceiptStore.isOrchestratorPendingRemoteStopError(existing.value.error)
+          ) {
+            yield* commandReceipts.upsert(receipt);
+            return receipt;
+          }
           return Option.getOrElse(existing, () => receipt);
         }),
       );

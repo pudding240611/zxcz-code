@@ -37,6 +37,7 @@ import * as SourceControlProvider from "@t3tools/source-control-core/server/Sour
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
@@ -206,6 +207,41 @@ export const make = Effect.gen(function* () {
   const git = yield* GitVcsDriver.GitVcsDriver;
   const path = yield* Path.Path;
   const providers = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
+  const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
+
+  const assertNotRemotePath = Effect.fnUntraced(function* (input: {
+    readonly candidatePath: string;
+    readonly operation: string;
+    readonly provider: SourceControlProviderKind;
+    readonly detail: string;
+  }) {
+    const rawCandidate = input.candidatePath.trim();
+    const rawInspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+      rawCandidate,
+      capturedRemoteServices,
+    );
+    if (rawInspected.kind !== "native") {
+      return yield* new SourceControlRepositoryError({
+        operation: input.operation,
+        provider: input.provider,
+        detail: input.detail,
+      });
+    }
+    const resolved = path.resolve(expandHomePath(rawCandidate, yield* HostProcess.HomeDirectory));
+    if (resolved !== rawCandidate) {
+      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        resolved,
+        capturedRemoteServices,
+      );
+      if (inspected.kind !== "native") {
+        return yield* new SourceControlRepositoryError({
+          operation: input.operation,
+          provider: input.provider,
+          detail: input.detail,
+        });
+      }
+    }
+  });
 
   const ensureConcreteProvider = (input: {
     readonly operation: string;
@@ -300,6 +336,12 @@ export const make = Effect.gen(function* () {
   const prepareClone = Effect.fn("SourceControlRepositoryService.prepareClone")(function* (
     input: SourceControlCloneRepositoryInput,
   ) {
+    yield* assertNotRemotePath({
+      candidatePath: input.destinationPath,
+      operation: "cloneRepository",
+      provider: input.provider ?? SourceControlProviderKind.make("unknown"),
+      detail: "Local repository cloning is disabled for remote workspaces.",
+    });
     const preparedDestination = yield* prepareDestination(input.destinationPath);
     let repository: SourceControlRepositoryInfo | null = null;
     let remoteUrl = input.remoteUrl?.trim() ?? null;
@@ -486,7 +528,19 @@ export const make = Effect.gen(function* () {
   const discardClone = Effect.fn("SourceControlRepositoryService.discardClone")(function* (
     destinationPath: string,
   ) {
+    yield* assertNotRemotePath({
+      candidatePath: destinationPath,
+      operation: "discardClone",
+      provider: SourceControlProviderKind.make("unknown"),
+      detail: "Local clone cleanup is disabled for remote workspaces.",
+    });
     const normalized = yield* normalizeDestinationPath(destinationPath);
+    yield* assertNotRemotePath({
+      candidatePath: normalized,
+      operation: "discardClone",
+      provider: SourceControlProviderKind.make("unknown"),
+      detail: "Local clone cleanup is disabled for remote workspaces.",
+    });
     // Only .git-bearing partial clones may be deleted; other files arrived after the empty-directory check.
     // Missing destinations are already discarded; other read failures must refuse removal.
     const entries = yield* fileSystem.readDirectory(normalized).pipe(
@@ -529,6 +583,12 @@ export const make = Effect.gen(function* () {
 
   const publishRepository = Effect.fn("SourceControlRepositoryService.publishRepository")(
     function* (input: SourceControlPublishRepositoryInput) {
+      yield* assertNotRemotePath({
+        candidatePath: input.cwd,
+        operation: "publishRepository",
+        provider: input.provider,
+        detail: "Publishing local repositories is disabled for remote workspaces.",
+      });
       const providerKind = yield* ensureConcreteProvider({
         operation: "publishRepository",
         provider: input.provider,
