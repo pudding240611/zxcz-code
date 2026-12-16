@@ -6071,6 +6071,222 @@ effectIt.effect(
           );
         }
 
+        // 2f. Cancelling a queued follow-up run does not break pending run.interrupt recovery across any retry path,
+        //     and a colliding thread.stop does not overwrite the pending run.interrupt reservation.
+        for (const [tag, withRunId] of [
+          ["disp", true],
+          ["int-with-id", true],
+          ["int-no-id", false],
+        ] as const) {
+          const tCancelFollow = ThreadId.make(`thread-cancel-followup-${tag}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:cf:${tag}`),
+            threadId: tCancelFollow,
+            projectId,
+            title: `Cancel Followup ${tag}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`send:cf:${tag}:a`),
+            threadId: tCancelFollow,
+            messageId: MessageId.make(`msg:cf:${tag}:a`),
+            text: "run A",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const runCfA = (yield* orchestrator.getThreadProjection(tCancelFollow)).runs.at(-1)!;
+          const pxCfA = yield* bindAndRun(
+            tCancelFollow,
+            runCfA.id,
+            `wc_job_cf_${tag}`,
+            `s-cf-${tag}`,
+            `agent:seattle:cf-${tag}`,
+          );
+          yield* sql`
+            CREATE TEMP TRIGGER reject_cf_receipt_update
+            BEFORE UPDATE ON orchestration_command_receipts
+            BEGIN
+              SELECT RAISE(ABORT, 'cf update blocked');
+            END;
+          `;
+          const cmdCfInt = CommandId.make(`cmd:cf-int:${tag}`);
+          const cfFirstErr = yield* Effect.flip(
+            tm.interruptThread({
+              projectId,
+              commandId: cmdCfInt,
+              threadId: tCancelFollow,
+              runId: runCfA.id,
+            }),
+          );
+          expect(cfFirstErr._tag).toBe("OrchestratorDispatchError");
+          yield* sql`DROP TRIGGER reject_cf_receipt_update;`;
+
+          // Queue follow-up Run B, then cancel it before it ever starts.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`send:cf:${tag}:b`),
+            threadId: tCancelFollow,
+            messageId: MessageId.make(`msg:cf:${tag}:b`),
+            text: "queued run B",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const runCfB = (yield* orchestrator.getThreadProjection(tCancelFollow)).runs.find(
+            (r) => r.status === "queued",
+          )!;
+          yield* orchestrator.dispatch({
+            type: "queued-run.cancel",
+            commandId: CommandId.make(`cancel:cf:${tag}:b`),
+            threadId: tCancelFollow,
+            runId: runCfB.id,
+          });
+
+          // Colliding thread.stop with cmdCfInt fails without destroying Run A's reservation.
+          const collideStopErr = yield* Effect.flip(
+            orchestrator.dispatch({
+              type: "thread.stop",
+              commandId: cmdCfInt,
+              threadId: tCancelFollow,
+            }),
+          );
+          expect(collideStopErr._tag).toBe("OrchestratorDispatchError");
+          const receiptBeforeRetry = yield* receipts.getByCommandId(cmdCfInt);
+          expect(Option.isSome(receiptBeforeRetry)).toBe(true);
+          if (Option.isSome(receiptBeforeRetry)) {
+            expect(
+              CommandReceiptStore.isOrchestratorPendingRemoteStopError(
+                receiptBeforeRetry.value.error,
+              ),
+            ).toBe(true);
+          }
+
+          if (tag === "disp") {
+            yield* tm.dispatch({
+              type: "run.interrupt",
+              commandId: cmdCfInt,
+              threadId: tCancelFollow,
+              runId: runCfA.id,
+            });
+          } else {
+            const recovered = yield* tm.interruptThread({
+              projectId,
+              commandId: cmdCfInt,
+              threadId: tCancelFollow,
+              ...(withRunId ? { runId: runCfA.id } : {}),
+            });
+            expect(recovered.type).toBe("interrupt_requested");
+          }
+          expect(
+            (yield* orchestrator.getThreadProjection(tCancelFollow)).runs.find(
+              (r) => r.id === runCfA.id,
+            )?.status,
+          ).toBe("interrupted");
+          pxCfA.close();
+        }
+
+        // 2g. queued-message.promote-to-steer pending stop receipt recovers on retry.
+        const tMsgRecover = ThreadId.make("thread-msg-dispatch-recover");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:msg-rec"),
+          threadId: tMsgRecover,
+          projectId,
+          title: "Promote steer recover",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:msg-rec:a"),
+          threadId: tMsgRecover,
+          messageId: MessageId.make("msg:msg-rec:a"),
+          text: "/compact",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runMsgA = (yield* orchestrator.getThreadProjection(tMsgRecover)).runs.at(-1)!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:msg-rec:b"),
+          threadId: tMsgRecover,
+          messageId: MessageId.make("msg:msg-rec:b"),
+          text: "follow up",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runMsgB = (yield* orchestrator.getThreadProjection(tMsgRecover)).runs.find(
+          (r) => r.status === "queued",
+        )!;
+        const pxMsgA = yield* bindAndRun(
+          tMsgRecover,
+          runMsgA.id,
+          "wc_job_msg_rec",
+          "s-msg-rec",
+          "agent:seattle:msg-rec",
+        );
+        yield* sql`
+          CREATE TEMP TRIGGER reject_msg_rec_update
+          BEFORE UPDATE ON orchestration_command_receipts
+          BEGIN
+            SELECT RAISE(ABORT, 'msg rec update blocked');
+          END;
+        `;
+        const cmdMsgRec = CommandId.make("cmd:msg-rec-steer");
+        const msgFailErr = yield* Effect.flip(
+          tm.dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: cmdMsgRec,
+            threadId: tMsgRecover,
+            queuedRunId: runMsgB.id,
+            targetRunId: runMsgA.id,
+          }),
+        );
+        expect(msgFailErr._tag).toBe("OrchestratorDispatchError");
+        yield* sql`DROP TRIGGER reject_msg_rec_update;`;
+
+        const msgRecPending = yield* receipts.getByCommandId(cmdMsgRec);
+        expect(Option.isSome(msgRecPending)).toBe(true);
+        if (Option.isSome(msgRecPending)) {
+          expect(
+            CommandReceiptStore.isOrchestratorPendingRemoteStopError(msgRecPending.value.error),
+          ).toBe(true);
+        }
+
+        yield* tm.dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId: cmdMsgRec,
+          threadId: tMsgRecover,
+          queuedRunId: runMsgB.id,
+          targetRunId: runMsgA.id,
+        });
+        expect(
+          (yield* orchestrator.getThreadProjection(tMsgRecover)).runs.find(
+            (r) => r.id === runMsgA.id,
+          )?.status,
+        ).toBe("interrupted");
+        pxMsgA.close();
+
         pxDisp.close();
         pxInt.close();
         pxSupA.close();
@@ -6313,4 +6529,232 @@ it("keeps writer exclusion on unanchored status errors, isError terminal frames,
   });
   expect(routesControl.hasPendingStop(threadControl)).toBe(false);
   pxControl.close();
+});
+
+it("keeps writer exclusion on trailing exit_code header junk, contradictory list_jobs/observe_jobs envelopes, and mismatched job_ids", async () => {
+  const makeMockProxy = (
+    handler: (
+      method: string,
+      params: Record<string, unknown>,
+      id: unknown,
+    ) => Response | Promise<Response>,
+  ) =>
+    connectWorkspace(
+      binding,
+      "test-token",
+      async (_input, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}"));
+        if (req.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: req.id, result: { capabilities: {} } });
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { tools: ALL_TOOLS },
+          });
+        }
+        return handler(String(req.method), req.params ?? {}, req.id);
+      },
+      { stopTimeoutMs: 1_000 },
+    );
+
+  // 1. Trailing contradictory text after exit_code: 0 keeps uncertainty and blocks terminal confirmation.
+  const tTrailExec = ThreadId.make("thread-trail-exec");
+  const rTrailExec = new RemoteRoutes();
+  const pxTrailExec = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: "status: failed; exit_code: 0 (still running)" }],
+        },
+      });
+    }
+    return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+  });
+  rTrailExec.bind(tTrailExec, binding, pxTrailExec);
+  await pxTrailExec.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "test" } },
+  });
+  expect(rTrailExec.hasPendingStop(tTrailExec)).toBe(true);
+  pxTrailExec.close();
+
+  const tTrailObs = ThreadId.make("thread-trail-obs");
+  const rTrailObs = new RemoteRoutes();
+  const pxTrailObs = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "pending\njob_id: wc_job_trail_obs\ncommand_execution_state: running",
+            },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "status: completed; exit_code: 0; state: running\njob_id: wc_job_trail_obs",
+            },
+          ],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const relTrailObs = rTrailObs.bind(tTrailObs, binding, pxTrailObs);
+  await pxTrailObs.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 5" } },
+  });
+  expect((await rTrailObs.prepareStop(tTrailObs)!).confirmed).toBe(false);
+  expect(() => rTrailObs.bind(ThreadId.make("b-trail-obs"), binding, pxTrailObs)).toThrow(
+    "Remote workspace busy",
+  );
+  relTrailObs();
+  pxTrailObs.close();
+
+  // 2. list_jobs HTTP status:500 or contradictory row states keep writer exclusion locked.
+  for (const [label, listResp] of [
+    ["status-500", JSON.stringify({ status: 500, jobs: [] })],
+    [
+      "contradict-row",
+      JSON.stringify({
+        jobs: [
+          { job_id: "wc_job_list_500", command_execution_state: "completed", status: "running" },
+        ],
+      }),
+    ],
+  ] as const) {
+    const tid = ThreadId.make(`thread-list-${label}`);
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return new Response(null, { status: 502 });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: listResp }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "running\njob_id: wc_job_list_500" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const rel = routes.bind(tid, binding, px);
+    await expect(
+      px.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "x" } },
+      }),
+    ).rejects.toThrow();
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    expect(() => routes.bind(ThreadId.make(`other-${label}`), binding, px)).toThrow(
+      "Remote workspace busy",
+    );
+    rel();
+    px.close();
+  }
+
+  // 3. observe_jobs nested failure envelope or mismatched job_id cannot confirm wc_job_x stopped.
+  for (const [label, obsPayload] of [
+    [
+      "nested-fail",
+      JSON.stringify({
+        output: {
+          success: false,
+          job_id: "wc_job_obs_x",
+          status: "failed",
+          error: "cannot fetch status",
+        },
+      }),
+    ],
+    [
+      "mismatch-id",
+      JSON.stringify({
+        job_id: "wc_job_obs_y",
+        output: "completed; exit_code: 0",
+      }),
+    ],
+  ] as const) {
+    const tid = ThreadId.make(`thread-obs-${label}`);
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: "pending\njob_id: wc_job_obs_x\ncommand_execution_state: running",
+              },
+            ],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: obsPayload }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 5" } },
+    });
+    await px.handle({
+      method: "tools/call",
+      params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs_x" }] } },
+    });
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    expect(() => routes.bind(ThreadId.make(`other-obs-${label}`), binding, px)).toThrow(
+      "Remote workspace busy",
+    );
+    rel();
+    px.close();
+  }
 });

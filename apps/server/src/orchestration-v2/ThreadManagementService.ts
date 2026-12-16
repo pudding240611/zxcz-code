@@ -664,6 +664,22 @@ export function latestActiveRun(
     .toSorted((left, right) => right.ordinal - left.ordinal)[0];
 }
 
+function latestExecutedRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | undefined {
+  return runs
+    .filter(
+      (candidate) =>
+        candidate.status !== "queued" &&
+        !(candidate.status === "cancelled" && candidate.startedAt === null),
+    )
+    .reduce<OrchestrationV2Run | undefined>(
+      (current, candidate) =>
+        current === undefined || candidate.ordinal > current.ordinal ? candidate : current,
+      undefined,
+    );
+}
+
 function latestSteerableRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "providerTurns">,
 ): OrchestrationV2Run | undefined {
@@ -1083,21 +1099,25 @@ const make = Effect.gen(function* () {
                 existing.value.error,
               );
               const reservedRunId = rawReservedRunId !== null ? RunId.make(rawReservedRunId) : null;
+              if (
+                params.expectedRunId !== undefined &&
+                params.expectedRunId !== null &&
+                reservedRunId !== null &&
+                params.expectedRunId !== reservedRunId
+              ) {
+                return yield* new Orchestrator.OrchestratorDispatchError({
+                  commandId: params.commandId,
+                  commandType: "run.interrupt",
+                  cause: "Conflicting command receipt already exists.",
+                });
+              }
               const currentTarget = yield* getProjectThreadRecords(
                 { projectId: params.projectId, threadId: params.threadId },
                 ["runs", "providerTurns"],
               );
               yield* enforceDispatchModeLimitUnderLock(params.commandId, currentTarget.thread);
               const activeNow = latestActiveRun(currentTarget);
-              const currentLatestStartedRun = currentTarget.runs
-                .filter((candidate) => candidate.status !== "queued")
-                .reduce<OrchestrationV2Run | undefined>(
-                  (current, candidate) =>
-                    current === undefined || candidate.ordinal > current.ordinal
-                      ? candidate
-                      : current,
-                  undefined,
-                );
+              const currentLatestStartedRun = latestExecutedRun(currentTarget.runs);
               const remoteRoutes =
                 sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
                   ? sessions.remoteRoutes
@@ -1234,13 +1254,7 @@ const make = Effect.gen(function* () {
             });
             return;
           }
-          const currentLatestStartedRun = currentTarget.runs
-            .filter((candidate) => candidate.status !== "queued")
-            .reduce<OrchestrationV2Run | undefined>(
-              (current, candidate) =>
-                current === undefined || candidate.ordinal > current.ordinal ? candidate : current,
-              undefined,
-            );
+          const currentLatestStartedRun = latestExecutedRun(currentTarget.runs);
           const remoteRoutes =
             sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
               ? sessions.remoteRoutes
@@ -2179,6 +2193,21 @@ const make = Effect.gen(function* () {
         }
         if (Option.isSome(priorIdle) && priorIdle.value.commandType === "run.interrupt") {
           if (CommandReceiptStore.isIdlePendingRemoteStopError(priorIdle.value.error)) {
+            const rawIdleTarget = CommandReceiptStore.parseIdlePendingRemoteStopTarget(
+              priorIdle.value.error,
+            );
+            const reservedIdleRunId = rawIdleTarget !== null ? RunId.make(rawIdleTarget) : null;
+            if (
+              input.runId !== undefined &&
+              reservedIdleRunId !== null &&
+              input.runId !== reservedIdleRunId
+            ) {
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: input.commandId,
+                commandType: "run.interrupt",
+                cause: "Conflicting command receipt already exists.",
+              });
+            }
             const recoveryExpectedRunId =
               input.runId === undefined
                 ? undefined
@@ -2206,12 +2235,22 @@ const make = Effect.gen(function* () {
               priorIdle.value.error,
             );
             const reservedOrchRunId = rawOrchTarget !== null ? RunId.make(rawOrchTarget) : null;
+            if (
+              input.runId !== undefined &&
+              reservedOrchRunId !== null &&
+              input.runId !== reservedOrchRunId
+            ) {
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: input.commandId,
+                commandType: "run.interrupt",
+                cause: "Conflicting command receipt already exists.",
+              });
+            }
             const activeNow = latestActiveRun(target);
             if (
               reservedOrchRunId !== null &&
               activeNow !== undefined &&
-              activeNow.id === reservedOrchRunId &&
-              (input.runId === undefined || input.runId === reservedOrchRunId)
+              activeNow.id === reservedOrchRunId
             ) {
               const dispatch = yield* orchestrator.dispatch({
                 type: "run.interrupt",
@@ -2315,13 +2354,7 @@ const make = Effect.gen(function* () {
             runId: input.runId,
           });
         }
-        const latestStartedRun = target.runs
-          .filter((candidate) => candidate.status !== "queued")
-          .reduce<OrchestrationV2Run | undefined>(
-            (current, candidate) =>
-              current === undefined || candidate.ordinal > current.ordinal ? candidate : current,
-            undefined,
-          );
+        const latestStartedRun = latestExecutedRun(target.runs);
         if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
           yield* finalizeIdleInterruptOnce({
             projectId: input.projectId,

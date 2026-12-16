@@ -1015,5 +1015,37 @@ effectIt.effect(
         ),
       );
       expect(viaAliasInspected.kind).toBe("remote-invalid");
+
+      // >16-link dangling chains (e.g. 18 links) resolve to remote placeholder, and >40-link / cyclic
+      // symlink exhaustion fails closed instead of falling back to native.
+      let chain18Target = missingPlaceholderTarget;
+      for (let i = 0; i < 18; i += 1) {
+        const nextLink = p.join(emptyCfgBase, `deep-chain-${i}`);
+        yield* fs.symlink(chain18Target, nextLink);
+        chain18Target = nextLink;
+      }
+      const deepChain18Inspected = yield* inspectRemoteWorkspaceCwd(chain18Target).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(deepChain18Inspected.kind).toBe("remote-invalid");
+
+      const cycleA = p.join(emptyCfgBase, "cycle-a");
+      const cycleB = p.join(emptyCfgBase, "cycle-b");
+      yield* fs.symlink(cycleB, cycleA);
+      yield* fs.symlink(cycleA, cycleB);
+      const cyclicInspected = yield* inspectRemoteWorkspaceCwd(cycleA).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(cyclicInspected.kind).toBe("remote-invalid");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

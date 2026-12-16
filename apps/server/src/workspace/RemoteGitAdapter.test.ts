@@ -1745,6 +1745,109 @@ effectIt.effect(
         );
         expect(divergentCommits?.commits).toHaveLength(1);
         expect(divergentCommits?.truncated).toBe(true);
+
+        // 6. Branch commits and diff preview agree when workspace branch is `main`, HEAD carries
+        //    extra branch refs (`["HEAD","feature","main"]`), and `origin/main` is on the parent.
+        const multiHeadRefTransport = makeMcpFetch(
+          (toolName, args) => {
+            if (toolName === "read_git_log") {
+              return {
+                text: JSON.stringify({
+                  commits: [
+                    {
+                      hash: headSha,
+                      subject: "local main ahead",
+                      author_date: "2026-12-16T00:00:00Z",
+                      refs: ["HEAD", "feature", "main"],
+                    },
+                    {
+                      hash: baseSha,
+                      subject: "origin main parent",
+                      author_date: "2026-12-15T00:00:00Z",
+                      refs: ["origin/main"],
+                    },
+                  ],
+                  truncated: false,
+                }),
+              };
+            }
+            const scope = args.scope as { kind?: string } | undefined;
+            if (scope?.kind === "committed") {
+              const committedFiles = [
+                {
+                  path: "multi-ref.ts",
+                  old_path: null,
+                  status: "added",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 0,
+                  hunks: [
+                    {
+                      diff: "@@ -0,0 +1,1 @@\n+multi",
+                      header: "@@ -0,0 +1,1 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+              ];
+              return {
+                text: JSON.stringify({
+                  diff: { files: committedFiles, has_more: false, truncated: false },
+                  files: committedFiles,
+                  summary: { branch: "main", head: { commit: headSha }, non_git_project: false },
+                }),
+              };
+            }
+            return {
+              text: JSON.stringify({
+                diff: { files: [], has_more: false, truncated: false },
+                files: [],
+                summary: { branch: "main", head: { commit: headSha }, non_git_project: false },
+              }),
+            };
+          },
+          ["call_runtime_tool", "list_project_files"],
+        );
+        const multiRefCommits = yield* readRemoteBranchCommitsIfRemote(
+          { cwd: fixture.placeholder },
+          { transport: multiHeadRefTransport },
+        );
+        expect(multiRefCommits?.commits).toHaveLength(1);
+        expect(multiRefCommits?.commits[0]?.sha).toBe(headSha);
+        const multiRefPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport: multiHeadRefTransport },
+        );
+        const multiRefBr = multiRefPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(multiRefBr?.baseRef).toBe("origin/main");
+        expect(multiRefBr?.mergeBase).toBe(baseSha);
+
+        // 7. Empty/unrecognized/error payloads fail closed instead of pretending to be a clean repo.
+        for (const badPayload of [
+          "",
+          "error: unavailable",
+          JSON.stringify({ ok: false, output: "runner offline" }),
+        ]) {
+          const badTransport = makeMcpFetch(() => ({ text: badPayload }));
+          const localErr = yield* Effect.flip(
+            readRemoteLocalStatusIfRemote(fixture.placeholder, { transport: badTransport }),
+          );
+          expect(localErr._tag).toBe("GitCommandError");
+          const commitsErr = yield* Effect.flip(
+            readRemoteBranchCommitsIfRemote(
+              { cwd: fixture.placeholder },
+              { transport: badTransport },
+            ),
+          );
+          expect(commitsErr._tag).toBe("GitCommandError");
+          const previewErr = yield* Effect.flip(
+            readRemoteDiffPreviewIfRemote(
+              { cwd: fixture.placeholder },
+              { transport: badTransport },
+            ),
+          );
+          expect(previewErr._tag).toBe("GitCommandError");
+        }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

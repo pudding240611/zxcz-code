@@ -146,26 +146,50 @@ function asJsonRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function hasGatewayErrorRecord(record: Readonly<Record<string, unknown>>): boolean {
+  return (
+    record.success === false ||
+    record.ok === false ||
+    record.isError === true ||
+    (record.error !== undefined &&
+      record.error !== null &&
+      record.error !== false &&
+      record.error !== "")
+  );
+}
+
+function extractGatewayErrorDetail(record: Readonly<Record<string, unknown>>): string {
+  const detail =
+    typeof record.error === "string"
+      ? record.error
+      : (asJsonRecord(record.error)?.message ??
+        (typeof record.output === "string" ? record.output : undefined));
+  return typeof detail === "string" && detail.trim()
+    ? detail
+    : "Remote workspace tool returned an error.";
+}
+
 function unwrapGatewayJson(text: string): Record<string, unknown> | undefined {
   const trimmed = text.trim();
-  if (!trimmed.startsWith("{")) return undefined;
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return undefined;
+    throw new Error("Malformed JSON response from remote workspace tool.");
   }
   const root = asJsonRecord(parsed);
-  if (!root) return undefined;
-  if (root.success === false || (root.error !== undefined && root.error !== null)) {
-    const detail = typeof root.error === "string" ? root.error : asJsonRecord(root.error)?.message;
-    throw new Error(
-      typeof detail === "string" && detail.trim()
-        ? detail
-        : "Remote workspace tool returned an error.",
-    );
+  if (!root) {
+    throw new Error("Unexpected JSON payload from remote workspace tool.");
   }
-  return asJsonRecord(root.output) ?? root;
+  const inner = asJsonRecord(root.output);
+  if (hasGatewayErrorRecord(root)) {
+    throw new Error(extractGatewayErrorDetail(root));
+  }
+  if (inner && hasGatewayErrorRecord(inner)) {
+    throw new Error(extractGatewayErrorDetail(inner));
+  }
+  return inner ?? root;
 }
 
 function parseHunkCounts(header: string): { oldRemaining: number; newRemaining: number } | null {
@@ -179,30 +203,38 @@ function parseHunkCounts(header: string): { oldRemaining: number; newRemaining: 
 
 export function parseReadGitLogOutput(text: string): ParsedLogOutput {
   const jsonOutput = unwrapGatewayJson(text);
+  let plainText = text;
   if (jsonOutput) {
-    const rawCommits = Array.isArray(jsonOutput.commits) ? jsonOutput.commits : [];
-    const commits: ParsedLogCommit[] = [];
-    for (const rawCommit of rawCommits) {
-      const entry = asJsonRecord(rawCommit);
-      const sha = typeof entry?.hash === "string" ? entry.hash.trim() : "";
-      if (!HEX_COMMIT_PATTERN.test(sha)) continue;
-      const refs = Array.isArray(entry?.refs)
-        ? entry.refs.filter((r): r is string => typeof r === "string")
-        : [];
-      commits.push({
-        sha,
-        subject: typeof entry?.subject === "string" ? entry.subject : "",
-        committedAt: typeof entry?.author_date === "string" ? entry.author_date.trim() : "",
-        refs,
-      });
+    if (Array.isArray(jsonOutput.commits)) {
+      const commits: ParsedLogCommit[] = [];
+      for (const rawCommit of jsonOutput.commits) {
+        const entry = asJsonRecord(rawCommit);
+        const sha = typeof entry?.hash === "string" ? entry.hash.trim() : "";
+        if (!HEX_COMMIT_PATTERN.test(sha)) continue;
+        const refs = Array.isArray(entry?.refs)
+          ? entry.refs.filter((r): r is string => typeof r === "string")
+          : [];
+        commits.push({
+          sha,
+          subject: typeof entry?.subject === "string" ? entry.subject : "",
+          committedAt: typeof entry?.author_date === "string" ? entry.author_date.trim() : "",
+          refs,
+        });
+      }
+      return { commits, truncated: jsonOutput.truncated === true };
     }
-    return { commits, truncated: jsonOutput.truncated === true };
+    if (typeof jsonOutput.output === "string") {
+      plainText = jsonOutput.output;
+    } else {
+      throw new Error("Unrecognized remote git log response.");
+    }
   }
 
-  const lines = text.split(/\r?\n/);
+  const lines = plainText.split(/\r?\n/);
   const commits: ParsedLogCommit[] = [];
   let truncated = false;
   let inCommits = false;
+  let sawCommitsSection = false;
   let current:
     | {
         sha: string;
@@ -228,6 +260,7 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
   for (const line of lines) {
     if (line === "commits:") {
       inCommits = true;
+      sawCommitsSection = true;
       continue;
     }
     if (inCommits && /^[^\s]/.test(line)) {
@@ -264,6 +297,9 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
     }
   }
   flush();
+  if (!sawCommitsSection) {
+    throw new Error("Unrecognized remote git log response.");
+  }
   return { commits, truncated };
 }
 
@@ -279,30 +315,38 @@ export function parseReadWorkspaceChangesOutput(text: string): {
 } {
   let sourceText = text;
   const trimmedText = text.trim();
-  if (trimmedText.startsWith("{")) {
+  if (trimmedText.startsWith("{") || trimmedText.startsWith("[")) {
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(trimmedText);
     } catch {
-      parsedJson = undefined;
+      throw new Error("Malformed JSON response from remote workspace changes query.");
     }
     const root = asJsonRecord(parsedJson);
-    if (root) {
-      if (root.success === false || (root.error !== undefined && root.error !== null)) {
-        throw new Error("Remote workspace changes query returned an error.");
-      }
-      if (typeof root.output === "string") {
-        sourceText = root.output;
-      }
+    if (!root) {
+      throw new Error("Unrecognized remote workspace changes response.");
     }
+    const inner = asJsonRecord(root.output);
+    if (hasGatewayErrorRecord(root) || (inner !== undefined && hasGatewayErrorRecord(inner))) {
+      throw new Error("Remote workspace changes query returned an error.");
+    }
+    if (typeof root.output !== "string") {
+      throw new Error("Unrecognized remote workspace changes response.");
+    }
+    sourceText = root.output;
   }
   const lines = sourceText.split(/\r?\n/);
   let branch: string | null = null;
+  let sawBranchHeader = false;
   const stats = new Map<string, { insertions: number; deletions: number }>();
   const statusPaths: string[] = [];
 
   for (const line of lines) {
+    if (/^(?:error|fatal):/i.test(line.trim())) {
+      throw new Error("Remote workspace changes query returned an error.");
+    }
     if (line.startsWith("## ")) {
+      sawBranchHeader = true;
       const header = line.slice(3).trim();
       const trackingSplit = header.split("...")[0]?.trim() ?? header;
       if (trackingSplit.startsWith("No commits yet on ")) {
@@ -355,6 +399,10 @@ export function parseReadWorkspaceChangesOutput(text: string): {
     }
   }
 
+  if (!sawBranchHeader && stats.size === 0 && statusPaths.length === 0) {
+    throw new Error("Unrecognized remote workspace changes response.");
+  }
+
   const allPaths = Array.from(new Set([...stats.keys(), ...statusPaths])).filter((filePath) =>
     isSafeRelativePath(filePath),
   );
@@ -371,90 +419,107 @@ export function parseReadWorkspaceChangesOutput(text: string): {
 
 export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
   const jsonOutput = unwrapGatewayJson(text);
+  let plainText = text;
   if (jsonOutput) {
-    const diffObj = asJsonRecord(jsonOutput.diff);
-    const diffFiles: ParsedReviewDiffFile[] = [];
-    if (Array.isArray(diffObj?.files)) {
-      for (const rawFile of diffObj.files) {
-        const df = asJsonRecord(rawFile);
-        const filePath = typeof df?.path === "string" ? df.path.trim() : "";
-        if (!filePath) continue;
-        const hunks: ParsedReviewHunk[] = [];
-        if (Array.isArray(df?.hunks)) {
-          for (const rawHunk of df.hunks) {
-            const hunk = asJsonRecord(rawHunk);
-            if (typeof hunk?.diff !== "string") continue;
-            hunks.push({
-              diff: hunk.diff,
-              header:
-                typeof hunk.header === "string" ? hunk.header : (hunk.diff.split("\n", 1)[0] ?? ""),
-              truncated: hunk.truncated === true,
-            });
+    const hasStructuredFields =
+      asJsonRecord(jsonOutput.diff) !== undefined ||
+      Array.isArray(jsonOutput.files) ||
+      asJsonRecord(jsonOutput.summary) !== undefined;
+    if (hasStructuredFields) {
+      const diffObj = asJsonRecord(jsonOutput.diff);
+      const diffFiles: ParsedReviewDiffFile[] = [];
+      if (Array.isArray(diffObj?.files)) {
+        for (const rawFile of diffObj.files) {
+          const df = asJsonRecord(rawFile);
+          const filePath = typeof df?.path === "string" ? df.path.trim() : "";
+          if (!filePath) continue;
+          const hunks: ParsedReviewHunk[] = [];
+          if (Array.isArray(df?.hunks)) {
+            for (const rawHunk of df.hunks) {
+              const hunk = asJsonRecord(rawHunk);
+              if (typeof hunk?.diff !== "string") continue;
+              hunks.push({
+                diff: hunk.diff,
+                header:
+                  typeof hunk.header === "string"
+                    ? hunk.header
+                    : (hunk.diff.split("\n", 1)[0] ?? ""),
+                truncated: hunk.truncated === true,
+              });
+            }
           }
+          diffFiles.push({
+            path: filePath,
+            oldPath:
+              typeof df?.old_path === "string"
+                ? stripOptionalNull(df.old_path)
+                : typeof df?.previous_path === "string"
+                  ? stripOptionalNull(df.previous_path)
+                  : null,
+            status:
+              typeof df?.status === "string" && df.status.trim() ? df.status.trim() : "modified",
+            hunks,
+          });
         }
-        diffFiles.push({
-          path: filePath,
-          oldPath:
-            typeof df?.old_path === "string"
-              ? stripOptionalNull(df.old_path)
-              : typeof df?.previous_path === "string"
-                ? stripOptionalNull(df.previous_path)
-                : null,
-          status:
-            typeof df?.status === "string" && df.status.trim() ? df.status.trim() : "modified",
-          hunks,
-        });
       }
-    }
-    const files: ParsedReviewFileStat[] = [];
-    if (Array.isArray(jsonOutput.files)) {
-      for (const rawStat of jsonOutput.files) {
-        const stat = asJsonRecord(rawStat);
-        const filePath = typeof stat?.path === "string" ? stat.path.trim() : "";
-        if (!filePath) continue;
-        files.push({
-          path: filePath,
-          oldPath:
-            typeof stat?.previous_path === "string"
-              ? stripOptionalNull(stat.previous_path)
-              : typeof stat?.old_path === "string"
-                ? stripOptionalNull(stat.old_path)
-                : null,
-          status:
-            typeof stat?.status === "string" && stat.status.trim()
-              ? stat.status.trim()
-              : "modified",
-          kind: typeof stat?.kind === "string" && stat.kind.trim() ? stat.kind.trim() : "tracked",
-          additions:
-            typeof stat?.additions === "number" && Number.isFinite(stat.additions)
-              ? stat.additions
-              : 0,
-          deletions:
-            typeof stat?.deletions === "number" && Number.isFinite(stat.deletions)
-              ? stat.deletions
-              : 0,
-        });
+      const files: ParsedReviewFileStat[] = [];
+      if (Array.isArray(jsonOutput.files)) {
+        for (const rawStat of jsonOutput.files) {
+          const stat = asJsonRecord(rawStat);
+          const filePath = typeof stat?.path === "string" ? stat.path.trim() : "";
+          if (!filePath) continue;
+          files.push({
+            path: filePath,
+            oldPath:
+              typeof stat?.previous_path === "string"
+                ? stripOptionalNull(stat.previous_path)
+                : typeof stat?.old_path === "string"
+                  ? stripOptionalNull(stat.old_path)
+                  : null,
+            status:
+              typeof stat?.status === "string" && stat.status.trim()
+                ? stat.status.trim()
+                : "modified",
+            kind: typeof stat?.kind === "string" && stat.kind.trim() ? stat.kind.trim() : "tracked",
+            additions:
+              typeof stat?.additions === "number" && Number.isFinite(stat.additions)
+                ? stat.additions
+                : 0,
+            deletions:
+              typeof stat?.deletions === "number" && Number.isFinite(stat.deletions)
+                ? stat.deletions
+                : 0,
+          });
+        }
       }
+      const summaryObj = asJsonRecord(jsonOutput.summary);
+      const headObj = asJsonRecord(summaryObj?.head);
+      const rawHead =
+        typeof headObj?.commit === "string" ? stripOptionalNull(headObj.commit) : null;
+      return {
+        continuation:
+          typeof jsonOutput.continuation === "string"
+            ? stripOptionalNull(jsonOutput.continuation)
+            : null,
+        hasMore: diffObj?.has_more === true,
+        diffTruncated: diffObj?.truncated === true,
+        diffFiles,
+        files,
+        branch:
+          typeof summaryObj?.branch === "string" ? stripOptionalNull(summaryObj.branch) : null,
+        nonGitProject: summaryObj?.non_git_project === true,
+        headCommit: rawHead && HEX_COMMIT_PATTERN.test(rawHead) ? rawHead : null,
+      };
     }
-    const summaryObj = asJsonRecord(jsonOutput.summary);
-    const headObj = asJsonRecord(summaryObj?.head);
-    const rawHead = typeof headObj?.commit === "string" ? stripOptionalNull(headObj.commit) : null;
-    return {
-      continuation:
-        typeof jsonOutput.continuation === "string"
-          ? stripOptionalNull(jsonOutput.continuation)
-          : null,
-      hasMore: diffObj?.has_more === true,
-      diffTruncated: diffObj?.truncated === true,
-      diffFiles,
-      files,
-      branch: typeof summaryObj?.branch === "string" ? stripOptionalNull(summaryObj.branch) : null,
-      nonGitProject: summaryObj?.non_git_project === true,
-      headCommit: rawHead && HEX_COMMIT_PATTERN.test(rawHead) ? rawHead : null,
-    };
+    if (typeof jsonOutput.output === "string") {
+      plainText = jsonOutput.output;
+    } else {
+      throw new Error("Unrecognized remote review_changes response.");
+    }
   }
 
-  const lines = text.split(/\r?\n/);
+  const lines = plainText.split(/\r?\n/);
+  let sawKnownSection = false;
   let continuation: string | null = null;
   let hasMore = false;
   let diffTruncated = false;
@@ -574,10 +639,13 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
         section = "root";
       } else if (line === "diff:") {
         section = "diff";
+        sawKnownSection = true;
       } else if (line === "files:") {
         section = "files";
+        sawKnownSection = true;
       } else if (line === "summary:") {
         section = "summary";
+        sawKnownSection = true;
       } else {
         section = "root";
       }
@@ -717,6 +785,10 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
 
   flushDiffFile();
   flushFileStat();
+
+  if (!sawKnownSection) {
+    throw new Error("Unrecognized remote review_changes response.");
+  }
 
   return {
     continuation,
@@ -1599,8 +1671,13 @@ async function scanRemoteGitLogForBase(input: {
     if (firstSha) seenPageFirstShas.add(firstSha);
     headCommit ??= firstSha ?? null;
     if (page === 0 && !branchLabel) {
-      const headRef = log.commits[0]?.refs.find((r) => r !== "HEAD" && !r.startsWith("origin/"));
-      branchLabel = headRef ?? null;
+      const refs = log.commits[0]?.refs ?? [];
+      const pointedHead = refs.find((r) => r.startsWith("HEAD -> "));
+      const headRef =
+        pointedHead !== undefined
+          ? pointedHead.slice("HEAD -> ".length).trim()
+          : refs.find((r) => r !== "HEAD" && !r.startsWith("origin/"));
+      branchLabel = headRef || null;
     }
 
     let matchedIndex = -1;
@@ -1695,9 +1772,34 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
     return yield* Effect.tryPromise({
       try: () =>
         withReadOnlyMcpClient(ctx.binding, ctx.token, options?.transport, async (client) => {
+          let initialBranchLabel: string | null = null;
+          let initialHeadCommit: string | null = null;
+          if (input.baseRef === undefined) {
+            try {
+              const wsText = await client.callGateway("review_changes", {
+                scope: { kind: "workspace" },
+                paths: [STAT_SENTINEL_PATH],
+              });
+              const parsed = parseReviewChangesOutput(wsText);
+              if (parsed.nonGitProject) {
+                return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
+              }
+              initialBranchLabel = parsed.branch;
+              initialHeadCommit = parsed.headCommit;
+            } catch {
+              try {
+                const wcText = await client.callGateway("read_workspace_changes", {});
+                initialBranchLabel = parseReadWorkspaceChangesOutput(wcText).branch;
+              } catch {
+                // Fall back to read_git_log ref inspection when workspace status tools are absent.
+              }
+            }
+          }
           const scan = await scanRemoteGitLogForBase({
             client,
             ...(input.baseRef !== undefined ? { explicitBaseRef: input.baseRef } : {}),
+            initialBranchLabel,
+            initialHeadCommit,
             collectCommits: true,
           });
           if (input.baseRef !== undefined && !scan.hitBaseRef) {

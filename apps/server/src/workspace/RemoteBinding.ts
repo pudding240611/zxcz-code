@@ -524,19 +524,31 @@ const resolveDanglingPlaceholderTarget = Effect.fn(
 )(function* (fs: FileSystem.FileSystem, path: Path.Path, targetPath: string) {
   let candidate = targetPath;
   const visited = new Set<string>([path.resolve(targetPath)]);
-  for (let hop = 0; hop < 16; hop += 1) {
-    if (isRemotePlaceholderPath(candidate)) return Option.some(candidate);
+  let traversedSymlink = false;
+  for (let hop = 0; hop < 40; hop += 1) {
+    if (isRemotePlaceholderPath(candidate)) {
+      return { kind: "placeholder", resolvedPath: candidate } as const;
+    }
     const real = yield* fs.realPath(candidate).pipe(Effect.option);
     if (Option.isSome(real)) {
-      return isRemotePlaceholderPath(real.value) ? Option.some(real.value) : Option.none();
+      return isRemotePlaceholderPath(real.value)
+        ? ({ kind: "placeholder", resolvedPath: real.value } as const)
+        : ({ kind: "none" } as const);
     }
     const rawLink = yield* fs.readLink(candidate).pipe(Effect.option);
     if (Option.isSome(rawLink)) {
-      const next = path.resolve(path.dirname(candidate), rawLink.value);
+      traversedSymlink = true;
+      const linkDir = path.dirname(candidate);
+      const baseDir = path.isAbsolute(rawLink.value)
+        ? linkDir
+        : Option.getOrElse(yield* fs.realPath(linkDir).pipe(Effect.option), () => linkDir);
+      const next = path.resolve(baseDir, rawLink.value);
       if (isRemotePlaceholderPath(rawLink.value) || isRemotePlaceholderPath(next)) {
-        return Option.some(next);
+        return { kind: "placeholder", resolvedPath: next } as const;
       }
-      if (visited.has(next)) return Option.none();
+      if (visited.has(next)) {
+        return { kind: "symlink-exhausted" } as const;
+      }
       visited.add(next);
       candidate = next;
       continue;
@@ -548,33 +560,50 @@ const resolveDanglingPlaceholderTarget = Effect.fn(
       const realAnc = yield* fs.realPath(anc).pipe(Effect.option);
       if (Option.isSome(realAnc)) {
         const reconstructed = path.join(realAnc.value, ...trailing.toReversed());
-        return isRemotePlaceholderPath(reconstructed) ? Option.some(reconstructed) : Option.none();
+        return isRemotePlaceholderPath(reconstructed)
+          ? ({ kind: "placeholder", resolvedPath: reconstructed } as const)
+          : ({ kind: "none" } as const);
       }
       const ancLink = yield* fs.readLink(anc).pipe(Effect.option);
       if (Option.isSome(ancLink)) {
-        const resolvedAnc = path.resolve(path.dirname(anc), ancLink.value);
+        traversedSymlink = true;
+        const ancDir = path.dirname(anc);
+        const ancBaseDir = path.isAbsolute(ancLink.value)
+          ? ancDir
+          : Option.getOrElse(yield* fs.realPath(ancDir).pipe(Effect.option), () => ancDir);
+        const resolvedAnc = path.resolve(ancBaseDir, ancLink.value);
         const reconstructed = path.join(resolvedAnc, ...trailing.toReversed());
         if (
           isRemotePlaceholderPath(ancLink.value) ||
           isRemotePlaceholderPath(resolvedAnc) ||
           isRemotePlaceholderPath(reconstructed)
         ) {
-          return Option.some(reconstructed);
+          return { kind: "placeholder", resolvedPath: reconstructed } as const;
         }
-        if (visited.has(reconstructed)) return Option.none();
+        if (visited.has(reconstructed)) {
+          return { kind: "symlink-exhausted" } as const;
+        }
         visited.add(reconstructed);
         candidate = reconstructed;
         advanced = true;
         break;
       }
       const parent = path.dirname(anc);
-      if (parent === anc) return Option.none();
+      if (parent === anc) {
+        return traversedSymlink
+          ? ({ kind: "symlink-exhausted" } as const)
+          : ({ kind: "none" } as const);
+      }
       trailing.push(path.basename(anc));
       anc = parent;
     }
-    if (!advanced) return Option.none();
+    if (!advanced) {
+      return traversedSymlink
+        ? ({ kind: "symlink-exhausted" } as const)
+        : ({ kind: "none" } as const);
+    }
   }
-  return Option.none();
+  return traversedSymlink ? ({ kind: "symlink-exhausted" } as const) : ({ kind: "none" } as const);
 });
 
 const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPath")(function* (
@@ -593,26 +622,31 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
             ? resolved.value
             : path.join(resolved.value, ...trailingSegments.toReversed()),
         exhausted: false,
+        symlinkExhausted: false,
       } as const;
     }
     const placeholderTarget = yield* resolveDanglingPlaceholderTarget(fs, path, current);
-    if (Option.isSome(placeholderTarget)) {
+    if (placeholderTarget.kind === "placeholder") {
       return {
         resolvedPath:
           trailingSegments.length === 0
-            ? placeholderTarget.value
-            : path.join(placeholderTarget.value, ...trailingSegments.toReversed()),
+            ? placeholderTarget.resolvedPath
+            : path.join(placeholderTarget.resolvedPath, ...trailingSegments.toReversed()),
         exhausted: false,
+        symlinkExhausted: false,
       } as const;
+    }
+    if (placeholderTarget.kind === "symlink-exhausted") {
+      return { resolvedPath: targetPath, exhausted: true, symlinkExhausted: true } as const;
     }
     const parent = path.dirname(current);
     if (parent === current) {
-      return { resolvedPath: targetPath, exhausted: false } as const;
+      return { resolvedPath: targetPath, exhausted: false, symlinkExhausted: false } as const;
     }
     trailingSegments.push(path.basename(current));
     current = parent;
   }
-  return { resolvedPath: targetPath, exhausted: true } as const;
+  return { resolvedPath: targetPath, exhausted: true, symlinkExhausted: false } as const;
 });
 
 const hasRemotePlaceholderPrefix = Effect.fn("RemoteBinding.hasPlaceholderPrefix")(function* (
@@ -630,7 +664,7 @@ const hasRemotePlaceholderPrefix = Effect.fn("RemoteBinding.hasPlaceholderPrefix
     const resolved = yield* fs.realPath(cursor).pipe(Effect.option);
     if (Option.isNone(resolved)) {
       const placeholderTarget = yield* resolveDanglingPlaceholderTarget(fs, path, cursor);
-      if (Option.isSome(placeholderTarget)) {
+      if (placeholderTarget.kind !== "none") {
         return true;
       }
       return (
@@ -706,6 +740,7 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
     const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, normalizedCwd);
     if (resolvedCwd.exhausted) {
       if (
+        !resolvedCwd.symlinkExhausted &&
         !hasBindings &&
         !isRemotePlaceholderPath(rawCwd) &&
         !isRemotePlaceholderPath(normalizedCwd) &&

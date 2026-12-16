@@ -1380,6 +1380,26 @@ function latestStartedRun(runs: ReadonlyArray<OrchestrationV2Run>): Orchestratio
     );
 }
 
+function latestExecutedOrActiveRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | undefined {
+  const active = runs
+    .filter(isActiveRun)
+    .reduce<OrchestrationV2Run | undefined>(
+      (latest, run) => (latest === undefined || run.ordinal > latest.ordinal ? run : latest),
+      undefined,
+    );
+  if (active !== undefined) return active;
+  return runs
+    .filter(
+      (run) => run.status !== "queued" && !(run.status === "cancelled" && run.startedAt === null),
+    )
+    .reduce<OrchestrationV2Run | undefined>(
+      (latest, run) => (latest === undefined || run.ordinal > latest.ordinal ? run : latest),
+      undefined,
+    );
+}
+
 function latestStableRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs">,
 ): OrchestrationV2Run | null {
@@ -15131,6 +15151,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     if (
                       Option.isSome(existing) &&
                       existing.value.threadId === input.threadId &&
+                      existing.value.commandType === input.commandType &&
                       isOrchestratorPendingRemoteStopError(existing.value.error)
                     ) {
                       return;
@@ -15217,7 +15238,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? undefined
         : projection.providerThreads.find((candidate) => candidate.id === run?.providerThreadId);
     const hasBackgroundWork =
-      run?.id === projection.runs.findLast((candidate) => candidate.status !== "queued")?.id &&
+      run?.id === latestExecutedOrActiveRun(projection.runs)?.id &&
       derivePendingBackgroundWork({
         latestRun: run,
         providerThreads: projection.providerThreads,
@@ -18189,25 +18210,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         const rawTarget = parseOrchestratorPendingRemoteStopTarget(existingReceipt.value.error);
         const reservedRunId = rawTarget !== null ? RunId.make(rawTarget) : null;
+        if (
+          existingReceipt.value.commandType !== command.type ||
+          (command.type === "run.interrupt" &&
+            reservedRunId !== null &&
+            command.runId !== reservedRunId)
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Conflicting command receipt already exists.",
+          });
+        }
         let recoverable =
-          existingReceipt.value.commandType === command.type &&
           reservedRunId !== null &&
           (command.type === "thread.stop" ||
             command.type === "message.dispatch" ||
             command.type === "queued-message.promote-to-steer" ||
-            (command.type === "run.interrupt" && command.runId === reservedRunId));
+            command.type === "run.interrupt");
         if (recoverable) {
           const currentRecords = yield* projectionStore
             .getThreadRecords(dispatchThreadId, ["runs"])
             .pipe(mapDispatchError(command));
-          const latestNonQueued = currentRecords.runs.findLast((r) => r.status !== "queued");
+          const latestRun = latestExecutedOrActiveRun(currentRecords.runs);
           const routeOwner =
             providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
             providerSessions.remoteRoutes.hasPendingStop(dispatchThreadId)
               ? providerSessions.remoteRoutes.getStopTargetOwnerRunId(dispatchThreadId)
               : undefined;
           recoverable =
-            latestNonQueued?.id === reservedRunId &&
+            latestRun?.id === reservedRunId &&
             (routeOwner === undefined || routeOwner === reservedRunId || routeOwner === null);
         }
         if (!recoverable) {
