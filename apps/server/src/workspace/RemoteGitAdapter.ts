@@ -151,6 +151,7 @@ function hasGatewayErrorRecord(record: Readonly<Record<string, unknown>>): boole
     record.success === false ||
     record.ok === false ||
     record.isError === true ||
+    record.is_error === true ||
     (record.exit_code !== undefined && record.exit_code !== null && record.exit_code !== 0) ||
     (record.exitCode !== undefined && record.exitCode !== null && record.exitCode !== 0) ||
     (record.error !== undefined &&
@@ -319,6 +320,9 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
       current = { sha: "", subject: "", committedAt: "", refs: [], inRefs: false };
       continue;
     }
+    if (hasPlainTextGatewayErrorLine(line.trim())) {
+      throw new Error("Remote git log query returned an error.");
+    }
     if (!current) continue;
     if (line.startsWith("    ") && !line.startsWith("      ")) {
       const trimmed = line.slice(4);
@@ -383,9 +387,6 @@ export function parseReadWorkspaceChangesOutput(text: string): {
   const statusPaths: string[] = [];
 
   for (const line of lines) {
-    if (hasPlainTextGatewayErrorLine(line.trim())) {
-      throw new Error("Remote workspace changes query returned an error.");
-    }
     if (line.startsWith("## ")) {
       sawBranchHeader = true;
       const header = line.slice(3).trim();
@@ -437,6 +438,9 @@ export function parseReadWorkspaceChangesOutput(text: string): {
         statusPaths.push(filePath);
       }
       continue;
+    }
+    if (hasPlainTextGatewayErrorLine(line.trim())) {
+      throw new Error("Remote workspace changes query returned an error.");
     }
   }
 

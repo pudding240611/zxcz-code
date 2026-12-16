@@ -1833,6 +1833,8 @@ effectIt.effect(
           "error: runner failed\ncommits:",
           "summary:\n  error: runner unavailable\nfiles:",
           "state: failed\nfiles:",
+          JSON.stringify({ is_error: true }),
+          JSON.stringify({ is_error: true, commits: [], files: [], diff: {}, summary: {} }),
         ]) {
           const badTransport = makeMcpFetch(() => ({ text: badPayload }));
           const localErr = yield* Effect.flip(
@@ -1880,6 +1882,14 @@ effectIt.effect(
           refName: "main",
           hasWorkingTreeChanges: false,
         });
+
+        const indentedLogErr = yield* Effect.flip(
+          readRemoteBranchCommitsIfRemote(
+            { cwd: fixture.placeholder },
+            { transport: makeMcpFetch(() => ({ text: "commits:\n  error: fatal\n" })) },
+          ),
+        );
+        expect(indentedLogErr._tag).toBe("GitCommandError");
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

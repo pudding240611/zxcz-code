@@ -1,5 +1,4 @@
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -175,6 +174,10 @@ export function awaitRemoteStopEffect(
   }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
 }
 
+export interface RemoteOwnedStopResult extends RemoteStopResult {
+  readonly matchedOwner: boolean;
+}
+
 export function prepareRemoteStopEffect(
   routes: RemoteRoutes,
   thread: ThreadId,
@@ -182,6 +185,17 @@ export function prepareRemoteStopEffect(
   return Effect.tryPromise({
     try: () => routes.prepareStop(thread),
     catch: () => UNCONFIRMED_STOP_RESULT,
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
+}
+
+export function prepareRemoteStopIfOwnedEffect(
+  routes: RemoteRoutes,
+  thread: ThreadId,
+  predicate: (ownerRunId: RunId | undefined) => boolean,
+): Effect.Effect<RemoteOwnedStopResult> {
+  return Effect.tryPromise({
+    try: () => routes.prepareStopIfOwned(thread, predicate),
+    catch: () => ({ ...UNCONFIRMED_STOP_RESULT, matchedOwner: true }),
   }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
 }
 
@@ -326,6 +340,21 @@ export class RemoteRoutes {
       (active !== undefined && active !== null ? active : undefined) ??
       this.pendingStopEntries.get(thread);
     return entry ? this.stopRouteEntry(thread, entry) : NOOP_STOP_RESULT;
+  }
+  async prepareStopIfOwned(
+    thread: ThreadId,
+    predicate: (ownerRunId: RunId | undefined) => boolean,
+  ): Promise<RemoteOwnedStopResult> {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    if (!entry || !predicate(entry.ownerRunId)) {
+      return { ...NOOP_STOP_RESULT, matchedOwner: false };
+    }
+    const result = await this.stopRouteEntry(thread, entry);
+    return { ...result, matchedOwner: true };
   }
   getIdleStopOwnerRunId(thread: ThreadId): RunId | null | undefined {
     this.pruneSettledPendingEntries();
@@ -533,9 +562,20 @@ function splitPathSegments(path: Path.Path, raw: string): string[] {
 
 function expandHomeIfPresent(value: string, homeDirectory: string): string {
   const trimmed = value.trim();
-  return trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")
-    ? expandHomePath(trimmed, homeDirectory)
-    : value;
+  if (trimmed === "~") return homeDirectory;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    const trimmedBase =
+      homeDirectory !== "/" &&
+      !/^[a-zA-Z]:[\\/]$/.test(homeDirectory) &&
+      (homeDirectory.endsWith("/") || homeDirectory.endsWith("\\"))
+        ? homeDirectory.slice(0, -1)
+        : homeDirectory;
+    const needsSep = !trimmedBase.endsWith("/") && !trimmedBase.endsWith("\\");
+    return needsSep
+      ? `${trimmedBase}${trimmed[1]!}${trimmed.slice(2)}`
+      : `${trimmedBase}${trimmed.slice(2)}`;
+  }
+  return value;
 }
 
 const safeReadLink = (fs: FileSystem.FileSystem, target: string) =>

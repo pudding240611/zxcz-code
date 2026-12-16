@@ -1,4 +1,4 @@
-import { CommandId, NonNegativeInt, ProjectId, ThreadId } from "@t3tools/contracts";
+import { CommandId, NonNegativeInt, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -41,6 +41,7 @@ export const CommandReceiptV2Status = Schema.Literals(["accepted", "rejected"]);
 export type CommandReceiptV2Status = typeof CommandReceiptV2Status.Type;
 
 export const IDLE_REMOTE_STOP_PENDING_PREFIX = "__zxcz_idle_remote_stop_pending__:";
+export const IDLE_FINALIZED_TARGET_PREFIX = "__zxcz_idle_target__:";
 export const ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX = "__zxcz_remote_stop_pending__:";
 
 export const isIdlePendingRemoteStopError = (error: string | null): boolean =>
@@ -54,6 +55,44 @@ export const parseIdlePendingRemoteStopTarget = (error: string | null): string |
   return raw.length > 0 && raw !== "none" ? raw : null;
 };
 
+export const encodeIdleFinalizedTarget = (
+  targetRunId: RunId | null | undefined,
+  error: string | null,
+): string | null =>
+  targetRunId === undefined
+    ? error
+    : `${IDLE_FINALIZED_TARGET_PREFIX}${encodeURIComponent(targetRunId ?? "none")}:${error ?? ""}`;
+
+export const parseIdleFinalizedTarget = (
+  encoded: string | null,
+): {
+  readonly hasTarget: boolean;
+  readonly targetRunId: RunId | null;
+  readonly error: string | null;
+} => {
+  if (encoded === null || !encoded.startsWith(IDLE_FINALIZED_TARGET_PREFIX)) {
+    return { hasTarget: false, targetRunId: null, error: encoded };
+  }
+  const rest = encoded.slice(IDLE_FINALIZED_TARGET_PREFIX.length);
+  const sepIndex = rest.indexOf(":");
+  if (sepIndex === -1) {
+    return { hasTarget: false, targetRunId: null, error: encoded };
+  }
+  let decodedTarget: string;
+  try {
+    decodedTarget = decodeURIComponent(rest.slice(0, sepIndex));
+  } catch {
+    return { hasTarget: false, targetRunId: null, error: encoded };
+  }
+  const rawError = rest.slice(sepIndex + 1);
+  return {
+    hasTarget: true,
+    targetRunId:
+      decodedTarget.length > 0 && decodedTarget !== "none" ? RunId.make(decodedTarget) : null,
+    error: rawError.length > 0 ? rawError : null,
+  };
+};
+
 export const isOrchestratorPendingRemoteStopError = (error: string | null): boolean =>
   error !== null && error.startsWith(ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX);
 
@@ -63,10 +102,13 @@ export const parseOrchestratorPendingRemoteStopTarget = (error: string | null): 
   return raw.length > 0 && raw !== "none" ? raw : null;
 };
 
-export const normalizePendingStopReceiptError = (error: string | null): string | null =>
-  isIdlePendingRemoteStopError(error) || isOrchestratorPendingRemoteStopError(error)
-    ? "Remote runner did not confirm that running jobs stopped."
-    : error;
+export const normalizePendingStopReceiptError = (error: string | null): string | null => {
+  if (isIdlePendingRemoteStopError(error) || isOrchestratorPendingRemoteStopError(error)) {
+    return "Remote runner did not confirm that running jobs stopped.";
+  }
+  const finalized = parseIdleFinalizedTarget(error);
+  return finalized.hasTarget ? finalized.error : error;
+};
 
 export const CommandReceiptV2 = Schema.Struct({
   commandId: CommandId,

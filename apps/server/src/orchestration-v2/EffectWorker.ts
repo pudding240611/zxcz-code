@@ -277,6 +277,7 @@ export const layerExecutor: Layer.Layer<
                 ? providerTurnControl.stopRemoteWorkspace({
                     threadId: effect.threadId,
                     targetRunId: effect.request.targetRunId,
+                    routeOwnerRunId: effect.request.routeOwnerRunId,
                     warnRunId: effect.request.warnRunId,
                   })
                 : Effect.void

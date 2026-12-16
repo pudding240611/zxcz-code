@@ -935,6 +935,7 @@ it.effect(
         "provider-turn.steer",
         "provider-turn.restart",
         "runtime-request.respond",
+        "remote-workspace.stop",
       ]);
       const events = committedInput?.events ?? [];
       assert.deepEqual(

@@ -215,19 +215,31 @@ export const make = Effect.gen(function* () {
     readonly provider: SourceControlProviderKind;
     readonly detail: string;
   }) {
-    const resolved = path.resolve(
-      expandHomePath(input.candidatePath.trim(), yield* HostProcess.HomeDirectory),
-    );
-    const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
-      resolved,
+    const rawCandidate = input.candidatePath.trim();
+    const rawInspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+      rawCandidate,
       capturedRemoteServices,
     );
-    if (inspected.kind !== "native") {
+    if (rawInspected.kind !== "native") {
       return yield* new SourceControlRepositoryError({
         operation: input.operation,
         provider: input.provider,
         detail: input.detail,
       });
+    }
+    const resolved = path.resolve(expandHomePath(rawCandidate, yield* HostProcess.HomeDirectory));
+    if (resolved !== rawCandidate) {
+      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        resolved,
+        capturedRemoteServices,
+      );
+      if (inspected.kind !== "native") {
+        return yield* new SourceControlRepositoryError({
+          operation: input.operation,
+          provider: input.provider,
+          detail: input.detail,
+        });
+      }
     }
   });
 
@@ -516,6 +528,12 @@ export const make = Effect.gen(function* () {
   const discardClone = Effect.fn("SourceControlRepositoryService.discardClone")(function* (
     destinationPath: string,
   ) {
+    yield* assertNotRemotePath({
+      candidatePath: destinationPath,
+      operation: "discardClone",
+      provider: SourceControlProviderKind.make("unknown"),
+      detail: "Local clone cleanup is disabled for remote workspaces.",
+    });
     const normalized = yield* normalizeDestinationPath(destinationPath);
     yield* assertNotRemotePath({
       candidatePath: normalized,

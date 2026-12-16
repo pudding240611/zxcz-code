@@ -116,6 +116,7 @@ export interface ProviderTurnControlServiceV2Shape {
   readonly stopRemoteWorkspace?: (input: {
     readonly threadId: ThreadId;
     readonly targetRunId?: RunId | undefined;
+    readonly routeOwnerRunId?: RunId | undefined;
     readonly warnRunId?: RunId | undefined;
   }) => Effect.Effect<void, ProviderTurnControlError>;
 }
@@ -209,40 +210,49 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
   readonly eventSink: EventSink.EventSinkV2["Service"];
   readonly threadId: ThreadId;
   readonly targetRunId?: RunId | undefined;
+  readonly routeOwnerRunId?: RunId | undefined;
   readonly warnRunId?: RunId | undefined;
 }) {
   if (!input.remoteRoutes.hasPendingStop(input.threadId)) return;
-  const routeOwner = input.remoteRoutes.getStopTargetOwnerRunId(input.threadId);
   const recordsOpt = yield* Effect.suspend(() =>
     input.projections.getThreadRecords(input.threadId, ["runs", "turnItems"]),
   ).pipe(
     Effect.option,
     Effect.catchDefect(() => Effect.succeedNone),
   );
-  if (input.targetRunId !== undefined) {
-    if (routeOwner !== undefined && routeOwner !== null && routeOwner !== input.targetRunId) {
-      return;
-    }
-    if ((routeOwner === undefined || routeOwner === null) && Option.isSome(recordsOpt)) {
-      const targetRun = recordsOpt.value.runs.find((run) => run.id === input.targetRunId);
-      if (
-        targetRun === undefined ||
-        recordsOpt.value.runs.some(
+  const allowedRunIds = new Set<RunId>();
+  if (input.targetRunId !== undefined) allowedRunIds.add(input.targetRunId);
+  if (input.routeOwnerRunId !== undefined) allowedRunIds.add(input.routeOwnerRunId);
+
+  let unownedRouteAllowed = true;
+  if (allowedRunIds.size > 0) {
+    if (Option.isSome(recordsOpt)) {
+      const allowedRuns = recordsOpt.value.runs.filter((run) => allowedRunIds.has(run.id));
+      if (allowedRuns.length === 0) {
+        unownedRouteAllowed = false;
+      } else {
+        const maxAllowedOrdinal = Math.max(...allowedRuns.map((run) => run.ordinal));
+        unownedRouteAllowed = !recordsOpt.value.runs.some(
           (run) =>
-            run.id !== input.targetRunId &&
-            run.ordinal > targetRun.ordinal &&
+            !allowedRunIds.has(run.id) &&
+            run.ordinal > maxAllowedOrdinal &&
             (run.startedAt !== null || (run.status !== "queued" && run.status !== "cancelled")),
-        )
-      ) {
-        return;
+        );
       }
     }
   }
-  const remoteStop = yield* RemoteBinding.prepareRemoteStopEffect(
+
+  const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
     input.remoteRoutes,
     input.threadId,
+    (actualOwner) =>
+      allowedRunIds.size === 0
+        ? true
+        : actualOwner !== undefined
+          ? allowedRunIds.has(actualOwner)
+          : unownedRouteAllowed,
   );
-  if (remoteStop.confirmed) return;
+  if (!remoteStop.matchedOwner || remoteStop.confirmed) return;
   const detail = remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
   if (Option.isSome(recordsOpt)) {
     const candidateRuns = [
@@ -252,6 +262,9 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
       ...(input.targetRunId === undefined
         ? []
         : recordsOpt.value.runs.filter((run) => run.id === input.targetRunId)),
+      ...(input.routeOwnerRunId === undefined
+        ? []
+        : recordsOpt.value.runs.filter((run) => run.id === input.routeOwnerRunId)),
       ...[...recordsOpt.value.runs].toReversed(),
     ];
     const warnRun = candidateRuns.find(
@@ -789,6 +802,7 @@ export const layer: Layer.Layer<
             eventSink,
             threadId: input.threadId,
             targetRunId: input.targetRunId,
+            routeOwnerRunId: input.routeOwnerRunId,
             warnRunId: input.warnRunId,
           });
         },

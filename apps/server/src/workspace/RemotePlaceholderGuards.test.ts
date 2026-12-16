@@ -1253,5 +1253,51 @@ effectIt.effect(
       );
       expect(winUncInspected.kind).toBe("remote-invalid");
       expect(winRealPathCalls.some((c) => c.includes("evil"))).toBe(false);
+
+      // SourceControlRepositoryService.publishRepository, prepareClone, and discardClone all fail closed
+      // on uncollapsed `<base>/posix-alias/../proj-1` and `~/posix-alias/../proj-1` before reaching Git/provider.
+      const scProjPlaceholder = p.join(emptyCfgBase, ".zxcz-remote", "sc-proj-1");
+      yield* fs.makeDirectory(scProjPlaceholder, { recursive: true });
+      yield* fs.makeDirectory(p.join(emptyCfgBase, "sc-proj-1"), { recursive: true });
+      const scPublishLayer = SourceControlRepositoryService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+              resolveLink: () => Effect.die("must not reach source control link resolver"),
+              get: () => Effect.die("must not reach source control provider for symlinked remote"),
+            }),
+          ),
+        ),
+        Layer.provide(NodeServices.layer),
+      );
+      yield* Effect.gen(function* () {
+        const repoService = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        for (const candidateCwd of [`${posixAlias}/../sc-proj-1`, "~/posix-alias/../sc-proj-1"]) {
+          const pubErr = yield* Effect.flip(
+            repoService.publishRepository({
+              cwd: candidateCwd,
+              provider: SourceControlProviderKind.make("github"),
+              repository: "org/repo",
+              visibility: "private",
+            }),
+          );
+          expect(pubErr._tag).toBe("SourceControlRepositoryError");
+          const cloneErr = yield* Effect.flip(
+            repoService.prepareClone({
+              destinationPath: candidateCwd,
+              remoteUrl: "https://example.com/a.git",
+            }),
+          );
+          expect(cloneErr._tag).toBe("SourceControlRepositoryError");
+          const discardErr = yield* Effect.flip(repoService.discardClone(candidateCwd));
+          expect(discardErr._tag).toBe("SourceControlRepositoryError");
+        }
+      }).pipe(
+        Effect.provide(scPublishLayer),
+        Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );

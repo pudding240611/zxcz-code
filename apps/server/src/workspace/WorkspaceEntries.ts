@@ -186,18 +186,31 @@ export const make = Effect.gen(function* () {
   const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
 
   const isRemotePath = Effect.fnUntraced(function* (candidatePath: string) {
-    const expanded = expandHomePath(candidatePath.trim(), yield* HostProcess.HomeDirectory);
+    const trimmed = candidatePath.trim();
+    const expanded = expandHomePath(trimmed, yield* HostProcess.HomeDirectory);
     if (
       RemoteBinding.isRemotePlaceholderPath(candidatePath) ||
       RemoteBinding.isRemotePlaceholderPath(expanded)
     ) {
       return true;
     }
-    const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
-      expanded,
+    const rawInspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+      trimmed,
       capturedRemoteServices,
     );
-    return inspected.kind !== "native";
+    if (rawInspected.kind !== "native") {
+      return true;
+    }
+    if (expanded !== trimmed) {
+      const expandedInspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        expanded,
+        capturedRemoteServices,
+      );
+      if (expandedInspected.kind !== "native") {
+        return true;
+      }
+    }
+    return false;
   });
 
   const normalizeWorkspaceRoot = Effect.fn("WorkspaceEntries.normalizeWorkspaceRoot")(function* (

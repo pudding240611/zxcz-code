@@ -782,6 +782,12 @@ const make = Effect.gen(function* () {
       const raw = CommandReceiptStore.parseIdlePendingRemoteStopTarget(priorReceipt.value.error);
       return raw === null || RunId.make(raw) !== explicitRunId;
     }
+    if (Option.isSome(priorReceipt)) {
+      const finalized = CommandReceiptStore.parseIdleFinalizedTarget(priorReceipt.value.error);
+      if (finalized.hasTarget) {
+        return finalized.targetRunId === null || finalized.targetRunId !== explicitRunId;
+      }
+    }
     const knownTarget =
       unpersisted !== undefined
         ? unpersisted.targetRunId
@@ -904,7 +910,7 @@ const make = Effect.gen(function* () {
         acceptedAt,
         resultSequence: NonNegativeInt.make(0),
         status: outcome.status,
-        error: outcome.error,
+        error: CommandReceiptStore.encodeIdleFinalizedTarget(outcome.targetRunId, outcome.error),
       })
       .pipe(
         Effect.mapError(
@@ -932,11 +938,15 @@ const make = Effect.gen(function* () {
           cause: `Command ID was already used for ${existing.value.commandType}.`,
         });
       }
+      const finalized = CommandReceiptStore.parseIdleFinalizedTarget(existing.value.error);
+      const preservedTargetRunId = finalized.hasTarget
+        ? finalized.targetRunId
+        : outcome.targetRunId;
       recordPersistedIdleOutcome(commandId, {
         threadId,
         status: existing.value.status,
         error: CommandReceiptStore.normalizePendingStopReceiptError(existing.value.error),
-        ...(outcome.targetRunId !== undefined ? { targetRunId: outcome.targetRunId } : {}),
+        ...(preservedTargetRunId !== undefined ? { targetRunId: preservedTargetRunId } : {}),
       });
       return;
     }
@@ -1011,7 +1021,7 @@ const make = Effect.gen(function* () {
         acceptedAt,
         resultSequence: NonNegativeInt.make(0),
         status: outcome.status,
-        error: outcome.error,
+        error: CommandReceiptStore.encodeIdleFinalizedTarget(outcome.targetRunId, outcome.error),
       })
       .pipe(
         Effect.mapError(
@@ -2362,11 +2372,15 @@ const make = Effect.gen(function* () {
               return { type: "interrupt_requested", run: activeNow, dispatch } as const;
             }
             const detail = "Remote runner did not confirm that running jobs stopped.";
+            const preservedTargetRunId = cachedOutcomeBefore?.targetRunId ?? input.runId;
             yield* receipts
               .upsert({
                 ...priorIdle.value,
                 status: "rejected",
-                error: detail,
+                error: CommandReceiptStore.encodeIdleFinalizedTarget(
+                  preservedTargetRunId ?? null,
+                  detail,
+                ),
               })
               .pipe(
                 Effect.mapError(
@@ -2378,7 +2392,6 @@ const make = Effect.gen(function* () {
                     }),
                 ),
               );
-            const preservedTargetRunId = cachedOutcomeBefore?.targetRunId ?? input.runId;
             recordPersistedIdleOutcome(input.commandId, {
               threadId: input.threadId,
               status: "rejected",
@@ -2404,7 +2417,10 @@ const make = Effect.gen(function* () {
             priorIdle.value.status === "accepted" &&
             Number(priorIdle.value.resultSequence) === 0
           ) {
-            const preservedTargetRunId = cachedOutcomeBefore?.targetRunId ?? input.runId;
+            const finalized = CommandReceiptStore.parseIdleFinalizedTarget(priorIdle.value.error);
+            const preservedTargetRunId =
+              cachedOutcomeBefore?.targetRunId ??
+              (finalized.hasTarget ? finalized.targetRunId : input.runId);
             recordPersistedIdleOutcome(input.commandId, {
               threadId: input.threadId,
               status: "accepted",
