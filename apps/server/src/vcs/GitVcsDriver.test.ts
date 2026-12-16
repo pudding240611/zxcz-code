@@ -635,6 +635,130 @@ it.effect("checkpoint capture fails instead of dropping Git LFS objects it canno
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect.each(
+  (["interrupt", "timeout"] as const).flatMap((stop) => [
+    { stop, branchTotals: false },
+    // The fixture identifies its locally launched merge-base diff via /proc.
+    ...(HostProcess.Platform.defaultValue() === "linux" ? [{ stop, branchTotals: true }] : []),
+  ]),
+)(
+  "removes only the status scan's LFS scratch files on $stop (branch totals: $branchTotals)",
+  ({ stop, branchTotals }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const sandbox = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-lfs-status-" });
+      const cwd = path.join(sandbox, "repo");
+      yield* fs.makeDirectory(cwd);
+      const git = (args: ReadonlyArray<string>) =>
+        driver.execute({ operation: "status-lfs-test", cwd, args });
+      yield* git(["init", "--initial-branch=main"]);
+      yield* git(["config", "user.name", "Test"]);
+      yield* git(["config", "user.email", "test@example.invalid"]);
+      const weights = path.join(cwd, "weights.npz");
+      yield* fs.writeFileString(weights, "fixture data\n");
+      yield* fs.writeFileString(path.join(cwd, ".gitattributes"), "*.npz filter=lfs-standin\n");
+      yield* git(["add", "."]);
+      yield* git(["commit", "-m", "add fixture"]);
+      const mergeBase = (yield* git(["rev-parse", "HEAD"])).stdout.trim();
+      if (branchTotals) {
+        yield* git(["switch", "-c", "topic"]);
+        yield* fs.writeFileString(path.join(cwd, "topic.txt"), "branch fixture\n");
+        yield* git(["add", "topic.txt"]);
+        yield* git(["commit", "-m", "start topic"]);
+        yield* git(["config", "branch.topic.workspace-merge-base", "main"]);
+        yield* fs.writeFileString(path.join(cwd, "untracked.txt"), "untracked fixture\n");
+      }
+      const shared = path.join(cwd, ".git/lfs/tmp");
+      const other = path.join(shared, "another-operation");
+      const object = path.join(cwd, ".git/lfs/objects/aa/aa", "a".repeat(64));
+      yield* fs.makeDirectory(shared, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(object), { recursive: true });
+      yield* fs.writeFileString(other, "preserve");
+      yield* fs.writeFileString(object, "existing object");
+
+      const filterStarted = Promise.withResolvers<string>();
+      const sockets = new Set<NodeNet.Socket>();
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          NodeNet.createServer((socket) => {
+            sockets.add(socket);
+            socket.setEncoding("utf8");
+            let reported = "";
+            socket.on("data", (part: string) => {
+              reported += part;
+              if (reported.endsWith("\n")) filterStarted.resolve(reported.slice(0, -1));
+            });
+          }),
+        ),
+        (server) =>
+          Effect.sync(() => {
+            for (const socket of sockets) socket.destroy();
+            server.close();
+          }),
+      );
+      const port = yield* Effect.promise(
+        () =>
+          new Promise<number>((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(0, "127.0.0.1", () => {
+              const address = server.address();
+              if (address !== null && typeof address !== "string") resolve(address.port);
+              else reject(new Error("Expected a loopback port"));
+            });
+          }),
+      );
+      const filter = path.join(sandbox, "lfs-clean.cjs");
+      yield* fs.writeFileString(
+        filter,
+        [
+          "const fs = require('node:fs');",
+          "let pid = process.ppid, target = " + String(!branchTotals) + ";",
+          "for (let depth = 0; depth < 4 && !target && pid > 1; depth++) {",
+          "  try {",
+          "    target = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\\0').includes(" +
+            JSON.stringify(mergeBase) +
+            ");",
+          "    pid = Number(fs.readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ')[1].split(' ')[1]);",
+          "  } catch { break; }",
+          "}",
+          "if (!target) { process.stdin.pipe(process.stdout); return; }",
+          "const { execFileSync } = require('node:child_process');",
+          "const storage = execFileSync('git', ['config', '--default', '.git/lfs', 'lfs.storage'], { encoding: 'utf8' }).trimEnd();",
+          "fs.mkdirSync(storage + '/tmp', { recursive: true });",
+          "fs.writeFileSync(storage + '/tmp/scan-' + process.pid, 'fixture');",
+          "const socket = require('node:net').connect(" + String(port) + ", '127.0.0.1');",
+          "socket.write(storage + '\\n');",
+          "socket.resume(); process.stdin.resume();",
+          "socket.on('close', () => process.exit(0));",
+        ].join("\n"),
+      );
+      yield* git([
+        "config",
+        "filter.lfs-standin.clean",
+        ['"', process.execPath, '" "', filter, '"'].join(""),
+      ]);
+      // Stale stat data makes the existing worktree scan invoke the clean filter.
+      if (branchTotals) yield* fs.writeFileString(weights, "modified fixture data\n");
+      else yield* fs.utimes(weights, 0, 0);
+
+      const fiber = yield* driver
+        .statusDetailsLocal(cwd, { includeBranchChanges: branchTotals })
+        .pipe(Effect.exit, Effect.forkScoped);
+      const storage = yield* Effect.promise(() => filterStarted.promise);
+      if (stop === "interrupt") yield* Fiber.interrupt(fiber);
+      else yield* TestClock.adjust("30 seconds");
+      yield* Fiber.await(fiber);
+
+      assert.deepEqual(yield* fs.readDirectory(shared), ["another-operation"]);
+      assert.strictEqual(yield* fs.readFileString(other), "preserve");
+      assert.strictEqual(yield* fs.readFileString(object), "existing object");
+      assert.isTrue(path.isAbsolute(storage));
+      assert.isFalse(yield* fs.exists(storage));
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 it.effect.each(["failure", "interrupt"] as const)(
   "checkpoint publication $0 preserves existing refs and permits retry",
   (stop) =>

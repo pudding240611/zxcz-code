@@ -3568,6 +3568,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const statusCacheKey = repositoryPaths?.gitCommonDir;
     const refsGeneration =
       statusCacheKey === undefined ? undefined : currentListRefsGeneration(statusCacheKey);
+    // An interrupted LFS clean filter can leave a copy of a working-tree file.
+    // Keep the scan's copies out of the real LFS store and remove them with this status call.
+    const scratch =
+      repositoryPaths === null
+        ? undefined
+        : yield* fileSystem
+            .makeTempDirectoryScoped({ prefix: "zxcz-status-lfs-" })
+            .pipe(Effect.orElseSucceed(() => undefined));
+    const lfsEnv =
+      scratch === undefined
+        ? undefined
+        : gitConfigEnv(yield* HostProcess.Environment, "lfs.storage", scratch, hostPlatform);
     const readStatus = executeGitWithStableDiagnostics(
       "GitVcsDriver.statusDetails.status",
       cwd,
@@ -3575,6 +3587,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       {
         allowNonZeroExit: true,
         maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
+        env: lfsEnv,
       },
     ).pipe(
       Effect.catchTags({
@@ -3588,7 +3601,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.statusDetails.numstat",
         cwd,
         ["diff-index", "-M", "--numstat", "-z", ref, "--"],
-        { allowNonZeroExit: true, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
+        { allowNonZeroExit: true, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES, env: lfsEnv },
       );
     // diff-index does not read status output, so both spawn together; a non-repository discards it.
     const [statusResult, numstatResult, [hasPrimaryRemote, defaultBranch]] = yield* Effect.all(
@@ -3760,6 +3773,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ? readBranchChangeTotals(repositoryPaths?.worktreeRoot ?? cwd, refName, {
               untrackedRoots,
               headOid,
+              lfsEnv,
               ...(index ? { indexPath: index } : {}),
             }).pipe(Effect.orElseSucceed(() => undefined))
           : Effect.undefined,
@@ -3816,7 +3830,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       behindCount,
       aheadOfDefaultCount,
     };
-  });
+  }, Effect.scoped);
 
   const statusDetailsLocal: GitVcsDriver.GitVcsDriver["Service"]["statusDetailsLocal"] = Effect.fn(
     "statusDetailsLocal",
@@ -5195,6 +5209,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       readonly untrackedRoots: ReadonlyArray<string>;
       readonly headOid: string | null;
       readonly indexPath?: string;
+      readonly lfsEnv?: NodeJS.ProcessEnv | undefined;
     },
   ) {
     const resolved = yield* resolveReviewMergeBase(cwd, branch);
@@ -5282,7 +5297,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         {
           allowNonZeroExit: true,
           maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
-          env: untracked.env,
+          env: { ...options?.lfsEnv, ...untracked.env },
         },
       );
     let result = yield* readNumstat(mergeBase).pipe(
