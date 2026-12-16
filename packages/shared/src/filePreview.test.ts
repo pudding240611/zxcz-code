@@ -52,6 +52,31 @@ describe("workspace file previews", () => {
     expect(isWorkspacePreviewEntryPath(`${name}?download=1`)).toBe(false);
     expect(hostPreviewMimeTypeFromExtension(`.${extension}`)).toBe(mimeType);
   });
+  it.each([
+    ["setup.sh", "application/x-sh"],
+    ["setup.bash", "application/x-sh"],
+    ["tool.cjs", "application/node"],
+    ["query.sql", "application/x-sql"],
+    ["index.php", "application/x-httpd-php"],
+    ["script.tcl", "application/x-tcl"],
+    ["article.tex", "application/x-tex"],
+    ["article.ltx", "application/x-latex"],
+    ["guide.texi", "application/x-texinfo"],
+  ])("previews %s with the OS MIME %s as plain text", (name, mimeType) => {
+    expect(filePreviewKind({ name, mimeType })).toBe("text");
+    expect(filePreviewKind({ name, mimeType }, { richDocuments: false })).toBe("text");
+  });
+
+  it("does not infer text from an unrelated extension or replace an explicit archive MIME", () => {
+    expect(filePreviewKind({ name: "module.node", mimeType: "application/node" })).toBe(
+      "unsupported",
+    );
+    expect(filePreviewKind({ name: "setup.exe", mimeType: "application/x-sh" })).toBe(
+      "unsupported",
+    );
+    expect(filePreviewKind({ name: "setup.sh", mimeType: "application/zip" })).toBe("archive");
+  });
+
   it("previews a TypeScript file the OS labels as MPEG transport stream as text", () => {
     expect(filePreviewKind({ name: "clamp.ts", mimeType: "video/mp2t" })).toBe("text");
   });
