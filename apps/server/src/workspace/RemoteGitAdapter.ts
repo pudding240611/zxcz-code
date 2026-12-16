@@ -814,6 +814,470 @@ function hashReviewSource(diff: string, files: ReadonlyArray<ReviewDiffFileStat>
     .digest("hex");
 }
 
+interface ParsedHunkLine {
+  readonly op: " " | "-" | "+";
+  readonly text: string;
+}
+
+interface ParsedReviewHunkBlock {
+  readonly oldStart: number;
+  readonly oldCount: number;
+  readonly newStart: number;
+  readonly newCount: number;
+  readonly suffix: string;
+  readonly lines: ReadonlyArray<ParsedHunkLine>;
+  readonly truncated: boolean;
+}
+
+function parseReviewHunkBlock(hunk: ParsedReviewHunk): ParsedReviewHunkBlock | null {
+  const rawLines = hunk.diff.split(/\r?\n/);
+  const firstLine = rawLines[0] ?? hunk.header;
+  const match = HUNK_HEADER_PATTERN.exec(firstLine);
+  if (!match) return null;
+  const oldStart = Number(match[1]);
+  const oldCount = match[2] === undefined ? 1 : Number(match[2]);
+  const newStart = Number(match[3]);
+  const newCount = match[4] === undefined ? 1 : Number(match[4]);
+  const endMarker = firstLine.indexOf(" @@", 3);
+  const suffix = endMarker >= 0 ? firstLine.slice(endMarker + 3) : "";
+  const lines: ParsedHunkLine[] = [];
+  for (let i = 1; i < rawLines.length; i += 1) {
+    const line = rawLines[i]!;
+    if (line.length === 0 || line.startsWith("\\ No newline at end of file")) continue;
+    const prefix = line[0];
+    if (prefix === " " || prefix === "-" || prefix === "+") {
+      lines.push({ op: prefix, text: line.slice(1) });
+    }
+  }
+  return {
+    oldStart,
+    oldCount,
+    newStart,
+    newCount,
+    suffix,
+    lines,
+    truncated: hunk.truncated,
+  };
+}
+
+function formatHunkHeaderLine(
+  oldStart: number,
+  oldCount: number,
+  newStart: number,
+  newCount: number,
+  suffix = "",
+): string {
+  const oldPart = oldCount === 1 ? `${oldStart}` : `${oldStart},${oldCount}`;
+  const newPart = newCount === 1 ? `${newStart}` : `${newStart},${newCount}`;
+  return `@@ -${oldPart} +${newPart} @@${suffix}`;
+}
+
+function formatReviewHunkBlock(block: ParsedReviewHunkBlock): ParsedReviewHunk {
+  const header = formatHunkHeaderLine(
+    block.oldStart,
+    block.oldCount,
+    block.newStart,
+    block.newCount,
+    block.suffix,
+  );
+  const body = block.lines.map((line) => `${line.op}${line.text}`);
+  return {
+    header,
+    diff: [header, ...body].join("\n"),
+    truncated: block.truncated,
+  };
+}
+
+function computeLineOps(
+  aLines: ReadonlyArray<string>,
+  dLines: ReadonlyArray<string>,
+): ReadonlyArray<ParsedHunkLine> {
+  let prefix = 0;
+  while (prefix < aLines.length && prefix < dLines.length && aLines[prefix] === dLines[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < aLines.length - prefix &&
+    suffix < dLines.length - prefix &&
+    aLines[aLines.length - 1 - suffix] === dLines[dLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  const aMid = aLines.slice(prefix, aLines.length - suffix);
+  const dMid = dLines.slice(prefix, dLines.length - suffix);
+  const ops: ParsedHunkLine[] = [];
+  for (let i = 0; i < prefix; i += 1) {
+    ops.push({ op: " ", text: aLines[i]! });
+  }
+  if (aMid.length * dMid.length > 250_000) {
+    for (const text of aMid) ops.push({ op: "-", text });
+    for (const text of dMid) ops.push({ op: "+", text });
+  } else {
+    const m = aMid.length;
+    const n = dMid.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i -= 1) {
+      const row = dp[i]!;
+      const nextRow = dp[i + 1]!;
+      for (let j = n - 1; j >= 0; j -= 1) {
+        row[j] = aMid[i] === dMid[j] ? nextRow[j + 1]! + 1 : Math.max(nextRow[j]!, row[j + 1]!);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === dMid[j]) {
+        ops.push({ op: " ", text: aMid[i]! });
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+        ops.push({ op: "-", text: aMid[i]! });
+        i += 1;
+      } else {
+        ops.push({ op: "+", text: dMid[j]! });
+        j += 1;
+      }
+    }
+    while (i < m) {
+      ops.push({ op: "-", text: aMid[i]! });
+      i += 1;
+    }
+    while (j < n) {
+      ops.push({ op: "+", text: dMid[j]! });
+      j += 1;
+    }
+  }
+  for (let i = aLines.length - suffix; i < aLines.length; i += 1) {
+    ops.push({ op: " ", text: aLines[i]! });
+  }
+  return ops;
+}
+
+function buildHunksFromOps(
+  ops: ReadonlyArray<ParsedHunkLine>,
+  clusterOldStart: number,
+  clusterNewStart: number,
+  truncated: boolean,
+): ReadonlyArray<ParsedReviewHunk> {
+  if (!ops.some((line) => line.op !== " ")) return [];
+  const hunks: ParsedReviewHunk[] = [];
+  const contextLines = 3;
+  let index = 0;
+  let aLine = clusterOldStart;
+  let dLine = clusterNewStart;
+  while (index < ops.length) {
+    while (index < ops.length && ops[index]!.op === " ") {
+      aLine += 1;
+      dLine += 1;
+      index += 1;
+    }
+    if (index >= ops.length) break;
+    const preStart = Math.max(0, index - contextLines);
+    const lines: ParsedHunkLine[] = [];
+    let preA = 0;
+    let preD = 0;
+    for (let k = preStart; k < index; k += 1) {
+      lines.push(ops[k]!);
+      preA += 1;
+      preD += 1;
+    }
+    const oldStart = aLine - preA;
+    const newStart = dLine - preD;
+    let oldCount = preA;
+    let newCount = preD;
+    while (index < ops.length) {
+      const op = ops[index]!;
+      if (op.op === " ") {
+        let nextChange = index;
+        while (nextChange < ops.length && ops[nextChange]!.op === " ") {
+          nextChange += 1;
+        }
+        if (nextChange >= ops.length || nextChange - index > contextLines * 2) {
+          const keep = Math.min(contextLines, ops.length - index);
+          for (let k = 0; k < keep; k += 1) {
+            lines.push(ops[index + k]!);
+            oldCount += 1;
+            newCount += 1;
+          }
+          aLine += keep;
+          dLine += keep;
+          index += keep;
+          break;
+        }
+        lines.push(op);
+        oldCount += 1;
+        newCount += 1;
+        aLine += 1;
+        dLine += 1;
+        index += 1;
+      } else {
+        lines.push(op);
+        if (op.op === "-") {
+          oldCount += 1;
+          aLine += 1;
+        } else {
+          newCount += 1;
+          dLine += 1;
+        }
+        index += 1;
+      }
+    }
+    const adjustedOldStart = oldCount === 0 ? Math.max(0, oldStart - 1) : oldStart;
+    const adjustedNewStart = newCount === 0 ? Math.max(0, newStart - 1) : newStart;
+    hunks.push(
+      formatReviewHunkBlock({
+        oldStart: adjustedOldStart,
+        oldCount,
+        newStart: adjustedNewStart,
+        newCount,
+        suffix: "",
+        lines,
+        truncated,
+      }),
+    );
+  }
+  return hunks;
+}
+
+function composeOverlappingDiffFiles(
+  committedFile: ParsedReviewDiffFile | undefined,
+  workspaceFile: ParsedReviewDiffFile | undefined,
+  finalOldPath: string,
+  finalNewPath: string,
+  finalStatus: string,
+): {
+  readonly file: ParsedReviewDiffFile;
+  readonly additions: number;
+  readonly deletions: number;
+} {
+  const cBlocks = (committedFile?.hunks ?? []).map(parseReviewHunkBlock);
+  const wBlocks = (workspaceFile?.hunks ?? []).map(parseReviewHunkBlock);
+  if (cBlocks.some((b) => b === null) || wBlocks.some((b) => b === null)) {
+    const mergedHunks = [...(committedFile?.hunks ?? []), ...(workspaceFile?.hunks ?? [])];
+    let additions = 0;
+    let deletions = 0;
+    for (const h of mergedHunks) {
+      for (const l of h.diff.split("\n")) {
+        if (l.startsWith("+") && !l.startsWith("+++ ")) additions += 1;
+        else if (l.startsWith("-") && !l.startsWith("--- ")) deletions += 1;
+      }
+    }
+    return {
+      file: { path: finalNewPath, oldPath: finalOldPath, status: finalStatus, hunks: mergedHunks },
+      additions,
+      deletions,
+    };
+  }
+
+  type TaggedHunk =
+    | {
+        readonly side: "C";
+        readonly minB: number;
+        readonly maxB: number;
+        readonly emptyAfter: boolean;
+        readonly block: ParsedReviewHunkBlock;
+      }
+    | {
+        readonly side: "W";
+        readonly minB: number;
+        readonly maxB: number;
+        readonly emptyAfter: boolean;
+        readonly block: ParsedReviewHunkBlock;
+      };
+
+  const tagged: TaggedHunk[] = [];
+  for (const block of cBlocks as ParsedReviewHunkBlock[]) {
+    if (block.newCount > 0) {
+      tagged.push({
+        side: "C",
+        minB: block.newStart,
+        maxB: block.newStart + block.newCount - 1,
+        emptyAfter: false,
+        block,
+      });
+    } else {
+      tagged.push({
+        side: "C",
+        minB: block.newStart,
+        maxB: block.newStart + 1,
+        emptyAfter: true,
+        block,
+      });
+    }
+  }
+  for (const block of wBlocks as ParsedReviewHunkBlock[]) {
+    if (block.oldCount > 0) {
+      tagged.push({
+        side: "W",
+        minB: block.oldStart,
+        maxB: block.oldStart + block.oldCount - 1,
+        emptyAfter: false,
+        block,
+      });
+    } else {
+      tagged.push({
+        side: "W",
+        minB: block.oldStart,
+        maxB: block.oldStart + 1,
+        emptyAfter: true,
+        block,
+      });
+    }
+  }
+  tagged.sort((a, b) => a.minB - b.minB || (a.side === b.side ? 0 : a.side === "C" ? -1 : 1));
+
+  const clusters: Array<Array<TaggedHunk>> = [];
+  for (const item of tagged) {
+    const prev = clusters.at(-1);
+    if (!prev) {
+      clusters.push([item]);
+      continue;
+    }
+    const prevMaxB = Math.max(...prev.map((p) => p.maxB));
+    if (item.minB <= prevMaxB) {
+      prev.push(item);
+    } else {
+      clusters.push([item]);
+    }
+  }
+
+  const outHunks: ParsedReviewHunk[] = [];
+  let deltaC = 0;
+  let deltaW = 0;
+
+  for (const cluster of clusters) {
+    const clusterCs = cluster
+      .filter((t): t is Extract<TaggedHunk, { side: "C" }> => t.side === "C")
+      .sort((a, b) => a.block.newStart - b.block.newStart);
+    const clusterWs = cluster
+      .filter((t): t is Extract<TaggedHunk, { side: "W" }> => t.side === "W")
+      .sort((a, b) => a.block.oldStart - b.block.oldStart);
+
+    const clusterDeltaC = clusterCs.reduce(
+      (sum, item) => sum + (item.block.newCount - item.block.oldCount),
+      0,
+    );
+    const clusterDeltaW = clusterWs.reduce(
+      (sum, item) => sum + (item.block.newCount - item.block.oldCount),
+      0,
+    );
+
+    if (clusterWs.length === 0) {
+      for (const item of clusterCs) {
+        outHunks.push(
+          formatReviewHunkBlock({ ...item.block, newStart: item.block.newStart + deltaW }),
+        );
+      }
+    } else if (clusterCs.length === 0) {
+      for (const item of clusterWs) {
+        const adjOldStart = item.block.oldStart - deltaC;
+        outHunks.push(formatReviewHunkBlock({ ...item.block, oldStart: adjOldStart }));
+      }
+    } else {
+      const bLineText = new Map<number, string>();
+      const cInsertedB = new Set<number>();
+      const cDeletionsAfter = new Map<number, string[]>();
+      for (const item of clusterCs) {
+        let curB = item.block.newStart;
+        let gapAnchor = item.block.newCount === 0 ? item.block.newStart : item.block.newStart - 1;
+        for (const line of item.block.lines) {
+          if (line.op === " ") {
+            bLineText.set(curB, line.text);
+            gapAnchor = curB;
+            curB += 1;
+          } else if (line.op === "+") {
+            bLineText.set(curB, line.text);
+            cInsertedB.add(curB);
+            gapAnchor = curB;
+            curB += 1;
+          } else {
+            const list = cDeletionsAfter.get(gapAnchor) ?? [];
+            list.push(line.text);
+            cDeletionsAfter.set(gapAnchor, list);
+          }
+        }
+      }
+
+      const wDeletedB = new Set<number>();
+      const wInsertionsAfter = new Map<number, string[]>();
+      for (const item of clusterWs) {
+        let curB = item.block.oldStart;
+        let gapAnchor = item.block.oldCount === 0 ? item.block.oldStart : item.block.oldStart - 1;
+        for (const line of item.block.lines) {
+          if (line.op === " ") {
+            bLineText.set(curB, line.text);
+            gapAnchor = curB;
+            curB += 1;
+          } else if (line.op === "-") {
+            bLineText.set(curB, line.text);
+            wDeletedB.add(curB);
+            gapAnchor = curB;
+            curB += 1;
+          } else {
+            const list = wInsertionsAfter.get(gapAnchor) ?? [];
+            list.push(line.text);
+            wInsertionsAfter.set(gapAnchor, list);
+          }
+        }
+      }
+
+      const bNumbers = Array.from(bLineText.keys()).toSorted((a, b) => a - b);
+      const minB = bNumbers[0] ?? 1;
+      const maxB = bNumbers.at(-1) ?? 0;
+      const aLines: string[] = [];
+      const dLines: string[] = [];
+      const appendCDel = (anchor: number) => {
+        for (const text of cDeletionsAfter.get(anchor) ?? []) aLines.push(text);
+      };
+      const appendWIns = (anchor: number) => {
+        for (const text of wInsertionsAfter.get(anchor) ?? []) dLines.push(text);
+      };
+
+      if (bNumbers.length === 0) {
+        appendCDel(0);
+        appendWIns(0);
+      } else {
+        const preAnchor = minB - 1;
+        appendCDel(preAnchor);
+        appendWIns(preAnchor);
+        for (let b = minB; b <= maxB; b += 1) {
+          const text = bLineText.get(b);
+          if (text !== undefined) {
+            if (!cInsertedB.has(b)) aLines.push(text);
+            if (!wDeletedB.has(b)) dLines.push(text);
+          }
+          appendCDel(b);
+          appendWIns(b);
+        }
+      }
+
+      const clusterOldStart = Math.max(1, (bNumbers.length > 0 ? minB : 1) - deltaC);
+      const clusterNewStart = Math.max(1, (bNumbers.length > 0 ? minB : 1) + deltaW);
+      const anyTruncated = cluster.some((t) => t.block.truncated);
+      const ops = computeLineOps(aLines, dLines);
+      outHunks.push(...buildHunksFromOps(ops, clusterOldStart, clusterNewStart, anyTruncated));
+    }
+
+    deltaC += clusterDeltaC;
+    deltaW += clusterDeltaW;
+  }
+
+  let additions = 0;
+  let deletions = 0;
+  for (const h of outHunks) {
+    for (const line of h.diff.split("\n")) {
+      if (line.startsWith("+") && !line.startsWith("+++ ")) additions += 1;
+      else if (line.startsWith("-") && !line.startsWith("--- ")) deletions += 1;
+    }
+  }
+  return {
+    file: { path: finalNewPath, oldPath: finalOldPath, status: finalStatus, hunks: outHunks },
+    additions,
+    deletions,
+  };
+}
+
 const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(function* (
   operation: string,
   command: string,
@@ -1157,7 +1621,13 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
     const rawResult = yield* Effect.tryPromise({
       try: () =>
         withReadOnlyMcpClient(ctx.binding, ctx.token, options?.transport, async (client) => {
-          const readScopeWithPagination = async (scope: Record<string, unknown>) => {
+          const readScopeWithPagination = async (
+            scope: Record<string, unknown>,
+            overridePathsFilter?: ReadonlyArray<string>,
+            forcePatches = false,
+          ) => {
+            const effectiveFilter = overridePathsFilter ?? pathsFilter;
+            const effectiveDeferPatches = forcePatches ? false : deferPatches;
             const allDiffFiles = new Map<
               string,
               { path: string; oldPath: string | null; status: string; hunks: ParsedReviewHunk[] }
@@ -1170,9 +1640,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
 
             for (let page = 0; page < MAX_REVIEW_PAGES; page += 1) {
               const pagePaths =
-                pathsFilter !== undefined
-                  ? pathsFilter
-                  : deferPatches
+                effectiveFilter !== undefined
+                  ? effectiveFilter
+                  : effectiveDeferPatches
                     ? [STAT_SENTINEL_PATH]
                     : undefined;
               const text = await client.callGateway("review_changes", {
@@ -1185,20 +1655,20 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               for (const stat of parsed.files) {
                 if (
                   isSafeRelativePath(stat.path) &&
-                  (!pathsFilter || pathsFilter.includes(stat.path))
+                  (!effectiveFilter || effectiveFilter.includes(stat.path))
                 ) {
                   statFiles.set(stat.path, stat);
                 }
               }
-              if (!deferPatches) {
+              if (!effectiveDeferPatches) {
                 for (const df of parsed.diffFiles) {
                   if (!isSafeRelativePath(df.path)) continue;
                   const safeOldPath =
                     df.oldPath !== null && isSafeRelativePath(df.oldPath) ? df.oldPath : null;
                   if (
-                    pathsFilter &&
-                    !pathsFilter.includes(df.path) &&
-                    !(safeOldPath !== null && pathsFilter.includes(safeOldPath))
+                    effectiveFilter &&
+                    !effectiveFilter.includes(df.path) &&
+                    !(safeOldPath !== null && effectiveFilter.includes(safeOldPath))
                   ) {
                     continue;
                   }
@@ -1223,44 +1693,48 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               if (parsed.diffTruncated) anyTruncated = true;
               continuation = parsed.continuation;
               hasMoreRemaining = parsed.hasMore;
-              if (deferPatches || continuation === null || !parsed.hasMore) {
+              if (effectiveDeferPatches || continuation === null || !parsed.hasMore) {
                 break;
               }
             }
             if (hasMoreRemaining) anyTruncated = true;
-            const fileStats: ReviewDiffFileStat[] = Array.from(statFiles.values()).map((entry) => {
-              let additions = entry.additions;
-              if (
-                !deferPatches &&
-                entry.kind === "untracked" &&
-                additions === 0 &&
-                entry.deletions === 0
-              ) {
-                const df = allDiffFiles.get(entry.path);
-                if (df) {
-                  for (const hunk of df.hunks) {
-                    for (const line of hunk.diff.split("\n")) {
-                      if (line.startsWith("+") && !line.startsWith("+++ ")) additions += 1;
+            const rawStatFiles: ParsedReviewFileStat[] = Array.from(statFiles.values()).map(
+              (entry) => {
+                let additions = entry.additions;
+                if (
+                  !effectiveDeferPatches &&
+                  entry.kind === "untracked" &&
+                  additions === 0 &&
+                  entry.deletions === 0
+                ) {
+                  const df = allDiffFiles.get(entry.path);
+                  if (df) {
+                    for (const hunk of df.hunks) {
+                      for (const line of hunk.diff.split("\n")) {
+                        if (line.startsWith("+") && !line.startsWith("+++ ")) additions += 1;
+                      }
                     }
                   }
                 }
-              }
-              return {
-                path: entry.path,
-                previousPath:
-                  entry.oldPath !== null && isSafeRelativePath(entry.oldPath)
-                    ? entry.oldPath
-                    : null,
-                changeType: mapReviewChangeType(entry),
-                additions,
-                deletions: entry.deletions,
-              };
-            });
-            const synthesized = deferPatches
+                return { ...entry, additions };
+              },
+            );
+            const fileStats: ReviewDiffFileStat[] = rawStatFiles.map((entry) => ({
+              path: entry.path,
+              previousPath:
+                entry.oldPath !== null && isSafeRelativePath(entry.oldPath) ? entry.oldPath : null,
+              changeType: mapReviewChangeType(entry),
+              additions: entry.additions,
+              deletions: entry.deletions,
+            }));
+            const rawDiffFiles = Array.from(allDiffFiles.values());
+            const synthesized = effectiveDeferPatches
               ? { diff: "", truncated: false }
-              : synthesizeUnifiedDiff(Array.from(allDiffFiles.values()));
+              : synthesizeUnifiedDiff(rawDiffFiles);
             return {
               summary: firstPage!,
+              rawStatFiles,
+              rawDiffFiles,
               fileStats,
               diff: synthesized.diff,
               truncated: anyTruncated || synthesized.truncated,
@@ -1309,16 +1783,13 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           }
 
           const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
-          const workspaceResult =
-            requestedSourceKind !== "branch-range"
-              ? await readScopeWithPagination({ kind: "workspace" })
-              : undefined;
+          const workspaceResult = await readScopeWithPagination({ kind: "workspace" });
+          if (workspaceResult.summary.nonGitProject) {
+            return { sources: [] };
+          }
 
           const sources: ReviewDiffPreviewSource[] = [];
-          if (workspaceResult !== undefined) {
-            if (workspaceResult.summary.nonGitProject) {
-              return { sources: [] };
-            }
+          if (requestedSourceKind !== "branch-range") {
             const diffHash = hashReviewSource(workspaceResult.diff, workspaceResult.fileStats);
             sources.push({
               id: "working-tree",
@@ -1336,7 +1807,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
 
           if (requestedSourceKind !== "working-tree") {
             const explicitBaseRef = input.baseRef;
-            let headCommit = workspaceResult?.summary.headCommit ?? null;
+            let headCommit = workspaceResult.summary.headCommit ?? null;
             let baseCommit =
               input.mergeBase && HEX_COMMIT_PATTERN.test(input.mergeBase)
                 ? input.mergeBase
@@ -1344,7 +1815,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   ? explicitBaseRef
                   : null;
             let resolvedBaseLabel: string | null = explicitBaseRef ?? null;
-            let branchLabel: string | null = workspaceResult?.summary.branch ?? null;
+            let branchLabel: string | null = workspaceResult.summary.branch ?? null;
 
             if (!baseCommit || !headCommit) {
               const logText = await client.callGateway("read_git_log", { limit: 50 });
@@ -1357,27 +1828,234 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 branchLabel = headRef ?? null;
               }
               if (!baseCommit) {
-                const candidates = explicitBaseRef
-                  ? [explicitBaseRef]
-                  : ["main", "master", "origin/main", "origin/master"];
-                for (const candidate of candidates) {
-                  const match = log.commits.find((c) => c.refs.includes(candidate));
+                if (explicitBaseRef) {
+                  const match = log.commits.find((c) => c.refs.includes(explicitBaseRef));
                   if (match) {
                     baseCommit = match.sha;
-                    resolvedBaseLabel = candidate;
-                    break;
+                    resolvedBaseLabel = explicitBaseRef;
+                  }
+                } else {
+                  const candidates =
+                    branchLabel === "main" || branchLabel === "master"
+                      ? [`origin/${branchLabel}`, "origin/main", "origin/master", "main", "master"]
+                      : ["main", "master", "origin/main", "origin/master"];
+                  for (const candidate of candidates) {
+                    const match = log.commits.find((c) => c.refs.includes(candidate));
+                    if (match) {
+                      if (candidate === branchLabel) {
+                        resolvedBaseLabel = null;
+                        baseCommit = headCommit;
+                      } else {
+                        baseCommit = match.sha;
+                        resolvedBaseLabel = candidate;
+                      }
+                      break;
+                    }
+                  }
+                  if (!baseCommit) {
+                    resolvedBaseLabel = null;
+                    baseCommit = headCommit;
                   }
                 }
               }
             }
 
-            if (baseCommit && headCommit && baseCommit !== headCommit) {
+            if (explicitBaseRef && !baseCommit) {
+              throw makeUserGitError(
+                "Branch range comparison base could not be resolved on the remote runner.",
+              );
+            }
+
+            if (!baseCommit || !headCommit || baseCommit === headCommit) {
+              const diffHash = hashReviewSource(workspaceResult.diff, workspaceResult.fileStats);
+              sources.push({
+                id: "branch-range",
+                kind: "branch-range",
+                title: resolvedBaseLabel ? `Changes vs ${resolvedBaseLabel}` : "Changes",
+                baseRef: resolvedBaseLabel,
+                headRef: branchLabel ?? headCommit ?? "HEAD",
+                ...(baseCommit && HEX_COMMIT_PATTERN.test(baseCommit)
+                  ? { mergeBase: baseCommit }
+                  : {}),
+                diff: workspaceResult.diff,
+                files: workspaceResult.fileStats,
+                diffHash,
+                truncated: workspaceResult.truncated,
+                ...(deferPatches ? { patchesDeferred: true } : {}),
+              });
+            } else {
               const branchDiff = await readScopeWithPagination({
                 kind: "committed",
                 base_commit: baseCommit,
                 head_commit: headCommit,
               });
-              const diffHash = hashReviewSource(branchDiff.diff, branchDiff.fileStats);
+              const cStatByHead = new Map<string, ParsedReviewFileStat>();
+              for (const cStat of branchDiff.rawStatFiles) {
+                cStatByHead.set(cStat.path, cStat);
+              }
+              const wStatByHead = new Map<string, ParsedReviewFileStat>();
+              for (const wStat of workspaceResult.rawStatFiles) {
+                wStatByHead.set(wStat.oldPath ?? wStat.path, wStat);
+              }
+              const cDiffByHead = new Map<string, ParsedReviewDiffFile>();
+              for (const cDf of branchDiff.rawDiffFiles) {
+                cDiffByHead.set(cDf.path, cDf);
+              }
+              const wDiffByHead = new Map<string, ParsedReviewDiffFile>();
+              for (const wDf of workspaceResult.rawDiffFiles) {
+                wDiffByHead.set(wDf.oldPath ?? wDf.path, wDf);
+              }
+
+              const overlappingHeadPaths = Array.from(cStatByHead.keys()).filter((headPath) =>
+                wStatByHead.has(headPath),
+              );
+              let overlapCommittedDiffs = cDiffByHead;
+              let overlapWorkspaceDiffs = wDiffByHead;
+              if (
+                deferPatches &&
+                overlappingHeadPaths.length > 0 &&
+                overlappingHeadPaths.length <= 16
+              ) {
+                const cOverlapPaths = Array.from(
+                  new Set(overlappingHeadPaths.map((p) => cStatByHead.get(p)!.path)),
+                );
+                const wOverlapPaths = Array.from(
+                  new Set(
+                    overlappingHeadPaths.flatMap((p) => {
+                      const w = wStatByHead.get(p)!;
+                      return w.oldPath ? [w.path, w.oldPath] : [w.path];
+                    }),
+                  ),
+                );
+                const [cOverlap, wOverlap] = await Promise.all([
+                  readScopeWithPagination(
+                    { kind: "committed", base_commit: baseCommit, head_commit: headCommit },
+                    cOverlapPaths,
+                    true,
+                  ),
+                  readScopeWithPagination({ kind: "workspace" }, wOverlapPaths, true),
+                ]);
+                overlapCommittedDiffs = new Map(cOverlap.rawDiffFiles.map((df) => [df.path, df]));
+                overlapWorkspaceDiffs = new Map(
+                  wOverlap.rawDiffFiles.map((df) => [df.oldPath ?? df.path, df]),
+                );
+              }
+
+              const orderedHeadKeys = [
+                ...cStatByHead.keys(),
+                ...Array.from(wStatByHead.keys()).filter((headPath) => !cStatByHead.has(headPath)),
+              ];
+              const combinedFileStats: ReviewDiffFileStat[] = [];
+              const combinedDiffFiles: ParsedReviewDiffFile[] = [];
+
+              for (const headPath of orderedHeadKeys) {
+                const cStat = cStatByHead.get(headPath);
+                const wStat = wStatByHead.get(headPath);
+                if (cStat && !wStat) {
+                  combinedFileStats.push({
+                    path: cStat.path,
+                    previousPath:
+                      cStat.oldPath !== null && isSafeRelativePath(cStat.oldPath)
+                        ? cStat.oldPath
+                        : null,
+                    changeType: mapReviewChangeType(cStat),
+                    additions: cStat.additions,
+                    deletions: cStat.deletions,
+                  });
+                  const cDf = cDiffByHead.get(headPath);
+                  if (cDf) combinedDiffFiles.push(cDf);
+                  continue;
+                }
+                if (!cStat && wStat) {
+                  combinedFileStats.push({
+                    path: wStat.path,
+                    previousPath:
+                      wStat.oldPath !== null && isSafeRelativePath(wStat.oldPath)
+                        ? wStat.oldPath
+                        : null,
+                    changeType: mapReviewChangeType(wStat),
+                    additions: wStat.additions,
+                    deletions: wStat.deletions,
+                  });
+                  const wDf = wDiffByHead.get(headPath);
+                  if (wDf) combinedDiffFiles.push(wDf);
+                  continue;
+                }
+                if (cStat && wStat) {
+                  const existedInBase = cStat.status !== "added" && cStat.kind !== "untracked";
+                  if (!existedInBase && wStat.status === "deleted") {
+                    continue;
+                  }
+                  const finalOldPath = !existedInBase ? wStat.path : (cStat.oldPath ?? cStat.path);
+                  const finalNewPath =
+                    existedInBase && wStat.status === "deleted" ? finalOldPath : wStat.path;
+                  const finalStatus = !existedInBase
+                    ? "added"
+                    : wStat.status === "deleted"
+                      ? "deleted"
+                      : finalOldPath !== finalNewPath
+                        ? "renamed"
+                        : "modified";
+                  const cDf = overlapCommittedDiffs.get(headPath);
+                  const wDf = overlapWorkspaceDiffs.get(headPath);
+                  if (cDf || wDf) {
+                    const composed = composeOverlappingDiffFiles(
+                      cDf,
+                      wDf,
+                      finalOldPath,
+                      finalNewPath,
+                      finalStatus,
+                    );
+                    if (
+                      composed.file.hunks.length === 0 &&
+                      finalOldPath === finalNewPath &&
+                      composed.additions === 0 &&
+                      composed.deletions === 0
+                    ) {
+                      continue;
+                    }
+                    const statEntry: ParsedReviewFileStat = {
+                      path: finalNewPath,
+                      oldPath: finalOldPath !== finalNewPath ? finalOldPath : null,
+                      status: finalStatus,
+                      kind: cStat.kind,
+                      additions: composed.additions,
+                      deletions: composed.deletions,
+                    };
+                    combinedFileStats.push({
+                      path: finalNewPath,
+                      previousPath: statEntry.oldPath,
+                      changeType: mapReviewChangeType(statEntry),
+                      additions: composed.additions,
+                      deletions: composed.deletions,
+                    });
+                    if (!deferPatches) {
+                      combinedDiffFiles.push(composed.file);
+                    }
+                  } else {
+                    const statEntry: ParsedReviewFileStat = {
+                      path: finalNewPath,
+                      oldPath: finalOldPath !== finalNewPath ? finalOldPath : null,
+                      status: finalStatus,
+                      kind: cStat.kind,
+                      additions: cStat.additions + wStat.additions,
+                      deletions: cStat.deletions + wStat.deletions,
+                    };
+                    combinedFileStats.push({
+                      path: finalNewPath,
+                      previousPath: statEntry.oldPath,
+                      changeType: mapReviewChangeType(statEntry),
+                      additions: statEntry.additions,
+                      deletions: statEntry.deletions,
+                    });
+                  }
+                }
+              }
+
+              const synthesized = deferPatches
+                ? { diff: "", truncated: false }
+                : synthesizeUnifiedDiff(combinedDiffFiles);
+              const diffHash = hashReviewSource(synthesized.diff, combinedFileStats);
               sources.push({
                 id: "branch-range",
                 kind: "branch-range",
@@ -1385,16 +2063,13 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 baseRef: resolvedBaseLabel,
                 headRef: branchLabel ?? headCommit,
                 ...(HEX_COMMIT_PATTERN.test(baseCommit) ? { mergeBase: baseCommit } : {}),
-                diff: branchDiff.diff,
-                files: branchDiff.fileStats,
+                diff: synthesized.diff,
+                files: combinedFileStats,
                 diffHash,
-                truncated: branchDiff.truncated,
+                truncated:
+                  branchDiff.truncated || workspaceResult.truncated || synthesized.truncated,
                 ...(deferPatches ? { patchesDeferred: true } : {}),
               });
-            } else if (requestedSourceKind === "branch-range") {
-              throw makeUserGitError(
-                "Branch range comparison base could not be resolved on the remote runner.",
-              );
             }
           }
 

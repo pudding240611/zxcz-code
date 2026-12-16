@@ -814,6 +814,17 @@ effectIt.effect(
           expect(err._tag).toBe("GitCommandError");
         }
         expect(spawnedCommands.some((cmd) => cmd.includes("worktree add"))).toBe(false);
+
+        const relAlias = p.join(nativeParent, "rel-to-retired");
+        yield* fs.symlink(env.retiredRoot, relAlias);
+        const prevCwd = process.cwd();
+        try {
+          process.chdir(nativeParent);
+          const relInspected = yield* inspectRemoteWorkspaceCwd("rel-to-retired");
+          expect(relInspected.kind).toBe("remote-invalid");
+        } finally {
+          process.chdir(prevCwd);
+        }
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -866,5 +877,23 @@ effectIt.effect(
           ),
         ),
       );
+
+      // Native paths with >64 missing segments stay native when no remote bindings are configured.
+      const nativeOnlyDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({
+          prefix: "zxcz-native-deep-",
+          directory: NodeOS.tmpdir(),
+        }),
+      );
+      const deepNative = p.join(nativeOnlyDir, ...Array.from({ length: 70 }, (_, i) => `seg-${i}`));
+      const nativeInspected = yield* inspectRemoteWorkspaceCwd(deepNative).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(nativeOnlyDir, nativeOnlyDir),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(nativeInspected.kind).toBe("native");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

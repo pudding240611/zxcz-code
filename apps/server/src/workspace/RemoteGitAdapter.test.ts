@@ -857,3 +857,311 @@ effectIt.effect(
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+effectIt.effect(
+  "composes committed, uncommitted, reverted, and untracked changes in branch-range and supports main HEAD===base",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      const headSha = "cccccccccccccccccccccccccccccccccccccccc";
+      const mainSha = "dddddddddddddddddddddddddddddddddddddddd";
+      let onMain = false;
+
+      const transport = makeMcpFetch((tool, args) => {
+        if (tool === "read_git_log") {
+          return {
+            text: onMain
+              ? [
+                  "commits:",
+                  "  [0]",
+                  "    author_date: 2026-12-05T08:42:12Z",
+                  `    hash: ${mainSha}`,
+                  "    refs:",
+                  "      [0]",
+                  "        HEAD",
+                  "      [1]",
+                  "        main",
+                  "    subject: main tip",
+                  "count: 1",
+                  "truncated: false",
+                ].join("\n")
+              : [
+                  "commits:",
+                  "  [0]",
+                  "    author_date: 2026-12-05T08:42:12Z",
+                  `    hash: ${headSha}`,
+                  "    refs:",
+                  "      [0]",
+                  "        HEAD",
+                  "      [1]",
+                  "        feat/combined",
+                  "    subject: feat work",
+                  "  [1]",
+                  "    author_date: 2026-12-05T08:00:00Z",
+                  `    hash: ${mainSha}`,
+                  "    refs:",
+                  "      [0]",
+                  "        main",
+                  "    subject: main tip",
+                  "count: 2",
+                  "truncated: false",
+                ].join("\n"),
+          };
+        }
+        const scope = args.scope as { kind?: string } | undefined;
+        const paths = Array.isArray(args.paths) ? (args.paths as string[]) : undefined;
+        const isStatOnly = paths?.length === 1 && paths[0] === "__zxcz_stat_only__";
+        if (scope?.kind === "committed") {
+          const wantShared = !isStatOnly && (!paths || paths.includes("shared.ts"));
+          const wantReverted = !isStatOnly && (!paths || paths.includes("reverted.ts"));
+          const wantOnlyCommitted = !isStatOnly && (!paths || paths.includes("only-committed.ts"));
+          return {
+            text: [
+              "continuation: null",
+              "diff:",
+              "  files:",
+              ...(wantOnlyCommitted
+                ? [
+                    "    [0]",
+                    "      hunks:",
+                    "        [0]",
+                    "        diff: @@ -0,0 +1,1 @@",
+                    "+export const committed = true;",
+                    "        header: @@ -0,0 +1,1 @@",
+                    "        line_count: 2",
+                    "        truncated: false",
+                    "      old_path: null",
+                    "      path: only-committed.ts",
+                    "      status: added",
+                  ]
+                : []),
+              ...(wantShared
+                ? [
+                    "    [1]",
+                    "      hunks:",
+                    "        [0]",
+                    "        diff: @@ -1 +1,2 @@",
+                    " base",
+                    "+from-commit",
+                    "        header: @@ -1 +1,2 @@",
+                    "        line_count: 3",
+                    "        truncated: false",
+                    "      old_path: shared.ts",
+                    "      path: shared.ts",
+                    "      status: modified",
+                  ]
+                : []),
+              ...(wantReverted
+                ? [
+                    "    [2]",
+                    "      hunks:",
+                    "        [0]",
+                    "        diff: @@ -0,0 +1,1 @@",
+                    "+reverted line",
+                    "        header: @@ -0,0 +1,1 @@",
+                    "        line_count: 2",
+                    "        truncated: false",
+                    "      old_path: null",
+                    "      path: reverted.ts",
+                    "      status: added",
+                  ]
+                : []),
+              "  has_more: false",
+              "  truncated: false",
+              "files:",
+              "  [0]",
+              "    additions: 1",
+              "    deletions: 0",
+              "    kind: tracked",
+              "    path: only-committed.ts",
+              "    status: added",
+              "  [1]",
+              "    additions: 1",
+              "    deletions: 0",
+              "    kind: tracked",
+              "    path: shared.ts",
+              "    status: modified",
+              "  [2]",
+              "    additions: 1",
+              "    deletions: 0",
+              "    kind: tracked",
+              "    path: reverted.ts",
+              "    status: added",
+              "summary:",
+              "  branch: feat/combined",
+              "  head:",
+              `    commit: ${headSha}`,
+              "  non_git_project: false",
+            ].join("\n"),
+          };
+        }
+
+        const wantShared = !isStatOnly && (!paths || paths.includes("shared.ts"));
+        const wantReverted = !isStatOnly && (!paths || paths.includes("reverted.ts"));
+        const wantUntracked = !isStatOnly && (!paths || paths.includes("untracked-wt.txt"));
+        return {
+          text: [
+            "continuation: null",
+            "diff:",
+            "  files:",
+            ...(wantShared
+              ? [
+                  "    [0]",
+                  "      hunks:",
+                  "        [0]",
+                  "        diff: @@ -1,2 +1,3 @@",
+                  " base",
+                  " from-commit",
+                  "+from-worktree",
+                  "        header: @@ -1,2 +1,3 @@",
+                  "        line_count: 4",
+                  "        truncated: false",
+                  "      old_path: shared.ts",
+                  "      path: shared.ts",
+                  "      status: modified",
+                ]
+              : []),
+            ...(wantReverted
+              ? [
+                  "    [1]",
+                  "      hunks:",
+                  "        [0]",
+                  "        diff: @@ -1,1 +0,0 @@",
+                  "-reverted line",
+                  "        header: @@ -1,1 +0,0 @@",
+                  "        line_count: 2",
+                  "        truncated: false",
+                  "      old_path: reverted.ts",
+                  "      path: reverted.ts",
+                  "      status: deleted",
+                ]
+              : []),
+            ...(wantUntracked
+              ? [
+                  "    [2]",
+                  "      hunks:",
+                  "        [0]",
+                  "        diff: @@ -0,0 +1,1 @@",
+                  "+hello untracked",
+                  "        header: @@ -0,0 +1,1 @@",
+                  "        line_count: 2",
+                  "        truncated: false",
+                  "      old_path: null",
+                  "      path: untracked-wt.txt",
+                  "      status: untracked",
+                ]
+              : []),
+            "  has_more: false",
+            "  truncated: false",
+            "files:",
+            "  [0]",
+            "    additions: 1",
+            "    deletions: 0",
+            "    kind: tracked",
+            "    path: shared.ts",
+            "    status: modified",
+            "  [1]",
+            "    additions: 0",
+            "    deletions: 1",
+            "    kind: tracked",
+            "    path: reverted.ts",
+            "    status: deleted",
+            "  [2]",
+            "    additions: 1",
+            "    deletions: 0",
+            "    kind: untracked",
+            "    path: untracked-wt.txt",
+            "    status: untracked",
+            "summary:",
+            `  branch: ${onMain ? "main" : "feat/combined"}`,
+            "  head:",
+            `    commit: ${onMain ? mainSha : headSha}`,
+            "  non_git_project: false",
+          ].join("\n"),
+        };
+      });
+
+      yield* Effect.gen(function* () {
+        const branchPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport },
+        );
+        const changes = branchPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(changes).toBeDefined();
+        expect(changes!.files).toEqual([
+          {
+            path: "only-committed.ts",
+            previousPath: null,
+            changeType: "new",
+            additions: 1,
+            deletions: 0,
+          },
+          {
+            path: "shared.ts",
+            previousPath: null,
+            changeType: "change",
+            additions: 2,
+            deletions: 0,
+          },
+          {
+            path: "untracked-wt.txt",
+            previousPath: null,
+            changeType: "new",
+            additions: 1,
+            deletions: 0,
+          },
+        ]);
+        expect(changes!.diff.match(/^diff --git a\/shared\.ts b\/shared\.ts$/gm)?.length).toBe(1);
+        expect(changes!.diff).toContain("+from-commit");
+        expect(changes!.diff).toContain("+from-worktree");
+        expect(changes!.diff).toContain("+hello untracked");
+        expect(changes!.diff).not.toContain("reverted.ts");
+
+        // metadataOnly refines overlapping stats while keeping non-overlapping patches deferred.
+        const deferred = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range", metadataOnly: true },
+          { transport },
+        );
+        const deferredChanges = deferred?.sources.find((s) => s.kind === "branch-range");
+        expect(deferredChanges?.patchesDeferred).toBe(true);
+        expect(deferredChanges?.diff).toBe("");
+        expect(deferredChanges?.files).toEqual([
+          {
+            path: "only-committed.ts",
+            previousPath: null,
+            changeType: "new",
+            additions: 1,
+            deletions: 0,
+          },
+          {
+            path: "shared.ts",
+            previousPath: null,
+            changeType: "change",
+            additions: 2,
+            deletions: 0,
+          },
+          {
+            path: "untracked-wt.txt",
+            previousPath: null,
+            changeType: "new",
+            additions: 1,
+            deletions: 0,
+          },
+        ]);
+
+        // On main (HEAD === main), branch-range returns working-tree changes instead of failing.
+        onMain = true;
+        const mainPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, baseRef: "main", sourceKind: "branch-range" },
+          { transport },
+        );
+        const mainChanges = mainPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(mainChanges?.baseRef).toBe("main");
+        expect(mainChanges?.files?.map((f) => f.path)).toEqual([
+          "shared.ts",
+          "reverted.ts",
+          "untracked-wt.txt",
+        ]);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

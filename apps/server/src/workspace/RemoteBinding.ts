@@ -209,13 +209,33 @@ export class RemoteRoutes {
   isKnownRemote(thread: ThreadId): boolean {
     return this.routes.has(thread);
   }
+  private pruneSettledPendingEntries(): void {
+    for (const [thread, pending] of this.pendingStopEntries.entries()) {
+      if (
+        pending.released &&
+        pending.stopping === undefined &&
+        !pending.unconfirmedStop &&
+        !Boolean(pending.proxy.hasPendingStopWork?.())
+      ) {
+        this.pendingStopEntries.delete(thread);
+        if (
+          pending.binding.access === "write" &&
+          this.writers.get(pending.binding.remoteProject) === pending.lease
+        ) {
+          this.writers.delete(pending.binding.remoteProject);
+        }
+      }
+    }
+  }
   hasUnconfirmedStop(thread: ThreadId): boolean {
+    this.pruneSettledPendingEntries();
     return (
       this.routes.get(thread)?.unconfirmedStop === true ||
       this.pendingStopEntries.get(thread)?.unconfirmedStop === true
     );
   }
   hasPendingStop(thread: ThreadId): boolean {
+    this.pruneSettledPendingEntries();
     const active = this.routes.get(thread);
     const entry =
       (active !== undefined && active !== null ? active : undefined) ??
@@ -298,6 +318,7 @@ export class RemoteRoutes {
     return entry.stopping;
   }
   async prepareStop(thread: ThreadId): Promise<RemoteStopResult> {
+    this.pruneSettledPendingEntries();
     const active = this.routes.get(thread);
     const entry =
       (active !== undefined && active !== null ? active : undefined) ??
@@ -305,6 +326,7 @@ export class RemoteRoutes {
     return entry ? this.stopRouteEntry(thread, entry) : NOOP_STOP_RESULT;
   }
   prepareIdleStop(thread: ThreadId, expectedRunId?: RunId): Promise<RemoteStopResult> | undefined {
+    this.pruneSettledPendingEntries();
     if (this.hasActiveRoute(thread)) return undefined;
     const pending = this.pendingStopEntries.get(thread);
     if (!pending) return undefined;
@@ -322,6 +344,7 @@ export class RemoteRoutes {
     return pendingWork ? this.stopRouteEntry(thread, pending) : undefined;
   }
   bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy, ownerRunId?: RunId) {
+    this.pruneSettledPendingEntries();
     const target = binding.remoteProject;
     const current = this.routes.get(thread);
     const priorPending = this.pendingStopEntries.get(thread);
@@ -543,24 +566,8 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
 
   const fs = fsOpt.value;
   const path = pathOpt.value;
-  const normalizedCwd = path.isAbsolute(rawCwd) ? path.resolve(rawCwd) : rawCwd;
-  const networkPath = isNetworkPath(rawCwd) || isNetworkPath(normalizedCwd);
-  let realCwd = normalizedCwd;
-  if (path.isAbsolute(normalizedCwd) && !networkPath) {
-    const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, normalizedCwd);
-    if (resolvedCwd.exhausted) {
-      return {
-        kind: "remote-invalid",
-        detail: "Workspace path exceeds maximum unresolved directory depth.",
-      };
-    }
-    realCwd = resolvedCwd.resolvedPath;
-  }
-  const placeholderDetected =
-    isRemotePlaceholderPath(rawCwd) ||
-    isRemotePlaceholderPath(normalizedCwd) ||
-    isRemotePlaceholderPath(realCwd);
-
+  const networkPath = isNetworkPath(rawCwd);
+  const normalizedCwd = networkPath ? rawCwd : path.resolve(rawCwd);
   const bindingsResult = yield* loadBindings().pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.provideService(Path.Path, path),
@@ -574,9 +581,28 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
     };
   }
   const bindings = bindingsResult.success;
-  if (!placeholderDetected && Object.keys(bindings).length === 0) {
+  if (
+    !isRemotePlaceholderPath(rawCwd) &&
+    !isRemotePlaceholderPath(normalizedCwd) &&
+    Object.keys(bindings).length === 0
+  ) {
     return { kind: "native" };
   }
+  let realCwd = normalizedCwd;
+  if (!networkPath && path.isAbsolute(normalizedCwd)) {
+    const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, normalizedCwd);
+    if (resolvedCwd.exhausted) {
+      return {
+        kind: "remote-invalid",
+        detail: "Workspace path exceeds maximum unresolved directory depth.",
+      };
+    }
+    realCwd = resolvedCwd.resolvedPath;
+  }
+  const placeholderDetected =
+    isRemotePlaceholderPath(rawCwd) ||
+    isRemotePlaceholderPath(normalizedCwd) ||
+    isRemotePlaceholderPath(realCwd);
 
   let matchedProject: ProjectStore.ProjectRow | undefined;
   if (Option.isSome(projectsOpt)) {

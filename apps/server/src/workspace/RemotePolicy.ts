@@ -652,7 +652,7 @@ export async function connectWorkspace(
   const call = async (name: string, args: unknown, failOnToolError = false) => {
     const injectProject = toolInjectProject.get(name);
     if (injectProject === undefined) return deny();
-    if (abort.signal.aborted) return deny();
+    if (abort.signal.aborted || tracker.isFenced()) return deny();
     const timeoutMs = execute.has(name) ? executeTimeoutMs : toolTimeoutMs;
     const isExecuteTool = execute.has(name);
     const isEditTool = edit.has(name);
@@ -664,20 +664,23 @@ export async function connectWorkspace(
     let receivedResponse = false;
     let result: Record<string, unknown>;
     try {
-      result = await send("tools/call", { name, arguments: preparedArgs }, false, timeoutMs);
+      result = isEditTool
+        ? await sendControl("tools/call", { name, arguments: preparedArgs }, timeoutMs)
+        : await send("tools/call", { name, arguments: preparedArgs }, false, timeoutMs);
       receivedResponse = true;
     } finally {
       if (isExecuteTool) tracker.endExecute(opSeq, !receivedResponse || abort.signal.aborted);
-      else if (isEditTool) tracker.endMutation(opSeq);
+      else if (isEditTool) tracker.endMutation(opSeq, !receivedResponse);
+    }
+    if (isExecuteTool) {
+      policy.recordOwnedJobs(tracker.ingestExecuteOutput(result));
     }
     if (abort.signal.aborted) return deny();
     if (result.isError === true) {
       if (failOnToolError) return deny();
       return policy.redact(result, { reversible: false });
     }
-    if (isExecuteTool) {
-      policy.recordOwnedJobs(tracker.ingestExecuteOutput(result));
-    } else if (jobControl.has(name)) {
+    if (jobControl.has(name)) {
       tracker.ingestJobControlOutput(result, requestedJobControlIds);
     }
     return policy.redact(result, { reversible: sourceRead.has(name) });
