@@ -1,3 +1,4 @@
+import * as NodeZlib from "node:zlib";
 import * as Mime from "effect/http/Mime";
 import {
   AuthOrchestrationOperateScope,
@@ -42,6 +43,7 @@ import {
   HttpClientResponse,
   HttpEffect,
   HttpMiddleware,
+  HttpPlatform,
   HttpRouter,
   HttpServerResponse,
   HttpServerRequest,
@@ -298,9 +300,72 @@ export const layerApiBodyLimit = HttpRouter.middleware(
   Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(API_MAX_BODY_BYTES)),
 ).layer;
 
-export const layerHttpCompression = HttpRouter.middleware(HttpMiddleware.compression(), {
-  global: true,
+// Only already-buffered small responses can finish without the asynchronous worker pool.
+const SYNC_COMPRESSION_MAX_BYTES = 64 * 1024;
+
+const withBufferedCompression = (fallback: HttpPlatform.Compression): HttpPlatform.Compression => ({
+  algorithms: fallback.algorithms,
+  compressResponse(response, algorithm, options) {
+    const body = response.body;
+    if (
+      body._tag !== "Uint8Array" ||
+      body.body.byteLength > SYNC_COMPRESSION_MAX_BYTES ||
+      algorithm === "zstd"
+    ) {
+      return fallback.compressResponse(response, algorithm, options);
+    }
+    return Effect.sync(() => {
+      const level = options?.level;
+      const compressed =
+        algorithm === "gzip"
+          ? NodeZlib.gzipSync(body.body, { level })
+          : algorithm === "deflate"
+            ? NodeZlib.deflateSync(body.body, { level })
+            : NodeZlib.brotliCompressSync(body.body, {
+                params: {
+                  ...(level === undefined
+                    ? {}
+                    : { [NodeZlib.constants.BROTLI_PARAM_QUALITY]: level }),
+                  [NodeZlib.constants.BROTLI_PARAM_SIZE_HINT]: body.body.byteLength,
+                },
+              });
+      // Mirror the platform's compression headers; negotiation and skip rules remain in middleware.
+      const vary = response.headers.vary;
+      const varyMembers = vary?.split(",").map((member) => member.trim().toLowerCase()) ?? [];
+      const etag = response.headers.etag;
+      return HttpServerResponse.setHeaders(
+        HttpServerResponse.setBody(
+          response,
+          HttpBody.uint8Array(compressed, response.headers["content-type"] ?? body.contentType),
+        ),
+        {
+          "content-encoding": algorithm,
+          "content-length": String(compressed.byteLength),
+          vary:
+            vary !== undefined &&
+            (varyMembers.includes("*") || varyMembers.includes("accept-encoding"))
+              ? vary
+              : vary === undefined
+                ? "Accept-Encoding"
+                : `${vary}, Accept-Encoding`,
+          ...(etag !== undefined && !etag.startsWith("W/") ? { etag: `W/${etag}` } : {}),
+        },
+      );
+    });
+  },
 });
+
+const compressionMiddleware = HttpMiddleware.compression();
+export const layerHttpCompression = HttpRouter.middleware(
+  (app) =>
+    compressionMiddleware(app).pipe(
+      Effect.updateService(HttpPlatform.HttpPlatform, (platform) => ({
+        ...platform,
+        compression: withBufferedCompression(platform.compression),
+      })),
+    ),
+  { global: true },
+);
 
 function withVaryOrigin(
   response: HttpServerResponse.HttpServerResponse,

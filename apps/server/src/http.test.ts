@@ -1,3 +1,4 @@
+import * as NodeZlib from "node:zlib";
 import { expect, it } from "@effect/vitest";
 import { describe, vi } from "vite-plus/test";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -14,11 +15,13 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import {
   HttpClient,
   HttpClientRequest,
   HttpClientResponse,
+  HttpPlatform,
   HttpRouter,
   HttpServerResponse,
 } from "effect/http";
@@ -45,6 +48,79 @@ import * as ServerConfig from "./config.ts";
 
 import { assetResponseHeaders, assetFileResponse, downloadContentDisposition } from "./http.ts";
 import * as ServerHttp from "./http.ts";
+
+describe("buffered HTTP compression", () => {
+  it.each([
+    ["gzip", NodeZlib.gunzipSync],
+    ["deflate", NodeZlib.inflateSync],
+    ["br", NodeZlib.brotliDecompressSync],
+  ] as const)(
+    "compresses a small %s response without delegating to the platform compressor",
+    async (algorithm, decode) => {
+      const payload = "x".repeat(64 * 1024);
+      const delegated: string[] = [];
+      // The normal platform implementation still runs when delegated to; no workers are blocked.
+      const compressionProbe = Layer.effect(
+        HttpPlatform.HttpPlatform,
+        Effect.map(HttpPlatform.HttpPlatform, (platform) => ({
+          ...platform,
+          compression: {
+            ...platform.compression,
+            compressResponse(response, selected, options) {
+              delegated.push(selected);
+              return platform.compression.compressResponse(response, selected, options);
+            },
+          },
+        })),
+      ).pipe(Layer.provide(NodeHttpPlatform.layer));
+      const headers = { etag: '"fixture"', vary: "Origin" };
+      const layerRoutes = Layer.mergeAll(
+        HttpRouter.add("GET", "/buffered", HttpServerResponse.text(payload, { headers })),
+        HttpRouter.add("GET", "/large", HttpServerResponse.text(payload + "y")),
+        HttpRouter.add(
+          "GET",
+          "/stream",
+          HttpServerResponse.stream(Stream.succeed(new TextEncoder().encode(payload)), {
+            contentType: "text/plain",
+          }),
+        ),
+        ServerHttp.layerHttpCompression,
+      ).pipe(Layer.provideMerge(compressionProbe), Layer.provide(NodeServices.layer));
+      const { handler, dispose } = HttpRouter.toWebHandler(layerRoutes, { disableLogger: true });
+      const request = (path: string, encoding = algorithm) =>
+        handler(
+          new Request("http://fixture.invalid" + path, {
+            headers: { "accept-encoding": encoding },
+          }),
+        );
+      try {
+        const small = await request("/buffered");
+        expect(small.status).toBe(200);
+        const bytes = new Uint8Array(await small.arrayBuffer());
+        expect(small.headers.get("content-encoding")).toBe(algorithm);
+        expect(small.headers.get("content-length")).toBe(String(bytes.byteLength));
+        expect(small.headers.get("etag")).toBe('W/"fixture"');
+        expect(small.headers.get("vary")).toBe("Origin, Accept-Encoding");
+        expect(decode(bytes).toString("utf8")).toBe(payload);
+        expect(delegated).toEqual([]);
+
+        for (const [path, expected] of [
+          ["/large", payload + "y"],
+          ["/stream", payload],
+        ] as const) {
+          const response = await request(path);
+          expect(response.headers.get("content-encoding")).toBe(algorithm);
+          expect(decode(new Uint8Array(await response.arrayBuffer())).toString("utf8")).toBe(
+            expected,
+          );
+        }
+        expect(delegated).toEqual([algorithm, algorithm]);
+      } finally {
+        await dispose();
+      }
+    },
+  );
+});
 
 describe("MCP app asset responses", () => {
   it.effect(
