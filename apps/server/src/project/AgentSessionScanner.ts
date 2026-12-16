@@ -391,10 +391,10 @@ function foldClaudeFields(fields: ClaudeFields, record: DecodedTranscriptRecord)
   };
 }
 
-// Codex records setup context and native attachment markers ahead of the real request.
+// Codex records setup context, native attachment markers and /review results before a request.
 // Skip these leading blocks only when deriving a title; imported messages keep them.
 const CODEX_TITLE_PREAMBLE =
-  /^(?:\s*(?:<(recommended_plugins|environment_context|user_instructions|INSTRUCTIONS|in-app-browser-context|external_codex_apps_open_page|image(?=\s+name=\[Image #\d+\](?:\s|>)))(?:\s[^>]*)?>[\s\S]*?<\/\1>|# AGENTS\.md instructions\b[^\n]*|## My request for Codex:))+/;
+  /^(?:\s*(?:<(recommended_plugins|environment_context|user_instructions|INSTRUCTIONS|in-app-browser-context|external_codex_apps_open_page|user_action(?=>\s*(?:<context>[^<]*<\/context>\s*)?<action>review<\/action>\s*<results>(?:(?!<\/?user_action\b)[\s\S])*?<\/results>\s*<\/user_action>)|image(?=\s+name=\[Image #\d+\](?:\s|>)))(?:\s[^>]*)?>[\s\S]*?<\/\1>|# AGENTS\.md instructions\b[^\n]*|## My request for Codex:))+/;
 
 // Codex appends an entry per rename; like Codex, the newest nonempty name wins.
 function parseCodexThreadNames(contents: string): ReadonlyMap<string, string> {

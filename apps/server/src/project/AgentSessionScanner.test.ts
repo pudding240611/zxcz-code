@@ -4083,6 +4083,38 @@ describe("parseAgentSessionTranscript", () => {
     expect(thread?.messages.at(-1)?.text).toBe("Fix the failing login test");
   });
 
+  it.each(["Fix the failing login test", undefined])(
+    "titles a Codex /review session from the following request (%s)",
+    (request) => {
+      const review =
+        "<user_action>\n  <context>Review interrupted.</context>\n  <action>review</action>\n  <results>None.</results>\n</user_action>";
+      const message = (role: "user" | "assistant", text: string) =>
+        encodeTranscriptRecord({
+          type: "response_item",
+          payload: {
+            type: "message",
+            role,
+            content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+          },
+        });
+      const thread = AgentSessionScanner.parseAgentSessionTranscript({
+        contents: [
+          encodeTranscriptRecord({ type: "session_meta", payload: { id: "codex-session" } }),
+          message("user", review),
+          message("assistant", "Review was interrupted."),
+          ...(request === undefined ? [] : [message("user", request)]),
+        ].join("\n"),
+        source: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        fallbackSessionId: "fallback",
+        lastActiveAtMs: Date.parse("2026-08-25T08:00:00.000Z"),
+      });
+
+      expect(thread?.title).toBe(request ?? "Imported thread");
+      expect(thread?.messages[0]?.text).toBe(review);
+    },
+  );
+
   it("titles a Codex session whose first prompt carries an image after the prompt text", () => {
     const thread = AgentSessionScanner.parseAgentSessionTranscript({
       contents: [
@@ -4113,8 +4145,12 @@ describe("parseAgentSessionTranscript", () => {
     expect(thread?.messages[0]?.text).toContain("Why is this button red?");
   });
 
-  it("keeps user-authored image markup in a Codex import title", () => {
-    const prompt = '<image purpose="example">Literal markup</image>';
+  it.each([
+    '<image purpose="example">Literal markup</image>',
+    "<user_action>Literal markup</user_action>",
+    "<user_action><action>Example</action></user_action>",
+    "<user_action><action>review</action></user_action>",
+  ])("keeps user-authored markup in a Codex import title: %s", (prompt) => {
     const thread = AgentSessionScanner.parseAgentSessionTranscript({
       contents: [
         encodeTranscriptRecord({ type: "session_meta", payload: { id: "codex-session" } }),
