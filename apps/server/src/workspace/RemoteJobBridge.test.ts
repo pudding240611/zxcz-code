@@ -12886,7 +12886,10 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
                 result: { content: items },
               });
             }
-            if (
+            if (params.name === "stop_job") {
+              const targetId = (params.arguments as { job_id?: string })?.job_id;
+              if (targetId) stopCalledIds.push(targetId);
+            } else if (
               params.name === "call_runtime_tool" &&
               (params.arguments as { tool?: string })?.tool === "stop_job"
             ) {
@@ -12925,6 +12928,263 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
         relPhantomNext();
         expect((await rPhantom.prepareStop(tidPhantomNext)).confirmed).toBe(true);
         pxPhantomNext.close();
+      }
+    }
+
+    // (v) Split, prefixed, and leading-newline JSON content[] items neither confirm termination
+    // nor grant execution ownership or clear uncertainExecute.
+    {
+      const terminalJson = JSON.stringify({
+        job_id: "wc_job_live",
+        status: "completed",
+        exit_code: 0,
+      });
+      for (const [label, obsItems] of [
+        [
+          "stdout-prefixed-json-obs",
+          [
+            { type: "text", text: "stdout line\n" },
+            { type: "text", text: terminalJson },
+          ],
+        ],
+        [
+          "empty-prefixed-json-obs",
+          [
+            { type: "text", text: "" },
+            { type: "text", text: terminalJson },
+          ],
+        ],
+        [
+          "json-prefixed-json-obs",
+          [
+            { type: "text", text: "{}" },
+            { type: "text", text: terminalJson },
+          ],
+        ],
+        ["leading-nl-json-obs", [{ type: "text", text: `\n${terminalJson}` }]],
+      ] as const) {
+        const rSplitObs = new RemoteRoutes();
+        const tidSplitObs = ThreadId.make(`thread-r32-${label}`);
+        const pxSplitObs = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "running\njob_id: wc_job_live" }] },
+            });
+          }
+          if (params.name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: obsItems },
+            });
+          }
+          if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "list_jobs"
+          ) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "No jobs.\n" }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relSplitObs = rSplitObs.bind(tidSplitObs, binding, pxSplitObs);
+        await pxSplitObs.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        relSplitObs();
+        expect((await rSplitObs.prepareStop(tidSplitObs)).confirmed).toBe(false);
+        expect(() =>
+          rSplitObs.bind(ThreadId.make(`other-r32-${label}`), binding, pxSplitObs),
+        ).toThrow("Remote workspace busy");
+        pxSplitObs.close();
+      }
+
+      const rReverseSplit = new RemoteRoutes();
+      const tidReverseSplit = ThreadId.make("thread-r32-reverse-split-json-obs");
+      const pxReverseSplit = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "running\njob_id: wc_job_live" }] },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ job_id: "wc_job_live", status: "running" }),
+                },
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    job_id: "wc_job_live",
+                    status: "completed",
+                    exit_code: 0,
+                  }),
+                },
+              ],
+            },
+          });
+        }
+        if (
+          params.name === "call_runtime_tool" &&
+          (params.arguments as { tool?: string })?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relReverseSplit = rReverseSplit.bind(tidReverseSplit, binding, pxReverseSplit);
+      await pxReverseSplit.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "reverse-split-json" } },
+      });
+      await pxReverseSplit.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_live" }] } },
+      });
+      expect(pxReverseSplit.exportPendingState().contradictedJobIds).toContain("wc_job_live");
+      relReverseSplit();
+      expect((await rReverseSplit.prepareStop(tidReverseSplit)).confirmed).toBe(false);
+      pxReverseSplit.close();
+
+      const foreignRunningJson = JSON.stringify({
+        job_id: "wc_job_foreign",
+        status: "running",
+      });
+      for (const [label, execItems] of [
+        [
+          "stdout-prefixed-json-exec",
+          [
+            { type: "text", text: "stdout line\n" },
+            { type: "text", text: foreignRunningJson },
+          ],
+        ],
+        [
+          "empty-prefixed-json-exec",
+          [
+            { type: "text", text: "" },
+            { type: "text", text: foreignRunningJson },
+          ],
+        ],
+        [
+          "json-prefixed-json-exec",
+          [
+            { type: "text", text: "{}" },
+            { type: "text", text: foreignRunningJson },
+          ],
+        ],
+        ["leading-nl-json-exec", [{ type: "text", text: `\n${foreignRunningJson}` }]],
+      ] as const) {
+        const rSplitExec = new RemoteRoutes();
+        const tidSplitExec = ThreadId.make(`thread-r32-${label}`);
+        let stopJobReachedRunner = false;
+        const pxSplitExec = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: execItems },
+            });
+          }
+          if (params.name === "stop_job") {
+            stopJobReachedRunner = true;
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relSplitExec = rSplitExec.bind(tidSplitExec, binding, pxSplitExec);
+        await pxSplitExec.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        expect(pxSplitExec.exportPendingState().ownedJobIds).toBeUndefined();
+        expect(pxSplitExec.exportPendingState().uncertainExecute).toBe(true);
+        await expect(
+          pxSplitExec.handle({
+            method: "tools/call",
+            params: { name: "stop_job", arguments: { job_id: "wc_job_foreign" } },
+          }),
+        ).rejects.toThrow("Remote workspace request denied or unavailable");
+        expect(stopJobReachedRunner).toBe(false);
+        relSplitExec();
+        pxSplitExec.close();
+      }
+
+      for (const [label, doneExecItems] of [
+        [
+          "stdout-prefixed-done-json-exec",
+          [
+            { type: "text", text: "stdout line\n" },
+            {
+              type: "text",
+              text: JSON.stringify({
+                job_id: "wc_job_done",
+                status: "completed",
+                exit_code: 0,
+              }),
+            },
+          ],
+        ],
+        [
+          "empty-prefixed-idless-done-json-exec",
+          [
+            { type: "text", text: "" },
+            { type: "text", text: JSON.stringify({ status: "completed", exit_code: 0 }) },
+          ],
+        ],
+      ] as const) {
+        const rDoneExec = new RemoteRoutes();
+        const tidDoneExec = ThreadId.make(`thread-r32-${label}`);
+        const pxDoneExec = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: doneExecItems },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relDoneExec = rDoneExec.bind(tidDoneExec, binding, pxDoneExec);
+        await pxDoneExec.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        expect(pxDoneExec.exportPendingState().uncertainExecute).toBe(true);
+        expect(pxDoneExec.hasPendingStopWork?.()).toBe(true);
+        relDoneExec();
+        pxDoneExec.close();
       }
     }
   }

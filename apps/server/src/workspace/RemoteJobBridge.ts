@@ -535,6 +535,7 @@ function collectExecuteJobIdsFromText(
       target.push(trimmed);
     }
   };
+  const hasLeadingBlankLine = (text.split(/\r?\n/)[0] ?? "").trim().length === 0;
   const envelope =
     preparsedEnvelope !== undefined ? preparsedEnvelope : parseGatewayJsonEnvelope(text);
   if (envelope) {
@@ -563,8 +564,12 @@ function collectExecuteJobIdsFromText(
       const invalidId = hasInvalidRecordIdField(record, isWrapper);
       const validId = invalidId ? undefined : extractValidRecordId(record);
       if (validId !== undefined) {
-        pushValid(explicitIds, explicitSet, validId);
-        if (allowOwned) pushValid(ownedIds, ownedSet, validId);
+        if (!hasLeadingBlankLine) {
+          pushValid(explicitIds, explicitSet, validId);
+          if (allowOwned) pushValid(ownedIds, ownedSet, validId);
+        } else {
+          pushValid(hintIds, hintSet, validId);
+        }
       }
       if (
         !invalidId &&
@@ -806,7 +811,7 @@ const SEEN_ACTIVE = 4;
 interface EvaluateObservedJobStatesOptions {
   readonly requireExplicitJobIdForTerminal?: boolean | undefined;
   readonly requireExplicitJobIdForAllStates?: boolean | undefined;
-  readonly disallowPlainTextTerminal?: boolean | undefined;
+  readonly disallowTerminalConfirmation?: boolean | undefined;
   readonly candidateIdSet?: ReadonlySet<string> | undefined;
   readonly excludedCandidateIds?: ReadonlySet<string> | undefined;
 }
@@ -907,6 +912,8 @@ function evaluateObservedJobStatesInternal(
     return { states, seenMasks, activeExcluded, invalidExcluded };
   }
 
+  const hasLeadingBlankLine = (text.split(/\r?\n/)[0] ?? "").trim().length === 0;
+  const allowTerminalConfirmation = !hasLeadingBlankLine && !options?.disallowTerminalConfirmation;
   const envelope =
     preparsedEnvelope !== undefined ? preparsedEnvelope : parseGatewayJsonEnvelope(text);
   if (envelope) {
@@ -1039,7 +1046,10 @@ function evaluateObservedJobStatesInternal(
             jobClass !== "active" &&
             (jobClass === "terminal" || (jobClass === "none" && hasFiniteExitCode(record)))
           ) {
-            recordCandidateState(explicitRecordId, "terminal");
+            recordCandidateState(
+              explicitRecordId,
+              allowTerminalConfirmation ? "terminal" : "invalid",
+            );
           }
         }
         if (recordOutput !== undefined) {
@@ -1106,7 +1116,11 @@ function evaluateObservedJobStatesInternal(
           allJsonExplicitIds.size === 1 &&
           allJsonExplicitIds.has(soleCandidateId)
         ) {
-          recordCandidateState(soleCandidateId, "terminal");
+          if (allowTerminalConfirmation) {
+            recordCandidateState(soleCandidateId, "terminal");
+          } else {
+            markAllCandidates("invalid");
+          }
         }
         if (recordOutput !== undefined) {
           const singleMissingId =
@@ -1149,7 +1163,10 @@ function evaluateObservedJobStatesInternal(
           (jobClass === "terminal" || (jobClass === "none" && hasFiniteExitCode(record))) &&
           hasCandidate(explicitRecordId)
         ) {
-          recordCandidateState(explicitRecordId, "terminal");
+          recordCandidateState(
+            explicitRecordId,
+            allowTerminalConfirmation ? "terminal" : "invalid",
+          );
         }
         if (recordOutput !== undefined) {
           if (hasCandidate(explicitRecordId)) {
@@ -1201,8 +1218,6 @@ function evaluateObservedJobStatesInternal(
     return { states, seenMasks, activeExcluded, invalidExcluded };
   }
 
-  const hasLeadingBlankLine = (text.split(/\r?\n/)[0] ?? "").trim().length === 0;
-  const allowPlainTerminal = !hasLeadingBlankLine && !options?.disallowPlainTextTerminal;
   const scannedBlocks = scanPlainTextHeaderBlocks(text);
   const hasExplicitHeaderIds = scannedBlocks.some((block) => block.explicitIds.length > 0);
   if (hasExplicitHeaderIds) {
@@ -1229,7 +1244,7 @@ function evaluateObservedJobStatesInternal(
         if (classified === "active") {
           recordCandidateState(jobId, "active");
         } else if (
-          allowPlainTerminal &&
+          allowTerminalConfirmation &&
           classified === "terminal" &&
           block.leadingSection &&
           leadingIdx === 0 &&
@@ -1270,7 +1285,7 @@ function evaluateObservedJobStatesInternal(
       if (headerInvalid || leadingBlocks.length > 1) {
         markAllCandidates("invalid");
       } else if (
-        allowPlainTerminal &&
+        allowTerminalConfirmation &&
         classified !== "active" &&
         classified === "terminal" &&
         leadingBlocks.length === 1 &&
@@ -1550,27 +1565,27 @@ function evaluateMcpResultObservedJobStatesDetailed(
   const excludedSet = options?.excludedCandidateIds;
   const inputsToEvaluate: Array<{
     readonly text: string;
-    readonly disallowPlainTextTerminal: boolean;
+    readonly disallowTerminalConfirmation: boolean;
   }> = [];
   for (let itemIndex = 0; itemIndex < repr.textItems.length; itemIndex += 1) {
     const itemText = repr.textItems[itemIndex]!;
     if (itemText.trim().length === 0) continue;
-    const isJsonItem = repr.getEnvelope(itemText) !== undefined;
+    const hasLeadingBlankLine = (itemText.split(/\r?\n/)[0] ?? "").trim().length === 0;
     inputsToEvaluate.push({
       text: itemText,
-      disallowPlainTextTerminal: !isJsonItem && itemIndex !== 0,
+      disallowTerminalConfirmation: itemIndex !== 0 || hasLeadingBlankLine,
     });
   }
   for (const jsonStr of repr.structuredJsonPayloads) {
-    inputsToEvaluate.push({ text: jsonStr, disallowPlainTextTerminal: false });
+    inputsToEvaluate.push({ text: jsonStr, disallowTerminalConfirmation: false });
   }
 
   const seenMasks = new Map<string, number>();
   let activeExcluded: Set<string> | undefined;
   let invalidExcluded: Set<string> | undefined = repr.malformed ? new Set<string>() : undefined;
   for (const evalEntry of inputsToEvaluate) {
-    const itemOptions = evalEntry.disallowPlainTextTerminal
-      ? { ...options, disallowPlainTextTerminal: true }
+    const itemOptions = evalEntry.disallowTerminalConfirmation
+      ? { ...options, disallowTerminalConfirmation: true }
       : options;
     const internal = evaluateObservedJobStatesInternal(
       evalEntry.text,
@@ -2870,9 +2885,14 @@ export function createRemoteJobTracker(input: {
     const collectedHintSet = new Set<string>();
     const collectedOwnedList: string[] = [];
     const collectedOwnedSet = new Set<string>();
-    const collectFromInput = (textInput: string, allowPlainLeading: boolean) => {
+    let hasNonAuthoritativeJsonTextItem = false;
+    const collectFromInput = (textInput: string, allowAuthoritative: boolean) => {
       const partEnv = repr.getEnvelope(textInput);
-      if (partEnv === undefined && !allowPlainLeading) {
+      if (!allowAuthoritative) {
+        if (partEnv !== undefined) {
+          hasNonAuthoritativeJsonTextItem = true;
+          return;
+        }
         for (const block of scanPlainTextHeaderBlocks(textInput)) {
           if (!block.leadingSection) continue;
           for (const hid of extractJobIdsFromHeaderLines(block.lines, {
@@ -2911,8 +2931,8 @@ export function createRemoteJobTracker(input: {
     for (let itemIndex = 0; itemIndex < repr.textItems.length; itemIndex += 1) {
       const itemText = repr.textItems[itemIndex]!;
       if (!itemText.trim()) continue;
-      const isJsonItem = repr.getEnvelope(itemText) !== undefined;
-      collectFromInput(itemText, isJsonItem || itemIndex === 0);
+      const hasLeadingBlankLine = (itemText.split(/\r?\n/)[0] ?? "").trim().length === 0;
+      collectFromInput(itemText, itemIndex === 0 && !hasLeadingBlankLine);
     }
     for (const structJson of repr.structuredJsonPayloads) {
       if (!structJson.trim()) continue;
@@ -2957,7 +2977,7 @@ export function createRemoteJobTracker(input: {
       scanPlainTextHeaderBlocks(item).some((block) => block.leadingSection);
 
     if (ids.length === 0) {
-      if (repr.malformed) {
+      if (repr.malformed || hasNonAuthoritativeJsonTextItem) {
         uncertainExecute = true;
       }
       for (const { analysis } of payloadEnvelopes) {
@@ -3120,7 +3140,8 @@ export function createRemoteJobTracker(input: {
       isMcpResultFailure(result) ||
       hasInvalidEvaluatedState ||
       plainTextUncertain ||
-      anyAnalysisUncertain
+      anyAnalysisUncertain ||
+      hasNonAuthoritativeJsonTextItem
     ) {
       uncertainExecute = true;
     }
@@ -3132,6 +3153,7 @@ export function createRemoteJobTracker(input: {
       const isAffirmativeTerminal =
         !isContradicted &&
         !plainTextUncertain &&
+        !hasNonAuthoritativeJsonTextItem &&
         !evalRes.malformed &&
         !evalRes.hasEnvelopeFailure &&
         idInfo.explicitIds.has(id) &&
