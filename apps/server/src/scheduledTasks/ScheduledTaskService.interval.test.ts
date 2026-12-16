@@ -327,6 +327,49 @@ it.effect("keeps a one-time run after a restart interrupts an earlier manual run
   ),
 );
 
+it.effect.each([
+  { receipt: "scheduled", status: "accepted", next: "2026-11-01T13:00:00.000Z" },
+  { receipt: "manual", status: "accepted", next: "2026-11-01T13:15:00.000Z" },
+  { receipt: "scheduled", status: "rejected", next: "2026-11-01T13:15:00.000Z" },
+  { receipt: null, status: null, next: "2026-11-01T13:15:00.000Z" },
+] as const)(
+  "keeps interval cadence after restart only for an accepted scheduled receipt: $receipt $status",
+  ({ receipt, status, next }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T09:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const created = yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        return yield* service.upsert(
+          yield* decodeInput({
+            ...input,
+            schedule: { type: "interval", everyMs: 3_600_000 },
+          }),
+        );
+      }).pipe(Effect.provide(serviceLayer));
+      const startedAt = "2026-11-01T10:11:00.000Z";
+      yield* sql`UPDATE scheduled_tasks SET last_run_status = 'running', last_run_at = ${startedAt}
+      WHERE task_id = ${created.task.id}`;
+      if (receipt !== null) {
+        yield* sql`INSERT INTO orchestration_command_receipts
+        (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+        VALUES (${`scheduled-task:${created.task.id}:${Date.parse(startedAt)}:${receipt}`},
+          'thread', 'thread:synthetic', ${startedAt}, 1, ${status})`;
+      }
+      yield* TestClock.setTime(Date.parse("2026-11-01T12:15:00.000Z"));
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const [task] = (yield* service.list()).tasks;
+        expect(task?.lastRunStatus).toBe("failed");
+        expect(task?.runCount).toBe(1);
+        expect(task?.nextRunAt).toBe(next);
+      }).pipe(Effect.provide(serviceLayer));
+    }).pipe(
+      Effect.provideService(ServerActivation, Effect.never),
+      Effect.provide(SqlitePersistence.layerMemory),
+    ),
+);
+
 it.effect("reports the stored task when the row was replaced during the run", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
