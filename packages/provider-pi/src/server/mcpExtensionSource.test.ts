@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { assert, describe, it } from "@effect/vitest";
+import { t3CodeOrchestrationSections } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
 import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
@@ -212,16 +213,30 @@ describe("Pi orchestration prompt section", () => {
     }
   });
 
-  it("sets the guidance section on Pi builds with prompt sections", async () => {
-    const bridge = await loadMcpBridge();
+  it("matches orchestration guidance to the active Pi subagent tool", async () => {
+    const bridge = await loadMcpBridge({ activatesOnRegistration: true });
+    const initialTools = [...bridge.getActiveTools()];
     const sections: Record<string, string> = {};
-    const result = await bridge.handlers.get("before_agent_start")!(
-      { systemPrompt: "base", systemPromptOptions: { sections } },
-      { ui: { notify: assert.fail } },
-    );
-    assert.isUndefined(result);
-    assert.include(sections.workspace_orchestration, "orchestrator_capabilities");
+    const start = () =>
+      bridge.handlers.get("before_agent_start")!(
+        { systemPrompt: "base", systemPromptOptions: { sections } },
+        { ui: { notify: assert.fail } },
+      );
+    assert.isUndefined(await start());
+    assert.include(sections.workspace_orchestration, t3CodeOrchestrationSections(false)[0]!);
     assert.include(sections.workspace_orchestration, PULL_REQUEST_LINKING_INSTRUCTIONS);
+    assert.deepEqual(bridge.getActiveTools(), initialTools);
+
+    bridge.restoreActiveTools([...initialTools, "subagent"]);
+    assert.isUndefined(await start());
+    assert.include(sections.workspace_orchestration, t3CodeOrchestrationSections(true)[0]!);
+    assert.deepEqual(bridge.getActiveTools(), [...initialTools, "subagent"]);
+
+    bridge.restoreActiveTools(initialTools);
+    assert.isUndefined(await start());
+    assert.include(sections.workspace_orchestration, t3CodeOrchestrationSections(false)[0]!);
+    assert.notInclude(sections.workspace_orchestration, t3CodeOrchestrationSections(true)[0]!);
+    assert.deepEqual(bridge.getActiveTools(), initialTools);
   });
 });
 
