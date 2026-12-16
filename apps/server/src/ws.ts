@@ -3466,6 +3466,7 @@ export const layerWsRpc = (
         [WS_METHODS.assetsCreateUrl]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
+            const path = yield* Path.Path;
             if (
               input.resource._tag === "attachment" ||
               input.resource._tag === "native-app-icon" ||
@@ -3478,7 +3479,7 @@ export const layerWsRpc = (
             if (input.resource._tag === "draft-workspace-file") {
               if (
                 RemoteBinding.isRemotePlaceholderPath(input.resource.cwd) ||
-                (!isNetworkPath(input.resource.cwd) &&
+                (!RemoteBinding.isWindowsNetworkPath(input.resource.cwd, path) &&
                   (yield* RemoteBinding.isRemoteThreadOrCwdTarget({
                     cwd: input.resource.cwd,
                     captured: capturedRemoteServicesForGuards,
@@ -3515,7 +3516,7 @@ export const layerWsRpc = (
                 RemoteBinding.isRemotePlaceholderPath(project.value.workspaceRoot) ||
                 (yield* RemoteBinding.isRemoteThreadOrCwdTarget({
                   thread: { projectId: project.value.projectId, worktreePath: null },
-                  cwd: !isNetworkPath(project.value.workspaceRoot)
+                  cwd: !RemoteBinding.isWindowsNetworkPath(project.value.workspaceRoot, path)
                     ? project.value.workspaceRoot
                     : undefined,
                   captured: capturedRemoteServicesForGuards,
@@ -3566,7 +3567,8 @@ export const layerWsRpc = (
             const effectiveWorkspaceRoot =
               thread.thread.worktreePath ?? project.value.workspaceRoot;
             const nonNetWorktree =
-              thread.thread.worktreePath !== null && !isNetworkPath(thread.thread.worktreePath)
+              thread.thread.worktreePath !== null &&
+              !RemoteBinding.isWindowsNetworkPath(thread.thread.worktreePath, path)
                 ? thread.thread.worktreePath
                 : null;
             if (
@@ -3574,7 +3576,9 @@ export const layerWsRpc = (
               RemoteBinding.isRemotePlaceholderPath(thread.thread.worktreePath) ||
               (yield* RemoteBinding.isRemoteThreadOrCwdTarget({
                 thread: { projectId: thread.thread.projectId, worktreePath: nonNetWorktree },
-                cwd: !isNetworkPath(effectiveWorkspaceRoot) ? effectiveWorkspaceRoot : undefined,
+                cwd: !RemoteBinding.isWindowsNetworkPath(effectiveWorkspaceRoot, path)
+                  ? effectiveWorkspaceRoot
+                  : undefined,
                 worktreePath: nonNetWorktree,
                 captured: capturedRemoteServicesForGuards,
               }))

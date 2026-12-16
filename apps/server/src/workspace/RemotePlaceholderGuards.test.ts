@@ -28,6 +28,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeOS from "node:os";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon";
 import { expect } from "vite-plus/test";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
@@ -1360,6 +1361,7 @@ effectIt.effect(
       ).pipe(Layer.provideMerge(NodeServices.layer), Layer.provideMerge(NodeCrypto.layer));
 
       yield* Effect.gen(function* () {
+        const doubleSlashPosixAlias = `//${posixAlias.replace(/^\/+/, "")}`;
         for (const input of [
           {
             resource: {
@@ -1406,10 +1408,29 @@ effectIt.effect(
               path: hostPngPath,
             },
           },
+          {
+            resource: {
+              _tag: "draft-workspace-file" as const,
+              cwd: doubleSlashPosixAlias,
+              path: hostPngPath,
+            },
+          },
+          {
+            resource: {
+              _tag: "media-file" as const,
+              threadId: ThreadId.make("thread-untracked"),
+              path: hostPngPath,
+            },
+            workspaceRoot: doubleSlashPosixAlias,
+          },
         ]) {
           const assetErr = yield* Effect.flip(AssetAccess.issueAssetUrl(input));
           expect(assetErr._tag).toBe("AssetWorkspaceResolutionError");
         }
+        const favRes = yield* AssetAccess.issueAssetUrl({
+          resource: { _tag: "project-favicon", cwd: doubleSlashPosixAlias },
+        });
+        expect(favRes.relativeUrl.endsWith(`/${PROJECT_FAVICON_FALLBACK_MARKER}`)).toBe(true);
       }).pipe(
         Effect.provide(assetGuardLayer),
         Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),

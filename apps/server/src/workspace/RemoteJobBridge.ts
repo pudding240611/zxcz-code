@@ -1338,6 +1338,7 @@ interface McpResultRepresentations {
   readonly textItems: ReadonlyArray<string>;
   readonly joinedText: string;
   readonly structuredJsonPayloads: ReadonlyArray<string>;
+  readonly structuredContentJson?: string | undefined;
   readonly getEnvelope: (text: string) => GatewayJsonEnvelope;
 }
 
@@ -1345,17 +1346,76 @@ function hasPlainTextControlErrorEnvelope(text: string, isJsonEnvelope?: boolean
   if (isJsonEnvelope ?? parseGatewayJsonEnvelope(text) !== undefined) return false;
   return scanPlainTextHeaderBlocks(text).some(
     (block) =>
-      hasHeaderGatewayFailureLine(block.lines) ||
-      (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines)),
+      block.leadingSection &&
+      (hasHeaderGatewayFailureLine(block.lines) ||
+        (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines))),
   );
+}
+
+function canCoalesceSplitPlainTextHeader(prev: string, curr: string): boolean {
+  const prevTrimmed = prev.trim();
+  const currTrimmed = curr.trim();
+  if (
+    prevTrimmed.length === 0 ||
+    currTrimmed.length === 0 ||
+    prevTrimmed.startsWith("{") ||
+    prevTrimmed.startsWith("[") ||
+    currTrimmed.startsWith("{") ||
+    currTrimmed.startsWith("[") ||
+    /\r?\n\s*\r?\n\s*$/.test(prev) ||
+    /^\s*\r?\n/.test(curr)
+  ) {
+    return false;
+  }
+  const prevLines = prevTrimmed.split(/\r?\n/);
+  if (
+    prevLines.some((line) => line.trim().length === 0) ||
+    extractLeadingHeaderBlock(prevLines).length !== prevLines.length
+  ) {
+    return false;
+  }
+  const currLines = curr.split(/\r?\n/);
+  const currHeaderLines = extractLeadingHeaderBlock(currLines);
+  if (currHeaderLines.length === 0) return false;
+  if (
+    hasHeaderGatewayFailureLine(prevLines) ||
+    hasHeaderGatewayFailureLine(currHeaderLines) ||
+    hasNonEmptyHeaderErrorLine(prevLines) ||
+    hasNonEmptyHeaderErrorLine(currHeaderLines) ||
+    hasInvalidStateHeaderLine(prevLines) ||
+    hasInvalidStateHeaderLine(currHeaderLines) ||
+    (classifyHeaderState(prevLines) !== undefined &&
+      classifyHeaderState(currHeaderLines) !== undefined)
+  ) {
+    return false;
+  }
+  const combinedHeaderLines = [...prevLines, ...currHeaderLines];
+  return (
+    extractLeadingHeaderBlock(combinedHeaderLines).length === combinedHeaderLines.length &&
+    !hasInvalidStateHeaderLine(combinedHeaderLines)
+  );
+}
+
+function coalescePlainTextContentItems(rawItems: ReadonlyArray<string>): ReadonlyArray<string> {
+  const coalesced: string[] = [];
+  for (const item of rawItems) {
+    const lastIdx = coalesced.length - 1;
+    if (lastIdx >= 0 && canCoalesceSplitPlainTextHeader(coalesced[lastIdx]!, item)) {
+      coalesced[lastIdx] = `${coalesced[lastIdx]!.replace(/(?:\r?\n)+$/, "")}\n${item}`;
+    } else {
+      coalesced.push(item);
+    }
+  }
+  return coalesced;
 }
 
 function inspectMcpResultRepresentations(
   result: Readonly<Record<string, unknown>>,
 ): McpResultRepresentations {
   let malformed = false;
-  const textItems: string[] = [];
+  const rawTextItems: string[] = [];
   const structuredJsonPayloads: string[] = [];
+  let structuredContentJson: string | undefined;
   const envelopeCache = new Map<string, GatewayJsonEnvelope>();
   const getEnvelope = (text: string): GatewayJsonEnvelope => {
     if (envelopeCache.has(text)) return envelopeCache.get(text);
@@ -1376,7 +1436,7 @@ function inspectMcpResultRepresentations(
         malformed = true;
       }
       if (typeof rec.text === "string") {
-        textItems.push(rec.text);
+        rawTextItems.push(rec.text);
         const trimmedItem = rec.text.trim();
         if (
           (trimmedItem.startsWith("{") || trimmedItem.startsWith("[")) &&
@@ -1401,7 +1461,8 @@ function inspectMcpResultRepresentations(
     if (!sc) {
       malformed = true;
     } else {
-      structuredJsonPayloads.push(JSON.stringify(sc));
+      structuredContentJson = JSON.stringify(sc);
+      structuredJsonPayloads.push(structuredContentJson);
     }
   }
   const outerFields: Record<string, unknown> = {};
@@ -1413,11 +1474,13 @@ function inspectMcpResultRepresentations(
   if (Object.keys(outerFields).length > 0) {
     structuredJsonPayloads.push(JSON.stringify(outerFields));
   }
+  const textItems = coalescePlainTextContentItems(rawTextItems);
   return {
     malformed,
     textItems,
     joinedText: textItems.join("\n"),
     structuredJsonPayloads,
+    structuredContentJson,
     getEnvelope,
   };
 }
@@ -1465,16 +1528,6 @@ function evaluateMcpResultObservedJobStatesDetailed(
     if (itemText.trim().length > 0) {
       inputsToEvaluate.push(itemText);
     }
-  }
-  if (
-    repr.textItems.length > 1 &&
-    !repr.textItems.some((t) => {
-      const tr = t.trim();
-      return tr.startsWith("{") || tr.startsWith("[");
-    }) &&
-    repr.joinedText.trim().length > 0
-  ) {
-    inputsToEvaluate.push(repr.joinedText);
   }
   for (const jsonStr of repr.structuredJsonPayloads) {
     inputsToEvaluate.push(jsonStr);
@@ -2033,6 +2086,7 @@ function isPureTransientControlError(
 
 function hasDisqualifyingControlErrorResultFields(
   result: Readonly<Record<string, unknown>>,
+  repr: McpResultRepresentations,
   requestedIdSet?: ReadonlySet<string>,
 ): boolean {
   if (!Array.isArray(result.content)) return true;
@@ -2067,10 +2121,15 @@ function hasDisqualifyingControlErrorResultFields(
     return true;
   }
   if (result.structuredContent !== undefined && result.structuredContent !== null) {
-    const sc = asJsonRecord(result.structuredContent);
-    if (!sc) return true;
-    const scJson = JSON.stringify(sc);
-    if (!isPureTransientControlError(scJson, parseGatewayJsonEnvelope(scJson), requestedIdSet, 1)) {
+    if (repr.structuredContentJson === undefined) return true;
+    if (
+      !isPureTransientControlError(
+        repr.structuredContentJson,
+        repr.getEnvelope(repr.structuredContentJson),
+        requestedIdSet,
+        1,
+      )
+    ) {
       return true;
     }
   }
@@ -2082,7 +2141,7 @@ function isPureTransientControlResult(
   repr: McpResultRepresentations,
   requestedIdSet?: ReadonlySet<string>,
 ): boolean {
-  if (repr.malformed || hasDisqualifyingControlErrorResultFields(result, requestedIdSet)) {
+  if (repr.malformed || hasDisqualifyingControlErrorResultFields(result, repr, requestedIdSet)) {
     return false;
   }
   const nonEmptyItems = repr.textItems.filter((t) => t.trim().length > 0);
@@ -2771,16 +2830,6 @@ export function createRemoteJobTracker(input: {
     currentExecuteEpoch += 1;
     const repr = inspectMcpResultRepresentations(result);
     const idTextInputs: string[] = [...repr.textItems, ...repr.structuredJsonPayloads];
-    if (
-      repr.textItems.length > 1 &&
-      !repr.textItems.some((t) => {
-        const tr = t.trim();
-        return tr.startsWith("{") || tr.startsWith("[");
-      }) &&
-      repr.joinedText.trim().length > 0
-    ) {
-      idTextInputs.push(repr.joinedText);
-    }
     const collectedExplicitList: string[] = [];
     const collectedExplicitSet = new Set<string>();
     const collectedHintList: string[] = [];
@@ -2912,21 +2961,26 @@ export function createRemoteJobTracker(input: {
 
     let plainTextUncertain = false;
     if (plainTextItems.length > 0) {
-      const plainSource =
-        payloadEnvelopes.length === 0 ? repr.joinedText : plainTextItems.join("\n");
-      const leadingBlocks = extractLeadingHeaderBlocks(plainSource);
-      if (leadingBlocks.length !== 1) {
+      const headerBearingItems = plainTextItems.filter(
+        (item) => scanPlainTextHeaderBlocks(item).length > 0,
+      );
+      if (headerBearingItems.length !== 1) {
         plainTextUncertain = true;
       } else {
-        for (const block of leadingBlocks) {
-          const blockState = classifyHeaderState(block.lines);
-          const blockInvalid =
-            hasInvalidStateHeaderLine(block.lines) ||
-            hasHeaderGatewayFailureLine(block.lines) ||
-            (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
-          if (blockInvalid || (block.explicitIds.length === 0 && blockState === "active")) {
-            plainTextUncertain = true;
-            break;
+        const leadingBlocks = extractLeadingHeaderBlocks(headerBearingItems[0]!);
+        if (leadingBlocks.length !== 1) {
+          plainTextUncertain = true;
+        } else {
+          for (const block of leadingBlocks) {
+            const blockState = classifyHeaderState(block.lines);
+            const blockInvalid =
+              hasInvalidStateHeaderLine(block.lines) ||
+              hasHeaderGatewayFailureLine(block.lines) ||
+              (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
+            if (blockInvalid || (block.explicitIds.length === 0 && blockState === "active")) {
+              plainTextUncertain = true;
+              break;
+            }
           }
         }
       }
@@ -3036,15 +3090,8 @@ export function createRemoteJobTracker(input: {
     const evalRes = evaluateMcpResultObservedJobStatesDetailed(result, targetIds, {
       requireExplicitJobIdForTerminal: true,
     });
-    const hasStructuredFailure =
-      result.structuredContent !== undefined &&
-      result.structuredContent !== null &&
-      evalRes.hasEnvelopeFailure;
     const isErrorResult =
-      evalRes.malformed ||
-      isControlMcpResultFailure(result) ||
-      evalRes.hasEnvelopeFailure ||
-      hasStructuredFailure;
+      evalRes.malformed || isControlMcpResultFailure(result) || evalRes.hasEnvelopeFailure;
     if (isErrorResult && isPureTransientControlResult(result, evalRes.repr, targetIdSet)) {
       return;
     }

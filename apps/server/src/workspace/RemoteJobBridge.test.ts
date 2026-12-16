@@ -12182,6 +12182,167 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       expect((await rPlainNoFlag.prepareStop(tidPlainNoFlag)).confirmed).toBe(true);
       pxPlainNoFlag.close();
     }
+
+    // (n) Plain-text command body diagnostics containing `error:` or `ok: false` after the header separator
+    // do not poison termination (via execute or observe_jobs) or deadlock subsequent writers.
+    {
+      const diagText =
+        "failed; exit_code: 1\njob_id: wc_job_rustc\n\nCompiling demo v0.1.0\nerror: expected `;`, found `}`\nok: false";
+      const makeDiagProxy = (execText: string, obsText = diagText) =>
+        makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: execText }] },
+            });
+          }
+          if (params.name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: obsText }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+
+      const rBodyDiag = new RemoteRoutes();
+      const tidBodyDiagExec = ThreadId.make("thread-r28-body-diag-exec");
+      const pxBodyDiagExec = await makeDiagProxy(diagText);
+      const relBodyDiagExec = rBodyDiag.bind(tidBodyDiagExec, binding, pxBodyDiagExec);
+      await pxBodyDiagExec.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "cargo check" } },
+      });
+      expect(pxBodyDiagExec.exportPendingState().uncertainExecute).toBe(false);
+      relBodyDiagExec();
+      expect((await rBodyDiag.prepareStop(tidBodyDiagExec)).confirmed).toBe(true);
+      pxBodyDiagExec.close();
+
+      const tidBodyDiagObs = ThreadId.make("thread-r28-body-diag-obs");
+      const pxBodyDiagObs = await makeDiagProxy("running\njob_id: wc_job_rustc", diagText);
+      const relBodyDiagObs = rBodyDiag.bind(tidBodyDiagObs, binding, pxBodyDiagObs);
+      await pxBodyDiagObs.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "cargo check async" } },
+      });
+      relBodyDiagObs();
+      expect((await rBodyDiag.prepareStop(tidBodyDiagObs)).confirmed).toBe(true);
+      pxBodyDiagObs.close();
+
+      const tidBodyDiagNext = ThreadId.make("thread-r28-body-diagnostics-next");
+      const pxBodyDiagNext = await makeDiagProxy("completed; exit_code: 0\njob_id: wc_job_next");
+      const relBodyDiagNext = rBodyDiag.bind(tidBodyDiagNext, binding, pxBodyDiagNext);
+      await pxBodyDiagNext.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "echo ok" } },
+      });
+      relBodyDiagNext();
+      expect((await rBodyDiag.prepareStop(tidBodyDiagNext)).confirmed).toBe(true);
+      pxBodyDiagNext.close();
+    }
+
+    // (o) Complementary split plain-text header items confirm termination cleanly, while contradictory
+    // non-coalescible plain-text items still fail closed.
+    {
+      const rSplitClean = new RemoteRoutes();
+      const tidSplitClean = ThreadId.make("thread-r28-split-clean");
+      const makeSplitCleanProxy = (execItems: ReadonlyArray<Record<string, unknown>>) =>
+        makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: execItems },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+      const pxSplitClean = await makeSplitCleanProxy([
+        { type: "text", text: "completed; exit_code: 0" },
+        { type: "text", text: "job_id: wc_job_split" },
+      ]);
+      const relSplitClean = rSplitClean.bind(tidSplitClean, binding, pxSplitClean);
+      await pxSplitClean.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "split-clean" } },
+      });
+      relSplitClean();
+      expect((await rSplitClean.prepareStop(tidSplitClean)).confirmed).toBe(true);
+      pxSplitClean.close();
+      const tidSplitCleanNext = ThreadId.make("thread-r28-split-clean-next");
+      const pxSplitCleanNext = await makeSplitCleanProxy([
+        { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_split_next" },
+      ]);
+      const relSplitCleanNext = rSplitClean.bind(tidSplitCleanNext, binding, pxSplitCleanNext);
+      await pxSplitCleanNext.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "split-next" } },
+      });
+      relSplitCleanNext();
+      expect((await rSplitClean.prepareStop(tidSplitCleanNext)).confirmed).toBe(true);
+      pxSplitCleanNext.close();
+
+      const rSplitBad = new RemoteRoutes();
+      const tidSplitBad = ThreadId.make("thread-r28-split-bad");
+      const pxSplitBad = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: "completed; exit_code: 0\njob_id: wc_job_split_bad\n\nstdout",
+                },
+                { type: "text", text: "running" },
+              ],
+            },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: "completed; exit_code: 0\njob_id: wc_job_split_bad\n\nstdout",
+                },
+                { type: "text", text: "running" },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relSplitBad = rSplitBad.bind(tidSplitBad, binding, pxSplitBad);
+      await pxSplitBad.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "split-bad" } },
+      });
+      relSplitBad();
+      expect((await rSplitBad.prepareStop(tidSplitBad)).confirmed).toBe(false);
+      expect(() => rSplitBad.bind(ThreadId.make("other-split-bad"), binding, pxSplitBad)).toThrow(
+        "Remote workspace busy",
+      );
+      pxSplitBad.close();
+    }
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });

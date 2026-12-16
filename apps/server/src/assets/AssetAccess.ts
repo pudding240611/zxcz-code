@@ -641,7 +641,7 @@ const ensureNativeAssetTarget = Effect.fn("AssetAccess.ensureNativeAssetTarget")
   }
   if (
     input.workspaceRoot !== undefined &&
-    !isNetworkPath(input.workspaceRoot) &&
+    !RemoteBinding.isWindowsNetworkPath(input.workspaceRoot, path) &&
     (yield* RemoteBinding.isRemoteThreadOrCwdTarget({ cwd: input.workspaceRoot }))
   ) {
     return yield* rejectRemote();
@@ -649,7 +649,7 @@ const ensureNativeAssetTarget = Effect.fn("AssetAccess.ensureNativeAssetTarget")
   for (const candidatePath of input.candidatePaths ?? []) {
     if (
       path.isAbsolute(candidatePath) &&
-      !isNetworkPath(candidatePath) &&
+      !RemoteBinding.isWindowsNetworkPath(candidatePath, path) &&
       (yield* RemoteBinding.inspectRemoteWorkspaceCwd(candidatePath)).kind !== "native"
     ) {
       return yield* rejectRemote();
@@ -693,11 +693,13 @@ const ensureNativeAssetTarget = Effect.fn("AssetAccess.ensureNativeAssetTarget")
         return yield* rejectRemote();
       }
       const nonNetWorkspaceRoot =
-        input.workspaceRoot !== undefined && !isNetworkPath(input.workspaceRoot)
+        input.workspaceRoot !== undefined &&
+        !RemoteBinding.isWindowsNetworkPath(input.workspaceRoot, path)
           ? input.workspaceRoot
           : undefined;
       const nonNetWorktree =
-        thread.worktreePath !== null && !isNetworkPath(thread.worktreePath)
+        thread.worktreePath !== null &&
+        !RemoteBinding.isWindowsNetworkPath(thread.worktreePath, path)
           ? thread.worktreePath
           : null;
       if (
@@ -903,7 +905,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
     case "project-favicon": {
       if (
         RemoteBinding.isRemotePlaceholderPath(input.resource.cwd) ||
-        (!isNetworkPath(input.resource.cwd) &&
+        (!RemoteBinding.isWindowsNetworkPath(input.resource.cwd, path) &&
           (yield* RemoteBinding.isRemoteThreadOrCwdTarget({ cwd: input.resource.cwd })))
       ) {
         claims = {

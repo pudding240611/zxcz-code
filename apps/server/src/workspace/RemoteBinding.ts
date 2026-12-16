@@ -578,13 +578,27 @@ function expandHomeIfPresent(value: string, homeDirectory: string): string {
   return value;
 }
 
-const safeReadLink = (fs: FileSystem.FileSystem, target: string) =>
+type SafeReadLinkResult =
+  | { readonly kind: "link"; readonly target: string }
+  | { readonly kind: "not-found" }
+  | { readonly kind: "other" };
+
+const safeReadLink = (
+  fs: FileSystem.FileSystem,
+  target: string,
+): Effect.Effect<SafeReadLinkResult> =>
   typeof fs.readLink === "function"
     ? Effect.suspend(() => fs.readLink(target)).pipe(
-        Effect.option,
-        Effect.catchDefect(() => Effect.succeed(Option.none<string>())),
+        Effect.result,
+        Effect.map((res): SafeReadLinkResult => {
+          if (res._tag === "Success") return { kind: "link", target: res.success };
+          const reasonTag = (res.failure as { readonly reason?: { readonly _tag?: string } })
+            ?.reason?._tag;
+          return reasonTag === "NotFound" ? { kind: "not-found" } : { kind: "other" };
+        }),
+        Effect.catchDefect(() => Effect.succeed<SafeReadLinkResult>({ kind: "other" })),
       )
-    : Effect.succeed(Option.none<string>());
+    : Effect.succeed<SafeReadLinkResult>({ kind: "other" });
 
 const safeRealPath = (fs: FileSystem.FileSystem, target: string) =>
   typeof fs.realPath === "function"
@@ -637,8 +651,8 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
       continue;
     }
     const nextPath = path.join(current, segment);
-    const linkOpt = yield* safeReadLink(fs, nextPath);
-    if (Option.isSome(linkOpt)) {
+    const linkRes = yield* safeReadLink(fs, nextPath);
+    if (linkRes.kind === "link") {
       hops += 1;
       if (hops > MAX_SYMLINK_HOPS) {
         return {
@@ -648,7 +662,7 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
           hitNetworkPath: false,
         } as const;
       }
-      const linkTarget = linkOpt.value;
+      const linkTarget = linkRes.target;
       if (isWindowsNetworkPath(linkTarget, path)) {
         return {
           resolvedPath: rawTargetPath,
@@ -675,6 +689,10 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
       } else {
         queue.unshift(...splitPathSegments(path, linkTarget));
       }
+      continue;
+    }
+    if (linkRes.kind === "not-found") {
+      current = nextPath;
       continue;
     }
     const realNext = yield* safeRealPath(fs, nextPath);
