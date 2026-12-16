@@ -917,5 +917,20 @@ effectIt.effect(
         ),
       );
       expect(symlinkInspected.kind).toBe("remote-invalid");
+
+      // Symlinked placeholder followed by >64 missing segments still fails closed with empty bindings.
+      const deepSymlink = p.join(
+        aliasSymlink,
+        ...Array.from({ length: 70 }, (_, i) => `missing-${i}`),
+      );
+      const deepSymlinkInspected = yield* inspectRemoteWorkspaceCwd(deepSymlink).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(deepSymlinkInspected.kind).toBe("remote-invalid");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

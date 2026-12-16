@@ -17,11 +17,16 @@ export interface RemotePendingWorkState {
 }
 
 interface RemoteJobTracker {
-  readonly beginExecute: () => number;
+  readonly acquireWriteSlot: (
+    kind: "mutation" | "execute",
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ) => Promise<
+    | { readonly ok: true; readonly seq: number }
+    | { readonly ok: false; readonly reason: "uncertain_mutation" | "fenced_or_timeout" }
+  >;
   readonly endExecute: (tokenSeq: number, transportFailed: boolean) => void;
-  readonly beginMutation: () => number;
   readonly endMutation: (tokenSeq: number, transportFailed: boolean) => void;
-  readonly waitForPriorMutations: (timeoutMs: number, signal?: AbortSignal) => Promise<boolean>;
   readonly isFenced: () => boolean;
   readonly ingestExecuteOutput: (
     result: Readonly<Record<string, unknown>>,
@@ -36,6 +41,8 @@ interface RemoteJobTracker {
   readonly fence: () => void;
   readonly stopJobs: () => Promise<RemoteStopResult>;
 }
+
+const MUTATION_DEADLINE_SYMBOL = Symbol("RemoteMutationDeadlineMs");
 
 const JOB_ID_PATTERN = /\bwc_job_[A-Za-z0-9_-]{1,128}\b/g;
 const SAFE_JOB_ID_PATTERN = /^wc_job_[A-Za-z0-9_-]{1,128}$/;
@@ -602,7 +609,6 @@ export function createRemoteJobTracker(input: {
   readonly stopTimeoutMs?: number | undefined;
   readonly mutationRecoveryGraceMs?: number | undefined;
 }): RemoteJobTracker {
-  const MUTATION_DEADLINE_SYMBOL = Symbol("RemoteMutationDeadlineMs");
   const jobs = new Map<string, "active" | "terminal">();
   let nextExecuteSeq = 0;
   let lastConfirmedCleanSeq = 0;
@@ -621,6 +627,8 @@ export function createRemoteJobTracker(input: {
     }
   >();
   const inheritedMutations = new Set<Promise<void>>();
+  let writeSlotBusy = false;
+  let writeSlotQueue: Promise<void> = Promise.resolve();
   let fenced = false;
   let uncertainExecute = false;
   let uncertainMutation = false;
@@ -632,6 +640,45 @@ export function createRemoteJobTracker(input: {
     1,
     Math.floor(input.mutationRecoveryGraceMs ?? DEFAULT_STOP_TIMEOUT_MS),
   );
+
+  const withWriteSlotLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const enter = () => {
+      writeSlotBusy = true;
+      return fn().finally(() => {
+        writeSlotBusy = false;
+      });
+    };
+    const run = writeSlotQueue.then(enter, enter);
+    writeSlotQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
+  const allocateWriteSlot = (
+    kind: "mutation" | "execute",
+  ): { readonly ok: true; readonly seq: number } => {
+    if (kind === "mutation") {
+      const seq = ++nextMutationSeq;
+      let resolve!: () => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      promise.catch(() => undefined);
+      activeMutations.set(seq, { promise, resolve, reject });
+      return { ok: true, seq };
+    }
+    const seq = ++nextExecuteSeq;
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    activeExecutes.set(seq, { promise, resolve });
+    return { ok: true, seq };
+  };
 
   const hasUnsettledExecutes = () => activeExecutes.size > 0 || inheritedExecutes.size > 0;
   const hasUnsettledMutations = () => activeMutations.size > 0 || inheritedMutations.size > 0;
@@ -860,6 +907,28 @@ export function createRemoteJobTracker(input: {
     }
   };
 
+  const probeAndRecoverUncertainMutation = async (maxProbeMs: number): Promise<boolean> => {
+    if (!uncertainMutation) return true;
+    if (hasUnsettledMutations()) return false;
+    if (performance.now() < uncertainMutationDeadlineMs) return false;
+    if (maxProbeMs <= 0) return false;
+    try {
+      const probe = await input.sendControl("tools/list", {}, Math.max(1, Math.floor(maxProbeMs)));
+      if (
+        Array.isArray(probe.tools) &&
+        !hasUnsettledMutations() &&
+        performance.now() >= uncertainMutationDeadlineMs
+      ) {
+        uncertainMutation = false;
+        uncertainMutationDeadlineMs = 0;
+        return true;
+      }
+    } catch {
+      // Keep uncertainMutation true when the runner cannot confirm liveness.
+    }
+    return false;
+  };
+
   const executeStop = async (): Promise<RemoteStopResult> => {
     if (!hasPendingStopWork()) {
       return { attempted: false, confirmed: true, stoppedJobIds: [] };
@@ -871,27 +940,10 @@ export function createRemoteJobTracker(input: {
     const hasBudget = () => rawRemainingMs() > 0;
     const boundedTimeoutMs = (capMs: number) => Math.max(1, Math.min(capMs, rawRemainingMs()));
 
-    const tryRecoverUncertainMutation = async (): Promise<boolean> => {
-      if (!uncertainMutation) return true;
-      if (hasUnsettledMutations()) return false;
-      if (performance.now() < uncertainMutationDeadlineMs) return false;
-      if (!hasBudget()) return false;
-      try {
-        const probe = await input.sendControl("tools/list", {}, boundedTimeoutMs(3_000));
-        if (
-          Array.isArray(probe.tools) &&
-          !hasUnsettledMutations() &&
-          performance.now() >= uncertainMutationDeadlineMs
-        ) {
-          uncertainMutation = false;
-          uncertainMutationDeadlineMs = 0;
-          return true;
-        }
-      } catch {
-        // Keep uncertainMutation true when the runner cannot confirm liveness.
-      }
-      return false;
-    };
+    const tryRecoverUncertainMutation = () =>
+      hasBudget()
+        ? probeAndRecoverUncertainMutation(boundedTimeoutMs(3_000))
+        : Promise.resolve(false);
 
     // Wait briefly for fenced executes and mutations to settle before discovery.
     if ((hasUnsettledExecutes() || hasUnsettledMutations()) && hasBudget()) {
@@ -1223,14 +1275,64 @@ export function createRemoteJobTracker(input: {
   };
 
   return {
-    beginExecute: () => {
-      const seq = ++nextExecuteSeq;
-      let resolve!: () => void;
-      const promise = new Promise<void>((res) => {
-        resolve = res;
+    acquireWriteSlot: (kind, timeoutMs, signal) => {
+      if (!writeSlotBusy && !hasUnsettledMutations() && !uncertainMutation) {
+        if (fenced || signal?.aborted) {
+          return Promise.resolve({ ok: false as const, reason: "fenced_or_timeout" as const });
+        }
+        return Promise.resolve(allocateWriteSlot(kind));
+      }
+      const waitDeadline = performance.now() + Math.max(1, Math.floor(timeoutMs));
+      return withWriteSlotLock(async () => {
+        while (hasUnsettledMutations()) {
+          if (fenced || signal?.aborted) {
+            return { ok: false as const, reason: "fenced_or_timeout" as const };
+          }
+          const remaining = Math.floor(waitDeadline - performance.now());
+          if (remaining <= 0) {
+            return { ok: false as const, reason: "fenced_or_timeout" as const };
+          }
+          const timerSignal = AbortSignal.timeout(remaining);
+          let onTimerAbort: (() => void) | undefined;
+          let onCallerAbort: (() => void) | undefined;
+          try {
+            await Promise.race([
+              Promise.allSettled(currentInFlightMutations()),
+              new Promise<void>((resolve) => {
+                onTimerAbort = () => resolve();
+                timerSignal.addEventListener("abort", onTimerAbort, { once: true });
+                if (signal) {
+                  if (signal.aborted) {
+                    resolve();
+                    return;
+                  }
+                  onCallerAbort = () => resolve();
+                  signal.addEventListener("abort", onCallerAbort, { once: true });
+                }
+              }),
+            ]);
+          } finally {
+            if (onTimerAbort) timerSignal.removeEventListener("abort", onTimerAbort);
+            if (onCallerAbort && signal) signal.removeEventListener("abort", onCallerAbort);
+          }
+        }
+        if (fenced || signal?.aborted || hasUnsettledMutations()) {
+          return { ok: false as const, reason: "fenced_or_timeout" as const };
+        }
+        if (uncertainMutation) {
+          const remaining = Math.floor(waitDeadline - performance.now());
+          if (remaining > 0 && performance.now() >= uncertainMutationDeadlineMs) {
+            await probeAndRecoverUncertainMutation(Math.min(3_000, remaining));
+          }
+          if (uncertainMutation) {
+            return { ok: false as const, reason: "uncertain_mutation" as const };
+          }
+          if (fenced || signal?.aborted || hasUnsettledMutations()) {
+            return { ok: false as const, reason: "fenced_or_timeout" as const };
+          }
+        }
+        return allocateWriteSlot(kind);
       });
-      activeExecutes.set(seq, { promise, resolve });
-      return seq;
     },
     endExecute: (tokenSeq, transportFailed) => {
       const entry = activeExecutes.get(tokenSeq);
@@ -1239,18 +1341,6 @@ export function createRemoteJobTracker(input: {
         uncertainExecute = true;
       }
       entry?.resolve();
-    },
-    beginMutation: () => {
-      const seq = ++nextMutationSeq;
-      let resolve!: () => void;
-      let reject!: (reason?: unknown) => void;
-      const promise = new Promise<void>((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
-      promise.catch(() => undefined);
-      activeMutations.set(seq, { promise, resolve, reject });
-      return seq;
     },
     endMutation: (tokenSeq, transportFailed) => {
       const entry = activeMutations.get(tokenSeq);
@@ -1265,34 +1355,6 @@ export function createRemoteJobTracker(input: {
       } else {
         entry?.resolve();
       }
-    },
-    waitForPriorMutations: async (timeoutMs, signal) => {
-      if (uncertainMutation || fenced || signal?.aborted) return false;
-      const waitDeadline = performance.now() + Math.max(1, Math.floor(timeoutMs));
-      while (hasUnsettledMutations()) {
-        if (uncertainMutation || fenced || signal?.aborted) return false;
-        const remaining = Math.floor(waitDeadline - performance.now());
-        if (remaining <= 0) return false;
-        let onAbort: (() => void) | undefined;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          Promise.allSettled(currentInFlightMutations()),
-          new Promise<void>((resolve) => {
-            if (signal) {
-              if (signal.aborted) {
-                resolve();
-                return;
-              }
-              onAbort = () => resolve();
-              signal.addEventListener("abort", onAbort, { once: true });
-            }
-            timer = setTimeout(resolve, remaining);
-          }),
-        ]);
-        if (timer !== undefined) clearTimeout(timer);
-        if (onAbort && signal) signal.removeEventListener("abort", onAbort);
-      }
-      return !hasUnsettledMutations() && !uncertainMutation && !fenced && !signal?.aborted;
     },
     isFenced: () => fenced,
     ingestExecuteOutput,

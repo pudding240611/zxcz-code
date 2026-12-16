@@ -1097,15 +1097,15 @@ function composeOverlappingDiffFiles(
   type TaggedHunk =
     | {
         readonly side: "C";
-        readonly minB: number;
-        readonly maxB: number;
+        readonly minCoord: number;
+        readonly maxCoord: number;
         readonly emptyAfter: boolean;
         readonly block: ParsedReviewHunkBlock;
       }
     | {
         readonly side: "W";
-        readonly minB: number;
-        readonly maxB: number;
+        readonly minCoord: number;
+        readonly maxCoord: number;
         readonly emptyAfter: boolean;
         readonly block: ParsedReviewHunkBlock;
       };
@@ -1115,16 +1115,17 @@ function composeOverlappingDiffFiles(
     if (block.newCount > 0) {
       tagged.push({
         side: "C",
-        minB: block.newStart,
-        maxB: block.newStart + block.newCount - 1,
+        minCoord: 2 * block.newStart,
+        maxCoord: 2 * (block.newStart + block.newCount - 1),
         emptyAfter: false,
         block,
       });
     } else {
+      const point = 2 * block.newStart + 1;
       tagged.push({
         side: "C",
-        minB: block.newStart,
-        maxB: block.newStart + 1,
+        minCoord: point,
+        maxCoord: point,
         emptyAfter: true,
         block,
       });
@@ -1134,22 +1135,25 @@ function composeOverlappingDiffFiles(
     if (block.oldCount > 0) {
       tagged.push({
         side: "W",
-        minB: block.oldStart,
-        maxB: block.oldStart + block.oldCount - 1,
+        minCoord: 2 * block.oldStart,
+        maxCoord: 2 * (block.oldStart + block.oldCount - 1),
         emptyAfter: false,
         block,
       });
     } else {
+      const point = 2 * block.oldStart + 1;
       tagged.push({
         side: "W",
-        minB: block.oldStart,
-        maxB: block.oldStart + 1,
+        minCoord: point,
+        maxCoord: point,
         emptyAfter: true,
         block,
       });
     }
   }
-  tagged.sort((a, b) => a.minB - b.minB || (a.side === b.side ? 0 : a.side === "C" ? -1 : 1));
+  tagged.sort(
+    (a, b) => a.minCoord - b.minCoord || (a.side === b.side ? 0 : a.side === "C" ? -1 : 1),
+  );
 
   const clusters: Array<Array<TaggedHunk>> = [];
   for (const item of tagged) {
@@ -1158,8 +1162,8 @@ function composeOverlappingDiffFiles(
       clusters.push([item]);
       continue;
     }
-    const prevMaxB = Math.max(...prev.map((p) => p.maxB));
-    if (item.minB <= prevMaxB) {
+    const prevMaxCoord = Math.max(...prev.map((p) => p.maxCoord));
+    if (item.minCoord <= prevMaxCoord) {
       prev.push(item);
     } else {
       clusters.push([item]);
@@ -1846,11 +1850,17 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   : ["main", "master", "origin/main", "origin/master"];
 
               for (let page = 0; page < 10; page += 1) {
-                const logText = await client.callGateway("read_git_log", {
-                  limit: 100,
-                  skip: page * 100,
-                  ...(page > 0 && headCommit ? { head_commit: headCommit } : {}),
-                });
+                let logText: string;
+                try {
+                  logText = await client.callGateway("read_git_log", {
+                    limit: 100,
+                    ...(page > 0 ? { skip: page * 100 } : {}),
+                    ...(page > 0 && headCommit ? { head_commit: headCommit } : {}),
+                  });
+                } catch (err) {
+                  if (page === 0) throw err;
+                  break;
+                }
                 const log = parseReadGitLogOutput(logText);
                 const firstSha = log.commits[0]?.sha;
                 if (page > 0 && firstSha && seenPageFirstShas.has(firstSha)) {
@@ -1858,7 +1868,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 }
                 if (firstSha) seenPageFirstShas.add(firstSha);
                 headCommit ??= firstSha ?? null;
-                if (!branchLabel) {
+                if (page === 0 && !branchLabel) {
                   const headRef = log.commits[0]?.refs.find(
                     (r) => r !== "HEAD" && !r.startsWith("origin/"),
                   );
@@ -1874,13 +1884,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   } else {
                     const dynamicCandidates =
                       branchLabel === "main" || branchLabel === "master"
-                        ? [
-                            `origin/${branchLabel}`,
-                            "origin/main",
-                            "origin/master",
-                            "main",
-                            "master",
-                          ]
+                        ? [`origin/${branchLabel}`, "origin/main", "origin/master"]
                         : candidates;
                     for (const candidate of dynamicCandidates) {
                       const match = log.commits.find((c) => c.refs.includes(candidate));
@@ -1950,7 +1954,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               }
               const renamedSourcePaths = new Set<string>();
               for (const wStat of workspaceResult.rawStatFiles) {
-                if (wStat.oldPath) renamedSourcePaths.add(wStat.oldPath);
+                if (wStat.status === "renamed" && wStat.oldPath) {
+                  renamedSourcePaths.add(wStat.oldPath);
+                }
               }
               const wStatByHead = new Map<string, ParsedReviewFileStat>();
               const recreatedAtOriginStats: ParsedReviewFileStat[] = [];
@@ -1998,7 +2004,12 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 ) {
                   const chunk = targetOverlapPaths.slice(offset, offset + overlapChunkSize);
                   const cOverlapPaths = Array.from(
-                    new Set(chunk.map((p) => cStatByHead.get(p)!.path)),
+                    new Set(
+                      chunk.flatMap((p) => {
+                        const c = cStatByHead.get(p)!;
+                        return c.oldPath ? [c.path, c.oldPath] : [c.path];
+                      }),
+                    ),
                   );
                   const wOverlapPaths = Array.from(
                     new Set(

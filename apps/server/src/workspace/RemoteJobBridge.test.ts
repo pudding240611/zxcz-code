@@ -3000,6 +3000,268 @@ it("incorporates newly discovered running jobs during recheck, tracks in-flight 
     await expect(serCallB).resolves.toBeDefined();
     expect(editOrder).toEqual(["A-start", "A-succeed", "B-start"]);
     relSerB();
+
+    // Concurrent edits on the same proxy and post-settlement waking edits execute strictly serially (1 at a time),
+    // and inherited uncertainMutation across A(20s grace) -> B(0.5s) -> C(0.5s) blocks run_shell until A's deadline + probe.
+    let activeEditCalls = 0;
+    let maxConcurrentEdits = 0;
+    let unblockSeedEdit!: () => void;
+    let seedEditStarted!: () => void;
+    const seedEditStartedPromise = new Promise<void>((res) => {
+      seedEditStarted = res;
+    });
+    const concurrentEvents: string[] = [];
+    const makeSerialProxy = (sessionId: string, graceMs: number, dropEdit = false) =>
+      connectWorkspace(
+        binding,
+        "tok",
+        async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method: string;
+            params?: { name?: string; arguments?: { tag?: string } };
+          };
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+              },
+              { headers: { "mcp-session-id": sessionId } },
+            );
+          }
+          if (req.method === "notifications/initialized")
+            return new Response(null, { status: 202 });
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { tools: [...editTools, ...ALL_TOOLS] },
+            });
+          }
+          if (req.params?.name === "edit_project_files") {
+            const tag = String(req.params.arguments?.tag ?? "edit");
+            activeEditCalls += 1;
+            maxConcurrentEdits = Math.max(maxConcurrentEdits, activeEditCalls);
+            concurrentEvents.push(`${tag}:start`);
+            try {
+              if (tag === "seed") {
+                await new Promise<void>((res) => {
+                  unblockSeedEdit = res;
+                  seedEditStarted();
+                });
+                if (dropEdit) throw new Error("seed dropped");
+              } else {
+                await Promise.resolve();
+                await Promise.resolve();
+              }
+              concurrentEvents.push(`${tag}:end`);
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { content: [{ type: "text", text: `ok-${tag}` }] },
+              });
+            } finally {
+              activeEditCalls -= 1;
+            }
+          }
+          if (req.params?.name === "run_shell") {
+            concurrentEvents.push("shell:run");
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                content: [{ type: "text", text: "stopped\ncommand_execution_state: completed\n" }],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text: "==> query 0\n" }] },
+          });
+        },
+        { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: graceMs },
+      );
+
+    // Same-proxy concurrent edits + post-settlement waking edits stay strictly serialized.
+    const tConcurrentEdits = ThreadId.make("thread-edit-strict-serial");
+    const concProxy = await makeSerialProxy("s-conc-edits", 2_000);
+    const relConcEdits = routes.bind(tConcurrentEdits, binding, concProxy);
+    const cSeed = concProxy.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: { tag: "seed" } },
+    });
+    await seedEditStartedPromise;
+    const cWait1 = concProxy.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: { tag: "w1" } },
+    });
+    const cWait2 = concProxy.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: { tag: "w2" } },
+    });
+    unblockSeedEdit();
+    await Promise.all([cSeed, cWait1, cWait2]);
+    expect(maxConcurrentEdits).toBe(1);
+    expect(concurrentEvents).toEqual([
+      "seed:start",
+      "seed:end",
+      "w1:start",
+      "w1:end",
+      "w2:start",
+      "w2:end",
+    ]);
+    relConcEdits();
+
+    // Idle parallel edits serialize cleanly too.
+    concurrentEvents.length = 0;
+    const idleProxy = await makeSerialProxy("s-idle-parallel", 2_000);
+    const relIdlePar = routes.bind(tConcurrentEdits, binding, idleProxy);
+    await Promise.all([
+      idleProxy.handle({
+        method: "tools/call",
+        params: { name: "edit_project_files", arguments: { tag: "p1" } },
+      }),
+      idleProxy.handle({
+        method: "tools/call",
+        params: { name: "edit_project_files", arguments: { tag: "p2" } },
+      }),
+    ]);
+    expect(concurrentEvents).toEqual(["p1:start", "p1:end", "p2:start", "p2:end"]);
+    relIdlePar();
+
+    // Multi-hop A(20s grace) -> B(0.5s) -> C(0.5s): C's run_shell waits, fails with descriptive error on drop,
+    // preserves 20s deadline across trackers (fails at +1s), and recovers via acquireWriteSlot probe after +20.5s.
+    concurrentEvents.length = 0;
+    const seedStartedPromise3 = new Promise<void>((res) => {
+      seedEditStarted = res;
+    });
+    const tHopShell = ThreadId.make("thread-hop-shell");
+    const hopShellA = await makeSerialProxy("s-hs-a", 20_000, true);
+    const hopShellB = await makeSerialProxy("s-hs-b", 500);
+    const hopShellC = await makeSerialProxy("s-hs-c", 500);
+    const relHsA = routes.bind(tHopShell, binding, hopShellA);
+    const hsCallA = hopShellA.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: { tag: "seed" } },
+    });
+    await seedStartedPromise3;
+    relHsA();
+    const relHsB = routes.bind(tHopShell, binding, hopShellB);
+    relHsB();
+    const relHsC = routes.bind(tHopShell, binding, hopShellC);
+    const hsShellWaiting = hopShellC.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "echo hi" } },
+    });
+    await Promise.resolve();
+    expect(concurrentEvents).toEqual(["seed:start"]);
+    unblockSeedEdit();
+    await expect(hsCallA).rejects.toThrow();
+    await expect(hsShellWaiting).rejects.toThrow(/previous file edit did not confirm completion/i);
+    expect(concurrentEvents).toEqual(["seed:start"]);
+    virtualNow += 1_000;
+    expect((await routes.prepareStop(tHopShell)).confirmed).toBe(false);
+    virtualNow += 20_000;
+    expect((await routes.prepareStop(tHopShell)).confirmed).toBe(true);
+    relHsC();
+
+    // Direct acquireWriteSlot recovery after grace deadline without an explicit prepareStop:
+    const seedStartedPromise4 = new Promise<void>((res) => {
+      seedEditStarted = res;
+    });
+    const tHopRecoverSlot = ThreadId.make("thread-hop-recover-slot");
+    const recA = await makeSerialProxy("s-hr-a", 20_000, true);
+    const recB = await makeSerialProxy("s-hr-b", 500);
+    const relRecA = routes.bind(tHopRecoverSlot, binding, recA);
+    const recCallA = recA.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: { tag: "seed" } },
+    });
+    await seedStartedPromise4;
+    relRecA();
+    const relRecB = routes.bind(tHopRecoverSlot, binding, recB);
+    unblockSeedEdit();
+    await expect(recCallA).rejects.toThrow();
+    await expect(
+      recB.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "echo early" } },
+      }),
+    ).rejects.toThrow(/previous file edit did not confirm completion/i);
+    virtualNow += 20_500;
+    await expect(
+      recB.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "echo recovered" } },
+      }),
+    ).resolves.toBeDefined();
+    relRecB();
+
+    // HTTP 503 and HTTP 200 mismatched JSON-RPC ID are ambiguous (preserve uncertainty), never definitive.
+    for (const ambMode of ["http503", "mismatch200"] as const) {
+      const tAmb = ThreadId.make(`thread-amb-${ambMode}`);
+      const makeAmbProxy = (sessionId: string) =>
+        connectWorkspace(
+          binding,
+          "tok",
+          async (_url, init) => {
+            const req = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: number;
+              method: string;
+              params?: { name?: string };
+            };
+            if (req.method === "initialize") {
+              return Response.json(
+                {
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+                },
+                { headers: { "mcp-session-id": sessionId } },
+              );
+            }
+            if (req.method === "notifications/initialized")
+              return new Response(null, { status: 202 });
+            if (req.method === "tools/list") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { tools: [...editTools, ...ALL_TOOLS] },
+              });
+            }
+            if (req.params?.name === "edit_project_files") {
+              return ambMode === "http503"
+                ? new Response("Service Unavailable", { status: 503 })
+                : Response.json({ jsonrpc: "2.0", id: 999_999, result: {} });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { content: [{ type: "text", text: "==> query 0\n" }] },
+            });
+          },
+          { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: 60_000 },
+        );
+      const ambProxy = await makeAmbProxy(`s-amb-${ambMode}`);
+      const relAmb = routes.bind(tAmb, binding, ambProxy);
+      await expect(
+        ambProxy.handle({
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: {} },
+        }),
+      ).rejects.toThrow();
+      expect(ambProxy.hasPendingStopWork?.()).toBe(true);
+      expect((await routes.prepareStop(tAmb)).confirmed).toBe(false);
+      relAmb();
+      expect(() => routes.bind(tOther, binding, ambProxy)).toThrow(/busy/i);
+      virtualNow += 61_000;
+      expect((await routes.prepareStop(tAmb)).confirmed).toBe(true);
+      const relOtherAmb = routes.bind(tOther, binding, await makeAmbProxy(`s-amb-ok-${ambMode}`));
+      relOtherAmb();
+    }
   } finally {
     nowSpy.mockRestore();
   }
@@ -4405,20 +4667,78 @@ effectIt.effect(
           tm.interruptThread({ projectId, commandId: cmdPendingReplay, threadId: t1 }),
         );
         expect(firstUnconf._tag).toBe("OrchestratorDispatchError");
+        expect(persisted.get(cmdPendingReplay)?.status).toBe("rejected");
         // Cross-thread reuse of the unconfirmed commandId fails with ConflictError.
         const crossThreadPending = yield* Effect.flip(
           tm.interruptThread({ projectId, commandId: cmdPendingReplay, threadId: t2 }),
         );
         expect(crossThreadPending._tag).toBe("OrchestratorCommandIdConflictError");
-        // Even if a new active/queued run exists on t1, replaying cmdPendingReplay never interrupts it.
+        // Replaying against a newer active run or queued-run.cancel fails cleanly with the durable rejected receipt.
         t1Runs = [{ id: activeRunB, ordinal: 4, status: "running" }];
-        const replayOntoNewRun = yield* tm.interruptThread({
-          projectId,
-          commandId: cmdPendingReplay,
-          threadId: t1,
-        });
-        expect(replayOntoNewRun.type).toBe("no_active_run");
+        const replayOntoNewRun = yield* Effect.flip(
+          tm.interruptThread({
+            projectId,
+            commandId: cmdPendingReplay,
+            threadId: t1,
+          }),
+        );
+        expect(replayOntoNewRun._tag).toBe("OrchestratorDispatchError");
         expect(interruptedRuns).toEqual([]);
+        const dispatchCancelReuse = yield* Effect.flip(
+          tm.dispatch({
+            type: "queued-run.cancel",
+            commandId: cmdPendingReplay,
+            threadId: t1,
+            runId: activeRunB,
+          }),
+        );
+        expect(dispatchCancelReuse._tag).toBe("OrchestratorDispatchError");
+
+        // Even after rebuilding a fresh ThreadManagementService instance (no in-memory map), durable rejected receipt blocks replay.
+        const freshTmLayer = ThreadManagementService.layer.pipe(
+          Layer.provide(
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              remoteRoutes: new RemoteRoutes(),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              getThreadRecords: () =>
+                Effect.succeed({
+                  thread: {
+                    id: t1,
+                    projectId,
+                    deletedAt: null,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                  },
+                  runs: [{ id: activeRunB, ordinal: 4, status: "running" }],
+                  providerThreads: [],
+                  providerTurns: [],
+                } as unknown as OrchestrationV2ThreadProjection),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  if (command.type === "run.interrupt") interruptedRuns.push(command.runId);
+                  return { sequence: NonNegativeInt.make(1), storedEvents: [] };
+                }),
+            }),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(receiptLayer),
+        );
+        yield* Effect.gen(function* () {
+          const restartedTm = yield* ThreadManagementService.ThreadManagementService;
+          const postRestartReplay = yield* Effect.flip(
+            restartedTm.interruptThread({
+              projectId,
+              commandId: cmdPendingReplay,
+              threadId: t1,
+            }),
+          );
+          expect(postRestartReplay._tag).toBe("OrchestratorDispatchError");
+          expect(interruptedRuns).toEqual([]);
+        }).pipe(Effect.provide(freshTmLayer));
+
         t1Runs = [];
         expect(routes.hasPendingStop(t1)).toBe(true);
 

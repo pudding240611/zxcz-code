@@ -732,32 +732,22 @@ const make = Effect.gen(function* () {
     );
 
   const MAX_IDLE_INTERRUPT_RECEIPTS = 4_096;
-  type IdleInterruptCommandState =
-    | {
-        readonly status: "pending_stop";
-        readonly threadId: ThreadId;
-        readonly pinnedRunId: RunId | undefined;
-      }
-    | {
-        readonly status: "completed";
-        readonly threadId: ThreadId;
-      };
-  const idleCommandStates = new Map<CommandId, IdleInterruptCommandState>();
-  const setIdleCommandState = (commandId: CommandId, state: IdleInterruptCommandState) => {
-    if (idleCommandStates.has(commandId)) {
-      idleCommandStates.delete(commandId);
-    } else if (idleCommandStates.size >= MAX_IDLE_INTERRUPT_RECEIPTS) {
-      let victim: CommandId | undefined;
-      for (const [candidateId, candidateState] of idleCommandStates.entries()) {
-        if (candidateState.status === "completed") {
-          victim = candidateId;
-          break;
-        }
-      }
-      victim ??= idleCommandStates.keys().next().value;
-      if (victim !== undefined) idleCommandStates.delete(victim);
+  interface IdleOutcomeRecord {
+    readonly threadId: ThreadId;
+    readonly status: "accepted" | "rejected";
+    readonly error: string | null;
+  }
+  const unpersistedIdleOutcomes = new Map<CommandId, IdleOutcomeRecord>();
+  const persistedIdleOutcomes = new Map<CommandId, IdleOutcomeRecord>();
+  const recordPersistedIdleOutcome = (commandId: CommandId, outcome: IdleOutcomeRecord) => {
+    unpersistedIdleOutcomes.delete(commandId);
+    if (persistedIdleOutcomes.has(commandId)) {
+      persistedIdleOutcomes.delete(commandId);
+    } else if (persistedIdleOutcomes.size >= MAX_IDLE_INTERRUPT_RECEIPTS) {
+      const oldest = persistedIdleOutcomes.keys().next().value;
+      if (oldest !== undefined) persistedIdleOutcomes.delete(oldest);
     }
-    idleCommandStates.set(commandId, state);
+    persistedIdleOutcomes.set(commandId, outcome);
   };
 
   const commandIdLocks = new Map<
@@ -790,13 +780,23 @@ const make = Effect.gen(function* () {
   const readIdleReceipt = Effect.fn("ThreadManagementService.readIdleReceipt")(function* (
     commandId: CommandId,
     threadId: ThreadId,
+    commandType = "run.interrupt",
   ) {
-    const memState = idleCommandStates.get(commandId);
-    if (memState !== undefined && memState.threadId !== threadId) {
+    const unpersisted = unpersistedIdleOutcomes.get(commandId);
+    if (unpersisted !== undefined && unpersisted.threadId !== threadId) {
       return yield* new Orchestrator.OrchestratorCommandIdConflictError({
         commandId,
-        commandType: "run.interrupt",
-        receiptThreadId: memState.threadId,
+        commandType,
+        receiptThreadId: unpersisted.threadId,
+        commandThreadId: threadId,
+      });
+    }
+    const cached = persistedIdleOutcomes.get(commandId);
+    if (cached !== undefined && cached.threadId !== threadId) {
+      return yield* new Orchestrator.OrchestratorCommandIdConflictError({
+        commandId,
+        commandType,
+        receiptThreadId: cached.threadId,
         commandThreadId: threadId,
       });
     }
@@ -805,7 +805,7 @@ const make = Effect.gen(function* () {
         (cause) =>
           new Orchestrator.OrchestratorDispatchError({
             commandId,
-            commandType: "run.interrupt",
+            commandType,
             cause,
           }),
       ),
@@ -813,7 +813,7 @@ const make = Effect.gen(function* () {
     if (Option.isSome(existing) && existing.value.threadId !== threadId) {
       return yield* new Orchestrator.OrchestratorCommandIdConflictError({
         commandId,
-        commandType: "run.interrupt",
+        commandType,
         receiptThreadId: existing.value.threadId,
         commandThreadId: threadId,
       });
@@ -823,7 +823,14 @@ const make = Effect.gen(function* () {
 
   const persistIdleInterruptReceipt = Effect.fn(
     "ThreadManagementService.persistIdleInterruptReceipt",
-  )(function* (commandId: CommandId, threadId: ThreadId) {
+  )(function* (
+    commandId: CommandId,
+    threadId: ThreadId,
+    outcome: {
+      readonly status: "accepted" | "rejected";
+      readonly error: string | null;
+    } = { status: "accepted", error: null },
+  ) {
     const acceptedAt = yield* DateTime.now;
     const inserted = yield* receipts
       .insertIfAbsent({
@@ -832,8 +839,8 @@ const make = Effect.gen(function* () {
         commandType: "run.interrupt",
         acceptedAt,
         resultSequence: NonNegativeInt.make(0),
-        status: "accepted",
-        error: null,
+        status: outcome.status,
+        error: outcome.error,
       })
       .pipe(
         Effect.mapError(
@@ -846,9 +853,28 @@ const make = Effect.gen(function* () {
         ),
       );
     if (!inserted) {
-      yield* readIdleReceipt(commandId, threadId);
+      const existing = yield* readIdleReceipt(commandId, threadId);
+      if (Option.isSome(existing)) {
+        if (existing.value.commandType !== "run.interrupt") {
+          return yield* new Orchestrator.OrchestratorDispatchError({
+            commandId,
+            commandType: "run.interrupt",
+            cause: `Command ID was already used for ${existing.value.commandType}.`,
+          });
+        }
+        recordPersistedIdleOutcome(commandId, {
+          threadId,
+          status: existing.value.status,
+          error: existing.value.error,
+        });
+        return;
+      }
     }
-    setIdleCommandState(commandId, { status: "completed", threadId });
+    recordPersistedIdleOutcome(commandId, {
+      threadId,
+      status: outcome.status,
+      error: outcome.error,
+    });
   });
 
   const enforceDispatchModeLimitUnderLock = Effect.fn(
@@ -914,6 +940,18 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const existing = yield* readIdleReceipt(params.commandId, params.threadId);
           if (Option.isSome(existing)) {
+            if (existing.value.commandType !== "run.interrupt") {
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: params.commandId,
+                commandType: "run.interrupt",
+                cause: `Command ID was already used for ${existing.value.commandType}.`,
+              });
+            }
+            recordPersistedIdleOutcome(params.commandId, {
+              threadId: params.threadId,
+              status: existing.value.status,
+              error: existing.value.error,
+            });
             if (existing.value.status === "rejected") {
               return yield* new Orchestrator.OrchestratorDispatchError({
                 commandId: params.commandId,
@@ -921,15 +959,36 @@ const make = Effect.gen(function* () {
                 cause: existing.value.error ?? "Command rejected",
               });
             }
-            setIdleCommandState(params.commandId, {
-              status: "completed",
-              threadId: params.threadId,
-            });
             return;
           }
-          const memState = idleCommandStates.get(params.commandId);
-          if (memState?.status === "completed") {
-            yield* persistIdleInterruptReceipt(params.commandId, params.threadId);
+          const unpersisted = unpersistedIdleOutcomes.get(params.commandId);
+          if (unpersisted !== undefined) {
+            yield* persistIdleInterruptReceipt(params.commandId, params.threadId, {
+              status: unpersisted.status,
+              error: unpersisted.error,
+            });
+            if (unpersisted.status === "rejected") {
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: params.commandId,
+                commandType: "run.interrupt",
+                cause: unpersisted.error ?? "Command rejected",
+              });
+            }
+            return;
+          }
+          const cached = persistedIdleOutcomes.get(params.commandId);
+          if (cached !== undefined) {
+            yield* persistIdleInterruptReceipt(params.commandId, params.threadId, {
+              status: cached.status,
+              error: cached.error,
+            });
+            if (cached.status === "rejected") {
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: params.commandId,
+                commandType: "run.interrupt",
+                cause: cached.error ?? "Command rejected",
+              });
+            }
             return;
           }
           const currentTarget = yield* getProjectThreadRecords(
@@ -938,6 +997,18 @@ const make = Effect.gen(function* () {
           );
           yield* enforceDispatchModeLimitUnderLock(params.commandId, currentTarget.thread);
           const activeNow = latestActiveRun(currentTarget);
+          if (activeNow !== undefined) {
+            unpersistedIdleOutcomes.set(params.commandId, {
+              threadId: params.threadId,
+              status: "accepted",
+              error: null,
+            });
+            yield* persistIdleInterruptReceipt(params.commandId, params.threadId, {
+              status: "accepted",
+              error: null,
+            });
+            return;
+          }
           const currentLatestStartedRun = currentTarget.runs
             .filter((candidate) => candidate.status !== "queued")
             .reduce<OrchestrationV2Run | undefined>(
@@ -945,54 +1016,49 @@ const make = Effect.gen(function* () {
                 current === undefined || candidate.ordinal > current.ordinal ? candidate : current,
               undefined,
             );
-          if (
-            activeNow !== undefined ||
-            (memState?.status === "pending_stop" &&
-              currentLatestStartedRun?.id !== memState.pinnedRunId)
-          ) {
-            setIdleCommandState(params.commandId, {
-              status: "completed",
-              threadId: params.threadId,
-            });
-            yield* persistIdleInterruptReceipt(params.commandId, params.threadId);
-            return;
-          }
           const remoteRoutes =
             sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
               ? sessions.remoteRoutes
               : undefined;
-          const effectiveExpectedRunId =
-            memState?.status === "pending_stop" ? memState.pinnedRunId : params.expectedRunId;
           if (
             remoteRoutes !== undefined &&
-            effectiveExpectedRunId !== null &&
-            (effectiveExpectedRunId === undefined ||
-              currentLatestStartedRun?.id === effectiveExpectedRunId)
+            params.expectedRunId !== null &&
+            (params.expectedRunId === undefined ||
+              currentLatestStartedRun?.id === params.expectedRunId)
           ) {
-            setIdleCommandState(params.commandId, {
-              status: "pending_stop",
-              threadId: params.threadId,
-              pinnedRunId: currentLatestStartedRun?.id,
-            });
             const remoteStop = yield* RemoteBinding.prepareIdleRemoteStopEffect(
               remoteRoutes,
               params.threadId,
-              effectiveExpectedRunId,
+              params.expectedRunId,
             );
             if (remoteStop !== undefined && !remoteStop.confirmed) {
+              const detail =
+                remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
+              unpersistedIdleOutcomes.set(params.commandId, {
+                threadId: params.threadId,
+                status: "rejected",
+                error: detail,
+              });
+              yield* persistIdleInterruptReceipt(params.commandId, params.threadId, {
+                status: "rejected",
+                error: detail,
+              });
               return yield* new Orchestrator.OrchestratorDispatchError({
                 commandId: params.commandId,
                 commandType: "run.interrupt",
-                cause:
-                  remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+                cause: detail,
               });
             }
           }
-          setIdleCommandState(params.commandId, {
-            status: "completed",
+          unpersistedIdleOutcomes.set(params.commandId, {
             threadId: params.threadId,
+            status: "accepted",
+            error: null,
           });
-          yield* persistIdleInterruptReceipt(params.commandId, params.threadId);
+          yield* persistIdleInterruptReceipt(params.commandId, params.threadId, {
+            status: "accepted",
+            error: null,
+          });
         }),
       ),
     );
@@ -1156,11 +1222,37 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
-    ensureCommandTranscripts(command).pipe(
+  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+    const core = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
     );
+    if (command.type === "run.interrupt" || command.type === "queued-run.cancel") {
+      return withCommandIdLock(
+        command.commandId,
+        Effect.gen(function* () {
+          const prior = yield* readIdleReceipt(command.commandId, command.threadId, command.type);
+          const unpersisted = unpersistedIdleOutcomes.get(command.commandId);
+          if (unpersisted !== undefined) {
+            return yield* new Orchestrator.OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: unpersisted.error ?? "Command ID was already settled while idle.",
+            });
+          }
+          if (Option.isSome(prior) && prior.value.commandType !== command.type) {
+            return yield* new Orchestrator.OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `Command ID was already used for ${prior.value.commandType}.`,
+            });
+          }
+          return yield* core;
+        }),
+      );
+    }
+    return core;
+  };
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -1758,7 +1850,24 @@ const make = Effect.gen(function* () {
             ? undefined
             : target.runs.find((candidate) => candidate.id === input.runId);
         const priorIdle = yield* readIdleReceipt(input.commandId, input.threadId);
-        const memState = idleCommandStates.get(input.commandId);
+        const unpersisted = unpersistedIdleOutcomes.get(input.commandId);
+        if (unpersisted !== undefined) {
+          yield* finalizeIdleInterruptOnce({
+            projectId: input.projectId,
+            commandId: input.commandId,
+            threadId: input.threadId,
+            expectedRunId: null,
+          });
+          if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
+            return {
+              type: "already_terminal",
+              run: explicitRun as OrchestrationV2Run & {
+                readonly status: ThreadManagementTerminalRunStatus;
+              },
+            } as const;
+          }
+          return { type: "no_active_run" } as const;
+        }
         if (Option.isSome(priorIdle) && priorIdle.value.commandType === "queued-run.cancel") {
           if (priorIdle.value.status === "rejected") {
             return yield* new Orchestrator.OrchestratorDispatchError({
@@ -1797,11 +1906,7 @@ const make = Effect.gen(function* () {
             cause: `Command ID was already used for ${priorIdle.value.commandType}.`,
           });
         }
-        if (
-          Option.isSome(priorIdle) &&
-          priorIdle.value.commandType === "run.interrupt" &&
-          Number(priorIdle.value.resultSequence) === 0
-        ) {
+        if (Option.isSome(priorIdle) && priorIdle.value.commandType === "run.interrupt") {
           if (priorIdle.value.status === "rejected") {
             return yield* new Orchestrator.OrchestratorDispatchError({
               commandId: input.commandId,
@@ -1809,36 +1914,43 @@ const make = Effect.gen(function* () {
               cause: priorIdle.value.error ?? "Command rejected",
             });
           }
-          setIdleCommandState(input.commandId, { status: "completed", threadId: input.threadId });
-          if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
-            return {
-              type: "already_terminal",
-              run: explicitRun as OrchestrationV2Run & {
-                readonly status: ThreadManagementTerminalRunStatus;
-              },
-            } as const;
+          if (Number(priorIdle.value.resultSequence) === 0) {
+            recordPersistedIdleOutcome(input.commandId, {
+              threadId: input.threadId,
+              status: "accepted",
+              error: null,
+            });
+            if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
+              return {
+                type: "already_terminal",
+                run: explicitRun as OrchestrationV2Run & {
+                  readonly status: ThreadManagementTerminalRunStatus;
+                },
+              } as const;
+            }
+            return { type: "no_active_run" } as const;
           }
-          return { type: "no_active_run" } as const;
-        }
-        if (memState?.status === "completed") {
-          yield* persistIdleInterruptReceipt(input.commandId, input.threadId);
-          if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
-            return {
-              type: "already_terminal",
-              run: explicitRun as OrchestrationV2Run & {
-                readonly status: ThreadManagementTerminalRunStatus;
-              },
-            } as const;
+          if (explicitRun?.status === "queued") {
+            return yield* new Orchestrator.OrchestratorDispatchError({
+              commandId: input.commandId,
+              commandType: "run.interrupt",
+              cause: "Command ID was already used for run.interrupt.",
+            });
           }
-          return { type: "no_active_run" } as const;
         }
-        if (memState?.status === "pending_stop") {
-          yield* finalizeIdleInterruptOnce({
-            projectId: input.projectId,
-            commandId: input.commandId,
-            threadId: input.threadId,
-            expectedRunId: memState.pinnedRunId,
+        const cachedOutcome = persistedIdleOutcomes.get(input.commandId);
+        if (cachedOutcome !== undefined) {
+          yield* persistIdleInterruptReceipt(input.commandId, input.threadId, {
+            status: cachedOutcome.status,
+            error: cachedOutcome.error,
           });
+          if (cachedOutcome.status === "rejected") {
+            return yield* new Orchestrator.OrchestratorDispatchError({
+              commandId: input.commandId,
+              commandType: "run.interrupt",
+              cause: cachedOutcome.error ?? "Command rejected",
+            });
+          }
           if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
             return {
               type: "already_terminal",

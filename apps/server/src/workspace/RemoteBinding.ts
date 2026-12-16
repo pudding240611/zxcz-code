@@ -526,6 +526,35 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
   return { resolvedPath: targetPath, exhausted: true } as const;
 });
 
+const hasRemotePlaceholderPrefix = Effect.fn("RemoteBinding.hasPlaceholderPrefix")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  normalizedCwd: string,
+) {
+  const parsed = path.parse(normalizedCwd);
+  const segments = normalizedCwd
+    .slice(parsed.root.length)
+    .split(path.sep)
+    .filter(Boolean)
+    .slice(0, 64);
+  let cursor = parsed.root || path.sep;
+  let deepestReal: string | undefined;
+  for (const segment of segments) {
+    cursor = path.join(cursor, segment);
+    const resolved = yield* fs.realPath(cursor).pipe(Effect.option);
+    if (Option.isNone(resolved)) {
+      return (
+        deepestReal !== undefined &&
+        (isRemotePlaceholderPath(deepestReal) ||
+          isRemotePlaceholderPath(path.join(deepestReal, segment)))
+      );
+    }
+    deepestReal = resolved.value;
+    if (isRemotePlaceholderPath(deepestReal)) return true;
+  }
+  return false;
+});
+
 export interface CapturedRemoteServices {
   readonly fileSystem: Option.Option<FileSystem.FileSystem>;
   readonly path: Option.Option<Path.Path>;
@@ -589,7 +618,8 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
       if (
         !hasBindings &&
         !isRemotePlaceholderPath(rawCwd) &&
-        !isRemotePlaceholderPath(normalizedCwd)
+        !isRemotePlaceholderPath(normalizedCwd) &&
+        !(yield* hasRemotePlaceholderPrefix(fs, path, normalizedCwd))
       ) {
         return { kind: "native" };
       }

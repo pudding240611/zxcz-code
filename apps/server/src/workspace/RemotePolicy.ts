@@ -156,8 +156,8 @@ function deny(): never {
 
 const DEFINITIVE_REJECTION = Symbol("RemoteDefinitiveRejection");
 
-function denyDefinitive(): never {
-  const error = new Error("Remote workspace request denied or unavailable.");
+function denyDefinitive(message = "Remote workspace request denied or unavailable."): never {
+  const error = new Error(message);
   Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
   throw error;
 }
@@ -454,10 +454,7 @@ function matchJsonRpcResponse(
   if (typeof payload.method === "string") return undefined;
   if (!Object.hasOwn(payload, "id") || payload.id !== requestId) return undefined;
   if (payload.error !== undefined) return denyDefinitive();
-  if (!payload.result || typeof payload.result !== "object" || Array.isArray(payload.result)) {
-    return denyDefinitive();
-  }
-  return payload.result as Record<string, unknown>;
+  return record(payload.result);
 }
 
 export function createMcpHttpClient(clientInput: {
@@ -495,13 +492,13 @@ export function createMcpHttpClient(clientInput: {
     if (!response.ok) {
       // Release the failed response without waiting for its stream to shut down.
       void response.body?.cancel().catch(() => {});
-      // Upstream timeout / gateway errors may occur after forwarding to the runner; keep them ambiguous.
-      const ambiguousHttpStatus =
-        response.status === 408 ||
-        response.status === 502 ||
-        response.status === 504 ||
-        response.status >= 520;
-      return ambiguousHttpStatus ? deny() : denyDefinitive();
+      // Client 4xx errors other than 408/429 are definitive rejections; server/gateway statuses stay ambiguous.
+      const definitiveClientStatus =
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 408 &&
+        response.status !== 429;
+      return definitiveClientStatus ? denyDefinitive() : deny();
     }
     if (method === "initialize") session = response.headers.get("mcp-session-id") ?? undefined;
     if (notify) {
@@ -524,16 +521,9 @@ export function createMcpHttpClient(clientInput: {
           text += decoder.decode(part.value, { stream: true });
         }
         text += decoder.decode();
-        let payload: Record<string, unknown>;
-        let matched: Record<string, unknown> | undefined;
-        try {
-          payload = record(parseWorkspaceJson(text));
-          matched = matchJsonRpcResponse(payload, requestId);
-        } catch (err) {
-          if (isDefinitiveRejectionError(err)) throw err;
-          return denyDefinitive();
-        }
-        return matched ?? denyDefinitive();
+        const payload = record(parseWorkspaceJson(text));
+        const matched = matchJsonRpcResponse(payload, requestId);
+        return matched ?? deny();
       }
       let buffer = "";
       let pendingCarriageReturn = false;
@@ -695,13 +685,29 @@ export async function connectWorkspace(
       ? extractRequestedJobControlIds(name, record(preparedArgs))
       : [];
     let effectiveTimeoutMs = timeoutMs;
-    if (isEditTool) {
+    let opSeq = 0;
+    if (isEditTool || isExecuteTool) {
       const waitStart = performance.now();
-      const ready = await tracker.waitForPriorMutations(timeoutMs, abort.signal);
-      if (!ready || abort.signal.aborted || tracker.isFenced()) return denyDefinitive();
+      const slot = await tracker.acquireWriteSlot(
+        isEditTool ? "mutation" : "execute",
+        timeoutMs,
+        abort.signal,
+      );
+      if (!slot.ok) {
+        return slot.reason === "uncertain_mutation"
+          ? denyDefinitive(
+              "Remote workspace write denied because a previous file edit did not confirm completion; stop the thread or wait for recovery.",
+            )
+          : denyDefinitive();
+      }
+      if (abort.signal.aborted || tracker.isFenced()) {
+        if (isExecuteTool) tracker.endExecute(slot.seq, false);
+        else tracker.endMutation(slot.seq, false);
+        return denyDefinitive();
+      }
+      opSeq = slot.seq;
       effectiveTimeoutMs = Math.max(1, timeoutMs - Math.floor(performance.now() - waitStart));
     }
-    const opSeq = isExecuteTool ? tracker.beginExecute() : isEditTool ? tracker.beginMutation() : 0;
     let receivedResponse = false;
     let definitiveRejection = false;
     let result: Record<string, unknown>;

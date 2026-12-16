@@ -1190,14 +1190,15 @@ effectIt.effect(
                 return { text: JSON.stringify({ commits: pageCommits, truncated: true }) };
               }
               if (skip === 0) {
+                expect(Object.hasOwn(innerArgs, "skip")).toBe(false);
                 return {
                   text: JSON.stringify({
                     commits: [
                       {
                         hash: headSha,
-                        subject: "feat commit",
+                        subject: "local main ahead",
                         author_date: "2026-12-16T00:00:00Z",
-                        refs: ["HEAD", "feat/deep"],
+                        refs: ["HEAD", "main"],
                       },
                     ],
                     truncated: true,
@@ -1209,7 +1210,7 @@ effectIt.effect(
                   commits: [
                     {
                       hash: baseSha,
-                      subject: "main base",
+                      subject: "origin/main base",
                       author_date: "2026-12-15T00:00:00Z",
                       refs: ["origin/main"],
                     },
@@ -1271,6 +1272,21 @@ effectIt.effect(
                     },
                   ],
                 },
+                {
+                  path: "anchors.ts",
+                  old_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 0,
+                  deletions: 1,
+                  hunks: [
+                    {
+                      diff: "@@ -7,1 +6,0 @@\n-removed-7",
+                      header: "@@ -7,1 +6,0 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
                 ...Array.from({ length: overlapCount }, (_, i) => ({
                   path: `rev-${i}.ts`,
                   old_path: null,
@@ -1295,7 +1311,7 @@ effectIt.effect(
                     truncated: false,
                   },
                   files: committedFiles,
-                  summary: { branch: "feat/deep", non_git_project: false },
+                  summary: { branch: "main", non_git_project: false },
                 }),
               };
             }
@@ -1312,6 +1328,21 @@ effectIt.effect(
                   {
                     diff: "@@ -1,1 +1,1 @@\n-const ip = '10.20.30.1';\n+const ip = '10.20.30.2';",
                     header: "@@ -1,1 +1,1 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+              {
+                path: "anchors.ts",
+                old_path: null,
+                status: "modified",
+                kind: "tracked",
+                additions: 1,
+                deletions: 0,
+                hunks: [
+                  {
+                    diff: "@@ -7,0 +8,1 @@\n+inserted-after-7",
+                    header: "@@ -7,0 +8,1 @@",
                     truncated: false,
                   },
                 ],
@@ -1391,7 +1422,7 @@ effectIt.effect(
                   truncated: false,
                 },
                 files: wtFiles,
-                summary: { branch: "feat/deep", non_git_project: false },
+                summary: { branch: "main", non_git_project: false },
               }),
             };
           },
@@ -1399,8 +1430,9 @@ effectIt.effect(
         );
 
       yield* Effect.gen(function* () {
-        // 1. Pagination finds origin/main past page 0, post-composition redaction preserves distinct IPs,
-        //    -- comment / ++ val lines count accurately, and rename+recreate old.ts preserves both files.
+        // 1. Pagination finds origin/main past page 0 (even when local main is at HEAD on page 0),
+        //    post-composition redaction preserves distinct IPs, -- / ++ lines count accurately,
+        //    -U0 empty anchors at line 6 and line 7 stay separate hunks, and rename+recreate preserves both files.
         const fullPreview = yield* readRemoteDiffPreviewIfRemote(
           { cwd: fixture.placeholder, sourceKind: "branch-range" },
           { transport: makeOverlapTransport("normal") },
@@ -1408,10 +1440,13 @@ effectIt.effect(
         const br = fullPreview?.sources.find((s) => s.kind === "branch-range");
         expect(br).toBeDefined();
         expect(br!.mergeBase).toBe(baseSha);
+        expect(br!.baseRef).toBe("origin/main");
         expect(fullPreview?.incomplete).toBeUndefined();
         expect(br!.diff).not.toContain("10.20.30.");
         expect(br!.diff).toContain("-const ip = '⟦redacted⟧';");
         expect(br!.diff).toContain("+const ip = '⟦redacted⟧';");
+        expect(br!.diff).toContain("@@ -7 +6,0 @@\n-removed-7");
+        expect(br!.diff).toContain("@@ -8,0 +8 @@\n+inserted-after-7");
         expect(br!.files).toEqual([
           { path: "ip.ts", previousPath: null, changeType: "change", additions: 1, deletions: 1 },
           { path: "sql.sql", previousPath: null, changeType: "change", additions: 1, deletions: 1 },
@@ -1421,6 +1456,13 @@ effectIt.effect(
             changeType: "rename-changed",
             additions: 1,
             deletions: 0,
+          },
+          {
+            path: "anchors.ts",
+            previousPath: null,
+            changeType: "change",
+            additions: 1,
+            deletions: 1,
           },
           { path: "old.ts", previousPath: null, changeType: "new", additions: 1, deletions: 0 },
         ]);
@@ -1435,6 +1477,7 @@ effectIt.effect(
           "ip.ts",
           "sql.sql",
           "new.ts",
+          "anchors.ts",
           "old.ts",
         ]);
 
