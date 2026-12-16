@@ -2901,6 +2901,97 @@ effectIt.effect(
             expect(dualMissingPreview?.incomplete).toBe(true);
           }
         }
+
+        // 6. Overlapping 0/0 modified files with empty-hunk records (one or both sides) are retained and flagged incomplete across all modes.
+        for (const patchMode of ["both-absent", "one-empty-hunk", "both-empty-hunks"] as const) {
+          const emptyHunkTransport = makeMcpFetch((tool, args) => {
+            if (tool === "read_git_log") {
+              return {
+                text: [
+                  "commits:",
+                  "  [0]",
+                  `    hash: ${headSha}`,
+                  "    author_date: 2026-12-16T00:00:00Z",
+                  "    subject: feat",
+                  "    refs:",
+                  "      [0]",
+                  "        HEAD",
+                  "      [1]",
+                  "        feat/empty-hunk",
+                  "  [1]",
+                  `    hash: ${baseSha}`,
+                  "    author_date: 2026-12-15T00:00:00Z",
+                  "    subject: base",
+                  "    refs:",
+                  "      [0]",
+                  "        main",
+                  "count: 2",
+                  "truncated: false",
+                ].join("\n"),
+              };
+            }
+            const scope = args.scope as { kind?: string } | undefined;
+            const cBinPatch = {
+              path: "c.bin",
+              old_path: null,
+              status: "modified",
+              kind: "tracked",
+              hunks: [],
+            };
+            const cBinStat = {
+              path: "c.bin",
+              previous_path: null,
+              status: "modified",
+              kind: "tracked",
+              additions: 0,
+              deletions: 0,
+            };
+            const includePatch =
+              patchMode === "both-empty-hunks" ||
+              (patchMode === "one-empty-hunk" && scope?.kind === "committed");
+            return {
+              text: JSON.stringify({
+                diff: {
+                  has_more: false,
+                  truncated: false,
+                  files: includePatch ? [cBinPatch] : [],
+                },
+                files: [cBinStat],
+                summary: {
+                  branch: "feat/empty-hunk",
+                  head: { commit: headSha },
+                  non_git_project: false,
+                },
+              }),
+            };
+          });
+
+          for (const metadataOnly of [false, true] as const) {
+            for (const ignoreWhitespace of [false, true] as const) {
+              const emptyHunkPreview = yield* readRemoteDiffPreviewIfRemote(
+                {
+                  cwd: fixture.placeholder,
+                  sourceKind: "branch-range",
+                  metadataOnly,
+                  ignoreWhitespace,
+                },
+                { transport: emptyHunkTransport },
+              );
+              const br = emptyHunkPreview?.sources.find((s) => s.kind === "branch-range");
+              expect(br?.files).toEqual([
+                {
+                  path: "c.bin",
+                  previousPath: null,
+                  changeType: "change",
+                  additions: 0,
+                  deletions: 0,
+                },
+              ]);
+              expect(br?.truncated).toBe(true);
+              expect(emptyHunkPreview?.incomplete).toBe(true);
+            }
+          }
+        }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

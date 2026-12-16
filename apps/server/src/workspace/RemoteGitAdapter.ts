@@ -2651,13 +2651,17 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       ? countHunkDiffChanges(wDf.hunks)
                       : { additions: 0, deletions: 0 };
                     const cPatchComplete =
-                      (cDf ? !cDf.hunks.some((h) => h.truncated) : true) &&
+                      cDf !== undefined &&
+                      !cDf.hunks.some((h) => h.truncated) &&
                       cRawCounts.additions >= cStatAdditions &&
-                      cRawCounts.deletions >= cStatDeletions;
+                      cRawCounts.deletions >= cStatDeletions &&
+                      (cStat.status !== "modified" || cDf.hunks.length > 0);
                     const wPatchComplete =
-                      (wDf ? !wDf.hunks.some((h) => h.truncated) : true) &&
+                      wDf !== undefined &&
+                      !wDf.hunks.some((h) => h.truncated) &&
                       wRawCounts.additions >= wStatAdditions &&
-                      wRawCounts.deletions >= wStatDeletions;
+                      wRawCounts.deletions >= wStatDeletions &&
+                      (wStat.status !== "modified" || wDf.hunks.length > 0);
                     if (!cPatchComplete || !wPatchComplete) {
                       overlapTruncated = true;
                       resultIncomplete = true;
@@ -2709,6 +2713,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       if (
                         cPatchComplete &&
                         wPatchComplete &&
+                        ((cDf?.hunks.length ?? 0) > 0 || (wDf?.hunks.length ?? 0) > 0) &&
                         finalStatus === "modified" &&
                         outFile.hunks.length === 0 &&
                         finalOldPath === finalNewPath &&

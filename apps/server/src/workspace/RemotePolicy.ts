@@ -772,12 +772,12 @@ export async function connectWorkspace(
       policy.recordOwnedJobs(tracker.ingestExecuteOutput(result, opEpoch));
     }
     if (abort.signal.aborted) return deny();
+    if (jobControl.has(name)) {
+      tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch);
+    }
     if (isMcpResultErrorEnvelope(result)) {
       if (failOnToolError) return deny();
       return policy.redact(result, { reversible: false });
-    }
-    if (jobControl.has(name)) {
-      tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch);
     }
     return policy.redact(result, { reversible: sourceRead.has(name) });
   };

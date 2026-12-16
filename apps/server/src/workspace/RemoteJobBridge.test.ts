@@ -10940,6 +10940,72 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
     pxBulkCtrl.close();
   }
 
+  {
+    const bulkNestedJson = Array.from({ length: 200 }, (_, idx) => ({
+      job_id: `wc_job_bulk_njson_${idx}`,
+      status: "running",
+      output: JSON.stringify({ status: "running" }),
+    }));
+    const bulkNestedPayload = JSON.stringify({ jobs: bulkNestedJson });
+    const pxBulkNested = await makeSimpleProxy((_m, _p, id) =>
+      Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: bulkNestedPayload }] },
+      }),
+    );
+    const origValuesDesc = Object.getOwnPropertyDescriptor(Set.prototype, "values")!;
+    const origIterDesc = Object.getOwnPropertyDescriptor(Set.prototype, Symbol.iterator)!;
+    const origSetIter = Set.prototype[Symbol.iterator];
+    let nestedJsonCandidateVisits = 0;
+    const wrapSetIter = function <T>(this: Set<T>): SetIterator<T> {
+      const iter = origSetIter.call(this);
+      const iterProxy: SetIterator<T> = new Proxy(iter, {
+        get(target, prop) {
+          if (prop === Symbol.iterator) {
+            return () => iterProxy;
+          }
+          if (prop === "next") {
+            return () => {
+              const step = target.next();
+              if (
+                !step.done &&
+                typeof step.value === "string" &&
+                step.value.startsWith("wc_job_bulk_njson_")
+              ) {
+                nestedJsonCandidateVisits += 1;
+              }
+              return step;
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      return iterProxy;
+    };
+    Reflect.defineProperty(Set.prototype, "values", {
+      ...origValuesDesc,
+      value: wrapSetIter,
+    });
+    Reflect.defineProperty(Set.prototype, Symbol.iterator, {
+      ...origIterDesc,
+      value: wrapSetIter,
+    });
+    try {
+      await pxBulkNested.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "bulk-200-nested-json" } },
+      });
+    } finally {
+      Reflect.defineProperty(Set.prototype, "values", origValuesDesc);
+      Reflect.defineProperty(Set.prototype, Symbol.iterator, origIterDesc);
+    }
+    expect(nestedJsonCandidateVisits).toBeLessThanOrEqual(2_500);
+    expect(pxBulkNested.exportPendingState().activeJobIds).toHaveLength(200);
+    pxBulkNested.close();
+  }
+
   // 9. Contradictory `observe_jobs` responses preserve exclusion even when `list_jobs` returns empty, and zero-ID multi-block nested terminal headers stay uncertain.
   for (const [label, obsResponse] of [
     ["queued-with-exit", JSON.stringify({ job_id: "wc_job_obs", status: "queued", exit_code: 0 })],
@@ -11028,6 +11094,294 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
     });
     expect(pxZeroMulti.exportPendingState().uncertainExecute).toBe(true);
     pxZeroMulti.close();
+  }
+
+  // 10. Durable contradictory observations hold across stop retries, transient errors, and same-thread handoffs,
+  //     while clean transient errors without contradiction still recover via `list_jobs` absence.
+  {
+    // (a) Direct contradictory `observe_jobs` -> stop with transient error + empty list_jobs -> still blocked.
+    const rDirectObs = new RemoteRoutes();
+    const tidDirectObs = ThreadId.make("thread-r25-direct-obs-retry");
+    let obsRoundDirect = 0;
+    const pxDirectObs = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        obsRoundDirect += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result:
+            obsRoundDirect === 1
+              ? {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        job_id: "wc_job_obs",
+                        status: "running",
+                        state: "completed",
+                      }),
+                    },
+                  ],
+                }
+              : { isError: true, content: [{ type: "text", text: "temporary error" }] },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "No jobs.\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relDirectObs = rDirectObs.bind(tidDirectObs, binding, pxDirectObs);
+    await pxDirectObs.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "direct-obs" } },
+    });
+    await pxDirectObs.handle({
+      method: "tools/call",
+      params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs" }] } },
+    });
+    relDirectObs();
+    expect((await rDirectObs.prepareStop(tidDirectObs)).confirmed).toBe(false);
+    expect(() => rDirectObs.bind(ThreadId.make("next-direct-obs"), binding, pxDirectObs)).toThrow(
+      "Remote workspace busy",
+    );
+    pxDirectObs.close();
+
+    // (b) Contradictory stop -> retry with transient JSON ok:false -> still blocked -> authoritative terminal confirms & unlocks.
+    const rRetryObs = new RemoteRoutes();
+    const tidRetryObs = ThreadId.make("thread-r25-stop-retry");
+    let obsStage = 0;
+    const pxRetryObs = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        obsStage += 1;
+        if (obsStage === 1) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ job_id: "wc_job_obs", status: "queued", exit_code: 0 }),
+                },
+              ],
+            },
+          });
+        }
+        if (obsStage === 2) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: JSON.stringify({ ok: false, error: "wait timed out" }) },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: "stopped; exit_code: 15\njob_id: wc_job_obs" }],
+          },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "No jobs.\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relRetryObs = rRetryObs.bind(tidRetryObs, binding, pxRetryObs);
+    await pxRetryObs.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "stop-retry" } },
+    });
+    relRetryObs();
+    expect((await rRetryObs.prepareStop(tidRetryObs)).confirmed).toBe(false);
+    expect((await rRetryObs.prepareStop(tidRetryObs)).confirmed).toBe(false);
+    expect(() => rRetryObs.bind(ThreadId.make("blocked-retry"), binding, pxRetryObs)).toThrow(
+      "Remote workspace busy",
+    );
+    expect((await rRetryObs.prepareStop(tidRetryObs)).confirmed).toBe(true);
+    const relAfterConfirm = rRetryObs.bind(ThreadId.make("unlocked-retry"), binding, pxRetryObs);
+    relAfterConfirm();
+    pxRetryObs.close();
+
+    // (c) Contradictory direct observation (including isError:true) survives same-thread handoff.
+    for (const [label, directObsRes] of [
+      [
+        "plain-contradict",
+        {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ job_id: "wc_job_obs", status: "running", state: "completed" }),
+            },
+          ],
+        },
+      ],
+      [
+        "isError-contradict",
+        {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ job_id: "wc_job_obs", status: "running", state: "completed" }),
+            },
+          ],
+        },
+      ],
+    ] as const) {
+      const rHandoffObs = new RemoteRoutes();
+      const tidHandoffObs = ThreadId.make(`thread-r25-handoff-${label}`);
+      const makeObsHandoffProxy = () =>
+        makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+            });
+          }
+          if (params.name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result:
+                params.arguments &&
+                (params.arguments as { wake_on?: string }).wake_on === "all_terminal"
+                  ? { isError: true, content: [{ type: "text", text: "temporary error" }] }
+                  : directObsRes,
+            });
+          }
+          if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "list_jobs"
+          ) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "No jobs.\n" }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+      const pxH1 = await makeObsHandoffProxy();
+      const relH1 = rHandoffObs.bind(tidHandoffObs, binding, pxH1);
+      await pxH1.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: label } },
+      });
+      await expect(
+        pxH1.handle({
+          method: "tools/call",
+          params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs" }] } },
+        }),
+      ).resolves.toBeDefined();
+      relH1();
+      const pxH2 = await makeObsHandoffProxy();
+      const relH2 = rHandoffObs.bind(tidHandoffObs, binding, pxH2);
+      relH2();
+      expect((await rHandoffObs.prepareStop(tidHandoffObs)).confirmed).toBe(false);
+      expect(() =>
+        rHandoffObs.bind(ThreadId.make(`other-handoff-${label}`), binding, pxH2),
+      ).toThrow("Remote workspace busy");
+      pxH1.close();
+      pxH2.close();
+    }
+
+    // (d) Pure transient JSON errors without prior contradiction still recover via `list_jobs` absence.
+    for (const [label, transientJson] of [
+      ["wait-timed-out", JSON.stringify({ ok: false, error: "wait timed out" })],
+      [
+        "job-not-found",
+        JSON.stringify({ ok: false, job_id: "wc_job_obs", error: "job not found" }),
+      ],
+    ] as const) {
+      const rTrans = new RemoteRoutes();
+      const tidTrans = ThreadId.make(`thread-r25-transient-${label}`);
+      const pxTrans = await makeSimpleProxy((_m, params, id) => {
+        if (params.name === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "running\njob_id: wc_job_obs" }] },
+          });
+        }
+        if (params.name === "observe_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: transientJson }] },
+          });
+        }
+        if (
+          params.name === "call_runtime_tool" &&
+          (params.arguments as { tool?: string })?.tool === "list_jobs"
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      });
+      const relTrans = rTrans.bind(tidTrans, binding, pxTrans);
+      await pxTrans.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: label } },
+      });
+      relTrans();
+      expect((await rTrans.prepareStop(tidTrans)).confirmed).toBe(true);
+      pxTrans.close();
+    }
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });
