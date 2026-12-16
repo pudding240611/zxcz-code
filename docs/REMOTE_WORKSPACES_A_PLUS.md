@@ -35,7 +35,9 @@ The runner must independently enforce project scope and deny access outside its 
 4. **Remote Job Bridge** connects `thread.stop`, Force Stop, and abandoned-turn recovery to
    `stop_job` and `observe_jobs` (plus mid-flight `list_jobs` discovery) and confirms terminal
    state before releasing the exclusive writer lock. Enforce exclusive writes on the runner even
-   after a disconnect or workbench restart.
+   after a disconnect or workbench restart. Synchronous file mutations hold writer exclusion
+   until settled (or, if transport drops mid-edit, until the tool-timeout grace window elapses
+   and a runner control probe succeeds, while definitive runner rejections release immediately).
 
 Keep deployment, runner upgrades and credentials outside the integration. Never restore
 the managed Hub, installer or deep integration removed by PR #22. Legacy placeholder

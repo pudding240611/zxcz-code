@@ -2802,6 +2802,208 @@ it("incorporates newly discovered running jobs during recheck, tracks in-flight 
   const relOther = routes.bind(tOther, binding, editProxy2);
   relOther();
 
+  // 3c. Definitive JSON-RPC and HTTP 400/500 edit rejections do not set sticky uncertainMutation.
+  const tDefinitiveEdit = ThreadId.make("thread-edit-definitive");
+  const makeDefinitiveEditProxy = async (sessionId: string, mode: "jsonrpc" | "http400") =>
+    connectWorkspace(
+      binding,
+      "tok",
+      async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: number;
+          method: string;
+          params?: { name?: string };
+        };
+        if (req.method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            },
+            { headers: { "mcp-session-id": sessionId } },
+          );
+        }
+        if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (req.method === "tools/list")
+          return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: editTools } });
+        if (req.params?.name === "edit_project_files") {
+          if (mode === "http400") {
+            return new Response("Bad Request", { status: 400 });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32602, message: "Invalid edit arguments" },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { content: [{ type: "text", text: "==> query 0\n" }] },
+        });
+      },
+      { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: 2_000 },
+    );
+  for (const mode of ["jsonrpc", "http400"] as const) {
+    const defProxy = await makeDefinitiveEditProxy(`s-edit-def-${mode}`, mode);
+    const relDef = routes.bind(tDefinitiveEdit, binding, defProxy);
+    await expect(
+      defProxy.handle({
+        method: "tools/call",
+        params: { name: "edit_project_files", arguments: { edits: [] } },
+      }),
+    ).rejects.toThrow();
+    expect(defProxy.hasPendingStopWork?.()).toBe(false);
+    const stopAfterDef = await routes.prepareStop(tDefinitiveEdit);
+    expect(stopAfterDef.confirmed).toBe(true);
+    relDef();
+    const otherAfterDef = routes.bind(
+      tOther,
+      binding,
+      await makeDefinitiveEditProxy(`s-other-${mode}`, "jsonrpc"),
+    );
+    otherAfterDef();
+  }
+
+  // 3d. Multi-hop same-thread handoff preserves in-flight edit rejection and serializes follow-up edits;
+  // ambiguous edit recovers via Stop once mutationRecoveryGraceMs elapses and tools/list answers.
+  let virtualNow = 10_000;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+  try {
+    let hopEditStarted!: () => void;
+    const hopEditStartedPromise = new Promise<void>((res) => {
+      hopEditStarted = res;
+    });
+    let resolveHopEdit!: (mode: "succeed" | "drop") => void;
+    let toolsListShouldFail = false;
+    const editOrder: string[] = [];
+    const makeHopProxy = async (sessionId: string, label: string) =>
+      connectWorkspace(
+        binding,
+        "tok",
+        async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method: string;
+            params?: { name?: string; arguments?: { tag?: string } };
+          };
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+              },
+              { headers: { "mcp-session-id": sessionId } },
+            );
+          }
+          if (req.method === "notifications/initialized")
+            return new Response(null, { status: 202 });
+          if (req.method === "tools/list") {
+            if (toolsListShouldFail) {
+              throw new Error("tools/list unavailable");
+            }
+            return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: editTools } });
+          }
+          if (req.params?.name === "edit_project_files") {
+            if (label === "A") {
+              const mode = await new Promise<"succeed" | "drop">((res) => {
+                resolveHopEdit = res;
+                editOrder.push("A-start");
+                hopEditStarted();
+              });
+              editOrder.push(`A-${mode}`);
+              if (mode === "drop") throw new Error("socket closed");
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { content: [{ type: "text", text: "ok-A" }] },
+              });
+            }
+            editOrder.push(`${label}-start`);
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { content: [{ type: "text", text: `ok-${label}` }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text: "==> query 0\n" }] },
+          });
+        },
+        { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: 2_000 },
+      );
+
+    // Multi-hop drop: A -> B -> C loses zero uncertainty when A's transport drops after B->C handoff.
+    const tMultiHop = ThreadId.make("thread-edit-multihop");
+    const proxyA = await makeHopProxy("s-hop-a", "A");
+    const proxyB = await makeHopProxy("s-hop-b", "B");
+    const proxyC = await makeHopProxy("s-hop-c", "C");
+    const relA = routes.bind(tMultiHop, binding, proxyA);
+    const callA = proxyA.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: {} },
+    });
+    await hopEditStartedPromise;
+    relA();
+    const relB = routes.bind(tMultiHop, binding, proxyB);
+    relB();
+    const relC = routes.bind(tMultiHop, binding, proxyC);
+    resolveHopEdit("drop");
+    await expect(callA).rejects.toThrow();
+    await Promise.resolve();
+    expect(proxyC.hasPendingStopWork?.()).toBe(true);
+    // Before grace window elapses, Stop remains unconfirmed.
+    const stopEarly = await routes.prepareStop(tMultiHop);
+    expect(stopEarly.confirmed).toBe(false);
+    // After grace window elapses, Stop still requires tools/list probe to succeed before confirming.
+    virtualNow += 2_500;
+    toolsListShouldFail = true;
+    const stopProbeFail = await routes.prepareStop(tMultiHop);
+    expect(stopProbeFail.confirmed).toBe(false);
+    toolsListShouldFail = false;
+    const stopRecovered = await routes.prepareStop(tMultiHop);
+    expect(stopRecovered.confirmed).toBe(true);
+    expect(stopRecovered.attempted).toBe(true);
+    relC();
+    const relAfterRecover = routes.bind(tOther, binding, await makeHopProxy("s-other-after", "O"));
+    relAfterRecover();
+
+    // Same-thread serialization: after A -> B handoff, B's edit waits for A's in-flight edit to settle.
+    editOrder.length = 0;
+    const hopEditStartedPromise2 = new Promise<void>((res) => {
+      hopEditStarted = res;
+    });
+    const tSerialEdit = ThreadId.make("thread-edit-serial");
+    const serA = await makeHopProxy("s-ser-a", "A");
+    const serB = await makeHopProxy("s-ser-b", "B");
+    const relSerA = routes.bind(tSerialEdit, binding, serA);
+    const serCallA = serA.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: {} },
+    });
+    await hopEditStartedPromise2;
+    relSerA();
+    const relSerB = routes.bind(tSerialEdit, binding, serB);
+    const serCallB = serB.handle({
+      method: "tools/call",
+      params: { name: "edit_project_files", arguments: {} },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(editOrder).toEqual(["A-start"]);
+    resolveHopEdit("succeed");
+    await expect(serCallA).rejects.toThrow();
+    await expect(serCallB).resolves.toBeDefined();
+    expect(editOrder).toEqual(["A-start", "A-succeed", "B-start"]);
+    relSerB();
+  } finally {
+    nowSpy.mockRestore();
+  }
+
   // Timed-out/failed edit transport sets sticky uncertainMutation across handoff and Stop fails closed.
   let timedOutStarted!: () => void;
   const timedOutStartedPromise = new Promise<void>((res) => {
@@ -3723,6 +3925,136 @@ it("ingests isError:true execute payloads accurately, persists truncated list_jo
   expect(stop64.confirmed).toBe(false);
   expect(globalStopCalls).toBe(64);
   cap64Proxy.close();
+
+  // Truncated postSettle scan removes contradicted IDs from stoppedJobIds, preserves both in activeJobIds, and stays unconfirmed.
+  let psExecStarted!: () => void;
+  const psExecStartedPromise = new Promise<void>((res) => {
+    psExecStarted = res;
+  });
+  let resolvePsExec!: () => void;
+  let psListCount = 0;
+  let psLate: Promise<unknown> | undefined;
+  const psProxy = await connectWorkspace(
+    binding,
+    "tok",
+    async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (req.method === "initialize") {
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+          },
+          { headers: { "mcp-session-id": "s-postsettle-trunc" } },
+        );
+      }
+      if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (req.method === "tools/list")
+        return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
+      if (req.params?.name === "run_shell") {
+        const cmd = String(req.params.arguments?.command ?? "");
+        if (cmd === "wc_job_ps_late") {
+          await new Promise<void>((res) => {
+            resolvePsExec = res;
+            psExecStarted();
+          });
+          throw new Error("late execute aborted");
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: "pending\njob_id: wc_job_ps_a\ncommand_execution_state: running\n",
+              },
+            ],
+          },
+        });
+      }
+      if (req.params?.name === "stop_job") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      }
+      if (req.params?.name === "observe_jobs") {
+        resolvePsExec?.();
+        await psLate?.catch(() => undefined);
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: "stopped\njob_id: wc_job_ps_a\ncommand_execution_state: stopped\n",
+              },
+            ],
+          },
+        });
+      }
+      if (req.params?.name === "call_runtime_tool" && req.params.arguments?.tool === "list_jobs") {
+        psListCount += 1;
+        if (psListCount === 1) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  jobs: [
+                    { job_id: "wc_job_ps_a", status: "running" },
+                    { job_id: "wc_job_ps_b", status: "running" },
+                  ],
+                  truncated: true,
+                }),
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "==> query 0\n" }] },
+      });
+    },
+    { stopTimeoutMs: 1_200 },
+  );
+  await psProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "wc_job_ps_a" } },
+  });
+  psLate = psProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "wc_job_ps_late" } },
+  });
+  await psExecStartedPromise;
+  psProxy.fenceStop();
+  const stopPs = await psProxy.stopJobs();
+  await expect(psLate).rejects.toThrow();
+  expect(stopPs.confirmed).toBe(false);
+  expect(stopPs.stoppedJobIds).not.toContain("wc_job_ps_a");
+  expect(psProxy.exportPendingState().activeJobIds).toEqual(
+    expect.arrayContaining(["wc_job_ps_a", "wc_job_ps_b"]),
+  );
+  psProxy.close();
 });
 
 effectIt.effect(
@@ -3736,9 +4068,19 @@ effectIt.effect(
       const routes = new RemoteRoutes();
       const persisted = new Map<CommandId, CommandReceiptStore.CommandReceiptV2>();
       const interruptedRuns: RunId[] = [];
+      const cancelledQueuedRuns: RunId[] = [];
       const stoppedProjects: string[] = [];
       let failWriteOnly = false;
-      let t1Runs: Array<{ id: RunId; ordinal: number; status: "running" | "completed" }> = [];
+      let t1Runs: Array<{
+        id: RunId;
+        ordinal: number;
+        status: "running" | "completed" | "queued";
+      }> = [];
+      let t3Runs: Array<{
+        id: RunId;
+        ordinal: number;
+        status: "running" | "completed" | "queued";
+      }> = [];
       let injectRaceOnSecondRead = false;
       let t1ReadCount = 0;
 
@@ -3850,7 +4192,7 @@ effectIt.effect(
                     t1Runs = [{ id: activeRunB, ordinal: 2, status: "running" }];
                   }
                 }
-                const runs = threadId === t1 ? t1Runs : [];
+                const runs = threadId === t1 ? t1Runs : threadId === t2 ? [] : t3Runs;
                 return {
                   thread: {
                     id: threadId,
@@ -3866,7 +4208,20 @@ effectIt.effect(
               }),
             dispatch: (command) =>
               Effect.sync(() => {
-                if (command.type === "run.interrupt") interruptedRuns.push(command.runId);
+                if (command.type === "queued-run.cancel") {
+                  cancelledQueuedRuns.push(command.runId);
+                  persisted.set(command.commandId, {
+                    commandId: command.commandId,
+                    threadId: command.threadId,
+                    commandType: "queued-run.cancel",
+                    acceptedAt: DateTime.makeUnsafe("2026-12-16T00:00:00Z"),
+                    resultSequence: NonNegativeInt.make(1),
+                    status: "accepted",
+                    error: null,
+                  });
+                } else if (command.type === "run.interrupt") {
+                  interruptedRuns.push(command.runId);
+                }
                 return { sequence: NonNegativeInt.make(1), storedEvents: [] };
               }),
           }),
@@ -3965,6 +4320,141 @@ effectIt.effect(
         expect(failures).toHaveLength(1);
         expect((failures[0] as { failure: { _tag: string } }).failure._tag).toBe(
           "OrchestratorCommandIdConflictError",
+        );
+
+        // 4. Unconfirmed idle stop cannot be replayed to interrupt/cancel newly queued/active runs or reused across threads.
+        let unconfirmedStopRelease!: () => void;
+        const pUnconfirmed = yield* Effect.promise(() =>
+          connectWorkspace(
+            binding,
+            "tok",
+            async (_url, init) => {
+              const req = JSON.parse(String(init?.body ?? "{}")) as {
+                id?: number;
+                method: string;
+                params?: { name?: string };
+              };
+              if (req.method === "initialize") {
+                return Response.json(
+                  {
+                    jsonrpc: "2.0",
+                    id: req.id,
+                    result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+                  },
+                  { headers: { "mcp-session-id": "s-pending-stop" } },
+                );
+              }
+              if (req.method === "notifications/initialized")
+                return new Response(null, { status: 202 });
+              if (req.method === "tools/list")
+                return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
+              if (req.params?.name === "run_shell") {
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    content: [
+                      {
+                        type: "text",
+                        text: "pending\njob_id: wc_job_unconf\ncommand_execution_state: running\n",
+                      },
+                    ],
+                  },
+                });
+              }
+              if (req.params?.name === "stop_job") {
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+                });
+              }
+              if (req.params?.name === "observe_jobs") {
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    content: [
+                      {
+                        type: "text",
+                        text: "running\njob_id: wc_job_unconf\ncommand_execution_state: running\n",
+                      },
+                    ],
+                  },
+                });
+              }
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { content: [{ type: "text", text: "==> query 0\n" }] },
+              });
+            },
+            { stopTimeoutMs: 1_000 },
+          ),
+        );
+        unconfirmedStopRelease = routes.bind(t1, binding, pUnconfirmed);
+        yield* Effect.promise(() =>
+          pUnconfirmed.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_unconf" } },
+          }),
+        );
+        unconfirmedStopRelease();
+        const cmdPendingReplay = CommandId.make("cmd:pending-stop-replay");
+        const firstUnconf = yield* Effect.flip(
+          tm.interruptThread({ projectId, commandId: cmdPendingReplay, threadId: t1 }),
+        );
+        expect(firstUnconf._tag).toBe("OrchestratorDispatchError");
+        // Cross-thread reuse of the unconfirmed commandId fails with ConflictError.
+        const crossThreadPending = yield* Effect.flip(
+          tm.interruptThread({ projectId, commandId: cmdPendingReplay, threadId: t2 }),
+        );
+        expect(crossThreadPending._tag).toBe("OrchestratorCommandIdConflictError");
+        // Even if a new active/queued run exists on t1, replaying cmdPendingReplay never interrupts it.
+        t1Runs = [{ id: activeRunB, ordinal: 4, status: "running" }];
+        const replayOntoNewRun = yield* tm.interruptThread({
+          projectId,
+          commandId: cmdPendingReplay,
+          threadId: t1,
+        });
+        expect(replayOntoNewRun.type).toBe("no_active_run");
+        expect(interruptedRuns).toEqual([]);
+        t1Runs = [];
+        expect(routes.hasPendingStop(t1)).toBe(true);
+
+        // 5. Concurrent queued-run.cancel and interruptThread sharing one commandId serialize under withCommandIdLock.
+        const t3 = ThreadId.make("thread-cmd-queued");
+        const queuedRun = RunId.make("run-queued-1");
+        const activeRunT3 = RunId.make("run-active-t3");
+        t3Runs = [
+          { id: activeRunT3, ordinal: 1, status: "running" },
+          { id: queuedRun, ordinal: 2, status: "queued" },
+        ];
+        const cmdQueuedConcurrent = CommandId.make("cmd:queued-concurrent");
+        const queuedConcurrentResults = yield* Effect.all(
+          [
+            tm
+              .interruptThread({
+                projectId,
+                commandId: cmdQueuedConcurrent,
+                threadId: t3,
+                runId: queuedRun,
+              })
+              .pipe(Effect.result),
+            tm
+              .interruptThread({ projectId, commandId: cmdQueuedConcurrent, threadId: t3 })
+              .pipe(Effect.result),
+          ],
+          { concurrency: 2 },
+        );
+        expect(cancelledQueuedRuns).toEqual([queuedRun]);
+        expect(interruptedRuns).toEqual([]);
+        const queuedOk = queuedConcurrentResults.filter((r) => r._tag === "Success");
+        const queuedErr = queuedConcurrentResults.filter((r) => r._tag === "Failure");
+        expect(queuedOk).toHaveLength(1);
+        expect(queuedErr).toHaveLength(1);
+        expect((queuedErr[0] as { failure: { _tag: string } }).failure._tag).toBe(
+          "OrchestratorDispatchError",
         );
       }).pipe(Effect.provide(tmLayer));
     }),

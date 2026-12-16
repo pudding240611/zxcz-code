@@ -154,6 +154,22 @@ function deny(): never {
   throw new Error("Remote workspace request denied or unavailable.");
 }
 
+const DEFINITIVE_REJECTION = Symbol("RemoteDefinitiveRejection");
+
+function denyDefinitive(): never {
+  const error = new Error("Remote workspace request denied or unavailable.");
+  Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
+  throw error;
+}
+
+function isDefinitiveRejectionError(error: unknown): boolean {
+  return Boolean(
+    error &&
+    typeof error === "object" &&
+    (error as Record<symbol, unknown>)[DEFINITIVE_REJECTION] === true,
+  );
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -388,6 +404,7 @@ export interface ConnectWorkspaceOptions {
   readonly toolTimeoutMs?: number | undefined;
   readonly executeTimeoutMs?: number | undefined;
   readonly stopTimeoutMs?: number | undefined;
+  readonly mutationRecoveryGraceMs?: number | undefined;
 }
 
 export interface RemoteWorkspaceProxy {
@@ -436,8 +453,11 @@ function matchJsonRpcResponse(
 ): Record<string, unknown> | undefined {
   if (typeof payload.method === "string") return undefined;
   if (!Object.hasOwn(payload, "id") || payload.id !== requestId) return undefined;
-  if (payload.error !== undefined) return deny();
-  return record(payload.result);
+  if (payload.error !== undefined) return denyDefinitive();
+  if (!payload.result || typeof payload.result !== "object" || Array.isArray(payload.result)) {
+    return denyDefinitive();
+  }
+  return payload.result as Record<string, unknown>;
 }
 
 export function createMcpHttpClient(clientInput: {
@@ -452,7 +472,7 @@ export function createMcpHttpClient(clientInput: {
   let id = 0;
   return async (method: string, params: unknown, notify: boolean, signal: AbortSignal) => {
     const requestId = ++id;
-    if (signal.aborted) return deny();
+    if (signal.aborted) return denyDefinitive();
     const response = await transportFn(clientInput.mcpEndpoint, {
       method: "POST",
       redirect: "error",
@@ -475,7 +495,13 @@ export function createMcpHttpClient(clientInput: {
     if (!response.ok) {
       // Release the failed response without waiting for its stream to shut down.
       void response.body?.cancel().catch(() => {});
-      return deny();
+      // Upstream timeout / gateway errors may occur after forwarding to the runner; keep them ambiguous.
+      const ambiguousHttpStatus =
+        response.status === 408 ||
+        response.status === 502 ||
+        response.status === 504 ||
+        response.status >= 520;
+      return ambiguousHttpStatus ? deny() : denyDefinitive();
     }
     if (method === "initialize") session = response.headers.get("mcp-session-id") ?? undefined;
     if (notify) {
@@ -498,9 +524,16 @@ export function createMcpHttpClient(clientInput: {
           text += decoder.decode(part.value, { stream: true });
         }
         text += decoder.decode();
-        const payload = record(parseWorkspaceJson(text));
-        const matched = matchJsonRpcResponse(payload, requestId);
-        return matched ?? deny();
+        let payload: Record<string, unknown>;
+        let matched: Record<string, unknown> | undefined;
+        try {
+          payload = record(parseWorkspaceJson(text));
+          matched = matchJsonRpcResponse(payload, requestId);
+        } catch (err) {
+          if (isDefinitiveRejectionError(err)) throw err;
+          return denyDefinitive();
+        }
+        return matched ?? denyDefinitive();
       }
       let buffer = "";
       let pendingCarriageReturn = false;
@@ -648,11 +681,12 @@ export async function connectWorkspace(
     sendControl,
     redactIrreversible: (text) => String(policy.redactMetadata(scrubBranding(text))),
     stopTimeoutMs: options?.stopTimeoutMs,
+    mutationRecoveryGraceMs: options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
   });
   const call = async (name: string, args: unknown, failOnToolError = false) => {
     const injectProject = toolInjectProject.get(name);
     if (injectProject === undefined) return deny();
-    if (abort.signal.aborted || tracker.isFenced()) return deny();
+    if (abort.signal.aborted || tracker.isFenced()) return denyDefinitive();
     const timeoutMs = execute.has(name) ? executeTimeoutMs : toolTimeoutMs;
     const isExecuteTool = execute.has(name);
     const isEditTool = edit.has(name);
@@ -660,17 +694,34 @@ export async function connectWorkspace(
     const requestedJobControlIds = jobControl.has(name)
       ? extractRequestedJobControlIds(name, record(preparedArgs))
       : [];
+    let effectiveTimeoutMs = timeoutMs;
+    if (isEditTool) {
+      const waitStart = performance.now();
+      const ready = await tracker.waitForPriorMutations(timeoutMs, abort.signal);
+      if (!ready || abort.signal.aborted || tracker.isFenced()) return denyDefinitive();
+      effectiveTimeoutMs = Math.max(1, timeoutMs - Math.floor(performance.now() - waitStart));
+    }
     const opSeq = isExecuteTool ? tracker.beginExecute() : isEditTool ? tracker.beginMutation() : 0;
     let receivedResponse = false;
+    let definitiveRejection = false;
     let result: Record<string, unknown>;
     try {
       result = isEditTool
-        ? await sendControl("tools/call", { name, arguments: preparedArgs }, timeoutMs)
-        : await send("tools/call", { name, arguments: preparedArgs }, false, timeoutMs);
+        ? await sendControl("tools/call", { name, arguments: preparedArgs }, effectiveTimeoutMs)
+        : await send("tools/call", { name, arguments: preparedArgs }, false, effectiveTimeoutMs);
       receivedResponse = true;
+    } catch (err) {
+      definitiveRejection = isDefinitiveRejectionError(err);
+      throw err;
     } finally {
-      if (isExecuteTool) tracker.endExecute(opSeq, !receivedResponse || abort.signal.aborted);
-      else if (isEditTool) tracker.endMutation(opSeq, !receivedResponse);
+      if (isExecuteTool) {
+        tracker.endExecute(
+          opSeq,
+          (!receivedResponse && !definitiveRejection) || abort.signal.aborted,
+        );
+      } else if (isEditTool) {
+        tracker.endMutation(opSeq, !receivedResponse && !definitiveRejection);
+      }
     }
     if (isExecuteTool) {
       policy.recordOwnedJobs(tracker.ingestExecuteOutput(result));

@@ -895,5 +895,27 @@ effectIt.effect(
         ),
       );
       expect(nativeInspected.kind).toBe("native");
+
+      // Relative or symlinked placeholder paths still fail closed even when remote-workspace.json is `{}` / empty.
+      const emptyCfgBase = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({
+          prefix: "zxcz-empty-bindings-",
+          directory: NodeOS.tmpdir(),
+        }),
+      );
+      const placeholderDir = p.join(emptyCfgBase, ".zxcz-remote", "empty-cfg-proj");
+      yield* fs.makeDirectory(placeholderDir, { recursive: true });
+      const aliasSymlink = p.join(emptyCfgBase, "external-alias");
+      yield* fs.symlink(placeholderDir, aliasSymlink);
+      yield* fs.writeFileString(p.join(emptyCfgBase, "remote-workspace.json"), "{}\n");
+      const symlinkInspected = yield* inspectRemoteWorkspaceCwd(aliasSymlink).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(symlinkInspected.kind).toBe("remote-invalid");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

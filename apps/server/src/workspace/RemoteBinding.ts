@@ -215,7 +215,7 @@ export class RemoteRoutes {
         pending.released &&
         pending.stopping === undefined &&
         !pending.unconfirmedStop &&
-        !Boolean(pending.proxy.hasPendingStopWork?.())
+        !pending.proxy.hasPendingStopWork?.()
       ) {
         this.pendingStopEntries.delete(thread);
         if (
@@ -581,17 +581,18 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
     };
   }
   const bindings = bindingsResult.success;
-  if (
-    !isRemotePlaceholderPath(rawCwd) &&
-    !isRemotePlaceholderPath(normalizedCwd) &&
-    Object.keys(bindings).length === 0
-  ) {
-    return { kind: "native" };
-  }
+  const hasBindings = Object.keys(bindings).length > 0;
   let realCwd = normalizedCwd;
   if (!networkPath && path.isAbsolute(normalizedCwd)) {
     const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, normalizedCwd);
     if (resolvedCwd.exhausted) {
+      if (
+        !hasBindings &&
+        !isRemotePlaceholderPath(rawCwd) &&
+        !isRemotePlaceholderPath(normalizedCwd)
+      ) {
+        return { kind: "native" };
+      }
       return {
         kind: "remote-invalid",
         detail: "Workspace path exceeds maximum unresolved directory depth.",
@@ -603,6 +604,9 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
     isRemotePlaceholderPath(rawCwd) ||
     isRemotePlaceholderPath(normalizedCwd) ||
     isRemotePlaceholderPath(realCwd);
+  if (!placeholderDetected && !hasBindings) {
+    return { kind: "native" };
+  }
 
   let matchedProject: ProjectStore.ProjectRow | undefined;
   if (Option.isSome(projectsOpt)) {

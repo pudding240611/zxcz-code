@@ -1165,3 +1165,288 @@ effectIt.effect(
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+effectIt.effect(
+  "branch-range redacts after composition, paginates read_git_log, separates rename+recreate, counts ++/-- lines, and scales metadataOnly >16",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      const baseSha = "a".repeat(40);
+      const headSha = "b".repeat(40);
+      const overlapCount = 20;
+
+      const makeOverlapTransport = (mode: "normal" | "truncated-log"): typeof fetch =>
+        makeMcpFetch(
+          (toolName, innerArgs) => {
+            if (toolName === "read_git_log") {
+              const skip = Number(innerArgs.skip ?? 0);
+              if (mode === "truncated-log") {
+                const pageCommits = Array.from({ length: 100 }, (_, i) => ({
+                  hash: (skip + i + 1).toString(16).padStart(40, "0"),
+                  subject: `commit ${skip + i}`,
+                  author_date: "2026-12-16T00:00:00Z",
+                  refs: skip === 0 && i === 0 ? ["HEAD", "feat/deep"] : [],
+                }));
+                return { text: JSON.stringify({ commits: pageCommits, truncated: true }) };
+              }
+              if (skip === 0) {
+                return {
+                  text: JSON.stringify({
+                    commits: [
+                      {
+                        hash: headSha,
+                        subject: "feat commit",
+                        author_date: "2026-12-16T00:00:00Z",
+                        refs: ["HEAD", "feat/deep"],
+                      },
+                    ],
+                    truncated: true,
+                  }),
+                };
+              }
+              return {
+                text: JSON.stringify({
+                  commits: [
+                    {
+                      hash: baseSha,
+                      subject: "main base",
+                      author_date: "2026-12-15T00:00:00Z",
+                      refs: ["origin/main"],
+                    },
+                  ],
+                  truncated: false,
+                }),
+              };
+            }
+
+            const scope = (innerArgs.scope ?? {}) as { kind?: string };
+            const requestedPaths = Array.isArray(innerArgs.paths)
+              ? (innerArgs.paths as string[])
+              : undefined;
+            const defer = requestedPaths?.includes("__zxcz_stat_only__") === true;
+            if (scope.kind === "committed") {
+              const committedFiles = [
+                {
+                  path: "ip.ts",
+                  old_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 1,
+                  hunks: [
+                    {
+                      diff: "@@ -1,1 +1,1 @@\n-const ip = '10.20.30.0';\n+const ip = '10.20.30.1';",
+                      header: "@@ -1,1 +1,1 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+                {
+                  path: "sql.sql",
+                  old_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 1,
+                  hunks: [
+                    {
+                      diff: "@@ -1,1 +1,1 @@\n--- old comment\n+SELECT 1;",
+                      header: "@@ -1,1 +1,1 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+                {
+                  path: "old.ts",
+                  old_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 0,
+                  hunks: [
+                    {
+                      diff: "@@ -1,0 +2,1 @@\n+from-commit",
+                      header: "@@ -1,0 +2,1 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+                ...Array.from({ length: overlapCount }, (_, i) => ({
+                  path: `rev-${i}.ts`,
+                  old_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 0,
+                  hunks: [
+                    {
+                      diff: `@@ -1,0 +2,1 @@\n+rev-${i}`,
+                      header: "@@ -1,0 +2,1 @@",
+                      truncated: false,
+                    },
+                  ],
+                })),
+              ].filter((f) => !requestedPaths || defer || requestedPaths.includes(f.path));
+              return {
+                text: JSON.stringify({
+                  diff: {
+                    files: defer ? [] : committedFiles,
+                    has_more: false,
+                    truncated: false,
+                  },
+                  files: committedFiles,
+                  summary: { branch: "feat/deep", non_git_project: false },
+                }),
+              };
+            }
+
+            const wtFiles = [
+              {
+                path: "ip.ts",
+                old_path: null,
+                status: "modified",
+                kind: "tracked",
+                additions: 1,
+                deletions: 1,
+                hunks: [
+                  {
+                    diff: "@@ -1,1 +1,1 @@\n-const ip = '10.20.30.1';\n+const ip = '10.20.30.2';",
+                    header: "@@ -1,1 +1,1 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+              {
+                path: "sql.sql",
+                old_path: null,
+                status: "modified",
+                kind: "tracked",
+                additions: 1,
+                deletions: 1,
+                hunks: [
+                  {
+                    diff: "@@ -1,1 +1,1 @@\n-SELECT 1;\n+++ new val",
+                    header: "@@ -1,1 +1,1 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+              {
+                path: "new.ts",
+                old_path: "old.ts",
+                status: "renamed",
+                kind: "tracked",
+                additions: 0,
+                deletions: 0,
+                hunks: [
+                  {
+                    diff: "@@ -2,1 +2,1 @@\n from-commit",
+                    header: "@@ -2,1 +2,1 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+              {
+                path: "old.ts",
+                old_path: null,
+                status: "added",
+                kind: "untracked",
+                additions: 1,
+                deletions: 0,
+                hunks: [
+                  {
+                    diff: "@@ -0,0 +1,1 @@\n+brand-new-old",
+                    header: "@@ -0,0 +1,1 @@",
+                    truncated: false,
+                  },
+                ],
+              },
+              ...Array.from({ length: overlapCount }, (_, i) => ({
+                path: `rev-${i}.ts`,
+                old_path: null,
+                status: "modified",
+                kind: "tracked",
+                additions: 0,
+                deletions: 1,
+                hunks: [
+                  {
+                    diff: `@@ -2,1 +1,0 @@\n-rev-${i}`,
+                    header: "@@ -2,1 +1,0 @@",
+                    truncated: false,
+                  },
+                ],
+              })),
+            ].filter(
+              (f) =>
+                !requestedPaths ||
+                defer ||
+                requestedPaths.includes(f.path) ||
+                (f.old_path !== null && requestedPaths.includes(f.old_path)),
+            );
+            return {
+              text: JSON.stringify({
+                diff: {
+                  files: defer ? [] : wtFiles,
+                  has_more: false,
+                  truncated: false,
+                },
+                files: wtFiles,
+                summary: { branch: "feat/deep", non_git_project: false },
+              }),
+            };
+          },
+          ["call_runtime_tool", "list_project_files"],
+        );
+
+      yield* Effect.gen(function* () {
+        // 1. Pagination finds origin/main past page 0, post-composition redaction preserves distinct IPs,
+        //    -- comment / ++ val lines count accurately, and rename+recreate old.ts preserves both files.
+        const fullPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport: makeOverlapTransport("normal") },
+        );
+        const br = fullPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(br).toBeDefined();
+        expect(br!.mergeBase).toBe(baseSha);
+        expect(fullPreview?.incomplete).toBeUndefined();
+        expect(br!.diff).not.toContain("10.20.30.");
+        expect(br!.diff).toContain("-const ip = '⟦redacted⟧';");
+        expect(br!.diff).toContain("+const ip = '⟦redacted⟧';");
+        expect(br!.files).toEqual([
+          { path: "ip.ts", previousPath: null, changeType: "change", additions: 1, deletions: 1 },
+          { path: "sql.sql", previousPath: null, changeType: "change", additions: 1, deletions: 1 },
+          {
+            path: "new.ts",
+            previousPath: "old.ts",
+            changeType: "rename-changed",
+            additions: 1,
+            deletions: 0,
+          },
+          { path: "old.ts", previousPath: null, changeType: "new", additions: 1, deletions: 0 },
+        ]);
+
+        // 2. metadataOnly scales >16 overlaps cleanly in chunks and cancels all 20 reverted files.
+        const deferredPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range", metadataOnly: true },
+          { transport: makeOverlapTransport("normal") },
+        );
+        const deferredBr = deferredPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(deferredBr?.files?.map((f) => f.path)).toEqual([
+          "ip.ts",
+          "sql.sql",
+          "new.ts",
+          "old.ts",
+        ]);
+
+        // 3. Exhausted truncated log without base ref marks incomplete and omits mergeBase.
+        const truncatedPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport: makeOverlapTransport("truncated-log") },
+        );
+        const truncatedBr = truncatedPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(truncatedPreview?.incomplete).toBe(true);
+        expect(truncatedBr?.truncated).toBe(true);
+        expect(truncatedBr?.mergeBase).toBeUndefined();
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
