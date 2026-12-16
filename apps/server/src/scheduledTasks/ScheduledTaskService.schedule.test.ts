@@ -288,6 +288,8 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
         yield* Effect.flatten(Ref.get(runDueWork));
       }
 
+      expect((yield* service.list()).tasks[0]?.nextRunAt).toBe("2026-07-01T09:04:00.000Z");
+
       const queuedOccurrencesOf = (taskId: typeof task.id) =>
         Ref.get(thread).pipe(
           Effect.map(

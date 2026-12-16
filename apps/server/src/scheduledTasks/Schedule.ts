@@ -13,6 +13,7 @@ export function parseTimeOfDay(value: string): { hour: number; minute: number } 
 export function nextScheduledRunAt(
   schedule: ScheduledTaskSchedule,
   from: DateTime.DateTime,
+  intervalDueAt?: DateTime.DateTime,
 ): DateTime.DateTime | null {
   if (schedule.type === "webhook") return null;
   if (schedule.type === "once") {
@@ -24,7 +25,12 @@ export function nextScheduledRunAt(
   }
   if (schedule.type === "interval") {
     // Intervals advance elapsed time, including across daylight-saving changes.
-    return DateTime.addDuration(from, Math.max(schedule.everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS));
+    const interval = Math.max(schedule.everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS);
+    if (intervalDueAt === undefined) return DateTime.addDuration(from, interval);
+    // Keep the original phase, but never backfill missed occurrences.
+    const elapsed = DateTime.toEpochMillis(from) - DateTime.toEpochMillis(intervalDueAt);
+    if (elapsed < 0) return intervalDueAt;
+    return DateTime.addDuration(intervalDueAt, (Math.floor(elapsed / interval) + 1) * interval);
   }
 
   const time = parseTimeOfDay(schedule.timeOfDay);
