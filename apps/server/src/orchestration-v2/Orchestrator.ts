@@ -18210,11 +18210,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         const rawTarget = parseOrchestratorPendingRemoteStopTarget(existingReceipt.value.error);
         const reservedRunId = rawTarget !== null ? RunId.make(rawTarget) : null;
+        const commandExplicitTargetRunId =
+          command.type === "run.interrupt"
+            ? command.runId
+            : command.type === "queued-message.promote-to-steer"
+              ? command.targetRunId
+              : command.type === "message.dispatch" &&
+                  (command.dispatchMode?.type === "steer_active" ||
+                    command.dispatchMode?.type === "restart_active")
+                ? command.dispatchMode.targetRunId
+                : undefined;
         if (
           existingReceipt.value.commandType !== command.type ||
-          (command.type === "run.interrupt" &&
+          (commandExplicitTargetRunId !== undefined &&
             reservedRunId !== null &&
-            command.runId !== reservedRunId)
+            commandExplicitTargetRunId !== reservedRunId)
         ) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,

@@ -1827,6 +1827,10 @@ effectIt.effect(
           "",
           "error: unavailable",
           JSON.stringify({ ok: false, output: "runner offline" }),
+          JSON.stringify({ status: "failed", exit_code: 1, files: [] }),
+          JSON.stringify({ status: 500, commits: [] }),
+          JSON.stringify({ status: 500, output: "## main" }),
+          "error: runner failed\ncommits:",
         ]) {
           const badTransport = makeMcpFetch(() => ({ text: badPayload }));
           const localErr = yield* Effect.flip(

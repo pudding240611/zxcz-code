@@ -48,7 +48,11 @@ import * as VcsProvisioningService from "../vcs/VcsProvisioningService.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
-import { inspectRemoteWorkspaceCwd, type RemoteBinding } from "./RemoteBinding.ts";
+import {
+  inspectRemoteWorkspaceCwd,
+  isRemoteThreadOrCwdTarget,
+  type RemoteBinding,
+} from "./RemoteBinding.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
@@ -1047,5 +1051,42 @@ effectIt.effect(
         ),
       );
       expect(cyclicInspected.kind).toBe("remote-invalid");
+
+      // Symlink targeting `alias/../missing` where `alias -> .zxcz-remote/exists` fails closed
+      // before and after `.zxcz-remote/missing` is created, and leading `//` on POSIX resolves
+      // symlinked placeholders for both inspectRemoteWorkspaceCwd and isRemoteThreadOrCwdTarget.
+      const existsPlaceholder = p.join(emptyCfgBase, ".zxcz-remote", "exists");
+      yield* fs.makeDirectory(existsPlaceholder, { recursive: true });
+      const posixAlias = p.join(emptyCfgBase, "posix-alias");
+      yield* fs.symlink(existsPlaceholder, posixAlias);
+      const viaParentLink = p.join(emptyCfgBase, "via-alias-parent");
+      yield* fs.symlink("posix-alias/../missing-dotdot", viaParentLink);
+
+      const guardLayer = Layer.mergeAll(
+        ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+        Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+      );
+      const beforeCreate = yield* inspectRemoteWorkspaceCwd(viaParentLink).pipe(
+        Effect.provide(guardLayer),
+      );
+      expect(beforeCreate.kind).toBe("remote-invalid");
+
+      yield* fs.makeDirectory(p.join(emptyCfgBase, ".zxcz-remote", "missing-dotdot"), {
+        recursive: true,
+      });
+      const afterCreate = yield* inspectRemoteWorkspaceCwd(viaParentLink).pipe(
+        Effect.provide(guardLayer),
+      );
+      expect(afterCreate.kind).toBe("remote-invalid");
+
+      const doubleSlashAlias = `/${posixAlias}`;
+      const doubleSlashInspected = yield* inspectRemoteWorkspaceCwd(doubleSlashAlias).pipe(
+        Effect.provide(guardLayer),
+      );
+      expect(doubleSlashInspected.kind).toBe("remote-invalid");
+      const doubleSlashIsRemote = yield* isRemoteThreadOrCwdTarget({ cwd: doubleSlashAlias }).pipe(
+        Effect.provide(guardLayer),
+      );
+      expect(doubleSlashIsRemote).toBe(true);
     }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -147,15 +147,27 @@ function asJsonRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 function hasGatewayErrorRecord(record: Readonly<Record<string, unknown>>): boolean {
-  return (
+  if (
     record.success === false ||
     record.ok === false ||
     record.isError === true ||
+    (record.exit_code !== undefined && record.exit_code !== null && record.exit_code !== 0) ||
+    (record.exitCode !== undefined && record.exitCode !== null && record.exitCode !== 0) ||
     (record.error !== undefined &&
       record.error !== null &&
       record.error !== false &&
       record.error !== "")
-  );
+  ) {
+    return true;
+  }
+  for (const key of ["status", "state", "command_execution_state"] as const) {
+    const val = record[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val !== "string" || !/^(?:ok|success|succeeded|completed)$/i.test(val.trim())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractGatewayErrorDetail(record: Readonly<Record<string, unknown>>): string {
@@ -268,6 +280,16 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
       inCommits = false;
     }
     if (!inCommits) {
+      const trimmedTop = line.trim();
+      if (
+        /^(?:error|fatal):/i.test(trimmedTop) ||
+        (trimmedTop.startsWith("exit_code:") &&
+          trimmedTop.slice("exit_code:".length).trim() !== "0") ||
+        (trimmedTop.startsWith("status:") &&
+          !/^(?:ok|success|succeeded|completed)$/i.test(trimmedTop.slice("status:".length).trim()))
+      ) {
+        throw new Error("Remote git log query returned an error.");
+      }
       if (line.startsWith("truncated: ")) {
         truncated = line.slice("truncated: ".length).trim() === "true";
       }
@@ -427,6 +449,13 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       asJsonRecord(jsonOutput.summary) !== undefined;
     if (hasStructuredFields) {
       const diffObj = asJsonRecord(jsonOutput.diff);
+      const summaryObj = asJsonRecord(jsonOutput.summary);
+      if (
+        (diffObj && hasGatewayErrorRecord(diffObj)) ||
+        (summaryObj && hasGatewayErrorRecord(summaryObj))
+      ) {
+        throw new Error("Remote review_changes query returned an error.");
+      }
       const diffFiles: ParsedReviewDiffFile[] = [];
       if (Array.isArray(diffObj?.files)) {
         for (const rawFile of diffObj.files) {
@@ -492,7 +521,6 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
           });
         }
       }
-      const summaryObj = asJsonRecord(jsonOutput.summary);
       const headObj = asJsonRecord(summaryObj?.head);
       const rawHead =
         typeof headObj?.commit === "string" ? stripOptionalNull(headObj.commit) : null;
@@ -634,6 +662,16 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       flushFileStat();
       inDiffFiles = false;
       inSummaryHead = false;
+      const trimmedTop = line.trim();
+      if (
+        /^(?:error|fatal):/i.test(trimmedTop) ||
+        (trimmedTop.startsWith("exit_code:") &&
+          trimmedTop.slice("exit_code:".length).trim() !== "0") ||
+        (trimmedTop.startsWith("status:") &&
+          !/^(?:ok|success|succeeded|completed)$/i.test(trimmedTop.slice("status:".length).trim()))
+      ) {
+        throw new Error("Remote review_changes returned an error.");
+      }
       if (line.startsWith("continuation: ")) {
         continuation = stripOptionalNull(line.slice("continuation: ".length));
         section = "root";
@@ -661,6 +699,18 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
         flushDiffFile();
         inDiffFiles = false;
         const body = line.slice(2);
+        const trimmedBody = body.trim();
+        if (
+          /^(?:error|fatal):/i.test(trimmedBody) ||
+          (trimmedBody.startsWith("exit_code:") &&
+            trimmedBody.slice("exit_code:".length).trim() !== "0") ||
+          (trimmedBody.startsWith("status:") &&
+            !/^(?:ok|success|succeeded|completed)$/i.test(
+              trimmedBody.slice("status:".length).trim(),
+            ))
+        ) {
+          throw new Error("Remote review_changes diff returned an error.");
+        }
         if (body.startsWith("has_more: ")) {
           hasMore = body.slice("has_more: ".length).trim() === "true";
         } else if (body.startsWith("truncated: ")) {
@@ -1680,11 +1730,17 @@ async function scanRemoteGitLogForBase(input: {
       branchLabel = headRef || null;
     }
 
+    const commitHasRef = (c: ParsedLogCommit, targetRef: string) =>
+      c.refs.some(
+        (r) =>
+          r === targetRef ||
+          (r.startsWith("HEAD -> ") && r.slice("HEAD -> ".length).trim() === targetRef),
+      );
     let matchedIndex = -1;
     if (!baseCommit) {
       if (input.explicitBaseRef) {
         matchedIndex = log.commits.findIndex(
-          (c) => c.sha === input.explicitBaseRef || c.refs.includes(input.explicitBaseRef!),
+          (c) => c.sha === input.explicitBaseRef || commitHasRef(c, input.explicitBaseRef!),
         );
         if (matchedIndex !== -1) {
           baseCommit = log.commits[matchedIndex]!.sha;
@@ -1697,7 +1753,7 @@ async function scanRemoteGitLogForBase(input: {
             ? [`origin/${branchLabel}`, "origin/main", "origin/master"]
             : defaultCandidates;
         for (const candidate of dynamicCandidates) {
-          const idx = log.commits.findIndex((c) => c.refs.includes(candidate));
+          const idx = log.commits.findIndex((c) => commitHasRef(c, candidate));
           if (idx !== -1) {
             matchedIndex = idx;
             if (candidate === branchLabel) {

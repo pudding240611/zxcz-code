@@ -5483,8 +5483,9 @@ effectIt.effect(
       let currentIdleRuns: Array<{
         id: RunId;
         ordinal: number;
-        status: "running" | "completed" | "queued";
-      }> = [{ id: runA, ordinal: 1, status: "completed" }];
+        status: "running" | "completed" | "queued" | "cancelled";
+        startedAt?: unknown;
+      }> = [{ id: runA, ordinal: 1, status: "completed", startedAt: "2026-12-16T00:00:00Z" }];
       const routes1 = new RemoteRoutes();
       const routes2 = new RemoteRoutes();
 
@@ -5578,6 +5579,113 @@ effectIt.effect(
         }).pipe(Effect.provide(makeIdleTmLayer(routes2, sharedReceipts)));
         expect(stoppedJobs).toEqual(["wc_job_A"]);
         pB.close();
+
+        // 1b. Same-instance mismatched idle retry after blocked SQLite update must not overwrite runA's reservation,
+        //     and forceStopThread targeting completed runA after unstarted cancelled runB still stops runA.
+        stoppedJobs.length = 0;
+        const tIdleSame = ThreadId.make("thread-idle-same-instance");
+        const runSameA = RunId.make("run-same-a");
+        const runSameB = RunId.make("run-same-b");
+        currentIdleRuns = [
+          { id: runSameA, ordinal: 1, status: "completed", startedAt: "2026-12-16T00:00:00Z" },
+        ];
+        const routesSame = new RemoteRoutes();
+        const pSameA = yield* makeJobProxy("wc_job_same_A", "s-same-a");
+        const relSameA = routesSame.bind(tIdleSame, binding, pSameA, runSameA);
+        yield* Effect.promise(() =>
+          pSameA.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_same_A" } },
+          }),
+        );
+        relSameA();
+
+        const sameTmLayer = makeIdleTmLayer(routesSame, sharedReceipts);
+        yield* sql`
+          CREATE TEMP TRIGGER reject_same_idle_update
+          BEFORE UPDATE ON orchestration_command_receipts
+          BEGIN
+            SELECT RAISE(ABORT, 'same upsert blocked');
+          END;
+        `;
+        const cmdSameA = CommandId.make("cmd:idle-same-a");
+        yield* Effect.gen(function* () {
+          const tm = yield* ThreadManagementService.ThreadManagementService;
+          const firstErr = yield* Effect.flip(
+            tm.interruptThread({
+              projectId,
+              commandId: cmdSameA,
+              threadId: tIdleSame,
+              runId: runSameA,
+            }),
+          );
+          expect(firstErr._tag).toBe("OrchestratorDispatchError");
+          yield* sql`DROP TRIGGER reject_same_idle_update;`;
+
+          currentIdleRuns = [
+            { id: runSameA, ordinal: 1, status: "completed", startedAt: "2026-12-16T00:00:00Z" },
+            { id: runSameB, ordinal: 2, status: "cancelled", startedAt: null },
+          ];
+
+          const wrongIntErr = yield* Effect.flip(
+            tm.interruptThread({
+              projectId,
+              commandId: cmdSameA,
+              threadId: tIdleSame,
+              runId: runSameB,
+            }),
+          );
+          expect(wrongIntErr._tag).toBe("OrchestratorDispatchError");
+
+          const wrongDispErr = yield* Effect.flip(
+            tm.dispatch({
+              type: "run.interrupt",
+              commandId: cmdSameA,
+              threadId: tIdleSame,
+              runId: runSameB,
+            }),
+          );
+          expect(wrongDispErr._tag).toBe("OrchestratorDispatchError");
+
+          const pendingBeforeSameRetry = yield* sharedReceipts.getByCommandId(cmdSameA);
+          expect(Option.isSome(pendingBeforeSameRetry)).toBe(true);
+          if (Option.isSome(pendingBeforeSameRetry)) {
+            expect(
+              CommandReceiptStore.isIdlePendingRemoteStopError(pendingBeforeSameRetry.value.error),
+            ).toBe(true);
+          }
+
+          const legitRetry = yield* tm.interruptThread({
+            projectId,
+            commandId: cmdSameA,
+            threadId: tIdleSame,
+            runId: runSameA,
+          });
+          expect(legitRetry.type).toBe("already_terminal");
+          if (legitRetry.type === "already_terminal") {
+            expect(legitRetry.run.id).toBe(runSameA);
+          }
+        }).pipe(Effect.provide(sameTmLayer));
+        expect(stoppedJobs).toEqual(["wc_job_same_A"]);
+
+        // 1c. forceStopThread targeting completed runSameA after unstarted cancelled runSameB stops wc_job_fs_A.
+        stoppedJobs.length = 0;
+        const pFsA = yield* makeJobProxy("wc_job_fs_A", "s-fs-a");
+        const relFsA = routesSame.bind(tIdleSame, binding, pFsA, runSameA);
+        yield* Effect.promise(() =>
+          pFsA.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_fs_A" } },
+          }),
+        );
+        relFsA();
+        yield* Effect.gen(function* () {
+          const tm = yield* ThreadManagementService.ThreadManagementService;
+          yield* tm.forceStopThread({ threadId: tIdleSame, runId: runSameA });
+        }).pipe(Effect.provide(makeIdleTmLayer(routesSame, sharedReceipts)));
+        expect(stoppedJobs).toEqual(["wc_job_fs_A"]);
+        pSameA.close();
+        pFsA.close();
       }).pipe(Effect.provide(sharedIdleLayer));
 
       // 2. Real Orchestrator + SqlitePersistence.layerMemory: pre-admission reservation & project collision on thread.stop.
@@ -6273,6 +6381,26 @@ effectIt.effect(
           ).toBe(true);
         }
 
+        const wrongTargetErr = yield* Effect.flip(
+          tm.dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: cmdMsgRec,
+            threadId: tMsgRecover,
+            queuedRunId: runMsgB.id,
+            targetRunId: runMsgB.id,
+          }),
+        );
+        expect(wrongTargetErr._tag).toBe("OrchestratorDispatchError");
+        const msgRecStillPending = yield* receipts.getByCommandId(cmdMsgRec);
+        expect(Option.isSome(msgRecStillPending)).toBe(true);
+        if (Option.isSome(msgRecStillPending)) {
+          expect(
+            CommandReceiptStore.isOrchestratorPendingRemoteStopError(
+              msgRecStillPending.value.error,
+            ),
+          ).toBe(true);
+        }
+
         yield* tm.dispatch({
           type: "queued-message.promote-to-steer",
           commandId: cmdMsgRec,
@@ -6752,6 +6880,163 @@ it("keeps writer exclusion on trailing exit_code header junk, contradictory list
     });
     expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
     expect(() => routes.bind(ThreadId.make(`other-obs-${label}`), binding, px)).toThrow(
+      "Remote workspace busy",
+    );
+    rel();
+    px.close();
+  }
+
+  // 4. Observation with mismatched job_id + next hint cannot confirm wc_job_x, duplicate contradictory
+  //    records stay rejected regardless of order, and malformed list_jobs pagination keeps uncertainty.
+  const tHintObs = ThreadId.make("thread-obs-next-hint");
+  const rHintObs = new RemoteRoutes();
+  const pxHintObs = await makeMockProxy((_m, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            { type: "text", text: "pending\njob_id: wc_job_A\ncommand_execution_state: running" },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: 'completed\njob_id: wc_job_B\nnext: observe_jobs items=[{"job_id":"wc_job_A"}]',
+            },
+          ],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const relHintObs = rHintObs.bind(tHintObs, binding, pxHintObs);
+  await pxHintObs.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 5" } },
+  });
+  await pxHintObs.handle({
+    method: "tools/call",
+    params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_A" }] } },
+  });
+  expect((await rHintObs.prepareStop(tHintObs)!).confirmed).toBe(false);
+  expect(() => rHintObs.bind(ThreadId.make("other-hint"), binding, pxHintObs)).toThrow(
+    "Remote workspace busy",
+  );
+  relHintObs();
+  pxHintObs.close();
+
+  for (const [label, rows] of [
+    [
+      "terminal-then-fail",
+      [
+        { job_id: "wc_job_A", status: "completed" },
+        { job_id: "wc_job_A", success: false, status: "failed", error: "cannot fetch status" },
+      ],
+    ],
+    [
+      "terminal-then-bogus",
+      [
+        { job_id: "wc_job_A", status: "completed" },
+        { job_id: "wc_job_A", status: "bogus" },
+      ],
+    ],
+    [
+      "fail-then-terminal",
+      [
+        { job_id: "wc_job_A", success: false, status: "failed", error: "cannot fetch status" },
+        { job_id: "wc_job_A", status: "completed" },
+      ],
+    ],
+  ] as const) {
+    const tid = ThreadId.make(`thread-dup-${label}`);
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              { type: "text", text: "pending\njob_id: wc_job_A\ncommand_execution_state: running" },
+            ],
+          },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: JSON.stringify({ jobs: rows }) }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 5" } },
+    });
+    await px.handle({
+      method: "tools/call",
+      params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_A" }] } },
+    });
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    expect(() => routes.bind(ThreadId.make(`other-dup-${label}`), binding, px)).toThrow(
+      "Remote workspace busy",
+    );
+    rel();
+    px.close();
+  }
+
+  for (const [label, listResp] of [
+    ["str-truncated", JSON.stringify({ jobs: [], truncated: "true" })],
+    ["num-has-more", JSON.stringify({ jobs: [], has_more: 1 })],
+    ["yes-truncated", "no jobs\ntruncated: yes"],
+  ] as const) {
+    const tid = ThreadId.make(`thread-pag-${label}`);
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return new Response(null, { status: 502 });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: listResp }] },
+        });
+      }
+      return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+    });
+    const rel = routes.bind(tid, binding, px);
+    await expect(
+      px.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "x" } },
+      }),
+    ).rejects.toThrow();
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    expect(() => routes.bind(ThreadId.make(`other-pag-${label}`), binding, px)).toThrow(
       "Remote workspace busy",
     );
     rel();

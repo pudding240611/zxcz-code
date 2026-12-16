@@ -226,20 +226,29 @@ function extractLeadingHeaderBlock(lines: ReadonlyArray<string>): ReadonlyArray<
   return header;
 }
 
-function extractJobIdsFromHeaderLines(headerLines: ReadonlyArray<string>): ReadonlyArray<string> {
-  const ids: string[] = [];
-  const pushValid = (candidate: string | undefined) => {
-    if (candidate && isValidRemoteJobId(candidate) && !ids.includes(candidate)) {
-      ids.push(candidate);
+function extractJobIdsFromHeaderLines(
+  headerLines: ReadonlyArray<string>,
+  options?: { readonly allowNextHintFallback?: boolean | undefined },
+): ReadonlyArray<string> {
+  const explicitIds: string[] = [];
+  const pushValid = (target: string[], candidate: string | undefined) => {
+    if (candidate && isValidRemoteJobId(candidate) && !target.includes(candidate)) {
+      target.push(candidate);
     }
   };
   for (const line of headerLines) {
     const trimmed = line.trim();
     const jobIdMatch = /^job_id:\s*(wc_job_[A-Za-z0-9_-]+)\s*$/.exec(trimmed);
     if (jobIdMatch) {
-      pushValid(jobIdMatch[1]);
-      continue;
+      pushValid(explicitIds, jobIdMatch[1]);
     }
+  }
+  if (explicitIds.length > 0 || !options?.allowNextHintFallback) {
+    return explicitIds;
+  }
+  const hintIds: string[] = [];
+  for (const line of headerLines) {
+    const trimmed = line.trim();
     if (/^next:\s*observe_jobs\b/.test(trimmed)) {
       const itemsMatch = /\bitems=(\[[^\]]*\])/.exec(trimmed);
       if (itemsMatch?.[1]) {
@@ -248,7 +257,7 @@ function extractJobIdsFromHeaderLines(headerLines: ReadonlyArray<string>): Reado
           if (Array.isArray(parsedItems)) {
             for (const entry of parsedItems) {
               const id = asJsonRecord(entry)?.job_id;
-              if (typeof id === "string") pushValid(id);
+              if (typeof id === "string") pushValid(hintIds, id);
             }
             continue;
           }
@@ -257,11 +266,11 @@ function extractJobIdsFromHeaderLines(headerLines: ReadonlyArray<string>): Reado
         }
       }
       for (const match of trimmed.match(JOB_ID_PATTERN) ?? []) {
-        pushValid(match);
+        pushValid(hintIds, match);
       }
     }
   }
-  return ids;
+  return hintIds;
 }
 
 function extractAuthoritativeExecuteJobIds(
@@ -286,6 +295,7 @@ function extractAuthoritativeExecuteJobIds(
     if (envelope.textOutput) {
       for (const id of extractJobIdsFromHeaderLines(
         extractLeadingHeaderBlock(envelope.textOutput.split(/\r?\n/)),
+        { allowNextHintFallback: true },
       )) {
         pushValid(id);
       }
@@ -293,7 +303,7 @@ function extractAuthoritativeExecuteJobIds(
     return ids;
   }
   const headerLines = extractLeadingHeaderBlock(text.split(/\r?\n/));
-  return extractJobIdsFromHeaderLines(headerLines);
+  return extractJobIdsFromHeaderLines(headerLines, { allowNextHintFallback: true });
 }
 
 function classifyHeaderState(
@@ -391,14 +401,15 @@ function parseObservedJobStates(
       const recordFailed =
         hasExplicitFailureFlag(record) ||
         (hasNonEmptyErrorField(record) && !hasFiniteExitCode(record));
-      if (recordFailed) {
-        invalidIds.add(id);
-      }
       const jobClass = classifyRecordExplicitState(record);
+      if (recordFailed || jobClass === "invalid" || envelopeInvalid) {
+        invalidIds.add(id);
+        if (states.get(id) === "terminal") {
+          states.delete(id);
+        }
+      }
       if (jobClass === "active" || envelopeActive) {
         states.set(id, "active");
-      } else if (jobClass === "invalid" || envelopeInvalid) {
-        invalidIds.add(id);
       } else if (
         jobClass === "terminal" &&
         !recordFailed &&
@@ -463,15 +474,29 @@ function parseObservedJobStates(
   if (candidateIds.length === 1) {
     const jobId = candidateIds[0]!;
     const headerLines = extractLeadingHeaderBlock(text.split(/\r?\n/));
-    const headerIds = extractJobIdsFromHeaderLines(headerLines);
-    const idMatches = headerIds.includes(jobId);
-    if (headerLines.length > 0 && (idMatches || headerIds.length === 0)) {
+    const explicitHeaderIds = extractJobIdsFromHeaderLines(headerLines, {
+      allowNextHintFallback: false,
+    });
+    const hintHeaderIds =
+      explicitHeaderIds.length > 0
+        ? explicitHeaderIds
+        : extractJobIdsFromHeaderLines(headerLines, { allowNextHintFallback: true });
+    if (headerLines.length > 0) {
       const classified = classifyHeaderState(headerLines);
       if (
-        classified === "active" ||
-        (classified === "terminal" && (idMatches || !options?.requireExplicitJobIdForTerminal))
+        classified === "active" &&
+        (hintHeaderIds.includes(jobId) || hintHeaderIds.length === 0)
       ) {
-        states.set(jobId, classified);
+        states.set(jobId, "active");
+      } else if (classified === "terminal") {
+        const explicitMatch = explicitHeaderIds.includes(jobId);
+        const fallbackAllowed =
+          !options?.requireExplicitJobIdForTerminal &&
+          explicitHeaderIds.length === 0 &&
+          (hintHeaderIds.includes(jobId) || hintHeaderIds.length === 0);
+        if (explicitMatch || fallbackAllowed) {
+          states.set(jobId, "terminal");
+        }
       }
     }
     return states;
@@ -527,14 +552,16 @@ function collectMultiJobHeaderBlocks(
     sawHeaderLine = true;
     const block: string[] = [lines[i]!];
     let seenJobId = /^job_id:\s*/.test(trimmed);
-    const blockIds = new Set(extractJobIdsFromHeaderLines([lines[i]!]));
+    const blockIds = new Set(
+      extractJobIdsFromHeaderLines([lines[i]!], { allowNextHintFallback: false }),
+    );
     let j = i + 1;
     while (j < lines.length) {
       const nextTrimmed = lines[j]!.trim();
       if (!nextTrimmed || !STRUCTURED_HEADER_LINE_PATTERN.test(nextTrimmed)) break;
       const isJobId = /^job_id:\s*/.test(nextTrimmed);
       if (isJobId && seenJobId) break;
-      const lineIds = extractJobIdsFromHeaderLines([lines[j]!]);
+      const lineIds = extractJobIdsFromHeaderLines([lines[j]!], { allowNextHintFallback: false });
       if (blockIds.size > 0 && lineIds.some((id) => !blockIds.has(id))) break;
       if (isJobId) seenJobId = true;
       for (const id of lineIds) blockIds.add(id);
@@ -543,7 +570,7 @@ function collectMultiJobHeaderBlocks(
     }
     i = j - 1;
     const leadingSection = !sawBlankLineAfterHeader && !sawNonHeaderLine;
-    for (const id of extractJobIdsFromHeaderLines(block)) {
+    for (const id of extractJobIdsFromHeaderLines(block, { allowNextHintFallback: false })) {
       if (jobIds.includes(id)) {
         pushBlock(id, block, leadingSection);
       }
@@ -570,6 +597,18 @@ function isFailedListEnvelope(record: Readonly<Record<string, unknown>>): boolea
     const val = record[key];
     if (val === undefined || val === null) continue;
     if (typeof val !== "string" || !/^(?:ok|success|succeeded|completed)$/i.test(val.trim())) {
+      return true;
+    }
+  }
+  for (const key of ["truncated", "has_more", "hasMore"] as const) {
+    const val = record[key];
+    if (val !== undefined && val !== null && typeof val !== "boolean") {
+      return true;
+    }
+  }
+  for (const key of ["continuation", "next_cursor"] as const) {
+    const val = record[key];
+    if (val !== undefined && val !== null && typeof val !== "string") {
       return true;
     }
   }
@@ -648,8 +687,12 @@ function parsePlainListJobsText(sourceText: string): {
     if (metaMatch?.[1]) {
       const key = metaMatch[1].toLowerCase();
       const val = metaMatch[2]?.trim() ?? "";
-      if ((key === "truncated" || key === "has_more") && /^true$/i.test(val)) {
-        truncated = true;
+      if (key === "truncated" || key === "has_more") {
+        if (/^true$/i.test(val)) {
+          truncated = true;
+        } else if (!/^false$/i.test(val)) {
+          return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+        }
       } else if (key === "continuation" && val !== "" && !/^(?:null|none)$/i.test(val)) {
         truncated = true;
       } else if (key === "status" && !/^(?:ok|success|succeeded|completed)$/i.test(val)) {
@@ -912,6 +955,10 @@ export function createRemoteJobTracker(input: {
           rootClass === "terminal" ||
           dataClass === "terminal" ||
           jobClass === "terminal";
+        const jobFailed =
+          envelopeJob !== undefined &&
+          (hasExplicitFailureFlag(envelopeJob) ||
+            (hasNonEmptyErrorField(envelopeJob) && !hasFiniteExitCode(envelopeJob)));
         const hasErrorExitProof =
           !innerInvalid &&
           (hasExitCode || innerHeaderState === "terminal" || hasHeaderExitCode(innerHeader));
@@ -928,7 +975,7 @@ export function createRemoteJobTracker(input: {
           uncertainExecute = true;
         } else if (
           (!hasExitCode && !hasTerminalState) ||
-          ((!envelope.ok || result.isError === true) && !hasErrorExitProof)
+          ((!envelope.ok || result.isError === true || jobFailed) && !hasErrorExitProof)
         ) {
           uncertainExecute = true;
         }

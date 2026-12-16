@@ -4,7 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { isNetworkPath } from "@t3tools/shared/path";
+import { isNetworkPath, isUncPath } from "@t3tools/shared/path";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -519,164 +519,94 @@ function extractPlaceholderProjectId(candidate: string): ProjectId | undefined {
     : undefined;
 }
 
-const resolveDanglingPlaceholderTarget = Effect.fn(
-  "RemoteBinding.resolveDanglingPlaceholderTarget",
-)(function* (fs: FileSystem.FileSystem, path: Path.Path, targetPath: string) {
-  let candidate = targetPath;
-  const visited = new Set<string>([path.resolve(targetPath)]);
-  let traversedSymlink = false;
-  for (let hop = 0; hop < 40; hop += 1) {
-    if (isRemotePlaceholderPath(candidate)) {
-      return { kind: "placeholder", resolvedPath: candidate } as const;
-    }
-    const real = yield* fs.realPath(candidate).pipe(Effect.option);
-    if (Option.isSome(real)) {
-      return isRemotePlaceholderPath(real.value)
-        ? ({ kind: "placeholder", resolvedPath: real.value } as const)
-        : ({ kind: "none" } as const);
-    }
-    const rawLink = yield* fs.readLink(candidate).pipe(Effect.option);
-    if (Option.isSome(rawLink)) {
-      traversedSymlink = true;
-      const linkDir = path.dirname(candidate);
-      const baseDir = path.isAbsolute(rawLink.value)
-        ? linkDir
-        : Option.getOrElse(yield* fs.realPath(linkDir).pipe(Effect.option), () => linkDir);
-      const next = path.resolve(baseDir, rawLink.value);
-      if (isRemotePlaceholderPath(rawLink.value) || isRemotePlaceholderPath(next)) {
-        return { kind: "placeholder", resolvedPath: next } as const;
-      }
-      if (visited.has(next)) {
-        return { kind: "symlink-exhausted" } as const;
-      }
-      visited.add(next);
-      candidate = next;
-      continue;
-    }
-    let anc = path.dirname(candidate);
-    const trailing = [path.basename(candidate)];
-    let advanced = false;
-    for (let depth = 0; depth < 64; depth += 1) {
-      const realAnc = yield* fs.realPath(anc).pipe(Effect.option);
-      if (Option.isSome(realAnc)) {
-        const reconstructed = path.join(realAnc.value, ...trailing.toReversed());
-        return isRemotePlaceholderPath(reconstructed)
-          ? ({ kind: "placeholder", resolvedPath: reconstructed } as const)
-          : ({ kind: "none" } as const);
-      }
-      const ancLink = yield* fs.readLink(anc).pipe(Effect.option);
-      if (Option.isSome(ancLink)) {
-        traversedSymlink = true;
-        const ancDir = path.dirname(anc);
-        const ancBaseDir = path.isAbsolute(ancLink.value)
-          ? ancDir
-          : Option.getOrElse(yield* fs.realPath(ancDir).pipe(Effect.option), () => ancDir);
-        const resolvedAnc = path.resolve(ancBaseDir, ancLink.value);
-        const reconstructed = path.join(resolvedAnc, ...trailing.toReversed());
-        if (
-          isRemotePlaceholderPath(ancLink.value) ||
-          isRemotePlaceholderPath(resolvedAnc) ||
-          isRemotePlaceholderPath(reconstructed)
-        ) {
-          return { kind: "placeholder", resolvedPath: reconstructed } as const;
-        }
-        if (visited.has(reconstructed)) {
-          return { kind: "symlink-exhausted" } as const;
-        }
-        visited.add(reconstructed);
-        candidate = reconstructed;
-        advanced = true;
-        break;
-      }
-      const parent = path.dirname(anc);
-      if (parent === anc) {
-        return traversedSymlink
-          ? ({ kind: "symlink-exhausted" } as const)
-          : ({ kind: "none" } as const);
-      }
-      trailing.push(path.basename(anc));
-      anc = parent;
-    }
-    if (!advanced) {
-      return traversedSymlink
-        ? ({ kind: "symlink-exhausted" } as const)
-        : ({ kind: "none" } as const);
-    }
-  }
-  return traversedSymlink ? ({ kind: "symlink-exhausted" } as const) : ({ kind: "none" } as const);
-});
+function isWindowsNetworkPath(value: string, path: Path.Path): boolean {
+  return isUncPath(value) || (path.sep === "\\" && isNetworkPath(value));
+}
+
+const MAX_SYMLINK_HOPS = 40;
+const MAX_RESOLVE_STEPS = 4_096;
 
 const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPath")(function* (
   fs: FileSystem.FileSystem,
   path: Path.Path,
-  targetPath: string,
+  rawTargetPath: string,
 ) {
-  let current = targetPath;
-  const trailingSegments: string[] = [];
-  for (let depth = 0; depth < 64; depth += 1) {
-    const resolved = yield* fs.realPath(current).pipe(Effect.option);
-    if (Option.isSome(resolved)) {
-      return {
-        resolvedPath:
-          trailingSegments.length === 0
-            ? resolved.value
-            : path.join(resolved.value, ...trailingSegments.toReversed()),
-        exhausted: false,
-        symlinkExhausted: false,
-      } as const;
-    }
-    const placeholderTarget = yield* resolveDanglingPlaceholderTarget(fs, path, current);
-    if (placeholderTarget.kind === "placeholder") {
-      return {
-        resolvedPath:
-          trailingSegments.length === 0
-            ? placeholderTarget.resolvedPath
-            : path.join(placeholderTarget.resolvedPath, ...trailingSegments.toReversed()),
-        exhausted: false,
-        symlinkExhausted: false,
-      } as const;
-    }
-    if (placeholderTarget.kind === "symlink-exhausted") {
-      return { resolvedPath: targetPath, exhausted: true, symlinkExhausted: true } as const;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return { resolvedPath: targetPath, exhausted: false, symlinkExhausted: false } as const;
-    }
-    trailingSegments.push(path.basename(current));
-    current = parent;
+  if (rawTargetPath.length > MAX_RESOLVE_STEPS) {
+    return { resolvedPath: rawTargetPath, exhausted: true, symlinkExhausted: false } as const;
   }
-  return { resolvedPath: targetPath, exhausted: true, symlinkExhausted: false } as const;
+  const direct = yield* fs.realPath(rawTargetPath).pipe(Effect.option);
+  if (Option.isSome(direct)) {
+    return { resolvedPath: direct.value, exhausted: false, symlinkExhausted: false } as const;
+  }
+  const parsed = path.parse(rawTargetPath);
+  let current = parsed.root || path.sep;
+  const queue = rawTargetPath
+    .slice(parsed.root.length)
+    .split(/[\\/]+/)
+    .filter((segment) => segment.length > 0 && segment !== ".");
+  let hops = 0;
+  let steps = 0;
+  let missingDepth = 0;
+  while (queue.length > 0) {
+    steps += 1;
+    if (steps > MAX_RESOLVE_STEPS) {
+      return {
+        resolvedPath: rawTargetPath,
+        exhausted: true,
+        symlinkExhausted: hops > 0,
+      } as const;
+    }
+    const segment = queue.shift()!;
+    if (segment === "..") {
+      current = path.dirname(current);
+      if (missingDepth > 0) {
+        missingDepth -= 1;
+      }
+      continue;
+    }
+    const nextPath = path.join(current, segment);
+    if (missingDepth > 0) {
+      current = nextPath;
+      missingDepth += 1;
+      continue;
+    }
+    const linkOpt = yield* fs.readLink(nextPath).pipe(Effect.option);
+    if (Option.isSome(linkOpt)) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) {
+        return { resolvedPath: rawTargetPath, exhausted: true, symlinkExhausted: true } as const;
+      }
+      const linkTarget = linkOpt.value;
+      const linkSegments = linkTarget
+        .split(/[\\/]+/)
+        .filter((part) => part.length > 0 && part !== ".");
+      if (path.isAbsolute(linkTarget)) {
+        current = path.parse(linkTarget).root || path.sep;
+        missingDepth = 0;
+      }
+      queue.unshift(...linkSegments);
+      continue;
+    }
+    const realNext = yield* fs.realPath(nextPath).pipe(Effect.option);
+    if (Option.isSome(realNext)) {
+      current = realNext.value;
+      missingDepth = 0;
+    } else {
+      current = nextPath;
+      missingDepth = 1;
+    }
+  }
+  return { resolvedPath: current, exhausted: false, symlinkExhausted: false } as const;
 });
 
 const hasRemotePlaceholderPrefix = Effect.fn("RemoteBinding.hasPlaceholderPrefix")(function* (
   fs: FileSystem.FileSystem,
   path: Path.Path,
-  normalizedCwd: string,
+  rawTargetPath: string,
 ) {
-  if (normalizedCwd.length > 4_096) return true;
-  const parsed = path.parse(normalizedCwd);
-  const segments = normalizedCwd.slice(parsed.root.length).split(path.sep).filter(Boolean);
-  let cursor = parsed.root || path.sep;
-  let deepestReal: string | undefined;
-  for (const segment of segments) {
-    cursor = path.join(cursor, segment);
-    const resolved = yield* fs.realPath(cursor).pipe(Effect.option);
-    if (Option.isNone(resolved)) {
-      const placeholderTarget = yield* resolveDanglingPlaceholderTarget(fs, path, cursor);
-      if (placeholderTarget.kind !== "none") {
-        return true;
-      }
-      return (
-        deepestReal !== undefined &&
-        (isRemotePlaceholderPath(deepestReal) ||
-          isRemotePlaceholderPath(path.join(deepestReal, segment)))
-      );
-    }
-    deepestReal = resolved.value;
-    if (isRemotePlaceholderPath(deepestReal)) return true;
-  }
-  return false;
+  if (rawTargetPath.length > MAX_RESOLVE_STEPS) return true;
+  const resolved = yield* resolveRealPathOrNearestAncestor(fs, path, rawTargetPath);
+  return resolved.symlinkExhausted || isRemotePlaceholderPath(resolved.resolvedPath);
 });
 
 export interface CapturedRemoteServices {
@@ -719,8 +649,13 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
 
   const fs = fsOpt.value;
   const path = pathOpt.value;
-  const networkPath = isNetworkPath(rawCwd);
+  const networkPath = isWindowsNetworkPath(rawCwd, path);
   const normalizedCwd = networkPath ? rawCwd : path.resolve(rawCwd);
+  const uncollapsedCwd = networkPath
+    ? rawCwd
+    : path.isAbsolute(rawCwd)
+      ? rawCwd
+      : `${path.resolve(".")}${path.sep}${rawCwd}`;
   const bindingsResult = yield* loadBindings().pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.provideService(Path.Path, path),
@@ -736,21 +671,23 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
   const bindings = bindingsResult.success;
   const hasBindings = Object.keys(bindings).length > 0;
   let realCwd = normalizedCwd;
-  if (!networkPath && path.isAbsolute(normalizedCwd)) {
-    const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, normalizedCwd);
+  if (!networkPath && path.isAbsolute(uncollapsedCwd)) {
+    const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, uncollapsedCwd);
     if (resolvedCwd.exhausted) {
       if (
         !resolvedCwd.symlinkExhausted &&
         !hasBindings &&
         !isRemotePlaceholderPath(rawCwd) &&
         !isRemotePlaceholderPath(normalizedCwd) &&
-        !(yield* hasRemotePlaceholderPrefix(fs, path, normalizedCwd))
+        !(yield* hasRemotePlaceholderPrefix(fs, path, uncollapsedCwd))
       ) {
         return { kind: "native" };
       }
       return {
         kind: "remote-invalid",
-        detail: "Workspace path exceeds maximum unresolved directory depth.",
+        detail: resolvedCwd.symlinkExhausted
+          ? "Workspace path exceeds maximum symlink resolution depth."
+          : "Workspace path exceeds maximum unresolved directory depth.",
       };
     }
     realCwd = resolvedCwd.resolvedPath;
@@ -778,8 +715,8 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
       if (Object.hasOwn(bindings, row.projectId) && !boundRealRoots.has(row.projectId)) {
         const root = path.resolve(row.workspaceRoot);
         const resolvedRoot =
-          path.isAbsolute(root) && !isNetworkPath(root)
-            ? (yield* resolveRealPathOrNearestAncestor(fs, path, root)).resolvedPath
+          path.isAbsolute(root) && !isWindowsNetworkPath(root, path)
+            ? (yield* resolveRealPathOrNearestAncestor(fs, path, row.workspaceRoot)).resolvedPath
             : root;
         boundRealRoots.set(row.projectId, resolvedRoot);
       }
