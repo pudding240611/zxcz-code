@@ -226,21 +226,6 @@ export class RemoteRoutes {
           entry.stopping !== undefined
       : false;
   }
-  matchesPendingStopRun(thread: ThreadId, runId: RunId): boolean {
-    const active = this.routes.get(thread);
-    if (
-      active !== undefined &&
-      active !== null &&
-      active.ownerRunId !== undefined &&
-      active.ownerRunId !== runId
-    ) {
-      return false;
-    }
-    const entry =
-      (active !== undefined && active !== null ? active : undefined) ??
-      this.pendingStopEntries.get(thread);
-    return entry !== undefined && (entry.ownerRunId === undefined || entry.ownerRunId === runId);
-  }
   retireConfirmedRoute(thread: ThreadId): void {
     const active = this.routes.get(thread);
     if (active === undefined || active === null) return;
@@ -500,16 +485,22 @@ const resolveRealPathOrNearestAncestor = Effect.fn("RemoteBinding.resolveRealPat
   for (let depth = 0; depth < 64; depth += 1) {
     const resolved = yield* fs.realPath(current).pipe(Effect.option);
     if (Option.isSome(resolved)) {
-      return trailingSegments.length === 0
-        ? resolved.value
-        : path.join(resolved.value, ...trailingSegments.toReversed());
+      return {
+        resolvedPath:
+          trailingSegments.length === 0
+            ? resolved.value
+            : path.join(resolved.value, ...trailingSegments.toReversed()),
+        exhausted: false,
+      } as const;
     }
     const parent = path.dirname(current);
-    if (parent === current) break;
+    if (parent === current) {
+      return { resolvedPath: targetPath, exhausted: false } as const;
+    }
     trailingSegments.push(path.basename(current));
     current = parent;
   }
-  return targetPath;
+  return { resolvedPath: targetPath, exhausted: true } as const;
 });
 
 export interface CapturedRemoteServices {
@@ -554,10 +545,17 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
   const path = pathOpt.value;
   const normalizedCwd = path.isAbsolute(rawCwd) ? path.resolve(rawCwd) : rawCwd;
   const networkPath = isNetworkPath(rawCwd) || isNetworkPath(normalizedCwd);
-  const realCwd =
-    path.isAbsolute(normalizedCwd) && !networkPath
-      ? yield* resolveRealPathOrNearestAncestor(fs, path, normalizedCwd)
-      : normalizedCwd;
+  let realCwd = normalizedCwd;
+  if (path.isAbsolute(normalizedCwd) && !networkPath) {
+    const resolvedCwd = yield* resolveRealPathOrNearestAncestor(fs, path, normalizedCwd);
+    if (resolvedCwd.exhausted) {
+      return {
+        kind: "remote-invalid",
+        detail: "Workspace path exceeds maximum unresolved directory depth.",
+      };
+    }
+    realCwd = resolvedCwd.resolvedPath;
+  }
   const placeholderDetected =
     isRemotePlaceholderPath(rawCwd) ||
     isRemotePlaceholderPath(normalizedCwd) ||
@@ -589,18 +587,34 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
         detail: "Remote workspace project store is unavailable.",
       };
     }
+    const allRows = listResult.success;
+    const boundRealRoots = new Map<ProjectId, string>();
+    for (const row of allRows) {
+      if (Object.hasOwn(bindings, row.projectId) && !boundRealRoots.has(row.projectId)) {
+        const root = path.resolve(row.workspaceRoot);
+        const resolvedRoot =
+          path.isAbsolute(root) && !isNetworkPath(root)
+            ? (yield* resolveRealPathOrNearestAncestor(fs, path, root)).resolvedPath
+            : root;
+        boundRealRoots.set(row.projectId, resolvedRoot);
+      }
+    }
     const rowMatches = (row: ProjectStore.ProjectRow) => {
       const root = path.resolve(row.workspaceRoot);
+      const realRoot = boundRealRoots.get(row.projectId) ?? root;
       return (
         row.workspaceRoot === rawCwd ||
         root === normalizedCwd ||
         root === realCwd ||
+        realRoot === normalizedCwd ||
+        realRoot === realCwd ||
         (Object.hasOwn(bindings, row.projectId) &&
           (isSameOrInsidePath(path, root, normalizedCwd) ||
-            isSameOrInsidePath(path, root, realCwd)))
+            isSameOrInsidePath(path, root, realCwd) ||
+            isSameOrInsidePath(path, realRoot, normalizedCwd) ||
+            isSameOrInsidePath(path, realRoot, realCwd)))
       );
     };
-    const allRows = listResult.success;
     matchedProject =
       allRows.find(
         (row) =>

@@ -655,18 +655,20 @@ export async function connectWorkspace(
     if (abort.signal.aborted) return deny();
     const timeoutMs = execute.has(name) ? executeTimeoutMs : toolTimeoutMs;
     const isExecuteTool = execute.has(name);
+    const isEditTool = edit.has(name);
     const preparedArgs = policy.args(name, args, { injectProject });
     const requestedJobControlIds = jobControl.has(name)
       ? extractRequestedJobControlIds(name, record(preparedArgs))
       : [];
-    const execSeq = isExecuteTool ? tracker.beginExecute() : 0;
+    const opSeq = isExecuteTool ? tracker.beginExecute() : isEditTool ? tracker.beginMutation() : 0;
     let receivedResponse = false;
     let result: Record<string, unknown>;
     try {
       result = await send("tools/call", { name, arguments: preparedArgs }, false, timeoutMs);
       receivedResponse = true;
     } finally {
-      if (isExecuteTool) tracker.endExecute(execSeq, !receivedResponse || abort.signal.aborted);
+      if (isExecuteTool) tracker.endExecute(opSeq, !receivedResponse || abort.signal.aborted);
+      else if (isEditTool) tracker.endMutation(opSeq);
     }
     if (abort.signal.aborted) return deny();
     if (result.isError === true) {

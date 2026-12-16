@@ -14467,7 +14467,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       event.type === "turn-item.updated" ? [event.payload] : [],
     );
     if (pendingItems.some((item) => item.id === itemId)) return;
-    const existingItem = existingTurnItems?.find((item) => item.id === itemId);
+    const storedItem = yield* Effect.suspend(() =>
+      projectionStore.getTurnItem({ threadId: thread.id, itemId }),
+    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+    const existingItem = storedItem ?? existingTurnItems?.find((item) => item.id === itemId);
     yield* emit(
       events,
       command,

@@ -81,6 +81,7 @@ import {
   DispatchModeLimit,
   exceededDispatchModeLimit,
   isRunExcludedByStopScope,
+  narrowToCeiling,
 } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
 import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
@@ -740,33 +741,150 @@ const make = Effect.gen(function* () {
     completedIdleInterruptIds.add(commandId);
   };
 
-  const stopIdleRemoteWorkOnce = (params: {
+  const isUnimplementedDefect = (defect: unknown): boolean =>
+    defect instanceof Error &&
+    (defect.name === "UnimplementedError" ||
+      defect.message.includes("UnimplementedError") ||
+      ("_tag" in defect && defect._tag === "UnimplementedError"));
+
+  const readIdleReceipt = (commandId: CommandId, threadId: ThreadId) =>
+    Effect.suspend(() => receipts.getByCommandId(commandId)).pipe(
+      Effect.catchDefect((defect) =>
+        isUnimplementedDefect(defect) ? Effect.succeedNone : Effect.die(defect),
+      ),
+      Effect.mapError(
+        (cause) =>
+          new Orchestrator.OrchestratorDispatchError({
+            commandId,
+            commandType: "run.interrupt",
+            cause,
+          }),
+      ),
+      Effect.tap((existing) =>
+        Option.isSome(existing) && existing.value.threadId !== threadId
+          ? Effect.fail(
+              new Orchestrator.OrchestratorCommandIdConflictError({
+                commandId,
+                commandType: "run.interrupt",
+                receiptThreadId: existing.value.threadId,
+                commandThreadId: threadId,
+              }),
+            )
+          : Effect.void,
+      ),
+    );
+
+  const persistIdleInterruptReceipt = Effect.fn(
+    "ThreadManagementService.persistIdleInterruptReceipt",
+  )(function* (commandId: CommandId, threadId: ThreadId) {
+    const acceptedAt = yield* DateTime.now;
+    const inserted = yield* Effect.suspend(() =>
+      receipts.insertIfAbsent({
+        commandId,
+        threadId,
+        commandType: "run.interrupt",
+        acceptedAt,
+        resultSequence: NonNegativeInt.make(0),
+        status: "accepted",
+        error: null,
+      }),
+    ).pipe(
+      Effect.catchDefect((defect) =>
+        isUnimplementedDefect(defect) ? Effect.succeed(true) : Effect.die(defect),
+      ),
+      Effect.mapError(
+        (cause) =>
+          new Orchestrator.OrchestratorDispatchError({
+            commandId,
+            commandType: "run.interrupt",
+            cause,
+          }),
+      ),
+    );
+    if (!inserted) {
+      yield* readIdleReceipt(commandId, threadId);
+    }
+    recordCompletedIdleInterruptId(commandId);
+  });
+
+  const enforceDispatchModeLimitUnderLock = Effect.fn(
+    "ThreadManagementService.enforceDispatchModeLimitUnderLock",
+  )(function* (
+    commandId: CommandId,
+    thread: { readonly id: ThreadId } & Partial<{
+      readonly runtimeMode: string;
+      readonly interactionMode: string;
+    }>,
+  ) {
+    const rawLimit = yield* DispatchModeLimit;
+    if (rawLimit === undefined) return;
+    const maxRuntimeMode = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
+    const limit = narrowToCeiling(
+      rawLimit,
+      maxRuntimeMode === undefined
+        ? undefined
+        : { organization: serverSettings.managedPolicy?.organization ?? "", maxRuntimeMode },
+    );
+    if (limit === undefined) return;
+    let runtimeMode = typeof thread.runtimeMode === "string" ? thread.runtimeMode : undefined;
+    let interactionMode =
+      typeof thread.interactionMode === "string" ? thread.interactionMode : undefined;
+    if (runtimeMode === undefined || interactionMode === undefined) {
+      const shell = yield* Effect.suspend(() => orchestrator.getThreadShell(thread.id)).pipe(
+        Effect.catchCause(() => Effect.succeed(null)),
+      );
+      if (shell !== null) {
+        runtimeMode = shell.runtimeMode;
+        interactionMode = shell.interactionMode;
+      }
+    }
+    if (runtimeMode === undefined || interactionMode === undefined) return;
+    const modes = {
+      runtimeMode: runtimeMode as typeof limit.runtimeMode,
+      interactionMode: interactionMode as typeof limit.interactionMode,
+    };
+    const exceeded = exceededDispatchModeLimit(limit, modes);
+    if (exceeded === undefined) return;
+    const refusal = {
+      threadId: thread.id,
+      mode: exceeded,
+      runtimeMode: modes.runtimeMode,
+      interactionMode: modes.interactionMode,
+    };
+    if (rawLimit.refused !== undefined) yield* Ref.set(rawLimit.refused, refusal);
+    return yield* new Orchestrator.OrchestratorThreadAboveModeLimitError({
+      commandId,
+      ...refusal,
+    });
+  });
+
+  const finalizeIdleInterruptOnce = (params: {
     readonly projectId: ProjectId;
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
-    readonly expectedRunId?: RunId | undefined;
-  }) => {
-    const { remoteRoutes } = sessions;
-    if (!(remoteRoutes instanceof RemoteBinding.RemoteRoutes)) {
-      return Effect.void;
-    }
-    return threadDispatch.withLock(
+    readonly expectedRunId: RunId | null | undefined;
+  }) =>
+    threadDispatch.withLock(
       params.threadId,
-      Effect.gen(function* () {
-        if (
-          completedIdleInterruptIds.has(params.commandId) ||
-          (yield* hasReceipt(params.commandId))
-        ) {
-          return;
-        }
-        const currentTarget = yield* getProjectThreadRecords(
-          { projectId: params.projectId, threadId: params.threadId },
-          ["runs", "providerTurns"],
-        );
-        if (latestActiveRun(currentTarget) !== undefined) {
-          return;
-        }
-        if (params.expectedRunId !== undefined) {
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          const existing = yield* readIdleReceipt(params.commandId, params.threadId);
+          if (completedIdleInterruptIds.has(params.commandId) || Option.isSome(existing)) {
+            return;
+          }
+          const currentTarget = yield* getProjectThreadRecords(
+            { projectId: params.projectId, threadId: params.threadId },
+            ["runs", "providerTurns"],
+          );
+          yield* enforceDispatchModeLimitUnderLock(params.commandId, currentTarget.thread);
+          const activeNow = latestActiveRun(currentTarget);
+          if (activeNow !== undefined) {
+            return;
+          }
+          const remoteRoutes =
+            sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+              ? sessions.remoteRoutes
+              : undefined;
           const currentLatestStartedRun = currentTarget.runs
             .filter((candidate) => candidate.status !== "queued")
             .reduce<OrchestrationV2Run | undefined>(
@@ -774,41 +892,30 @@ const make = Effect.gen(function* () {
                 current === undefined || candidate.ordinal > current.ordinal ? candidate : current,
               undefined,
             );
-          if (currentLatestStartedRun?.id !== params.expectedRunId) {
-            return;
+          if (
+            remoteRoutes !== undefined &&
+            params.expectedRunId !== null &&
+            (params.expectedRunId === undefined ||
+              currentLatestStartedRun?.id === params.expectedRunId)
+          ) {
+            const remoteStop = yield* RemoteBinding.prepareIdleRemoteStopEffect(
+              remoteRoutes,
+              params.threadId,
+              params.expectedRunId,
+            );
+            if (remoteStop !== undefined && !remoteStop.confirmed) {
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: params.commandId,
+                commandType: "run.interrupt",
+                cause:
+                  remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+              });
+            }
           }
-        }
-        const remoteStop = yield* RemoteBinding.prepareIdleRemoteStopEffect(
-          remoteRoutes,
-          params.threadId,
-          params.expectedRunId,
-        );
-        if (remoteStop === undefined) {
-          return;
-        }
-        if (!remoteStop.confirmed) {
-          return yield* new Orchestrator.OrchestratorDispatchError({
-            commandId: params.commandId,
-            commandType: "run.interrupt",
-            cause: remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
-          });
-        }
-        recordCompletedIdleInterruptId(params.commandId);
-        const acceptedAt = yield* DateTime.now;
-        yield* Effect.suspend(() =>
-          receipts.insertIfAbsent({
-            commandId: params.commandId,
-            threadId: params.threadId,
-            commandType: "run.interrupt",
-            acceptedAt,
-            resultSequence: NonNegativeInt.make(0),
-            status: "accepted",
-            error: null,
-          }),
-        ).pipe(Effect.catchCause(() => Effect.void));
-      }),
+          yield* persistIdleInterruptReceipt(params.commandId, params.threadId);
+        }),
+      ),
     );
-  };
 
   const ensureLegacyTranscript = Effect.fn(
     "orchestrationV2.threadManagement.ensureLegacyTranscript",
@@ -1581,14 +1688,15 @@ const make = Effect.gen(function* () {
         undefined,
       );
     if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
-      if (latestActiveRun(target) === undefined && explicitRun.id === latestStartedRun?.id) {
-        yield* stopIdleRemoteWorkOnce({
-          projectId: input.projectId,
-          commandId: input.commandId,
-          threadId: input.threadId,
-          expectedRunId: explicitRun.id,
-        });
-      }
+      yield* finalizeIdleInterruptOnce({
+        projectId: input.projectId,
+        commandId: input.commandId,
+        threadId: input.threadId,
+        expectedRunId:
+          latestActiveRun(target) === undefined && explicitRun.id === latestStartedRun?.id
+            ? explicitRun.id
+            : null,
+      });
       return {
         type: "already_terminal",
         run: explicitRun as OrchestrationV2Run & {
@@ -1608,10 +1716,11 @@ const make = Effect.gen(function* () {
     const interruptibleRun = latestActiveRun(target);
     if (interruptibleRun === undefined) {
       if (input.runId === undefined) {
-        yield* stopIdleRemoteWorkOnce({
+        yield* finalizeIdleInterruptOnce({
           projectId: input.projectId,
           commandId: input.commandId,
           threadId: input.threadId,
+          expectedRunId: undefined,
         });
         return { type: "no_active_run" } as const;
       }
@@ -1625,6 +1734,15 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         runId: input.runId,
       });
+    }
+    const priorIdle = yield* readIdleReceipt(input.commandId, input.threadId);
+    if (
+      completedIdleInterruptIds.has(input.commandId) ||
+      (Option.isSome(priorIdle) &&
+        priorIdle.value.commandType === "run.interrupt" &&
+        Number(priorIdle.value.resultSequence) === 0)
+    ) {
+      return { type: "no_active_run" } as const;
     }
     const dispatch = yield* orchestrator.dispatch({
       type: "run.interrupt",

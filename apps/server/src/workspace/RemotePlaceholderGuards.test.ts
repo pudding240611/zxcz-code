@@ -792,6 +792,10 @@ effectIt.effect(
       const remoteSymlinkDir = p.join(nativeParent, "worktrees-to-placeholder");
       yield* fs.symlink(env.retiredRoot, retiredSymlinkDir);
       yield* fs.symlink(env.placeholder, remoteSymlinkDir);
+      const deepRetiredDest = p.join(
+        retiredSymlinkDir,
+        ...Array.from({ length: 68 }, (_, i) => `seg-${i}`),
+      );
       yield* Effect.gen(function* () {
         const driver = yield* makeGitVcsDriverCore();
         for (const worktreesDirectory of [
@@ -799,6 +803,7 @@ effectIt.effect(
           env.retiredRoot,
           retiredSymlinkDir,
           remoteSymlinkDir,
+          deepRetiredDest,
         ]) {
           const err = yield* Effect.flip(
             driver.createWorktree(

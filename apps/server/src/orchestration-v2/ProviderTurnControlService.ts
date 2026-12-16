@@ -28,6 +28,8 @@ import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
+let remoteStopWarningEventSeq = 0;
+
 const yieldToRuntime = Effect.yieldNow.pipe(
   Effect.andThen(
     Effect.promise(
@@ -328,7 +330,7 @@ export const layer: Layer.Layer<
                 events: [
                   {
                     id: EventId.make(
-                      `event:remote-stop-unconfirmed:${targetRun.id}:${DateTime.toEpochMillis(now)}`,
+                      `event:remote-stop-unconfirmed:${targetRun.id}:${DateTime.toEpochMillis(now)}:${++remoteStopWarningEventSeq}`,
                     ),
                     type: "turn-item.updated",
                     threadId: input.threadId,
