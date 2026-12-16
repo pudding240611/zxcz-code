@@ -2373,9 +2373,7 @@ effectIt.effect(
                 id: req.id,
                 result: {
                   ...(phase === "read_files" ? { error: "read denied" } : {}),
-                  content: [
-                    { type: "text", text: "files:\n  [0]\n    content: ok\n    path: a.ts\n" },
-                  ],
+                  content: [{ type: "text", text: "==> a.ts:1-1 of 1 (read_revision 5)\nok\n" }],
                 },
               });
             }
@@ -2411,6 +2409,21 @@ effectIt.effect(
               readRemoteLocalStatusIfRemote(fixture.placeholder, { transport: errTransport }),
             );
             expect(localErr._tag).toBe("GitCommandError");
+            if (phase === "gateway") {
+              const okFile = yield* readRemoteDiffFileContentsIfRemote(
+                {
+                  cwd: fixture.placeholder,
+                  sourceKind: "working-tree",
+                  changeType: "new",
+                  baseRef: null,
+                  headRef: null,
+                  oldPath: "a.ts",
+                  newPath: "a.ts",
+                },
+                { transport: errTransport },
+              );
+              expect(okFile).toEqual({ oldContents: "", newContents: "ok\n" });
+            }
           }
         }
 
@@ -2743,6 +2756,120 @@ effectIt.effect(
           expect(partialDelPreview?.incomplete).toBe(true);
           expect(br?.diff).toContain("deleted file mode 100644");
           expect(br?.diff).not.toContain("+b");
+        }
+
+        // 5. Dual-missing overlapping patches with nonzero stats mark truncated & incomplete across whitespace modes.
+        const dualMissingTransport = makeMcpFetch((tool, args) => {
+          if (tool === "read_git_log") {
+            return {
+              text: [
+                "commits:",
+                "  [0]",
+                `    hash: ${headSha}`,
+                "    author_date: 2026-12-16T00:00:00Z",
+                "    subject: feat",
+                "    refs:",
+                "      [0]",
+                "        HEAD",
+                "      [1]",
+                "        feat/dual-missing",
+                "  [1]",
+                `    hash: ${baseSha}`,
+                "    author_date: 2026-12-15T00:00:00Z",
+                "    subject: base",
+                "    refs:",
+                "      [0]",
+                "        main",
+                "count: 2",
+                "truncated: false",
+              ].join("\n"),
+            };
+          }
+          const scope = args.scope as { kind?: string } | undefined;
+          if (scope?.kind === "committed") {
+            return {
+              text: JSON.stringify({
+                diff: { has_more: false, truncated: false, files: [] },
+                files: [
+                  {
+                    path: "a.txt",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 1,
+                  },
+                  {
+                    path: "b.txt",
+                    previous_path: null,
+                    status: "added",
+                    kind: "tracked",
+                    additions: 2,
+                    deletions: 0,
+                  },
+                ],
+                summary: {
+                  branch: "feat/dual-missing",
+                  head: { commit: headSha },
+                  non_git_project: false,
+                },
+              }),
+            };
+          }
+          return {
+            text: JSON.stringify({
+              diff: { has_more: false, truncated: false, files: [] },
+              files: [
+                {
+                  path: "a.txt",
+                  previous_path: null,
+                  status: "deleted",
+                  kind: "tracked",
+                  additions: 0,
+                  deletions: 2,
+                },
+                {
+                  path: "b.txt",
+                  previous_path: null,
+                  status: "modified",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 1,
+                },
+              ],
+              summary: {
+                branch: "feat/dual-missing",
+                head: { commit: headSha },
+                non_git_project: false,
+              },
+            }),
+          };
+        });
+
+        for (const ignoreWhitespace of [false, true] as const) {
+          const dualMissingPreview = yield* readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder, sourceKind: "branch-range", ignoreWhitespace },
+            { transport: dualMissingTransport },
+          );
+          const br = dualMissingPreview?.sources.find((s) => s.kind === "branch-range");
+          expect(br?.files).toEqual([
+            {
+              path: "a.txt",
+              previousPath: null,
+              changeType: "deleted",
+              additions: 0,
+              deletions: 2,
+            },
+            {
+              path: "b.txt",
+              previousPath: null,
+              changeType: "new",
+              additions: 2,
+              deletions: 0,
+            },
+          ]);
+          expect(br?.truncated).toBe(true);
+          expect(dualMissingPreview?.incomplete).toBe(true);
         }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),

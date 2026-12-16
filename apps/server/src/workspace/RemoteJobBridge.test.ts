@@ -10573,6 +10573,97 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
         output: "running\njob_id: wc_job_a\nrunning\njob_id: wc_job_b",
       }),
     ],
+    [
+      "contradictory-json-aliases",
+      JSON.stringify({
+        status: "running",
+        state: "completed",
+        output: "running\ncommand_execution_state: running\njob_id: wc_job_a",
+      }),
+    ],
+    [
+      "attributed-contradictory-aliases",
+      JSON.stringify({
+        job_id: "wc_job_a",
+        status: "running",
+        state: "completed",
+      }),
+    ],
+    [
+      "attributed-active-with-exit-code",
+      JSON.stringify({
+        job_id: "wc_job_a",
+        status: "running",
+        exit_code: 0,
+      }),
+    ],
+    [
+      "idless-job-active-with-exit",
+      JSON.stringify({
+        job: {
+          status: "running",
+          exit_code: 0,
+          output: "running\njob_id: wc_job_a",
+        },
+      }),
+    ],
+    [
+      "idless-data-job-active-with-exit",
+      JSON.stringify({
+        output: {
+          job: {
+            status: "running",
+            exit_code: 0,
+            output: "running\njob_id: wc_job_a",
+          },
+        },
+      }),
+    ],
+    [
+      "active-root-completed-idless-job",
+      JSON.stringify({
+        status: "running",
+        job: {
+          status: "completed",
+          exit_code: 0,
+          output: "running\njob_id: wc_job_a",
+        },
+      }),
+    ],
+    [
+      "dual-active-root-and-idless-job",
+      JSON.stringify({
+        status: "running",
+        job: {
+          status: "running",
+          output: "running\njob_id: wc_job_a",
+        },
+      }),
+    ],
+    [
+      "idless-job-multi-block-terminal",
+      JSON.stringify({
+        job: {
+          status: "running",
+          output: "running\njob_id: wc_job_a\ncompleted; exit_code: 0",
+        },
+      }),
+    ],
+    [
+      "idless-job-multi-block-done-id",
+      JSON.stringify({
+        job: {
+          status: "running",
+          output: "running\njob_id: wc_job_a\ncompleted\njob_id: wc_job_done",
+        },
+      }),
+    ],
+    [
+      "stateless-wrapper-multi-block",
+      JSON.stringify({
+        output: "running\njob_id: wc_job_a\ncompleted; exit_code: 0",
+      }),
+    ],
   ] as const) {
     let listCalledConflict = false;
     const rConflict = new RemoteRoutes();
@@ -10703,6 +10794,22 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       }),
     );
     const parseSpy = vi.spyOn(JSON, "parse");
+    const origIncludes = Array.prototype.includes as (
+      this: unknown[],
+      searchElement: unknown,
+      fromIndex?: number,
+    ) => boolean;
+    let bulkIncludesCalls = 0;
+    const includesSpy = vi.spyOn(Array.prototype, "includes").mockImplementation(function (
+      this: unknown[],
+      searchElement: unknown,
+      fromIndex?: number,
+    ) {
+      if (typeof searchElement === "string" && searchElement.startsWith("wc_job_bulk_")) {
+        bulkIncludesCalls += 1;
+      }
+      return origIncludes.call(this, searchElement, fromIndex);
+    });
     try {
       await pxBulk.handle({
         method: "tools/call",
@@ -10712,8 +10819,10 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       const nestedParses = parseSpy.mock.calls.filter(([arg]) =>
         String(arg).includes("wc_job_bulk_0"),
       ).length;
+      includesSpy.mockRestore();
       parseSpy.mockRestore();
       expect(nestedParses).toBeLessThanOrEqual(8);
+      expect(bulkIncludesCalls).toBe(0);
     }
     expect(pxBulk.exportPendingState().activeJobIds).toHaveLength(250);
     pxBulk.close();

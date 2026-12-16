@@ -266,6 +266,7 @@ function classifyRecordExplicitState(
   }
   if (rawValues.length === 0) return "none";
   let sawInvalid = false;
+  let sawActive = false;
   let sawTerminal = false;
   for (const value of rawValues) {
     if (typeof value !== "string") {
@@ -273,14 +274,18 @@ function classifyRecordExplicitState(
       continue;
     }
     const normalized = value.trim().toLowerCase();
-    if (ACTIVE_STATES.has(normalized)) return "active";
-    if (TERMINAL_STATES.has(normalized)) {
+    if (ACTIVE_STATES.has(normalized)) {
+      sawActive = true;
+    } else if (TERMINAL_STATES.has(normalized)) {
       sawTerminal = true;
     } else {
       sawInvalid = true;
     }
   }
-  if (sawInvalid) return "invalid";
+  if (sawInvalid || (sawActive && (sawTerminal || hasFiniteExitCode(record)))) {
+    return "invalid";
+  }
+  if (sawActive) return "active";
   return sawTerminal ? "terminal" : "none";
 }
 
@@ -412,8 +417,10 @@ function extractJobIdsFromHeaderLines(
   options?: { readonly allowNextHintFallback?: boolean | undefined },
 ): ReadonlyArray<string> {
   const explicitIds: string[] = [];
-  const pushValid = (target: string[], candidate: string | undefined) => {
-    if (candidate && isValidRemoteJobId(candidate) && !target.includes(candidate)) {
+  const explicitSeen = new Set<string>();
+  const pushValid = (target: string[], targetSeen: Set<string>, candidate: string | undefined) => {
+    if (candidate && isValidRemoteJobId(candidate) && !targetSeen.has(candidate)) {
+      targetSeen.add(candidate);
       target.push(candidate);
     }
   };
@@ -421,13 +428,14 @@ function extractJobIdsFromHeaderLines(
     const trimmed = line.trim();
     const jobIdMatch = /^job_id:\s*(wc_job_[A-Za-z0-9_-]+)\s*$/.exec(trimmed);
     if (jobIdMatch) {
-      pushValid(explicitIds, jobIdMatch[1]);
+      pushValid(explicitIds, explicitSeen, jobIdMatch[1]);
     }
   }
   if (explicitIds.length > 0 || !options?.allowNextHintFallback) {
     return explicitIds;
   }
   const hintIds: string[] = [];
+  const hintSeen = new Set<string>();
   for (const line of headerLines) {
     const trimmed = line.trim();
     if (/^next:\s*observe_jobs\b/.test(trimmed)) {
@@ -438,7 +446,7 @@ function extractJobIdsFromHeaderLines(
           if (Array.isArray(parsedItems)) {
             for (const entry of parsedItems) {
               const id = asJsonRecord(entry)?.job_id;
-              if (typeof id === "string") pushValid(hintIds, id);
+              if (typeof id === "string") pushValid(hintIds, hintSeen, id);
             }
             continue;
           }
@@ -447,7 +455,7 @@ function extractJobIdsFromHeaderLines(
         }
       }
       for (const match of trimmed.match(JOB_ID_PATTERN) ?? []) {
-        pushValid(hintIds, match);
+        pushValid(hintIds, hintSeen, match);
       }
     }
   }
@@ -506,13 +514,15 @@ function collectExecuteJobIdsFromText(
   preparsedEnvelope?: GatewayJsonEnvelope,
 ): void {
   if (!text || depth >= 4) return;
-  const pushValid = (target: string[], candidate: unknown) => {
-    if (
-      typeof candidate === "string" &&
-      isValidRemoteJobId(candidate.trim()) &&
-      !target.includes(candidate.trim())
-    ) {
-      target.push(candidate.trim());
+  const explicitSet = new Set(explicitIds);
+  const hintSet = new Set(hintIds);
+  const ownedSet = new Set(ownedIds);
+  const pushValid = (target: string[], targetSet: Set<string>, candidate: unknown) => {
+    if (typeof candidate !== "string") return;
+    const trimmed = candidate.trim();
+    if (isValidRemoteJobId(trimmed) && !targetSet.has(trimmed)) {
+      targetSet.add(trimmed);
+      target.push(trimmed);
     }
   };
   const envelope =
@@ -543,8 +553,8 @@ function collectExecuteJobIdsFromText(
       const invalidId = hasInvalidRecordIdField(record, isWrapper);
       const validId = invalidId ? undefined : extractValidRecordId(record);
       if (validId !== undefined) {
-        pushValid(explicitIds, validId);
-        if (allowOwned) pushValid(ownedIds, validId);
+        pushValid(explicitIds, explicitSet, validId);
+        if (allowOwned) pushValid(ownedIds, ownedSet, validId);
       }
       if (
         !invalidId &&
@@ -564,7 +574,8 @@ function collectExecuteJobIdsFromText(
           depth + 1,
           subEnvelope,
         );
-        const allSubIds = [...subExplicit, ...subHint.filter((id) => !subExplicit.includes(id))];
+        const subExplicitSet = new Set(subExplicit);
+        const allSubIds = [...subExplicit, ...subHint.filter((id) => !subExplicitSet.has(id))];
         const subStates =
           allSubIds.length > 0
             ? evaluateObservedJobStates(
@@ -577,7 +588,7 @@ function collectExecuteJobIdsFromText(
             : undefined;
         for (const subId of allSubIds) {
           if (subStates?.get(subId) !== "terminal") {
-            pushValid(hintIds, subId);
+            pushValid(hintIds, hintSet, subId);
           }
         }
       }
@@ -589,6 +600,7 @@ function collectExecuteJobIdsFromText(
     const blockExplicit = extractJobIdsFromHeaderLines(block.lines, {
       allowNextHintFallback: false,
     });
+    const blockExplicitSet = new Set(blockExplicit);
     const blockAll = extractJobIdsFromHeaderLines(block.lines, {
       allowNextHintFallback: true,
     });
@@ -601,21 +613,21 @@ function collectExecuteJobIdsFromText(
       const canGrantPlainOwned =
         allowOwned && leadingBlocks.length === 1 && blockState === "active" && !blockInvalid;
       for (const id of blockExplicit) {
-        pushValid(explicitIds, id);
-        if (canGrantPlainOwned) pushValid(ownedIds, id);
+        pushValid(explicitIds, explicitSet, id);
+        if (canGrantPlainOwned) pushValid(ownedIds, ownedSet, id);
       }
       for (const id of blockAll) {
-        if (!blockExplicit.includes(id)) {
-          pushValid(hintIds, id);
+        if (!blockExplicitSet.has(id)) {
+          pushValid(hintIds, hintSet, id);
           if (canGrantPlainOwned && blockExplicit.length === 0) {
-            pushValid(ownedIds, id);
+            pushValid(ownedIds, ownedSet, id);
           }
         }
       }
     } else {
       if (blockState === "active" || blockInvalid) {
         for (const id of blockAll) {
-          pushValid(hintIds, id);
+          pushValid(hintIds, hintSet, id);
         }
       }
     }
@@ -771,6 +783,7 @@ function evaluateObservedJobStates(
 ): ReadonlyMap<string, EvaluatedObservedJobState> {
   const states = new Map<string, EvaluatedObservedJobState>();
   if (candidateIds.length === 0) return states;
+  const candidateIdSet = new Set(candidateIds);
 
   const markAllCandidates = (state: EvaluatedObservedJobState) => {
     for (const candidateId of candidateIds) {
@@ -904,7 +917,7 @@ function evaluateObservedJobStates(
       }
 
       if (!isWrapper && explicitRecordId !== undefined) {
-        if (candidateIds.includes(explicitRecordId)) {
+        if (candidateIdSet.has(explicitRecordId)) {
           if (jobClass === "active") {
             mergeEvaluatedJobState(states, explicitRecordId, "active");
           } else if (recordFailed || jobClass === "invalid") {
@@ -917,7 +930,7 @@ function evaluateObservedJobStates(
           }
         }
         if (recordOutput !== undefined) {
-          if (candidateIds.includes(explicitRecordId)) {
+          if (candidateIdSet.has(explicitRecordId)) {
             const nestedOwn = evaluateObservedJobStates(
               recordOutput,
               [explicitRecordId],
@@ -1006,7 +1019,7 @@ function evaluateObservedJobStates(
         if (recordFailed || jobClass === "invalid") {
           markAllCandidates("invalid");
         } else if (jobClass === "active") {
-          if (candidateIds.includes(explicitRecordId)) {
+          if (candidateIdSet.has(explicitRecordId)) {
             mergeEvaluatedJobState(states, explicitRecordId, "active");
           }
           if (allJsonExplicitIds.size > 1) {
@@ -1014,12 +1027,12 @@ function evaluateObservedJobStates(
           }
         } else if (
           (jobClass === "terminal" || (jobClass === "none" && hasFiniteExitCode(record))) &&
-          candidateIds.includes(explicitRecordId)
+          candidateIdSet.has(explicitRecordId)
         ) {
           mergeEvaluatedJobState(states, explicitRecordId, "terminal");
         }
         if (recordOutput !== undefined) {
-          if (candidateIds.includes(explicitRecordId)) {
+          if (candidateIdSet.has(explicitRecordId)) {
             const nestedOwn = evaluateObservedJobStates(
               recordOutput,
               [explicitRecordId],
@@ -1081,7 +1094,7 @@ function evaluateObservedJobStates(
         }
         continue;
       }
-      const relevantIds = block.explicitIds.filter((id) => candidateIds.includes(id));
+      const relevantIds = block.explicitIds.filter((id) => candidateIdSet.has(id));
       if (relevantIds.length === 0) continue;
       for (const jobId of relevantIds) {
         if (classified === "active") {
@@ -1107,6 +1120,7 @@ function evaluateObservedJobStates(
       const hintHeaderIds = extractJobIdsFromHeaderLines(block.lines, {
         allowNextHintFallback: true,
       });
+      const hintHeaderIdSet = new Set(hintHeaderIds);
       const classified = classifyHeaderState(block.lines);
       const headerInvalid =
         hasInvalidStateHeaderLine(block.lines) ||
@@ -1114,7 +1128,7 @@ function evaluateObservedJobStates(
         (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
       if (classified === "active") {
         for (const jobId of candidateIds) {
-          if (hintHeaderIds.length === 0 || hintHeaderIds.includes(jobId)) {
+          if (hintHeaderIdSet.size === 0 || hintHeaderIdSet.has(jobId)) {
             mergeEvaluatedJobState(states, jobId, "active");
           }
         }
@@ -1125,7 +1139,7 @@ function evaluateObservedJobStates(
         leadingBlocks.length === 1 &&
         candidateIds.length === 1 &&
         !options?.requireExplicitJobIdForTerminal &&
-        (hintHeaderIds.includes(candidateIds[0]!) || hintHeaderIds.length === 0)
+        (hintHeaderIdSet.has(candidateIds[0]!) || hintHeaderIdSet.size === 0)
       ) {
         mergeEvaluatedJobState(states, candidateIds[0]!, "terminal");
       }
@@ -1226,6 +1240,7 @@ function parsePlainListJobsText(sourceText: string): {
   readonly totalRowCount: number;
 } {
   const ids: string[] = [];
+  const seenIds = new Set<string>();
   let truncated = false;
   let sawRow = false;
   let totalRowCount = 0;
@@ -1243,7 +1258,8 @@ function parsePlainListJobsText(sourceText: string): {
       sawRow = true;
       totalRowCount += 1;
       const state = rowMatch[2].toLowerCase();
-      if (ACTIVE_STATES.has(state) && !ids.includes(id)) {
+      if (ACTIVE_STATES.has(state) && !seenIds.has(id)) {
+        seenIds.add(id);
         ids.push(id);
       } else if (!ACTIVE_STATES.has(state) && !TERMINAL_STATES.has(state)) {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
@@ -1300,6 +1316,7 @@ function parseJsonJobsArray(
   rawJobs: ReadonlyArray<unknown>,
 ): { readonly ok: true; readonly ids: ReadonlyArray<string> } | { readonly ok: false } {
   const ids: string[] = [];
+  const seenIds = new Set<string>();
   for (const rawJob of rawJobs) {
     const record = asJsonRecord(rawJob);
     const invalidId = hasInvalidRecordIdField(record, false);
@@ -1315,7 +1332,8 @@ function parseJsonJobsArray(
     ) {
       return { ok: false };
     }
-    if (jobState === "active" && !ids.includes(id)) {
+    if (jobState === "active" && !seenIds.has(id)) {
+      seenIds.add(id);
       ids.push(id);
     }
   }
@@ -1362,11 +1380,12 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
           return { available: true, ok: false, truncated: false, ids: [] };
         }
         const parsedRootJobs = parseJsonJobsArray(root.jobs);
+        const innerIdSet = new Set(inner.ids);
         if (
           !parsedRootJobs.ok ||
           inner.totalRowCount !== root.jobs.length ||
           parsedRootJobs.ids.length !== inner.ids.length ||
-          !parsedRootJobs.ids.every((id) => inner.ids.includes(id))
+          !parsedRootJobs.ids.every((id) => innerIdSet.has(id))
         ) {
           return { available: true, ok: false, truncated: false, ids: [] };
         }
@@ -1405,6 +1424,7 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
         return { available: true, ok: false, truncated: false, ids: [] };
       }
       const nestedText = parsePlainListJobsText(data.output);
+      const nestedIdSet = new Set(nestedText.ids);
       const combinedTruncated = finalTruncated || nestedText.truncated;
       if (
         !nestedText.ok ||
@@ -1412,7 +1432,7 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
         hasContradictoryMatchedCount(root.matched_count, data.jobs.length, combinedTruncated) ||
         nestedText.totalRowCount !== data.jobs.length ||
         parsedJobs.ids.length !== nestedText.ids.length ||
-        !parsedJobs.ids.every((id) => nestedText.ids.includes(id))
+        !parsedJobs.ids.every((id) => nestedIdSet.has(id))
       ) {
         return { available: true, ok: false, truncated: false, ids: [] };
       }
@@ -1750,25 +1770,31 @@ export function createRemoteJobTracker(input: {
             !innerIdInfo.explicit ||
             innerIdInfo.ids.length === 0 ||
             !innerStates ||
-            !innerIdInfo.ids.every((id) => innerStates.get(id) === "active")
+            !innerIdInfo.ids.every((id) => innerStates.get(id) === "active") ||
+            recClass === "terminal" ||
+            recClass === "invalid" ||
+            hasFiniteExitCode(rec) ||
+            recFailed
           ) {
             hasUnattributedJobItems = true;
           }
         }
-        if (recClass === "active") {
-          hasUnattributedWrapperActive = true;
-          if (isWrapper) {
+        if (!isJobsItem) {
+          if (recClass === "active") {
+            hasUnattributedWrapperActive = true;
             unattributedActiveWrapperCount += 1;
           }
-        }
-        if (
-          isWrapper &&
-          (recClass === "terminal" || recClass === "invalid" || hasFiniteExitCode(rec) || recFailed)
-        ) {
-          hasUnattributedWrapperTerminalOrFailure = true;
-        }
-        if (typeof rec.output === "string" && rec.output.trim().length > 0) {
-          wrapperTextOutputs.push(rec.output);
+          if (
+            recClass === "terminal" ||
+            recClass === "invalid" ||
+            hasFiniteExitCode(rec) ||
+            recFailed
+          ) {
+            hasUnattributedWrapperTerminalOrFailure = true;
+          }
+          if (typeof rec.output === "string" && rec.output.trim().length > 0) {
+            wrapperTextOutputs.push(rec.output);
+          }
         }
       }
     }
@@ -1803,6 +1829,8 @@ export function createRemoteJobTracker(input: {
     const inspectNestedText = (
       nestedText: string,
       includeTopErrorProof: boolean,
+      checkContainerConflicts: boolean,
+      recIsUnattributedActive: boolean,
       recOwnId: string | undefined,
     ) => {
       const nestedEnvelope = parseGatewayJsonEnvelope(nestedText);
@@ -1854,7 +1882,7 @@ export function createRemoteJobTracker(input: {
             hasNestedTerminalOrForeignHeader = true;
           }
           if (
-            includeTopErrorProof &&
+            (includeTopErrorProof || checkContainerConflicts) &&
             hasUnattributedWrapperActive &&
             (nested.hasTerminalState ||
               nested.hasExitCode ||
@@ -1934,6 +1962,9 @@ export function createRemoteJobTracker(input: {
         }
       }
       const leadingBlocks = extractLeadingHeaderBlocks(nestedText);
+      if (leadingBlocks.length > 1) {
+        hasUncertainNestedWork = true;
+      }
       if (
         leadingBlocks.some(
           (block) =>
@@ -1953,9 +1984,10 @@ export function createRemoteJobTracker(input: {
         hasNestedTerminalOrForeignHeader = true;
       }
       if (
-        includeTopErrorProof &&
+        (includeTopErrorProof || checkContainerConflicts) &&
         hasUnattributedWrapperActive &&
         (leadingBlocks.length > 1 ||
+          (recIsUnattributedActive && !sawAttributedRecord && leadingBlocks.length === 0) ||
           leadingBlocks.some(
             (block) =>
               classifyHeaderState(block.lines) !== "active" ||
@@ -2002,15 +2034,25 @@ export function createRemoteJobTracker(input: {
     };
 
     const seenOutputs = new Set<string>();
-    for (const { rec, isWrapper } of typedRecords) {
+    for (const { rec, isWrapper, isJobsItem } of typedRecords) {
       if (typeof rec.output !== "string" || rec.output.trim().length === 0) continue;
-      if (seenOutputs.has(rec.output)) continue;
-      seenOutputs.add(rec.output);
       const isWrapperOutput = rec === envelope.root || rec === envelope.data;
       const recOwnId = hasInvalidRecordIdField(rec, isWrapper)
         ? undefined
         : extractValidRecordId(rec);
-      inspectNestedText(rec.output, isWrapperOutput, recOwnId);
+      const recClass = isWrapper ? classifyWrapperState(rec) : classifyRecordExplicitState(rec);
+      const checkContainerConflicts = !isJobsItem && recOwnId === undefined;
+      const recIsUnattributedActive = checkContainerConflicts && recClass === "active";
+      const dedupeKey = `${recOwnId ?? ""}\0${isWrapperOutput ? 1 : 0}\0${checkContainerConflicts ? 1 : 0}\0${recIsUnattributedActive ? 1 : 0}\0${rec.output}`;
+      if (seenOutputs.has(dedupeKey)) continue;
+      seenOutputs.add(dedupeKey);
+      inspectNestedText(
+        rec.output,
+        isWrapperOutput,
+        checkContainerConflicts,
+        recIsUnattributedActive,
+        recOwnId,
+      );
     }
 
     const inspectedRecords = typedRecords.map(({ rec }) => rec);
@@ -2565,6 +2607,8 @@ export function createRemoteJobTracker(input: {
       }
 
       const newlyDiscoveredIds: string[] = [];
+      const newlyDiscoveredSet = new Set<string>();
+      const actionableIdSet = new Set(actionableIds);
       const actionableStillUnconfirmed = actionableIds.filter((id) => unconfirmedIds.has(id));
       const needRecheck = actionableStillUnconfirmed.some((id) => !activelyObserved.has(id));
       if (needRecheck && input.rawToolNames.has("call_runtime_tool") && hasBudget()) {
@@ -2578,7 +2622,8 @@ export function createRemoteJobTracker(input: {
             setJobActive(id);
             const wasConfirmed = confirmedIds.delete(id);
             unconfirmedIds.add(id);
-            if (!actionableIds.includes(id) && !wasConfirmed && !newlyDiscoveredIds.includes(id)) {
+            if (!actionableIdSet.has(id) && !wasConfirmed && !newlyDiscoveredSet.has(id)) {
+              newlyDiscoveredSet.add(id);
               newlyDiscoveredIds.push(id);
             }
           }
