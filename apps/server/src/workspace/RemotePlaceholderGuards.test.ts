@@ -988,5 +988,32 @@ effectIt.effect(
         ),
       );
       expect(shallowDanglingInspected.kind).toBe("remote-invalid");
+
+      // Multi-hop dangling symlink chains and dangling symlinks through alias directories fail closed.
+      const chainedLink = p.join(emptyCfgBase, "chained-dangling-link");
+      yield* fs.symlink(shallowDanglingSymlink, chainedLink);
+      const chainedInspected = yield* inspectRemoteWorkspaceCwd(chainedLink).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(chainedInspected.kind).toBe("remote-invalid");
+
+      const remoteRootAlias = p.join(emptyCfgBase, "remote-root-alias");
+      yield* fs.symlink(p.join(emptyCfgBase, ".zxcz-remote"), remoteRootAlias);
+      const viaAliasDangling = p.join(emptyCfgBase, "via-alias-dangling");
+      yield* fs.symlink(p.join(remoteRootAlias, "missing-proj2"), viaAliasDangling);
+      const viaAliasInspected = yield* inspectRemoteWorkspaceCwd(viaAliasDangling).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(viaAliasInspected.kind).toBe("remote-invalid");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

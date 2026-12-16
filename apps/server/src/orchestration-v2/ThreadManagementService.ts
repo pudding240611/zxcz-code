@@ -1502,7 +1502,10 @@ const make = Effect.gen(function* () {
                 cause: `Command ID was already used for ${prior.value.commandType}.`,
               });
             }
-            if (prior.value.status === "rejected") {
+            if (
+              prior.value.status === "rejected" &&
+              !CommandReceiptStore.isOrchestratorPendingRemoteStopError(prior.value.error)
+            ) {
               return yield* new Orchestrator.OrchestratorDispatchError({
                 commandId: command.commandId,
                 commandType: command.type,
@@ -1511,7 +1514,7 @@ const make = Effect.gen(function* () {
                   "Command rejected",
               });
             }
-            if (Number(prior.value.resultSequence) === 0) {
+            if (prior.value.status === "accepted" && Number(prior.value.resultSequence) === 0) {
               return { sequence: NonNegativeInt.make(0), storedEvents: [] };
             }
           }
@@ -2198,6 +2201,55 @@ const make = Effect.gen(function* () {
             }
             return { type: "no_active_run" } as const;
           }
+          if (CommandReceiptStore.isOrchestratorPendingRemoteStopError(priorIdle.value.error)) {
+            const rawOrchTarget = CommandReceiptStore.parseOrchestratorPendingRemoteStopTarget(
+              priorIdle.value.error,
+            );
+            const reservedOrchRunId = rawOrchTarget !== null ? RunId.make(rawOrchTarget) : null;
+            const activeNow = latestActiveRun(target);
+            if (
+              reservedOrchRunId !== null &&
+              activeNow !== undefined &&
+              activeNow.id === reservedOrchRunId &&
+              (input.runId === undefined || input.runId === reservedOrchRunId)
+            ) {
+              const dispatch = yield* orchestrator.dispatch({
+                type: "run.interrupt",
+                commandId: input.commandId,
+                threadId: input.threadId,
+                runId: activeNow.id,
+                ...(input.reason === undefined ? {} : { reason: input.reason }),
+              });
+              return { type: "interrupt_requested", run: activeNow, dispatch } as const;
+            }
+            const detail = "Remote runner did not confirm that running jobs stopped.";
+            yield* receipts
+              .upsert({
+                ...priorIdle.value,
+                status: "rejected",
+                error: detail,
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new Orchestrator.OrchestratorDispatchError({
+                      commandId: input.commandId,
+                      commandType: "run.interrupt",
+                      cause,
+                    }),
+                ),
+              );
+            recordPersistedIdleOutcome(input.commandId, {
+              threadId: input.threadId,
+              status: "rejected",
+              error: detail,
+            });
+            return yield* new Orchestrator.OrchestratorDispatchError({
+              commandId: input.commandId,
+              commandType: "run.interrupt",
+              cause: detail,
+            });
+          }
           if (priorIdle.value.status === "rejected") {
             return yield* new Orchestrator.OrchestratorDispatchError({
               commandId: input.commandId,
@@ -2207,7 +2259,10 @@ const make = Effect.gen(function* () {
                 "Command rejected",
             });
           }
-          if (Number(priorIdle.value.resultSequence) === 0) {
+          if (
+            priorIdle.value.status === "accepted" &&
+            Number(priorIdle.value.resultSequence) === 0
+          ) {
             recordPersistedIdleOutcome(input.commandId, {
               threadId: input.threadId,
               status: "accepted",

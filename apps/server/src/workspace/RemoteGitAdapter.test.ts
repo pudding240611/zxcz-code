@@ -785,8 +785,20 @@ effectIt.effect(
           { cwd: fixture.placeholder },
           { transport },
         );
+        expect(commits?.commits).toHaveLength(1);
+        expect(commits?.commits[0]?.sha).toBe(shaHead);
+        expect(commits?.truncated).toBe(false);
         expect(commits?.commits[0]?.subject).not.toContain(leakedUuid);
         expect(commits?.commits[0]?.subject).not.toContain("/Users/seattledev/repo");
+
+        // Unresolved explicit baseRef fails closed identically to getDiffPreview.
+        const missingBaseCommitErr = yield* Effect.flip(
+          readRemoteBranchCommitsIfRemote(
+            { cwd: fixture.placeholder, baseRef: "nonexistent-base" },
+            { transport },
+          ),
+        );
+        expect(missingBaseCommitErr._tag).toBe("GitCommandError");
 
         // Omitted baseRef resolves master automatically on feature branches.
         const branchPreview = yield* readRemoteDiffPreviewIfRemote(
@@ -1726,6 +1738,13 @@ effectIt.effect(
         expect(divergentPreview?.incomplete).toBe(true);
         expect(divergentBr?.truncated).toBe(true);
         expect(divergentBr?.mergeBase).toBeUndefined();
+
+        const divergentCommits = yield* readRemoteBranchCommitsIfRemote(
+          { cwd: fixture.placeholder },
+          { transport: divergentTransport },
+        );
+        expect(divergentCommits?.commits).toHaveLength(1);
+        expect(divergentCommits?.truncated).toBe(true);
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

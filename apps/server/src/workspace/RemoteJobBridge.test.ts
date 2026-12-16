@@ -5604,6 +5604,11 @@ effectIt.effect(
       const orchEventSinkLayer = EventSink.layerFromStores.pipe(
         Layer.provide(Layer.mergeAll(orchStoresLayer, orchDbLayer, ThreadViewers.layer)),
       );
+      const orchSessionsLayer = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+        remoteRoutes: orchRoutes,
+        get: () => Effect.succeedNone,
+      });
+      const orchSettingsLayer = ServerSettings.layerTest();
       const orchLayer = Orchestrator.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
@@ -5632,10 +5637,7 @@ effectIt.effect(
                 }),
             }),
             Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
-            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-              remoteRoutes: orchRoutes,
-              get: () => Effect.succeedNone,
-            }),
+            orchSessionsLayer,
             Layer.mock(ProviderSwitchService.ProviderSwitchServiceV2)({}),
             Layer.mock(RuntimePolicy.RuntimePolicyV2)({
               resolve: (input) =>
@@ -5645,16 +5647,24 @@ effectIt.effect(
                   cwd: input.thread.worktreePath ?? "/tmp/remote-orch-test",
                 }),
             }),
-            ServerSettings.layerTest(),
+            orchSettingsLayer,
             Layer.mock(TaskFolderStore.TaskFolderStore)({}),
             Layer.mock(ThreadForkService.ThreadForkServiceV2)({}),
           ),
         ),
       );
-      const orchTestLayer = Layer.fresh(Layer.mergeAll(orchDbLayer, orchStoresLayer, orchLayer));
+      const orchTmLayer = ThreadManagementService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(orchLayer, orchSessionsLayer, orchSettingsLayer, orchStoresLayer),
+        ),
+      );
+      const orchTestLayer = Layer.fresh(
+        Layer.mergeAll(orchDbLayer, orchStoresLayer, orchLayer, orchTmLayer),
+      );
 
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const tm = yield* ThreadManagementService.ThreadManagementService;
         const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
         const sql = yield* SqlClient.SqlClient;
         const tOrch = ThreadId.make("thread-orch-stop-reserve");
@@ -5854,8 +5864,453 @@ effectIt.effect(
           expect(cleanColReceipt.value.status).toBe("accepted");
           expect(cleanColReceipt.value.error).toBeNull();
         }
+
+        // 2d. Project-receipt collision when EventSink handles commit without pending remote work returns typed OrchestratorDispatchError (not Effect.die).
+        const cmdProjAfterClear = CommandId.make("cmd:orch-proj-after-clear");
+        yield* receipts.insertIfAbsent({
+          commandId: cmdProjAfterClear,
+          projectId,
+          commandType: "project.create",
+          acceptedAt: DateTime.makeUnsafe("2026-12-16T00:00:00Z"),
+          resultSequence: NonNegativeInt.make(1),
+          status: "accepted",
+          error: null,
+        });
+        const postClearProjErr = yield* Effect.flip(
+          orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: cmdProjAfterClear,
+            threadId: tCol,
+          }),
+        );
+        expect(postClearProjErr._tag).toBe("OrchestratorDispatchError");
+
+        // 2e. Public ThreadManagementService.dispatch & interruptThread recover same-run Orchestrator pending stop receipts
+        //     and permanently finalize superseded-run receipts instead of trapping on raw pending sentinels.
+        stoppedJobs.length = 0;
+        const tPubDisp = ThreadId.make("thread-pub-disp-recover");
+        const tPubInt = ThreadId.make("thread-pub-int-recover");
+        const tPubSup = ThreadId.make("thread-pub-int-superseded");
+        for (const [idx, tid] of [tPubDisp, tPubInt, tPubSup].entries()) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:pub:${idx}`),
+            threadId: tid,
+            projectId,
+            title: `Public ${idx}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`send:pub:${idx}:a`),
+            threadId: tid,
+            messageId: MessageId.make(`msg:pub:${idx}:a`),
+            text: "run A",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
+        const runPubDispA = (yield* orchestrator.getThreadProjection(tPubDisp)).runs.at(-1)!;
+        const runPubIntA = (yield* orchestrator.getThreadProjection(tPubInt)).runs.at(-1)!;
+        const runPubSupA = (yield* orchestrator.getThreadProjection(tPubSup)).runs.at(-1)!;
+
+        const bindAndRun = (
+          tid: ThreadId,
+          runId: RunId,
+          jobId: string,
+          sessionId: string,
+          remoteProj: string,
+        ) =>
+          Effect.gen(function* () {
+            const px = yield* makeJobProxy(jobId, sessionId);
+            const rel = orchRoutes.bind(tid, { ...binding, remoteProject: remoteProj }, px, runId);
+            yield* Effect.promise(() =>
+              px.handle({
+                method: "tools/call",
+                params: { name: "run_shell", arguments: { command: jobId } },
+              }),
+            );
+            rel();
+            return px;
+          });
+
+        const pxDisp = yield* bindAndRun(
+          tPubDisp,
+          runPubDispA.id,
+          "wc_job_pub_disp",
+          "s-pub-disp",
+          "agent:seattle:pub-disp",
+        );
+        const pxInt = yield* bindAndRun(
+          tPubInt,
+          runPubIntA.id,
+          "wc_job_pub_int",
+          "s-pub-int",
+          "agent:seattle:pub-int",
+        );
+        const pxSupA = yield* bindAndRun(
+          tPubSup,
+          runPubSupA.id,
+          "wc_job_pub_sup_a",
+          "s-pub-sup-a",
+          "agent:seattle:pub-sup-a",
+        );
+
+        yield* sql`
+          CREATE TEMP TRIGGER reject_pub_receipt_update
+          BEFORE UPDATE ON orchestration_command_receipts
+          BEGIN
+            SELECT RAISE(ABORT, 'pub update blocked');
+          END;
+        `;
+        const cmdPubDisp = CommandId.make("cmd:pub-disp-recover");
+        const dispFail = yield* Effect.flip(
+          tm.dispatch({
+            type: "run.interrupt",
+            commandId: cmdPubDisp,
+            threadId: tPubDisp,
+            runId: runPubDispA.id,
+          }),
+        );
+        expect(dispFail._tag).toBe("OrchestratorDispatchError");
+
+        const cmdPubInt = CommandId.make("cmd:pub-int-recover");
+        const intFail = yield* Effect.flip(
+          tm.interruptThread({
+            projectId,
+            commandId: cmdPubInt,
+            threadId: tPubInt,
+            runId: runPubIntA.id,
+          }),
+        );
+        expect(intFail._tag).toBe("OrchestratorDispatchError");
+
+        const cmdPubSup = CommandId.make("cmd:pub-sup-recover");
+        const supFail = yield* Effect.flip(
+          tm.interruptThread({
+            projectId,
+            commandId: cmdPubSup,
+            threadId: tPubSup,
+            runId: runPubSupA.id,
+          }),
+        );
+        expect(supFail._tag).toBe("OrchestratorDispatchError");
+        expect(stoppedJobs).toEqual(["wc_job_pub_disp", "wc_job_pub_int", "wc_job_pub_sup_a"]);
+        yield* sql`DROP TRIGGER reject_pub_receipt_update;`;
+
+        // Retry through ThreadManagementService.dispatch recovers Run A.
+        yield* tm.dispatch({
+          type: "run.interrupt",
+          commandId: cmdPubDisp,
+          threadId: tPubDisp,
+          runId: runPubDispA.id,
+        });
+        expect((yield* orchestrator.getThreadProjection(tPubDisp)).runs.at(-1)?.status).toBe(
+          "interrupted",
+        );
+
+        // Retry through ThreadManagementService.interruptThread (with runId omitted) recovers Run A.
+        const intRecovered = yield* tm.interruptThread({
+          projectId,
+          commandId: cmdPubInt,
+          threadId: tPubInt,
+        });
+        expect(intRecovered.type).toBe("interrupt_requested");
+        expect((yield* orchestrator.getThreadProjection(tPubInt)).runs.at(-1)?.status).toBe(
+          "interrupted",
+        );
+
+        // Settle superseded thread, start Run B with wc_job_pub_sup_b, then retry cmdPubSup via interruptThread.
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("cmd:pub-sup-settle-a"),
+          threadId: tPubSup,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:pub:sup:b"),
+          threadId: tPubSup,
+          messageId: MessageId.make("msg:pub:sup:b"),
+          text: "run B",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runPubSupB = (yield* orchestrator.getThreadProjection(tPubSup)).runs.at(-1)!;
+        const pxSupB = yield* bindAndRun(
+          tPubSup,
+          runPubSupB.id,
+          "wc_job_pub_sup_b",
+          "s-pub-sup-b",
+          "agent:seattle:pub-sup-b",
+        );
+        const supRetryErr = yield* Effect.flip(
+          tm.interruptThread({
+            projectId,
+            commandId: cmdPubSup,
+            threadId: tPubSup,
+          }),
+        );
+        expect(supRetryErr._tag).toBe("OrchestratorDispatchError");
+        expect(stoppedJobs).toEqual(["wc_job_pub_disp", "wc_job_pub_int", "wc_job_pub_sup_a"]);
+        const supReceipt = yield* receipts.getByCommandId(cmdPubSup);
+        expect(Option.isSome(supReceipt)).toBe(true);
+        if (Option.isSome(supReceipt)) {
+          expect(supReceipt.value.status).toBe("rejected");
+          expect(supReceipt.value.error).toBe(
+            "Remote runner did not confirm that running jobs stopped.",
+          );
+        }
+
+        pxDisp.close();
+        pxInt.close();
+        pxSupA.close();
+        pxSupB.close();
         pOrchB.close();
         pCol.close();
       }).pipe(Effect.provide(orchTestLayer));
     }),
 );
+
+it("keeps writer exclusion on unanchored status errors, isError terminal frames, and active-JSON + terminal-output contradictions", async () => {
+  const threadExec = ThreadId.make("thread-ambig-exec");
+  const threadObsStatus = ThreadId.make("thread-ambig-obs-status");
+  const threadObsContradict = ThreadId.make("thread-ambig-obs-contradict");
+  const threadObsErr = ThreadId.make("thread-ambig-obs-error");
+  const threadControl = ThreadId.make("thread-ambig-control");
+
+  const makeMockProxy = (
+    handler: (
+      method: string,
+      params: Record<string, unknown>,
+      id: unknown,
+    ) => Response | Promise<Response>,
+  ) =>
+    connectWorkspace(
+      binding,
+      "test-token",
+      async (_input, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}"));
+        if (req.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { capabilities: {} },
+          });
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { tools: ALL_TOOLS },
+          });
+        }
+        return handler(String(req.method), req.params ?? {}, req.id);
+      },
+      { stopTimeoutMs: 1_000 },
+    );
+
+  // 1. Plain-text execute with invalid trailing words after status + exit_code: 0 keeps uncertainty.
+  const routesExec = new RemoteRoutes();
+  const pxExec = await makeMockProxy((_method, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            { type: "text", text: "status: failed to retrieve process state\nexit_code: 0" },
+          ],
+        },
+      });
+    }
+    return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+  });
+  routesExec.bind(threadExec, binding, pxExec);
+  await pxExec.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "echo test" } },
+  });
+  expect(routesExec.hasPendingStop(threadExec)).toBe(true);
+  pxExec.close();
+
+  // 2. Observe returning `status: failed to get job status` does not mark active job terminal.
+  const routesObsStatus = new RemoteRoutes();
+  const pxObsStatus = await makeMockProxy((_method, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "pending\njob_id: wc_job_obs_invalid\ncommand_execution_state: running",
+            },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "status: failed to get job status\njob_id: wc_job_obs_invalid\nexit_code: 0",
+            },
+          ],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const relObsStatus = routesObsStatus.bind(threadObsStatus, binding, pxObsStatus);
+  await pxObsStatus.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 10" } },
+  });
+  await pxObsStatus.handle({
+    method: "tools/call",
+    params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs_invalid" }] } },
+  });
+  const stopObsStatus = await routesObsStatus.prepareStop(threadObsStatus)!;
+  expect(stopObsStatus.confirmed).toBe(false);
+  expect(routesObsStatus.hasPendingStop(threadObsStatus)).toBe(true);
+  expect(() =>
+    routesObsStatus.bind(ThreadId.make("second-obs-status"), binding, pxObsStatus),
+  ).toThrow("Remote workspace busy");
+  relObsStatus();
+  pxObsStatus.close();
+
+  // 3. Explicit structured status:"running" wins over nested terminal output string on both execute and observe.
+  const routesContradict = new RemoteRoutes();
+  const pxContradict = await makeMockProxy((_method, params, id) => {
+    if (params.name === "run_shell" || params.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                job_id: "wc_job_contradict",
+                status: "running",
+                output: "completed\njob_id: wc_job_contradict\ncommand_execution_state: completed",
+              }),
+            },
+          ],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const relContradict = routesContradict.bind(threadObsContradict, binding, pxContradict);
+  await pxContradict.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 10" } },
+  });
+  const stopContradict = await routesContradict.prepareStop(threadObsContradict)!;
+  expect(stopContradict.confirmed).toBe(false);
+  expect(routesContradict.hasPendingStop(threadObsContradict)).toBe(true);
+  relContradict();
+  pxContradict.close();
+
+  // 4. `isError: true` observe frame cannot mark an active job terminal.
+  const routesErrObs = new RemoteRoutes();
+  const pxErrObs = await makeMockProxy((_method, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "pending\njob_id: wc_job_obs_iserr\ncommand_execution_state: running",
+            },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "completed\njob_id: wc_job_obs_iserr\ncommand_execution_state: completed",
+            },
+          ],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const relErrObs = routesErrObs.bind(threadObsErr, binding, pxErrObs);
+  await pxErrObs.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 10" } },
+  });
+  await pxErrObs.handle({
+    method: "tools/call",
+    params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs_iserr" }] } },
+  });
+  expect(routesErrObs.hasPendingStop(threadObsErr)).toBe(true);
+  relErrObs();
+  pxErrObs.close();
+
+  // 5. Affirmative terminal control succeeds and releases lock.
+  const routesControl = new RemoteRoutes();
+  const pxControl = await makeMockProxy((_method, params, id) => {
+    if (params.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            { type: "text", text: "completed\ncommand_execution_state: completed\nexit_code: 0" },
+          ],
+        },
+      });
+    }
+    return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+  });
+  routesControl.bind(threadControl, binding, pxControl);
+  await pxControl.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "true" } },
+  });
+  expect(routesControl.hasPendingStop(threadControl)).toBe(false);
+  pxControl.close();
+});

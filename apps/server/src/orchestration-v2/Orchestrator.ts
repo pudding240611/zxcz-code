@@ -18193,6 +18193,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           existingReceipt.value.commandType === command.type &&
           reservedRunId !== null &&
           (command.type === "thread.stop" ||
+            command.type === "message.dispatch" ||
+            command.type === "queued-message.promote-to-steer" ||
             (command.type === "run.interrupt" && command.runId === reservedRunId));
         if (recoverable) {
           const currentRecords = yield* projectionStore
@@ -18391,6 +18393,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         if (
           receipt.value.threadId === commandThreadId(command) &&
+          receipt.value.commandType === command.type &&
           isOrchestratorPendingRemoteStopError(receipt.value.error)
         ) {
           yield* mapDispatchError(command)(

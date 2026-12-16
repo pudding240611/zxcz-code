@@ -984,3 +984,73 @@ it("does not grant observe_jobs or stop_job ownership from wc_job_* strings in s
     proxy.close();
   }
 });
+
+it("SSE matched response with non-object result rejects immediately without waiting for EOF", async () => {
+  let streamClosedBeforeEof = false;
+  const proxy = await connectWorkspace(binding, "test-token", async (_input, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}"));
+    if (req.method === "initialize") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { capabilities: {} },
+      });
+    }
+    if (req.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            {
+              name: "search_project_texts",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+          ],
+        },
+      });
+    }
+    if (
+      req.method === "tools/call" &&
+      req.params?.name === "search_project_texts" &&
+      req.params?.arguments?.queries?.[0]?.pattern === "__zxcz_probe__"
+    ) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "probe ok" }] },
+      });
+    }
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null })}\n\n`,
+          ),
+        );
+      },
+      cancel() {
+        streamClosedBeforeEof = true;
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  try {
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: { name: "search_project_texts", arguments: {} },
+      }),
+    ).rejects.toThrow();
+    expect(streamClosedBeforeEof).toBe(true);
+  } finally {
+    proxy.close();
+  }
+});

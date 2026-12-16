@@ -1542,6 +1542,143 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
   },
 );
 
+const MAX_BRANCH_LOG_COMMITS = 100;
+
+async function scanRemoteGitLogForBase(input: {
+  readonly client: {
+    readonly callGateway: (tool: string, args: Record<string, unknown>) => Promise<string>;
+  };
+  readonly explicitBaseRef?: string | undefined;
+  readonly initialBaseCommit?: string | null | undefined;
+  readonly initialHeadCommit?: string | null | undefined;
+  readonly initialBranchLabel?: string | null | undefined;
+  readonly collectCommits?: boolean | undefined;
+}): Promise<{
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+  readonly branchLabel: string | null;
+  readonly resolvedBaseLabel: string | null;
+  readonly hitBaseRef: boolean;
+  readonly logExhausted: boolean;
+  readonly logTruncatedWithoutBase: boolean;
+  readonly resultIncomplete: boolean;
+  readonly commits: ReadonlyArray<ParsedLogCommit>;
+  readonly commitsCapped: boolean;
+}> {
+  let baseCommit = input.initialBaseCommit ?? null;
+  let headCommit = input.initialHeadCommit ?? null;
+  let branchLabel = input.initialBranchLabel ?? null;
+  let resolvedBaseLabel: string | null = input.explicitBaseRef ?? null;
+  let hitBaseRef = baseCommit !== null;
+  let logExhausted = false;
+  let logTruncatedWithoutBase = false;
+  let resultIncomplete = false;
+  const collected: ParsedLogCommit[] = [];
+  let commitsCapped = false;
+
+  const seenPageFirstShas = new Set<string>();
+  const defaultCandidates = ["main", "master", "origin/main", "origin/master"];
+
+  for (let page = 0; page < 10; page += 1) {
+    let logText: string;
+    try {
+      logText = await input.client.callGateway("read_git_log", {
+        limit: MAX_BRANCH_LOG_COMMITS,
+        ...(page > 0 ? { skip: page * MAX_BRANCH_LOG_COMMITS } : {}),
+        ...(page > 0 && headCommit ? { head_commit: headCommit } : {}),
+      });
+    } catch (err) {
+      if (page === 0) throw err;
+      break;
+    }
+    const log = parseReadGitLogOutput(logText);
+    const firstSha = log.commits[0]?.sha;
+    if (page > 0 && firstSha && seenPageFirstShas.has(firstSha)) {
+      break;
+    }
+    if (firstSha) seenPageFirstShas.add(firstSha);
+    headCommit ??= firstSha ?? null;
+    if (page === 0 && !branchLabel) {
+      const headRef = log.commits[0]?.refs.find((r) => r !== "HEAD" && !r.startsWith("origin/"));
+      branchLabel = headRef ?? null;
+    }
+
+    let matchedIndex = -1;
+    if (!baseCommit) {
+      if (input.explicitBaseRef) {
+        matchedIndex = log.commits.findIndex(
+          (c) => c.sha === input.explicitBaseRef || c.refs.includes(input.explicitBaseRef!),
+        );
+        if (matchedIndex !== -1) {
+          baseCommit = log.commits[matchedIndex]!.sha;
+          resolvedBaseLabel = input.explicitBaseRef;
+          hitBaseRef = true;
+        }
+      } else {
+        const dynamicCandidates =
+          branchLabel === "main" || branchLabel === "master"
+            ? [`origin/${branchLabel}`, "origin/main", "origin/master"]
+            : defaultCandidates;
+        for (const candidate of dynamicCandidates) {
+          const idx = log.commits.findIndex((c) => c.refs.includes(candidate));
+          if (idx !== -1) {
+            matchedIndex = idx;
+            if (candidate === branchLabel) {
+              resolvedBaseLabel = null;
+              baseCommit = headCommit;
+            } else {
+              baseCommit = log.commits[idx]!.sha;
+              resolvedBaseLabel = candidate;
+            }
+            hitBaseRef = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (input.collectCommits) {
+      const sliceEnd = matchedIndex === -1 ? log.commits.length : matchedIndex;
+      for (let i = 0; i < sliceEnd; i += 1) {
+        if (collected.length < MAX_BRANCH_LOG_COMMITS) {
+          collected.push(log.commits[i]!);
+        } else {
+          commitsCapped = true;
+        }
+      }
+    }
+
+    if (hitBaseRef || baseCommit) break;
+    if (!log.truncated || log.commits.length === 0) {
+      logExhausted = true;
+      break;
+    }
+  }
+
+  if (!input.explicitBaseRef && !baseCommit && headCommit) {
+    if (logExhausted && (branchLabel === "main" || branchLabel === "master")) {
+      resolvedBaseLabel = null;
+      baseCommit = headCommit;
+    } else {
+      logTruncatedWithoutBase = true;
+      resultIncomplete = true;
+    }
+  }
+
+  return {
+    baseCommit,
+    headCommit,
+    branchLabel,
+    resolvedBaseLabel,
+    hitBaseRef,
+    logExhausted,
+    logTruncatedWithoutBase,
+    resultIncomplete,
+    commits: collected,
+    commitsCapped,
+  };
+}
+
 export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBranchCommits")(
   function* (
     input: ReviewBranchCommitsInput,
@@ -1558,27 +1695,31 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
     return yield* Effect.tryPromise({
       try: () =>
         withReadOnlyMcpClient(ctx.binding, ctx.token, options?.transport, async (client) => {
-          const text = await client.callGateway("read_git_log", { limit: 50 });
-          const parsed = parseReadGitLogOutput(text);
-          const commits: Array<{ sha: string; subject: string; committedAt: string }> = [];
-          let hitBaseRef = false;
-          for (const commit of parsed.commits) {
-            if (
-              input.baseRef !== undefined &&
-              (commit.sha === input.baseRef || commit.refs.includes(input.baseRef))
-            ) {
-              hitBaseRef = true;
-              break;
-            }
-            commits.push({
+          const scan = await scanRemoteGitLogForBase({
+            client,
+            ...(input.baseRef !== undefined ? { explicitBaseRef: input.baseRef } : {}),
+            collectCommits: true,
+          });
+          if (input.baseRef !== undefined && !scan.hitBaseRef) {
+            throw makeUserGitError(
+              "Branch range comparison base could not be resolved on the remote runner.",
+            );
+          }
+          if (
+            input.baseRef === undefined &&
+            !scan.hitBaseRef &&
+            scan.logExhausted &&
+            (scan.branchLabel === "main" || scan.branchLabel === "master")
+          ) {
+            return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
+          }
+          return {
+            commits: scan.commits.map((commit) => ({
               sha: commit.sha,
               subject: client.redactDisplayText(commit.subject),
               committedAt: commit.committedAt,
-            });
-          }
-          return {
-            commits,
-            truncated: !hitBaseRef && parsed.truncated,
+            })),
+            truncated: scan.commitsCapped || scan.logTruncatedWithoutBase,
           } satisfies ReviewBranchCommitsResult;
         }),
       catch: (cause) =>
@@ -1842,81 +1983,19 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             let logTruncatedWithoutBase = false;
 
             if (!baseCommit || !headCommit) {
-              const seenPageFirstShas = new Set<string>();
-              let logExhausted = false;
-              const candidates =
-                branchLabel === "main" || branchLabel === "master"
-                  ? [`origin/${branchLabel}`, "origin/main", "origin/master", "main", "master"]
-                  : ["main", "master", "origin/main", "origin/master"];
-
-              for (let page = 0; page < 10; page += 1) {
-                let logText: string;
-                try {
-                  logText = await client.callGateway("read_git_log", {
-                    limit: 100,
-                    ...(page > 0 ? { skip: page * 100 } : {}),
-                    ...(page > 0 && headCommit ? { head_commit: headCommit } : {}),
-                  });
-                } catch (err) {
-                  if (page === 0) throw err;
-                  break;
-                }
-                const log = parseReadGitLogOutput(logText);
-                const firstSha = log.commits[0]?.sha;
-                if (page > 0 && firstSha && seenPageFirstShas.has(firstSha)) {
-                  break;
-                }
-                if (firstSha) seenPageFirstShas.add(firstSha);
-                headCommit ??= firstSha ?? null;
-                if (page === 0 && !branchLabel) {
-                  const headRef = log.commits[0]?.refs.find(
-                    (r) => r !== "HEAD" && !r.startsWith("origin/"),
-                  );
-                  branchLabel = headRef ?? null;
-                }
-                if (!baseCommit) {
-                  if (explicitBaseRef) {
-                    const match = log.commits.find((c) => c.refs.includes(explicitBaseRef));
-                    if (match) {
-                      baseCommit = match.sha;
-                      resolvedBaseLabel = explicitBaseRef;
-                    }
-                  } else {
-                    const dynamicCandidates =
-                      branchLabel === "main" || branchLabel === "master"
-                        ? [`origin/${branchLabel}`, "origin/main", "origin/master"]
-                        : candidates;
-                    for (const candidate of dynamicCandidates) {
-                      const match = log.commits.find((c) => c.refs.includes(candidate));
-                      if (match) {
-                        if (candidate === branchLabel) {
-                          resolvedBaseLabel = null;
-                          baseCommit = headCommit;
-                        } else {
-                          baseCommit = match.sha;
-                          resolvedBaseLabel = candidate;
-                        }
-                        break;
-                      }
-                    }
-                  }
-                }
-                if (baseCommit) break;
-                if (!log.truncated || log.commits.length === 0) {
-                  logExhausted = true;
-                  break;
-                }
-              }
-
-              if (!explicitBaseRef && !baseCommit && headCommit) {
-                if (logExhausted && (branchLabel === "main" || branchLabel === "master")) {
-                  resolvedBaseLabel = null;
-                  baseCommit = headCommit;
-                } else {
-                  logTruncatedWithoutBase = true;
-                  resultIncomplete = true;
-                }
-              }
+              const scan = await scanRemoteGitLogForBase({
+                client,
+                ...(explicitBaseRef !== undefined ? { explicitBaseRef } : {}),
+                initialBaseCommit: baseCommit,
+                initialHeadCommit: headCommit,
+                initialBranchLabel: branchLabel,
+              });
+              baseCommit = scan.baseCommit;
+              headCommit = scan.headCommit;
+              branchLabel = scan.branchLabel;
+              resolvedBaseLabel = scan.resolvedBaseLabel;
+              logTruncatedWithoutBase = scan.logTruncatedWithoutBase;
+              if (scan.resultIncomplete) resultIncomplete = true;
             }
 
             if (explicitBaseRef && !baseCommit) {
