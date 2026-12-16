@@ -40,9 +40,9 @@ export type CommandReceiptStoreV2Error = typeof CommandReceiptStoreV2Error.Type;
 export const CommandReceiptV2Status = Schema.Literals(["accepted", "rejected"]);
 export type CommandReceiptV2Status = typeof CommandReceiptV2Status.Type;
 
-export const IDLE_REMOTE_STOP_PENDING_PREFIX = "__zxcz_idle_remote_stop_pending__:";
-export const IDLE_FINALIZED_TARGET_PREFIX = "__zxcz_idle_target__:";
-export const ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX = "__zxcz_remote_stop_pending__:";
+const IDLE_REMOTE_STOP_PENDING_PREFIX = "__zxcz_idle_remote_stop_pending__:";
+const IDLE_FINALIZED_TARGET_PREFIX = "__zxcz_idle_target__:";
+const ORCHESTRATOR_REMOTE_STOP_PENDING_PREFIX = "__zxcz_remote_stop_pending__:";
 
 const encodeRunIdTargetToken = (targetRunId: RunId | null | undefined): string =>
   targetRunId === null || targetRunId === undefined ? "0" : `1=${encodeURIComponent(targetRunId)}`;
