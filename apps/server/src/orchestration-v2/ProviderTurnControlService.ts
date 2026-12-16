@@ -508,7 +508,15 @@ export const layer: Layer.Layer<
                 detail,
               });
             },
-            (effect) => Effect.ignoreCause(effect),
+            (effect) =>
+              Effect.catchCause(effect, (cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause as Cause.Cause<never>)
+                  : Effect.logWarning("Failed to record unconfirmed remote stop", {
+                      threadId: input.threadId,
+                      cause: Cause.pretty(cause),
+                    }),
+              ),
           );
           const unconfirmedDetail =
             input.subagent === undefined && remoteStop && !remoteStop.confirmed

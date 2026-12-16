@@ -8446,13 +8446,20 @@ it("retains uncertainty for mixed/nested execute replies, multi-target foreign w
           },
         });
       }
+      if (params.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            is_error: true,
+            content: [{ type: "text", text: "completed\njob_id: wc_job_1" }],
+          },
+        });
+      }
       return Response.json({
         jsonrpc: "2.0",
         id,
-        result: {
-          is_error: true,
-          content: [{ type: "text", text: "completed\njob_id: wc_job_1" }],
-        },
+        result: { content: [{ type: "text", text: "ok" }] },
       });
     });
     const tid = ThreadId.make(`thread-r17-list-${listMode}`);
@@ -8659,4 +8666,674 @@ it("retains uncertainty for mixed/nested execute replies, multi-target foreign w
   expect(pxReuseInvalid.hasPendingStopWork()).toBe(true);
   relReuseInvalid();
   pxReuseInvalid.close();
+});
+
+it("blocks nested stdout ID cancellation, reused/delayed ID races, cross-job terminal spoofing, adjacent multi-block executes, and is_error probes", async () => {
+  const makeMockProxy = (
+    handler: (
+      method: string,
+      params: Record<string, unknown>,
+      id: unknown,
+    ) => Response | Promise<Response>,
+  ) =>
+    connectWorkspace(
+      binding,
+      "tok",
+      async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: unknown;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        if (req.method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            },
+            { headers: { "mcp-session-id": "s-r18" } },
+          );
+        }
+        if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (req.method === "tools/list") {
+          return handler(String(req.method), req.params ?? {}, req.id);
+        }
+        return handler(String(req.method), req.params ?? {}, req.id);
+      },
+      { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: 10 },
+    );
+
+  // 1. Opus P1: id-less active wrapper/job with terminal stdout job_id must trigger list_jobs.
+  for (const [label, execText] of [
+    [
+      "root-running-completed-stdout",
+      JSON.stringify({ status: "running", output: "job_id: wc_job_old\nstatus: completed" }),
+    ],
+    [
+      "data-running-completed-stdout",
+      JSON.stringify({
+        ok: true,
+        output: { status: "running", output: "job_id: wc_job_old\ncompleted" },
+      }),
+    ],
+    [
+      "job-running-completed-stdout",
+      JSON.stringify({ job: { status: "running", output: "job_id: wc_job_old\ncompleted" } }),
+    ],
+  ] as const) {
+    let listCalls = 0;
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((method, params, id) => {
+      if (method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id, result: { tools: ALL_TOOLS } });
+      }
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: execText }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        const obsId = (params.arguments as { items?: Array<{ job_id?: string }> })?.items?.[0]
+          ?.job_id;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text:
+                  obsId === "wc_job_old"
+                    ? "completed\njob_id: wc_job_old\ncommand_execution_state: completed"
+                    : `running\njob_id: ${obsId}\ncommand_execution_state: running`,
+              },
+            ],
+          },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        listCalls += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_real | running | sleep 5" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const tid = ThreadId.make(`thread-r18-opus-${label}`);
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    expect(px.hasPendingStopWork()).toBe(true);
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    expect(listCalls).toBeGreaterThanOrEqual(1);
+    rel();
+    px.close();
+  }
+
+  // 2. Opus P2 + Neon P1-1 + Astra P1-3: reused completed job_id retains exclusion on hint-only, status-less, or is_error replies.
+  for (const [label, secondResult] of [
+    [
+      "statusless-json",
+      { content: [{ type: "text", text: JSON.stringify({ job_id: "wc_job_done" }) }] },
+    ],
+    [
+      "hint-only-plain",
+      {
+        content: [
+          {
+            type: "text",
+            text: 'completed\nnext: observe_jobs items=[{"job_id":"wc_job_done"}]',
+          },
+        ],
+      },
+    ],
+    [
+      "snake-is-error-json",
+      {
+        is_error: true,
+        content: [
+          { type: "text", text: JSON.stringify({ job_id: "wc_job_done", output: "timeout" }) },
+        ],
+      },
+    ],
+    [
+      "snake-is-error-active-plain",
+      {
+        is_error: true,
+        content: [{ type: "text", text: "running\njob_id: wc_job_done" }],
+      },
+    ],
+  ] as const) {
+    let execCount = 0;
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((method, params, id) => {
+      if (method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id, result: { tools: ALL_TOOLS } });
+      }
+      if (params.name === "run_shell") {
+        execCount += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result:
+            execCount === 1
+              ? {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        job_id: "wc_job_done",
+                        status: "completed",
+                        exit_code: 0,
+                      }),
+                    },
+                  ],
+                }
+              : secondResult,
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_done | running | sleep 9" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "running\njob_id: wc_job_done" }] },
+      });
+    });
+    const tid = ThreadId.make(`thread-r18-reuse-${label}`);
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "1" } },
+    });
+    expect(px.hasPendingStopWork()).toBe(false);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "2" } },
+    });
+    expect(px.hasPendingStopWork()).toBe(true);
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    rel();
+    px.close();
+  }
+
+  // 3. Neon P1-2: wrapper with explicit job_id and jobClass "none" cannot confirm a different running job terminal via output.
+  const routesCrossSpoof = new RemoteRoutes();
+  let spoofExecStep = 0;
+  const pxCrossSpoof = await makeMockProxy((method, params, id) => {
+    if (method === "tools/list") {
+      return Response.json({ jsonrpc: "2.0", id, result: { tools: ALL_TOOLS } });
+    }
+    if (params.name === "run_shell") {
+      spoofExecStep += 1;
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text:
+                spoofExecStep === 1
+                  ? "running\njob_id: wc_job_bg\ncommand_execution_state: running"
+                  : JSON.stringify({
+                      job_id: "wc_job_echo",
+                      exit_code: 0,
+                      output: "job_id: wc_job_bg\nstatus: completed\n",
+                    }),
+            },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      const obsId = (params.arguments as { items?: Array<{ job_id?: string }> })?.items?.[0]
+        ?.job_id;
+      if (obsId === "wc_job_echo") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  job_id: "wc_job_other",
+                  output: "job_id: wc_job_bg\nstatus: completed\n",
+                }),
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            { type: "text", text: `running\njob_id: ${obsId}\ncommand_execution_state: running` },
+          ],
+        },
+      });
+    }
+    if (
+      params.name === "call_runtime_tool" &&
+      (params.arguments as { tool?: string })?.tool === "list_jobs"
+    ) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "wc_job_bg | running" }] },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const tidCrossSpoof = ThreadId.make("thread-r18-cross-spoof");
+  const relCrossSpoof = routesCrossSpoof.bind(tidCrossSpoof, binding, pxCrossSpoof);
+  await pxCrossSpoof.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "bg" } },
+  });
+  await pxCrossSpoof.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "echo" } },
+  });
+  await pxCrossSpoof.handle({
+    method: "tools/call",
+    params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_echo" }] } },
+  });
+  expect(pxCrossSpoof.hasPendingStopWork()).toBe(true);
+  expect((await routesCrossSpoof.prepareStop(tidCrossSpoof)!).confirmed).toBe(false);
+  relCrossSpoof();
+  pxCrossSpoof.close();
+
+  // 4. Neon P1-3 + Astra P1-2 + Astra P1-6 + Astra P1-1 + Astra P1-5:
+  // envelope failure / invalid wrapper / nested is_error failure / adjacent multi-block executes keep list_jobs discovery active.
+  for (const [label, payloadText] of [
+    [
+      "envelope-is-error-with-running-job",
+      JSON.stringify({
+        is_error: true,
+        error: "partial",
+        jobs: [{ job_id: "wc_job_a", status: "running" }],
+      }),
+    ],
+    [
+      "invalid-wrapper-with-running-job",
+      JSON.stringify({
+        status: "bogus_invalid",
+        jobs: [{ job_id: "wc_job_a", status: "running" }],
+      }),
+    ],
+    [
+      "mixed-running-job-bad-nested-id",
+      JSON.stringify({
+        job: { job_id: "wc_job_a", status: "running" },
+        output: "running\njob_id: bad id",
+      }),
+    ],
+    [
+      "nested-json-is-error-failed",
+      JSON.stringify({ output: JSON.stringify({ is_error: true, status: "failed" }) }),
+    ],
+    [
+      "plain-adjacent-second-running",
+      "completed; exit_code: 0\njob_id: wc_job_a\nrunning\njob_id: wc_job_b",
+    ],
+    ["plain-adjacent-bad-id", "completed; exit_code: 0\nrunning\njob_id: bad id"],
+    [
+      "obs-fallback-contradictory-adjacent",
+      JSON.stringify({
+        jobs: [{ job_id: "wc_job_a", status: "completed" }],
+        output: { output: "completed; exit_code: 0\nrunning\njob_id: bad id" },
+      }),
+    ],
+  ] as const) {
+    let listCalls = 0;
+    const routes = new RemoteRoutes();
+    const px = await makeMockProxy((method, params, id) => {
+      if (method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id, result: { tools: ALL_TOOLS } });
+      }
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: payloadText }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        const obsId = (params.arguments as { items?: Array<{ job_id?: string }> })?.items?.[0]
+          ?.job_id;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text:
+                  obsId === "wc_job_a"
+                    ? "completed\njob_id: wc_job_a\ncommand_execution_state: completed"
+                    : "running\njob_id: wc_job_b\ncommand_execution_state: running",
+              },
+            ],
+          },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        listCalls += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_b | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const tid = ThreadId.make(`thread-r18-uncert-${label}`);
+    const rel = routes.bind(tid, binding, px);
+    await px.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    expect(px.hasPendingStopWork()).toBe(true);
+    expect((await routes.prepareStop(tid)!).confirmed).toBe(false);
+    if (label !== "plain-adjacent-second-running") {
+      expect(listCalls).toBeGreaterThanOrEqual(1);
+    }
+    rel();
+    px.close();
+  }
+
+  // 5. Astra P1-4: delayed observation completion from generation 1 must not clear generation 2 of reused job_id.
+  let resolveSlowObserve!: () => void;
+  let observeSeq = 0;
+  let epochExecSeq = 0;
+  const routesEpoch = new RemoteRoutes();
+  const pxEpoch = await makeMockProxy(async (method, params, id) => {
+    if (method === "tools/list") {
+      return Response.json({ jsonrpc: "2.0", id, result: { tools: ALL_TOOLS } });
+    }
+    if (params.name === "run_shell") {
+      epochExecSeq += 1;
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "running\njob_id: wc_job_epoch\ncommand_execution_state: running",
+            },
+          ],
+        },
+      });
+    }
+    if (params.name === "observe_jobs") {
+      observeSeq += 1;
+      if (observeSeq === 1) {
+        await new Promise<void>((res) => {
+          resolveSlowObserve = res;
+        });
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: "completed\njob_id: wc_job_epoch\ncommand_execution_state: completed",
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text:
+                observeSeq === 2
+                  ? "completed\njob_id: wc_job_epoch\ncommand_execution_state: completed"
+                  : "running\njob_id: wc_job_epoch\ncommand_execution_state: running",
+            },
+          ],
+        },
+      });
+    }
+    if (
+      params.name === "call_runtime_tool" &&
+      (params.arguments as { tool?: string })?.tool === "list_jobs"
+    ) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "wc_job_epoch | running\n" }] },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+    });
+  });
+  const tidEpoch = ThreadId.make("thread-r18-epoch");
+  const relEpoch = routesEpoch.bind(tidEpoch, binding, pxEpoch);
+  await pxEpoch.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "gen1" } },
+  });
+  const slowObsPromise = pxEpoch.handle({
+    method: "tools/call",
+    params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_epoch" }] } },
+  });
+  await pxEpoch.handle({
+    method: "tools/call",
+    params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_epoch" }] } },
+  });
+  expect(pxEpoch.hasPendingStopWork()).toBe(false);
+  await pxEpoch.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "gen2" } },
+  });
+  expect(pxEpoch.hasPendingStopWork()).toBe(true);
+  resolveSlowObserve();
+  await slowObsPromise;
+  expect(pxEpoch.hasPendingStopWork()).toBe(true);
+  expect((await routesEpoch.prepareStop(tidEpoch)!).confirmed).toBe(false);
+  relEpoch();
+  pxEpoch.close();
+
+  // 6. P2-7 & P2-8: list_jobs conflicting job_id/id, tools/list { is_error: true, tools: [] } recovery probe, and startup probe { is_error: true }.
+  const routesConflictList = new RemoteRoutes();
+  const pxConflictList = await makeMockProxy((method, params, id) => {
+    if (method === "tools/list") {
+      return Response.json({ jsonrpc: "2.0", id, result: { tools: ALL_TOOLS } });
+    }
+    if (params.name === "run_shell") {
+      return new Response(null, { status: 503 });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              jobs: [{ job_id: "wc_job_a", id: "wc_job_b", status: "running" }],
+            }),
+          },
+        ],
+      },
+    });
+  });
+  const tidConflictList = ThreadId.make("thread-r18-list-conflict");
+  const relConflictList = routesConflictList.bind(tidConflictList, binding, pxConflictList);
+  await expect(
+    pxConflictList.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "x" } },
+    }),
+  ).rejects.toThrow();
+  expect((await routesConflictList.prepareStop(tidConflictList)!).confirmed).toBe(false);
+  relConflictList();
+  pxConflictList.close();
+
+  let probeCalls = 0;
+  const trackerProbeErr = await connectWorkspace(
+    binding,
+    "tok",
+    async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: unknown;
+        method: string;
+        params?: { name?: string };
+      };
+      if (req.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        });
+      }
+      if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (req.method === "tools/list") {
+        probeCalls += 1;
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result:
+            probeCalls === 1
+              ? {
+                  tools: [
+                    ...ALL_TOOLS,
+                    {
+                      name: "edit_project_files",
+                      inputSchema: {
+                        type: "object",
+                        properties: { project: { type: "string" }, edits: { type: "array" } },
+                      },
+                    },
+                  ],
+                }
+              : { is_error: true, tools: [] },
+        });
+      }
+      if (req.params?.name === "edit_project_files") {
+        return new Response(null, { status: 503 });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      });
+    },
+    { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: 5 },
+  );
+  let virtualNow = 50_000;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+  try {
+    await expect(
+      trackerProbeErr.handle({
+        method: "tools/call",
+        params: { name: "edit_project_files", arguments: { edits: [] } },
+      }),
+    ).rejects.toThrow();
+    virtualNow += 1_000;
+    expect((await trackerProbeErr.stopJobs()).confirmed).toBe(false);
+    expect(probeCalls).toBeGreaterThanOrEqual(2);
+  } finally {
+    nowSpy.mockRestore();
+  }
+  trackerProbeErr.close();
+
+  await expect(
+    connectWorkspace(binding, "tok", async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method: string };
+      if (req.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        });
+      }
+      if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { is_error: true, tools: ALL_TOOLS },
+      });
+    }),
+  ).rejects.toThrow(/denied or unavailable/i);
+
+  await expect(
+    connectWorkspace(binding, "tok", async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method: string };
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { is_error: true, protocolVersion: "2025-03-26" },
+      });
+    }),
+  ).rejects.toThrow(/denied or unavailable/i);
+
+  await expect(
+    connectWorkspace(binding, "tok", async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method: string };
+      if (req.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        });
+      }
+      if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (req.method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { is_error: true, content: [{ type: "text", text: "error" }] },
+      });
+    }),
+  ).rejects.toThrow(/denied or unavailable/i);
 });

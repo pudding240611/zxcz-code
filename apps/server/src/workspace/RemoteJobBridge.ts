@@ -31,9 +31,11 @@ interface RemoteJobTracker {
   readonly ingestExecuteOutput: (
     result: Readonly<Record<string, unknown>>,
   ) => ReadonlyArray<string>;
+  readonly snapshotExecuteEpoch: () => number;
   readonly ingestJobControlOutput: (
     result: Readonly<Record<string, unknown>>,
     requestedJobIds: ReadonlyArray<string>,
+    observedBeforeEpoch?: number,
   ) => void;
   readonly exportPendingState: () => RemotePendingWorkState;
   readonly adoptPendingState: (state: RemotePendingWorkState) => void;
@@ -414,21 +416,29 @@ function collectExecuteJobIdsFromText(
     }
     for (const { record, isWrapper } of candidateRecords) {
       if (!record) continue;
-      if (!hasInvalidRecordIdField(record, isWrapper)) {
-        pushValid(explicitIds, extractValidRecordId(record));
+      const invalidId = hasInvalidRecordIdField(record, isWrapper);
+      const validId = invalidId ? undefined : extractValidRecordId(record);
+      if (validId !== undefined) {
+        pushValid(explicitIds, validId);
       }
-      if (typeof record.output === "string" && record.output.trim()) {
+      if (
+        !invalidId &&
+        validId === undefined &&
+        typeof record.output === "string" &&
+        record.output.trim()
+      ) {
         collectExecuteJobIdsFromText(record.output, explicitIds, hintIds, depth + 1);
       }
     }
     return;
   }
-  const headerLines = extractLeadingHeaderBlock(text.split(/\r?\n/));
-  for (const id of extractJobIdsFromHeaderLines(headerLines, { allowNextHintFallback: false })) {
-    pushValid(explicitIds, id);
-  }
-  for (const id of extractJobIdsFromHeaderLines(headerLines, { allowNextHintFallback: true })) {
-    pushValid(hintIds, id);
+  for (const block of extractLeadingHeaderBlocks(text)) {
+    for (const id of extractJobIdsFromHeaderLines(block.lines, { allowNextHintFallback: false })) {
+      pushValid(explicitIds, id);
+    }
+    for (const id of extractJobIdsFromHeaderLines(block.lines, { allowNextHintFallback: true })) {
+      pushValid(hintIds, id);
+    }
   }
 }
 
@@ -578,6 +588,11 @@ function scanPlainTextHeaderBlocks(text: string): ReadonlyArray<ScannedHeaderBlo
     });
   }
   return blocks;
+}
+
+function extractLeadingHeaderBlocks(text: string): ReadonlyArray<ScannedHeaderBlock> {
+  if ((text.split(/\r?\n/)[0] ?? "").trim().length === 0) return [];
+  return scanPlainTextHeaderBlocks(text).filter((block) => block.leadingSection);
 }
 
 function evaluateObservedJobStates(
@@ -864,8 +879,6 @@ function evaluateObservedJobStates(
             for (const [id, nestedState] of nestedOther.entries()) {
               if (nestedState === "active" || nestedState === "invalid") {
                 mergeEvaluatedJobState(states, id, nestedState);
-              } else if (nestedState === "terminal" && jobClass === "none" && !recordFailed) {
-                mergeEvaluatedJobState(states, id, "terminal");
               }
             }
           }
@@ -908,16 +921,15 @@ function evaluateObservedJobStates(
   }
 
   if (!options?.requireExplicitJobIdForAllStates) {
-    const headerLines = extractLeadingHeaderBlock(text.split(/\r?\n/));
-    if (headerLines.length > 0) {
-      const hintHeaderIds = extractJobIdsFromHeaderLines(headerLines, {
+    for (const block of extractLeadingHeaderBlocks(text)) {
+      const hintHeaderIds = extractJobIdsFromHeaderLines(block.lines, {
         allowNextHintFallback: true,
       });
-      const classified = classifyHeaderState(headerLines);
+      const classified = classifyHeaderState(block.lines);
       const headerInvalid =
-        hasInvalidStateHeaderLine(headerLines) ||
-        hasHeaderGatewayFailureLine(headerLines) ||
-        (hasNonEmptyHeaderErrorLine(headerLines) && !hasHeaderExitCode(headerLines));
+        hasInvalidStateHeaderLine(block.lines) ||
+        hasHeaderGatewayFailureLine(block.lines) ||
+        (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
       if (classified === "active") {
         for (const jobId of candidateIds) {
           if (hintHeaderIds.length === 0 || hintHeaderIds.includes(jobId)) {
@@ -1106,17 +1118,13 @@ function parseJsonJobsArray(
   const ids: string[] = [];
   for (const rawJob of rawJobs) {
     const record = asJsonRecord(rawJob);
-    const id =
-      typeof record?.job_id === "string"
-        ? record.job_id
-        : typeof record?.id === "string"
-          ? record.id
-          : undefined;
+    const invalidId = hasInvalidRecordIdField(record, false);
+    const id = invalidId ? undefined : extractValidRecordId(record);
     const jobState = classifyRecordExplicitState(record);
     if (
       !record ||
+      invalidId ||
       !id ||
-      !isValidRemoteJobId(id) ||
       hasExplicitFailureFlag(record) ||
       (hasNonEmptyErrorField(record) && !hasFiniteExitCode(record)) ||
       (jobState !== "active" && jobState !== "terminal")
@@ -1258,6 +1266,12 @@ export function createRemoteJobTracker(input: {
   readonly mutationRecoveryGraceMs?: number | undefined;
 }): RemoteJobTracker {
   const jobs = new Map<string, "active" | "terminal">();
+  let currentExecuteEpoch = 0;
+  const jobActiveEpoch = new Map<string, number>();
+  const setJobActive = (id: string) => {
+    jobs.set(id, "active");
+    jobActiveEpoch.set(id, currentExecuteEpoch);
+  };
   let nextExecuteSeq = 0;
   let lastConfirmedCleanSeq = 0;
   const activeExecutes = new Map<
@@ -1322,6 +1336,7 @@ export function createRemoteJobTracker(input: {
       activeMutations.set(seq, { promise, resolve, reject });
       return { ok: true, seq };
     }
+    currentExecuteEpoch += 1;
     const seq = ++nextExecuteSeq;
     let resolve!: () => void;
     const promise = new Promise<void>((res) => {
@@ -1370,16 +1385,21 @@ export function createRemoteJobTracker(input: {
     readonly malformedStructure: boolean;
     readonly hasUnattributedJobItems: boolean;
     readonly hasActiveOrInvalidJson: boolean;
+    readonly hasInvalidJsonState: boolean;
     readonly hasFailedEntry: boolean;
     readonly hasActiveOrInvalidNested: boolean;
-    readonly hasUnattributedActiveOrInvalid: boolean;
+    readonly hasInvalidNested: boolean;
+    readonly hasUnprovenFailure: boolean;
     readonly hasUncertainNestedWork: boolean;
     readonly hasExitCode: boolean;
     readonly hasTerminalState: boolean;
     readonly hasErrorExitProof: boolean;
     readonly hasEnvelopeFailure: boolean;
-    readonly hasUnattributedWrapperActiveOrInvalid: boolean;
-    readonly allAttributedTerminal: boolean;
+    readonly sawAttributedRecord: boolean;
+    readonly allAttributedActive: boolean;
+    readonly hasUnattributedWrapperActive: boolean;
+    readonly hasUnattributedNestedActive: boolean;
+    readonly wrapperTextOutputs: ReadonlyArray<string>;
   }
 
   function analyzeExecutePayload(text: string, depth = 0): ExecutePayloadAnalysis | undefined {
@@ -1388,16 +1408,21 @@ export function createRemoteJobTracker(input: {
         malformedStructure: true,
         hasUnattributedJobItems: false,
         hasActiveOrInvalidJson: false,
+        hasInvalidJsonState: true,
         hasFailedEntry: false,
-        hasActiveOrInvalidNested: false,
-        hasUnattributedActiveOrInvalid: true,
+        hasActiveOrInvalidNested: true,
+        hasInvalidNested: true,
+        hasUnprovenFailure: true,
         hasUncertainNestedWork: true,
         hasExitCode: false,
         hasTerminalState: false,
         hasErrorExitProof: false,
         hasEnvelopeFailure: true,
-        hasUnattributedWrapperActiveOrInvalid: true,
-        allAttributedTerminal: false,
+        sawAttributedRecord: false,
+        allAttributedActive: false,
+        hasUnattributedWrapperActive: false,
+        hasUnattributedNestedActive: false,
+        wrapperTextOutputs: [],
       };
     }
     const envelope = parseGatewayJsonEnvelope(text);
@@ -1452,9 +1477,11 @@ export function createRemoteJobTracker(input: {
     let hasInvalidId = false;
     let hasUnattributedJobItems = false;
     let hasActiveOrInvalidJson = false;
-    let hasUnattributedWrapperActiveOrInvalid = false;
+    let hasInvalidJsonState = false;
+    let hasUnattributedWrapperActive = false;
     let sawAttributedRecord = false;
-    let allAttributedTerminal = true;
+    let allAttributedActive = true;
+    const wrapperTextOutputs: string[] = [];
 
     for (const { rec, isWrapper, isJobsItem } of typedRecords) {
       if (hasInvalidRecordIdField(rec, isWrapper)) {
@@ -1478,10 +1505,13 @@ export function createRemoteJobTracker(input: {
       if (recClass === "active" || recClass === "invalid") {
         hasActiveOrInvalidJson = true;
       }
+      if (recClass === "invalid") {
+        hasInvalidJsonState = true;
+      }
       if (validId !== undefined) {
         sawAttributedRecord = true;
-        if (recClass !== "terminal" || recFailed) {
-          allAttributedTerminal = false;
+        if (recClass !== "active" || recFailed) {
+          allAttributedActive = false;
         }
       } else {
         if (isJobsItem) {
@@ -1495,13 +1525,16 @@ export function createRemoteJobTracker(input: {
             hasUnattributedJobItems = true;
           }
         }
-        if (recClass === "active" || recClass === "invalid") {
-          hasUnattributedWrapperActiveOrInvalid = true;
+        if (recClass === "active") {
+          hasUnattributedWrapperActive = true;
+        }
+        if (typeof rec.output === "string" && rec.output.trim().length > 0) {
+          wrapperTextOutputs.push(rec.output);
         }
       }
     }
     if (!sawAttributedRecord) {
-      allAttributedTerminal = false;
+      allAttributedActive = false;
     }
 
     const hasFailedEntry = [
@@ -1514,13 +1547,19 @@ export function createRemoteJobTracker(input: {
     );
 
     let hasActiveOrInvalidNested = false;
-    let hasUnattributedActiveOrInvalid = hasUnattributedWrapperActiveOrInvalid;
+    let hasInvalidNested = false;
+    let nestedHasUnprovenFailure = false;
     let hasUncertainNestedWork = false;
+    let hasUnattributedNestedActive = false;
     let hasNestedTerminalHeader = false;
     let hasNestedExitHeader = false;
     let hasNestedHeaderErrorProof = false;
 
-    const inspectNestedText = (nestedText: string, includeTopErrorProof: boolean) => {
+    const inspectNestedText = (
+      nestedText: string,
+      includeTopErrorProof: boolean,
+      recOwnId: string | undefined,
+    ) => {
       const nestedEnvelope = parseGatewayJsonEnvelope(nestedText);
       if (nestedEnvelope) {
         const nested = analyzeExecutePayload(nestedText, depth + 1);
@@ -1530,26 +1569,44 @@ export function createRemoteJobTracker(input: {
           if (nested.hasActiveOrInvalidJson || nested.hasActiveOrInvalidNested) {
             hasActiveOrInvalidNested = true;
           }
-          if (nested.hasUnattributedActiveOrInvalid) {
-            hasUnattributedActiveOrInvalid = true;
+          if (nested.hasInvalidJsonState || nested.hasInvalidNested) {
+            hasInvalidNested = true;
+          }
+          if (nested.hasUnattributedWrapperActive || nested.hasUnattributedNestedActive) {
+            hasUnattributedNestedActive = true;
+          }
+          const nestedFailureUnproven =
+            nested.hasUnprovenFailure ||
+            ((nested.hasEnvelopeFailure || nested.hasFailedEntry) && !nested.hasErrorExitProof);
+          if (nestedFailureUnproven) {
+            nestedHasUnprovenFailure = true;
+            hasUncertainNestedWork = true;
+            hasActiveOrInvalidNested = true;
+            hasInvalidNested = true;
           }
           if (
             nested.malformedStructure ||
             nested.hasUnattributedJobItems ||
             nested.hasUncertainNestedWork ||
             nested.hasActiveOrInvalidJson ||
-            nested.hasActiveOrInvalidNested
+            nested.hasActiveOrInvalidNested ||
+            nested.hasInvalidJsonState ||
+            nested.hasInvalidNested
           ) {
             hasUncertainNestedWork = true;
           }
-          if (includeTopErrorProof && nested.hasTerminalState) {
-            hasNestedTerminalHeader = true;
-          }
-          if (includeTopErrorProof && nested.hasExitCode) {
-            hasNestedExitHeader = true;
-          }
-          if (includeTopErrorProof && nested.hasErrorExitProof) {
-            hasNestedHeaderErrorProof = true;
+          const nestedCleanForTerminal =
+            !nested.malformedStructure &&
+            !nested.hasUnattributedJobItems &&
+            !nested.hasActiveOrInvalidJson &&
+            !nested.hasActiveOrInvalidNested &&
+            !nested.hasInvalidJsonState &&
+            !nested.hasInvalidNested &&
+            !nestedFailureUnproven;
+          if (includeTopErrorProof && nestedCleanForTerminal) {
+            if (nested.hasTerminalState) hasNestedTerminalHeader = true;
+            if (nested.hasExitCode) hasNestedExitHeader = true;
+            if (nested.hasErrorExitProof) hasNestedHeaderErrorProof = true;
           }
         }
         return;
@@ -1571,17 +1628,28 @@ export function createRemoteJobTracker(input: {
           (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
         if (blockState === "active" || blockInvalid) {
           hasActiveOrInvalidNested = true;
-          if (block.explicitIds.length === 0) {
-            hasUnattributedActiveOrInvalid = true;
+          if (blockInvalid) {
+            hasInvalidNested = true;
+          }
+          if (block.explicitIds.length === 0 && blockState === "active") {
+            hasUnattributedNestedActive = true;
+          }
+          if (recOwnId !== undefined && block.explicitIds.some((id) => id !== recOwnId)) {
+            hasUncertainNestedWork = true;
           }
         }
       }
       if (headerState === "active" || headerInvalid) {
         hasActiveOrInvalidNested = true;
+        if (headerInvalid) {
+          hasInvalidNested = true;
+        }
         if (
-          extractJobIdsFromHeaderLines(headerLines, { allowNextHintFallback: false }).length === 0
+          extractJobIdsFromHeaderLines(headerLines, { allowNextHintFallback: false }).length ===
+            0 &&
+          headerState === "active"
         ) {
-          hasUnattributedActiveOrInvalid = true;
+          hasUnattributedNestedActive = true;
         }
       }
       if (includeTopErrorProof && headerLines.length > 0 && !headerInvalid) {
@@ -1594,12 +1662,15 @@ export function createRemoteJobTracker(input: {
     };
 
     const seenOutputs = new Set<string>();
-    for (const { rec } of typedRecords) {
+    for (const { rec, isWrapper } of typedRecords) {
       if (typeof rec.output !== "string" || rec.output.trim().length === 0) continue;
       if (seenOutputs.has(rec.output)) continue;
       seenOutputs.add(rec.output);
       const isWrapperOutput = rec === envelope.root || rec === envelope.data;
-      inspectNestedText(rec.output, isWrapperOutput);
+      const recOwnId = hasInvalidRecordIdField(rec, isWrapper)
+        ? undefined
+        : extractValidRecordId(rec);
+      inspectNestedText(rec.output, isWrapperOutput, recOwnId);
     }
 
     const inspectedRecords = typedRecords.map(({ rec }) => rec);
@@ -1615,28 +1686,39 @@ export function createRemoteJobTracker(input: {
       classifyRecordExplicitState(rootJob) === "terminal" ||
       classifyRecordExplicitState(dataJob) === "terminal";
     const hasErrorExitProof =
-      !hasActiveOrInvalidNested && (hasExitCode || hasNestedHeaderErrorProof);
+      !hasActiveOrInvalidNested &&
+      !hasInvalidJsonState &&
+      !hasInvalidNested &&
+      (hasExitCode || hasNestedHeaderErrorProof);
+    const hasUnprovenFailure =
+      ((!envelope.ok || hasFailedEntry) && !hasErrorExitProof) || nestedHasUnprovenFailure;
 
     return {
       malformedStructure: malformedStructure || hasInvalidId,
       hasUnattributedJobItems,
       hasActiveOrInvalidJson,
+      hasInvalidJsonState,
       hasFailedEntry,
       hasActiveOrInvalidNested,
-      hasUnattributedActiveOrInvalid,
+      hasInvalidNested,
+      hasUnprovenFailure,
       hasUncertainNestedWork,
       hasExitCode,
       hasTerminalState,
       hasErrorExitProof,
       hasEnvelopeFailure: !envelope.ok,
-      hasUnattributedWrapperActiveOrInvalid,
-      allAttributedTerminal,
+      sawAttributedRecord,
+      allAttributedActive,
+      hasUnattributedWrapperActive,
+      hasUnattributedNestedActive,
+      wrapperTextOutputs,
     };
   }
 
   const ingestExecuteOutput = (
     result: Readonly<Record<string, unknown>>,
   ): ReadonlyArray<string> => {
+    currentExecuteEpoch += 1;
     const idInfo = extractExecuteJobIdInfo(result);
     const ids = idInfo.ids;
     const text = extractRemoteJobText(result);
@@ -1646,6 +1728,9 @@ export function createRemoteJobTracker(input: {
       if (analysis) {
         if (
           analysis.malformedStructure ||
+          analysis.hasInvalidJsonState ||
+          analysis.hasInvalidNested ||
+          analysis.hasUnprovenFailure ||
           analysis.hasActiveOrInvalidJson ||
           analysis.hasUnattributedJobItems ||
           analysis.hasActiveOrInvalidNested
@@ -1659,15 +1744,22 @@ export function createRemoteJobTracker(input: {
           uncertainExecute = true;
         }
       } else if (text.trim().length > 0) {
-        const headerLines = extractLeadingHeaderBlock(text.split(/\r?\n/));
-        const headerState = classifyHeaderState(headerLines);
-        const invalidHeaderState =
-          hasInvalidStateHeaderLine(headerLines) ||
-          hasHeaderGatewayFailureLine(headerLines) ||
-          (hasNonEmptyHeaderErrorLine(headerLines) && !hasHeaderExitCode(headerLines));
-        const hasAffirmativeTerminalHeader =
-          !invalidHeaderState && (headerState === "terminal" || hasHeaderExitCode(headerLines));
-        if (headerState === "active" || invalidHeaderState || !hasAffirmativeTerminalHeader) {
+        const leadingBlocks = extractLeadingHeaderBlocks(text);
+        if (
+          leadingBlocks.length === 0 ||
+          leadingBlocks.some((block) => {
+            const blockState = classifyHeaderState(block.lines);
+            const blockInvalid =
+              hasInvalidStateHeaderLine(block.lines) ||
+              hasHeaderGatewayFailureLine(block.lines) ||
+              (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
+            return blockState === "active" || blockInvalid;
+          }) ||
+          !leadingBlocks.some(
+            (block) =>
+              classifyHeaderState(block.lines) === "terminal" || hasHeaderExitCode(block.lines),
+          )
+        ) {
           uncertainExecute = true;
         }
       } else {
@@ -1687,16 +1779,20 @@ export function createRemoteJobTracker(input: {
     }
     let plainTextUncertain = false;
     if (!envelope) {
-      for (const block of scanPlainTextHeaderBlocks(text)) {
-        if (!block.leadingSection) continue;
-        const blockState = classifyHeaderState(block.lines);
-        const blockInvalid =
-          hasInvalidStateHeaderLine(block.lines) ||
-          hasHeaderGatewayFailureLine(block.lines) ||
-          (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
-        if (blockInvalid || (block.explicitIds.length === 0 && blockState === "active")) {
-          plainTextUncertain = true;
-          break;
+      const leadingBlocks = extractLeadingHeaderBlocks(text);
+      if (leadingBlocks.length === 0) {
+        plainTextUncertain = true;
+      } else {
+        for (const block of leadingBlocks) {
+          const blockState = classifyHeaderState(block.lines);
+          const blockInvalid =
+            hasInvalidStateHeaderLine(block.lines) ||
+            hasHeaderGatewayFailureLine(block.lines) ||
+            (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines));
+          if (blockInvalid || (block.explicitIds.length === 0 && blockState === "active")) {
+            plainTextUncertain = true;
+            break;
+          }
         }
       }
     }
@@ -1713,37 +1809,51 @@ export function createRemoteJobTracker(input: {
         (dataJob !== undefined &&
           extractValidRecordId(dataJob) === undefined &&
           recordHasActiveState(dataJob)));
+    const wrapperActiveMatchesExtracted = analysis
+      ? analysis.sawAttributedRecord
+        ? analysis.allAttributedActive
+        : analysis.wrapperTextOutputs.length > 0 &&
+          ids.every((id) =>
+            analysis.wrapperTextOutputs.some(
+              (out) => evaluateObservedJobStates(out, [id]).get(id) === "active",
+            ),
+          )
+      : false;
     if (
+      isErrorFlag(result) ||
       hasInvalidEvaluatedState ||
       plainTextUncertain ||
       (analysis &&
         (analysis.malformedStructure ||
+          analysis.hasInvalidJsonState ||
+          analysis.hasInvalidNested ||
+          analysis.hasEnvelopeFailure ||
+          analysis.hasFailedEntry ||
           analysis.hasUnattributedJobItems ||
           analysis.hasUncertainNestedWork ||
-          ((analysis.hasUnattributedWrapperActiveOrInvalid ||
-            analysis.hasUnattributedActiveOrInvalid) &&
-            analysis.allAttributedTerminal)))
+          analysis.hasUnattributedNestedActive ||
+          (analysis.hasUnattributedWrapperActive && !wrapperActiveMatchesExtracted)))
     ) {
       uncertainExecute = true;
     }
     for (const id of ids) {
       const evaluatedState = evaluated.get(id);
-      const observedState =
-        evaluatedState === "active" || evaluatedState === "terminal" ? evaluatedState : undefined;
-      let nextState: "active" | "terminal";
-      if (envelopeActive) {
-        nextState = "active";
-      } else if (isErrorFlag(result)) {
-        nextState =
-          observedState === "terminal" && envelope?.ok !== false
-            ? "terminal"
-            : jobs.get(id) === "terminal"
-              ? "terminal"
-              : "active";
+      const isAffirmativeActive = envelopeActive || evaluatedState === "active";
+      const isAffirmativeTerminal =
+        !isAffirmativeActive &&
+        evaluatedState === "terminal" &&
+        !isErrorFlag(result) &&
+        envelope?.ok !== false;
+      if (isAffirmativeActive) {
+        setJobActive(id);
+      } else if (isAffirmativeTerminal) {
+        jobs.set(id, "terminal");
       } else {
-        nextState = observedState ?? (jobs.get(id) === "terminal" ? "terminal" : "active");
+        uncertainExecute = true;
+        if (jobs.get(id) !== "terminal") {
+          setJobActive(id);
+        }
       }
-      jobs.set(id, nextState);
     }
     return ids;
   };
@@ -1751,6 +1861,7 @@ export function createRemoteJobTracker(input: {
   const ingestJobControlOutput = (
     result: Readonly<Record<string, unknown>>,
     requestedJobIds: ReadonlyArray<string>,
+    observedBeforeEpoch?: number,
   ): void => {
     const targetIds = requestedJobIds.filter((id) => jobs.has(id));
     if (targetIds.length === 0) return;
@@ -1762,8 +1873,17 @@ export function createRemoteJobTracker(input: {
       requireExplicitJobIdForTerminal: true,
     });
     for (const [id, state] of observed.entries()) {
-      if (jobs.has(id) && !(isErrorResult && state === "terminal")) {
-        jobs.set(id, state);
+      if (!jobs.has(id)) continue;
+      if (state === "active") {
+        setJobActive(id);
+      } else if (!isErrorResult && state === "terminal") {
+        if (
+          observedBeforeEpoch !== undefined &&
+          (jobActiveEpoch.get(id) ?? 0) > observedBeforeEpoch
+        ) {
+          continue;
+        }
+        jobs.set(id, "terminal");
       }
     }
   };
@@ -1785,9 +1905,10 @@ export function createRemoteJobTracker(input: {
   };
 
   const adoptPendingState = (state: RemotePendingWorkState): void => {
+    currentExecuteEpoch += 1;
     for (const id of state.activeJobIds) {
       if (isValidRemoteJobId(id) && jobs.get(id) !== "terminal") {
-        jobs.set(id, "active");
+        setJobActive(id);
       }
     }
     if (state.uncertainExecute) {
@@ -1878,6 +1999,8 @@ export function createRemoteJobTracker(input: {
     try {
       const probe = await input.sendControl("tools/list", {}, Math.max(1, Math.floor(maxProbeMs)));
       if (
+        !hasExplicitFailureFlag(probe) &&
+        !hasNonEmptyErrorField(probe) &&
         Array.isArray(probe.tools) &&
         !hasUnsettledMutations() &&
         performance.now() >= uncertainMutationDeadlineMs
@@ -1943,7 +2066,7 @@ export function createRemoteJobTracker(input: {
           !discoveryFailed && !unsettledBeforeInitialDiscovery && !hasUnsettledExecutes();
         for (const id of runningList.ids) {
           targets.add(id);
-          jobs.set(id, "active");
+          setJobActive(id);
         }
         if (unsettledBeforeInitialDiscovery && !hasUnsettledExecutes()) {
           if (!hasBudget()) {
@@ -1961,7 +2084,7 @@ export function createRemoteJobTracker(input: {
               !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
             for (const id of postSettle.ids) {
               targets.add(id);
-              jobs.set(id, "active");
+              setJobActive(id);
             }
           }
         }
@@ -2016,6 +2139,7 @@ export function createRemoteJobTracker(input: {
           if (budget <= 0) break;
           const batch = actionableIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
           const waitSecs = Math.max(1, Math.min(5, Math.ceil(budget / 1_000)));
+          const observeEpoch = currentExecuteEpoch;
           try {
             const observed = await input.sendControl(
               "tools/call",
@@ -2035,11 +2159,15 @@ export function createRemoteJobTracker(input: {
               });
               for (const jobId of batch) {
                 const observedState = parsed.get(jobId);
-                if (observedState === "terminal") {
+                if (
+                  observedState === "terminal" &&
+                  (jobActiveEpoch.get(jobId) ?? 0) <= observeEpoch
+                ) {
                   jobs.set(jobId, "terminal");
                   confirmedIds.add(jobId);
                   unconfirmedIds.delete(jobId);
                 } else if (observedState === "active") {
+                  setJobActive(jobId);
                   activelyObserved.add(jobId);
                 }
               }
@@ -2054,13 +2182,14 @@ export function createRemoteJobTracker(input: {
       const actionableStillUnconfirmed = actionableIds.filter((id) => unconfirmedIds.has(id));
       const needRecheck = actionableStillUnconfirmed.some((id) => !activelyObserved.has(id));
       if (needRecheck && input.rawToolNames.has("call_runtime_tool") && hasBudget()) {
+        const recheckEpoch = currentExecuteEpoch;
         const recheck = await listRunningJobs(boundedTimeoutMs(3_000));
         if (!recheck.available || !recheck.ok) {
           discoveryFailed = true;
           uncertainExecute = true;
         } else {
           for (const id of recheck.ids) {
-            jobs.set(id, "active");
+            setJobActive(id);
             const wasConfirmed = confirmedIds.delete(id);
             unconfirmedIds.add(id);
             if (!actionableIds.includes(id) && !wasConfirmed && !newlyDiscoveredIds.includes(id)) {
@@ -2073,7 +2202,11 @@ export function createRemoteJobTracker(input: {
           } else {
             const stillRunning = new Set(recheck.ids);
             for (const jobId of actionableStillUnconfirmed) {
-              if (!activelyObserved.has(jobId) && !stillRunning.has(jobId)) {
+              if (
+                !activelyObserved.has(jobId) &&
+                !stillRunning.has(jobId) &&
+                (jobActiveEpoch.get(jobId) ?? 0) <= recheckEpoch
+              ) {
                 jobs.set(jobId, "terminal");
                 confirmedIds.add(jobId);
                 unconfirmedIds.delete(jobId);
@@ -2187,7 +2320,7 @@ export function createRemoteJobTracker(input: {
           !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
         if (postSettle.available && postSettle.ok && postSettle.ids.length > 0) {
           for (const id of postSettle.ids) {
-            jobs.set(id, "active");
+            setJobActive(id);
             confirmedIds.delete(id);
             unconfirmedIds.add(id);
           }
@@ -2328,6 +2461,7 @@ export function createRemoteJobTracker(input: {
     },
     isFenced: () => fenced,
     ingestExecuteOutput,
+    snapshotExecuteEpoch: () => currentExecuteEpoch,
     ingestJobControlOutput,
     exportPendingState,
     adoptPendingState,

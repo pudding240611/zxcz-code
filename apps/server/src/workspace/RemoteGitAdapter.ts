@@ -1541,13 +1541,19 @@ async function withReadOnlyMcpClient<A>(
   };
 
   try {
-    await send("initialize", {
+    const initRes = await send("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
       clientInfo: { name: "workspace-git", version: "1" },
     });
+    if (initRes.isError === true || initRes.is_error === true) {
+      throw new Error("Remote runner rejected workspace initialization.");
+    }
     await send("notifications/initialized", {}, true);
     const listed = await send("tools/list", {});
+    if (listed.isError === true || listed.is_error === true || !Array.isArray(listed.tools)) {
+      throw new Error("Remote runner failed to list tools.");
+    }
     const rawTools = new Set<string>();
     if (Array.isArray(listed.tools)) {
       for (const tool of listed.tools) {
@@ -1569,7 +1575,7 @@ async function withReadOnlyMcpClient<A>(
         },
       });
       const text = extractTextContent(res);
-      if (res.isError === true) {
+      if (res.isError === true || res.is_error === true) {
         throw new Error(`Remote gateway tool '${tool}' returned an error.`);
       }
       return text;
@@ -1584,7 +1590,7 @@ async function withReadOnlyMcpClient<A>(
         arguments: policy.args("read_files", args),
       });
       const text = extractTextContent(res);
-      if (res.isError === true) {
+      if (res.isError === true || res.is_error === true) {
         throw new Error("Remote file read failed.");
       }
       return text;

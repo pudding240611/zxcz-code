@@ -17868,7 +17868,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const isOutboxLockTimeout = (error: EffectOutbox.EffectOutboxError) =>
     SqlError.isSqlError(error.cause) && error.cause.reason._tag === "LockTimeoutError";
-  const outboxSettleRetry = { schedule: Schedule.exponential("25 millis"), times: 4 } as const;
+  const outboxSettleRetry = {
+    schedule: Schedule.exponential("25 millis"),
+    times: 4,
+    while: (error: EffectOutbox.EffectOutboxError) => !isOutboxLockTimeout(error),
+  } as const;
   const withLockAndTransientOutboxRetry = <A>(
     settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>,
   ) =>
@@ -17876,7 +17880,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.retry({
         schedule: Schedule.spaced("100 millis"),
         while: isOutboxLockTimeout,
-        times: 50,
+        times: 20,
       }),
       Effect.retry(outboxSettleRetry),
     );

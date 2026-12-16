@@ -642,10 +642,15 @@ export async function connectWorkspace(
   const sendControl = (method: string, params: unknown, timeoutMs = requestTimeoutMs) =>
     sendWithSignal(method, params, false, AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))));
   const info = { name: "workspace", version: "1" };
-  await send("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: info });
+  const initRes = await send("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: info,
+  });
+  if (initRes.isError === true || initRes.is_error === true) return deny();
   await send("notifications/initialized", {}, true);
   const list = await send("tools/list", {});
-  if (!Array.isArray(list.tools)) return deny();
+  if (list.isError === true || list.is_error === true || !Array.isArray(list.tools)) return deny();
   const rawToolNames = new Set<string>();
   const toolInjectProject = new Map<string, boolean>();
   const tools = list.tools.flatMap((raw) => {
@@ -700,6 +705,7 @@ export async function connectWorkspace(
     const requestedJobControlIds = jobControl.has(name)
       ? extractRequestedJobControlIds(name, record(preparedArgs))
       : [];
+    const jobControlEpoch = jobControl.has(name) ? tracker.snapshotExecuteEpoch() : undefined;
     let effectiveTimeoutMs = timeoutMs;
     let opSeq = 0;
     if (isEditTool || isExecuteTool) {
@@ -749,12 +755,12 @@ export async function connectWorkspace(
       policy.recordOwnedJobs(tracker.ingestExecuteOutput(result));
     }
     if (abort.signal.aborted) return deny();
-    if (result.isError === true) {
+    if (result.isError === true || result.is_error === true) {
       if (failOnToolError) return deny();
       return policy.redact(result, { reversible: false });
     }
     if (jobControl.has(name)) {
-      tracker.ingestJobControlOutput(result, requestedJobControlIds);
+      tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch);
     }
     return policy.redact(result, { reversible: sourceRead.has(name) });
   };

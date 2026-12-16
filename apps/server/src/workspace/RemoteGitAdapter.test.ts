@@ -1890,6 +1890,48 @@ effectIt.effect(
           ),
         );
         expect(indentedLogErr._tag).toBe("GitCommandError");
+
+        const snakeIsErrorTransport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method: string };
+          if (req.method === "initialize") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            });
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                tools: [
+                  { name: "call_runtime_tool", inputSchema: { type: "object", properties: {} } },
+                  { name: "read_files", inputSchema: { type: "object", properties: {} } },
+                ],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { is_error: true, content: [{ type: "text", text: "## main\n" }] },
+          });
+        };
+        const snakeStatusErr = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote(fixture.placeholder, { transport: snakeIsErrorTransport }),
+        );
+        expect(snakeStatusErr._tag).toBe("GitCommandError");
+        const snakeDiffErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder },
+            { transport: snakeIsErrorTransport },
+          ),
+        );
+        expect(snakeDiffErr._tag).toBe("GitCommandError");
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
