@@ -74,9 +74,19 @@ export const writeFileStringAtomically = (input: {
               batch.push(chunk);
               batchLength += chunk.length;
               if (batchLength < CHUNK_WRITE_LENGTH) continue;
-              yield* file.writeAll(encoder.encode(batch.join("")));
-              batch = [];
-              batchLength = 0;
+              const text = batch.join("");
+              const lastUnit = text.charCodeAt(text.length - 1);
+              // A chunk may end halfway through a UTF-16 pair. Carry its high surrogate
+              // into the next batch so two TextEncoder calls cannot replace both halves.
+              if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) {
+                yield* file.writeAll(encoder.encode(text.slice(0, -1)));
+                batch = [text.slice(-1)];
+                batchLength = 1;
+              } else {
+                yield* file.writeAll(encoder.encode(text));
+                batch = [];
+                batchLength = 0;
+              }
             }
             if (batchLength > 0) yield* file.writeAll(encoder.encode(batch.join("")));
           }
