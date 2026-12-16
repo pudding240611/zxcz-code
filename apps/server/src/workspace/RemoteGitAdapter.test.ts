@@ -2326,6 +2326,7 @@ effectIt.effect(
       yield* Effect.gen(function* () {
         // 1. Outer MCP `error` envelopes fail closed across initialize, tools/list, call_runtime_tool, and read_files.
         for (const phase of ["initialize", "tools/list", "gateway", "read_files"] as const) {
+          let readFilesCalled = false;
           const errTransport: typeof fetch = async (_url, init) => {
             const req = JSON.parse(String(init?.body ?? "{}")) as {
               id?: number;
@@ -2366,6 +2367,7 @@ effectIt.effect(
               });
             }
             if (req.params?.name === "read_files") {
+              readFilesCalled = true;
               return Response.json({
                 jsonrpc: "2.0",
                 id: req.id,
@@ -2393,7 +2395,7 @@ effectIt.effect(
                 {
                   cwd: fixture.placeholder,
                   sourceKind: "working-tree",
-                  changeType: "change",
+                  changeType: "new",
                   baseRef: null,
                   headRef: null,
                   oldPath: "a.ts",
@@ -2402,6 +2404,7 @@ effectIt.effect(
                 { transport: errTransport },
               ),
             );
+            expect(readFilesCalled).toBe(true);
             expect(fileErr._tag).toBe("GitCommandError");
           } else {
             const localErr = yield* Effect.flip(
@@ -2627,6 +2630,119 @@ effectIt.effect(
             },
           ]);
           expect(br?.diff).toContain("diff --git a/overlap.txt b/overlap.txt");
+          expect(br?.truncated).toBe(true);
+          expect(overlapPreview?.incomplete).toBe(true);
+        }
+
+        // 4. Partial overlapping deletions never retain impossible + lines or positive additions.
+        const partialOverlapDeleteTransport = makeMcpFetch((tool, args) => {
+          if (tool === "read_git_log") {
+            return {
+              text: [
+                "commits:",
+                "  [0]",
+                `    hash: ${headSha}`,
+                "    author_date: 2026-12-16T00:00:00Z",
+                "    subject: feat",
+                "    refs:",
+                "      [0]",
+                "        HEAD",
+                "      [1]",
+                "        feat/partial-del",
+                "  [1]",
+                `    hash: ${baseSha}`,
+                "    author_date: 2026-12-15T00:00:00Z",
+                "    subject: base",
+                "    refs:",
+                "      [0]",
+                "        main",
+                "count: 2",
+                "truncated: false",
+              ].join("\n"),
+            };
+          }
+          const scope = args.scope as { kind?: string } | undefined;
+          if (scope?.kind === "committed") {
+            return {
+              text: JSON.stringify({
+                diff: {
+                  has_more: false,
+                  truncated: false,
+                  files: [
+                    {
+                      path: "x.txt",
+                      old_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      hunks: [
+                        { diff: "@@ -1 +1 @@\n-a\n+b", header: "@@ -1 +1 @@", truncated: false },
+                      ],
+                    },
+                  ],
+                },
+                files: [
+                  {
+                    path: "x.txt",
+                    previous_path: null,
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 1,
+                  },
+                ],
+                summary: {
+                  branch: "feat/partial-del",
+                  head: { commit: headSha },
+                  non_git_project: false,
+                },
+              }),
+            };
+          }
+          return {
+            text: JSON.stringify({
+              diff: {
+                has_more: false,
+                truncated: false,
+                files: [],
+              },
+              files: [
+                {
+                  path: "x.txt",
+                  previous_path: null,
+                  status: "deleted",
+                  kind: "tracked",
+                  additions: 0,
+                  deletions: 1,
+                },
+              ],
+              summary: {
+                branch: "feat/partial-del",
+                head: { commit: headSha },
+                non_git_project: false,
+              },
+            }),
+          };
+        });
+
+        for (const ignoreWhitespace of [false, true] as const) {
+          const partialDelPreview = yield* readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder, sourceKind: "branch-range", ignoreWhitespace },
+            { transport: partialOverlapDeleteTransport },
+          );
+          const br = partialDelPreview?.sources.find((s) => s.kind === "branch-range");
+          expect(br?.files).toEqual([
+            {
+              path: "x.txt",
+              previousPath: null,
+              changeType: "deleted",
+              additions: 0,
+              deletions: 1,
+            },
+          ]);
+          expect(br?.truncated).toBe(true);
+          expect(partialDelPreview?.incomplete).toBe(true);
+          expect(br?.diff).toContain("deleted file mode 100644");
+          expect(br?.diff).not.toContain("+b");
         }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),

@@ -300,6 +300,23 @@ function extractRemoteJobText(result: Readonly<Record<string, unknown>>): string
   return parts.join("\n");
 }
 
+function classifySingleHeaderLineState(trimmed: string): "active" | "terminal" | undefined {
+  const match =
+    EXECUTION_STATE_HEADER_PATTERN.exec(trimmed) ?? TOP_STATUS_HEADER_PATTERN.exec(trimmed);
+  if (!match?.[1]) return undefined;
+  const normalized = match[1].toLowerCase();
+  if (ACTIVE_STATES.has(normalized)) return "active";
+  if (TERMINAL_STATES.has(normalized)) return "terminal";
+  return undefined;
+}
+
+function hasInlineHeaderExitCode(trimmed: string): boolean {
+  return (
+    (TOP_STATUS_HEADER_PATTERN.test(trimmed) || EXECUTION_STATE_HEADER_PATTERN.test(trimmed)) &&
+    /;\s*exit_code:\s*-?\d+\s*$/i.test(trimmed)
+  );
+}
+
 function consumePlainTextHeaderBlock(
   lines: ReadonlyArray<string>,
   startIndex: number,
@@ -309,10 +326,11 @@ function consumePlainTextHeaderBlock(
   const block: string[] = [lines[startIndex]!];
   let seenJobId = /^job_id:\s*/i.test(first);
   let seenTopStatus = hasTopStatus;
+  let topStatusClass = hasTopStatus ? classifySingleHeaderLineState(first) : undefined;
   const seenKeys = new Set<string>();
   const firstKey = extractHeaderLineKey(first);
   if (firstKey) seenKeys.add(firstKey);
-  if (hasTopStatus && /;\s*exit_code:\s*-?\d+\s*$/i.test(first)) {
+  if (hasInlineHeaderExitCode(first)) {
     seenKeys.add("exit_code");
   }
   const blockIds = new Set(
@@ -327,8 +345,19 @@ function consumePlainTextHeaderBlock(
     ) {
       break;
     }
+    const nextHasInlineExit = hasInlineHeaderExitCode(nextTrimmed);
+    if (nextHasInlineExit && seenKeys.has("exit_code")) break;
     const isJobId = /^job_id:\s*/i.test(nextTrimmed);
-    if (isJobId && (seenJobId || block.length > 1)) break;
+    if (
+      isJobId &&
+      (seenJobId ||
+        block.length > 2 ||
+        (block.length === 2 &&
+          (seenKeys.has("exit_code") ||
+            !block.every((line) => classifySingleHeaderLineState(line.trim()) === "active"))))
+    ) {
+      break;
+    }
     const nextKey = extractHeaderLineKey(nextTrimmed);
     if (nextKey !== undefined) {
       if (
@@ -341,15 +370,28 @@ function consumePlainTextHeaderBlock(
       ) {
         break;
       }
-      if (seenTopStatus && (nextKey === "status" || nextKey === "state")) {
+      if (
+        seenTopStatus &&
+        (nextKey === "status" || nextKey === "state") &&
+        !(
+          topStatusClass === "active" &&
+          !seenKeys.has("exit_code") &&
+          !nextHasInlineExit &&
+          classifySingleHeaderLineState(nextTrimmed) === "active"
+        )
+      ) {
         break;
       }
     }
     const lineIds = extractJobIdsFromHeaderLines([lines[j]!], { allowNextHintFallback: false });
     if (blockIds.size > 0 && lineIds.some((id) => !blockIds.has(id))) break;
     if (nextKey !== undefined) seenKeys.add(nextKey);
+    if (nextHasInlineExit) seenKeys.add("exit_code");
     if (isJobId) seenJobId = true;
-    if (nextIsTopStatus) seenTopStatus = true;
+    if (nextIsTopStatus) {
+      seenTopStatus = true;
+      topStatusClass ??= classifySingleHeaderLineState(nextTrimmed);
+    }
     for (const id of lineIds) blockIds.add(id);
     block.push(lines[j]!);
   }
@@ -522,15 +564,19 @@ function collectExecuteJobIdsFromText(
           depth + 1,
           subEnvelope,
         );
-        for (const subId of [...subExplicit, ...subHint]) {
-          const subState = evaluateObservedJobStates(
-            record.output,
-            [subId],
-            { requireExplicitJobIdForTerminal: true },
-            depth + 1,
-            subEnvelope,
-          ).get(subId);
-          if (subState !== "terminal") {
+        const allSubIds = [...subExplicit, ...subHint.filter((id) => !subExplicit.includes(id))];
+        const subStates =
+          allSubIds.length > 0
+            ? evaluateObservedJobStates(
+                record.output,
+                allSubIds,
+                { requireExplicitJobIdForTerminal: true },
+                depth + 1,
+                subEnvelope,
+              )
+            : undefined;
+        for (const subId of allSubIds) {
+          if (subStates?.get(subId) !== "terminal") {
             pushValid(hintIds, subId);
           }
         }
@@ -1686,21 +1732,25 @@ export function createRemoteJobTracker(input: {
             innerOutput !== undefined
               ? extractExecuteJobIdInfoFromText(innerOutput, depth + 1, innerEnvelope)
               : undefined;
+          const innerStates =
+            innerIdInfo &&
+            innerIdInfo.explicit &&
+            innerIdInfo.ids.length > 0 &&
+            innerOutput !== undefined
+              ? evaluateObservedJobStates(
+                  innerOutput,
+                  innerIdInfo.ids,
+                  undefined,
+                  depth + 1,
+                  innerEnvelope,
+                )
+              : undefined;
           if (
             !innerIdInfo ||
             !innerIdInfo.explicit ||
             innerIdInfo.ids.length === 0 ||
-            innerOutput === undefined ||
-            !innerIdInfo.ids.every(
-              (id) =>
-                evaluateObservedJobStates(
-                  innerOutput,
-                  [id],
-                  undefined,
-                  depth + 1,
-                  innerEnvelope,
-                ).get(id) === "active",
-            )
+            !innerStates ||
+            !innerIdInfo.ids.every((id) => innerStates.get(id) === "active")
           ) {
             hasUnattributedJobItems = true;
           }
@@ -1727,7 +1777,6 @@ export function createRemoteJobTracker(input: {
     }
     if (
       hasUnattributedWrapperActive &&
-      sawAttributedRecord &&
       (hasUnattributedWrapperTerminalOrFailure || unattributedActiveWrapperCount > 1)
     ) {
       hasConflictingActiveWrapperOutput = true;
@@ -1807,14 +1856,15 @@ export function createRemoteJobTracker(input: {
           if (
             includeTopErrorProof &&
             hasUnattributedWrapperActive &&
-            sawAttributedRecord &&
-            (Array.from(nested.attributedIds).some((id) => !allAttributedIds.has(id)) ||
-              nested.hasTerminalState ||
+            (nested.hasTerminalState ||
               nested.hasExitCode ||
               nested.hasUnattributedWrapperActive ||
               nested.hasUnattributedJobItems ||
               nested.hasConflictingActiveWrapperOutput ||
-              nested.hasNestedTerminalOrForeignHeader)
+              (nested.sawAttributedRecord && !nested.allAttributedActive) ||
+              (sawAttributedRecord &&
+                (Array.from(nested.attributedIds).some((id) => !allAttributedIds.has(id)) ||
+                  nested.hasNestedTerminalOrForeignHeader)))
           ) {
             hasConflictingActiveWrapperOutput = true;
           }
@@ -1905,15 +1955,16 @@ export function createRemoteJobTracker(input: {
       if (
         includeTopErrorProof &&
         hasUnattributedWrapperActive &&
-        sawAttributedRecord &&
-        leadingBlocks.some(
-          (block) =>
-            classifyHeaderState(block.lines) === "terminal" ||
-            hasHeaderExitCode(block.lines) ||
-            extractJobIdsFromHeaderLines(block.lines, { allowNextHintFallback: true }).some(
-              (id) => !allAttributedIds.has(id),
-            ),
-        )
+        (leadingBlocks.length > 1 ||
+          leadingBlocks.some(
+            (block) =>
+              classifyHeaderState(block.lines) !== "active" ||
+              hasHeaderExitCode(block.lines) ||
+              (sawAttributedRecord &&
+                extractJobIdsFromHeaderLines(block.lines, { allowNextHintFallback: true }).some(
+                  (id) => !allAttributedIds.has(id),
+                )),
+          ))
       ) {
         hasConflictingActiveWrapperOutput = true;
       }
@@ -2113,17 +2164,19 @@ export function createRemoteJobTracker(input: {
         (dataJob !== undefined &&
           extractValidRecordId(dataJob) === undefined &&
           recordHasActiveState(dataJob)));
+    const wrapperEvaluatedOutputs =
+      analysis && !analysis.hasConflictingActiveWrapperOutput && !analysis.sawAttributedRecord
+        ? analysis.wrapperTextOutputs.map((out) =>
+            evaluateObservedJobStates(out, ids, undefined, 0, parseGatewayJsonEnvelope(out)),
+          )
+        : [];
     const wrapperActiveMatchesExtracted = analysis
       ? analysis.hasConflictingActiveWrapperOutput
         ? false
         : analysis.sawAttributedRecord
           ? analysis.allAttributedActive
-          : analysis.wrapperTextOutputs.length > 0 &&
-            ids.every((id) =>
-              analysis.wrapperTextOutputs.some(
-                (out) => evaluateObservedJobStates(out, [id]).get(id) === "active",
-              ),
-            )
+          : wrapperEvaluatedOutputs.length > 0 &&
+            ids.every((id) => wrapperEvaluatedOutputs.some((map) => map.get(id) === "active"))
       : false;
     if (
       isMcpResultFailure(result) ||

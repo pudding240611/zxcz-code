@@ -2637,6 +2637,12 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                         : "modified";
                   const cDf = overlapCommittedDiffs.get(headPath);
                   const wDf = overlapWorkspaceDiffs.get(headPath);
+                  const cStatAdditions = cStat.status === "deleted" ? 0 : cStat.additions;
+                  const cStatDeletions =
+                    cStat.status === "added" || cStat.kind === "untracked" ? 0 : cStat.deletions;
+                  const wStatAdditions = wStat.status === "deleted" ? 0 : wStat.additions;
+                  const wStatDeletions =
+                    wStat.status === "added" || wStat.kind === "untracked" ? 0 : wStat.deletions;
                   if (cDf || wDf) {
                     const cRawCounts = cDf
                       ? countHunkDiffChanges(cDf.hunks)
@@ -2644,12 +2650,6 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     const wRawCounts = wDf
                       ? countHunkDiffChanges(wDf.hunks)
                       : { additions: 0, deletions: 0 };
-                    const cStatAdditions = cStat.status === "deleted" ? 0 : cStat.additions;
-                    const cStatDeletions =
-                      cStat.status === "added" || cStat.kind === "untracked" ? 0 : cStat.deletions;
-                    const wStatAdditions = wStat.status === "deleted" ? 0 : wStat.additions;
-                    const wStatDeletions =
-                      wStat.status === "added" || wStat.kind === "untracked" ? 0 : wStat.deletions;
                     const cPatchComplete =
                       (cDf ? !cDf.hunks.some((h) => h.truncated) : true) &&
                       cRawCounts.additions >= cStatAdditions &&
@@ -2659,33 +2659,64 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       wRawCounts.additions >= wStatAdditions &&
                       wRawCounts.deletions >= wStatDeletions;
                     if (!cPatchComplete || !wPatchComplete) {
+                      overlapTruncated = true;
                       resultIncomplete = true;
                     }
-                    const unseenAdditions =
-                      Math.max(0, cStatAdditions - cRawCounts.additions) +
-                      Math.max(0, wStatAdditions - wRawCounts.additions);
-                    const unseenDeletions =
-                      Math.max(0, cStatDeletions - cRawCounts.deletions) +
-                      Math.max(0, wStatDeletions - wRawCounts.deletions);
-                    const composed = composeOverlappingDiffFiles(
-                      cDf,
-                      wDf,
-                      finalOldPath,
-                      finalNewPath,
-                      finalStatus,
-                    );
-                    const totalAdditions = composed.additions + unseenAdditions;
-                    const totalDeletions = composed.deletions + unseenDeletions;
-                    if (
-                      cPatchComplete &&
-                      wPatchComplete &&
-                      finalStatus === "modified" &&
-                      composed.file.hunks.length === 0 &&
-                      finalOldPath === finalNewPath &&
-                      totalAdditions === 0 &&
-                      totalDeletions === 0
-                    ) {
-                      continue;
+                    let outFile: ParsedReviewDiffFile;
+                    let totalAdditions: number;
+                    let totalDeletions: number;
+                    if ((!cPatchComplete || !wPatchComplete) && finalStatus === "deleted") {
+                      outFile = {
+                        path: finalNewPath,
+                        oldPath: finalOldPath,
+                        status: finalStatus,
+                        hunks: [],
+                      };
+                      totalAdditions = 0;
+                      totalDeletions = Math.max(
+                        0,
+                        wStatDeletions + cStatDeletions - cStatAdditions,
+                      );
+                    } else if ((!cPatchComplete || !wPatchComplete) && finalStatus === "added") {
+                      outFile = {
+                        path: finalNewPath,
+                        oldPath: finalOldPath,
+                        status: finalStatus,
+                        hunks: [],
+                      };
+                      totalAdditions = Math.max(
+                        0,
+                        cStatAdditions + wStatAdditions - wStatDeletions,
+                      );
+                      totalDeletions = 0;
+                    } else {
+                      const unseenAdditions =
+                        Math.max(0, cStatAdditions - cRawCounts.additions) +
+                        Math.max(0, wStatAdditions - wRawCounts.additions);
+                      const unseenDeletions =
+                        Math.max(0, cStatDeletions - cRawCounts.deletions) +
+                        Math.max(0, wStatDeletions - wRawCounts.deletions);
+                      const composed = composeOverlappingDiffFiles(
+                        cDf,
+                        wDf,
+                        finalOldPath,
+                        finalNewPath,
+                        finalStatus,
+                      );
+                      outFile = composed.file;
+                      totalAdditions = composed.additions + unseenAdditions;
+                      totalDeletions = composed.deletions + unseenDeletions;
+                      if (
+                        cPatchComplete &&
+                        wPatchComplete &&
+                        finalStatus === "modified" &&
+                        outFile.hunks.length === 0 &&
+                        finalOldPath === finalNewPath &&
+                        totalAdditions === 0 &&
+                        totalDeletions === 0
+                      ) {
+                        continue;
+                      }
                     }
                     const statEntry: ParsedReviewFileStat = {
                       path: finalNewPath,
@@ -2703,16 +2734,28 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       deletions: totalDeletions,
                     });
                     if (!deferPatches || ignoreWhitespace) {
-                      combinedDiffFiles.push(composed.file);
+                      combinedDiffFiles.push(outFile);
                     }
                   } else {
+                    const totalAdditions =
+                      finalStatus === "deleted"
+                        ? 0
+                        : finalStatus === "added"
+                          ? Math.max(0, cStatAdditions + wStatAdditions - wStatDeletions)
+                          : cStatAdditions + wStatAdditions;
+                    const totalDeletions =
+                      finalStatus === "added"
+                        ? 0
+                        : finalStatus === "deleted"
+                          ? Math.max(0, wStatDeletions + cStatDeletions - cStatAdditions)
+                          : cStatDeletions + wStatDeletions;
                     const statEntry: ParsedReviewFileStat = {
                       path: finalNewPath,
                       oldPath: finalOldPath !== finalNewPath ? finalOldPath : null,
                       status: finalStatus,
                       kind: cStat.kind,
-                      additions: cStat.additions + wStat.additions,
-                      deletions: cStat.deletions + wStat.deletions,
+                      additions: totalAdditions,
+                      deletions: totalDeletions,
                     };
                     combinedFileStats.push({
                       path: finalNewPath,

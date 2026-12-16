@@ -10420,6 +10420,7 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
 
     const rCtrlErr = new RemoteRoutes();
     const tidCtrlErr = ThreadId.make("thread-r21-ctrl-error-exit");
+    let listErrCalled = false;
     const pxCtrlErr = await makeSimpleProxy((_m, params, id) => {
       if (params.name === "run_shell") {
         return Response.json({
@@ -10432,6 +10433,7 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
         params.name === "call_runtime_tool" &&
         (params.arguments as { tool?: string })?.tool === "list_jobs"
       ) {
+        listErrCalled = true;
         return Response.json({
           jsonrpc: "2.0",
           id,
@@ -10439,17 +10441,6 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
             error: "list_jobs failed",
             exit_code: 1,
             content: [{ type: "text", text: "No jobs." }],
-          },
-        });
-      }
-      if (params.name === "observe_jobs") {
-        return Response.json({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            error: "observe_jobs failed",
-            exit_code: 1,
-            content: [{ type: "text", text: "completed\njob_id: wc_job_bg" }],
           },
         });
       }
@@ -10465,8 +10456,267 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       params: { name: "run_shell", arguments: { command: "uncertain" } },
     });
     expect((await rCtrlErr.prepareStop(tidCtrlErr)!).confirmed).toBe(false);
+    expect(listErrCalled).toBe(true);
     relCtrlErr();
     pxCtrlErr.close();
+
+    const rObsCtrlErr = new RemoteRoutes();
+    const tidObsCtrlErr = ThreadId.make("thread-r22-obs-error-exit");
+    let obsErrCalled = false;
+    const pxObsCtrlErr = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "running\njob_id: wc_job_bg" }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        obsErrCalled = true;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            error: "observe_jobs failed",
+            exit_code: 1,
+            content: [{ type: "text", text: "completed\njob_id: wc_job_bg" }],
+          },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_bg | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relObsCtrlErr = rObsCtrlErr.bind(tidObsCtrlErr, binding, pxObsCtrlErr);
+    await pxObsCtrlErr.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "bg-obs-err" } },
+    });
+    expect((await rObsCtrlErr.prepareStop(tidObsCtrlErr)!).confirmed).toBe(false);
+    expect(obsErrCalled).toBe(true);
+    relObsCtrlErr();
+    pxObsCtrlErr.close();
+  }
+
+  // 8. Conflicting wrappers with text-output IDs, consistent active plain-text headers, inline exit conflicts, and linear nested JSON.
+  for (const [label, conflictText] of [
+    [
+      "obj-completed-nested-active",
+      JSON.stringify({
+        status: "running",
+        output: { status: "completed", exit_code: 0, output: "job_id: wc_job_a\nstatus: running" },
+      }),
+    ],
+    [
+      "active-wrapper-with-exit-code",
+      JSON.stringify({ status: "running", exit_code: 0, output: "running\njob_id: wc_job_a" }),
+    ],
+    [
+      "obj-completed-nested-active-2",
+      JSON.stringify({
+        status: "running",
+        output: { status: "completed", exit_code: 0, output: "running\njob_id: wc_job_a" },
+      }),
+    ],
+    [
+      "terminal-outer-active-inner",
+      JSON.stringify({
+        status: "completed",
+        exit_code: 0,
+        output: { status: "running", output: "running\njob_id: wc_job_a" },
+      }),
+    ],
+    [
+      "dual-unattributed-active",
+      JSON.stringify({
+        status: "running",
+        output: { status: "running", output: "running\njob_id: wc_job_a" },
+      }),
+    ],
+    [
+      "active-outer-err-exit-inner",
+      JSON.stringify({
+        status: "running",
+        output: { error: "failed", exit_code: 1, output: "running\njob_id: wc_job_a" },
+      }),
+    ],
+    [
+      "active-wrapper-completed-then-active",
+      JSON.stringify({
+        status: "running",
+        output: "completed; exit_code: 0\nrunning\njob_id: wc_job_a",
+      }),
+    ],
+    [
+      "active-wrapper-done-job-then-active",
+      JSON.stringify({
+        status: "running",
+        output: "completed\njob_id: wc_job_done\nrunning\njob_id: wc_job_a",
+      }),
+    ],
+    [
+      "active-wrapper-two-plain-blocks",
+      JSON.stringify({
+        status: "running",
+        output: "running\njob_id: wc_job_a\nrunning\njob_id: wc_job_b",
+      }),
+    ],
+  ] as const) {
+    let listCalledConflict = false;
+    const rConflict = new RemoteRoutes();
+    const tidConflict = ThreadId.make(`thread-r22-text-conflict-${label}`);
+    const pxConflict = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: conflictText }] },
+        });
+      }
+      if (params.name === "observe_jobs") {
+        const obsId = (params.arguments as { items?: Array<{ job_id?: string }> })?.items?.[0]
+          ?.job_id;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text:
+                  obsId === "wc_job_unseen"
+                    ? "running\njob_id: wc_job_unseen\nstatus: running"
+                    : `stopped; exit_code: 15\njob_id: ${obsId}`,
+              },
+            ],
+          },
+        });
+      }
+      if (
+        params.name === "call_runtime_tool" &&
+        (params.arguments as { tool?: string })?.tool === "list_jobs"
+      ) {
+        listCalledConflict = true;
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "wc_job_unseen | running\n" }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+      });
+    });
+    const relConflict = rConflict.bind(tidConflict, binding, pxConflict);
+    await pxConflict.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    expect(pxConflict.exportPendingState().uncertainExecute).toBe(true);
+    const stopConflict = await rConflict.prepareStop(tidConflict);
+    expect(listCalledConflict).toBe(true);
+    expect(stopConflict.confirmed).toBe(false);
+    relConflict();
+    pxConflict.close();
+  }
+
+  for (const [label, activeHeader] of [
+    ["top-plus-status-running", "running\njob_id: wc_job_a\nstatus: running"],
+    ["top-plus-ces-before-jobid", "running\ncommand_execution_state: running\njob_id: wc_job_a"],
+  ] as const) {
+    const pxOwned = await makeSimpleProxy((_m, params, id) => {
+      if (params.name === "run_shell") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: activeHeader }] },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "running\njob_id: wc_job_a" }] },
+      });
+    });
+    await pxOwned.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    expect(pxOwned.exportPendingState().uncertainExecute).toBe(false);
+    expect(pxOwned.exportPendingState().ownedJobIds).toEqual(["wc_job_a"]);
+    await expect(
+      pxOwned.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_a" }] } },
+      }),
+    ).resolves.toBeDefined();
+    pxOwned.close();
+  }
+
+  {
+    const pxInlineExit = await makeSimpleProxy((_m, _p, id) =>
+      Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: "status: completed; exit_code: 0\nexit_code: 1" }],
+        },
+      }),
+    );
+    await pxInlineExit.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "dup-inline-exit" } },
+    });
+    expect(pxInlineExit.hasPendingStopWork?.()).toBe(true);
+    expect(pxInlineExit.exportPendingState().uncertainExecute).toBe(true);
+    pxInlineExit.close();
+  }
+
+  {
+    const bulkJobs = Array.from({ length: 250 }, (_, idx) => ({
+      job_id: `wc_job_bulk_${idx}`,
+      status: "running",
+    }));
+    const bulkPayload = JSON.stringify({
+      status: "running",
+      output: JSON.stringify({ jobs: bulkJobs }),
+    });
+    const pxBulk = await makeSimpleProxy((_m, _p, id) =>
+      Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: bulkPayload }] },
+      }),
+    );
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      await pxBulk.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "bulk-250" } },
+      });
+    } finally {
+      const nestedParses = parseSpy.mock.calls.filter(([arg]) =>
+        String(arg).includes("wc_job_bulk_0"),
+      ).length;
+      parseSpy.mockRestore();
+      expect(nestedParses).toBeLessThanOrEqual(8);
+    }
+    expect(pxBulk.exportPendingState().activeJobIds).toHaveLength(250);
+    pxBulk.close();
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });
