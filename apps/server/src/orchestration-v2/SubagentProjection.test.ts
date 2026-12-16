@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  IssueTrackerKind,
   type ModelSelection,
   NodeId,
   RunId,
@@ -85,6 +86,43 @@ function makeParentThread(): OrchestrationV2AppThread {
     historyOrigin: "v1_import",
   };
 }
+
+it("initializes a new subagent's issue links independently of its parent", () => {
+  const project = makeParentThread();
+  const parent: OrchestrationV2AppThread = {
+    ...project,
+    issues: [
+      {
+        tracker: IssueTrackerKind.make("github"),
+        host: "forge.invalid",
+        scope: "example/fixture",
+        key: "42",
+        projectId: project.projectId,
+        url: "https://forge.invalid/example/fixture/issues/42",
+        source: "manual",
+        linkedAt: "2026-07-24T09:01:00.000Z",
+        displayKey: "#42",
+        title: "Synthetic parent issue",
+      },
+    ],
+  };
+  const child = makeSubagentChildThread({
+    parentThread: parent,
+    childThreadId,
+    parentNodeId: NodeId.make("node:subagent-parent"),
+    activeProviderThreadId: null,
+    providerInstanceId: parentProviderInstanceId,
+    modelSelection: parentModelSelection,
+    title: "New subagent",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "provider",
+  });
+
+  assert.deepStrictEqual(child.issues ?? [], []);
+  assert.strictEqual(parent.issues?.[0]?.key, "42");
+  assert.strictEqual(child.projectId, parent.projectId);
+});
 
 it("resets a subagent child's snooze, title job and remote delegation but keeps its workspace", () => {
   const parentThread: OrchestrationV2AppThread = {
