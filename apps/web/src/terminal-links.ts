@@ -39,9 +39,9 @@ const POWERSHELL_PROMPT_PATH_PATTERN = /^PS ((?:[A-Za-z]:[\\/]|\\\\|\/)[^>\r\n]*
 // Bare paths start only at a segment boundary: hover detection runs this on
 // every frame, so separator-free output must not be rescanned at every suffix.
 // Parenthesized path segments need a following slash to distinguish compiler locations.
-// A bare `name.ext` needs `:line:col` or a TS location after it, so prose and `host:port` stay text.
+// A bare `name.ext` needs coordinates or a recognized compiler location, so prose and `host:port` stay text.
 const FILE_PATH_PATTERN =
-  /(?:~[\\/]|\.{1,2}[\\/]|\/|[A-Za-z]:[\\/]|\\\\)[^\s"'`<>]+|(?<![\p{L}\p{M}\p{N}._$+@-])[\p{L}\p{M}\p{N}._$+@-]+(?:(?:[\\/](?:[\p{L}\p{M}\p{N}._$+@-]|\[{1,2}[\p{L}\p{M}\p{N}._-]+\]{1,2}|\([\p{L}\p{M}\p{N}._-]+\)(?=[\\/]))+)+|\.\p{L}[\p{L}\p{M}\p{N}_-]*(?=:\d+:\d|\(\d+,\d+\):\s+(?:error|warning) TS\d+:))(?:(?::\d+){1,2}|\(\d+,\d+\)(?=:\s+(?:error|warning) TS\d+:))?/gu;
+  /(?:~[\\/]|\.{1,2}[\\/]|\/|[A-Za-z]:[\\/]|\\\\)[^\s"'`<>]+|(?<![\p{L}\p{M}\p{N}._$+@-])[\p{L}\p{M}\p{N}._$+@-]+(?:(?:[\\/](?:[\p{L}\p{M}\p{N}._$+@-]|\[{1,2}[\p{L}\p{M}\p{N}._-]+\]{1,2}|\([\p{L}\p{M}\p{N}._-]+\)(?=[\\/]))+)+|\.\p{L}[\p{L}\p{M}\p{N}_-]*(?=:\d+:\d|\(\d+,\d+\):\s+(?:error|warning) TS\d+:|(?<=\.l?hs):\(\d+,\d+\)-\(\d+,\d+\):\s+(?:error|warning):))(?:(?::\d+){1,2}|\(\d+,\d+\)(?=:\s+(?:error|warning) TS\d+:))?/gu;
 const QUOTED_FILE_PATH_PATTERN =
   /(["'`])(?<path>(?:~[\\/]|\.{1,2}[\\/]|\/|[A-Za-z]:[\\/]|\\\\|[\p{L}\p{M}\p{N}._ -]+[\\/])[^\r\n]*?|[\p{L}\p{M}\p{N}._ -]+\.[\p{L}\p{M}\p{N}_-]+(?::\d+){0,2})\1(?<position>(?::\d+){0,2})/gu;
 // The `:line` or `:line:col` that grep, ripgrep and Ruby backtraces follow with a colon and text.
@@ -59,6 +59,13 @@ const BABEL_PREFIX = /^(?:SyntaxError:|\[plugin:(?:babel|vite:react-babel)\]) /u
 const BABEL_ROW = /^: [^\r\n]*\(([1-9]\d{0,15}):\d{1,16}\)[ \t]*$/u;
 // The `(line)` or `(line,col)` that MSBuild, MSVC and PHP stack frames put right after a file name.
 const PARENTHESIZED_POSITION_PATTERN = /(?<![\\/])\((\d+)(?:,(\d+))?\)$/u;
+// GHC prints source spans in diagnostic prefixes, with one-based rows and columns.
+const GHC_SOURCE = /\.l?hs$/u;
+const GHC_COORDINATES = String.raw`:\(([1-9]\d{0,15}),([1-9]\d{0,15})\)-\(([1-9]\d{0,15}),([1-9]\d{0,15})\)`;
+const GHC_DIAGNOSTIC = String.raw`:\s+(?:error|warning):`;
+const GHC_SPAN_AFTER_PATH = new RegExp(String.raw`^${GHC_COORDINATES}(?=${GHC_DIAGNOSTIC})`, "u");
+const GHC_SPAN_AT_PATH_END = new RegExp(String.raw`(?<=\.l?hs)${GHC_COORDINATES}$`, "u");
+const GHC_DIAGNOSTIC_AFTER_PATH = new RegExp(`^${GHC_DIAGNOSTIC}`, "u");
 const TRAILING_PUNCTUATION_PATTERN = /[.,;!?]+$/;
 // Paths also drop a trailing colon: compilers end `file:line:col:` with one.
 const TRAILING_PATH_PUNCTUATION_PATTERN = /[.,;:!?]+$/;
@@ -97,6 +104,12 @@ function trimClosingDelimiters(value: string, kind: TerminalLinkKind): string {
 
 function overlaps(a: { start: number; end: number }, b: { start: number; end: number }): boolean {
   return a.start < b.end && b.start < a.end;
+}
+
+function ghcStart(span: RegExpExecArray | null): string | undefined {
+  return span && span.slice(1).every((coordinate) => Number.isSafeInteger(Number(coordinate)))
+    ? span[1] + ":" + span[2]
+    : undefined;
 }
 
 function collectMatches(
@@ -165,8 +178,27 @@ function collectMatches(
       /\.(?:[jt]sx?|[cm][jt]s)$/iu.test(trimmed)
         ? BABEL_ROW.exec(afterPath)?.[1]
         : undefined);
+    const ghcSource = kind === "path" && quotedPath === undefined && GHC_SOURCE.test(trimmed);
+    const ghcPosition =
+      inferRuntimeRow && ghcSource ? ghcStart(GHC_SPAN_AFTER_PATH.exec(afterPath)) : undefined;
+    // This lookahead can admit a bare filename that would not otherwise be a link.
+    if (ghcSource && !/[\\/]/u.test(trimmed) && ghcPosition === undefined) continue;
+    const ghcSpan =
+      inferRuntimeRow &&
+      quotedPath === undefined &&
+      kind === "path" &&
+      GHC_DIAGNOSTIC_AFTER_PATH.test(afterPath)
+        ? GHC_SPAN_AT_PATH_END.exec(trimmed)
+        : null;
+    const ghcFallbackPosition = ghcStart(ghcSpan);
+    const ghcFallback =
+      ghcSpan && ghcFallbackPosition
+        ? trimmed.slice(0, ghcSpan.index) + ":" + ghcFallbackPosition
+        : undefined;
     const position =
-      sassPosition ?? (row !== undefined && Number.isSafeInteger(Number(row)) ? row : undefined);
+      sassPosition ??
+      ghcPosition ??
+      (row !== undefined && Number.isSafeInteger(Number(row)) ? row : undefined);
     const text =
       position !== undefined
         ? trimmed + ":" + position
@@ -174,11 +206,12 @@ function collectMatches(
           ? trimmed.replace(/\((\d+),(\d+)\)$/, ":$1:$2")
           : trimmed;
     const located =
-      kind === "path" && quotedPath === undefined
+      ghcFallback ??
+      (kind === "path" && quotedPath === undefined
         ? text.replace(PARENTHESIZED_POSITION_PATTERN, (_, row: string, column?: string) =>
             column === undefined ? `:${row}` : `:${row}:${column}`,
           )
-        : text;
+        : text);
     const candidate: TerminalLinkMatch = {
       kind,
       text,
