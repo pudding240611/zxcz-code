@@ -13,6 +13,19 @@ import { GENERIC_MIME_TYPES } from "./image.ts";
 import { parseUrl } from "./url.ts";
 import { videoMimeType } from "./video.ts";
 
+// These OS MIME labels describe source files. Require the matching extension so
+// an unrelated attachment still goes through its normal preview classification.
+const SOURCE_MIME_EXTENSIONS = new Map<string, readonly string[]>([
+  ["application/x-sh", [".sh", ".bash"]],
+  ["application/node", [".cjs"]],
+  ["application/x-sql", [".sql"]],
+  ["application/x-httpd-php", [".php"]],
+  ["application/x-tcl", [".tcl"]],
+  ["application/x-tex", [".tex"]],
+  ["application/x-latex", [".tex", ".ltx"]],
+  ["application/x-texinfo", [".texi", ".texinfo"]],
+]);
+
 const EPUB_PREVIEW_PATH = "/epub-preview.html";
 
 export function epubPreviewRequest(url: URL): { src: string; name: string } | null {
@@ -113,6 +126,7 @@ export function filePreviewKind(
   if (
     mime.startsWith("text/") ||
     (extension === ".code-workspace" && mime === "application/x-code-workspace") ||
+    SOURCE_MIME_EXTENSIONS.get(mime)?.includes(extension) === true ||
     /^(application\/(json|.*\+json|xml|.*\+xml|javascript|x-javascript|yaml|x-yaml|toml|sql))$/.test(
       mime,
     )
