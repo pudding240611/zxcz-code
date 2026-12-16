@@ -806,6 +806,7 @@ const SEEN_ACTIVE = 4;
 interface EvaluateObservedJobStatesOptions {
   readonly requireExplicitJobIdForTerminal?: boolean | undefined;
   readonly requireExplicitJobIdForAllStates?: boolean | undefined;
+  readonly disallowPlainTextTerminal?: boolean | undefined;
   readonly candidateIdSet?: ReadonlySet<string> | undefined;
   readonly excludedCandidateIds?: ReadonlySet<string> | undefined;
 }
@@ -1200,6 +1201,8 @@ function evaluateObservedJobStatesInternal(
     return { states, seenMasks, activeExcluded, invalidExcluded };
   }
 
+  const hasLeadingBlankLine = (text.split(/\r?\n/)[0] ?? "").trim().length === 0;
+  const allowPlainTerminal = !hasLeadingBlankLine && !options?.disallowPlainTextTerminal;
   const scannedBlocks = scanPlainTextHeaderBlocks(text);
   const hasExplicitHeaderIds = scannedBlocks.some((block) => block.explicitIds.length > 0);
   if (hasExplicitHeaderIds) {
@@ -1226,6 +1229,7 @@ function evaluateObservedJobStatesInternal(
         if (classified === "active") {
           recordCandidateState(jobId, "active");
         } else if (
+          allowPlainTerminal &&
           classified === "terminal" &&
           block.leadingSection &&
           leadingIdx === 0 &&
@@ -1241,7 +1245,6 @@ function evaluateObservedJobStatesInternal(
   }
 
   if (!options?.requireExplicitJobIdForAllStates) {
-    const hasLeadingBlankLine = (text.split(/\r?\n/)[0] ?? "").trim().length === 0;
     const leadingBlocks = scannedBlocks.filter((block) => block.leadingSection);
     for (const block of leadingBlocks) {
       const hintHeaderIds = extractJobIdsFromHeaderLines(block.lines, {
@@ -1267,7 +1270,7 @@ function evaluateObservedJobStatesInternal(
       if (headerInvalid || leadingBlocks.length > 1) {
         markAllCandidates("invalid");
       } else if (
-        !hasLeadingBlankLine &&
+        allowPlainTerminal &&
         classified !== "active" &&
         classified === "terminal" &&
         leadingBlocks.length === 1 &&
@@ -1383,6 +1386,7 @@ function canCoalesceSplitPlainTextHeader(prev: string, curr: string): boolean {
     prevTrimmed.startsWith("[") ||
     currTrimmed.startsWith("{") ||
     currTrimmed.startsWith("[") ||
+    /^\s*\r?\n/.test(prev) ||
     /\r?\n\s*\r?\n\s*$/.test(prev) ||
     /^\s*\r?\n/.test(curr)
   ) {
@@ -1544,26 +1548,42 @@ function evaluateMcpResultObservedJobStatesDetailed(
   }
   const baseCandidateSet = options?.candidateIdSet ?? new Set(candidateIds);
   const excludedSet = options?.excludedCandidateIds;
-  const inputsToEvaluate: string[] = [];
+  const inputsToEvaluate: Array<{
+    readonly text: string;
+    readonly disallowPlainTextTerminal: boolean;
+  }> = [];
+  let plainTextTerminalStillAllowed = true;
   for (const itemText of repr.textItems) {
-    if (itemText.trim().length > 0) {
-      inputsToEvaluate.push(itemText);
+    if (itemText.trim().length === 0) {
+      plainTextTerminalStillAllowed = false;
+      continue;
+    }
+    const isJsonItem = repr.getEnvelope(itemText) !== undefined;
+    inputsToEvaluate.push({
+      text: itemText,
+      disallowPlainTextTerminal: !isJsonItem && !plainTextTerminalStillAllowed,
+    });
+    if (!isJsonItem) {
+      plainTextTerminalStillAllowed = false;
     }
   }
   for (const jsonStr of repr.structuredJsonPayloads) {
-    inputsToEvaluate.push(jsonStr);
+    inputsToEvaluate.push({ text: jsonStr, disallowPlainTextTerminal: false });
   }
 
   const seenMasks = new Map<string, number>();
   let activeExcluded: Set<string> | undefined;
   let invalidExcluded: Set<string> | undefined = repr.malformed ? new Set<string>() : undefined;
-  for (const evalInput of inputsToEvaluate) {
+  for (const evalEntry of inputsToEvaluate) {
+    const itemOptions = evalEntry.disallowPlainTextTerminal
+      ? { ...options, disallowPlainTextTerminal: true }
+      : options;
     const internal = evaluateObservedJobStatesInternal(
-      evalInput,
+      evalEntry.text,
       candidateIds,
-      options,
+      itemOptions,
       0,
-      repr.getEnvelope(evalInput),
+      repr.getEnvelope(evalEntry.text),
     );
     for (const [id, mask] of internal.seenMasks.entries()) {
       seenMasks.set(id, (seenMasks.get(id) ?? 0) | mask);
@@ -2850,16 +2870,27 @@ export function createRemoteJobTracker(input: {
   ): ReadonlyArray<string> => {
     currentExecuteEpoch += 1;
     const repr = inspectMcpResultRepresentations(result);
-    const idTextInputs: string[] = [...repr.textItems, ...repr.structuredJsonPayloads];
     const collectedExplicitList: string[] = [];
     const collectedExplicitSet = new Set<string>();
     const collectedHintList: string[] = [];
     const collectedHintSet = new Set<string>();
     const collectedOwnedList: string[] = [];
     const collectedOwnedSet = new Set<string>();
-    for (const textInput of idTextInputs) {
-      if (!textInput.trim()) continue;
+    const collectFromInput = (textInput: string, allowPlainLeading: boolean) => {
       const partEnv = repr.getEnvelope(textInput);
+      if (partEnv === undefined && !allowPlainLeading) {
+        for (const block of scanPlainTextHeaderBlocks(textInput)) {
+          for (const hid of extractJobIdsFromHeaderLines(block.lines, {
+            allowNextHintFallback: true,
+          })) {
+            if (!collectedExplicitSet.has(hid) && !collectedHintSet.has(hid)) {
+              collectedHintSet.add(hid);
+              collectedHintList.push(hid);
+            }
+          }
+        }
+        return;
+      }
       const partInfo = extractExecuteJobIdInfoFromText(textInput, 0, partEnv);
       for (const eid of partInfo.explicitIds) {
         if (!collectedExplicitSet.has(eid)) {
@@ -2881,6 +2912,32 @@ export function createRemoteJobTracker(input: {
           }
         }
       }
+    };
+    let plainTextLeadingStillOpen = true;
+    let sawEmptyPlainSlot = false;
+    let sawAnyNonEmptyPlain = false;
+    let plainLeadingBrokenByEmpty = false;
+    for (const itemText of repr.textItems) {
+      if (!itemText.trim()) {
+        plainTextLeadingStillOpen = false;
+        sawEmptyPlainSlot = true;
+        continue;
+      }
+      const isJsonItem = repr.getEnvelope(itemText) !== undefined;
+      if (!isJsonItem) {
+        if (!sawAnyNonEmptyPlain && sawEmptyPlainSlot) {
+          plainLeadingBrokenByEmpty = true;
+        }
+        sawAnyNonEmptyPlain = true;
+      }
+      collectFromInput(itemText, isJsonItem || plainTextLeadingStillOpen);
+      if (!isJsonItem) {
+        plainTextLeadingStillOpen = false;
+      }
+    }
+    for (const structJson of repr.structuredJsonPayloads) {
+      if (!structJson.trim()) continue;
+      collectFromInput(structJson, true);
     }
     const ids = [
       ...collectedExplicitList,
@@ -2913,6 +2970,11 @@ export function createRemoteJobTracker(input: {
       }
     }
 
+    const isHeaderBearingPlainItem = (item: string): boolean =>
+      scanPlainTextHeaderBlocks(item).some(
+        (block) => block.leadingSection || block.explicitIds.length > 0,
+      );
+
     if (ids.length === 0) {
       if (repr.malformed) {
         uncertainExecute = true;
@@ -2938,12 +3000,12 @@ export function createRemoteJobTracker(input: {
         }
       }
       if (plainTextItems.length > 0) {
-        const headerBearingItems = plainTextItems.filter(
-          (item) => scanPlainTextHeaderBlocks(item).length > 0,
-        );
+        const headerBearingItems = plainTextItems.filter(isHeaderBearingPlainItem);
         if (
+          plainLeadingBrokenByEmpty ||
           payloadEnvelopes.length > 0 ||
           headerBearingItems.length !== 1 ||
+          headerBearingItems[0] !== plainTextItems[0] ||
           plainTextItems.some((item) => hasPlainTextControlErrorEnvelope(item, false))
         ) {
           uncertainExecute = true;
@@ -2996,11 +3058,11 @@ export function createRemoteJobTracker(input: {
 
     let plainTextUncertain = false;
     if (plainTextItems.length > 0) {
-      const headerBearingItems = plainTextItems.filter(
-        (item) => scanPlainTextHeaderBlocks(item).length > 0,
-      );
+      const headerBearingItems = plainTextItems.filter(isHeaderBearingPlainItem);
       if (
+        plainLeadingBrokenByEmpty ||
         headerBearingItems.length !== 1 ||
+        headerBearingItems[0] !== plainTextItems[0] ||
         plainTextItems.some((item) => hasPlainTextControlErrorEnvelope(item, false))
       ) {
         plainTextUncertain = true;
@@ -3088,6 +3150,7 @@ export function createRemoteJobTracker(input: {
         !isContradicted && (envelopeActive || evaluatedState === "active");
       const isAffirmativeTerminal =
         !isContradicted &&
+        !plainTextUncertain &&
         !evalRes.malformed &&
         !evalRes.hasEnvelopeFailure &&
         idInfo.explicitIds.has(id) &&

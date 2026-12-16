@@ -12513,6 +12513,211 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
       expect((await rIdlessSplitClean.prepareStop(tidIdlessSplitClean)).confirmed).toBe(true);
       pxIdlessSplitClean.close();
     }
+
+    // (r) Leading-blank or non-first plain-text `observe_jobs` items and leading-blank coalescing
+    // attempts never confirm termination or release writer exclusion.
+    {
+      for (const [label, obsItems] of [
+        [
+          "leading-blank-explicit",
+          [{ type: "text", text: "\ncompleted; exit_code: 0\njob_id: wc_job_live" }],
+        ],
+        [
+          "non-first-prefix-explicit",
+          [
+            { type: "text", text: "output:" },
+            { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_live" },
+          ],
+        ],
+        [
+          "empty-prefix-explicit",
+          [
+            { type: "text", text: "" },
+            { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_live" },
+          ],
+        ],
+        [
+          "leading-blank-coalesce-foreign",
+          [
+            { type: "text", text: "\nstatus: running" },
+            { type: "text", text: "job_id: wc_job_other" },
+            { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_live" },
+          ],
+        ],
+        [
+          "leading-blank-coalesce-terminal",
+          [
+            { type: "text", text: "\ncompleted" },
+            { type: "text", text: "job_id: wc_job_live" },
+          ],
+        ],
+      ] as const) {
+        const rObsGuard = new RemoteRoutes();
+        const tidObsGuard = ThreadId.make(`thread-r30-${label}`);
+        const pxObsGuard = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "running\njob_id: wc_job_live" }] },
+            });
+          }
+          if (params.name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: obsItems },
+            });
+          }
+          if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "list_jobs"
+          ) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "No jobs.\n" }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relObsGuard = rObsGuard.bind(tidObsGuard, binding, pxObsGuard);
+        await pxObsGuard.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        relObsGuard();
+        expect((await rObsGuard.prepareStop(tidObsGuard)).confirmed).toBe(false);
+        expect(() => rObsGuard.bind(ThreadId.make(`other-${label}`), binding, pxObsGuard)).toThrow(
+          "Remote workspace busy",
+        );
+        pxObsGuard.close();
+      }
+    }
+
+    // (s) Non-first or empty-prefixed plain-text `run_shell` headers stay uncertain with zero owned
+    // promotion, while split trailing body diagnostics after a valid header confirm cleanly.
+    {
+      for (const [label, execItems] of [
+        [
+          "nonheader-err-before-idless-done",
+          [
+            { type: "text", text: "Error: command still running in background" },
+            { type: "text", text: "completed; exit_code: 0" },
+          ],
+        ],
+        [
+          "stdout-before-idless-done",
+          [
+            { type: "text", text: "Build output line 1\n" },
+            { type: "text", text: "completed; exit_code: 0\n" },
+          ],
+        ],
+        [
+          "nonheader-err-before-explicit-done",
+          [
+            { type: "text", text: "Error: command still running in background" },
+            { type: "text", text: "completed; exit_code: 0\njob_id: wc_job_done" },
+          ],
+        ],
+        [
+          "empty-before-idless-done",
+          [
+            { type: "text", text: "" },
+            { type: "text", text: "completed; exit_code: 0" },
+          ],
+        ],
+      ] as const) {
+        const rExecPrefix = new RemoteRoutes();
+        const tidExecPrefix = ThreadId.make(`thread-r30-exec-${label}`);
+        let listJobsCalls = 0;
+        const pxExecPrefix = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: execItems },
+            });
+          }
+          if (
+            params.name === "call_runtime_tool" &&
+            (params.arguments as { tool?: string })?.tool === "list_jobs"
+          ) {
+            listJobsCalls += 1;
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { isError: true, content: [{ type: "text", text: "error: unavailable" }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relExecPrefix = rExecPrefix.bind(tidExecPrefix, binding, pxExecPrefix);
+        await pxExecPrefix.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        const pending = pxExecPrefix.exportPendingState();
+        expect(pending.uncertainExecute).toBe(true);
+        expect(pending.ownedJobIds).toBeUndefined();
+        expect(pxExecPrefix.hasPendingStopWork?.()).toBe(true);
+        relExecPrefix();
+        expect((await rExecPrefix.prepareStop(tidExecPrefix)).confirmed).toBe(false);
+        expect(listJobsCalls).toBe(label === "nonheader-err-before-explicit-done" ? 2 : 1);
+        pxExecPrefix.close();
+      }
+
+      for (const [label, execItems] of [
+        [
+          "split-body-diag-idless",
+          [
+            { type: "text", text: "failed; exit_code: 1\n\n" },
+            { type: "text", text: "Compiling demo\nerror: expected token\nok: false" },
+          ],
+        ],
+        [
+          "split-body-diag-explicit",
+          [
+            { type: "text", text: "failed; exit_code: 1\njob_id: wc_job_split_diag\n\n" },
+            { type: "text", text: "Compiling demo\nerror: expected token\nok: false" },
+          ],
+        ],
+      ] as const) {
+        const rSplitDiag = new RemoteRoutes();
+        const tidSplitDiag = ThreadId.make(`thread-r30-${label}`);
+        const pxSplitDiag = await makeSimpleProxy((_m, params, id) => {
+          if (params.name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: execItems },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+          });
+        });
+        const relSplitDiag = rSplitDiag.bind(tidSplitDiag, binding, pxSplitDiag);
+        await pxSplitDiag.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command: label } },
+        });
+        expect(pxSplitDiag.exportPendingState().uncertainExecute).toBe(false);
+        relSplitDiag();
+        expect((await rSplitDiag.prepareStop(tidSplitDiag)).confirmed).toBe(true);
+        pxSplitDiag.close();
+      }
+    }
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
 });
