@@ -21,6 +21,12 @@ import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
+import { captureOptionalRemoteServices } from "../workspace/RemoteBinding.ts";
+import {
+  readRemoteBranchCommitsIfRemote,
+  readRemoteDiffFileContentsIfRemote,
+  readRemoteDiffPreviewIfRemote,
+} from "../workspace/RemoteGitAdapter.ts";
 
 const WORKSPACE_BOUND_SUBJECTS = {
   "ReviewService.getBranchCommits": "commit list",
@@ -51,6 +57,7 @@ export const make = Effect.gen(function* () {
   const vcsRegistry = yield* VcsDriverRegistry.VcsDriverRegistry;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
+  const capturedRemoteServices = yield* captureOptionalRemoteServices();
 
   const canonicalizePath = (value: string) => {
     const resolvedPath = path.resolve(value);
@@ -98,6 +105,11 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     yield* assertWorkspaceBoundCwd("ReviewService.getBranchCommits", input.cwd);
 
+    const remoteCommits = yield* readRemoteBranchCommitsIfRemote(input, {
+      capturedServices: capturedRemoteServices,
+    });
+    if (remoteCommits !== null) return remoteCommits;
+
     const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
     if (!handle) return { commits: [], truncated: false };
     if (handle.kind !== "git") {
@@ -115,6 +127,11 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     yield* assertWorkspaceBoundCwd("ReviewService.getDiffPreview", input.cwd);
 
+    const remotePreview = yield* readRemoteDiffPreviewIfRemote(input, {
+      capturedServices: capturedRemoteServices,
+    });
+    if (remotePreview !== null) return remotePreview;
+
     const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
     if (!handle) {
       return {
@@ -131,6 +148,11 @@ export const make = Effect.gen(function* () {
     "ReviewService.getDiffFileContents",
   )(function* (input) {
     yield* assertWorkspaceBoundCwd("ReviewService.getDiffFileContents", input.cwd);
+
+    const remoteContents = yield* readRemoteDiffFileContentsIfRemote(input, {
+      capturedServices: capturedRemoteServices,
+    });
+    if (remoteContents !== null) return remoteContents;
 
     const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
     if (handle?.kind !== "git") {

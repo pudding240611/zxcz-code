@@ -4,9 +4,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { isNetworkPath } from "@t3tools/shared/path";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
-import { connectWorkspace } from "./RemotePolicy.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { type RemoteStopResult } from "./RemoteJobBridge.ts";
+import { connectWorkspace, type RemoteWorkspaceProxy } from "./RemotePolicy.ts";
 
 export const unavailable = () => ({ _tag: "RemoteWorkspaceUnavailable" as const });
 
@@ -26,7 +29,11 @@ const bindingSchema = Schema.Struct({
 export type RemoteBinding = typeof bindingSchema.Type;
 
 const decode = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Struct({ projects: Schema.Record(Schema.String, Schema.Unknown) })),
+  Schema.fromJsonString(
+    Schema.Struct({
+      projects: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+    }),
+  ),
 );
 
 function isSafeSegment(value: string): boolean {
@@ -93,7 +100,9 @@ export const loadBindings = Effect.fn("RemoteBinding.load")(function* () {
       () => Effect.undefined,
     ),
   );
-  return raw === undefined ? ({} as Record<string, unknown>) : (yield* decode(raw)).projects;
+  return raw === undefined
+    ? ({} as Record<string, unknown>)
+    : ((yield* decode(raw)).projects ?? {});
 });
 
 export interface SelectBindingOptions {
@@ -131,14 +140,51 @@ export function selectBinding(
   return isChild ? { ...binding, access: "read-only" as const } : binding;
 }
 
-type Proxy = Awaited<ReturnType<typeof connectWorkspace>>;
+type Proxy = RemoteWorkspaceProxy;
 interface RouteEntry {
+  readonly binding: RemoteBinding;
   readonly proxy: Proxy;
   readonly lease: symbol;
+  released: boolean;
+  stopping: Promise<RemoteStopResult> | undefined;
+  unconfirmedStop: boolean;
+}
+
+const NOOP_STOP_RESULT: RemoteStopResult = {
+  attempted: false,
+  confirmed: true,
+  stoppedJobIds: [],
+};
+
+const UNCONFIRMED_STOP_RESULT: RemoteStopResult = {
+  attempted: true,
+  confirmed: false,
+  stoppedJobIds: [],
+  detail: "Remote runner did not confirm that running jobs stopped.",
+};
+
+export function awaitRemoteStopEffect(
+  stopPromise: Promise<RemoteStopResult>,
+): Effect.Effect<RemoteStopResult> {
+  return Effect.tryPromise({
+    try: () => stopPromise,
+    catch: () => UNCONFIRMED_STOP_RESULT,
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
+}
+
+export function prepareRemoteStopEffect(
+  routes: RemoteRoutes,
+  thread: ThreadId,
+): Effect.Effect<RemoteStopResult> {
+  return Effect.tryPromise({
+    try: () => routes.prepareStop(thread),
+    catch: () => UNCONFIRMED_STOP_RESULT,
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
 }
 
 export class RemoteRoutes {
   private readonly routes = new Map<ThreadId, RouteEntry | null>();
+  private readonly pendingStopEntries = new Map<ThreadId, RouteEntry>();
   private readonly writers = new Map<string, symbol>();
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
@@ -151,38 +197,160 @@ export class RemoteRoutes {
   isKnownRemote(thread: ThreadId): boolean {
     return this.routes.has(thread);
   }
+  hasUnconfirmedStop(thread: ThreadId): boolean {
+    return (
+      this.routes.get(thread)?.unconfirmedStop === true ||
+      this.pendingStopEntries.get(thread)?.unconfirmedStop === true
+    );
+  }
+  hasPendingStop(thread: ThreadId): boolean {
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    return entry !== undefined
+      ? Boolean(entry.proxy.hasPendingStopWork?.()) ||
+          entry.unconfirmedStop ||
+          entry.stopping !== undefined
+      : false;
+  }
+  retireConfirmedRoute(thread: ThreadId): void {
+    const active = this.routes.get(thread);
+    if (active === undefined || active === null) return;
+    if (
+      active.stopping !== undefined ||
+      active.unconfirmedStop ||
+      Boolean(active.proxy.hasPendingStopWork?.())
+    ) {
+      return;
+    }
+    active.released = true;
+    active.proxy.fenceStop?.();
+    active.proxy.close();
+    this.routes.set(thread, null);
+    if (this.pendingStopEntries.get(thread)?.lease === active.lease) {
+      this.pendingStopEntries.delete(thread);
+    }
+    if (
+      active.binding.access === "write" &&
+      this.writers.get(active.binding.remoteProject) === active.lease
+    ) {
+      this.writers.delete(active.binding.remoteProject);
+    }
+  }
   markRemote(thread: ThreadId): void {
     if (!this.routes.has(thread)) {
       this.routes.set(thread, null);
     }
   }
+  async prepareStop(thread: ThreadId): Promise<RemoteStopResult> {
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    if (!entry) return NOOP_STOP_RESULT;
+    entry.proxy.fenceStop?.();
+    if (!entry.stopping) {
+      entry.stopping = (
+        entry.proxy.stopJobs ? entry.proxy.stopJobs() : Promise.resolve(NOOP_STOP_RESULT)
+      )
+        .catch((): RemoteStopResult => ({
+          attempted: true,
+          confirmed: false,
+          stoppedJobIds: [],
+          detail: "Remote runner did not confirm that running jobs stopped.",
+        }))
+        .then((result) => {
+          entry.stopping = undefined;
+          entry.unconfirmedStop = !result.confirmed;
+          if (result.confirmed) {
+            if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
+              this.pendingStopEntries.delete(thread);
+            }
+            if (
+              entry.released &&
+              entry.binding.access === "write" &&
+              this.writers.get(entry.binding.remoteProject) === entry.lease
+            ) {
+              this.writers.delete(entry.binding.remoteProject);
+            }
+          }
+          return result;
+        })
+        .finally(() => {
+          entry.stopping = undefined;
+        });
+    }
+    return entry.stopping;
+  }
   bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy) {
     const target = binding.remoteProject;
     const current = this.routes.get(thread);
-    if (
-      (current !== undefined && current !== null) ||
-      (binding.access === "write" && this.writers.has(target))
-    )
+    const priorPending = this.pendingStopEntries.get(thread);
+    if (current !== undefined && current !== null) {
       throw new Error("Remote workspace busy");
+    }
+    if (
+      priorPending !== undefined &&
+      (priorPending.binding.remoteProject !== target ||
+        priorPending.stopping !== undefined ||
+        priorPending.unconfirmedStop ||
+        binding.access !== "write")
+    ) {
+      throw new Error("Remote workspace busy");
+    }
+    const writerLease = this.writers.get(target);
+    const writerOwnedByPriorSameThread =
+      priorPending !== undefined &&
+      (writerLease === undefined || writerLease === priorPending.lease);
+    if (binding.access === "write" && writerLease !== undefined && !writerOwnedByPriorSameThread) {
+      throw new Error("Remote workspace busy");
+    }
+    if (priorPending !== undefined) {
+      const pendingState = priorPending.proxy.exportPendingState?.();
+      if (pendingState) {
+        proxy.adoptPendingState?.(pendingState);
+      }
+      this.pendingStopEntries.delete(thread);
+    }
     const lease = Symbol("remote-route-lease");
-    if (binding.access === "write") this.writers.set(target, lease);
-    this.routes.set(thread, { proxy, lease });
-    let released = false;
+    if (binding.access === "write") {
+      this.writers.set(target, lease);
+    }
+    const entry: RouteEntry = {
+      binding,
+      proxy,
+      lease,
+      released: false,
+      stopping: undefined,
+      unconfirmedStop: false,
+    };
+    this.routes.set(thread, entry);
     return () => {
-      if (released) return;
-      released = true;
+      if (entry.released) return;
+      entry.released = true;
+      proxy.fenceStop?.();
       proxy.close();
       // Only clear if this lease still owns the route/writer lock so stale attempts cannot evict newer ones.
       if (this.routes.get(thread)?.lease === lease) this.routes.set(thread, null);
-      if (binding.access === "write" && this.writers.get(target) === lease) {
+      const hasPending = Boolean(proxy.hasPendingStopWork?.()) || entry.unconfirmedStop;
+      if (hasPending || entry.stopping) {
+        this.pendingStopEntries.set(thread, entry);
+      }
+      // Keep the exclusive writer lock until active/unconfirmed remote work settles cleanly.
+      if (
+        !entry.stopping &&
+        !hasPending &&
+        entry.binding.access === "write" &&
+        this.writers.get(target) === lease
+      ) {
         this.writers.delete(target);
       }
     };
   }
 }
 
-export const prepareRemote = Effect.fn("RemoteBinding.prepare")(function* (
-  binding: RemoteBinding,
+export const readValidatedRemoteToken = Effect.fn("RemoteBinding.validateTarget")(function* (
   cwd: string,
   projectId?: ProjectId,
 ) {
@@ -230,8 +398,237 @@ export const prepareRemote = Effect.fn("RemoteBinding.prepare")(function* (
   if (!SAFE_TOKEN.test(token)) {
     return yield* Effect.fail(unavailable());
   }
+  return token;
+});
+
+export const prepareRemote = Effect.fn("RemoteBinding.prepare")(function* (
+  binding: RemoteBinding,
+  cwd: string,
+  projectId?: ProjectId,
+) {
+  const token = yield* readValidatedRemoteToken(cwd, projectId);
   return yield* Effect.tryPromise({
     try: () => connectWorkspace(binding, token),
     catch: unavailable,
   });
 });
+
+type RemoteWorkspaceInspection =
+  | { readonly kind: "native" }
+  | { readonly kind: "remote-invalid"; readonly detail: string }
+  | {
+      readonly kind: "remote-valid";
+      readonly projectId: ProjectId;
+      readonly cwd: string;
+      readonly binding: RemoteBinding;
+    };
+
+function isSameOrInsidePath(path: Path.Path, root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+export interface CapturedRemoteServices {
+  readonly fileSystem: Option.Option<FileSystem.FileSystem>;
+  readonly path: Option.Option<Path.Path>;
+  readonly serverConfig: Option.Option<ServerConfig["Service"]>;
+  readonly projectStore: Option.Option<ProjectStore.ProjectStoreV2["Service"]>;
+}
+
+export const captureOptionalRemoteServices = (): Effect.Effect<CapturedRemoteServices> =>
+  Effect.all({
+    fileSystem: Effect.serviceOption(FileSystem.FileSystem),
+    path: Effect.serviceOption(Path.Path),
+    serverConfig: Effect.serviceOption(ServerConfig),
+    projectStore: Effect.serviceOption(ProjectStore.ProjectStoreV2),
+  });
+
+export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(function* (
+  rawCwd: string,
+  captured?: CapturedRemoteServices | undefined,
+): Effect.fn.Return<RemoteWorkspaceInspection> {
+  const fsOpt = Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () =>
+    captured ? captured.fileSystem : Option.none(),
+  );
+  const pathOpt = Option.orElse(yield* Effect.serviceOption(Path.Path), () =>
+    captured ? captured.path : Option.none(),
+  );
+  const configOpt = Option.orElse(yield* Effect.serviceOption(ServerConfig), () =>
+    captured ? captured.serverConfig : Option.none(),
+  );
+  const projectsOpt = Option.orElse(yield* Effect.serviceOption(ProjectStore.ProjectStoreV2), () =>
+    captured ? captured.projectStore : Option.none(),
+  );
+
+  if (Option.isNone(fsOpt) || Option.isNone(pathOpt) || Option.isNone(configOpt)) {
+    return isRemotePlaceholderPath(rawCwd)
+      ? { kind: "remote-invalid", detail: "Remote workspace configuration is unavailable." }
+      : { kind: "native" };
+  }
+
+  const fs = fsOpt.value;
+  const path = pathOpt.value;
+  const normalizedCwd = path.isAbsolute(rawCwd) ? path.resolve(rawCwd) : rawCwd;
+  const networkPath = isNetworkPath(rawCwd) || isNetworkPath(normalizedCwd);
+  const realCwd =
+    path.isAbsolute(normalizedCwd) && !networkPath
+      ? yield* fs.realPath(normalizedCwd).pipe(Effect.orElseSucceed(() => normalizedCwd))
+      : normalizedCwd;
+  const placeholderDetected =
+    isRemotePlaceholderPath(rawCwd) ||
+    isRemotePlaceholderPath(normalizedCwd) ||
+    isRemotePlaceholderPath(realCwd);
+
+  const bindingsResult = yield* loadBindings().pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+    Effect.provideService(ServerConfig, configOpt.value),
+    Effect.result,
+  );
+  if (bindingsResult._tag === "Failure") {
+    return {
+      kind: "remote-invalid",
+      detail: "Remote workspace configuration is unreadable or invalid.",
+    };
+  }
+  const bindings = bindingsResult.success;
+  if (!placeholderDetected && Object.keys(bindings).length === 0) {
+    return { kind: "native" };
+  }
+
+  let matchedProject: ProjectStore.ProjectRow | undefined;
+  if (Option.isSome(projectsOpt)) {
+    const listResult = yield* projectsOpt.value.list({ includeDeleted: true }).pipe(Effect.result);
+    if (listResult._tag === "Failure") {
+      return {
+        kind: "remote-invalid",
+        detail: "Remote workspace project store is unavailable.",
+      };
+    }
+    const rowMatches = (row: ProjectStore.ProjectRow) => {
+      const root = path.resolve(row.workspaceRoot);
+      return (
+        row.workspaceRoot === rawCwd ||
+        root === normalizedCwd ||
+        root === realCwd ||
+        (Object.hasOwn(bindings, row.projectId) &&
+          (isSameOrInsidePath(path, root, normalizedCwd) ||
+            isSameOrInsidePath(path, root, realCwd)))
+      );
+    };
+    const allRows = listResult.success;
+    matchedProject =
+      allRows.find(
+        (row) =>
+          row.deletedAt === null && Object.hasOwn(bindings, row.projectId) && rowMatches(row),
+      ) ??
+      allRows.find((row) => Object.hasOwn(bindings, row.projectId) && rowMatches(row)) ??
+      allRows.find((row) => row.deletedAt === null && rowMatches(row)) ??
+      allRows.find(rowMatches);
+  }
+
+  const resolvedProjectId =
+    matchedProject?.projectId ??
+    (placeholderDetected && path.isAbsolute(normalizedCwd)
+      ? (path.basename(normalizedCwd) as ProjectId)
+      : undefined);
+
+  const boundInConfig =
+    resolvedProjectId !== undefined && Object.hasOwn(bindings, resolvedProjectId);
+  if (!placeholderDetected && !boundInConfig) {
+    return { kind: "native" };
+  }
+
+  if (resolvedProjectId === undefined) {
+    return { kind: "remote-invalid", detail: "Remote workspace placeholder path is invalid." };
+  }
+  const binding = normalizedBinding(bindings[resolvedProjectId]);
+  if (!binding) {
+    return {
+      kind: "remote-invalid",
+      detail: "Remote workspace binding is missing, retired, or invalid.",
+    };
+  }
+  if (!isValidPlaceholderPath(normalizedCwd, resolvedProjectId) || normalizedCwd !== realCwd) {
+    return {
+      kind: "remote-invalid",
+      detail: "Remote workspace root must be an unescaped .zxcz-remote placeholder directory.",
+    };
+  }
+  if (matchedProject && path.resolve(matchedProject.workspaceRoot) !== normalizedCwd) {
+    return {
+      kind: "remote-invalid",
+      detail: "Remote workspace project root does not match its placeholder directory.",
+    };
+  }
+  return {
+    kind: "remote-valid",
+    projectId: resolvedProjectId,
+    cwd: normalizedCwd,
+    binding,
+  };
+});
+
+export const isRemoteThreadOrCwdTarget = Effect.fn("RemoteBinding.isRemoteThreadOrCwdTarget")(
+  function* (input: {
+    readonly thread?:
+      | { readonly projectId: ProjectId; readonly worktreePath: string | null }
+      | null
+      | undefined;
+    readonly cwd?: string | undefined;
+    readonly worktreePath?: string | null | undefined;
+    readonly captured?: CapturedRemoteServices | undefined;
+  }) {
+    if (isRemotePlaceholderPath(input.cwd) || isRemotePlaceholderPath(input.worktreePath)) {
+      return true;
+    }
+    if (input.cwd !== undefined) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(input.cwd, input.captured);
+      if (inspected.kind !== "native") return true;
+    }
+    if (typeof input.worktreePath === "string") {
+      const inspected = yield* inspectRemoteWorkspaceCwd(input.worktreePath, input.captured);
+      if (inspected.kind !== "native") return true;
+    }
+    if (!input.thread) return false;
+    if (isRemotePlaceholderPath(input.thread.worktreePath)) return true;
+    const fsOpt = Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () =>
+      input.captured ? input.captured.fileSystem : Option.none(),
+    );
+    const pathOpt = Option.orElse(yield* Effect.serviceOption(Path.Path), () =>
+      input.captured ? input.captured.path : Option.none(),
+    );
+    const configOpt = Option.orElse(yield* Effect.serviceOption(ServerConfig), () =>
+      input.captured ? input.captured.serverConfig : Option.none(),
+    );
+    const projectsOpt = Option.orElse(
+      yield* Effect.serviceOption(ProjectStore.ProjectStoreV2),
+      () => (input.captured ? input.captured.projectStore : Option.none()),
+    );
+    let projectRoot: string | undefined;
+    if (Option.isSome(projectsOpt)) {
+      const projectRow = yield* projectsOpt.value
+        .get(input.thread.projectId, { includeDeleted: true })
+        .pipe(Effect.result);
+      if (projectRow._tag === "Failure") return true;
+      projectRoot = Option.getOrUndefined(projectRow.success)?.workspaceRoot;
+    }
+    if (isRemotePlaceholderPath(projectRoot)) return true;
+    if (Option.isNone(configOpt) || Option.isNone(fsOpt) || Option.isNone(pathOpt)) {
+      return false;
+    }
+    const bindingsResult = yield* loadBindings().pipe(
+      Effect.provideService(ServerConfig, configOpt.value),
+      Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+      Effect.provideService(Path.Path, pathOpt.value),
+      Effect.result,
+    );
+    if (bindingsResult._tag === "Failure") return true;
+    return isRemoteProjectOrPlaceholder(
+      bindingsResult.success,
+      input.thread.projectId,
+      projectRoot,
+      input.thread.worktreePath,
+    );
+  },
+);

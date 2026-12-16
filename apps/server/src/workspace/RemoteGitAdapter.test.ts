@@ -1,0 +1,836 @@
+import { ProjectId } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as NodeOS from "node:os";
+import { expect, it } from "vite-plus/test";
+import { ServerConfig } from "../config.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
+import { type RemoteBinding } from "./RemoteBinding.ts";
+import {
+  parseReadGitLogOutput,
+  parseReadWorkspaceChangesOutput,
+  parseReviewChangesOutput,
+  readRemoteBranchCommitsIfRemote,
+  readRemoteDiffFileContentsIfRemote,
+  readRemoteDiffPreviewIfRemote,
+  readRemoteLocalStatusIfRemote,
+} from "./RemoteGitAdapter.ts";
+
+const binding: RemoteBinding = {
+  workspaceKind: "remote",
+  backend: "mcp",
+  mcpEndpoint: "http://127.0.0.1:18480/mcp",
+  remoteProject: "agent:seattle:renewal-radar",
+  runnerId: "seattle",
+  access: "write",
+};
+
+function makeRemoteFixture(options?: {
+  readonly placeholderMode?: number;
+  readonly bindingsOverride?: Record<string, unknown>;
+  readonly projectRows?: ReadonlyArray<{ projectId: ProjectId; workspaceRoot: string }>;
+}) {
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const p = yield* Path.Path;
+    const baseDir = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({
+        prefix: "zxcz-remote-git-test-",
+        directory: NodeOS.tmpdir(),
+      }),
+    );
+    const stateDir = p.join(baseDir, "userdata");
+    const secretsDir = p.join(stateDir, "secrets");
+    const remoteRoot = p.join(baseDir, ".zxcz-remote");
+    const projectId = ProjectId.make("proj-remote-1");
+    const placeholder = p.join(remoteRoot, projectId);
+    yield* fs.makeDirectory(stateDir, { recursive: true });
+    yield* fs.makeDirectory(secretsDir, { recursive: true });
+    yield* fs.makeDirectory(placeholder, { recursive: true });
+    yield* fs.chmod(placeholder, options?.placeholderMode ?? 0o555);
+    const tokenPath = p.join(secretsDir, `workspace-${projectId}.token`);
+    yield* fs.writeFileString(tokenPath, "tok-secret-git\n");
+    yield* fs.chmod(tokenPath, 0o600);
+
+    const bindings = options?.bindingsOverride ?? {
+      [projectId]: binding,
+      "retired-id": "agent:cloudnium-seattle:seattle-dev",
+    };
+    yield* fs.writeFileString(
+      p.join(stateDir, remoteWorkspaceBindingFile),
+      JSON.stringify({ projects: bindings }),
+    );
+
+    const serverConfigLayer = ServerConfig.layerTest(baseDir, baseDir);
+    const mockProjectsLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+      list: () =>
+        Effect.succeed(
+          (options?.projectRows ?? []).map((row) => ({
+            projectId: row.projectId,
+            title: "p",
+            hasCustomTitle: false,
+            workspaceRoot: row.workspaceRoot,
+            defaultModelSelection: null,
+            defaultThreadEnvMode: null,
+            autoPull: false,
+            faviconPath: null,
+            projectIcon: null,
+            scripts: [],
+            trackedFolders: [],
+            pinnedAt: null,
+            archivedAt: null,
+            createdAt: "2026-12-15T00:00:00.000Z" as never,
+            updatedAt: "2026-12-15T00:00:00.000Z" as never,
+            deletedAt: null,
+          })),
+        ),
+    });
+
+    return {
+      placeholder,
+      retiredCwd: p.join(baseDir, "seattle-dev"),
+      layer: Layer.mergeAll(serverConfigLayer, mockProjectsLayer).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    };
+  });
+}
+
+function makeMcpFetch(
+  handler: (tool: string, args: Record<string, unknown>) => { text: string; isError?: boolean },
+  rawTools = ["call_runtime_tool", "read_files"],
+): typeof fetch {
+  return async (_url, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: { name?: string; arguments?: Record<string, unknown> };
+    };
+    expect(init?.headers).toMatchObject({
+      "X-WebCodex-MCP-Surface": "cli",
+      "X-WebCodex-MCP-Profile": "direct",
+    });
+    if (req.method === "initialize") {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        },
+        { headers: { "mcp-session-id": "git-session" } },
+      );
+    }
+    if (req.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: rawTools.map((name) => ({
+            name,
+            inputSchema: { type: "object", properties: {} },
+          })),
+        },
+      });
+    }
+    const rpcName = req.params?.name ?? "";
+    const rpcArgs = req.params?.arguments ?? {};
+    const tool = rpcName === "call_runtime_tool" ? String(rpcArgs.tool ?? "") : rpcName;
+    const innerArgs =
+      rpcName === "call_runtime_tool"
+        ? ((rpcArgs.arguments as Record<string, unknown>) ?? {})
+        : rpcArgs;
+    const out = handler(tool, innerArgs);
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        content: [{ type: "text", text: out.text }],
+        isError: out.isError === true,
+      },
+    });
+  };
+}
+
+it("parses webcodex review_changes, read_git_log, and read_workspace_changes outputs cleanly", () => {
+  const review = parseReviewChangesOutput(
+    [
+      "continuation: null",
+      "diff:",
+      "  basis: head_to_frozen_workspace",
+      "  cached: false",
+      "  exit_code: 0",
+      "  files:",
+      "    [0]",
+      "      hunks:",
+      "        [0]",
+      "        diff: @@ -1,2 +1,3 @@",
+      " const a = 1;",
+      "-        header: @@ -1,1 +1,1 @@",
+      "+        header: @@ -9,9 +9,9 @@",
+      "+        line_count: 99",
+      "        header: @@ -1,2 +1,3 @@",
+      "        line_count: 5",
+      "        truncated: false",
+      "      old_path: src/a.ts",
+      "      path: src/a.ts",
+      "      status: modified",
+      "  has_more: false",
+      "  truncated: false",
+      "files:",
+      "  [0]",
+      "    additions: 2",
+      "    deletions: 1",
+      "    kind: tracked",
+      "    path: src/a.ts",
+      "    status: modified",
+      "summary:",
+      "  branch: feat/demo",
+      "  head:",
+      "    commit: 1111111111111111111111111111111111111111",
+      "  non_git_project: false",
+    ].join("\n"),
+  );
+  expect(review.branch).toBe("feat/demo");
+  expect(review.headCommit).toBe("1111111111111111111111111111111111111111");
+  expect(review.diffFiles[0]?.hunks[0]?.diff).toContain("+        line_count: 99");
+  expect(review.files).toEqual([
+    {
+      path: "src/a.ts",
+      oldPath: null,
+      status: "modified",
+      kind: "tracked",
+      additions: 2,
+      deletions: 1,
+    },
+  ]);
+
+  const log = parseReadGitLogOutput(
+    [
+      "commits:",
+      "  [0]",
+      "    author_date: 2026-12-05T08:42:12Z",
+      "    hash: 2222222222222222222222222222222222222222",
+      "    refs:",
+      "      [0]",
+      "        HEAD",
+      "      [1]",
+      "        main",
+      "    subject: fix: initial",
+      "count: 1",
+      "truncated: false",
+    ].join("\n"),
+  );
+  expect(log.commits).toEqual([
+    {
+      sha: "2222222222222222222222222222222222222222",
+      subject: "fix: initial",
+      committedAt: "2026-12-05T08:42:12Z",
+      refs: ["HEAD", "main"],
+    },
+  ]);
+
+  const wc = parseReadWorkspaceChangesOutput(
+    ["## feat/demo...origin/feat/demo", "M src/a.ts", "?? src/new.ts", " src/a.ts | 3 ++-"].join(
+      "\n",
+    ),
+  );
+  expect(wc.branch).toBe("feat/demo");
+  expect(wc.files).toEqual([
+    { path: "src/a.ts", insertions: 2, deletions: 1 },
+    { path: "src/new.ts", insertions: 0, deletions: 0 },
+  ]);
+});
+
+effectIt.effect(
+  "reads remote localStatus, commits, diffPreview (including untracked, metadataOnly, and commit), and new-file expansion with irreversible redaction",
+  () =>
+    Effect.gen(function* () {
+      const seenCalls: Array<{ tool: string; scope?: unknown }> = [];
+      const transport = makeMcpFetch((tool, args) => {
+        seenCalls.push({ tool, scope: args.scope });
+        if (tool === "read_git_log") {
+          return {
+            text: [
+              "commits:",
+              "  [0]",
+              "    author_date: 2026-12-05T08:42:12Z",
+              "    hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "    refs:",
+              "      [0]",
+              "        HEAD",
+              "    subject: fix: patch from /Users/alice on seattle host 192.168.10.2",
+              "  [1]",
+              "    author_date: 2026-12-05T08:00:00Z",
+              "    hash: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "    refs:",
+              "      [0]",
+              "        main",
+              "    subject: base commit",
+              "count: 2",
+              "truncated: false",
+            ].join("\n"),
+          };
+        }
+        if (tool === "read_files") {
+          return {
+            text: [
+              "==> docs/note.ts of 2 (read_revision 99)",
+              "export const ip = '10.0.0.5';",
+              "export const ok = true;",
+            ].join("\n"),
+          };
+        }
+        const scope = args.scope as { kind?: string } | undefined;
+        const isStatOnly =
+          Array.isArray(args.paths) &&
+          args.paths.length === 1 &&
+          args.paths[0] === "__zxcz_stat_only__";
+        if (scope?.kind === "committed") {
+          return {
+            text: [
+              "continuation: null",
+              "diff:",
+              "  files:",
+              ...(isStatOnly
+                ? []
+                : [
+                    "    [0]",
+                    "      hunks:",
+                    "        [0]",
+                    "        diff: @@ -1,1 +1,1 @@",
+                    "-old",
+                    "+new",
+                    "        header: @@ -1,1 +1,1 @@",
+                    "        line_count: 3",
+                    "        truncated: false",
+                    "      old_path: README.md",
+                    "      path: README.md",
+                    "      status: modified",
+                  ]),
+              "  has_more: false",
+              "  truncated: false",
+              "files:",
+              "  [0]",
+              "    additions: 1",
+              "    deletions: 1",
+              "    kind: tracked",
+              "    path: README.md",
+              "    status: modified",
+            ].join("\n"),
+          };
+        }
+        const pageCont = args.continuation;
+        if (!pageCont && !isStatOnly) {
+          return {
+            text: [
+              "continuation: page-2",
+              "diff:",
+              "  files:",
+              "    [0]",
+              "      hunks:",
+              "        [0]",
+              "        diff: @@ -1,1 +1,2 @@",
+              " hello",
+              "+from /home/alice/repo",
+              "        header: @@ -1,1 +1,2 @@",
+              "        line_count: 3",
+              "        truncated: false",
+              "      old_path: README.md",
+              "      path: README.md",
+              "      status: modified",
+              "  has_more: true",
+              "  truncated: false",
+              "files:",
+              "  [0]",
+              "    additions: 1",
+              "    deletions: 0",
+              "    kind: tracked",
+              "    path: README.md",
+              "    status: modified",
+              "  [1]",
+              "    kind: untracked",
+              "    path: docs/note.ts",
+              "    status: untracked",
+              "summary:",
+              "  branch: feat/hardening",
+              "  head:",
+              "    commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "  non_git_project: false",
+            ].join("\n"),
+          };
+        }
+        return {
+          text: [
+            "continuation: null",
+            "diff:",
+            "  files:",
+            ...(isStatOnly
+              ? []
+              : [
+                  "    [0]",
+                  "      hunks:",
+                  "        [0]",
+                  "        diff: @@ -0,0 +1,2 @@",
+                  "+export const a = 1;",
+                  "+export const b = 2;",
+                  "        header: @@ -0,0 +1,2 @@",
+                  "        line_count: 3",
+                  "        truncated: false",
+                  "      old_path: null",
+                  "      path: docs/note.ts",
+                  "      status: added",
+                ]),
+            "  has_more: false",
+            "  truncated: false",
+            "files:",
+            "  [0]",
+            "    additions: 1",
+            "    deletions: 0",
+            "    kind: tracked",
+            "    path: README.md",
+            "    status: modified",
+            "  [1]",
+            "    kind: untracked",
+            "    path: docs/note.ts",
+            "    status: untracked",
+            "summary:",
+            "  branch: feat/hardening",
+            "  head:",
+            "    commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "  non_git_project: false",
+          ].join("\n"),
+        };
+      });
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const status = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, { transport });
+        expect(status).toEqual({
+          isRepo: true,
+          hasPrimaryRemote: false,
+          isDefaultRef: false,
+          refName: "feat/hardening",
+          hasWorkingTreeChanges: true,
+          workingTree: {
+            files: [
+              { path: "README.md", insertions: 1, deletions: 0 },
+              { path: "docs/note.ts", insertions: 0, deletions: 0 },
+            ],
+            insertions: 1,
+            deletions: 0,
+          },
+        });
+
+        const commits = yield* readRemoteBranchCommitsIfRemote(
+          { cwd: fixture.placeholder, baseRef: "main" },
+          { transport },
+        );
+        expect(commits?.commits).toHaveLength(1);
+        expect(commits?.commits[0]?.subject).not.toMatch(/alice|seattle|192\.168\.10\.2/);
+        expect(commits?.truncated).toBe(false);
+
+        const full = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder },
+          { transport },
+        );
+        expect(full?.sources.map((s) => s.kind)).toEqual(["working-tree", "branch-range"]);
+        const wt = full?.sources.find((s) => s.kind === "working-tree");
+        expect(wt).toBeDefined();
+        expect(wt!.diff).toContain("diff --git a/README.md b/README.md");
+        expect(wt!.diff).toContain("new file mode 100644");
+        expect(wt!.diff).not.toMatch(/\/home\/alice\/repo/);
+        expect(wt!.files?.find((f) => f.path === "docs/note.ts")?.additions).toBe(2);
+
+        const deferred = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, metadataOnly: true },
+          { transport },
+        );
+        expect(deferred?.sources[0]?.diff).toBe("");
+        expect(deferred?.sources[0]?.patchesDeferred).toBe(true);
+        expect(deferred?.sources[0]?.files).toHaveLength(2);
+
+        const commitPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+          { transport },
+        );
+        expect(commitPreview?.sources[0]?.kind).toBe("commit");
+
+        const expandedNew = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            changeType: "new",
+            baseRef: "HEAD",
+            headRef: null,
+            oldPath: "docs/note.ts",
+            newPath: "docs/note.ts",
+          },
+          { transport },
+        );
+        expect(expandedNew?.oldContents).toBe("");
+        expect(expandedNew?.newContents).not.toContain("10.0.0.5");
+        expect(expandedNew?.newContents).toContain("export const ok = true;");
+
+        const expandedOldErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "change",
+              baseRef: "HEAD",
+              headRef: null,
+              oldPath: "README.md",
+              newPath: "README.md",
+            },
+            { transport },
+          ),
+        );
+        expect(expandedOldErr._tag).toBe("GitCommandError");
+      }).pipe(Effect.provide(fixture.layer));
+      expect(seenCalls.length).toBeGreaterThan(3);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "fails closed for retired bindings, bad placeholder permissions, unreachable runner, and missing gateway tool, while ignoring native paths",
+  () =>
+    Effect.gen(function* () {
+      const retiredId = ProjectId.make("retired-id");
+      const baseFixture = yield* makeRemoteFixture({
+        projectRows: [{ projectId: retiredId, workspaceRoot: "/tmp/seattle-dev-retired" }],
+      });
+      yield* Effect.gen(function* () {
+        // Native paths return null and let local Git run normally.
+        expect(yield* readRemoteLocalStatusIfRemote("/tmp/some-native-repo")).toBeNull();
+
+        // Retired pre-A+ binding entry fails closed without calling fetch.
+        let called = false;
+        const err = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote("/tmp/seattle-dev-retired", {
+            transport: async () => {
+              called = true;
+              throw new Error("should not reach transport");
+            },
+          }),
+        );
+        expect(err._tag).toBe("GitCommandError");
+        expect(called).toBe(false);
+
+        // Unreachable endpoint fails closed with GitCommandError.
+        const offlineErr = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote(baseFixture.placeholder, {
+            transport: async () => {
+              throw new Error("ECONNREFUSED");
+            },
+          }),
+        );
+        expect(offlineErr._tag).toBe("GitCommandError");
+
+        // Missing call_runtime_tool fails closed with GitCommandError.
+        const missingToolErr = yield* Effect.flip(
+          readRemoteBranchCommitsIfRemote(
+            { cwd: baseFixture.placeholder },
+            {
+              transport: makeMcpFetch(() => ({ text: "" }), ["read_files"]),
+            },
+          ),
+        );
+        expect(missingToolErr._tag).toBe("GitCommandError");
+      }).pipe(Effect.provide(baseFixture.layer));
+
+      const writableFixture = yield* makeRemoteFixture({ placeholderMode: 0o755 });
+      yield* Effect.gen(function* () {
+        const permErr = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote(writableFixture.placeholder, {
+            transport: makeMcpFetch(() => ({ text: "" })),
+          }),
+        );
+        expect(permErr._tag).toBe("GitCommandError");
+      }).pipe(Effect.provide(writableFixture.layer));
+
+      const jsonParsed = parseReviewChangesOutput(
+        JSON.stringify({
+          error: null,
+          success: true,
+          output: {
+            continuation: null,
+            diff: {
+              has_more: false,
+              truncated: false,
+              files: [
+                {
+                  path: "apps/server/src/app.ts",
+                  old_path: "apps/server/src/app.ts",
+                  status: "modified",
+                  hunks: [
+                    {
+                      diff: "@@ -1,2 +1,3 @@\n import a from 'a';\n+import b from 'b';",
+                      header: "@@ -1,2 +1,3 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+              ],
+            },
+            files: [
+              {
+                path: "apps/server/src/app.ts",
+                previous_path: null,
+                status: "modified",
+                additions: 1,
+                deletions: 0,
+              },
+            ],
+            summary: { branch: "feat/x", non_git_project: false },
+          },
+        }),
+      );
+      expect(jsonParsed.files).toEqual([
+        {
+          path: "apps/server/src/app.ts",
+          oldPath: null,
+          status: "modified",
+          kind: "tracked",
+          additions: 1,
+          deletions: 0,
+        },
+      ]);
+      expect(jsonParsed.diffFiles).toHaveLength(1);
+      expect(jsonParsed.diffFiles[0]?.hunks[0]?.diff).toContain("+import b from 'b';");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "preserves runnerId paths/cursors, neutralizes __WS_ literals, enforces commitSha/read_files limits, and resolves master branch-range fallback",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      const shaParent = "a".repeat(40);
+      const shaHead = "b".repeat(40);
+      const leakedUuid = "__WS_01234567-89ab-cdef-0123-456789abcdef__";
+
+      expect(() =>
+        parseReadWorkspaceChangesOutput(JSON.stringify({ success: false, error: "gateway error" })),
+      ).toThrow();
+      expect(
+        parseReadWorkspaceChangesOutput(
+          "  indented commit note not a status line\n M docs/seattle/notes.md\nM src/single.ts\nT  src/typechange.ts",
+        ),
+      ).toMatchObject({
+        files: [
+          { path: "docs/seattle/notes.md", insertions: 0, deletions: 0 },
+          { path: "src/single.ts", insertions: 0, deletions: 0 },
+          { path: "src/typechange.ts", insertions: 0, deletions: 0 },
+        ],
+      });
+
+      const transport = makeMcpFetch((tool, args) => {
+        if (tool === "review_changes") {
+          const scope = args.scope as { kind?: string } | undefined;
+          if (scope?.kind === "workspace") {
+            return {
+              text: JSON.stringify({
+                error: null,
+                success: true,
+                output: {
+                  continuation: args.continuation === "page-seattle-2" ? null : "page-seattle-2",
+                  diff: {
+                    has_more: args.continuation !== "page-seattle-2",
+                    truncated: false,
+                    files:
+                      args.continuation === "page-seattle-2"
+                        ? [
+                            {
+                              path: "docs/seattle/notes.md",
+                              old_path: "../../escape.md",
+                              status: "modified",
+                              hunks: [
+                                {
+                                  diff: `@@ -1 +1 @@\n-old\n+line with ${leakedUuid} and /home/seattleuser/app`,
+                                  header: "@@ -1 +1 @@",
+                                  truncated: false,
+                                },
+                              ],
+                            },
+                            {
+                              path: "unrelated.ts",
+                              old_path: null,
+                              status: "modified",
+                              hunks: [
+                                {
+                                  diff: "@@ -1 +1 @@\n+x",
+                                  header: "@@ -1 +1 @@",
+                                  truncated: false,
+                                },
+                              ],
+                            },
+                          ]
+                        : [],
+                  },
+                  files: [
+                    {
+                      path: "docs/seattle/notes.md",
+                      previous_path: "../../escape.md",
+                      status: "modified",
+                      additions: 1,
+                      deletions: 1,
+                    },
+                  ],
+                  summary: {
+                    branch: "feat/demo",
+                    non_git_project: false,
+                    head: { commit: shaHead },
+                  },
+                },
+              }),
+            };
+          }
+          return {
+            text: JSON.stringify({
+              error: null,
+              success: true,
+              output: {
+                continuation: null,
+                diff: { has_more: false, truncated: false, files: [] },
+                files: [],
+                summary: { branch: "feat/demo", non_git_project: false },
+              },
+            }),
+          };
+        }
+        if (tool === "read_git_log") {
+          return {
+            text: [
+              "commits:",
+              "  [0]",
+              `    hash: ${shaHead}`,
+              "    author_date: 2026-12-15T10:00:00Z",
+              `    subject: fix /Users/seattledev/repo ${leakedUuid}`,
+              "    refs:",
+              "        feat/demo",
+              "  [1]",
+              `    hash: ${shaParent}`,
+              "    author_date: 2026-12-14T10:00:00Z",
+              "    subject: base on master",
+              "    refs:",
+              "        master",
+              "truncated: false",
+            ].join("\n"),
+          };
+        }
+        if (tool === "read_files") {
+          const itemPath = ((args.items as Array<{ path: string }>)[0] ?? { path: "" }).path;
+          if (itemPath === "partial-range.ts") {
+            return { text: "==> partial-range.ts:1-2 of 100 (read_revision rev_1)\nline1\nline2" };
+          }
+          if (itemPath === "more-lines.ts") {
+            return { text: "line1\nmore lines available\n" };
+          }
+          if (itemPath === "incomplete-lines.ts") {
+            return { text: "==> incomplete-lines.ts of 10 (read_revision rev_1)\nline1\nline2\n" };
+          }
+          if (itemPath === "bad-header.ts") {
+            return { text: "==> bad-header unexpected format\nline1" };
+          }
+          return { text: `ok ${leakedUuid}\n/home/seattleuser/secret` };
+        }
+        return { text: "" };
+      });
+
+      yield* Effect.gen(function* () {
+        const preview = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            file: {
+              sourceKind: "working-tree",
+              path: "docs/seattle/notes.md",
+              previousPath: null,
+            },
+          },
+          { transport },
+        );
+        const workingTree = preview?.sources.find((s) => s.kind === "working-tree");
+        expect(workingTree?.files).toEqual([
+          {
+            path: "docs/seattle/notes.md",
+            previousPath: null,
+            changeType: "change",
+            additions: 1,
+            deletions: 1,
+          },
+        ]);
+        expect(workingTree?.diff).toContain("docs/seattle/notes.md");
+        expect(workingTree?.diff).not.toContain("unrelated.ts");
+        expect(workingTree?.diff).not.toContain(leakedUuid);
+        expect(workingTree?.diff).not.toContain("/home/seattleuser/app");
+
+        const commits = yield* readRemoteBranchCommitsIfRemote(
+          { cwd: fixture.placeholder },
+          { transport },
+        );
+        expect(commits?.commits[0]?.subject).not.toContain(leakedUuid);
+        expect(commits?.commits[0]?.subject).not.toContain("/Users/seattledev/repo");
+
+        // Omitted baseRef resolves master automatically on feature branches.
+        const branchPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport },
+        );
+        expect(branchPreview?.sources[0]?.baseRef).toBe("master");
+        expect(branchPreview?.sources[0]?.mergeBase).toBe(shaParent);
+
+        // Invalid commitSha rejects fail-closed with bounded user detail.
+        const badCommitErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder, commitSha: "HEAD~1" },
+            { transport },
+          ),
+        );
+        expect(badCommitErr.detail).toBe("Selected commit request is invalid.");
+
+        // Raw gateway errors do not leak into GitCommandError.detail or serialized cause.
+        const netErr = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote(fixture.placeholder, {
+            transport: async () => {
+              throw new Error("INTERNAL_TOKEN_OR_HOST_10.99.1.2");
+            },
+          }),
+        );
+        expect(netErr.detail).toBe("Failed to read remote workspace Git status.");
+        expect(netErr.cause).toBeUndefined();
+
+        // Partial/truncated read_files responses fail closed instead of returning partial contents.
+        for (const truncPath of [
+          "partial-range.ts",
+          "more-lines.ts",
+          "incomplete-lines.ts",
+          "bad-header.ts",
+        ]) {
+          const truncErr = yield* Effect.flip(
+            readRemoteDiffFileContentsIfRemote(
+              {
+                cwd: fixture.placeholder,
+                sourceKind: "working-tree",
+                changeType: "new",
+                baseRef: "HEAD",
+                headRef: null,
+                oldPath: truncPath,
+                newPath: truncPath,
+              },
+              { transport },
+            ),
+          );
+          expect(truncErr.detail).toBe("Remote file exceeds expansion preview byte limit.");
+        }
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

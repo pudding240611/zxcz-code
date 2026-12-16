@@ -73,6 +73,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   DelegatedStopScope,
@@ -891,6 +892,13 @@ const make = Effect.gen(function* () {
     ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
+      Effect.tap(() =>
+        (command.type === "thread.stop" || command.type === "run.interrupt") &&
+        sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+        sessions.remoteRoutes.hasPendingStop(command.threadId)
+          ? RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, command.threadId)
+          : Effect.void,
+      ),
     );
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
@@ -1492,6 +1500,12 @@ const make = Effect.gen(function* () {
       });
     }
     if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
+      if (
+        sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+        sessions.remoteRoutes.hasPendingStop(input.threadId)
+      ) {
+        yield* RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, input.threadId);
+      }
       return {
         type: "already_terminal",
         run: explicitRun as OrchestrationV2Run & {
@@ -1511,6 +1525,12 @@ const make = Effect.gen(function* () {
     const interruptibleRun = latestActiveRun(target);
     if (interruptibleRun === undefined) {
       if (input.runId === undefined) {
+        if (
+          sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+          sessions.remoteRoutes.hasPendingStop(input.threadId)
+        ) {
+          yield* RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, input.threadId);
+        }
         return { type: "no_active_run" } as const;
       }
       return yield* new ThreadManagementThreadNotInterruptibleError({
@@ -1540,7 +1560,7 @@ const make = Effect.gen(function* () {
     function* (input) {
       // Under the thread lock no new run can be created between the check and the kill. The
       // settlement below dispatches, which takes that lock itself, so it runs after release.
-      const { records, target, killed } = yield* threadDispatch.withLock(
+      const { records, target, killed, remoteStopPromise } = yield* threadDispatch.withLock(
         input.threadId,
         Effect.gen(function* () {
           const records = yield* orchestrator.getThreadRecords(input.threadId, [
@@ -1565,11 +1585,30 @@ const make = Effect.gen(function* () {
               reason: "superseded",
             });
           }
+          // Fence and start stopping remote jobs BEFORE killing agentScope triggers lease release.
+          const remoteStopPromise =
+            sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+              ? sessions.remoteRoutes.prepareStop(input.threadId)
+              : undefined;
           // Shared scopes are never tracked per thread, so this only kills the thread's own agent.
           const killed = yield* agentScope.kill(input.threadId);
-          return { records, target, killed };
+          return { records, target, killed, remoteStopPromise };
         }),
       );
+      const remoteStop =
+        remoteStopPromise !== undefined
+          ? yield* RemoteBinding.awaitRemoteStopEffect(remoteStopPromise)
+          : undefined;
+      const remoteStopUnconfirmed = remoteStop !== undefined && !remoteStop.confirmed;
+      if (remoteStopUnconfirmed) {
+        yield* Effect.logWarning("Remote job stop unconfirmed during force stop", {
+          threadId: input.threadId,
+          detail: remoteStop.detail,
+        });
+      }
+      const stopReason = remoteStopUnconfirmed
+        ? "Force stopped locally; remote job stop unconfirmed."
+        : FORCE_STOP_REASON;
       const sessionIds = new Set(
         records.providerThreads.flatMap((providerThread) =>
           providerThread.appThreadId === input.threadId && providerThread.providerSessionId !== null
@@ -1596,7 +1635,7 @@ const make = Effect.gen(function* () {
                 commandId,
                 threadId: input.threadId,
                 runId: run.id,
-                reason: FORCE_STOP_REASON,
+                reason: stopReason,
               })
             : orchestrator.dispatch({
                 type: "thread.background-work.settle",
@@ -1604,7 +1643,7 @@ const make = Effect.gen(function* () {
                 threadId: input.threadId,
                 providerThreadId: providerTurn.providerThreadId,
                 providerTurnId: providerTurn.id,
-                reason: FORCE_STOP_REASON,
+                reason: stopReason,
               });
       }
       const ownProviderThreadIds = records.providerThreads.flatMap((providerThread) =>
@@ -1692,7 +1731,15 @@ const make = Effect.gen(function* () {
         }
       }
       return {
-        outcome: killed ? "killed" : shared ? "shared" : releasing ? "releasing" : "released",
+        outcome: remoteStopUnconfirmed
+          ? "releasing"
+          : killed
+            ? "killed"
+            : shared
+              ? "shared"
+              : releasing
+                ? "releasing"
+                : "released",
         sharedWithThreadIds: [...sharedWith],
       } as const;
     },

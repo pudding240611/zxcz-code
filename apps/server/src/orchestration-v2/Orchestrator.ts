@@ -15377,6 +15377,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: interruptRequestItem,
       });
+      if (
+        providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+        providerSessions.remoteRoutes.hasPendingStop(command.threadId)
+      ) {
+        yield* RemoteBinding.prepareRemoteStopEffect(
+          providerSessions.remoteRoutes,
+          command.threadId,
+        );
+      }
       yield* stopRemainingWork();
       yield* settleInterruptedRun({ command, projection, providerTurn, events, effects, now });
       yield* settleBackgroundWork({
@@ -15803,6 +15812,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: target.id,
         cause: interrupted.cause,
       });
+    }
+    if (
+      providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+      providerSessions.remoteRoutes.hasPendingStop(command.threadId)
+    ) {
+      yield* RemoteBinding.prepareRemoteStopEffect(providerSessions.remoteRoutes, command.threadId);
     }
     const now = yield* DateTime.now;
     // Record that Stop reached the turn it could not interrupt and the thread's last executed

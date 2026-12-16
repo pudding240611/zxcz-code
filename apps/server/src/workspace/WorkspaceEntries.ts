@@ -30,6 +30,7 @@ import { normalizeSearchQuery } from "@t3tools/shared/searchRanking";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as RemoteBinding from "./RemoteBinding.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
@@ -182,10 +183,28 @@ export const make = Effect.gen(function* () {
       });
   };
   const vcsProcess = yield* VcsProcess.VcsProcess;
+  const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
+
+  const isRemotePath = Effect.fnUntraced(function* (candidatePath: string) {
+    if (RemoteBinding.isRemotePlaceholderPath(candidatePath)) return true;
+    const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+      candidatePath,
+      capturedRemoteServices,
+    );
+    return inspected.kind !== "native";
+  });
 
   const normalizeWorkspaceRoot = Effect.fn("WorkspaceEntries.normalizeWorkspaceRoot")(function* (
     cwd: string,
   ): Effect.fn.Return<string, WorkspaceEntriesError> {
+    if (yield* isRemotePath(cwd)) {
+      return yield* new WorkspaceEntriesReadDirectoryError({
+        cwd,
+        partialPath: ".",
+        parentPath: cwd,
+        cause: new Error("Local workspace indexing is disabled for remote workspaces."),
+      });
+    }
     return yield* workspacePaths.normalizeWorkspaceRoot(cwd);
   });
 
@@ -203,6 +222,7 @@ export const make = Effect.gen(function* () {
 
   const refresh: WorkspaceEntries["Service"]["refresh"] = Effect.fn("WorkspaceEntries.refresh")(
     function* (cwd, mode) {
+      if (yield* isRemotePath(cwd)) return;
       const normalizedCwd = yield* normalizeWorkspaceRoot(cwd).pipe(
         Effect.orElseSucceed(() => cwd),
       );
@@ -251,6 +271,18 @@ export const make = Effect.gen(function* () {
       const endsWithSeparator = /[\\/]$/.test(input.partialPath) || input.partialPath === "~";
       const parentPath = endsWithSeparator ? resolvedInputPath : path.dirname(resolvedInputPath);
       const prefix = endsWithSeparator ? "" : path.basename(resolvedInputPath);
+      if (
+        (input.cwd !== undefined && (yield* isRemotePath(input.cwd))) ||
+        (yield* isRemotePath(resolvedInputPath)) ||
+        (yield* isRemotePath(parentPath))
+      ) {
+        return yield* new WorkspaceEntriesReadDirectoryError({
+          cwd: input.cwd,
+          partialPath: input.partialPath,
+          parentPath,
+          cause: new Error("Local directory browsing is disabled for remote workspaces."),
+        });
+      }
 
       const dirents = yield* Effect.tryPromise({
         try: () => NodeFSP.readdir(parentPath, { withFileTypes: true }),
@@ -440,6 +472,14 @@ export const make = Effect.gen(function* () {
                   relativePath: directoryPath,
                 })
                 .pipe(Effect.mapError(toError));
+        if (yield* isRemotePath(target.absolutePath)) {
+          return yield* new WorkspaceEntriesReadDirectoryError({
+            cwd: normalizedCwd,
+            partialPath: directoryPath,
+            parentPath: target.absolutePath,
+            cause: new Error("Local workspace indexing is disabled for remote workspaces."),
+          });
+        }
         const { entries, throughSymlink, nestedGitRoots } = yield* Effect.tryPromise({
           try: async () => {
             const root = await NodeFSP.realpath(normalizedCwd);

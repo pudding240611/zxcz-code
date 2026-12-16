@@ -1,5 +1,6 @@
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
+  EventId,
   MessageId,
   type ModelSelection,
   type NodeId,
@@ -10,7 +11,7 @@ import {
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,8 +19,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -281,6 +285,82 @@ export const layer: Layer.Layer<
           const session = Option.isSome(loaded.session)
             ? loaded.session
             : yield* sessions.get(input.providerSessionId);
+          const remoteRoutes =
+            input.subagent === undefined &&
+            sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+              ? sessions.remoteRoutes
+              : undefined;
+          const remoteStop =
+            remoteRoutes !== undefined
+              ? yield* RemoteBinding.prepareRemoteStopEffect(remoteRoutes, input.threadId)
+              : undefined;
+          const recordUnconfirmedRemoteStop = Effect.fn(
+            "ProviderTurnControlService.recordUnconfirmedRemoteStop",
+          )(
+            function* (detail: string) {
+              const records = yield* projections
+                .getThreadRecords(input.threadId, ["runs", "turnItems"])
+                .pipe(Effect.option);
+              if (Option.isNone(records)) return;
+              const targetRun =
+                records.value.runs.find(
+                  (run) =>
+                    loaded.providerTurn.runAttemptId !== null &&
+                    run.activeAttemptId === loaded.providerTurn.runAttemptId,
+                ) ?? records.value.runs.at(-1);
+              if (!targetRun) return;
+              const now = yield* DateTime.now;
+              const nodeId = IdAllocator.derive.rootNode({ runId: targetRun.id });
+              const itemId = IdAllocator.derive.runSignalTurnItem({
+                runId: targetRun.id,
+                signal: "remote-stop-unconfirmed",
+              });
+              const ordinal =
+                Math.max(
+                  0,
+                  ...records.value.turnItems
+                    .filter((item) => item.runId === targetRun.id)
+                    .map((item) => item.ordinal),
+                ) + 1;
+              yield* eventSink.write({
+                events: [
+                  {
+                    id: EventId.make(
+                      `event:remote-stop-unconfirmed:${targetRun.id}:${DateTime.toEpochMillis(now)}`,
+                    ),
+                    type: "turn-item.updated",
+                    threadId: input.threadId,
+                    runId: targetRun.id,
+                    nodeId,
+                    providerInstanceId: loaded.providerThread.providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      id: itemId,
+                      threadId: input.threadId,
+                      runId: targetRun.id,
+                      nodeId,
+                      providerThreadId: loaded.providerThread.id,
+                      providerTurnId: loaded.providerTurn.id,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal,
+                      status: "failed",
+                      startedAt: now,
+                      completedAt: now,
+                      updatedAt: now,
+                      type: "error",
+                      title: "Remote job stop unconfirmed",
+                      failure: makeProviderFailure({
+                        class: "provider_error",
+                        message: detail,
+                      }),
+                    },
+                  },
+                ],
+              });
+            },
+            (effect) => Effect.ignoreCause(effect),
+          );
           if (Option.isNone(session)) {
             if (input.subagent !== undefined) {
               return yield* new ProviderTurnControlError({
@@ -288,6 +368,18 @@ export const layer: Layer.Layer<
                 operation: "interrupt",
                 providerTurnId: input.providerTurnId,
                 cause: "No live provider session can confirm this subagent's outcome.",
+              });
+            }
+            if (remoteStop && !remoteStop.confirmed) {
+              const detail =
+                remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
+              yield* recordUnconfirmedRemoteStop(detail);
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "interrupt",
+                providerTurnId: input.providerTurnId,
+                unresponsive: true,
+                cause: new Error(detail),
               });
             }
             return;
@@ -339,6 +431,18 @@ export const layer: Layer.Layer<
               ...(runAttemptId === null ? {} : { attemptId: runAttemptId }),
             }).pipe(Effect.timeoutOption("2 seconds"));
           }
+          if (remoteStop && !remoteStop.confirmed) {
+            const detail =
+              remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
+            yield* recordUnconfirmedRemoteStop(detail);
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "interrupt",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+              cause: new Error(detail),
+            });
+          }
         },
         (effect, input) =>
           effect.pipe(
@@ -357,6 +461,29 @@ export const layer: Layer.Layer<
       interruptAndAwaitTerminal: Effect.fn("ProviderTurnControlService.interruptAndAwaitTerminal")(
         function* (input) {
           const loaded = yield* load({ ...input, operation: "restart" });
+          const remoteStop =
+            sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+              ? yield* RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, input.threadId)
+              : undefined;
+          if (remoteStop && !remoteStop.confirmed) {
+            if (Option.isSome(loaded.session)) {
+              yield* Effect.ignoreCause(
+                loaded.session.value.interruptTurn({
+                  providerThread: loaded.providerThread,
+                  providerTurnId: loaded.providerTurn.id,
+                }),
+              );
+            }
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "restart",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+              cause: new Error(
+                remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.",
+              ),
+            });
+          }
           if (Option.isNone(loaded.session)) {
             // Without a live adapter, no terminal event can arrive; proceed to detach/start without polling.
             if (loaded.providerTurn.status === "running") {

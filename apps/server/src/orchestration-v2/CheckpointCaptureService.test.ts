@@ -1531,6 +1531,7 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
               layerNode,
               layerCheckpointStore,
               Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: () => Effect.succeed(null),
                 getCheckpointContext: (id) =>
                   projectionStore.getCheckpointContext(id).pipe(Effect.orDie),
               }),

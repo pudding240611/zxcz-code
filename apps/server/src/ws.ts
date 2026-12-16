@@ -2,6 +2,7 @@ import {
   GitCommandError,
   OrchestrationDispatchCommandError,
   TaskFolderError,
+  TerminalCwdStatError,
 } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
@@ -235,6 +236,7 @@ import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { expandSymlinkHops, withWorktreeRemoveReservation } from "./workspace/workspaceLease.ts";
 import { findNearestLocalGitMetadata } from "./vcs/worktreeRemoval.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
+import * as RemoteBinding from "./workspace/RemoteBinding.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import { readWorkflowScript } from "./orchestration-v2/workflowScriptQuery.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
@@ -1579,6 +1581,32 @@ export const layerWsRpc = (
       const vcsProvisioning = yield* VcsProvisioningService.VcsProvisioningService;
       const vcsStatusBroadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
       const terminalManager = yield* TerminalManager.TerminalManager;
+      const capturedRemoteServicesForGuards = yield* RemoteBinding.captureOptionalRemoteServices();
+      const isRemoteWorkspaceTarget = Effect.fnUntraced(function* (input: {
+        readonly threadId: string;
+        readonly cwd?: string | undefined;
+        readonly worktreePath?: string | null | undefined;
+      }) {
+        const threadResult = yield* threadManagement
+          .getThreadRecords(ThreadId.make(input.threadId), [])
+          .pipe(Effect.result);
+        if (threadResult._tag === "Failure") {
+          const failure = threadResult.failure as {
+            readonly _tag?: string;
+            readonly cause?: { readonly _tag?: string };
+          };
+          const notFound =
+            failure._tag === "OrchestratorProjectionError" &&
+            failure.cause?._tag === "ProjectionStoreThreadNotFoundError";
+          if (!notFound) return true;
+        }
+        return yield* RemoteBinding.isRemoteThreadOrCwdTarget({
+          thread: threadResult._tag === "Success" ? threadResult.success.thread : null,
+          cwd: input.cwd,
+          worktreePath: input.worktreePath,
+          captured: capturedRemoteServicesForGuards,
+        });
+      });
       const prepareTerminalLaunch = yield* makePrepareTerminalLaunch(
         threadManagement.getThreadShell,
       );
@@ -3402,7 +3430,23 @@ export const layerWsRpc = (
         [WS_METHODS.workspaceScanFolders]: (input) => workspaceFolders.scan(input),
         [WS_METHODS.workspaceTaskFolder]: (input) =>
           taskFolders.find(input.worktreePath).pipe(Effect.map((taskFolder) => ({ taskFolder }))),
-        [WS_METHODS.workspaceAddTaskFolderRepository]: (input) => taskFolders.addRepository(input),
+        [WS_METHODS.workspaceAddTaskFolderRepository]: Effect.fn(
+          "ws.workspace.addTaskFolderRepository",
+        )(function* (input) {
+          const path = yield* Path.Path;
+          if (
+            yield* isRemoteWorkspaceTarget({
+              threadId: input.threadId,
+              cwd: path.resolve(input.repositoryPath),
+            })
+          ) {
+            return yield* new TaskFolderError({
+              operation: "add-repository",
+              detail: "Task folder repositories are disabled for remote workspaces.",
+            });
+          }
+          return yield* taskFolders.addRepository(input);
+        }),
         [WS_METHODS.workspaceLayoutCommands]: (input) =>
           taskFolders.layoutCommands(input.projectId),
         // The one place an approval is recorded: a person's client session, behind the scope.
@@ -3581,8 +3625,39 @@ export const layerWsRpc = (
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
         [WS_METHODS.vcsListRefs]: (input) => gitWorkflow.listRefs(input),
-        [WS_METHODS.vcsCreateWorktree]: (input) =>
-          taskFolders.createForProjectFolder(input, { projectCommands }).pipe(
+        [WS_METHODS.vcsCreateWorktree]: Effect.fn("ws.vcs.createWorktree")(function* (input) {
+          const path = yield* Path.Path;
+          const destinationPath =
+            input.path === null
+              ? null
+              : isNetworkPath(input.path)
+                ? input.path
+                : path.resolve(input.cwd, input.path);
+          const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+            input.cwd,
+            capturedRemoteServicesForGuards,
+          );
+          const destinationInspected =
+            destinationPath === null || isNetworkPath(destinationPath)
+              ? ({ kind: "native" } as const)
+              : yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+                  destinationPath,
+                  capturedRemoteServicesForGuards,
+                );
+          if (inspected.kind !== "native" || destinationInspected.kind !== "native") {
+            return yield* new GitCommandError({
+              operation: "GitWorkflowService.createWorktree",
+              command: "git worktree add",
+              cwd: inspected.kind !== "native" ? input.cwd : (destinationPath ?? input.cwd),
+              detail:
+                inspected.kind === "remote-invalid"
+                  ? inspected.detail
+                  : destinationInspected.kind === "remote-invalid"
+                    ? destinationInspected.detail
+                    : "Local worktree creation is disabled for remote workspaces.",
+            });
+          }
+          return yield* taskFolders.createForProjectFolder(input, { projectCommands }).pipe(
             Effect.mapError(
               (cause) =>
                 new GitCommandError({
@@ -3597,7 +3672,8 @@ export const layerWsRpc = (
               () => gitWorkflow.createWorktree(input),
             ),
             Effect.tap(() => refreshGitStatus(input.cwd)),
-          ),
+          );
+        }),
         [WS_METHODS.vcsRemoveWorktree]: Effect.fn("ws.vcs.removeWorktree")(function* (input) {
           const fileSystem = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
@@ -3617,6 +3693,18 @@ export const layerWsRpc = (
               command: "git worktree remove",
               cwd: input.cwd,
               detail: "Refusing to remove a worktree on a network path.",
+            });
+          }
+          const [cwdInspected, targetInspected] = yield* Effect.all([
+            RemoteBinding.inspectRemoteWorkspaceCwd(input.cwd, capturedRemoteServicesForGuards),
+            RemoteBinding.inspectRemoteWorkspaceCwd(targetPath, capturedRemoteServicesForGuards),
+          ]);
+          if (cwdInspected.kind !== "native" || targetInspected.kind !== "native") {
+            return yield* new GitCommandError({
+              operation: "GitWorkflowService.removeWorktree",
+              command: "git worktree remove",
+              cwd: input.cwd,
+              detail: "Local worktree removal is disabled for remote workspaces.",
             });
           }
           const taskFolder = yield* taskFolders.find(targetPath).pipe(
@@ -3705,23 +3793,32 @@ export const layerWsRpc = (
         [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
         [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
-        [WS_METHODS.terminalOpen]: (input) =>
-          prepareTerminalLaunch(input).pipe(
-            Effect.flatMap((launch) =>
-              terminalManager
-                .open(launch.input)
-                .pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, launch.recover)),
-            ),
-          ),
+        [WS_METHODS.terminalOpen]: Effect.fn("ws.terminal.open")(function* (input) {
+          if (yield* isRemoteWorkspaceTarget(input)) {
+            return yield* new TerminalCwdStatError({
+              cwd: input.cwd ?? input.worktreePath ?? "remote-workspace",
+              cause: new Error("Local host terminals are disabled for remote workspaces."),
+            });
+          }
+          const launch = yield* prepareTerminalLaunch(input);
+          return yield* terminalManager
+            .open(launch.input)
+            .pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, launch.recover));
+        }),
         [WS_METHODS.terminalAttach]: (input, metadata) =>
           Stream.unwrap(
-            prepareTerminalLaunch(input).pipe(
-              Effect.map((launch) =>
-                terminalManager
-                  .attachOutputStream(launch.input, terminalViewerId(metadata))
-                  .pipe(Stream.provideService(TerminalManager.TerminalCwdRecovery, launch.recover)),
-              ),
-            ),
+            Effect.gen(function* () {
+              if (yield* isRemoteWorkspaceTarget(input)) {
+                return yield* new TerminalCwdStatError({
+                  cwd: input.cwd ?? input.worktreePath ?? "remote-workspace",
+                  cause: new Error("Local host terminals are disabled for remote workspaces."),
+                });
+              }
+              const launch = yield* prepareTerminalLaunch(input);
+              return terminalManager
+                .attachOutputStream(launch.input, terminalViewerId(metadata))
+                .pipe(Stream.provideService(TerminalManager.TerminalCwdRecovery, launch.recover));
+            }),
           ),
         [WS_METHODS.terminalWrite]: (input, metadata) =>
           terminalManager.write(input, terminalViewerId(metadata)),

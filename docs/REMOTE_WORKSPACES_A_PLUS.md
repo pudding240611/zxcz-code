@@ -29,24 +29,17 @@ The runner must independently enforce project scope and deny access outside its 
    No additional branding or sensitive host information may reach the model. Isolate the
    provider process too, with a restricted home, tools and network. Output filtering is
    defense in depth. Reuse only focused redaction rules and fixtures from `a041539c32`.
-3. **Remote Git Adapter** (next phase) reads status, diffs and previews directly over MCP
-   for the right-hand Diff panel. Disable local checkpoints and rollback for remote projects.
-4. **Remote Job Bridge** (next phase) connects `thread.stop` to `stop_job` and confirms
-   terminal state. Until then, a stopped thread gives no assurance a remote job stopped.
-   Enforce exclusive writes on the runner even after a disconnect or workbench restart.
+3. **Remote Git Adapter** reads status, diffs and previews directly over MCP for the right-hand
+   Diff panel. Local checkpoints, rollback, host filesystem/directory access, local Git
+   mutations/worktrees, and local host terminals fail closed for remote workspaces.
+4. **Remote Job Bridge** connects `thread.stop`, Force Stop, and abandoned-turn recovery to
+   `stop_job` and `observe_jobs` (plus mid-flight `list_jobs` discovery) and confirms terminal
+   state before releasing the exclusive writer lock. Enforce exclusive writes on the runner even
+   after a disconnect or workbench restart.
 
 Keep deployment, runner upgrades and credentials outside the integration. Never restore
 the managed Hub, installer or deep integration removed by PR #22. Legacy placeholder
 records remain blocked.
-
-Modules 1 and 2 have passed live three-provider acceptance (Codex, Claude, and Antigravity)
-against `agent:seattle:renewal-radar` on `v0.1.14-fork.39` (PR #47-#50), including:
-
-- `webcodex v0.5.1` CLI surface tool allowlisting (`search_project_texts`) and startup probing (PR #48);
-- `default_tools_approval_mode: "approve"` scoped exclusively to remote `mcp_servers.workspace` under Codex `approvalPolicy: "never"` (PR #49);
-- copying `antigravity-oauth-token` and `installation_id` into isolated per-run `remote-gemini-home` profiles (PR #50).
-
-Remote Git Adapter (Module 3) and Remote Job Bridge (Module 4) remain the next phase.
 
 ## Provisioning the first two modules
 
@@ -80,7 +73,7 @@ Only a top-level full-access thread outside plan mode on a `write` binding may e
 execute commands. Children—including cross-hub `delegatedFrom` children—receive read-only
 access, and local checkpoints/rollback are disabled for remote projects. Provision an
 immutable runner checkout before starting a blind review. In this phase the workbench writer
-lock covers one server process and one turn. Keep other writers out at the execution layer.
+lock covers one server process across active turns and any pending or unconfirmed background job stop. Keep other writers out at the execution layer.
 Re-read source in a new turn before editing masked content.
 
 ### Application vs. OS deployment isolation

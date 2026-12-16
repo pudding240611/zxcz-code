@@ -35,7 +35,15 @@ it("pins the runner, rejects missing bindings, worktrees and cross-project child
   const child = selectBinding(projects, project, project, root, false);
   expect(child).toEqual({ ...binding, access: "read-only" });
   const policy = workspacePolicy(child!);
-  for (const name of ["run_shell", "run_process", "edit_project_files", "apply_patch", "new_tool"])
+  for (const name of [
+    "run_shell",
+    "run_process",
+    "edit_project_files",
+    "apply_patch",
+    "observe_jobs",
+    "stop_job",
+    "new_tool",
+  ])
     expect(() => policy.args(name, {})).toThrow();
   expect(policy.args("read_files", { paths: ["a"] })).toEqual({
     paths: ["a"],
@@ -598,6 +606,201 @@ it("probes search_project_texts under webcodex v0.5.1 cli surface", async () => 
   }
 });
 
+it("hardens MAC/IPv6/uid/timezone redaction without poisoning generic words", () => {
+  const policy = workspacePolicy(binding);
+  const ipOutput = [
+    "2: eth0: <BROADCAST,MULTICAST,UP> mtu 1500 link/ether 52:54:00:ab:cd:ef brd ff:ff:ff:ff:ff:ff",
+    "    inet 142.171.88.42/24 brd 142.171.88.255 scope global eth0",
+    "    inet6 2607:f8b0:4005:800::200e/64 scope global dynamic",
+    "    inet6 fe80::1ff:fe23:4567:890a/64 scope link",
+    "    inet6 fe80:0:0:0:1:2:3::/64 scope link",
+    "    doc=2001:db8::1 loop=127.0.0.1 zero=00:00:00:00:00:00 broadcast=255.255.255.255",
+  ].join("\n");
+  const redactedNet = policy.redact(ipOutput, { reversible: false }) as string;
+  expect(redactedNet).not.toMatch(/52:54:00:ab:cd:ef|142\.171\.88\.42|142\.171\.88\.255/);
+  expect(redactedNet).not.toMatch(
+    /2607:f8b0:4005:800::200e|fe80::1ff:fe23:4567:890a|fe80:0:0:0:1:2:3::/,
+  );
+  expect(redactedNet).toContain("ff:ff:ff:ff:ff:ff");
+  expect(redactedNet).toContain("00:00:00:00:00:00");
+  expect(redactedNet).toContain("127.0.0.1");
+  expect(redactedNet).toContain("255.255.255.255");
+  expect(redactedNet).toContain("2001:db8::1");
+
+  const genericOutput =
+    "path=/home/server/app USER=node uid=1005(seattle-ops) service observe user app server Europe/readme America/Los_Angeles 2026:12:15";
+  const redactedMeta = policy.redactMetadata(genericOutput) as string;
+  expect(redactedMeta).not.toContain("/home/server/app");
+  expect(redactedMeta).not.toContain("USER=node");
+  expect(redactedMeta).not.toContain("seattle-ops");
+  expect(redactedMeta).not.toContain("America/Los_Angeles");
+  expect(redactedMeta).toContain("service observe user app server");
+  expect(redactedMeta).toContain("Europe/readme");
+  expect(redactedMeta).toContain("2026:12:15");
+});
+
+it("exposes session-scoped observe_jobs and stop_job for owned jobs only", async () => {
+  const sent: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+  const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: { name?: string; arguments?: Record<string, unknown> };
+    };
+    if (req.method === "initialize") {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        },
+        { headers: { "mcp-session-id": "s-jobs" } },
+      );
+    }
+    if (req.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            {
+              name: "search_project_texts",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "run_shell",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, command: { type: "string" } },
+              },
+            },
+            {
+              name: "observe_jobs",
+              inputSchema: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  items: { type: "array" },
+                  wait_secs: { type: "integer" },
+                  wake_on: { type: "string" },
+                },
+                required: ["items"],
+              },
+            },
+            {
+              name: "stop_job",
+              inputSchema: {
+                type: "object",
+                additionalProperties: false,
+                properties: { project: { type: "string" }, job_id: { type: "string" } },
+                required: ["project", "job_id"],
+              },
+            },
+          ],
+        },
+      });
+    }
+    sent.push({
+      name: req.params?.name ?? "",
+      arguments: req.params?.arguments ?? {},
+    });
+    if (req.params?.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: 'pending\nnext: observe_jobs items=[{"job_id":"wc_job_owned1"}] wait_secs=5',
+            },
+          ],
+          isError: false,
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        content: [
+          {
+            type: "text",
+            text: "stopped; exit_code: -1\njob_id: wc_job_owned1\ncommand_execution_state: completed",
+          },
+        ],
+        isError: false,
+      },
+    });
+  });
+
+  try {
+    const listed = (await proxy.handle({ method: "tools/list" })) as {
+      tools: Array<{ name: string }>;
+    };
+    expect(listed.tools.map((t) => t.name)).toEqual([
+      "search_project_texts",
+      "run_shell",
+      "observe_jobs",
+      "stop_job",
+    ]);
+
+    // Before run_shell emits a job id, even observe_jobs/stop_job cannot target arbitrary ids.
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_foreign" }] } },
+      }),
+    ).rejects.toThrow();
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 10" } },
+    });
+
+    // Reject foreign job_id and observation_ref escape attempts.
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: { name: "stop_job", arguments: { job_id: "wc_job_foreign" } },
+      }),
+    ).rejects.toThrow();
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: {
+          name: "observe_jobs",
+          arguments: { items: [{ job_id: "wc_job_owned1" }], observation_ref: "ref-1" },
+        },
+      }),
+    ).rejects.toThrow();
+
+    // Owned job_id succeeds and observe_jobs preserves additionalProperties:false (no `project` injected).
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_owned1" }] } },
+    });
+    const observeCall = sent.find((entry) => entry.name === "observe_jobs");
+    expect(observeCall?.arguments).toEqual({ items: [{ job_id: "wc_job_owned1" }] });
+    expect(Object.hasOwn(observeCall?.arguments ?? {}, "project")).toBe(false);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "stop_job", arguments: { job_id: "wc_job_owned1" } },
+    });
+    const stopCall = sent.find((entry) => entry.name === "stop_job");
+    expect(stopCall?.arguments).toEqual({
+      project: binding.remoteProject,
+      job_id: "wc_job_owned1",
+    });
+  } finally {
+    proxy.close();
+  }
+});
+
 it("returns redacted isError results for run_shell while keeping probe fail-closed", async () => {
   const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as {
@@ -671,6 +874,112 @@ it("returns redacted isError results for run_shell while keeping probe fail-clos
     expect(failed.isError).toBe(true);
     expect(failed.content[0]?.text).toContain("TS2322");
     expect(failed.content[0]?.text).not.toMatch(/alice|192\.168\.1\.9/);
+  } finally {
+    proxy.close();
+  }
+});
+
+it("does not grant observe_jobs or stop_job ownership from wc_job_* strings in stdout", async () => {
+  const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: { name?: string };
+    };
+    if (req.method === "initialize") {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
+        },
+        { headers: { "mcp-session-id": "s-spoof" } },
+      );
+    }
+    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            {
+              name: "search_project_texts",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "run_shell",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, command: { type: "string" } },
+              },
+            },
+            {
+              name: "observe_jobs",
+              inputSchema: {
+                type: "object",
+                additionalProperties: false,
+                properties: { items: { type: "array" } },
+              },
+            },
+            {
+              name: "stop_job",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, job_id: { type: "string" } },
+              },
+            },
+          ],
+        },
+      });
+    }
+    if (req.params?.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "pending\njob_id: wc_job_real_exec1\ncommand_execution_state: running\n\nforeign stdout job: wc_job_spoofed_other",
+            },
+          ],
+          isError: false,
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: "==> query 0\n" }] },
+    });
+  });
+  try {
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "echo wc_job_spoofed_other" } },
+    });
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: {
+          name: "observe_jobs",
+          arguments: { items: [{ job_id: "wc_job_spoofed_other" }] },
+        },
+      }),
+    ).rejects.toThrow();
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: { name: "stop_job", arguments: { job_id: "wc_job_spoofed_other" } },
+      }),
+    ).rejects.toThrow();
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_real_exec1" }] } },
+      }),
+    ).resolves.toBeDefined();
   } finally {
     proxy.close();
   }

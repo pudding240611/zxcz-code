@@ -6,6 +6,7 @@ import {
   type OrchestrationGetFullThreadDiffResult,
   type OrchestrationGetTurnDiffInput,
   type OrchestrationGetTurnDiffResult as OrchestrationGetTurnDiffResultType,
+  type ProjectId,
   type ThreadId,
   type ThreadTurnRepositoryDiff,
 } from "@t3tools/contracts";
@@ -14,16 +15,21 @@ import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { CHECKPOINT_DIFF_MAX_OUTPUT_BYTES } from "../vcs/VcsDriver.ts";
+import { ServerConfig } from "../config.ts";
 import {
   checkpointRefForScopeOrdinal,
   nestedScopePaths,
 } from "../orchestration-v2/CheckpointService.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import type { ProjectionCheckpointContext } from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import {
   CheckpointDiffResultInvalidError,
   CheckpointRefUnavailableError,
@@ -122,6 +128,138 @@ export const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
+  const projectionStoreOpt = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+
+  const assertThreadNotRemote = Effect.fn("CheckpointDiffQuery.assertThreadNotRemote")(function* (
+    operation: "CheckpointDiffQuery.getTurnDiff" | "CheckpointDiffQuery.getFullThreadDiff",
+    threadId: ThreadId,
+    requestedTurnCount: number,
+    scopes: ReadonlyArray<{ readonly cwd: string }>,
+  ) {
+    for (const scope of scopes) {
+      if (RemoteBinding.isRemotePlaceholderPath(scope.cwd)) {
+        return yield* new CheckpointTurnRangeUnavailableError({
+          operation,
+          threadId,
+          requestedTurnCount,
+          availableTurnCount: 0,
+        });
+      }
+      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        scope.cwd,
+        capturedRemoteServices,
+      );
+      if (inspected.kind !== "native") {
+        return yield* new CheckpointTurnRangeUnavailableError({
+          operation,
+          threadId,
+          requestedTurnCount,
+          availableTurnCount: 0,
+        });
+      }
+    }
+    const toShellRef = (
+      candidate:
+        | { readonly projectId: ProjectId; readonly worktreePath: string | null }
+        | null
+        | undefined,
+    ) =>
+      candidate == null
+        ? null
+        : { projectId: candidate.projectId, worktreePath: candidate.worktreePath };
+    const shellResult = yield* threads.getThreadShell(threadId).pipe(Effect.result);
+    if (shellResult._tag === "Failure") {
+      return yield* new CheckpointTurnRangeUnavailableError({
+        operation,
+        threadId,
+        requestedTurnCount,
+        availableTurnCount: 0,
+      });
+    }
+    let thread: Option.Option<{
+      readonly projectId: ProjectId;
+      readonly worktreePath: string | null;
+    } | null> = Option.some(toShellRef(shellResult.success));
+    if (shellResult.success === null && Option.isSome(projectionStoreOpt)) {
+      const findResult = yield* projectionStoreOpt.value.findThread(threadId).pipe(Effect.result);
+      if (findResult._tag === "Failure") {
+        return yield* new CheckpointTurnRangeUnavailableError({
+          operation,
+          threadId,
+          requestedTurnCount,
+          availableTurnCount: 0,
+        });
+      }
+      thread = Option.some(toShellRef(findResult.success));
+    }
+    if (Option.isSome(thread) && thread.value !== null) {
+      if (RemoteBinding.isRemotePlaceholderPath(thread.value.worktreePath)) {
+        return yield* new CheckpointTurnRangeUnavailableError({
+          operation,
+          threadId,
+          requestedTurnCount,
+          availableTurnCount: 0,
+        });
+      }
+      const projectsOpt = Option.orElse(
+        yield* Effect.serviceOption(ProjectStore.ProjectStoreV2),
+        () => capturedRemoteServices.projectStore,
+      );
+      const configOpt = Option.orElse(
+        yield* Effect.serviceOption(ServerConfig),
+        () => capturedRemoteServices.serverConfig,
+      );
+      let projectRoot: string | undefined;
+      if (Option.isSome(projectsOpt)) {
+        const projectResult = yield* projectsOpt.value
+          .get(thread.value.projectId, { includeDeleted: true })
+          .pipe(Effect.result);
+        if (projectResult._tag === "Failure") {
+          return yield* new CheckpointTurnRangeUnavailableError({
+            operation,
+            threadId,
+            requestedTurnCount,
+            availableTurnCount: 0,
+          });
+        }
+        projectRoot = Option.getOrUndefined(projectResult.success)?.workspaceRoot;
+      }
+      let bindings: Record<string, unknown> = {};
+      if (Option.isSome(configOpt)) {
+        const bindingsResult = yield* RemoteBinding.loadBindings().pipe(
+          Effect.provideService(ServerConfig, configOpt.value),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.result,
+        );
+        if (bindingsResult._tag === "Failure") {
+          return yield* new CheckpointTurnRangeUnavailableError({
+            operation,
+            threadId,
+            requestedTurnCount,
+            availableTurnCount: 0,
+          });
+        }
+        bindings = bindingsResult.success;
+      }
+      if (
+        RemoteBinding.isRemoteProjectOrPlaceholder(
+          bindings,
+          thread.value.projectId,
+          projectRoot,
+          thread.value.worktreePath,
+        )
+      ) {
+        return yield* new CheckpointTurnRangeUnavailableError({
+          operation,
+          threadId,
+          requestedTurnCount,
+          availableTurnCount: 0,
+        });
+      }
+    }
+  });
 
   interface Comparison {
     readonly cwd: string;
@@ -263,6 +401,7 @@ export const make = Effect.gen(function* () {
       });
 
       if (input.fromTurnCount === input.toTurnCount) {
+        yield* assertThreadNotRemote(operation, input.threadId, input.toTurnCount, []);
         const emptyDiff = buildTurnDiffResult(input, "");
         if (!isTurnDiffResult(emptyDiff)) {
           return yield* new CheckpointDiffResultInvalidError({
@@ -282,6 +421,12 @@ export const make = Effect.gen(function* () {
             }),
         ),
         Effect.withSpan("checkpoint.turnDiff.lookupContext"),
+      );
+      yield* assertThreadNotRemote(
+        operation,
+        input.threadId,
+        input.toTurnCount,
+        projection.checkpointScopes,
       );
       const completedRunIds = new Set(
         projection.runs.filter((run) => run.status === "completed").map((run) => run.id),
@@ -447,6 +592,7 @@ export const make = Effect.gen(function* () {
     });
 
     if (input.toTurnCount === 0) {
+      yield* assertThreadNotRemote(operation, input.threadId, input.toTurnCount, []);
       const emptyDiff = buildTurnDiffResult(
         {
           threadId: input.threadId,

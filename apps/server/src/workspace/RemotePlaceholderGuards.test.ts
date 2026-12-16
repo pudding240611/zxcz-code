@@ -1,0 +1,762 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { it as effectIt } from "@effect/vitest";
+import {
+  CheckpointScopeId,
+  MessageId,
+  type ModelSelection,
+  NodeId,
+  type OrchestrationV2Checkpoint,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderThreadId,
+  RunAttemptId,
+  RunId,
+  SourceControlProviderKind,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as NodeOS from "node:os";
+import { expect } from "vite-plus/test";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
+import * as CheckpointDiffQuery from "../checkpointing/CheckpointDiffQuery.ts";
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import { ServerConfig } from "../config.ts";
+import * as GitManager from "../git/GitManager.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as CheckpointCaptureService from "../orchestration-v2/CheckpointCaptureService.ts";
+import * as CheckpointService from "../orchestration-v2/CheckpointService.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProvisioningService from "../vcs/VcsProvisioningService.ts";
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
+import * as KnownWorkspaces from "./KnownWorkspaces.ts";
+import { inspectRemoteWorkspaceCwd, type RemoteBinding } from "./RemoteBinding.ts";
+import * as TaskFolderStore from "./TaskFolderStore.ts";
+import * as WorkspaceEntries from "./WorkspaceEntries.ts";
+import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
+import * as WorkspaceFolders from "./WorkspaceFolders.ts";
+import * as WorkspacePaths from "./WorkspacePaths.ts";
+
+const binding: RemoteBinding = {
+  workspaceKind: "remote",
+  backend: "mcp",
+  mcpEndpoint: "http://127.0.0.1:18480/mcp",
+  remoteProject: "agent:seattle:renewal-radar",
+  runnerId: "seattle",
+  access: "write",
+};
+
+function setupRemoteEnv() {
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const p = yield* Path.Path;
+    const baseDir = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({
+        prefix: "zxcz-remote-guards-",
+        directory: NodeOS.tmpdir(),
+      }),
+    );
+    const stateDir = p.join(baseDir, "userdata");
+    const secretsDir = p.join(stateDir, "secrets");
+    const projectId = ProjectId.make("proj-remote-guard");
+    const retiredProjectId = ProjectId.make("08110ed7-1d55-49bc-abfe-72c5ae73b056");
+    const placeholder = p.join(baseDir, ".zxcz-remote", projectId);
+    const retiredRoot = p.join(baseDir, "seattle-dev");
+    yield* fs.makeDirectory(stateDir, { recursive: true });
+    yield* fs.makeDirectory(secretsDir, { recursive: true });
+    yield* fs.makeDirectory(placeholder, { recursive: true });
+    yield* fs.chmod(placeholder, 0o555);
+    yield* fs.makeDirectory(retiredRoot, { recursive: true });
+    yield* fs.writeFileString(p.join(secretsDir, `workspace-${projectId}.token`), "tok\n");
+    yield* fs.writeFileString(
+      p.join(stateDir, remoteWorkspaceBindingFile),
+      JSON.stringify({
+        projects: {
+          [projectId]: binding,
+          [retiredProjectId]: "agent:cloudnium-seattle:seattle-dev",
+        },
+      }),
+    );
+
+    const projectRows = [
+      {
+        projectId,
+        title: "remote",
+        hasCustomTitle: false,
+        workspaceRoot: placeholder,
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        faviconPath: null,
+        projectIcon: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: "2026-12-15T00:00:00Z" as never,
+        updatedAt: "2026-12-15T00:00:00Z" as never,
+        deletedAt: null,
+      },
+      {
+        projectId: retiredProjectId,
+        title: "retired",
+        hasCustomTitle: false,
+        workspaceRoot: retiredRoot,
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        faviconPath: null,
+        projectIcon: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: "2026-12-15T00:00:00Z" as never,
+        updatedAt: "2026-12-15T00:00:00Z" as never,
+        deletedAt: null,
+      },
+    ];
+    const mockProjectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+      list: () => Effect.succeed(projectRows),
+      get: (id) =>
+        Effect.succeed(Option.fromNullishOr(projectRows.find((r) => r.projectId === id))),
+    });
+    const configLayer = ServerConfig.layerTest(baseDir, baseDir);
+    return {
+      baseDir,
+      placeholder,
+      retiredRoot,
+      projectId,
+      retiredProjectId,
+      envLayer: Layer.mergeAll(configLayer, mockProjectStoreLayer).pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(NodeCrypto.layer),
+      ),
+    };
+  });
+}
+
+effectIt.effect(
+  "forces missing local checkpoints and skips repositoryScopes for remote workspaces in CheckpointCaptureService",
+  () =>
+    Effect.gen(function* () {
+      const env = yield* setupRemoteEnv();
+      const now = DateTime.makeUnsafe("2026-12-15T20:00:00Z");
+      const threadId = ThreadId.make("thread-remote-capture");
+      const runId = RunId.make("run:remote:1");
+      const scopeId = CheckpointScopeId.make("scope:remote:1");
+      const rootNodeId = NodeId.make("node:remote:1");
+      const attemptId = RunAttemptId.make("attempt:remote:1");
+      const providerThreadId = ProviderThreadId.make("pt:remote:1");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const forceMissingCalls: boolean[] = [];
+      let repoScopesCalled = false;
+      const committedEvents: string[] = [];
+
+      const captureLayer = CheckpointCaptureService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              repositoryScopes: () =>
+                Effect.sync(() => {
+                  repoScopesCalled = true;
+                  return [];
+                }),
+              nestedScopePaths: () => Effect.die("should not call nestedScopePaths"),
+              capturesSoFar: () => Effect.succeed(0),
+              materializeBaselineCheckpoint: ({
+                forceMissing,
+                scope,
+                ordinalWithinScope,
+                nodeId,
+                capturedAt,
+              }) => {
+                forceMissingCalls.push(forceMissing === true);
+                return Effect.succeed({
+                  id: `ckpt:${ordinalWithinScope}` as never,
+                  threadId,
+                  scopeId: scope.id,
+                  runId: null,
+                  nodeId,
+                  parentCheckpointId: null,
+                  ordinalWithinScope,
+                  appRunOrdinal: ordinalWithinScope,
+                  ref: "refs/t3/missing" as never,
+                  status: "missing",
+                  files: [],
+                  capturedAt,
+                } satisfies OrchestrationV2Checkpoint);
+              },
+              capture: ({
+                forceMissing,
+                scope,
+                ordinalWithinScope,
+                appRunOrdinal,
+                nodeId,
+                capturedAt,
+              }) => {
+                forceMissingCalls.push(forceMissing === true);
+                return Effect.succeed({
+                  id: `ckpt:${ordinalWithinScope}` as never,
+                  threadId,
+                  scopeId: scope.id,
+                  runId,
+                  nodeId,
+                  parentCheckpointId: null,
+                  ordinalWithinScope,
+                  appRunOrdinal,
+                  ref: "refs/t3/missing" as never,
+                  status: "missing",
+                  files: [],
+                  capturedAt,
+                } satisfies OrchestrationV2Checkpoint);
+              },
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getCheckpointCaptureContext: () =>
+                Effect.succeed({
+                  thread: {
+                    createdBy: "user",
+                    creationSource: "web",
+                    id: threadId,
+                    projectId: env.projectId,
+                    title: "Remote",
+                    providerInstanceId,
+                    modelSelection: {
+                      instanceId: providerInstanceId,
+                      model: "gpt-5.4",
+                    } satisfies ModelSelection,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: null,
+                    activeProviderThreadId: providerThreadId,
+                    lineage: {
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                      rootThreadId: threadId,
+                    },
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                  run: {
+                    id: runId,
+                    threadId,
+                    ordinal: 1,
+                    providerInstanceId,
+                    modelSelection: {
+                      instanceId: providerInstanceId,
+                      model: "gpt-5.4",
+                    } satisfies ModelSelection,
+                    providerThreadId,
+                    userMessageId: MessageId.make("msg:remote:1"),
+                    rootNodeId,
+                    activeAttemptId: attemptId,
+                    status: "completed",
+                    requestedAt: now,
+                    startedAt: now,
+                    completedAt: now,
+                    checkpointId: null,
+                    contextHandoffId: null,
+                  },
+                  rootNode: {
+                    id: rootNodeId,
+                    threadId,
+                    runId,
+                    parentNodeId: null,
+                    rootNodeId,
+                    kind: "root_turn" as const,
+                    status: "completed" as const,
+                    countsForRun: true,
+                    providerThreadId,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    runtimeRequestId: null,
+                    checkpointScopeId: scopeId,
+                    startedAt: now,
+                    completedAt: now,
+                  },
+                  scope: {
+                    id: scopeId,
+                    threadId,
+                    runId,
+                    nodeId: rootNodeId,
+                    parentScopeId: null,
+                    providerThreadId,
+                    kind: "root_run" as const,
+                    ordinalWithinParent: 0,
+                    advancesAppRunCount: true,
+                    cwd: env.placeholder,
+                    createdAt: now,
+                  },
+                  providerThread: {
+                    id: providerThreadId,
+                    appThreadId: threadId,
+                    ownerNodeId: rootNodeId,
+                    providerInstanceId,
+                    providerSessionId: null,
+                    driver: ProviderDriverKind.make("codex"),
+                    nativeThreadRef: {
+                      driver: ProviderDriverKind.make("codex"),
+                      nativeId: "n1",
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "not_loaded",
+                    firstRunOrdinal: 1,
+                    lastRunOrdinal: 1,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                  preservedCheckpointOrdinals: [],
+                  repositoryScopes: [],
+                  repositoryScopesWithBaseline: [],
+                  sideChat: false,
+                }),
+              getThreadRecords: () =>
+                Effect.succeed({
+                  runs: [
+                    {
+                      id: runId,
+                      threadId,
+                      ordinal: 1,
+                      activeAttemptId: attemptId,
+                      providerInstanceId,
+                      providerThreadId,
+                      status: "completed",
+                      requestedAt: now,
+                      startedAt: now,
+                      completedAt: now,
+                      checkpointId: null,
+                      delegatedCompletion: null,
+                    },
+                  ],
+                  turnItems: [],
+                } as never),
+            }),
+            Layer.mock(EventSink.EventSinkV2)({
+              commitCommand: ({ events }) => {
+                committedEvents.push(...events.map((e) => e.type));
+                return Effect.succeed({
+                  receipt: {} as never,
+                  storedEvents: [],
+                  committed: true,
+                  cancelledEffectCount: 0,
+                });
+              },
+            }),
+            Layer.mock(ThreadCommandExecutor.ThreadCommandExecutor)({
+              withLock: (_threadId, eff) => eff,
+            }),
+            IdAllocator.layer,
+          ),
+        ),
+        Layer.provideMerge(env.envLayer),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* CheckpointCaptureService.CheckpointCaptureServiceV2;
+        yield* service.execute({ threadId, runId, scopeId });
+      }).pipe(Effect.provide(captureLayer));
+
+      expect(repoScopesCalled).toBe(false);
+      expect(forceMissingCalls.length).toBeGreaterThanOrEqual(2);
+      expect(forceMissingCalls.every(Boolean)).toBe(true);
+      expect(committedEvents).toContain("checkpoint.captured");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "fails closed across CheckpointDiffQuery, WorkspaceFileSystem, WorkspaceEntries, GitWorkflowService mutations, and VcsProvisioningService for remote and retired workspaces",
+  () =>
+    Effect.gen(function* () {
+      const env = yield* setupRemoteEnv();
+      const threadId = ThreadId.make("thread-remote-diff");
+      const runId = RunId.make("run:remote:diff:1");
+      const scopeId = CheckpointScopeId.make("scope:remote:diff:1");
+
+      const diffLayer = CheckpointDiffQuery.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(null),
+              getCheckpointContext: () =>
+                Effect.succeed({
+                  runs: [{ id: runId, ordinal: 1, status: "completed" }],
+                  checkpointScopes: [
+                    { id: scopeId, runId, kind: "root_run", cwd: env.placeholder },
+                  ],
+                  checkpoints: [],
+                }),
+            }),
+            Layer.mock(CheckpointStore.CheckpointStore)({
+              diffCheckpoints: () => Effect.die("must not inspect local checkpoint git"),
+              listAuthoredPaths: () => Effect.die("must not inspect local checkpoint git"),
+            }),
+          ),
+        ),
+        Layer.provideMerge(env.envLayer),
+      );
+
+      yield* Effect.gen(function* () {
+        const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+        const turnErr = yield* Effect.flip(
+          query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 }),
+        );
+        expect(turnErr._tag).toBe("CheckpointTurnRangeUnavailableError");
+        const fullErr = yield* Effect.flip(query.getFullThreadDiff({ threadId, toTurnCount: 1 }));
+        expect(fullErr._tag).toBe("CheckpointTurnRangeUnavailableError");
+      }).pipe(Effect.provide(diffLayer));
+
+      const entriesLayer = WorkspaceEntries.layer.pipe(
+        Layer.provideMerge(WorkspacePaths.layer),
+        Layer.provideMerge(env.envLayer),
+      );
+      const fsLayer = WorkspaceFileSystem.layer.pipe(
+        Layer.provide(entriesLayer),
+        Layer.provide(WorkspacePaths.layer),
+        Layer.provide(
+          Layer.mock(KnownWorkspaces.KnownWorkspaces)({
+            contains: () => Effect.die("must not reach KnownWorkspaces on remote root"),
+            assertContains: () => Effect.die("must not reach KnownWorkspaces on remote root"),
+          }),
+        ),
+        Layer.provideMerge(env.envLayer),
+      );
+
+      yield* Effect.gen(function* () {
+        const wfs = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        for (const root of [env.placeholder, env.retiredRoot]) {
+          const meta = yield* wfs.getMetadata({ paths: [root] });
+          expect(meta.entries).toEqual([null]);
+          const readErr = yield* Effect.flip(
+            wfs.readFile({ cwd: root, relativePath: "README.md" }),
+          );
+          expect(readErr._tag).toBe("WorkspaceFileSystemOperationError");
+          const writeErr = yield* Effect.flip(
+            wfs.writeFile({ cwd: root, relativePath: "pwn.txt", contents: "x" }),
+          );
+          expect(writeErr._tag).toBe("WorkspaceFileSystemOperationError");
+        }
+      }).pipe(Effect.provide(fsLayer));
+
+      yield* Effect.gen(function* () {
+        const entries = yield* WorkspaceEntries.WorkspaceEntries;
+        for (const root of [env.placeholder, env.retiredRoot]) {
+          yield* entries.refresh(root);
+          const browseErr = yield* Effect.flip(entries.browse({ cwd: root, partialPath: "./" }));
+          expect(browseErr._tag).toBe("WorkspaceEntriesReadDirectoryError");
+          const listErr = yield* Effect.flip(entries.list({ cwd: root }));
+          expect(listErr._tag).toBe("WorkspaceEntriesReadDirectoryError");
+          const searchErr = yield* Effect.flip(
+            entries.search({ cwd: root, query: "a", limit: 10 }),
+          );
+          expect(searchErr._tag).toBe("WorkspaceEntriesReadDirectoryError");
+        }
+      }).pipe(Effect.provide(entriesLayer));
+
+      const workflowLayer = GitWorkflowService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+              get: () => Effect.die("must not invoke local VCS registry"),
+              resolve: () => Effect.die("must not invoke local VCS registry"),
+              detect: () => Effect.die("must not invoke local VCS registry"),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(GitManager.GitManager)({}),
+          ),
+        ),
+        Layer.provideMerge(env.envLayer),
+      );
+
+      yield* Effect.gen(function* () {
+        const wf = yield* GitWorkflowService.GitWorkflowService;
+        for (const root of [env.placeholder, env.retiredRoot]) {
+          expect(yield* wf.headPath(root)).toBeNull();
+          expect(yield* wf.remoteStatus({ cwd: root })).toBeNull();
+          expect(yield* wf.upstreamDivergence(root)).toBeNull();
+          const pullErr = yield* Effect.flip(wf.pullCurrentBranch(root));
+          expect(pullErr._tag).toBe("GitCommandError");
+          const refsErr = yield* Effect.flip(wf.listRefs({ cwd: root }));
+          expect(refsErr._tag).toBe("GitCommandError");
+          const switchErr = yield* Effect.flip(wf.switchRef({ cwd: root, refName: "main" }));
+          expect(switchErr._tag).toBe("GitCommandError");
+          const wtErr = yield* Effect.flip(
+            wf.createWorktree({
+              cwd: root,
+              refName: "main",
+              newRefName: "feat",
+              path: `${root}-wt`,
+            }),
+          );
+          expect(wtErr._tag).toBe("GitCommandError");
+          const destErr = yield* Effect.flip(
+            wf.createWorktree({
+              cwd: env.baseDir,
+              refName: "main",
+              newRefName: "feat",
+              path: root,
+            }),
+          );
+          expect(destErr._tag).toBe("GitCommandError");
+        }
+      }).pipe(Effect.provide(workflowLayer));
+
+      const initLayer = VcsProvisioningService.layer.pipe(
+        Layer.provide(
+          Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+            get: () => Effect.die("must not init remote placeholder"),
+          }),
+        ),
+        Layer.provideMerge(env.envLayer),
+      );
+
+      yield* Effect.gen(function* () {
+        const provisioning = yield* VcsProvisioningService.VcsProvisioningService;
+        for (const root of [env.placeholder, env.retiredRoot]) {
+          const err = yield* Effect.flip(provisioning.initRepository({ cwd: root }));
+          expect(err._tag).toBe("VcsUnsupportedOperationError");
+        }
+      }).pipe(Effect.provide(initLayer));
+
+      const foldersLayer = WorkspaceFolders.layer.pipe(
+        Layer.provide(
+          Layer.mock(TaskFolderStore.TaskFolderStore)({
+            findContaining: () => Effect.succeed(null),
+          }),
+        ),
+        Layer.provideMerge(env.envLayer),
+      );
+      yield* Effect.gen(function* () {
+        const folders = yield* WorkspaceFolders.WorkspaceFolders;
+        const listErr = yield* Effect.flip(folders.list({ projectId: env.projectId }));
+        expect(listErr._tag).toBe("WorkspaceFoldersError");
+        for (const root of [env.placeholder, env.retiredRoot]) {
+          const scanErr = yield* Effect.flip(folders.scan({ workspaceRoot: root }));
+          expect(scanErr._tag).toBe("WorkspaceFoldersError");
+        }
+      }).pipe(Effect.provide(foldersLayer));
+
+      const repoServiceLayer = SourceControlRepositoryService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+              resolveLink: () => Effect.die("must not call source control link resolver"),
+              get: () => Effect.die("must not reach source control provider for remote workspace"),
+            }),
+          ),
+        ),
+        Layer.provideMerge(env.envLayer),
+      );
+      yield* Effect.gen(function* () {
+        const repoService = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        for (const root of [env.placeholder, env.retiredRoot]) {
+          const pubErr = yield* Effect.flip(
+            repoService.publishRepository({
+              cwd: root,
+              provider: SourceControlProviderKind.make("github"),
+              repository: "org/repo",
+              visibility: "private",
+            }),
+          );
+          expect(pubErr._tag).toBe("SourceControlRepositoryError");
+          const cloneErr = yield* Effect.flip(
+            repoService.prepareClone({
+              destinationPath: root,
+              remoteUrl: "https://example.com/a.git",
+            }),
+          );
+          expect(cloneErr._tag).toBe("SourceControlRepositoryError");
+          const discardErr = yield* Effect.flip(repoService.discardClone(root));
+          expect(discardErr._tag).toBe("SourceControlRepositoryError");
+        }
+      }).pipe(Effect.provide(repoServiceLayer));
+
+      // Zero-turn CheckpointDiffQuery rejects remote threads via getThreadShell without ProjectionStoreV2.
+      const shellOnlyDiffLayer = CheckpointDiffQuery.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () =>
+                Effect.succeed({
+                  projectId: env.projectId,
+                  worktreePath: null,
+                } as never),
+              getCheckpointContext: () =>
+                Effect.succeed({
+                  runs: [],
+                  checkpointScopes: [],
+                  checkpoints: [],
+                }),
+            }),
+            Layer.mock(CheckpointStore.CheckpointStore)({}),
+          ),
+        ),
+        Layer.provideMerge(env.envLayer),
+      );
+      yield* Effect.gen(function* () {
+        const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+        const turnErr = yield* Effect.flip(
+          query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 0 }),
+        );
+        expect(turnErr._tag).toBe("CheckpointTurnRangeUnavailableError");
+      }).pipe(Effect.provide(shellOnlyDiffLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "prevents deleted row shadowing, fails closed on ProjectStore errors, and blocks UNC network paths before fs.realPath",
+  () =>
+    Effect.gen(function* () {
+      const env = yield* setupRemoteEnv();
+      const fs = yield* FileSystem.FileSystem;
+      const p = yield* Path.Path;
+      const nativeParent = yield* fs.makeTempDirectoryScoped({
+        prefix: "zxcz-native-parent-",
+        directory: NodeOS.tmpdir(),
+      });
+      const nestedRetired = p.join(nativeParent, "retired-sub");
+      yield* fs.makeDirectory(nestedRetired, { recursive: true });
+      yield* fs.writeFileString(p.join(nestedRetired, "secret.txt"), "top-secret");
+
+      const shadowedProjectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () =>
+          Effect.succeed([
+            {
+              projectId: ProjectId.make("deleted-native"),
+              title: "deleted",
+              hasCustomTitle: false,
+              workspaceRoot: nestedRetired,
+              defaultModelSelection: null,
+              defaultThreadEnvMode: null,
+              autoPull: false,
+              faviconPath: null,
+              projectIcon: null,
+              scripts: [],
+              trackedFolders: [],
+              pinnedAt: null,
+              archivedAt: null,
+              createdAt: "2026-12-10T00:00:00Z" as never,
+              updatedAt: "2026-12-10T00:00:00Z" as never,
+              deletedAt: "2026-12-11T00:00:00Z" as never,
+            },
+            {
+              projectId: env.retiredProjectId,
+              title: "retired",
+              hasCustomTitle: false,
+              workspaceRoot: nestedRetired,
+              defaultModelSelection: null,
+              defaultThreadEnvMode: null,
+              autoPull: false,
+              faviconPath: null,
+              projectIcon: null,
+              scripts: [],
+              trackedFolders: [],
+              pinnedAt: null,
+              archivedAt: null,
+              createdAt: "2026-12-15T00:00:00Z" as never,
+              updatedAt: "2026-12-15T00:00:00Z" as never,
+              deletedAt: null,
+            },
+          ]),
+      });
+
+      const realPathCalls: string[] = [];
+      const trackingFsLayer = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        realPath: (target) => {
+          realPathCalls.push(target);
+          return fs.realPath(target);
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const uncInspected = yield* inspectRemoteWorkspaceCwd("\\\\evil\\share\\secret.txt");
+        expect(uncInspected.kind).toBe("native");
+        expect(realPathCalls.some((c) => c.includes("evil"))).toBe(false);
+
+        const retiredInspected = yield* inspectRemoteWorkspaceCwd(nestedRetired);
+        expect(retiredInspected.kind).toBe("remote-invalid");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(env.baseDir, env.baseDir),
+            shadowedProjectStoreLayer,
+          ).pipe(Layer.provideMerge(trackingFsLayer), Layer.provide(NodeServices.layer)),
+        ),
+      );
+
+      // Failing ProjectStore.list fails closed as remote-invalid rather than native.
+      yield* Effect.gen(function* () {
+        const failedInspected = yield* inspectRemoteWorkspaceCwd(nativeParent);
+        expect(failedInspected.kind).toBe("remote-invalid");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(env.baseDir, env.baseDir),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              list: () => Effect.fail({ _tag: "ProjectStoreV2Error" } as never),
+            }),
+          ).pipe(Layer.provide(NodeServices.layer)),
+        ),
+      );
+
+      // Relative readFile into a nested retired directory inside a native root fails closed,
+      // and UNC relativePath rejects as WorkspacePathOutsideRootError without hitting inspectRemoteWorkspaceCwd on UNC.
+      const nestedConfigLayer = Layer.mergeAll(
+        ServerConfig.layerTest(env.baseDir, env.baseDir),
+        shadowedProjectStoreLayer,
+      ).pipe(Layer.provide(NodeServices.layer));
+      const nestedWfsLayer = WorkspaceFileSystem.layer.pipe(
+        Layer.provide(
+          WorkspaceEntries.layer.pipe(
+            Layer.provideMerge(WorkspacePaths.layer),
+            Layer.provideMerge(nestedConfigLayer),
+          ),
+        ),
+        Layer.provide(WorkspacePaths.layer),
+        Layer.provide(
+          Layer.mock(KnownWorkspaces.KnownWorkspaces)({
+            contains: () => Effect.succeed(true),
+            assertContains: () => Effect.void,
+          }),
+        ),
+        Layer.provideMerge(nestedConfigLayer),
+      );
+      yield* Effect.gen(function* () {
+        const wfs = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const nestedReadErr = yield* Effect.flip(
+          wfs.readFile({ cwd: nativeParent, relativePath: "retired-sub/secret.txt" }),
+        );
+        expect(nestedReadErr._tag).toBe("WorkspaceFileSystemOperationError");
+        const uncReadErr = yield* Effect.flip(
+          wfs.readFile({ cwd: nativeParent, relativePath: "\\\\evil\\share\\secret.txt" }),
+        );
+        expect(uncReadErr._tag).toBe("WorkspacePathOutsideRootError");
+      }).pipe(Effect.provide(nestedWfsLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

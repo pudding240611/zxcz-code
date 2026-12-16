@@ -24,6 +24,7 @@ import * as Schema from "effect/Schema";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
+import * as RemoteBinding from "./RemoteBinding.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
@@ -165,6 +166,23 @@ export const make = Effect.gen(function* () {
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
+
+  const isRemoteTarget = Effect.fnUntraced(function* (candidatePath: string) {
+    if (isNetworkPath(candidatePath)) return false;
+    if (RemoteBinding.isRemotePlaceholderPath(candidatePath)) return true;
+    const expanded = expandHomePath(
+      yield* toHostPath(candidatePath),
+      yield* HostProcess.HomeDirectory,
+    );
+    if (isNetworkPath(expanded)) return false;
+    if (RemoteBinding.isRemotePlaceholderPath(expanded)) return true;
+    const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+      expanded,
+      capturedRemoteServices,
+    );
+    return inspected.kind !== "native";
+  });
 
   const toHostPath = (requestedPath: string) =>
     toHostDrivePath(requestedPath).pipe(
@@ -179,6 +197,16 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
+    const expandedInspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+      expandedPath,
+      capturedRemoteServices,
+    );
+    if (
+      RemoteBinding.isRemotePlaceholderPath(expandedPath) ||
+      expandedInspected.kind !== "native"
+    ) {
+      return null;
+    }
     const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
     if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
@@ -383,7 +411,39 @@ export const make = Effect.gen(function* () {
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
     "WorkspaceFileSystem.readFile",
   )(function* (input) {
+    if (
+      RemoteBinding.isRemotePlaceholderPath(input.cwd) ||
+      RemoteBinding.isRemotePlaceholderPath(input.relativePath) ||
+      (!isNetworkPath(input.cwd) && (yield* isRemoteTarget(input.cwd)))
+    ) {
+      return yield* new WorkspaceFileSystemOperationError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: input.cwd,
+        operationPath: input.cwd,
+        operation: "open",
+        cause: new Error("Local filesystem access is disabled for remote workspaces."),
+      });
+    }
     const target = yield* resolveReadTarget(input);
+    const candidateTargetPath = isNetworkPath(input.relativePath)
+      ? null
+      : input.relativePath.startsWith("~/") || input.relativePath.startsWith("~\\")
+        ? expandHomePath(input.relativePath, yield* HostProcess.HomeDirectory)
+        : path.resolve(input.cwd, input.relativePath);
+    if (
+      (candidateTargetPath !== null && (yield* isRemoteTarget(candidateTargetPath))) ||
+      (target.realTargetPath !== null && (yield* isRemoteTarget(target.realTargetPath)))
+    ) {
+      return yield* new WorkspaceFileSystemOperationError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: target.realTargetPath ?? candidateTargetPath ?? input.cwd,
+        operationPath: target.realTargetPath ?? candidateTargetPath ?? input.cwd,
+        operation: "open",
+        cause: new Error("Local filesystem access is disabled for remote workspaces."),
+      });
+    }
     const absentResult = {
       relativePath: target.relativePath,
       contents: "",
@@ -587,8 +647,38 @@ export const make = Effect.gen(function* () {
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
+    if (
+      RemoteBinding.isRemotePlaceholderPath(input.cwd) ||
+      RemoteBinding.isRemotePlaceholderPath(input.relativePath) ||
+      (!isNetworkPath(input.cwd) && (yield* isRemoteTarget(input.cwd)))
+    ) {
+      return yield* new WorkspaceFileSystemOperationError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: input.cwd,
+        operationPath: input.cwd,
+        operation: "write-file",
+        cause: new Error("Local filesystem writes are disabled for remote workspaces."),
+      });
+    }
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
+    const resolvedInputTarget = !isNetworkPath(input.relativePath)
+      ? path.resolve(input.cwd, input.relativePath)
+      : null;
+    if (
+      (resolvedInputTarget !== null && (yield* isRemoteTarget(resolvedInputTarget))) ||
+      (yield* isRemoteTarget(target.realTargetPath))
+    ) {
+      return yield* new WorkspaceFileSystemOperationError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: target.realTargetPath,
+        operationPath: target.realTargetPath,
+        operation: "write-file",
+        cause: new Error("Local filesystem writes are disabled for remote workspaces."),
+      });
+    }
     const realTargetPath = target.realTargetPath;
     const replacesFile = yield* fileSystem
       .exists(realTargetPath)
