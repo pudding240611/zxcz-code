@@ -325,23 +325,28 @@ export class RemoteRoutes {
       this.pendingStopEntries.get(thread);
     return entry ? this.stopRouteEntry(thread, entry) : NOOP_STOP_RESULT;
   }
-  prepareIdleStop(thread: ThreadId, expectedRunId?: RunId): Promise<RemoteStopResult> | undefined {
+  hasIdleStopTarget(thread: ThreadId, expectedRunId?: RunId): boolean {
     this.pruneSettledPendingEntries();
-    if (this.hasActiveRoute(thread)) return undefined;
+    if (this.hasActiveRoute(thread)) return false;
     const pending = this.pendingStopEntries.get(thread);
-    if (!pending) return undefined;
+    if (!pending) return false;
     if (
       expectedRunId !== undefined &&
       pending.ownerRunId !== undefined &&
       pending.ownerRunId !== expectedRunId
     ) {
-      return undefined;
+      return false;
     }
-    const pendingWork =
+    return (
       Boolean(pending.proxy.hasPendingStopWork?.()) ||
       pending.unconfirmedStop ||
-      pending.stopping !== undefined;
-    return pendingWork ? this.stopRouteEntry(thread, pending) : undefined;
+      pending.stopping !== undefined
+    );
+  }
+  prepareIdleStop(thread: ThreadId, expectedRunId?: RunId): Promise<RemoteStopResult> | undefined {
+    if (!this.hasIdleStopTarget(thread, expectedRunId)) return undefined;
+    const pending = this.pendingStopEntries.get(thread);
+    return pending ? this.stopRouteEntry(thread, pending) : undefined;
   }
   bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy, ownerRunId?: RunId) {
     this.pruneSettledPendingEntries();
@@ -531,18 +536,23 @@ const hasRemotePlaceholderPrefix = Effect.fn("RemoteBinding.hasPlaceholderPrefix
   path: Path.Path,
   normalizedCwd: string,
 ) {
+  if (normalizedCwd.length > 4_096) return true;
   const parsed = path.parse(normalizedCwd);
-  const segments = normalizedCwd
-    .slice(parsed.root.length)
-    .split(path.sep)
-    .filter(Boolean)
-    .slice(0, 64);
+  const segments = normalizedCwd.slice(parsed.root.length).split(path.sep).filter(Boolean);
   let cursor = parsed.root || path.sep;
   let deepestReal: string | undefined;
   for (const segment of segments) {
     cursor = path.join(cursor, segment);
     const resolved = yield* fs.realPath(cursor).pipe(Effect.option);
     if (Option.isNone(resolved)) {
+      const linkTarget = yield* fs.readLink(cursor).pipe(Effect.option);
+      if (
+        Option.isSome(linkTarget) &&
+        (isRemotePlaceholderPath(linkTarget.value) ||
+          isRemotePlaceholderPath(path.resolve(path.dirname(cursor), linkTarget.value)))
+      ) {
+        return true;
+      }
       return (
         deepestReal !== undefined &&
         (isRemotePlaceholderPath(deepestReal) ||

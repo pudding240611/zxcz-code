@@ -1943,24 +1943,84 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 ...(deferPatches ? { patchesDeferred: true } : {}),
               });
             } else {
-              const branchDiff = await readScopeWithPagination({
-                kind: "committed",
-                base_commit: baseCommit,
-                head_commit: headCommit,
-              });
+              const workspaceOldPaths =
+                pathsFilter !== undefined
+                  ? workspaceResult.rawStatFiles.flatMap((wStat) =>
+                      wStat.oldPath && isSafeRelativePath(wStat.oldPath) ? [wStat.oldPath] : [],
+                    )
+                  : [];
+              const committedPathsFilter =
+                pathsFilter !== undefined
+                  ? Array.from(new Set([...pathsFilter, ...workspaceOldPaths]))
+                  : undefined;
+              const branchDiff = await readScopeWithPagination(
+                {
+                  kind: "committed",
+                  base_commit: baseCommit,
+                  head_commit: headCommit,
+                },
+                committedPathsFilter,
+              );
+              let branchWorkspaceStats = [...workspaceResult.rawStatFiles];
+              let branchWorkspaceDiffs = [...workspaceResult.rawDiffFiles];
+              let branchWorkspaceTruncated = workspaceResult.truncated;
+              if (pathsFilter !== undefined) {
+                const extraWorkspacePaths = Array.from(
+                  new Set(
+                    branchDiff.rawStatFiles
+                      .map((cStat) => cStat.path)
+                      .filter(
+                        (candidatePath) =>
+                          isSafeRelativePath(candidatePath) && !pathsFilter.includes(candidatePath),
+                      ),
+                  ),
+                );
+                if (extraWorkspacePaths.length > 0) {
+                  const extraWorkspace = await readScopeWithPagination(
+                    { kind: "workspace" },
+                    extraWorkspacePaths,
+                    true,
+                  );
+                  if (extraWorkspace.truncated) {
+                    branchWorkspaceTruncated = true;
+                  }
+                  const seenStatKeys = new Set(
+                    branchWorkspaceStats.map(
+                      (stat) => `${stat.path}\0${stat.oldPath ?? ""}\0${stat.status}\0${stat.kind}`,
+                    ),
+                  );
+                  for (const stat of extraWorkspace.rawStatFiles) {
+                    const key = `${stat.path}\0${stat.oldPath ?? ""}\0${stat.status}\0${stat.kind}`;
+                    if (!seenStatKeys.has(key)) {
+                      seenStatKeys.add(key);
+                      branchWorkspaceStats.push(stat);
+                    }
+                  }
+                  const seenDiffKeys = new Set(
+                    branchWorkspaceDiffs.map((df) => `${df.path}\0${df.oldPath ?? ""}`),
+                  );
+                  for (const df of extraWorkspace.rawDiffFiles) {
+                    const key = `${df.path}\0${df.oldPath ?? ""}`;
+                    if (!seenDiffKeys.has(key)) {
+                      seenDiffKeys.add(key);
+                      branchWorkspaceDiffs.push(df);
+                    }
+                  }
+                }
+              }
               const cStatByHead = new Map<string, ParsedReviewFileStat>();
               for (const cStat of branchDiff.rawStatFiles) {
                 cStatByHead.set(cStat.path, cStat);
               }
               const renamedSourcePaths = new Set<string>();
-              for (const wStat of workspaceResult.rawStatFiles) {
+              for (const wStat of branchWorkspaceStats) {
                 if (wStat.status === "renamed" && wStat.oldPath) {
                   renamedSourcePaths.add(wStat.oldPath);
                 }
               }
               const wStatByHead = new Map<string, ParsedReviewFileStat>();
               const recreatedAtOriginStats: ParsedReviewFileStat[] = [];
-              for (const wStat of workspaceResult.rawStatFiles) {
+              for (const wStat of branchWorkspaceStats) {
                 if (wStat.oldPath === null && renamedSourcePaths.has(wStat.path)) {
                   recreatedAtOriginStats.push(wStat);
                 } else {
@@ -1973,7 +2033,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               }
               const wDiffByHead = new Map<string, ParsedReviewDiffFile>();
               const recreatedAtOriginDiffs = new Map<string, ParsedReviewDiffFile>();
-              for (const wDf of workspaceResult.rawDiffFiles) {
+              for (const wDf of branchWorkspaceDiffs) {
                 if (wDf.oldPath === null && renamedSourcePaths.has(wDf.path)) {
                   recreatedAtOriginDiffs.set(wDf.path, wDf);
                 } else {
@@ -2167,13 +2227,30 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 if (rDf && !deferPatches) combinedDiffFiles.push(rDf);
               }
 
-              const redactedCombinedDiffs = redactDiffFiles(combinedDiffFiles, (text) =>
+              const filteredFileStats =
+                pathsFilter !== undefined
+                  ? combinedFileStats.filter(
+                      (stat) =>
+                        pathsFilter.includes(stat.path) ||
+                        (stat.previousPath !== null && pathsFilter.includes(stat.previousPath)),
+                    )
+                  : combinedFileStats;
+              const filteredDiffFiles =
+                pathsFilter !== undefined
+                  ? combinedDiffFiles.filter(
+                      (df) =>
+                        pathsFilter.includes(df.path) ||
+                        (df.oldPath !== null && pathsFilter.includes(df.oldPath)),
+                    )
+                  : combinedDiffFiles;
+
+              const redactedCombinedDiffs = redactDiffFiles(filteredDiffFiles, (text) =>
                 client.redactDisplayText(text),
               );
               const synthesized = deferPatches
                 ? { diff: "", truncated: false }
                 : synthesizeUnifiedDiff(redactedCombinedDiffs);
-              const diffHash = hashReviewSource(synthesized.diff, combinedFileStats);
+              const diffHash = hashReviewSource(synthesized.diff, filteredFileStats);
               sources.push({
                 id: "branch-range",
                 kind: "branch-range",
@@ -2182,11 +2259,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 headRef: branchLabel ?? headCommit,
                 ...(HEX_COMMIT_PATTERN.test(baseCommit) ? { mergeBase: baseCommit } : {}),
                 diff: synthesized.diff,
-                files: combinedFileStats,
+                files: filteredFileStats,
                 diffHash,
                 truncated:
                   branchDiff.truncated ||
-                  workspaceResult.truncated ||
+                  branchWorkspaceTruncated ||
                   synthesized.truncated ||
                   overlapTruncated,
                 ...(deferPatches ? { patchesDeferred: true } : {}),

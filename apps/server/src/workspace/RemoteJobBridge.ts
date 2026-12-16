@@ -141,6 +141,14 @@ function recordHasActiveState(record: Record<string, unknown> | undefined): bool
   return ACTIVE_STATES.has(raw);
 }
 
+function recordHasTerminalState(record: Record<string, unknown> | undefined): boolean {
+  if (!record) return false;
+  const raw = String(
+    record.command_execution_state ?? record.status ?? record.state ?? "",
+  ).toLowerCase();
+  return TERMINAL_STATES.has(raw);
+}
+
 function extractRemoteJobText(result: Readonly<Record<string, unknown>>): string {
   const content = result.content;
   if (!Array.isArray(content)) return "";
@@ -628,6 +636,7 @@ export function createRemoteJobTracker(input: {
   >();
   const inheritedMutations = new Set<Promise<void>>();
   let writeSlotBusy = false;
+  let writeSlotWaiters = 0;
   let writeSlotQueue: Promise<void> = Promise.resolve();
   let fenced = false;
   let uncertainExecute = false;
@@ -642,10 +651,12 @@ export function createRemoteJobTracker(input: {
   );
 
   const withWriteSlotLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    writeSlotWaiters += 1;
     const enter = () => {
       writeSlotBusy = true;
       return fn().finally(() => {
         writeSlotBusy = false;
+        writeSlotWaiters -= 1;
       });
     };
     const run = writeSlotQueue.then(enter, enter);
@@ -732,6 +743,14 @@ export function createRemoteJobTracker(input: {
           hasFiniteExitCode(envelope.root) ||
           hasFiniteExitCode(envelope.data) ||
           hasFiniteExitCode(envelopeJob);
+        const hasTerminalState =
+          innerHeaderState === "terminal" ||
+          hasHeaderExitCode(innerHeader) ||
+          recordHasTerminalState(envelope.root) ||
+          recordHasTerminalState(envelope.data) ||
+          recordHasTerminalState(envelopeJob);
+        const hasErrorExitProof =
+          hasExitCode || innerHeaderState === "terminal" || hasHeaderExitCode(innerHeader);
         if (
           recordHasActiveState(envelope.root) ||
           recordHasActiveState(envelope.data) ||
@@ -740,10 +759,8 @@ export function createRemoteJobTracker(input: {
         ) {
           uncertainExecute = true;
         } else if (
-          (!envelope.ok || result.isError === true) &&
-          !hasExitCode &&
-          innerHeaderState !== "terminal" &&
-          !hasHeaderExitCode(innerHeader)
+          (!hasExitCode && !hasTerminalState) ||
+          ((!envelope.ok || result.isError === true) && !hasErrorExitProof)
         ) {
           uncertainExecute = true;
         }
@@ -759,7 +776,7 @@ export function createRemoteJobTracker(input: {
         ) {
           uncertainExecute = true;
         }
-      } else if (result.isError === true) {
+      } else {
         uncertainExecute = true;
       }
       return [];
@@ -1276,7 +1293,12 @@ export function createRemoteJobTracker(input: {
 
   return {
     acquireWriteSlot: (kind, timeoutMs, signal) => {
-      if (!writeSlotBusy && !hasUnsettledMutations() && !uncertainMutation) {
+      if (
+        !writeSlotBusy &&
+        writeSlotWaiters === 0 &&
+        !hasUnsettledMutations() &&
+        !uncertainMutation
+      ) {
         if (fenced || signal?.aborted) {
           return Promise.resolve({ ok: false as const, reason: "fenced_or_timeout" as const });
         }

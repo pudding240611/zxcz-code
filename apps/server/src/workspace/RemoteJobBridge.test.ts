@@ -1732,11 +1732,16 @@ effectIt.effect(
                 })
               : Option.none();
           }),
+        getProjectByCommandId: () => Effect.succeedNone,
         insertIfAbsent: (receipt) =>
           Effect.sync(() => {
             if (persistedReceipts.has(receipt.commandId)) return false;
             persistedReceipts.add(receipt.commandId);
             return true;
+          }),
+        upsert: (receipt) =>
+          Effect.sync(() => {
+            persistedReceipts.add(receipt.commandId);
           }),
       });
 
@@ -3433,6 +3438,7 @@ effectIt.effect(
                 }),
               )
             : Effect.succeed(Option.fromUndefinedOr(persisted.get(commandId))),
+        getProjectByCommandId: () => Effect.succeedNone,
         insertIfAbsent: (receipt) =>
           failReceipts
             ? Effect.fail(
@@ -3445,6 +3451,17 @@ effectIt.effect(
                 if (persisted.has(receipt.commandId)) return false;
                 persisted.set(receipt.commandId, receipt as CommandReceiptStore.CommandReceiptV2);
                 return true;
+              }),
+        upsert: (receipt) =>
+          failReceipts
+            ? Effect.fail(
+                new CommandReceiptStore.CommandReceiptStoreWriteError({
+                  commandId: receipt.commandId as CommandId,
+                  cause: new Error("db down"),
+                }),
+              )
+            : Effect.sync(() => {
+                persisted.set(receipt.commandId, receipt as CommandReceiptStore.CommandReceiptV2);
               }),
       });
 
@@ -4326,13 +4343,16 @@ effectIt.effect(
       const projectId = ProjectId.make("p-cmd-lock");
       const t1 = ThreadId.make("thread-cmd-1");
       const t2 = ThreadId.make("thread-cmd-2");
+      const t3 = ThreadId.make("thread-cmd-queued");
       const activeRunB = RunId.make("run-active-b");
       const routes = new RemoteRoutes();
       const persisted = new Map<CommandId, CommandReceiptStore.CommandReceiptV2>();
+      const persistedProjects = new Map<CommandId, CommandReceiptStore.ProjectCommandReceiptV2>();
       const interruptedRuns: RunId[] = [];
       const cancelledQueuedRuns: RunId[] = [];
       const stoppedProjects: string[] = [];
       let failWriteOnly = false;
+      let failUpsertOnly = false;
       let t1Runs: Array<{
         id: RunId;
         ordinal: number;
@@ -4425,6 +4445,8 @@ effectIt.effect(
       const receiptLayer = Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
         getByCommandId: (commandId) =>
           Effect.succeed(Option.fromUndefinedOr(persisted.get(commandId))),
+        getProjectByCommandId: (commandId) =>
+          Effect.succeed(Option.fromUndefinedOr(persistedProjects.get(commandId))),
         insertIfAbsent: (receipt) =>
           failWriteOnly
             ? Effect.fail(
@@ -4434,9 +4456,22 @@ effectIt.effect(
                 }),
               )
             : Effect.sync(() => {
-                if (persisted.has(receipt.commandId)) return false;
+                if (persisted.has(receipt.commandId) || persistedProjects.has(receipt.commandId)) {
+                  return false;
+                }
                 persisted.set(receipt.commandId, receipt as CommandReceiptStore.CommandReceiptV2);
                 return true;
+              }),
+        upsert: (receipt) =>
+          failUpsertOnly
+            ? Effect.fail(
+                new CommandReceiptStore.CommandReceiptStoreWriteError({
+                  commandId: receipt.commandId as CommandId,
+                  cause: new Error("upsert down"),
+                }),
+              )
+            : Effect.sync(() => {
+                persisted.set(receipt.commandId, receipt as CommandReceiptStore.CommandReceiptV2);
               }),
       });
 
@@ -4454,7 +4489,7 @@ effectIt.effect(
                     t1Runs = [{ id: activeRunB, ordinal: 2, status: "running" }];
                   }
                 }
-                const runs = threadId === t1 ? t1Runs : threadId === t2 ? [] : t3Runs;
+                const runs = threadId === t1 ? t1Runs : threadId === t3 ? t3Runs : [];
                 return {
                   thread: {
                     id: threadId,
@@ -4512,7 +4547,7 @@ effectIt.effect(
         expect(interruptedRuns).toEqual([]);
         t1Runs = [];
 
-        // 2. Write failure after confirmed remote stop refuses cleanly AND blocks interrupting run B on replay.
+        // 2a. Pre-stop reservation failure rejects BEFORE issuing remote stop, allowing clean retry once recovered.
         const pWrite = yield* makeRemoteStopProxy("s-write-fail");
         const relWrite = routes.bind(t1, binding, pWrite);
         yield* Effect.promise(() =>
@@ -4522,23 +4557,128 @@ effectIt.effect(
           }),
         );
         relWrite();
+        stoppedProjects.length = 0;
         const cmdWriteFail = CommandId.make("cmd:write-fail");
         failWriteOnly = true;
         const writeErr = yield* Effect.flip(
           tm.interruptThread({ projectId, commandId: cmdWriteFail, threadId: t1 }),
         );
         expect(writeErr._tag).toBe("OrchestratorDispatchError");
-        expect(routes.hasPendingStop(t1)).toBe(false);
+        expect(stoppedProjects).toEqual([]);
+        expect(routes.hasPendingStop(t1)).toBe(true);
         failWriteOnly = false;
-        t1Runs = [{ id: activeRunB, ordinal: 3, status: "running" }];
-        const healedReplay = yield* tm.interruptThread({
+        const healedAfterReserveFail = yield* tm.interruptThread({
           projectId,
           commandId: cmdWriteFail,
           threadId: t1,
         });
-        expect(healedReplay.type).toBe("no_active_run");
+        expect(healedAfterReserveFail.type).toBe("no_active_run");
+        expect(stoppedProjects).toEqual(["wc_job_wfail"]);
+        expect(routes.hasPendingStop(t1)).toBe(false);
+        expect(persisted.get(cmdWriteFail)?.status).toBe("accepted");
+
+        // 2b. Failed post-stop upsert still leaves durable pending reservation so even a reconstructed service blocks replay onto run B.
+        const pUpsertFail = yield* makeRemoteStopProxy("s-upsert-fail");
+        const relUpsertFail = routes.bind(t1, binding, pUpsertFail);
+        yield* Effect.promise(() =>
+          pUpsertFail.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_ufail" } },
+          }),
+        );
+        relUpsertFail();
+        const cmdUpsertFail = CommandId.make("cmd:upsert-fail");
+        failUpsertOnly = true;
+        const upsertErr = yield* Effect.flip(
+          tm.interruptThread({ projectId, commandId: cmdUpsertFail, threadId: t1 }),
+        );
+        expect(upsertErr._tag).toBe("OrchestratorDispatchError");
+        expect(routes.hasPendingStop(t1)).toBe(false);
+        expect(persisted.get(cmdUpsertFail)?.status).toBe("rejected");
+        failUpsertOnly = false;
+
+        t1Runs = [{ id: activeRunB, ordinal: 3, status: "running" }];
+        const sameInstanceReplay = yield* tm.interruptThread({
+          projectId,
+          commandId: cmdUpsertFail,
+          threadId: t1,
+        });
+        expect(sameInstanceReplay.type).toBe("no_active_run");
         expect(interruptedRuns).toEqual([]);
-        expect(persisted.has(cmdWriteFail)).toBe(true);
+        expect(persisted.get(cmdUpsertFail)?.status).toBe("accepted");
+
+        // Now verify service reconstruction directly from durable pending reservation row (no in-memory map).
+        t1Runs = [];
+        const pCrashSim = yield* makeRemoteStopProxy("s-crash-sim");
+        const relCrashSim = routes.bind(t1, binding, pCrashSim);
+        yield* Effect.promise(() =>
+          pCrashSim.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_crash_sim" } },
+          }),
+        );
+        relCrashSim();
+        const cmdCrashReplay = CommandId.make("cmd:crash-replay");
+        failUpsertOnly = true;
+        const crashErr = yield* Effect.flip(
+          tm.interruptThread({ projectId, commandId: cmdCrashReplay, threadId: t1 }),
+        );
+        expect(crashErr._tag).toBe("OrchestratorDispatchError");
+        failUpsertOnly = false;
+        for (let i = 0; i < 4_105; i += 1) {
+          yield* tm.interruptThread({
+            projectId,
+            commandId: CommandId.make(`cmd:evict-${i}`),
+            threadId: t2,
+          });
+        }
+        t1Runs = [{ id: activeRunB, ordinal: 3, status: "running" }];
+        const freshPreRunLayer = Layer.fresh(
+          Layer.fresh(ThreadManagementService.layer).pipe(
+            Layer.provide(
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                remoteRoutes: new RemoteRoutes(),
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: {
+                      id: t1,
+                      projectId,
+                      deletedAt: null,
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                    },
+                    runs: [{ id: activeRunB, ordinal: 3, status: "running" }],
+                    providerThreads: [],
+                    providerTurns: [],
+                  } as unknown as OrchestrationV2ThreadProjection),
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    if (command.type === "run.interrupt") interruptedRuns.push(command.runId);
+                    return { sequence: NonNegativeInt.make(1), storedEvents: [] };
+                  }),
+              }),
+            ),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(receiptLayer),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const restartedTm = yield* ThreadManagementService.ThreadManagementService;
+          const postCrashReplayErr = yield* Effect.flip(
+            restartedTm.interruptThread({
+              projectId,
+              commandId: cmdCrashReplay,
+              threadId: t1,
+            }),
+          );
+          expect(postCrashReplayErr._tag).toBe("OrchestratorDispatchError");
+          expect(interruptedRuns).toEqual([]);
+          expect(persisted.get(cmdCrashReplay)?.status).toBe("rejected");
+        }).pipe(Effect.provide(freshPreRunLayer));
         t1Runs = [];
 
         // 3. Concurrent cross-thread reuse stops at most one thread and rejects the second with ConflictError.
@@ -4695,36 +4835,38 @@ effectIt.effect(
         expect(dispatchCancelReuse._tag).toBe("OrchestratorDispatchError");
 
         // Even after rebuilding a fresh ThreadManagementService instance (no in-memory map), durable rejected receipt blocks replay.
-        const freshTmLayer = ThreadManagementService.layer.pipe(
-          Layer.provide(
-            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-              remoteRoutes: new RemoteRoutes(),
-            }),
+        const freshTmLayer = Layer.fresh(
+          Layer.fresh(ThreadManagementService.layer).pipe(
+            Layer.provide(
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                remoteRoutes: new RemoteRoutes(),
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: {
+                      id: t1,
+                      projectId,
+                      deletedAt: null,
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                    },
+                    runs: [{ id: activeRunB, ordinal: 4, status: "running" }],
+                    providerThreads: [],
+                    providerTurns: [],
+                  } as unknown as OrchestrationV2ThreadProjection),
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    if (command.type === "run.interrupt") interruptedRuns.push(command.runId);
+                    return { sequence: NonNegativeInt.make(1), storedEvents: [] };
+                  }),
+              }),
+            ),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(receiptLayer),
           ),
-          Layer.provide(
-            Layer.mock(Orchestrator.OrchestratorV2)({
-              getThreadRecords: () =>
-                Effect.succeed({
-                  thread: {
-                    id: t1,
-                    projectId,
-                    deletedAt: null,
-                    runtimeMode: "full-access",
-                    interactionMode: "default",
-                  },
-                  runs: [{ id: activeRunB, ordinal: 4, status: "running" }],
-                  providerThreads: [],
-                  providerTurns: [],
-                } as unknown as OrchestrationV2ThreadProjection),
-              dispatch: (command) =>
-                Effect.sync(() => {
-                  if (command.type === "run.interrupt") interruptedRuns.push(command.runId);
-                  return { sequence: NonNegativeInt.make(1), storedEvents: [] };
-                }),
-            }),
-          ),
-          Layer.provide(ServerSettings.layerTest()),
-          Layer.provide(receiptLayer),
         );
         yield* Effect.gen(function* () {
           const restartedTm = yield* ThreadManagementService.ThreadManagementService;
@@ -4743,7 +4885,6 @@ effectIt.effect(
         expect(routes.hasPendingStop(t1)).toBe(true);
 
         // 5. Concurrent queued-run.cancel and interruptThread sharing one commandId serialize under withCommandIdLock.
-        const t3 = ThreadId.make("thread-cmd-queued");
         const queuedRun = RunId.make("run-queued-1");
         const activeRunT3 = RunId.make("run-active-t3");
         t3Runs = [
@@ -4776,6 +4917,206 @@ effectIt.effect(
         expect((queuedErr[0] as { failure: { _tag: string } }).failure._tag).toBe(
           "OrchestratorDispatchError",
         );
+
+        // 6. Existing project-scoped receipt blocks idle remote stop before issuing any remote stop call.
+        const t4 = ThreadId.make("thread-cmd-proj-collision");
+        const pProj = yield* makeRemoteStopProxy("s-proj-col");
+        const relProj = routes.bind(
+          t4,
+          { ...binding, remoteProject: "agent:seattle:proj-collision" },
+          pProj,
+        );
+        yield* Effect.promise(() =>
+          pProj.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "wc_job_proj_col" } },
+          }),
+        );
+        relProj();
+        const cmdProjCollision = CommandId.make("cmd:project-collision");
+        persistedProjects.set(cmdProjCollision, {
+          commandId: cmdProjCollision,
+          projectId,
+          commandType: "project.create",
+          acceptedAt: DateTime.makeUnsafe("2026-12-16T00:00:00Z"),
+          resultSequence: NonNegativeInt.make(1),
+          status: "accepted",
+          error: null,
+        });
+        stoppedProjects.length = 0;
+        const projColErr = yield* Effect.flip(
+          tm.interruptThread({ projectId, commandId: cmdProjCollision, threadId: t4 }),
+        );
+        expect(projColErr._tag).toBe("OrchestratorDispatchError");
+        expect(stoppedProjects).toEqual([]);
+        expect(routes.hasPendingStop(t4)).toBe(true);
       }).pipe(Effect.provide(tmLayer));
     }),
 );
+
+it("treats malformed JSON-RPC error envelopes and empty execute results as ambiguous uncertain work", async () => {
+  const routes = new RemoteRoutes();
+  const thread1 = ThreadId.make("thread-malformed-rpc-1");
+  const thread2 = ThreadId.make("thread-malformed-rpc-2");
+  let listJobsCalls = 0;
+  let mode:
+    | "error-null-with-result"
+    | "error-null"
+    | "error-empty-object"
+    | "empty-execute-result"
+    | "empty-json-execute-result" = "error-null-with-result";
+
+  const makeProxy = async (sessionId: string) =>
+    connectWorkspace(
+      binding,
+      "tok",
+      async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: number;
+          method: string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        if (req.method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            },
+            { headers: { "mcp-session-id": sessionId } },
+          );
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              tools: [
+                ...ALL_TOOLS,
+                {
+                  name: "edit_project_files",
+                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                },
+              ],
+            },
+          });
+        }
+        if (req.params?.name === "run_shell") {
+          if (mode === "error-null-with-result") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: "pending\njob_id: wc_job_ambig\ncommand_execution_state: running\n",
+                  },
+                ],
+              },
+              error: null,
+            });
+          }
+          if (mode === "empty-execute-result") {
+            return Response.json({ jsonrpc: "2.0", id: req.id, result: {} });
+          }
+          if (mode === "empty-json-execute-result") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { content: [{ type: "text", text: "{}" }] },
+            });
+          }
+        }
+        if (req.params?.name === "edit_project_files") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            error: mode === "error-empty-object" ? {} : null,
+          });
+        }
+        if (
+          req.params?.name === "call_runtime_tool" &&
+          req.params.arguments?.tool === "list_jobs"
+        ) {
+          listJobsCalls += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text: "No jobs.\n" }] },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { content: [{ type: "text", text: "==> query 0\n" }] },
+        });
+      },
+      { stopTimeoutMs: 1_000, mutationRecoveryGraceMs: 2_000 },
+    );
+
+  // 1. Contradictory { result, error: null } must reject ambiguously AND keep uncertainExecute true.
+  const proxy1 = await makeProxy("s-ambig-1");
+  await expect(
+    proxy1.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "x" } },
+    }),
+  ).rejects.toThrow(/denied or unavailable/i);
+  expect(proxy1.hasPendingStopWork()).toBe(true);
+  listJobsCalls = 0;
+  expect((await proxy1.stopJobs()).confirmed).toBe(true);
+  expect(listJobsCalls).toBe(1);
+
+  // 2. Empty `result: {}` and `"{}"` execute envelopes preserve uncertainExecute until `list_jobs`.
+  mode = "empty-execute-result";
+  await proxy1.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "empty-obj" } },
+  });
+  expect(proxy1.hasPendingStopWork()).toBe(true);
+  expect((await proxy1.stopJobs()).confirmed).toBe(true);
+  expect(listJobsCalls).toBe(2);
+
+  mode = "empty-json-execute-result";
+  await proxy1.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "empty-json" } },
+  });
+  expect(proxy1.hasPendingStopWork()).toBe(true);
+  expect((await proxy1.stopJobs()).confirmed).toBe(true);
+  expect(listJobsCalls).toBe(3);
+  proxy1.close();
+
+  // 3. `error: null` and `error: {}` on edit_project_files keep writer exclusion locked until grace + recovery.
+  let virtualNow = 10_000;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+  try {
+    for (const editMode of ["error-null", "error-empty-object"] as const) {
+      mode = editMode;
+      const editProxy = await makeProxy(`s-${editMode}`);
+      const rel = routes.bind(thread1, binding, editProxy);
+      await expect(
+        editProxy.handle({
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: {} },
+        }),
+      ).rejects.toThrow(/denied or unavailable/i);
+      expect(editProxy.hasPendingStopWork()).toBe(true);
+      rel();
+      expect(() => routes.bind(thread2, binding, editProxy)).toThrow(/busy/i);
+      const stopDuringGrace = await routes.prepareStop(thread1);
+      expect(stopDuringGrace.confirmed).toBe(false);
+      virtualNow += 5_000;
+      const stopRes = await routes.prepareStop(thread1);
+      expect(stopRes.confirmed).toBe(true);
+      expect(editProxy.hasPendingStopWork()).toBe(false);
+      editProxy.close();
+    }
+  } finally {
+    nowSpy.mockRestore();
+  }
+});

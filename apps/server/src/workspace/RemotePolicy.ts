@@ -447,13 +447,31 @@ function parseSseEventPayload(eventText: string): Record<string, unknown> | unde
   return record(parseWorkspaceJson(joined));
 }
 
+function isValidJsonRpcErrorObject(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.code === "number" &&
+    Number.isInteger(candidate.code) &&
+    typeof candidate.message === "string"
+  );
+}
+
 function matchJsonRpcResponse(
   payload: Record<string, unknown>,
   requestId: number,
 ): Record<string, unknown> | undefined {
   if (typeof payload.method === "string") return undefined;
   if (!Object.hasOwn(payload, "id") || payload.id !== requestId) return undefined;
-  if (payload.error !== undefined) return denyDefinitive();
+  if (Object.hasOwn(payload, "jsonrpc") && payload.jsonrpc !== "2.0") return deny();
+  const hasResult = Object.hasOwn(payload, "result");
+  const hasError = Object.hasOwn(payload, "error");
+  if (hasResult === hasError) return deny();
+  if (hasError) {
+    return payload.jsonrpc === "2.0" && isValidJsonRpcErrorObject(payload.error)
+      ? denyDefinitive()
+      : deny();
+  }
   return record(payload.result);
 }
 

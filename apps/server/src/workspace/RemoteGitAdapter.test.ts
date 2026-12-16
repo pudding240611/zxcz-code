@@ -1490,6 +1490,185 @@ effectIt.effect(
         expect(truncatedPreview?.incomplete).toBe(true);
         expect(truncatedBr?.truncated).toBe(true);
         expect(truncatedBr?.mergeBase).toBeUndefined();
+
+        // 4. Deferred per-file branch-range requests preserve intermediate rename paths for composition.
+        const makeRenameChainTransport = () =>
+          makeMcpFetch(
+            (toolName, args) => {
+              if (toolName === "read_git_log") {
+                return {
+                  text: JSON.stringify({
+                    commits: [
+                      {
+                        hash: headSha,
+                        subject: "head chain",
+                        author_date: "2026-12-16T00:00:00Z",
+                        refs: ["HEAD", "feat/chain"],
+                      },
+                      {
+                        hash: baseSha,
+                        subject: "base chain",
+                        author_date: "2026-12-15T00:00:00Z",
+                        refs: ["main", "origin/main"],
+                      },
+                    ],
+                    truncated: false,
+                  }),
+                };
+              }
+              const scope = args.scope as
+                | { kind: string; base_commit?: string; head_commit?: string }
+                | undefined;
+              const requestedPaths = Array.isArray(args.paths)
+                ? (args.paths as Array<string>)
+                : undefined;
+              const defer = requestedPaths?.[0] === "__zxcz_stat_only__";
+              if (scope?.kind === "committed") {
+                const files = [
+                  {
+                    path: "chain-b.ts",
+                    old_path: "chain-a.ts",
+                    status: "renamed",
+                    kind: "tracked",
+                    additions: 0,
+                    deletions: 0,
+                    hunks: [
+                      {
+                        diff: "@@ -1,1 +1,1 @@\n-old\n+mid",
+                        header: "@@ -1,1 +1,1 @@",
+                        truncated: false,
+                      },
+                    ],
+                  },
+                  {
+                    path: "chain-c.ts",
+                    old_path: null,
+                    status: "added",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 0,
+                    hunks: [
+                      {
+                        diff: "@@ -0,0 +1,1 @@\n+hello",
+                        header: "@@ -0,0 +1,1 @@",
+                        truncated: false,
+                      },
+                    ],
+                  },
+                ].filter(
+                  (f) =>
+                    !requestedPaths ||
+                    defer ||
+                    requestedPaths.includes(f.path) ||
+                    (f.old_path !== null && requestedPaths.includes(f.old_path)),
+                );
+                return {
+                  text: JSON.stringify({
+                    diff: { files: defer ? [] : files, has_more: false, truncated: false },
+                    files,
+                    summary: { branch: "feat/chain", head_commit: headSha, non_git_project: false },
+                  }),
+                };
+              }
+              const wtFiles = [
+                {
+                  path: "chain-b.ts",
+                  old_path: null,
+                  status: "deleted",
+                  kind: "tracked",
+                  additions: 1,
+                  deletions: 1,
+                  hunks: [
+                    {
+                      diff: "@@ -1,1 +0,0 @@\n-mid",
+                      header: "@@ -1,1 +0,0 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+                {
+                  path: "chain-d.ts",
+                  old_path: "chain-c.ts",
+                  status: "renamed",
+                  kind: "tracked",
+                  additions: 0,
+                  deletions: 0,
+                  hunks: [
+                    {
+                      diff: "@@ -1,1 +1,1 @@\n-hello\n+world",
+                      header: "@@ -1,1 +1,1 @@",
+                      truncated: false,
+                    },
+                  ],
+                },
+              ].filter(
+                (f) =>
+                  !requestedPaths ||
+                  defer ||
+                  requestedPaths.includes(f.path) ||
+                  (f.old_path !== null && requestedPaths.includes(f.old_path)),
+              );
+              return {
+                text: JSON.stringify({
+                  diff: { files: defer ? [] : wtFiles, has_more: false, truncated: false },
+                  files: wtFiles,
+                  summary: { branch: "feat/chain", head_commit: headSha, non_git_project: false },
+                }),
+              };
+            },
+            ["call_runtime_tool", "list_project_files"],
+          );
+        const chainMeta = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range", metadataOnly: true },
+          { transport: makeRenameChainTransport() },
+        );
+        const chainMetaBr = chainMeta?.sources.find((s) => s.kind === "branch-range");
+        expect(chainMetaBr?.files).toEqual([
+          {
+            path: "chain-a.ts",
+            previousPath: null,
+            changeType: "deleted",
+            additions: 0,
+            deletions: 1,
+          },
+          { path: "chain-d.ts", previousPath: null, changeType: "new", additions: 1, deletions: 0 },
+        ]);
+
+        const deletedPatchPreview = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "branch-range",
+            file: { sourceKind: "branch-range", path: "chain-a.ts", previousPath: null },
+          },
+          { transport: makeRenameChainTransport() },
+        );
+        const deletedBr = deletedPatchPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(deletedBr?.files).toEqual([
+          {
+            path: "chain-a.ts",
+            previousPath: null,
+            changeType: "deleted",
+            additions: 0,
+            deletions: 1,
+          },
+        ]);
+        expect(deletedBr?.diff).toContain("--- a/chain-a.ts\n+++ /dev/null");
+        expect(deletedBr?.diff).not.toContain("rename to chain-b.ts");
+
+        const addedPatchPreview = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "branch-range",
+            file: { sourceKind: "branch-range", path: "chain-d.ts", previousPath: null },
+          },
+          { transport: makeRenameChainTransport() },
+        );
+        const addedBr = addedPatchPreview?.sources.find((s) => s.kind === "branch-range");
+        expect(addedBr?.files).toEqual([
+          { path: "chain-d.ts", previousPath: null, changeType: "new", additions: 1, deletions: 0 },
+        ]);
+        expect(addedBr?.diff).toContain("--- /dev/null\n+++ b/chain-d.ts");
+        expect(addedBr?.diff).not.toContain("rename from chain-c.ts");
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

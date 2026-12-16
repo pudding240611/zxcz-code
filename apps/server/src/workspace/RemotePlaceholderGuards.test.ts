@@ -932,5 +932,41 @@ effectIt.effect(
         ),
       );
       expect(deepSymlinkInspected.kind).toBe("remote-invalid");
+
+      // Symlinked placeholder nested beneath >64 real parent directories plus >64 missing segments still fails closed.
+      const deepRealParent = p.join(
+        emptyCfgBase,
+        ...Array.from({ length: 65 }, (_, i) => `real-${i}`),
+      );
+      yield* fs.makeDirectory(deepRealParent, { recursive: true });
+      const nestedSymlink = p.join(deepRealParent, "nested-alias");
+      yield* fs.symlink(placeholderDir, nestedSymlink);
+      const deepNestedSymlink = p.join(
+        nestedSymlink,
+        ...Array.from({ length: 70 }, (_, i) => `trailing-${i}`),
+      );
+      const deepNestedInspected = yield* inspectRemoteWorkspaceCwd(deepNestedSymlink).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(deepNestedInspected.kind).toBe("remote-invalid");
+
+      const deepRealNativeTail = p.join(
+        deepRealParent,
+        ...Array.from({ length: 70 }, (_, i) => `native-tail-${i}`),
+      );
+      const deepRealNativeInspected = yield* inspectRemoteWorkspaceCwd(deepRealNativeTail).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([]) }),
+          ),
+        ),
+      );
+      expect(deepRealNativeInspected.kind).toBe("native");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
