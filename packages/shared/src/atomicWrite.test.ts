@@ -60,6 +60,24 @@ it.layer(NodeServices.layer)("writeFileStringAtomically", (it) => {
     }),
   );
 
+  it.effect("preserves a Unicode character split across write batches", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-atomic-write-" });
+      const filePath = path.join(root, "cache.txt");
+      const prefix = "x".repeat((1 << 20) - 1);
+      const chunks = [prefix + "\ud83d", "", "\ude42", " end\ud83d"];
+
+      yield* writeFileStringAtomically({ filePath, contents: chunks.values() });
+
+      const saved = yield* fs.readFileString(filePath);
+      assert.strictEqual(saved.slice(0, prefix.length) === prefix, true);
+      assert.strictEqual(saved.slice(prefix.length), "🙂 end�");
+      assert.deepStrictEqual(yield* fs.readDirectory(root), ["cache.txt"]);
+    }),
+  );
+
   it.effect("keeps a symlinked file linked and rewrites its destination", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
