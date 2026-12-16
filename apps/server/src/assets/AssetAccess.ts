@@ -14,6 +14,7 @@ import {
   AssetWorkspaceResolutionError,
   AssetWorkspaceRootNormalizationError,
   SOURCE_CONTROL_MEDIA_ASSET,
+  type ProjectId,
   ThreadId,
   NativeAppIconReference,
   TurnItemId,
@@ -55,9 +56,13 @@ import { parseAttachmentFileExtension, resolveAttachmentPathById } from "../atta
 import * as ServerConfig from "../config.ts";
 import { findThemeBackground } from "../environmentTheme.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
@@ -614,6 +619,109 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
   },
 );
 
+const ensureNativeAssetTarget = Effect.fn("AssetAccess.ensureNativeAssetTarget")(function* (input: {
+  readonly resource: AssetResource;
+  readonly workspaceRoot?: string | undefined;
+  readonly threadId?: ThreadId | undefined;
+  readonly candidatePaths?: ReadonlyArray<string> | undefined;
+}) {
+  const path = yield* Path.Path;
+  const rejectRemote = () =>
+    new AssetWorkspaceResolutionError({
+      resource: input.resource,
+      cause: new Error("Host file asset preview is unavailable for remote workspaces."),
+    });
+  if (
+    RemoteBinding.isRemotePlaceholderPath(input.workspaceRoot) ||
+    (input.candidatePaths ?? []).some((candidatePath) =>
+      RemoteBinding.isRemotePlaceholderPath(candidatePath),
+    )
+  ) {
+    return yield* rejectRemote();
+  }
+  if (
+    input.workspaceRoot !== undefined &&
+    !isNetworkPath(input.workspaceRoot) &&
+    (yield* RemoteBinding.isRemoteThreadOrCwdTarget({ cwd: input.workspaceRoot }))
+  ) {
+    return yield* rejectRemote();
+  }
+  for (const candidatePath of input.candidatePaths ?? []) {
+    if (
+      path.isAbsolute(candidatePath) &&
+      !isNetworkPath(candidatePath) &&
+      (yield* RemoteBinding.inspectRemoteWorkspaceCwd(candidatePath)).kind !== "native"
+    ) {
+      return yield* rejectRemote();
+    }
+  }
+  if (input.threadId !== undefined) {
+    const projectionOpt = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+    const tmOpt = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+    let thread: { readonly projectId: ProjectId; readonly worktreePath: string | null } | null =
+      null;
+    if (Option.isSome(projectionOpt)) {
+      const res = yield* projectionOpt.value.findThread(input.threadId).pipe(Effect.result);
+      if (res._tag === "Failure") {
+        return yield* rejectRemote();
+      }
+      if (res.success !== null) {
+        thread = {
+          projectId: res.success.projectId,
+          worktreePath: res.success.worktreePath,
+        };
+      }
+    } else if (Option.isSome(tmOpt)) {
+      const res = yield* tmOpt.value.getThreadRecords(input.threadId, []).pipe(Effect.result);
+      if (res._tag === "Failure") {
+        const failure = res.failure as {
+          readonly _tag?: string;
+          readonly cause?: { readonly _tag?: string };
+        };
+        const notFound =
+          failure._tag === "OrchestratorProjectionError" &&
+          failure.cause?._tag === "ProjectionStoreThreadNotFoundError";
+        if (!notFound) {
+          return yield* rejectRemote();
+        }
+      } else {
+        thread = res.success.thread;
+      }
+    }
+    if (thread !== null) {
+      if (RemoteBinding.isRemotePlaceholderPath(thread.worktreePath)) {
+        return yield* rejectRemote();
+      }
+      const nonNetWorkspaceRoot =
+        input.workspaceRoot !== undefined && !isNetworkPath(input.workspaceRoot)
+          ? input.workspaceRoot
+          : undefined;
+      const nonNetWorktree =
+        thread.worktreePath !== null && !isNetworkPath(thread.worktreePath)
+          ? thread.worktreePath
+          : null;
+      if (
+        yield* RemoteBinding.isRemoteThreadOrCwdTarget({
+          thread: { projectId: thread.projectId, worktreePath: nonNetWorktree },
+          cwd: nonNetWorkspaceRoot,
+          worktreePath: nonNetWorktree,
+        })
+      ) {
+        return yield* rejectRemote();
+      }
+      const projectsOpt = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+      if (Option.isSome(projectsOpt)) {
+        const projectRow = yield* projectsOpt.value
+          .get(thread.projectId, { includeDeleted: true })
+          .pipe(Effect.result);
+        if (projectRow._tag === "Failure" || Option.isNone(projectRow.success)) {
+          return yield* rejectRemote();
+        }
+      }
+    }
+  }
+});
+
 export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (input: {
   readonly resource: AssetResource;
   readonly workspaceRoot?: string;
@@ -637,6 +745,12 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         yield* toHostDrivePath(input.resource.path),
         yield* HostProcess.HomeDirectory,
       );
+      yield* ensureNativeAssetTarget({
+        resource: input.resource,
+        threadId: input.resource.threadId,
+        workspaceRoot: input.workspaceRoot,
+        candidatePaths: [requestedPath],
+      });
       if (!path.isAbsolute(requestedPath)) {
         if (!input.workspaceRoot) {
           return yield* new AssetWorkspaceContextNotFoundError({ resource: input.resource });
@@ -664,6 +778,12 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       break;
     }
     case "workspace-file": {
+      yield* ensureNativeAssetTarget({
+        resource: input.resource,
+        threadId: input.resource.threadId,
+        workspaceRoot: input.workspaceRoot,
+        candidatePaths: [input.resource.path],
+      });
       if (!input.workspaceRoot) {
         return yield* new AssetWorkspaceContextNotFoundError({
           resource: input.resource,
@@ -696,6 +816,11 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         input.resource.path.startsWith("~/") || input.resource.path.startsWith("~\\")
           ? expandHomePath(input.resource.path, yield* HostProcess.HomeDirectory)
           : yield* toHostDrivePath(input.resource.path);
+      yield* ensureNativeAssetTarget({
+        resource: input.resource,
+        workspaceRoot: draftWorkspaceRoot,
+        candidatePaths: [draftWorkspaceRoot, hostPath],
+      });
       if (path.isAbsolute(hostPath)) {
         const finalized = yield* finalizeAbsoluteMediaFileAsset({
           requestedPath: hostPath,
@@ -776,6 +901,21 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       break;
     }
     case "project-favicon": {
+      if (
+        RemoteBinding.isRemotePlaceholderPath(input.resource.cwd) ||
+        (!isNetworkPath(input.resource.cwd) &&
+          (yield* RemoteBinding.isRemoteThreadOrCwdTarget({ cwd: input.resource.cwd })))
+      ) {
+        claims = {
+          version: 1,
+          kind: "project-favicon",
+          workspaceRoot: input.resource.cwd,
+          relativePath: null,
+          expiresAt,
+        };
+        fileName = PROJECT_FAVICON_FALLBACK_MARKER;
+        break;
+      }
       const workspaceRoot = yield* workspacePaths.normalizeWorkspaceRoot(input.resource.cwd).pipe(
         Effect.mapError(
           (cause) =>

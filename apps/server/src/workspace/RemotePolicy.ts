@@ -1,5 +1,7 @@
 import {
   createRemoteJobTracker,
+  isTransientControlTransportError,
+  markTransientControlTransportError,
   type RemotePendingWorkState,
   type RemoteStopResult,
 } from "./RemoteJobBridge.ts";
@@ -421,19 +423,48 @@ async function readChunkWithAbort(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   signal: AbortSignal,
 ) {
-  if (signal.aborted) return deny();
+  if (signal.aborted) {
+    throw markTransientControlTransportError(
+      new Error("Remote workspace request denied or unavailable."),
+    );
+  }
   let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
-      reader.read(),
+      reader.read().catch((err) => {
+        throw markTransientControlTransportError(err);
+      }),
       new Promise<never>((_, reject) => {
-        onAbort = () => reject(new Error("Remote workspace request denied or unavailable."));
+        onAbort = () =>
+          reject(
+            markTransientControlTransportError(
+              new Error("Remote workspace request denied or unavailable."),
+            ),
+          );
         signal.addEventListener("abort", onAbort, { once: true });
       }),
     ]);
   } finally {
     if (onAbort) signal.removeEventListener("abort", onAbort);
   }
+}
+
+function denyTransient(message = "Remote workspace request denied or unavailable."): never {
+  throw markTransientControlTransportError(new Error(message));
+}
+
+function isTransientJsonRpcServerError(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.code === "number" &&
+    Number.isInteger(candidate.code) &&
+    candidate.code !== -32700 &&
+    candidate.code !== -32600 &&
+    candidate.code !== -32601 &&
+    candidate.code !== -32602 &&
+    typeof candidate.message === "string"
+  );
 }
 
 function parseSseEventPayload(eventText: string): Record<string, unknown> | undefined {
@@ -468,7 +499,9 @@ function matchJsonRpcResponse(
   const hasError = Object.hasOwn(payload, "error");
   if (hasResult === hasError) return deny();
   if (hasError) {
-    return isDefinitiveJsonRpcRejectionError(payload.error) ? denyDefinitive() : deny();
+    if (isDefinitiveJsonRpcRejectionError(payload.error)) return denyDefinitive();
+    if (isTransientJsonRpcServerError(payload.error)) return denyTransient();
+    return deny();
   }
   return record(payload.result);
 }
@@ -486,25 +519,31 @@ export function createMcpHttpClient(clientInput: {
   return async (method: string, params: unknown, notify: boolean, signal: AbortSignal) => {
     const requestId = ++id;
     if (signal.aborted) return denyDefinitive();
-    const response = await transportFn(clientInput.mcpEndpoint, {
-      method: "POST",
-      redirect: "error",
-      signal,
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        Authorization: "Bearer " + clientInput.token,
-        "X-WebCodex-MCP-Surface": "cli",
-        "X-WebCodex-MCP-Profile": "direct",
-        ...(session ? { "Mcp-Session-Id": session } : {}),
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        ...(notify ? {} : { id: requestId }),
-        method,
-        params,
-      }),
-    });
+    let response: Response;
+    try {
+      response = await transportFn(clientInput.mcpEndpoint, {
+        method: "POST",
+        redirect: "error",
+        signal,
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: "Bearer " + clientInput.token,
+          "X-WebCodex-MCP-Surface": "cli",
+          "X-WebCodex-MCP-Profile": "direct",
+          ...(session ? { "Mcp-Session-Id": session } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          ...(notify ? {} : { id: requestId }),
+          method,
+          params,
+        }),
+      });
+    } catch (err) {
+      if (isDefinitiveRejectionError(err)) throw err;
+      throw markTransientControlTransportError(err);
+    }
     if (!response.ok) {
       // Release the failed response without waiting for its stream to shut down.
       void response.body?.cancel().catch(() => {});
@@ -514,7 +553,15 @@ export function createMcpHttpClient(clientInput: {
         response.status < 500 &&
         response.status !== 408 &&
         response.status !== 429;
-      return definitiveClientStatus ? denyDefinitive() : deny();
+      const transientHttpStatus =
+        response.status === 408 ||
+        response.status === 429 ||
+        (response.status >= 500 && response.status < 600);
+      return definitiveClientStatus
+        ? denyDefinitive()
+        : transientHttpStatus
+          ? denyTransient()
+          : deny();
     }
     if (method === "initialize") session = response.headers.get("mcp-session-id") ?? undefined;
     if (notify) {
@@ -757,6 +804,9 @@ export async function connectWorkspace(
       receivedResponse = true;
     } catch (err) {
       definitiveRejection = isDefinitiveRejectionError(err);
+      if (jobControl.has(name) && !isTransientControlTransportError(err) && !abort.signal.aborted) {
+        tracker.noteCorruptedJobControlCall(requestedJobControlIds, name);
+      }
       throw err;
     } finally {
       if (isExecuteTool) {

@@ -105,6 +105,7 @@ import {
   FilesystemBrowseError,
   AssetWorkspaceContextNotFoundError,
   AssetWorkspaceContextResolutionError,
+  AssetWorkspaceResolutionError,
   SOURCE_CONTROL_MEDIA_ASSET,
   RpcClientId,
   EnvironmentAuthorizationError,
@@ -3465,7 +3466,6 @@ export const layerWsRpc = (
         [WS_METHODS.assetsCreateUrl]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
-            const path = yield* Path.Path;
             if (
               input.resource._tag === "attachment" ||
               input.resource._tag === "native-app-icon" ||
@@ -3476,6 +3476,19 @@ export const layerWsRpc = (
               return yield* issueAssetUrl({ resource: input.resource });
             }
             if (input.resource._tag === "draft-workspace-file") {
+              if (
+                RemoteBinding.isRemotePlaceholderPath(input.resource.cwd) ||
+                (!isNetworkPath(input.resource.cwd) &&
+                  (yield* RemoteBinding.isRemoteThreadOrCwdTarget({
+                    cwd: input.resource.cwd,
+                    captured: capturedRemoteServicesForGuards,
+                  })))
+              ) {
+                return yield* new AssetWorkspaceResolutionError({
+                  resource: input.resource,
+                  cause: new Error("Host file asset preview is unavailable for remote workspaces."),
+                });
+              }
               return yield* issueAssetUrl({
                 resource: input.resource,
                 workspaceRoot: input.resource.cwd,
@@ -3496,6 +3509,21 @@ export const layerWsRpc = (
               if (Option.isNone(project)) {
                 return yield* new AssetWorkspaceContextNotFoundError({
                   resource: input.resource,
+                });
+              }
+              if (
+                RemoteBinding.isRemotePlaceholderPath(project.value.workspaceRoot) ||
+                (yield* RemoteBinding.isRemoteThreadOrCwdTarget({
+                  thread: { projectId: project.value.projectId, worktreePath: null },
+                  cwd: !isNetworkPath(project.value.workspaceRoot)
+                    ? project.value.workspaceRoot
+                    : undefined,
+                  captured: capturedRemoteServicesForGuards,
+                }))
+              ) {
+                return yield* issueAssetUrl({
+                  resource: input.resource,
+                  projectCheckout: "pending",
                 });
               }
               // Clone projects precede their files; clients retry asset URLs after clone completion.
@@ -3535,16 +3563,30 @@ export const layerWsRpc = (
                 resource: input.resource,
               });
             }
+            const effectiveWorkspaceRoot =
+              thread.thread.worktreePath ?? project.value.workspaceRoot;
+            const nonNetWorktree =
+              thread.thread.worktreePath !== null && !isNetworkPath(thread.thread.worktreePath)
+                ? thread.thread.worktreePath
+                : null;
             if (
-              input.resource._tag === "media-file" &&
-              path.isAbsolute(input.resource.path) &&
-              !isNetworkPath(input.resource.path)
+              RemoteBinding.isRemotePlaceholderPath(effectiveWorkspaceRoot) ||
+              RemoteBinding.isRemotePlaceholderPath(thread.thread.worktreePath) ||
+              (yield* RemoteBinding.isRemoteThreadOrCwdTarget({
+                thread: { projectId: thread.thread.projectId, worktreePath: nonNetWorktree },
+                cwd: !isNetworkPath(effectiveWorkspaceRoot) ? effectiveWorkspaceRoot : undefined,
+                worktreePath: nonNetWorktree,
+                captured: capturedRemoteServicesForGuards,
+              }))
             ) {
-              return yield* issueAssetUrl({ resource: input.resource });
+              return yield* new AssetWorkspaceResolutionError({
+                resource: input.resource,
+                cause: new Error("Host file asset preview is unavailable for remote workspaces."),
+              });
             }
             return yield* issueAssetUrl({
               resource: input.resource,
-              workspaceRoot: thread.thread.worktreePath ?? project.value.workspaceRoot,
+              workspaceRoot: effectiveWorkspaceRoot,
             });
           }),
         [WS_METHODS.assetsPersistChatAttachments]: (input) =>

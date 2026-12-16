@@ -55,6 +55,12 @@ import {
   isRemoteThreadOrCwdTarget,
   type RemoteBinding,
 } from "./RemoteBinding.ts";
+import * as AssetAccess from "../assets/AssetAccess.ts";
+import * as AssetSigner from "../assets/AssetSigner.ts";
+import * as NativeAppIconResolver from "../assets/NativeAppIconResolver.ts";
+import * as WorkspacePreviewRevisions from "../assets/WorkspacePreviewRevisions.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
@@ -1297,6 +1303,115 @@ effectIt.effect(
         }
       }).pipe(
         Effect.provide(scPublishLayer),
+        Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),
+      );
+
+      // Remote threads and remote placeholders fail closed in AssetAccess.issueAssetUrl before reading host media files.
+      const hostPngPath = p.join(emptyCfgBase, "host-secret.png");
+      const minimalPng = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 10, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0,
+        0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+      ]);
+      yield* fs.writeFile(hostPngPath, minimalPng);
+      const remoteAssetThreadId = ThreadId.make("thread-remote-asset");
+      const orphanAssetThreadId = ThreadId.make("thread-orphan-asset");
+      const remotePlaceholder = p.join(emptyCfgBase, ".zxcz-remote", "sc-proj-1");
+      const remoteProjectRow = {
+        projectId: ProjectId.make("sc-proj-1"),
+        workspaceRoot: remotePlaceholder,
+        deletedAt: null,
+      } as never;
+      const assetGuardLayer = Layer.mergeAll(
+        ServerConfig.layerTest(emptyCfgBase, emptyCfgBase),
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          list: () => Effect.succeed([remoteProjectRow]),
+          get: (pid) =>
+            pid === ProjectId.make("sc-proj-1")
+              ? Effect.succeedSome(remoteProjectRow)
+              : Effect.succeedNone,
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          findThread: (tid) =>
+            Effect.succeed(
+              tid === remoteAssetThreadId
+                ? ({
+                    projectId: ProjectId.make("sc-proj-1"),
+                    worktreePath: null,
+                  } as never)
+                : tid === orphanAssetThreadId
+                  ? ({
+                      projectId: ProjectId.make("orphan-proj-1"),
+                      worktreePath: null,
+                    } as never)
+                  : null,
+            ),
+        }),
+        Layer.mock(Orchestrator.OrchestratorV2)({}),
+        Layer.mock(AssetSigner.AssetSigner)({
+          sign: () => Effect.succeed("mock-sig"),
+          verify: () => Effect.succeed(false),
+        }),
+        Layer.mock(ProjectFaviconResolver.ProjectFaviconResolver)({}),
+        Layer.mock(NativeAppIconResolver.NativeAppIconResolver)({}),
+        Layer.mock(WorkspacePreviewRevisions.WorkspacePreviewRevisions)({}),
+        WorkspacePaths.layer,
+      ).pipe(Layer.provideMerge(NodeServices.layer), Layer.provideMerge(NodeCrypto.layer));
+
+      yield* Effect.gen(function* () {
+        for (const input of [
+          {
+            resource: {
+              _tag: "media-file" as const,
+              threadId: remoteAssetThreadId,
+              path: hostPngPath,
+            },
+          },
+          {
+            resource: {
+              _tag: "media-file" as const,
+              threadId: orphanAssetThreadId,
+              path: hostPngPath,
+            },
+          },
+          {
+            resource: {
+              _tag: "media-file" as const,
+              threadId: remoteAssetThreadId,
+              path: hostPngPath,
+            },
+            workspaceRoot: remotePlaceholder,
+          },
+          {
+            resource: {
+              _tag: "media-file" as const,
+              threadId: remoteAssetThreadId,
+              path: "host.png",
+            },
+            workspaceRoot: remotePlaceholder,
+          },
+          {
+            resource: {
+              _tag: "workspace-file" as const,
+              threadId: remoteAssetThreadId,
+              path: "host.png",
+            },
+            workspaceRoot: remotePlaceholder,
+          },
+          {
+            resource: {
+              _tag: "draft-workspace-file" as const,
+              cwd: remotePlaceholder,
+              path: hostPngPath,
+            },
+          },
+        ]) {
+          const assetErr = yield* Effect.flip(AssetAccess.issueAssetUrl(input));
+          expect(assetErr._tag).toBe("AssetWorkspaceResolutionError");
+        }
+      }).pipe(
+        Effect.provide(assetGuardLayer),
         Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),
       );
     }).pipe(Effect.provide(NodeServices.layer)),

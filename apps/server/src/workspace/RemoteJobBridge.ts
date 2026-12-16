@@ -35,6 +35,10 @@ interface RemoteJobTracker {
     startedAtEpoch?: number,
   ) => ReadonlyArray<string>;
   readonly snapshotExecuteEpoch: () => number;
+  readonly noteCorruptedJobControlCall: (
+    requestedJobIds: ReadonlyArray<string>,
+    toolName?: string,
+  ) => void;
   readonly ingestJobControlOutput: (
     result: Readonly<Record<string, unknown>>,
     requestedJobIds: ReadonlyArray<string>,
@@ -49,6 +53,22 @@ interface RemoteJobTracker {
 }
 
 const MUTATION_DEADLINE_SYMBOL = Symbol("RemoteMutationDeadlineMs");
+const TRANSIENT_CONTROL_TRANSPORT_SYMBOL = Symbol("RemoteTransientControlTransportError");
+
+export function markTransientControlTransportError(error: unknown): Error {
+  const wrapped =
+    error instanceof Error ? error : new Error("Remote workspace request denied or unavailable.");
+  Object.defineProperty(wrapped, TRANSIENT_CONTROL_TRANSPORT_SYMBOL, { value: true });
+  return wrapped;
+}
+
+export function isTransientControlTransportError(error: unknown): boolean {
+  return Boolean(
+    error &&
+    typeof error === "object" &&
+    (error as Record<symbol, unknown>)[TRANSIENT_CONTROL_TRANSPORT_SYMBOL] === true,
+  );
+}
 
 const JOB_ID_PATTERN = /\bwc_job_[A-Za-z0-9_-]{1,128}\b/g;
 const SAFE_JOB_ID_PATTERN = /^wc_job_[A-Za-z0-9_-]{1,128}$/;
@@ -293,18 +313,6 @@ function classifyRecordExplicitState(
 
 function recordHasActiveState(record: Record<string, unknown> | undefined): boolean {
   return classifyRecordExplicitState(record) === "active";
-}
-
-function extractRemoteJobText(result: Readonly<Record<string, unknown>>): string {
-  const content = result.content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const item of content) {
-    if (item && typeof item === "object" && "text" in item && typeof item.text === "string") {
-      parts.push(item.text);
-    }
-  }
-  return parts.join("\n");
 }
 
 function classifySingleHeaderLineState(trimmed: string): "active" | "terminal" | undefined {
@@ -978,10 +986,11 @@ function evaluateObservedJobStatesInternal(
         recordOutput !== undefined ? parseGatewayJsonEnvelope(recordOutput) : undefined;
 
       if (!isWrapper && explicitRecordId === undefined) {
+        if (jobClass === "active") {
+          markAllCandidates("active");
+        }
         if (invalidIdField || recordFailed || jobClass === "invalid") {
           markAllCandidates("invalid");
-        } else if (jobClass === "active") {
-          markAllCandidates("active");
         }
         if (recordOutput !== undefined) {
           const nested = evaluateObservedJobStatesInternal(
@@ -1004,11 +1013,12 @@ function evaluateObservedJobStatesInternal(
         if (hasCandidate(explicitRecordId)) {
           if (jobClass === "active") {
             recordCandidateState(explicitRecordId, "active");
-          } else if (recordFailed || jobClass === "invalid") {
+          }
+          if (recordFailed || jobClass === "invalid") {
             recordCandidateState(explicitRecordId, "invalid");
           } else if (
-            jobClass === "terminal" ||
-            (jobClass === "none" && hasFiniteExitCode(record))
+            jobClass !== "active" &&
+            (jobClass === "terminal" || (jobClass === "none" && hasFiniteExitCode(record)))
           ) {
             recordCandidateState(explicitRecordId, "terminal");
           }
@@ -1064,9 +1074,11 @@ function evaluateObservedJobStatesInternal(
         const soleCandidateId = effectiveCandidateCount === 1 ? getSoleCandidateId() : undefined;
         if (jobClass === "active") {
           markAllCandidates("active");
-        } else if (recordFailed || jobClass === "invalid") {
+        }
+        if (recordFailed || jobClass === "invalid") {
           markAllCandidates("invalid");
         } else if (
+          jobClass !== "active" &&
           jobClass === "terminal" &&
           !envelopeHasJobsArray &&
           !options?.requireExplicitJobIdForAllStates &&
@@ -1103,16 +1115,18 @@ function evaluateObservedJobStatesInternal(
       }
 
       if (explicitRecordId !== undefined) {
-        if (recordFailed || jobClass === "invalid") {
-          markAllCandidates("invalid");
-        } else if (jobClass === "active") {
+        if (jobClass === "active") {
           if (hasCandidate(explicitRecordId)) {
             recordCandidateState(explicitRecordId, "active");
           }
           if (allJsonExplicitIds.size > 1) {
             markAllCandidates("active");
           }
+        }
+        if (recordFailed || jobClass === "invalid") {
+          markAllCandidates("invalid");
         } else if (
+          jobClass !== "active" &&
           (jobClass === "terminal" || (jobClass === "none" && hasFiniteExitCode(record))) &&
           hasCandidate(explicitRecordId)
         ) {
@@ -1229,9 +1243,11 @@ function evaluateObservedJobStatesInternal(
             }
           }
         }
-      } else if (headerInvalid || leadingBlocks.length > 1) {
+      }
+      if (headerInvalid || leadingBlocks.length > 1) {
         markAllCandidates("invalid");
       } else if (
+        classified !== "active" &&
         classified === "terminal" &&
         leadingBlocks.length === 1 &&
         effectiveCandidateCount === 1 &&
@@ -1306,6 +1322,216 @@ function evaluateObservedJobStates(
 ): ReadonlyMap<string, EvaluatedObservedJobState> {
   return evaluateObservedJobStatesDetailed(text, candidateIds, options, depth, preparsedEnvelope)
     .states;
+}
+
+const MCP_RESULT_META_KEYS = new Set([
+  "content",
+  "structuredContent",
+  "_meta",
+  "isError",
+  "is_error",
+]);
+const MCP_CONTENT_ITEM_META_KEYS = new Set(["type", "text", "annotations", "_meta"]);
+
+interface McpResultRepresentations {
+  readonly malformed: boolean;
+  readonly textItems: ReadonlyArray<string>;
+  readonly joinedText: string;
+  readonly structuredJsonPayloads: ReadonlyArray<string>;
+  readonly getEnvelope: (text: string) => GatewayJsonEnvelope;
+}
+
+function hasPlainTextControlErrorEnvelope(text: string, isJsonEnvelope?: boolean): boolean {
+  if (isJsonEnvelope ?? parseGatewayJsonEnvelope(text) !== undefined) return false;
+  return scanPlainTextHeaderBlocks(text).some(
+    (block) =>
+      hasHeaderGatewayFailureLine(block.lines) ||
+      (hasNonEmptyHeaderErrorLine(block.lines) && !hasHeaderExitCode(block.lines)),
+  );
+}
+
+function inspectMcpResultRepresentations(
+  result: Readonly<Record<string, unknown>>,
+): McpResultRepresentations {
+  let malformed = false;
+  const textItems: string[] = [];
+  const structuredJsonPayloads: string[] = [];
+  const envelopeCache = new Map<string, GatewayJsonEnvelope>();
+  const getEnvelope = (text: string): GatewayJsonEnvelope => {
+    if (envelopeCache.has(text)) return envelopeCache.get(text);
+    const parsed = parseGatewayJsonEnvelope(text);
+    envelopeCache.set(text, parsed);
+    return parsed;
+  };
+  if (!Array.isArray(result.content)) {
+    malformed = true;
+  } else {
+    for (const entry of result.content) {
+      const rec = asJsonRecord(entry);
+      if (!rec) {
+        malformed = true;
+        continue;
+      }
+      if ((rec.type !== undefined && rec.type !== "text") || typeof rec.text !== "string") {
+        malformed = true;
+      }
+      if (typeof rec.text === "string") {
+        textItems.push(rec.text);
+        const trimmedItem = rec.text.trim();
+        if (
+          (trimmedItem.startsWith("{") || trimmedItem.startsWith("[")) &&
+          getEnvelope(rec.text) === undefined
+        ) {
+          malformed = true;
+        }
+      }
+      const extraItemFields: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rec)) {
+        if (!MCP_CONTENT_ITEM_META_KEYS.has(k) && v !== undefined) {
+          extraItemFields[k] = v;
+        }
+      }
+      if (Object.keys(extraItemFields).length > 0) {
+        structuredJsonPayloads.push(JSON.stringify(extraItemFields));
+      }
+    }
+  }
+  if (result.structuredContent !== undefined && result.structuredContent !== null) {
+    const sc = asJsonRecord(result.structuredContent);
+    if (!sc) {
+      malformed = true;
+    } else {
+      structuredJsonPayloads.push(JSON.stringify(sc));
+    }
+  }
+  const outerFields: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(result)) {
+    if (!MCP_RESULT_META_KEYS.has(k) && v !== undefined) {
+      outerFields[k] = v;
+    }
+  }
+  if (Object.keys(outerFields).length > 0) {
+    structuredJsonPayloads.push(JSON.stringify(outerFields));
+  }
+  return {
+    malformed,
+    textItems,
+    joinedText: textItems.join("\n"),
+    structuredJsonPayloads,
+    getEnvelope,
+  };
+}
+
+function evaluateMcpResultObservedJobStatesDetailed(
+  result: Readonly<Record<string, unknown>>,
+  candidateIds: ReadonlyArray<string>,
+  options?: EvaluateObservedJobStatesOptions,
+  precomputedRepr?: McpResultRepresentations,
+): {
+  readonly states: ReadonlyMap<string, EvaluatedObservedJobState>;
+  readonly contradictedIds: ReadonlySet<string>;
+  readonly malformed: boolean;
+  readonly hasEnvelopeFailure: boolean;
+  readonly repr: McpResultRepresentations;
+} {
+  const repr = precomputedRepr ?? inspectMcpResultRepresentations(result);
+  let hasEnvelopeFailure = false;
+  for (const payloadText of [...repr.textItems, ...repr.structuredJsonPayloads]) {
+    if (payloadText.trim().length === 0) continue;
+    const env = repr.getEnvelope(payloadText);
+    if (env !== undefined) {
+      if (!env.ok || env.malformedOutput) {
+        hasEnvelopeFailure = true;
+      }
+    } else if (hasPlainTextControlErrorEnvelope(payloadText, false)) {
+      hasEnvelopeFailure = true;
+    }
+  }
+  const states = new Map<string, EvaluatedObservedJobState>();
+  const contradictedIds = new Set<string>();
+  if (candidateIds.length === 0) {
+    return {
+      states,
+      contradictedIds,
+      malformed: repr.malformed,
+      hasEnvelopeFailure,
+      repr,
+    };
+  }
+  const baseCandidateSet = options?.candidateIdSet ?? new Set(candidateIds);
+  const excludedSet = options?.excludedCandidateIds;
+  const inputsToEvaluate: string[] = [];
+  for (const itemText of repr.textItems) {
+    if (itemText.trim().length > 0) {
+      inputsToEvaluate.push(itemText);
+    }
+  }
+  if (
+    repr.textItems.length > 1 &&
+    !repr.textItems.some((t) => {
+      const tr = t.trim();
+      return tr.startsWith("{") || tr.startsWith("[");
+    }) &&
+    repr.joinedText.trim().length > 0
+  ) {
+    inputsToEvaluate.push(repr.joinedText);
+  }
+  for (const jsonStr of repr.structuredJsonPayloads) {
+    inputsToEvaluate.push(jsonStr);
+  }
+
+  const seenMasks = new Map<string, number>();
+  let activeExcluded: Set<string> | undefined;
+  let invalidExcluded: Set<string> | undefined = repr.malformed ? new Set<string>() : undefined;
+  for (const evalInput of inputsToEvaluate) {
+    const internal = evaluateObservedJobStatesInternal(
+      evalInput,
+      candidateIds,
+      options,
+      0,
+      repr.getEnvelope(evalInput),
+    );
+    for (const [id, mask] of internal.seenMasks.entries()) {
+      seenMasks.set(id, (seenMasks.get(id) ?? 0) | mask);
+    }
+    for (const [id, st] of internal.states.entries()) {
+      mergeEvaluatedJobState(states, id, st);
+    }
+    if (internal.activeExcluded !== undefined) {
+      activeExcluded = mergeBroadcastExclusion(activeExcluded, internal.activeExcluded);
+    }
+    if (internal.invalidExcluded !== undefined) {
+      invalidExcluded = mergeBroadcastExclusion(invalidExcluded, internal.invalidExcluded);
+    }
+  }
+  if (activeExcluded !== undefined || invalidExcluded !== undefined) {
+    for (const candidateId of baseCandidateSet) {
+      if (excludedSet?.has(candidateId)) continue;
+      if (activeExcluded !== undefined && !activeExcluded.has(candidateId)) {
+        seenMasks.set(candidateId, (seenMasks.get(candidateId) ?? 0) | SEEN_ACTIVE);
+        mergeEvaluatedJobState(states, candidateId, "active");
+      }
+      if (invalidExcluded !== undefined && !invalidExcluded.has(candidateId)) {
+        seenMasks.set(candidateId, (seenMasks.get(candidateId) ?? 0) | SEEN_INVALID);
+        mergeEvaluatedJobState(states, candidateId, "invalid");
+      }
+    }
+  }
+  for (const [id, mask] of seenMasks.entries()) {
+    if (
+      (mask & SEEN_INVALID) !== 0 ||
+      ((mask & SEEN_ACTIVE) !== 0 && (mask & SEEN_TERMINAL) !== 0)
+    ) {
+      contradictedIds.add(id);
+    }
+  }
+  return {
+    states,
+    contradictedIds,
+    malformed: repr.malformed,
+    hasEnvelopeFailure,
+    repr,
+  };
 }
 
 const LIST_JOBS_ROW_PATTERN =
@@ -1484,30 +1710,23 @@ function parseJsonJobsArray(
   return { ok: true, ids };
 }
 
-function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
-  readonly available: true;
+function parseSingleListJobsPayload(text: string): {
   readonly ok: boolean;
   readonly truncated: boolean;
   readonly ids: ReadonlyArray<string>;
+  readonly totalRowCount: number;
 } {
-  if (
-    isControlMcpResultFailure(result, { rejectNonZeroExit: true }) ||
-    !Array.isArray(result.content)
-  ) {
-    return { available: true, ok: false, truncated: false, ids: [] };
-  }
-  const text = extractRemoteJobText(result);
   const trimmed = text.trim();
   if (trimmed.startsWith("{")) {
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(trimmed);
     } catch {
-      return { available: true, ok: false, truncated: false, ids: [] };
+      return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const root = asJsonRecord(parsedJson);
     if (!root || isFailedListEnvelope(root) || root.job !== undefined) {
-      return { available: true, ok: false, truncated: false, ids: [] };
+      return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const outerTruncated = isTruncatedListEnvelope(root);
     if (typeof root.output === "string") {
@@ -1517,11 +1736,11 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
         !inner.ok ||
         hasContradictoryMatchedCount(root.matched_count, inner.totalRowCount, combinedTruncated)
       ) {
-        return { available: true, ok: false, truncated: false, ids: [] };
+        return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
       if (root.jobs !== undefined) {
         if (!Array.isArray(root.jobs)) {
-          return { available: true, ok: false, truncated: false, ids: [] };
+          return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
         const parsedRootJobs = parseJsonJobsArray(root.jobs);
         const innerIdSet = new Set(inner.ids);
@@ -1531,17 +1750,22 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
           parsedRootJobs.ids.length !== inner.ids.length ||
           !parsedRootJobs.ids.every((id) => innerIdSet.has(id))
         ) {
-          return { available: true, ok: false, truncated: false, ids: [] };
+          return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
       }
-      return { available: true, ok: true, truncated: combinedTruncated, ids: inner.ids };
+      return {
+        ok: true,
+        truncated: combinedTruncated,
+        ids: inner.ids,
+        totalRowCount: inner.totalRowCount,
+      };
     }
     if (
       root.output !== undefined &&
       typeof root.output !== "string" &&
       asJsonRecord(root.output) === undefined
     ) {
-      return { available: true, ok: false, truncated: false, ids: [] };
+      return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const data = asJsonRecord(root.output) ?? root;
     if (
@@ -1549,7 +1773,7 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
         (isFailedListEnvelope(data) || data.job !== undefined || root.jobs !== undefined)) ||
       !Array.isArray(data.jobs)
     ) {
-      return { available: true, ok: false, truncated: false, ids: [] };
+      return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const finalTruncated = outerTruncated || isTruncatedListEnvelope(data);
     if (
@@ -1557,15 +1781,15 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
       (data !== root &&
         hasContradictoryMatchedCount(root.matched_count, data.jobs.length, finalTruncated))
     ) {
-      return { available: true, ok: false, truncated: false, ids: [] };
+      return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const parsedJobs = parseJsonJobsArray(data.jobs);
     if (!parsedJobs.ok) {
-      return { available: true, ok: false, truncated: false, ids: [] };
+      return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     if (data !== root && data.output !== undefined) {
       if (typeof data.output !== "string") {
-        return { available: true, ok: false, truncated: false, ids: [] };
+        return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
       const nestedText = parsePlainListJobsText(data.output);
       const nestedIdSet = new Set(nestedText.ids);
@@ -1578,29 +1802,143 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
         parsedJobs.ids.length !== nestedText.ids.length ||
         !parsedJobs.ids.every((id) => nestedIdSet.has(id))
       ) {
-        return { available: true, ok: false, truncated: false, ids: [] };
+        return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
       return {
-        available: true,
         ok: true,
         truncated: combinedTruncated,
         ids: parsedJobs.ids,
+        totalRowCount: data.jobs.length,
       };
     }
     return {
-      available: true,
       ok: true,
       truncated: finalTruncated,
       ids: parsedJobs.ids,
+      totalRowCount: data.jobs.length,
     };
   }
 
   const plain = parsePlainListJobsText(text);
   return {
-    available: plain.available,
     ok: plain.ok,
     truncated: plain.truncated,
     ids: plain.ids,
+    totalRowCount: plain.totalRowCount,
+  };
+}
+
+function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
+  readonly available: true;
+  readonly ok: boolean;
+  readonly truncated: boolean;
+  readonly ids: ReadonlyArray<string>;
+} {
+  if (
+    isControlMcpResultFailure(result, { rejectNonZeroExit: true }) ||
+    isFailedListEnvelope(result) ||
+    result.job !== undefined ||
+    (result.output !== undefined && result.output !== null) ||
+    !Array.isArray(result.content) ||
+    result.content.length === 0
+  ) {
+    return { available: true, ok: false, truncated: false, ids: [] };
+  }
+  const contentTexts: string[] = [];
+  for (const entry of result.content) {
+    const rec = asJsonRecord(entry);
+    if (!rec || (rec.type !== undefined && rec.type !== "text") || typeof rec.text !== "string") {
+      return { available: true, ok: false, truncated: false, ids: [] };
+    }
+    for (const key of Object.keys(rec)) {
+      if (!MCP_CONTENT_ITEM_META_KEYS.has(key) && rec[key] !== undefined) {
+        return { available: true, ok: false, truncated: false, ids: [] };
+      }
+    }
+    contentTexts.push(rec.text);
+  }
+  const nonEmptyTexts = contentTexts.filter((t) => t.trim().length > 0);
+  if (nonEmptyTexts.length === 0) {
+    return { available: true, ok: false, truncated: false, ids: [] };
+  }
+
+  const sources: Array<{
+    readonly truncated: boolean;
+    readonly ids: ReadonlyArray<string>;
+    readonly totalRowCount: number;
+  }> = [];
+
+  if (
+    nonEmptyTexts.length > 1 &&
+    !nonEmptyTexts.some((t) => {
+      const tr = t.trim();
+      return tr.startsWith("{") || tr.startsWith("[");
+    })
+  ) {
+    const parsed = parseSingleListJobsPayload(nonEmptyTexts.join("\n"));
+    if (!parsed.ok) {
+      return { available: true, ok: false, truncated: false, ids: [] };
+    }
+    sources.push(parsed);
+  } else {
+    for (const itemText of nonEmptyTexts) {
+      const parsed = parseSingleListJobsPayload(itemText);
+      if (!parsed.ok) {
+        return { available: true, ok: false, truncated: false, ids: [] };
+      }
+      sources.push(parsed);
+    }
+  }
+
+  if (result.jobs !== undefined) {
+    if (!Array.isArray(result.jobs)) {
+      return { available: true, ok: false, truncated: false, ids: [] };
+    }
+    const parsedOuterJobs = parseJsonJobsArray(result.jobs);
+    if (!parsedOuterJobs.ok) {
+      return { available: true, ok: false, truncated: false, ids: [] };
+    }
+    sources.push({
+      truncated: false,
+      ids: parsedOuterJobs.ids,
+      totalRowCount: result.jobs.length,
+    });
+  }
+
+  if (result.structuredContent !== undefined && result.structuredContent !== null) {
+    const sc = asJsonRecord(result.structuredContent);
+    if (!sc) {
+      return { available: true, ok: false, truncated: false, ids: [] };
+    }
+    const scParsed = parseSingleListJobsPayload(JSON.stringify(sc));
+    if (!scParsed.ok) {
+      return { available: true, ok: false, truncated: false, ids: [] };
+    }
+    sources.push(scParsed);
+  }
+
+  const primary = sources[0]!;
+  const primaryIdSet = new Set(primary.ids);
+  for (let i = 1; i < sources.length; i += 1) {
+    const s = sources[i]!;
+    if (
+      s.totalRowCount !== primary.totalRowCount ||
+      s.ids.length !== primary.ids.length ||
+      !s.ids.every((id) => primaryIdSet.has(id))
+    ) {
+      return { available: true, ok: false, truncated: false, ids: [] };
+    }
+  }
+
+  const finalTruncated = isTruncatedListEnvelope(result) || sources.some((s) => s.truncated);
+  if (hasContradictoryMatchedCount(result.matched_count, primary.totalRowCount, finalTruncated)) {
+    return { available: true, ok: false, truncated: false, ids: [] };
+  }
+  return {
+    available: true,
+    ok: true,
+    truncated: finalTruncated,
+    ids: primary.ids,
   };
 }
 
@@ -1701,8 +2039,13 @@ function hasDisqualifyingControlErrorResultFields(
   for (const item of result.content) {
     const rec = asJsonRecord(item);
     if (!rec) return true;
-    if ("text" in rec && rec.text !== undefined && typeof rec.text !== "string") {
+    if ((rec.type !== undefined && rec.type !== "text") || typeof rec.text !== "string") {
       return true;
+    }
+    for (const key of Object.keys(rec)) {
+      if (!MCP_CONTENT_ITEM_META_KEYS.has(key) && rec[key] !== undefined) {
+        return true;
+      }
     }
   }
   const topRecord = result as Record<string, unknown>;
@@ -1711,7 +2054,7 @@ function hasDisqualifyingControlErrorResultFields(
   if (explicitId !== undefined && requestedIdSet !== undefined && !requestedIdSet.has(explicitId)) {
     return true;
   }
-  return (
+  if (
     result.job !== undefined ||
     result.jobs !== undefined ||
     result.command_execution_state !== undefined ||
@@ -1720,26 +2063,46 @@ function hasDisqualifyingControlErrorResultFields(
     result.exit_code !== undefined ||
     result.exitCode !== undefined ||
     (result.output !== undefined && result.output !== null)
-  );
+  ) {
+    return true;
+  }
+  if (result.structuredContent !== undefined && result.structuredContent !== null) {
+    const sc = asJsonRecord(result.structuredContent);
+    if (!sc) return true;
+    const scJson = JSON.stringify(sc);
+    if (!isPureTransientControlError(scJson, parseGatewayJsonEnvelope(scJson), requestedIdSet, 1)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPureTransientControlResult(
   result: Readonly<Record<string, unknown>>,
-  text: string,
-  envelope: GatewayJsonEnvelope | undefined,
+  repr: McpResultRepresentations,
   requestedIdSet?: ReadonlySet<string>,
 ): boolean {
-  if (hasDisqualifyingControlErrorResultFields(result, requestedIdSet)) {
+  if (repr.malformed || hasDisqualifyingControlErrorResultFields(result, requestedIdSet)) {
     return false;
   }
+  const nonEmptyItems = repr.textItems.filter((t) => t.trim().length > 0);
   const hasOuterError = isControlMcpResultFailure(result);
-  if (!hasOuterError && envelope?.ok !== false) {
-    return false;
+  const hasStructuredTransientError =
+    result.structuredContent !== undefined && result.structuredContent !== null;
+  if (nonEmptyItems.length === 0) {
+    return hasOuterError || hasStructuredTransientError;
   }
-  if (!envelope && text.trim().length === 0) {
-    return hasOuterError;
+  for (const itemText of nonEmptyItems) {
+    const env = repr.getEnvelope(itemText);
+    const hasErrorEnvelope =
+      hasOuterError ||
+      env?.ok === false ||
+      hasPlainTextControlErrorEnvelope(itemText, env !== undefined);
+    if (!hasErrorEnvelope || !isPureTransientControlError(itemText, env, requestedIdSet, 0)) {
+      return false;
+    }
   }
-  return isPureTransientControlError(text, envelope, requestedIdSet, 0);
+  return true;
 }
 
 export function createRemoteJobTracker(input: {
@@ -2406,15 +2769,85 @@ export function createRemoteJobTracker(input: {
     startedAtEpoch?: number,
   ): ReadonlyArray<string> => {
     currentExecuteEpoch += 1;
-    const text = extractRemoteJobText(result);
-    const envelope = text ? parseGatewayJsonEnvelope(text) : undefined;
-    const idInfo = text
-      ? extractExecuteJobIdInfoFromText(text, 0, envelope)
-      : { ids: [], explicitIds: new Set<string>(), ownedIds: [], explicit: false };
-    const ids = idInfo.ids;
-    const analysis = text ? analyzeExecutePayload(text, 0, envelope) : undefined;
+    const repr = inspectMcpResultRepresentations(result);
+    const idTextInputs: string[] = [...repr.textItems, ...repr.structuredJsonPayloads];
+    if (
+      repr.textItems.length > 1 &&
+      !repr.textItems.some((t) => {
+        const tr = t.trim();
+        return tr.startsWith("{") || tr.startsWith("[");
+      }) &&
+      repr.joinedText.trim().length > 0
+    ) {
+      idTextInputs.push(repr.joinedText);
+    }
+    const collectedExplicitList: string[] = [];
+    const collectedExplicitSet = new Set<string>();
+    const collectedHintList: string[] = [];
+    const collectedHintSet = new Set<string>();
+    const collectedOwnedList: string[] = [];
+    const collectedOwnedSet = new Set<string>();
+    for (const textInput of idTextInputs) {
+      if (!textInput.trim()) continue;
+      const partEnv = repr.getEnvelope(textInput);
+      const partInfo = extractExecuteJobIdInfoFromText(textInput, 0, partEnv);
+      for (const eid of partInfo.explicitIds) {
+        if (!collectedExplicitSet.has(eid)) {
+          collectedExplicitSet.add(eid);
+          collectedExplicitList.push(eid);
+        }
+      }
+      for (const cid of partInfo.ids) {
+        if (!partInfo.explicitIds.has(cid) && !collectedHintSet.has(cid)) {
+          collectedHintSet.add(cid);
+          collectedHintList.push(cid);
+        }
+      }
+      if (!repr.malformed) {
+        for (const oid of partInfo.ownedIds) {
+          if (!collectedOwnedSet.has(oid)) {
+            collectedOwnedSet.add(oid);
+            collectedOwnedList.push(oid);
+          }
+        }
+      }
+    }
+    const ids = [
+      ...collectedExplicitList,
+      ...collectedHintList.filter((id) => !collectedExplicitSet.has(id)),
+    ];
+    const idInfo = {
+      ids,
+      explicitIds: collectedExplicitSet,
+      ownedIds: collectedOwnedList,
+      explicit: collectedExplicitList.length > 0 && ids.length === collectedExplicitList.length,
+    };
+
+    const jsonPayloads = [...repr.textItems, ...repr.structuredJsonPayloads];
+    const payloadEnvelopes: Array<{
+      readonly text: string;
+      readonly envelope: NonNullable<GatewayJsonEnvelope>;
+      readonly analysis: ExecutePayloadAnalysis;
+    }> = [];
+    const plainTextItems: string[] = [];
+    for (const payloadText of jsonPayloads) {
+      if (!payloadText.trim()) continue;
+      const parsedEnv = repr.getEnvelope(payloadText);
+      if (parsedEnv) {
+        const analyzed = analyzeExecutePayload(payloadText, 0, parsedEnv);
+        if (analyzed) {
+          payloadEnvelopes.push({ text: payloadText, envelope: parsedEnv, analysis: analyzed });
+        }
+      } else {
+        plainTextItems.push(payloadText);
+      }
+    }
+
     if (ids.length === 0) {
-      if (analysis) {
+      if (repr.malformed) {
+        uncertainExecute = true;
+      }
+      for (const { analysis } of payloadEnvelopes) {
         if (
           analysis.malformedStructure ||
           analysis.hasInvalidJsonState ||
@@ -2433,9 +2866,13 @@ export function createRemoteJobTracker(input: {
         ) {
           uncertainExecute = true;
         }
-      } else if (text.trim().length > 0) {
-        const leadingBlocks = extractLeadingHeaderBlocks(text);
+      }
+      if (plainTextItems.length > 0) {
+        const plainSource =
+          payloadEnvelopes.length === 0 ? repr.joinedText : plainTextItems.join("\n");
+        const leadingBlocks = extractLeadingHeaderBlocks(plainSource);
         if (
+          (payloadEnvelopes.length > 0 && plainTextItems.some((p) => p.trim().length > 0)) ||
           leadingBlocks.length !== 1 ||
           leadingBlocks.some((block) => {
             const blockState = classifyHeaderState(block.lines);
@@ -2454,30 +2891,30 @@ export function createRemoteJobTracker(input: {
         ) {
           uncertainExecute = true;
         }
-      } else {
+      } else if (payloadEnvelopes.length === 0) {
         uncertainExecute = true;
       }
       return [];
     }
-    const evaluated = evaluateObservedJobStates(
-      text,
+
+    const evalRes = evaluateMcpResultObservedJobStatesDetailed(
+      result,
       ids,
-      {
-        requireExplicitJobIdForTerminal: !idInfo.explicit,
-      },
-      0,
-      envelope,
+      { requireExplicitJobIdForTerminal: !idInfo.explicit },
+      repr,
     );
-    let hasInvalidEvaluatedState = false;
-    for (const id of ids) {
-      if (evaluated.get(id) === "invalid") {
-        hasInvalidEvaluatedState = true;
-        break;
-      }
-    }
+    const evaluated = evalRes.states;
+    const hasInvalidEvaluatedState =
+      evalRes.malformed ||
+      evalRes.hasEnvelopeFailure ||
+      evalRes.contradictedIds.size > 0 ||
+      ids.some((id) => evaluated.get(id) === "invalid");
+
     let plainTextUncertain = false;
-    if (!envelope) {
-      const leadingBlocks = extractLeadingHeaderBlocks(text);
+    if (plainTextItems.length > 0) {
+      const plainSource =
+        payloadEnvelopes.length === 0 ? repr.joinedText : plainTextItems.join("\n");
+      const leadingBlocks = extractLeadingHeaderBlocks(plainSource);
       if (leadingBlocks.length !== 1) {
         plainTextUncertain = true;
       } else {
@@ -2494,60 +2931,77 @@ export function createRemoteJobTracker(input: {
         }
       }
     }
-    const rootJob = envelope ? asJsonRecord(envelope.root.job) : undefined;
-    const dataJob =
-      envelope && envelope.data !== envelope.root ? asJsonRecord(envelope.data.job) : undefined;
-    const envelopeActive =
-      envelope !== undefined &&
-      (classifyWrapperState(envelope.root) === "active" ||
+
+    let envelopeActive = false;
+    let anyAnalysisUncertain = false;
+    for (const { envelope, analysis } of payloadEnvelopes) {
+      const rootJob = asJsonRecord(envelope.root.job);
+      const dataJob = envelope.data !== envelope.root ? asJsonRecord(envelope.data.job) : undefined;
+      if (
+        classifyWrapperState(envelope.root) === "active" ||
         classifyWrapperState(envelope.data) === "active" ||
         (rootJob !== undefined &&
           extractValidRecordId(rootJob) === undefined &&
           recordHasActiveState(rootJob)) ||
         (dataJob !== undefined &&
           extractValidRecordId(dataJob) === undefined &&
-          recordHasActiveState(dataJob)));
-    const wrapperEvaluatedOutputs =
-      analysis && !analysis.hasConflictingActiveWrapperOutput && !analysis.sawAttributedRecord
-        ? analysis.wrapperTextOutputs.map((out) =>
-            evaluateObservedJobStates(out, ids, undefined, 0, parseGatewayJsonEnvelope(out)),
-          )
-        : [];
-    const wrapperActiveMatchesExtracted = analysis
-      ? analysis.hasConflictingActiveWrapperOutput
+          recordHasActiveState(dataJob))
+      ) {
+        envelopeActive = true;
+      }
+      const wrapperEvaluatedOutputs =
+        !analysis.hasConflictingActiveWrapperOutput && !analysis.sawAttributedRecord
+          ? analysis.wrapperTextOutputs.map((out) =>
+              evaluateObservedJobStates(out, ids, undefined, 0, repr.getEnvelope(out)),
+            )
+          : [];
+      const wrapperActiveMatchesExtracted = analysis.hasConflictingActiveWrapperOutput
         ? false
         : analysis.sawAttributedRecord
           ? analysis.allAttributedActive
           : wrapperEvaluatedOutputs.length > 0 &&
-            wrapperEvaluatedOutputs.every((map) => ids.every((id) => map.get(id) === "active"))
-      : false;
+            wrapperEvaluatedOutputs.every((map) => ids.every((id) => map.get(id) === "active"));
+      if (
+        analysis.malformedStructure ||
+        analysis.hasInvalidJsonState ||
+        analysis.hasInvalidNested ||
+        analysis.hasEnvelopeFailure ||
+        analysis.hasFailedEntry ||
+        analysis.hasUnattributedJobItems ||
+        analysis.hasUncertainNestedWork ||
+        analysis.hasUnattributedNestedActive ||
+        (analysis.hasUnattributedWrapperActive && !wrapperActiveMatchesExtracted)
+      ) {
+        anyAnalysisUncertain = true;
+      }
+    }
+
     if (
+      evalRes.malformed ||
       isMcpResultFailure(result) ||
       hasInvalidEvaluatedState ||
       plainTextUncertain ||
-      (analysis &&
-        (analysis.malformedStructure ||
-          analysis.hasInvalidJsonState ||
-          analysis.hasInvalidNested ||
-          analysis.hasEnvelopeFailure ||
-          analysis.hasFailedEntry ||
-          analysis.hasUnattributedJobItems ||
-          analysis.hasUncertainNestedWork ||
-          analysis.hasUnattributedNestedActive ||
-          (analysis.hasUnattributedWrapperActive && !wrapperActiveMatchesExtracted)))
+      anyAnalysisUncertain
     ) {
       uncertainExecute = true;
     }
     for (const id of ids) {
       const evaluatedState = evaluated.get(id);
-      const isAffirmativeActive = envelopeActive || evaluatedState === "active";
+      const isContradicted = evalRes.contradictedIds.has(id) || evaluatedState === "invalid";
+      const isAffirmativeActive =
+        !isContradicted && (envelopeActive || evaluatedState === "active");
       const isAffirmativeTerminal =
+        !isContradicted &&
+        !evalRes.malformed &&
+        !evalRes.hasEnvelopeFailure &&
         idInfo.explicitIds.has(id) &&
         !isAffirmativeActive &&
         evaluatedState === "terminal" &&
-        !isMcpResultFailure(result) &&
-        envelope?.ok !== false;
-      if (isAffirmativeActive) {
+        !isMcpResultFailure(result);
+      if (isContradicted) {
+        uncertainExecute = true;
+        markJobContradicted(id);
+      } else if (isAffirmativeActive) {
         setJobActive(id);
       } else if (isAffirmativeTerminal) {
         if (
@@ -2578,32 +3032,34 @@ export function createRemoteJobTracker(input: {
   ): void => {
     const targetIds = requestedJobIds.filter((id) => jobs.has(id));
     if (targetIds.length === 0) return;
-    const malformedContent = !Array.isArray(result.content);
-    const text = extractRemoteJobText(result);
-    const envelope = text ? parseGatewayJsonEnvelope(text) : undefined;
-    const isErrorResult =
-      malformedContent || isControlMcpResultFailure(result) || envelope?.ok === false;
     const targetIdSet = new Set(targetIds);
-    if (isErrorResult && isPureTransientControlResult(result, text, envelope, targetIdSet)) {
+    const evalRes = evaluateMcpResultObservedJobStatesDetailed(result, targetIds, {
+      requireExplicitJobIdForTerminal: true,
+    });
+    const hasStructuredFailure =
+      result.structuredContent !== undefined &&
+      result.structuredContent !== null &&
+      evalRes.hasEnvelopeFailure;
+    const isErrorResult =
+      evalRes.malformed ||
+      isControlMcpResultFailure(result) ||
+      evalRes.hasEnvelopeFailure ||
+      hasStructuredFailure;
+    if (isErrorResult && isPureTransientControlResult(result, evalRes.repr, targetIdSet)) {
       return;
     }
-    if (!text && !isErrorResult && toolName !== "observe_jobs") return;
-    const { states: evaluated, contradictedIds: batchContradicted } =
-      evaluateObservedJobStatesDetailed(
-        text,
-        targetIds,
-        {
-          requireExplicitJobIdForTerminal: true,
-        },
-        0,
-        envelope,
-      );
+    const hasAnyPayload =
+      evalRes.repr.joinedText.trim().length > 0 || evalRes.repr.structuredJsonPayloads.length > 0;
+    if (!evalRes.malformed && !hasAnyPayload && !isErrorResult && toolName !== "observe_jobs") {
+      return;
+    }
     const requireStateForAllTargets = toolName === "observe_jobs";
     for (const id of targetIds) {
       if (!jobs.has(id)) continue;
-      const state = evaluated.get(id);
+      const state = evalRes.states.get(id);
       if (
-        batchContradicted.has(id) ||
+        evalRes.malformed ||
+        evalRes.contradictedIds.has(id) ||
         isErrorResult ||
         (requireStateForAllTargets && state === undefined)
       ) {
@@ -2905,32 +3361,27 @@ export function createRemoteJobTracker(input: {
               },
               Math.min(5_000, budget),
             );
-            const obsMalformedContent = !Array.isArray(observed.content);
-            const obsText = extractRemoteJobText(observed);
-            const obsEnvelope = obsText ? parseGatewayJsonEnvelope(obsText) : undefined;
-            const obsFailed =
-              obsMalformedContent ||
-              isControlMcpResultFailure(observed) ||
-              obsEnvelope?.ok === false;
             const batchSet = new Set(batch);
+            const evalRes = evaluateMcpResultObservedJobStatesDetailed(observed, batch, {
+              requireExplicitJobIdForTerminal: true,
+            });
+            const obsFailed =
+              evalRes.malformed ||
+              isControlMcpResultFailure(observed) ||
+              evalRes.hasEnvelopeFailure;
             const obsPureTransientError =
-              obsFailed && isPureTransientControlResult(observed, obsText, obsEnvelope, batchSet);
+              obsFailed && isPureTransientControlResult(observed, evalRes.repr, batchSet);
             if (obsPureTransientError) {
               for (const jobId of batch) absenceEligibleIds.add(jobId);
             } else {
-              const { states: evaluated, contradictedIds: batchContradicted } =
-                evaluateObservedJobStatesDetailed(
-                  obsText,
-                  batch,
-                  {
-                    requireExplicitJobIdForTerminal: true,
-                  },
-                  0,
-                  obsEnvelope,
-                );
               for (const jobId of batch) {
-                const evaluatedState = evaluated.get(jobId);
-                if (!obsFailed && !batchContradicted.has(jobId) && evaluatedState === "terminal") {
+                const evaluatedState = evalRes.states.get(jobId);
+                if (
+                  !evalRes.malformed &&
+                  !obsFailed &&
+                  !evalRes.contradictedIds.has(jobId) &&
+                  evaluatedState === "terminal"
+                ) {
                   if ((jobActiveEpoch.get(jobId) ?? 0) <= observeEpoch) {
                     contradictedJobIds.delete(jobId);
                     jobs.set(jobId, "terminal");
@@ -2938,8 +3389,9 @@ export function createRemoteJobTracker(input: {
                     unconfirmedIds.delete(jobId);
                   }
                 } else if (
+                  !evalRes.malformed &&
                   !obsFailed &&
-                  !batchContradicted.has(jobId) &&
+                  !evalRes.contradictedIds.has(jobId) &&
                   evaluatedState === "active"
                 ) {
                   setJobActive(jobId);
@@ -2949,8 +3401,12 @@ export function createRemoteJobTracker(input: {
                 }
               }
             }
-          } catch {
-            for (const jobId of batch) absenceEligibleIds.add(jobId);
+          } catch (err) {
+            if (isTransientControlTransportError(err)) {
+              for (const jobId of batch) absenceEligibleIds.add(jobId);
+            } else {
+              for (const jobId of batch) markJobContradicted(jobId);
+            }
           }
         }
       }
@@ -3246,6 +3702,17 @@ export function createRemoteJobTracker(input: {
     isFenced: () => fenced,
     ingestExecuteOutput,
     snapshotExecuteEpoch: () => currentExecuteEpoch,
+    noteCorruptedJobControlCall: (
+      requestedJobIds: ReadonlyArray<string>,
+      toolName?: string,
+    ): void => {
+      if (toolName !== "observe_jobs") return;
+      for (const id of requestedJobIds) {
+        if (jobs.has(id)) {
+          markJobContradicted(id);
+        }
+      }
+    },
     ingestJobControlOutput,
     exportPendingState,
     adoptPendingState,
