@@ -17,6 +17,43 @@ function createBufferLine(text: string, isWrapped = false): TerminalBufferLineLi
 }
 
 describe("extractTerminalLinks", () => {
+  it.each(["src/Main.hs", "Main.lhs"])("links %s to the start of a GHC span", (path) => {
+    expect(extractTerminalLinks(`${path}:(10,5)-(12,3): error: [GHC-01234]`)).toEqual([
+      { kind: "path", text: `${path}:10:5`, start: 0, end: path.length },
+    ]);
+  });
+
+  it("preserves an absolute GHC path and uses the diagnostic start as its fallback", () => {
+    const path = "/fixture/src/Main.hs";
+    const text = `${path}:(10,5)-(12,3)`;
+    expect(extractTerminalLinks(`${text}: warning: [-Wincomplete-patterns]`)).toEqual([
+      {
+        kind: "path",
+        text,
+        start: 0,
+        end: text.length,
+        fallback: { text: `${path}:10:5`, end: text.length },
+      },
+    ]);
+  });
+
+  it("does not infer a GHC location from a different diagnostic or incomplete viewport", () => {
+    expect(extractTerminalLinks("src/Main.hs:(10,5)-(12,3): note:")[0]?.text).toBe("src/Main.hs");
+    expect(
+      extractTerminalLinks("src/Main.hs:(10,5)-(12,3): error:", {
+        continuesBelowViewport: true,
+      })[0]?.text,
+    ).toBe("src/Main.hs");
+    expect(extractTerminalLinks("Data.hs:(10,5)-(12,3) in notes")).toEqual([]);
+    expect(
+      extractTerminalLinks("Data.hs:(10,5)-(12,3): error:", {
+        continuesBelowViewport: true,
+      }),
+    ).toEqual([]);
+    expect(extractTerminalLinks("Data.hs:(0,5)-(12,3): error:")).toEqual([]);
+    expect(extractTerminalLinks("Data.hs:(9007199254740992,5)-(12,3): error:")).toEqual([]);
+  });
+
   it.each([
     ["SyntaxError: /repo/src/App.jsx: Unexpected token (10:5)", "/repo/src/App.jsx:10"],
     [
