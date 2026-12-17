@@ -7,6 +7,11 @@ export interface RemoteStopResult {
   readonly detail?: string;
 }
 
+export interface RemoteControlCallOptions {
+  readonly allowSessionRebuild?: boolean | undefined;
+  readonly rebuildBudget?: { remaining: number } | undefined;
+}
+
 export interface RemotePendingWorkState {
   readonly activeJobIds: ReadonlyArray<string>;
   readonly ownedJobIds?: ReadonlyArray<string> | undefined;
@@ -48,6 +53,7 @@ interface RemoteJobTracker {
   readonly exportPendingState: () => RemotePendingWorkState;
   readonly adoptPendingState: (state: RemotePendingWorkState) => void;
   readonly hasPendingStopWork: () => boolean;
+  readonly hasTrackedJob: (jobId: string) => boolean;
   readonly fence: () => void;
   readonly stopJobs: () => Promise<RemoteStopResult>;
 }
@@ -101,6 +107,7 @@ const TERMINAL_STATES = new Set([
 const DEFAULT_STOP_TIMEOUT_MS = 8_000;
 const OBSERVE_BATCH_SIZE = 1;
 const MAX_STOP_TARGETS = 64;
+const MAX_STOP_CONTROL_SESSION_REBUILDS = 2;
 
 function isValidRemoteJobId(jobId: string): boolean {
   return SAFE_JOB_ID_PATTERN.test(jobId) && !/__WS_/i.test(jobId) && !jobId.includes("\u27e6");
@@ -2222,6 +2229,7 @@ export function createRemoteJobTracker(input: {
     method: string,
     params: unknown,
     timeoutMs: number,
+    options?: RemoteControlCallOptions,
   ) => Promise<Record<string, unknown>>;
   readonly redactIrreversible: (text: string) => string;
   readonly stopTimeoutMs?: number | undefined;
@@ -3320,7 +3328,7 @@ export function createRemoteJobTracker(input: {
     }
   };
 
-  const listRunningJobs = async (timeoutMs: number) => {
+  const listRunningJobs = async (timeoutMs: number, controlOptions?: RemoteControlCallOptions) => {
     if (!input.rawToolNames.has("call_runtime_tool")) {
       return {
         available: false as const,
@@ -3343,6 +3351,7 @@ export function createRemoteJobTracker(input: {
           },
         },
         timeoutMs,
+        controlOptions,
       );
       return parseListJobsRunning(result);
     } catch {
@@ -3355,13 +3364,21 @@ export function createRemoteJobTracker(input: {
     }
   };
 
-  const probeAndRecoverUncertainMutation = async (maxProbeMs: number): Promise<boolean> => {
+  const probeAndRecoverUncertainMutation = async (
+    maxProbeMs: number,
+    controlOptions?: RemoteControlCallOptions,
+  ): Promise<boolean> => {
     if (!uncertainMutation) return true;
     if (hasUnsettledMutations()) return false;
     if (performance.now() < uncertainMutationDeadlineMs) return false;
     if (maxProbeMs <= 0) return false;
     try {
-      const probe = await input.sendControl("tools/list", {}, Math.max(1, Math.floor(maxProbeMs)));
+      const probe = await input.sendControl(
+        "tools/list",
+        {},
+        Math.max(1, Math.floor(maxProbeMs)),
+        controlOptions,
+      );
       if (
         !hasExplicitFailureFlag(probe) &&
         !hasNonEmptyErrorField(probe) &&
@@ -3385,6 +3402,10 @@ export function createRemoteJobTracker(input: {
     }
 
     const hadPendingMutation = hasUnsettledMutations() || uncertainMutation;
+    const stopControlOptions: RemoteControlCallOptions = {
+      allowSessionRebuild: true,
+      rebuildBudget: { remaining: MAX_STOP_CONTROL_SESSION_REBUILDS },
+    };
     const deadlineMs = performance.now() + stopTimeoutMs;
     const rawRemainingMs = () => Math.floor(deadlineMs - performance.now());
     const hasBudget = () => rawRemainingMs() > 0;
@@ -3392,7 +3413,7 @@ export function createRemoteJobTracker(input: {
 
     const tryRecoverUncertainMutation = () =>
       hasBudget()
-        ? probeAndRecoverUncertainMutation(boundedTimeoutMs(3_000))
+        ? probeAndRecoverUncertainMutation(boundedTimeoutMs(3_000), stopControlOptions)
         : Promise.resolve(false);
 
     // Wait briefly for fenced executes and mutations to settle before discovery.
@@ -3421,7 +3442,7 @@ export function createRemoteJobTracker(input: {
         discoveryConfirmedAfterSettle = false;
       } else {
         const unsettledBeforeInitialDiscovery = hasUnsettledExecutes();
-        const runningList = await listRunningJobs(boundedTimeoutMs(4_000));
+        const runningList = await listRunningJobs(boundedTimeoutMs(4_000), stopControlOptions);
         discoveryFailed = !runningList.available || !runningList.ok || runningList.truncated;
         if (discoveryFailed) {
           uncertainExecute = true;
@@ -3439,7 +3460,7 @@ export function createRemoteJobTracker(input: {
           } else {
             // An in-flight execute settled during initial discovery; require a fresh scan afterward.
             const settledBeforeRescan = !hasUnsettledExecutes();
-            const postSettle = await listRunningJobs(boundedTimeoutMs(3_000));
+            const postSettle = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
             discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
             if (discoveryFailed) {
               uncertainExecute = true;
@@ -3490,6 +3511,7 @@ export function createRemoteJobTracker(input: {
               },
             },
             boundedTimeoutMs(4_000),
+            stopControlOptions,
           );
         } catch {
           // Observe below decides which jobs are actually terminal.
@@ -3519,6 +3541,7 @@ export function createRemoteJobTracker(input: {
                 },
               },
               Math.min(5_000, budget),
+              stopControlOptions,
             );
             const batchSet = new Set(batch);
             const evalRes = evaluateMcpResultObservedJobStatesDetailed(observed, batch, {
@@ -3581,7 +3604,7 @@ export function createRemoteJobTracker(input: {
       );
       if (needRecheck && input.rawToolNames.has("call_runtime_tool") && hasBudget()) {
         const recheckEpoch = currentExecuteEpoch;
-        const recheck = await listRunningJobs(boundedTimeoutMs(3_000));
+        const recheck = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
         if (!recheck.available || !recheck.ok) {
           discoveryFailed = true;
           uncertainExecute = true;
@@ -3710,7 +3733,7 @@ export function createRemoteJobTracker(input: {
         discoveryConfirmedAfterSettle = false;
       } else {
         const settledBeforeRescan = !hasUnsettledExecutes();
-        const postSettle = await listRunningJobs(boundedTimeoutMs(3_000));
+        const postSettle = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
         discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
         if (discoveryFailed) {
           uncertainExecute = true;
@@ -3876,6 +3899,7 @@ export function createRemoteJobTracker(input: {
     exportPendingState,
     adoptPendingState,
     hasPendingStopWork,
+    hasTrackedJob: (jobId: string) => jobs.has(jobId) || ownedJobIds.has(jobId),
     fence: () => {
       fenced = true;
       if (hasUnsettledExecutes()) {
