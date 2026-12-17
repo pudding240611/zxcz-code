@@ -90,6 +90,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -107,10 +108,13 @@ const normalize = (target: string) => {
   }
   return `/${parts.join("/")}`;
 };
-const layerWorktreeLocation = (worktreesDir = managedWorktreesDir) =>
+const layerWorktreeLocation = (worktreesDir = managedWorktreesDir, stateDir?: string) =>
   Layer.mergeAll(
     Path.layer,
-    Layer.mock(ServerConfig.ServerConfig)({ worktreesDir } as ServerConfig.ServerConfig["Service"]),
+    Layer.mock(ServerConfig.ServerConfig)({
+      worktreesDir,
+      stateDir,
+    } as ServerConfig.ServerConfig["Service"]),
     ServerSettings.layerTest(),
   );
 
@@ -542,6 +546,10 @@ function makeLocalCommandHarness(input: {
   readonly failReadsAfterRunning?: boolean;
   readonly missingProviderSession?: boolean;
   readonly recoveryReadFailure?: string;
+  readonly remoteFixture?: {
+    readonly binding: RemoteBinding.RemoteBinding;
+    readonly routes: RemoteBinding.RemoteRoutes;
+  };
   readonly previousTurn?: {
     readonly runStatus: "failed" | "completed" | "interrupted";
     readonly turnStatus: "running" | "completed" | "interrupted";
@@ -1458,10 +1466,23 @@ function makeLocalCommandHarness(input: {
         }),
         input.memory?.privateMemory ?? Layer.empty,
         input.memory?.bank ?? Layer.empty,
-        layerWorktreeLocation(input.worktreesDir),
+        layerWorktreeLocation(
+          input.worktreesDir,
+          input.remoteFixture ? "/fixture-state" : undefined,
+        ),
         layerNoTaskFolders,
         input.fileSystem === undefined
-          ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
+          ? FileSystem.layerNoop({
+              exists: () => Effect.succeed(true),
+              ...(input.remoteFixture && {
+                readFileString: () =>
+                  Effect.succeed(
+                    JSON.stringify({
+                      projects: { [projection.thread.projectId]: input.remoteFixture!.binding },
+                    }),
+                  ),
+              }),
+            })
           : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
         input.gitWorkflow === undefined
           ? Layer.mock(GitWorkflow.GitWorkflowService)({
@@ -1498,6 +1519,10 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
+          ...(input.remoteFixture && {
+            remoteRoutes: input.remoteFixture.routes,
+            remoteSupported: () => Effect.succeed(true),
+          }),
           get: () =>
             Effect.succeed(
               input.previousTurn?.liveSession === false
@@ -3108,6 +3133,46 @@ effectIt.effect("does not start another turn when abandoned-turn cleanup fails",
     expect(harness.interruptTurn).toHaveBeenCalledOnce();
     expect(harness.startRootRun).not.toHaveBeenCalled();
     expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+  }),
+);
+
+effectIt.effect("tries the owned runner cleanup even when provider cleanup fails", () =>
+  Effect.gen(function* () {
+    const binding: RemoteBinding.RemoteBinding = {
+      workspaceKind: "remote",
+      backend: "mcp",
+      mcpEndpoint: "http://127.0.0.1:18480/mcp",
+      remoteProject: "agent:fixture:project",
+      runnerId: "fixture",
+      access: "write",
+    };
+    const routes = new RemoteBinding.RemoteRoutes();
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+      remoteFixture: { routes, binding },
+      previousTurn: { runStatus: "failed", turnStatus: "running", interruptFailure: true },
+    });
+    const close = vi.fn();
+    const stopJobs = vi.fn(async () => ({
+      attempted: true,
+      confirmed: false,
+      stoppedJobIds: [],
+    }));
+    routes.bind(
+      harness.projection().thread.id,
+      binding,
+      { close, handle: async () => undefined, stopJobs },
+      harness.projection().runs[0]!.id,
+    );
+
+    yield* harness.start;
+
+    expect(harness.interruptTurn).toHaveBeenCalledOnce();
+    expect(stopJobs).toHaveBeenCalledOnce();
+    expect(harness.startRootRun).not.toHaveBeenCalled();
+    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(close).not.toHaveBeenCalled();
   }),
 );
 

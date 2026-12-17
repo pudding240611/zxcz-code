@@ -1443,9 +1443,10 @@ export const layer: Layer.Layer<
       }
       const privateThread = continuation.success;
       const abandonedTurns = abandonedProviderTurns(projection, run, providerThread.id);
-      const abandonedTurn = abandonedTurns.at(-1)?.turn;
+      const abandoned = abandonedTurns.at(-1);
       let providerTurns = projection.providerTurns;
-      if (abandonedTurn !== undefined) {
+      if (abandoned !== undefined) {
+        const { turn: abandonedTurn, run: abandonedRun } = abandoned;
         const liveSession = yield* providerSessions.get(providerSessionId);
         if (Option.isSome(liveSession)) {
           // The run already ended without stopping its provider — a failed start, an
@@ -1459,6 +1460,28 @@ export const layer: Layer.Layer<
             }),
           );
           if (recovered._tag === "Failure") {
+            // Provider cancellation and the job stop are independent. Only touch the route
+            // of this abandoned run, and leave normal route retirement to successful recovery.
+            if (
+              routes &&
+              !lease.release &&
+              (yield* isCurrentAttemptInStatus("starting").pipe(Effect.orElseSucceed(() => false)))
+            ) {
+              const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+                routes,
+                threadId,
+                (ownerRunId) => ownerRunId === abandonedRun.id,
+              );
+              if (remoteStop.matchedOwner && !remoteStop.confirmed) {
+                yield* Effect.logWarning(
+                  "orchestration-v2.abandoned-turn-remote-stop-unconfirmed",
+                  {
+                    threadId,
+                    runId: abandonedRun.id,
+                  },
+                );
+              }
+            }
             if (input.willRetry === true) return yield* recovered.failure;
             yield* settleStartFailure({
               signal: "provider-turn-recovery-failure",
@@ -1507,7 +1530,7 @@ export const layer: Layer.Layer<
       if (
         !lease.release &&
         routes &&
-        (abandonedTurn !== undefined ||
+        (abandoned !== undefined ||
           routes.hasUnconfirmedStop(threadId) ||
           routes.hasActiveRoute(threadId) ||
           ((effectiveRemoteBinding === undefined || effectiveRemoteBinding.access !== "write") &&
