@@ -14528,8 +14528,11 @@ it("requires established ownership or fresh project-scoped confirmation for unce
     const adoptedRoutes = new RemoteRoutes();
     const threadAdopted = ThreadId.make("thread-adopted-unowned-contra-a");
     const threadAdoptedOther = ThreadId.make("thread-adopted-unowned-contra-b");
+    let adoptedNow = 1_000;
+    using _adoptedNowSpy = vi.spyOn(performance, "now").mockImplementation(() => adoptedNow);
     const adoptedProxy = await connectWorkspace(binding, "tok", adoptedMock.transport, {
       stopTimeoutMs: 2_000,
+      executeRecoveryGraceMs: 2_000,
     });
     adoptedProxy.adoptPendingState?.({
       activeJobIds: ["wc_job_adopted_unowned"],
@@ -14539,6 +14542,8 @@ it("requires established ownership or fresh project-scoped confirmation for unce
     expect(adoptedProxy.exportPendingState().contradictedJobIds).toBeUndefined();
     const releaseAdopted = adoptedRoutes.bind(threadAdopted, binding, adoptedProxy);
     releaseAdopted();
+    expect((await adoptedRoutes.prepareStop(threadAdopted)).confirmed).toBe(false);
+    adoptedNow = 4_000;
     expect(await adoptedRoutes.prepareStop(threadAdopted)).toEqual({
       attempted: true,
       confirmed: true,

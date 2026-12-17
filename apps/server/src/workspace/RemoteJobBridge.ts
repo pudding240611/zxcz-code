@@ -3445,7 +3445,8 @@ export function createRemoteJobTracker(input: {
         : {}),
       uncertainExecute:
         uncertainExecute || unsettledExecutes.length > 0 || hasPendingExecuteGrace(),
-      ...(uncertainExecuteDeadlineMs > 0
+      ...(uncertainExecuteDeadlineMs > 0 &&
+      (unsettledExecutes.length === 0 || uncertainExecuteDeadlineMs > performance.now())
         ? { uncertainExecuteDeadlineMs }
         : uncertainExecute && unsettledExecutes.length === 0
           ? { uncertainExecuteDeadlineMs: 0 }
@@ -3478,9 +3479,6 @@ export function createRemoteJobTracker(input: {
         markJobContradicted(contradictedId);
       }
     }
-    const hasUnverifiedAdoptedActive = state.activeJobIds.some(
-      (id) => isValidRemoteJobId(id) && !isVerifiedControlJob(id),
-    );
     if (
       typeof state.uncertainExecuteDeadlineMs === "number" &&
       state.uncertainExecuteDeadlineMs > 0
@@ -3494,8 +3492,7 @@ export function createRemoteJobTracker(input: {
       markUncertainExecute();
       if (
         state.uncertainExecuteDeadlineMs === undefined &&
-        (state.inFlightExecutes?.length ?? 0) === 0 &&
-        !hasUnverifiedAdoptedActive
+        (state.inFlightExecutes?.length ?? 0) === 0
       ) {
         uncertainExecuteDeadlineMs = Math.max(
           uncertainExecuteDeadlineMs,

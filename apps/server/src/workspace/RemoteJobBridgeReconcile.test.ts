@@ -206,60 +206,118 @@ it("keeps an interrupted execute with no job ID uncertain across delayed registr
   expect(exported.uncertainExecuteDeadlineMs).toBeUndefined();
   const persistedAfterCrash = { activeJobIds: exported.activeJobIds, uncertainExecute: true };
 
-  const listArgsSeen: Array<Record<string, unknown>> = [];
-  let runnerPhase: "empty" | "queued" | "completed" = "empty";
-  let probeHealthy = false;
-  let advanceDuringListMs = 0;
-  const postCrash = makeTracker(
-    async (method, rec) => {
-      if (method === "tools/list") return probeHealthy ? { tools: [] } : { is_error: true };
-      if (isListJobsCall(method, rec)) {
-        virtualNow += advanceDuringListMs;
-        advanceDuringListMs = 0;
-        const listArgs = listJobsArgsOf(rec);
-        listArgsSeen.push(listArgs);
-        return runnerPhase === "empty" || listArgs.status === "running"
-          ? textResult("No jobs.\n")
-          : textResult(`wc_job_crash_q1 | ${runnerPhase} | sleep 30\n`);
-      }
-      if (isObserveCall(method, rec)) {
-        return textResult(
-          observePayload("wc_job_crash_q1", runnerPhase === "completed" ? "completed" : "queued"),
-        );
-      }
-      throw new Error(`Unexpected call: ${method}`);
-    },
-    { graceMs: 2_000 },
-  );
-  postCrash.adoptPendingState(persistedAfterCrash);
+  const makeDelayedCrashRunner = (jobId: string, graceMs: number) => {
+    const state = {
+      phase: "empty" as "empty" | "queued" | "completed",
+      probeHealthy: true,
+      probes: 0,
+      advanceDuringListMs: 0,
+      listArgs: [] as Array<Record<string, unknown>>,
+      observedIds: [] as Array<string>,
+    };
+    const tracker = makeTracker(
+      async (method, rec) => {
+        if (method === "tools/list") {
+          state.probes += 1;
+          return state.probeHealthy ? { tools: [] } : { is_error: true };
+        }
+        if (isListJobsCall(method, rec)) {
+          virtualNow += state.advanceDuringListMs;
+          state.advanceDuringListMs = 0;
+          const args = listJobsArgsOf(rec);
+          state.listArgs.push(args);
+          return state.phase !== "queued" || args.status === "running"
+            ? textResult("No jobs.\n")
+            : textResult(`${jobId} | queued | sleep 30\n`);
+        }
+        if (isObserveCall(method, rec)) {
+          const ids = ((rec.arguments as { items?: Array<{ job_id: string }> })?.items ?? []).map(
+            (i) => i.job_id,
+          );
+          state.observedIds.push(...ids);
+          return textResult(
+            observePayload(jobId, state.phase === "completed" ? "completed" : "queued"),
+          );
+        }
+        throw new Error(`Unexpected call: ${method}`);
+      },
+      { graceMs },
+    );
+    return { tracker, state };
+  };
 
+  const { tracker: postCrash, state: postState } = makeDelayedCrashRunner("wc_job_crash_q1", 2_000);
+  postState.probeHealthy = false;
+  postCrash.adoptPendingState(persistedAfterCrash);
   expect((await postCrash.reconcilePendingWork()).confirmed).toBe(false);
-  expect(listArgsSeen).toEqual([{ project: WRITE_BINDING.remoteProject }]);
+  expect(postState.listArgs).toEqual([{ project: WRITE_BINDING.remoteProject }]);
 
   virtualNow = 10_500;
-  runnerPhase = "queued";
+  postState.phase = "queued";
   const discovered = await postCrash.reconcilePendingWork();
   expect(discovered.confirmed).toBe(false);
   expect(discovered.detail).toContain("wc_job_crash_q1");
   expect(postCrash.exportPendingState().activeJobIds).toContain("wc_job_crash_q1");
 
   virtualNow = 11_000;
-  runnerPhase = "completed";
+  postState.phase = "completed";
   const terminalDuringGrace = await postCrash.reconcilePendingWork();
   expect(terminalDuringGrace.confirmed).toBe(false);
   expect(terminalDuringGrace.stoppedJobIds).toEqual(["wc_job_crash_q1"]);
 
-  probeHealthy = true;
+  postState.probeHealthy = true;
   virtualNow = 11_950;
-  advanceDuringListMs = 100;
+  postState.advanceDuringListMs = 100;
   expect((await postCrash.reconcilePendingWork()).confirmed).toBe(false);
 
-  probeHealthy = false;
+  postState.probeHealthy = false;
   virtualNow = 12_500;
   expect((await postCrash.reconcilePendingWork()).confirmed).toBe(false);
-  probeHealthy = true;
+  postState.probeHealthy = true;
   expect(await postCrash.reconcilePendingWork()).toEqual(settled());
   expect(postCrash.hasPendingStopWork()).toBe(false);
+
+  const mixedPreCrash = makeTracker(async () => textResult("No jobs.\n"));
+  mixedPreCrash.ingestExecuteOutput({
+    content: [
+      { type: "text", text: "ordinary output" },
+      { type: "text", text: "running\njob_id: wc_job_unverified_bg" },
+      { type: "text", text: "completed\njob_id: wc_job_unverified_bg" },
+    ],
+  });
+  expect(mixedPreCrash.exportPendingState().activeJobIds).toEqual(["wc_job_unverified_bg"]);
+  expect(mixedPreCrash.exportPendingState().ownedJobIds).toBeUndefined();
+  expect((await mixedPreCrash.acquireWriteSlot("execute", 1_000)).ok).toBe(true);
+  const {
+    inFlightExecutes: _inFlightExec,
+    inFlightMutations: _inFlightMut,
+    ...mixedPersisted
+  } = mixedPreCrash.exportPendingState();
+
+  virtualNow = 100_000;
+  const { tracker: mixedPostCrash, state: mixedState } = makeDelayedCrashRunner(
+    "wc_job_mixed_delayed",
+    60_000,
+  );
+  mixedPostCrash.adoptPendingState(mixedPersisted);
+  expect((await mixedPostCrash.reconcilePendingWork()).confirmed).toBe(false);
+  expect(mixedPostCrash.hasPendingStopWork()).toBe(true);
+  expect(mixedState.probes).toBe(0);
+
+  virtualNow = 115_000;
+  mixedState.phase = "queued";
+  expect((await mixedPostCrash.reconcilePendingWork()).confirmed).toBe(false);
+  expect(mixedPostCrash.exportPendingState().activeJobIds).toContain("wc_job_mixed_delayed");
+
+  virtualNow = 130_000;
+  mixedState.phase = "completed";
+  expect((await mixedPostCrash.reconcilePendingWork()).confirmed).toBe(false);
+
+  virtualNow = 160_500;
+  expect(await mixedPostCrash.reconcilePendingWork()).toEqual(settled());
+  expect(mixedPostCrash.hasPendingStopWork()).toBe(false);
+  expect(mixedState.probes).toBe(1);
+  expect(mixedState.observedIds).not.toContain("wc_job_unverified_bg");
 
   const makePostCrashDiscoveryTracker = (
     listResponse: Record<string, unknown>,
