@@ -770,7 +770,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         rows: [row(0, "r0", text: "Hi", streaming: true)], pendingRequests: [], hasMoreHistory: false, historyCursor: nil)
     obs.onThreadUpdated(view: leftSnap); obs.onThreadUpdated(view: rightSnap)
     await drainObserver()
+    precondition(store.activeThread?.rows.isEmpty == true && store.secondaryThread?.rows.isEmpty == true)
     precondition(store.activeThreadRowIndex(for: "l0") == 0 && store.secondaryThreadRowIndex(for: "r0") == 0)
+    let l0Box = store.activeThreadRows.rows[0]
 
     obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: meta("Left Updated", .live, 2, 11),
         removedItemIds: [], upserts: [row(1, "l1", text: "Second")],
@@ -782,15 +784,17 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "right", metadata: meta("Wrong", .live, 99, 999), removedItemIds: ["l0"], upserts: [], textAppends: []))
     obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: nil, removedItemIds: [], upserts: [], textAppends: []))
     await drainObserver()
-    precondition(store.activeThread?.title == "Left Updated" && store.activeThread?.rows.count == 2)
-    precondition(store.activeThread?.rows[0].text == "Hello world" && store.activeThread?.rows[0].detail == "d1")
+    precondition(store.activeThread?.title == "Left Updated" && store.activeThreadRows.count == 2)
+    precondition(store.activeThreadRows.rows[0] === l0Box)
+    precondition(l0Box.row.text == "Hello world" && l0Box.row.detail == "d1")
     precondition(store.activeThreadRowIndex(for: "l0") == 0 && store.activeThreadRowIndex(for: "l1") == 1)
-    precondition(store.secondaryThread?.title == "Right Updated" && store.secondaryThread?.rows[0].text == "Hi there")
+    precondition(store.secondaryThread?.title == "Right Updated" && store.secondaryThreadRows.row(for: "r0")?.text == "Hi there")
 
     obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: nil,
         removedItemIds: ["l0"], upserts: [row(0, "l-head", text: "Head")], textAppends: []))
     await drainObserver()
-    precondition(store.activeThread?.rows.map(\.itemId) == ["l-head", "l1"] && store.activeThread?.rows.map(\.position) == [0, 1])
+    precondition(store.activeThreadRows.rows.map(\.itemId) == ["l-head", "l1"])
+    precondition(store.activeThreadRows.rows.map { $0.row.position } == [0, 1])
     precondition(store.activeThreadRowIndex(for: "l0") == nil && store.activeThreadRowIndex(for: "l-head") == 0 && store.activeThreadRowIndex(for: "l1") == 1)
 
     obs.onConnectionChanged(state: .connecting); obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
@@ -799,7 +803,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: meta("Left Updated", .live, 3, 11),
         removedItemIds: [], upserts: [], textAppends: []))
     await drainObserver()
-    precondition(store.activeThread?.status == .live && store.activeThread?.rows.map(\.itemId) == ["l-head", "l1"])
+    precondition(store.activeThread?.status == .live && store.activeThreadRows.rows.map(\.itemId) == ["l-head", "l1"])
 
     let rowCount = 2_000, tickCount = 200
     var largeSnap = leftSnap
@@ -810,7 +814,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     largeSnap.sequence = 10
     obs.onThreadUpdated(view: largeSnap)
     await drainObserver()
-    precondition(store.activeThread?.rows.count == rowCount && store.activeThreadRowIndex(for: "row-1999") == 1999)
+    precondition(store.activeThreadRows.count == rowCount && store.activeThreadRowIndex(for: "row-1999") == 1999)
 
     let lastPos = UInt64(rowCount - 1)
     let deltas: [FfiThreadDelta] = (0..<tickCount).map { (tick: Int) -> FfiThreadDelta in
@@ -826,18 +830,32 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             removedItemIds: [], upserts: [], textAppends: [append]
         )
     }
-    let start = CFAbsoluteTimeGetCurrent()
-    for delta in deltas { obs.onThreadDelta(delta: delta) }
-    await drainObserver()
-    let avgMs = (CFAbsoluteTimeGetCurrent() - start) * 1_000.0 / Double(tickCount)
-    print(String(format: "ClientStore 2,000-row delta ticks (%d ticks): avg=%.4f ms/tick", tickCount, avgMs))
-    precondition(avgMs < 2.0, "Expected ClientStore main-thread delta tick < 2.0 ms on 2,000 rows, got \(avgMs) ms")
-    precondition(store.activeThread?.rows[rowCount - 1].text?.hasSuffix(" tok199") == true && store.activeThread?.sequence == UInt64(10 + tickCount))
+    let tailBox = store.activeThreadRows.rows[rowCount - 1]
+    var durationsMs: [Double] = []
+    durationsMs.reserveCapacity(tickCount)
+    for delta in deltas {
+        // Retain the previous displayed rows, tail row value, and thread metadata across each tick.
+        let retainedRows = store.activeThreadRows.rows
+        let retainedTailRow = tailBox.row
+        let retainedThread = store.activeThread
+        let start = CFAbsoluteTimeGetCurrent()
+        obs.onThreadDelta(delta: delta)
+        await drainObserver()
+        durationsMs.append((CFAbsoluteTimeGetCurrent() - start) * 1_000.0)
+        precondition(store.activeThreadRows.rows[rowCount - 1] === tailBox)
+        precondition(retainedRows.count == rowCount && retainedTailRow.itemId == "row-1999" && retainedThread != nil)
+    }
+    let sorted = durationsMs.sorted()
+    let avgMs = durationsMs.reduce(0.0, +) / Double(tickCount)
+    let p95Ms = sorted[Int(Double(tickCount - 1) * 0.95)]
+    print(String(format: "ClientStore 2,000-row retained-view delta ticks (%d ticks): avg=%.4f ms, p95=%.4f ms", tickCount, avgMs, p95Ms))
+    precondition(avgMs < 2.0 && p95Ms < 2.0, "Expected ClientStore main-thread delta tick < 2.0 ms on 2,000 rows, got avg=\(avgMs) p95=\(p95Ms)")
+    precondition(tailBox.row.text?.hasSuffix(" tok199") == true && store.activeThread?.sequence == UInt64(10 + tickCount))
 
     await store.selectThread(nil)?.value
-    precondition(store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 1)
+    precondition(store.activeThreadRows.count == 0 && store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 1)
     store.disconnect()
-    precondition(store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 0)
+    precondition(store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 0 && store.secondaryThreadRows.count == 0)
     precondition(!memory.reads.isEmpty)
 }
 

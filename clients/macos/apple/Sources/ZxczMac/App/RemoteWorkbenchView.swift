@@ -537,9 +537,12 @@ private struct WorkspaceSessionPane: View {
 
             switch surface {
             case .conversation:
-                TranscriptTableView(rows: thread.rows, renderMarkdown: { id, text in
-                    store.renderMarkdown(itemId: id, text: text)
-                })
+                TranscriptTableView(
+                    rowStore: isPrimary ? store.activeThreadRows : store.secondaryThreadRows,
+                    renderMarkdown: { id, text in
+                        store.renderMarkdown(itemId: id, text: text)
+                    }
+                )
                 .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .changes:

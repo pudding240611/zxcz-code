@@ -80,14 +80,14 @@ final class ClientStore {
 
     var selectedThreadId: String?
     var activeThread: FfiThreadDetailViewModel?
-    @ObservationIgnored private var activeRowIndex = ThreadRowIndex()
-    var activeThreadRowIndexCount: Int { activeRowIndex.count }
+    let activeThreadRows = ThreadRowStore<FfiTranscriptRow>()
+    var activeThreadRowIndexCount: Int { activeThreadRows.indexCount }
     private(set) var composer = ComposerDraftState()
     private(set) var primaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryThreadId: String?
     private(set) var secondaryThread: FfiThreadDetailViewModel?
-    @ObservationIgnored private var secondaryRowIndex = ThreadRowIndex()
-    var secondaryThreadRowIndexCount: Int { secondaryRowIndex.count }
+    let secondaryThreadRows = ThreadRowStore<FfiTranscriptRow>()
+    var secondaryThreadRowIndexCount: Int { secondaryThreadRows.indexCount }
     private(set) var secondaryComposer = ComposerDraftState()
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryError: String?
@@ -222,8 +222,8 @@ final class ClientStore {
         }
     }
 
-    func activeThreadRowIndex(for itemId: String) -> Int? { activeRowIndex.index(for: itemId) }
-    func secondaryThreadRowIndex(for itemId: String) -> Int? { secondaryRowIndex.index(for: itemId) }
+    func activeThreadRowIndex(for itemId: String) -> Int? { activeThreadRows.index(for: itemId) }
+    func secondaryThreadRowIndex(for itemId: String) -> Int? { secondaryThreadRows.index(for: itemId) }
 
     func renderMarkdown(itemId: String, text: String) -> [FfiRenderedBlock] {
         core.renderMarkdown(itemId: itemId, markdown: text)
@@ -332,13 +332,13 @@ final class ClientStore {
         hostTelemetry = nil
         selectedThreadId = nil
         activeThread = nil
-        activeRowIndex.clear()
+        activeThreadRows.clear()
         composer.open(nil)
         primaryAttachments.reset()
         secondaryVisitId = nil
         secondaryThreadId = nil
         secondaryThread = nil
-        secondaryRowIndex.clear()
+        secondaryThreadRows.clear()
         secondaryComposer.open(nil)
         secondaryAttachments.reset()
         secondaryDiffState.reset()
@@ -428,7 +428,7 @@ final class ClientStore {
             primaryAttachments.open(composer.visit)
             selectedThreadId = threadId
             activeThread = nil
-            activeRowIndex.clear()
+            activeThreadRows.clear()
             diff.reset()
             return perform(on: connectionGeneration, { [core] in
                 try core.openPreparedThread(open: open)
@@ -459,7 +459,7 @@ final class ClientStore {
             secondaryVisitId = visit
             secondaryThreadId = threadId
             secondaryThread = nil
-            secondaryRowIndex.clear()
+            secondaryThreadRows.clear()
             secondaryComposer.open(origin, draft: draft)
             secondaryAttachments.open(secondaryComposer.visit)
             secondaryDiffState.reset()
@@ -1051,12 +1051,14 @@ final class ClientStore {
 
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
         guard activeProfile?.environmentId == environmentId else { return }
+        var metadataOnly = view
+        metadataOnly.rows = []
         if view.threadId == selectedThreadId, view.visitId == selectedVisitId {
-            activeThread = view
-            activeRowIndex.rebuild(from: view.rows)
+            activeThread = metadataOnly
+            activeThreadRows.replaceAll(with: view.rows)
         } else if view.threadId == secondaryThreadId, view.visitId == secondaryVisitId {
-            secondaryThread = view
-            secondaryRowIndex.rebuild(from: view.rows)
+            secondaryThread = metadataOnly
+            secondaryThreadRows.replaceAll(with: view.rows)
         }
     }
 
@@ -1065,41 +1067,39 @@ final class ClientStore {
         if delta.threadId == selectedThreadId, delta.visitId == selectedVisitId {
             guard activeThread?.visitId == delta.visitId,
                   activeThread?.threadId == delta.threadId else { return }
-            Self.applyDelta(delta, to: &activeThread!, rowIndex: &activeRowIndex)
+            if let meta = delta.metadata { Self.applyMetadata(meta, to: &activeThread!) }
+            activeThreadRows.apply(
+                removedItemIds: delta.removedItemIds,
+                upserts: delta.upserts,
+                textAppends: delta.textAppends
+            )
         } else if delta.threadId == secondaryThreadId, delta.visitId == secondaryVisitId {
             guard secondaryThread?.visitId == delta.visitId,
                   secondaryThread?.threadId == delta.threadId else { return }
-            Self.applyDelta(delta, to: &secondaryThread!, rowIndex: &secondaryRowIndex)
+            if let meta = delta.metadata { Self.applyMetadata(meta, to: &secondaryThread!) }
+            secondaryThreadRows.apply(
+                removedItemIds: delta.removedItemIds,
+                upserts: delta.upserts,
+                textAppends: delta.textAppends
+            )
         }
     }
 
-    private static func applyDelta(
-        _ delta: FfiThreadDelta,
-        to thread: inout FfiThreadDetailViewModel,
-        rowIndex: inout ThreadRowIndex
-    ) {
-        if let meta = delta.metadata {
-            thread.title = meta.title
-            thread.status = meta.status
-            thread.sequence = meta.sequence
-            thread.activeRunId = meta.activeRunId
-            thread.activeRunStatus = meta.activeRunStatus
-            thread.modelLabel = meta.modelLabel
-            thread.runtimeMode = meta.runtimeMode
-            thread.interactionMode = meta.interactionMode
-            thread.branch = meta.branch
-            thread.worktreePath = meta.worktreePath
-            thread.latestRunOutputChars = meta.latestRunOutputChars
-            thread.pendingRequests = meta.pendingRequests
-            thread.hasMoreHistory = meta.hasMoreHistory
-            thread.historyCursor = meta.historyCursor
-        }
-        rowIndex.apply(
-            rows: &thread.rows,
-            removedItemIds: delta.removedItemIds,
-            upserts: delta.upserts,
-            textAppends: delta.textAppends
-        )
+    private static func applyMetadata(_ meta: FfiThreadMetadata, to thread: inout FfiThreadDetailViewModel) {
+        thread.title = meta.title
+        thread.status = meta.status
+        thread.sequence = meta.sequence
+        thread.activeRunId = meta.activeRunId
+        thread.activeRunStatus = meta.activeRunStatus
+        thread.modelLabel = meta.modelLabel
+        thread.runtimeMode = meta.runtimeMode
+        thread.interactionMode = meta.interactionMode
+        thread.branch = meta.branch
+        thread.worktreePath = meta.worktreePath
+        thread.latestRunOutputChars = meta.latestRunOutputChars
+        thread.pendingRequests = meta.pendingRequests
+        thread.hasMoreHistory = meta.hasMoreHistory
+        thread.historyCursor = meta.historyCursor
     }
 
     fileprivate func handleConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {

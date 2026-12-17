@@ -7,7 +7,7 @@ import SwiftUI
 /// - Compact timeline rows for Shell / File / Subagent tool calls (expanding cleanly on demand)
 /// - Crisp right-aligned bubbles for User messages
 struct TranscriptTableView: View {
-    let rows: [FfiTranscriptRow]
+    let rowStore: ThreadRowStore<FfiTranscriptRow>
     let renderMarkdown: (String, String) -> [FfiRenderedBlock]
 
     @State private var pinnedToBottom = true
@@ -18,9 +18,14 @@ struct TranscriptTableView: View {
             ZStack(alignment: .bottomTrailing) {
                 ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(rows, id: \.itemId) { row in
-                            TranscriptRowView(row: row, renderMarkdown: renderMarkdown)
-                                .id(row.itemId)
+                        ForEach(rowStore.rows) { model in
+                            TranscriptRowView(model: model, renderMarkdown: renderMarkdown)
+                                .id(model.itemId)
+                        }
+                        TailScrollObserver(lastRow: rowStore.rows.last) {
+                            if pinnedToBottom {
+                                scrollToBottom(proxy: proxy, animated: false)
+                            }
                         }
                         Color.clear
                             .frame(height: 1)
@@ -37,20 +42,15 @@ struct TranscriptTableView: View {
                 .onAppear {
                     scrollToBottom(proxy: proxy, animated: false)
                 }
-                .onChange(of: rows.last?.itemId) { _, newLastId in
+                .onChange(of: rowStore.rows.last?.itemId) { _, newLastId in
                     guard let newLastId, newLastId != lastScrolledRowId else { return }
                     lastScrolledRowId = newLastId
                     if pinnedToBottom {
                         scrollToBottom(proxy: proxy, animated: true)
                     }
                 }
-                .onChange(of: rows.last?.text?.count) { _, _ in
-                    if pinnedToBottom {
-                        scrollToBottom(proxy: proxy, animated: false)
-                    }
-                }
 
-                if !pinnedToBottom && !rows.isEmpty {
+                if !pinnedToBottom && !rowStore.rows.isEmpty {
                     Button {
                         pinnedToBottom = true
                         scrollToBottom(proxy: proxy, animated: true)
@@ -83,11 +83,25 @@ struct TranscriptTableView: View {
     }
 }
 
+private struct TailScrollObserver: View {
+    let lastRow: ObservableTranscriptRow<FfiTranscriptRow>?
+    let onGrow: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: lastRow?.row.text?.count) { _, _ in
+                onGrow()
+            }
+    }
+}
+
 private struct TranscriptRowView: View {
-    let row: FfiTranscriptRow
+    let model: ObservableTranscriptRow<FfiTranscriptRow>
     let renderMarkdown: (String, String) -> [FfiRenderedBlock]
 
     var body: some View {
+        let row = model.row
         switch row.itemType {
         case "user_message":
             UserMessageBubble(row: row)
