@@ -55,6 +55,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var draftSaveGate: Gate?
     private var draftLoadGate: Gate?
     private var prepareMessageGate: Gate?
+    private var sendDispatchGate: Gate?
     private var nextSendClearsDraft = true
     private var nextDraftSaveFails = false
     private var recordedSentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] = []
@@ -66,6 +67,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     func setDraftSaveGate(_ gate: Gate?) { recordsLock.withLock { draftSaveGate = gate } }
     func setDraftLoadGate(_ gate: Gate?) { recordsLock.withLock { draftLoadGate = gate } }
     func setPrepareMessageGate(_ gate: Gate?) { recordsLock.withLock { prepareMessageGate = gate } }
+    func setSendDispatchGate(_ gate: Gate?) { recordsLock.withLock { sendDispatchGate = gate } }
     func setNextSendClearsDraft(_ clears: Bool) { recordsLock.withLock { nextSendClearsDraft = clears } }
     func setNextDraftSaveFails(_ fails: Bool) { recordsLock.withLock { nextDraftSaveFails = fails } }
     private let recordsLock = NSLock()
@@ -135,6 +137,12 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     }
     override func sendPreparedMessage(prepared: PreparedMessage) throws -> Bool {
         let msg = prepared as! Sent
+        let gate = recordsLock.withLock { () -> Gate? in
+            let current = sendDispatchGate
+            sendDispatchGate = nil
+            return current
+        }
+        gate?.hold()
         return recordsLock.withLock {
             recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text, steerRunId: msg.steerRunId))
             let clears = nextSendClearsDraft
@@ -966,16 +974,19 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.errorBanner != nil)
     store.errorBanner = nil
 
-    // 3. Re-selecting the already-selected destination cancels an in-flight switch (primary and secondary).
+    // 3. Re-selecting the already-selected destination cancels an in-flight switch (primary and secondary)
+    //    and displayedSelectedThreadId reflects optimistic selection without snap-back.
     store.editDraft("stay on t1", on: v1)
     let primaryGate = Gate()
     core.setDraftSaveGate(primaryGate)
     let cancelledPrimary = store.selectThread("t2")!
+    precondition(store.displayedSelectedThreadId == "t2" && store.selectedThreadId == "t1")
     await primaryGate.waitUntilStarted()
     precondition(store.selectThread("t1") == nil)
+    precondition(store.displayedSelectedThreadId == "t1")
     primaryGate.finish()
     await cancelledPrimary.value
-    precondition(store.selectedThreadId == "t1" && store.composer.visit?.origin.thread == "t1")
+    precondition(store.selectedThreadId == "t1" && store.displayedSelectedThreadId == "t1" && store.composer.visit?.origin.thread == "t1")
 
     let secLoadGate = Gate()
     core.setDraftLoadGate(secLoadGate)
@@ -998,7 +1009,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await abortedSend.value
     precondition(core.sentMessages.count == sentBeforeDisconnect)
 
-    // 5. Failing draft flush on disconnect surfaces a visible error instead of dropping it silently.
+    // 5. Failing draft flush on disconnect surfaces an error AND retains the unsaved draft for recovery.
     store.connectProfile(a)
     let observer2 = core.observers[1]
     observer2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
@@ -1011,6 +1022,77 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     store.disconnect()
     await store.waitForPendingDraftSaves()
     precondition(store.errorBanner != nil)
+    precondition(core.savedDrafts["A:t1"] == "abort before dispatch")
+
+    store.connectProfile(a)
+    let observer3 = core.observers[2]
+    observer3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer3.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text == "unsaved fail on disconnect" && store.composer.needsSave)
+    await store.selectThread("t2")?.value
+    precondition(core.savedDrafts["A:t1"] == "unsaved fail on disconnect")
+
+    // 6. Send ACK completing during primary & secondary return switches reloads instead of restoring sent text.
+    await store.selectThread("t1")?.value
+    let vA = store.composer.visit!
+    observer3.onThreadUpdated(view: detail("t1", visit: store.selectedVisitId!, runId: nil))
+    await drainObserver()
+    store.editDraft("already sent from A", on: vA)
+    let ackGate = Gate()
+    core.setSendDispatchGate(ackGate)
+    let sendA = store.sendCurrentMessage(on: vA)!
+    await ackGate.waitUntilStarted()
+    await store.selectThread("t2")?.value
+    let vB = store.composer.visit!
+
+    let loadAGate = Gate()
+    core.setDraftLoadGate(loadAGate)
+    let returnToA = store.selectThread("t1")!
+    await loadAGate.waitUntilStarted()
+    store.editDraft("edit B during return", on: vB)
+    let bFlushGate = Gate()
+    core.setDraftSaveGate(bFlushGate)
+    loadAGate.finish()
+    await bFlushGate.waitUntilStarted()
+    ackGate.finish()
+    await sendA.value
+    bFlushGate.finish()
+    await returnToA.value
+    precondition(store.selectedThreadId == "t1" && store.composer.text.isEmpty && !store.composer.needsSave)
+    precondition(core.savedDrafts["A:t2"] == "edit B during return")
+
+    // Same stale-ACK race on secondary pane.
+    await store.selectSecondaryThread("t3")?.value
+    let vSecA = store.secondaryComposer.visit!
+    let secVisitId = UInt64(core.reserved.count)
+    observer3.onThreadUpdated(view: detail("t3", visit: secVisitId, runId: nil))
+    await drainObserver()
+    store.editSecondaryDraft("already sent from sec", on: vSecA)
+    let secAckGate = Gate()
+    core.setSendDispatchGate(secAckGate)
+    let sendSec = store.sendSecondaryMessage(on: vSecA)!
+    await secAckGate.waitUntilStarted()
+    await store.selectSecondaryThread("t2")?.value
+    let vSecB = store.secondaryComposer.visit!
+
+    let secLoadAGate = Gate()
+    core.setDraftLoadGate(secLoadAGate)
+    let returnSecToA = store.selectSecondaryThread("t3")!
+    await secLoadAGate.waitUntilStarted()
+    store.editSecondaryDraft("sec B edit during return", on: vSecB)
+    let secBFlushGate = Gate()
+    core.setDraftSaveGate(secBFlushGate)
+    secLoadAGate.finish()
+    await secBFlushGate.waitUntilStarted()
+    secAckGate.finish()
+    await sendSec.value
+    secBFlushGate.finish()
+    await returnSecToA.value
+    precondition(store.secondaryThreadId == "t3" && store.secondaryComposer.text.isEmpty && !store.secondaryComposer.needsSave)
+    precondition(core.savedDrafts["A:t2"] == "sec B edit during return")
+    store.disconnect()
 }
 
 try await check()

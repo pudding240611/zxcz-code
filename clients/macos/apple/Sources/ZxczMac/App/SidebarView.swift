@@ -102,7 +102,7 @@ struct SidebarView: View {
             Divider()
 
             List(selection: Binding(
-                get: { store.mainDestination == .chat ? store.selectedThreadId : nil },
+                get: { store.mainDestination == .chat ? store.displayedSelectedThreadId : nil },
                 set: { id in
                     guard store.connectionGeneration == generation else { return }
                     store.mainDestination = .chat

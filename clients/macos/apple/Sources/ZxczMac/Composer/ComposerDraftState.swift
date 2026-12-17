@@ -38,6 +38,15 @@ struct ComposerDraftState {
         savedRevision = 0
     }
 
+    /// Opens `origin` with an unpersisted in-memory draft (e.g. after a failed SQLite save
+    /// on disconnect/switch) and keeps `needsSave == true` so persistence is retried.
+    mutating func openUnpersisted(_ origin: Origin, draft: String) {
+        open(origin, draft: draft)
+        guard !isSending else { return }
+        editRevision &+= 1
+        if editRevision == savedRevision { editRevision &+= 1 }
+    }
+
     mutating func edit(_ value: String, on expected: Visit) -> Bool {
         guard visit == expected, !isSending, text != value else { return false }
         text = value

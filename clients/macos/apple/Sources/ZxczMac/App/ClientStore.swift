@@ -68,6 +68,8 @@ final class ClientStore {
     @ObservationIgnored private var primarySelectionToken: UInt64 = 0
     @ObservationIgnored private var secondarySelectionToken: UInt64 = 0
     @ObservationIgnored private var savedRevisionByVisit: [ComposerDraftState.Visit: UInt64] = [:]
+    @ObservationIgnored private var unpersistedDraftsByOrigin: [ComposerDraftState.Origin: ComposerDraftState.PendingSave] = [:]
+    @ObservationIgnored private var draftClearEpoch: UInt64 = 0
     private(set) var pairingPresentation: UUID?
     private var pairingAttempt: PairingAttempt? {
         willSet { pairingAttempt?.invalidate() }
@@ -88,6 +90,11 @@ final class ClientStore {
     var hostTelemetry: FfiHostTelemetry?
 
     var selectedThreadId: String?
+    private(set) var pendingSelectedThreadId: String??
+    var displayedSelectedThreadId: String? {
+        if let pending = pendingSelectedThreadId { return pending }
+        return selectedThreadId
+    }
     var activeThread: FfiThreadDetailViewModel?
     private(set) var composer = ComposerDraftState()
     private(set) var primaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
@@ -367,6 +374,7 @@ final class ClientStore {
         quotaAccounts = []
         hostTelemetry = nil
         selectedThreadId = nil
+        pendingSelectedThreadId = nil
         activeThread = nil
         primaryDraftDebouncer.cancel()
         composer.open(nil)
@@ -449,6 +457,7 @@ final class ClientStore {
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
         if composer.visit?.origin == origin {
             primarySelectionToken &+= 1
+            pendingSelectedThreadId = nil
             return nil
         }
         if let origin, secondaryThreadId == origin.thread || secondaryComposer.hasPendingSubmission(for: origin) {
@@ -457,7 +466,13 @@ final class ClientStore {
         let generation = connectionGeneration
         primarySelectionToken &+= 1
         let token = primarySelectionToken
+        pendingSelectedThreadId = .some(threadId)
         return Task { @MainActor in
+            defer {
+                if self.connectionGeneration == generation, self.primarySelectionToken == token {
+                    self.pendingSelectedThreadId = nil
+                }
+            }
             @MainActor func canStillSelect() -> Bool {
                 guard self.connectionGeneration == generation,
                       self.primarySelectionToken == token,
@@ -472,24 +487,33 @@ final class ClientStore {
             guard await self.flushEditedDraftAsync(secondary: false) else { return }
             guard canStillSelect() else { return }
 
-            let draft: String
-            if let threadId {
-                do {
-                    draft = try await self.loadDraftAsync(environmentId: environment, threadId: threadId)
-                } catch {
-                    if self.connectionGeneration == generation, self.primarySelectionToken == token {
-                        self.errorBanner = error.localizedDescription
+            var draft = ""
+            while true {
+                let clearEpochBeforeLoad = self.draftClearEpoch
+                if let threadId {
+                    do {
+                        draft = try await self.loadDraftAsync(environmentId: environment, threadId: threadId)
+                    } catch {
+                        if self.connectionGeneration == generation, self.primarySelectionToken == token {
+                            self.errorBanner = error.localizedDescription
+                        }
+                        return
                     }
-                    return
+                    guard canStillSelect() else { return }
+                } else {
+                    draft = ""
                 }
-                guard canStillSelect() else { return }
-            } else {
-                draft = ""
-            }
 
-            if self.composer.needsSave {
-                guard await self.flushEditedDraftAsync(secondary: false) else { return }
-                guard canStillSelect() else { return }
+                if self.composer.needsSave {
+                    guard await self.flushEditedDraftAsync(secondary: false) else { return }
+                    guard canStillSelect() else { return }
+                }
+
+                // If a send/clear completed while loading or flushing, reload so sent text is never restored.
+                if self.draftClearEpoch != clearEpochBeforeLoad {
+                    continue
+                }
+                break
             }
 
             do {
@@ -498,9 +522,17 @@ final class ClientStore {
                 let open = try self.core.prepareThreadOpen(environmentId: environment, threadId: threadId)
                 let visit = open.visitId()
                 self.selectedVisitId = visit
-                self.composer.open(origin, draft: draft)
+                if let origin, let recovered = self.unpersistedDraftsByOrigin[origin] {
+                    self.composer.openUnpersisted(origin, draft: recovered.text)
+                    if let pending = self.composer.pendingSave() {
+                        self.primaryDraftDebouncer.schedule(pending)
+                    }
+                } else {
+                    self.composer.open(origin, draft: draft)
+                }
                 self.primaryAttachments.open(self.composer.visit)
                 self.selectedThreadId = threadId
+                self.pendingSelectedThreadId = nil
                 self.activeThread = nil
                 self.diff.reset()
                 let core = self.core
@@ -553,24 +585,32 @@ final class ClientStore {
             guard await self.flushEditedDraftAsync(secondary: true) else { return }
             guard canStillSelect() else { return }
 
-            let draft: String
-            if let threadId {
-                do {
-                    draft = try await self.loadDraftAsync(environmentId: environment, threadId: threadId)
-                } catch {
-                    if self.connectionGeneration == generation, self.secondarySelectionToken == token {
-                        self.secondaryError = error.localizedDescription
+            var draft = ""
+            while true {
+                let clearEpochBeforeLoad = self.draftClearEpoch
+                if let threadId {
+                    do {
+                        draft = try await self.loadDraftAsync(environmentId: environment, threadId: threadId)
+                    } catch {
+                        if self.connectionGeneration == generation, self.secondarySelectionToken == token {
+                            self.secondaryError = error.localizedDescription
+                        }
+                        return
                     }
-                    return
+                    guard canStillSelect() else { return }
+                } else {
+                    draft = ""
                 }
-                guard canStillSelect() else { return }
-            } else {
-                draft = ""
-            }
 
-            if self.secondaryComposer.needsSave {
-                guard await self.flushEditedDraftAsync(secondary: true) else { return }
-                guard canStillSelect() else { return }
+                if self.secondaryComposer.needsSave {
+                    guard await self.flushEditedDraftAsync(secondary: true) else { return }
+                    guard canStillSelect() else { return }
+                }
+
+                if self.draftClearEpoch != clearEpochBeforeLoad {
+                    continue
+                }
+                break
             }
 
             do {
@@ -579,7 +619,14 @@ final class ClientStore {
                 self.secondaryVisitId = visit
                 self.secondaryThreadId = threadId
                 self.secondaryThread = nil
-                self.secondaryComposer.open(origin, draft: draft)
+                if let origin, let recovered = self.unpersistedDraftsByOrigin[origin] {
+                    self.secondaryComposer.openUnpersisted(origin, draft: recovered.text)
+                    if let pending = self.secondaryComposer.pendingSave() {
+                        self.secondaryDraftDebouncer.schedule(pending)
+                    }
+                } else {
+                    self.secondaryComposer.open(origin, draft: draft)
+                }
                 self.secondaryAttachments.open(self.secondaryComposer.visit)
                 self.secondaryDiffState.reset()
                 self.secondaryError = nil
@@ -907,6 +954,10 @@ final class ClientStore {
             : primaryAttachments.finishSend(submission, cleared: cleared)
         guard cleared else { return }
         let origin = submission.visit.origin
+        if unpersistedDraftsByOrigin[origin]?.text == sentText {
+            unpersistedDraftsByOrigin.removeValue(forKey: origin)
+        }
+        draftClearEpoch &+= 1
         if stillViewingOrigin {
             let currentVisit = secondary ? secondaryComposer.visit : composer.visit
             if currentVisit == submission.visit {
@@ -931,7 +982,22 @@ final class ClientStore {
         // Always drain the shared queue so externally enqueued operations (such as
         // off-thread finishRichSend clears or async disconnect flushes) complete before exit.
         draftWriterQueue.sync {}
-        return primaryOk && secondaryOk
+        var retainedOk = true
+        if !unpersistedDraftsByOrigin.isEmpty {
+            let core = self.core
+            let activeOrigins = Set([composer.visit?.origin, secondaryComposer.visit?.origin].compactMap { $0 })
+            for (origin, pending) in unpersistedDraftsByOrigin where !activeOrigins.contains(origin) {
+                do {
+                    try draftWriterQueue.sync {
+                        try core.saveDraft(environmentId: origin.environment, threadId: origin.thread, text: pending.text)
+                    }
+                    unpersistedDraftsByOrigin.removeValue(forKey: origin)
+                } catch {
+                    retainedOk = false
+                }
+            }
+        }
+        return primaryOk && secondaryOk && retainedOk
     }
 
     func waitForPendingDraftSaves() async {
@@ -947,6 +1013,10 @@ final class ClientStore {
         if savedRevisionByVisit.count > 64 {
             let keep = Set([composer.visit, secondaryComposer.visit].compactMap { $0 })
             savedRevisionByVisit = savedRevisionByVisit.filter { keep.contains($0.key) }
+        }
+        if let retained = unpersistedDraftsByOrigin[save.visit.origin],
+           retained.visit != save.visit || retained.revision <= save.revision {
+            unpersistedDraftsByOrigin.removeValue(forKey: save.visit.origin)
         }
         if secondary {
             secondaryComposer.markSaved(save)
@@ -964,6 +1034,7 @@ final class ClientStore {
                     showPaneError(error.localizedDescription, secondary: secondary)
                 }
             } else {
+                unpersistedDraftsByOrigin[save.visit.origin] = save
                 errorBanner = "Could not save draft: \(error.localizedDescription)"
             }
             return
@@ -973,9 +1044,11 @@ final class ClientStore {
 
     private func enqueuePendingDraftFlushes() {
         if let pending = composer.pendingSave() {
+            unpersistedDraftsByOrigin[pending.visit.origin] = pending
             primaryDraftDebouncer.enqueueImmediateFlush(pending)
         }
         if let pending = secondaryComposer.pendingSave() {
+            unpersistedDraftsByOrigin[pending.visit.origin] = pending
             secondaryDraftDebouncer.enqueueImmediateFlush(pending)
         }
     }
@@ -1037,7 +1110,11 @@ final class ClientStore {
 
     @discardableResult
     private func finishSubmission(_ submission: ComposerDraftState.Submission, cleared: Bool, secondary: Bool) -> Bool {
-        secondary ? secondaryComposer.finish(submission, cleared: cleared) : composer.finish(submission, cleared: cleared)
+        draftClearEpoch &+= 1
+        if cleared {
+            unpersistedDraftsByOrigin.removeValue(forKey: submission.visit.origin)
+        }
+        return secondary ? secondaryComposer.finish(submission, cleared: cleared) : composer.finish(submission, cleared: cleared)
     }
 
     @discardableResult
