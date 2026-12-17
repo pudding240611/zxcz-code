@@ -3,17 +3,17 @@ import * as NodeURL from "node:url";
 
 export function vitePlusCommand(
   args: ReadonlyArray<string>,
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass the platform explicitly.
-  platform: NodeJS.Platform = process.platform,
 ): [command: string, args: Array<string>] {
-  // Windows cannot spawn the package manager's vp.cmd shim without a shell.
-  // Use Vite+'s exported JS entry with this Node instead, keeping paths and
-  // arguments literal. Resolve here, not from the patch check's temporary cwd.
-  if (platform === "win32") {
-    return [
-      process.execPath,
-      [NodeURL.fileURLToPath(import.meta.resolve("vite-plus/bin")), ...args],
-    ];
+  // Prefer the workspace CLI over PATH, even when the command runs in a temporary install.
+  // Using Node also avoids spawning a Windows .cmd shim through a shell.
+  let entry: string;
+  try {
+    entry = import.meta.resolve("vite-plus/bin");
+  } catch {
+    return ["vp", [...args]];
   }
-  return ["vp", [...args]];
+  return [process.execPath, [NodeURL.fileURLToPath(entry), ...args]];
 }
+
+export const vitePlusCacheFlag = (value: string | undefined): "--cache" | "--no-cache" =>
+  value === "0" ? "--no-cache" : "--cache";

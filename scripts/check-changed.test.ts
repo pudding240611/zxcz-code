@@ -449,14 +449,6 @@ function launcherFixture() {
     process.exit(args[0] === process.env.FAIL_STEP ? 23 : 0);
   `,
   );
-  // Select the Windows launcher without changing the Effect runtime's host platform.
-  write(
-    "scripts/check-changed.ts",
-    NodeFS.readFileSync(NodePath.join(import.meta.dirname, "check-changed.ts"), "utf8").replace(
-      "vitePlusCommand(args, platform)",
-      'vitePlusCommand(args, "win32")',
-    ),
-  );
   for (const name of ["effect", "@effect/platform-node", "@t3tools/shared"]) {
     const dest = NodePath.join(root, "node_modules", name);
     NodeFS.mkdirSync(NodePath.dirname(dest), { recursive: true });
@@ -489,7 +481,7 @@ function launcherFixture() {
     root,
     source,
     write,
-    run(failStep = "", extraArgs: ReadonlyArray<string> = []) {
+    run(failStep = "", extraArgs: ReadonlyArray<string> = [], cache = "") {
       return NodeChildProcess.spawnSync(
         process.execPath,
         ["scripts/check-changed.ts", ...extraArgs, "HEAD"],
@@ -501,6 +493,7 @@ function launcherFixture() {
             CI: "",
             T3CODE_FULL_TESTS: "",
             T3CODE_PRECOMMIT_KNIP: "",
+            T3CODE_VP_CACHE: cache,
             TEMP: NodeOS.tmpdir(),
             RECORDS: records,
             FAIL_STEP: failStep,
@@ -518,21 +511,42 @@ function launcherFixture() {
   };
 }
 
-it("checks changed source paths through the Windows launcher", () => {
+it.each([
+  ["", "--cache"],
+  ["0", "--no-cache"],
+] as const)(
+  "checks changed source paths through the local launcher (typecheck %s)",
+  (cache, flag) => {
+    using project = launcherFixture();
+    project.write(project.source, "export const value = 2;\n");
+    const result = project.run("", [], cache);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    const calls = project.calls();
+    expect(calls.find(({ args }) => args[0] === "lint")).toEqual({
+      args: ["lint", "--no-error-on-unmatched-pattern", project.source],
+      cwd: project.root,
+    });
+    expect(calls.some(({ args }) => args[0] === "fmt" && args.includes(project.source))).toBe(true);
+    const typecheck = calls.find(({ args }) => args[0] === "run" && args.includes("typecheck"));
+    expect(typecheck?.args.filter((arg) => arg === "--cache" || arg === "--no-cache")).toEqual([
+      flag,
+    ]);
+    expect(calls.some(({ args }) => args[0] === "install")).toBe(false);
+    expect(result.stdout).toContain("fixture stdout: lint");
+    expect(result.stdout).toContain("fixture stderr: lint");
+  },
+);
+
+it("reruns the same check when task caching is disabled", () => {
   using project = launcherFixture();
-  project.write(project.source, "export const value = 2;\n");
-  const result = project.run();
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  const calls = project.calls();
-  expect(calls.find(({ args }) => args[0] === "lint")).toEqual({
-    args: ["lint", "--no-error-on-unmatched-pattern", project.source],
-    cwd: project.root,
-  });
-  expect(calls.some(({ args }) => args[0] === "fmt" && args.includes(project.source))).toBe(true);
-  expect(calls.some(({ args }) => args[0] === "run" && args.includes("typecheck"))).toBe(true);
-  expect(calls.some(({ args }) => args[0] === "install")).toBe(false);
-  expect(result.stdout).toContain("fixture stdout: lint");
-  expect(result.stdout).toContain("fixture stderr: lint");
+  project.write(project.source, "export const value = 3;\n");
+  const first = project.run();
+  expect(first.status, first.stdout + first.stderr).toBe(0);
+  const second = project.run("", [], "0");
+  expect(second.status, second.stdout + second.stderr).toBe(0);
+  expect(
+    project.calls().some(({ args }) => args.includes("typecheck") && args.includes("--no-cache")),
+  ).toBe(true);
 });
 
 it("lints an Astro component, skips knip locally by default, and runs knip with --full", () => {

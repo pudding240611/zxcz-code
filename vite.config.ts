@@ -6,12 +6,14 @@ import * as NodeURL from "node:url";
 import { defineConfig } from "vite-plus";
 import { NON_CORE_PACKAGE_DIRS } from "./.github/scripts/ci-changes.cjs";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
+import { vitePlusCacheFlag } from "./scripts/check-changed-command.ts";
 import { cachedTestTasks } from "./scripts/lib/cached-tests.ts";
 import { heavyCheckLockGlobalSetup } from "./scripts/lib/heavy-check-lock.ts";
 import { detectHostResourceBudget } from "./scripts/lib/host-resource-budget.ts";
 import { NON_ISOLATED_TEST_PACKAGES, selectVitestProjects } from "./scripts/lib/vitest-projects.ts";
 
 const hostBudget = detectHostResourceBudget();
+const typecheckCacheFlag = vitePlusCacheFlag(process.env.T3CODE_VP_CACHE);
 const STAGED_KNIP_PATTERN = /(?:^|[/\\])(?:package\.json|knip\.jsonc)$|\.[cm]?[jt]sx?$/i;
 const runFullSuite = process.env.CI === "true" || process.env.T3CODE_FULL_TESTS === "1";
 const runPrecommitKnip = process.env.CI === "true" || process.env.T3CODE_PRECOMMIT_KNIP === "1";
@@ -167,12 +169,12 @@ export default defineConfig({
           },
       "typecheck:all": {
         // The root's typecheck delegates here; run all workspace typechecks except that alias.
-        command: `vp run --filter '!@t3tools/monorepo' --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
+        command: `vp run --filter '!@t3tools/monorepo' ${typecheckCacheFlag} --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
         cache: false,
       },
       "typecheck:core:all": {
         // Fast local typecheck covering only actively used packages (Codex, Antigravity/ACP, Claude, GitHub, Web, Mobile).
-        command: `vp run ${CORE_WORKSPACE_FILTERS} --cache --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
+        command: `vp run ${CORE_WORKSPACE_FILTERS} ${typecheckCacheFlag} --concurrency-limit ${hostBudget.typecheckConcurrency} typecheck`,
         cache: false,
       },
       "test:core:all": {
