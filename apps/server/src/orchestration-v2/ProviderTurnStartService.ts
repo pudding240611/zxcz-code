@@ -1601,11 +1601,14 @@ export const layer: Layer.Layer<
           return;
         }
         routes.retireConfirmedRoute(threadId);
+        const persistedRemoteStop = projection.thread.remoteStopStatus;
+        const persistedStopRunId = persistedRemoteStop?.runId;
         if (
-          (remoteStop.attempted || routes.hasConfirmedStop(threadId)) &&
-          projection.thread.remoteStopStatus !== undefined &&
-          projection.thread.remoteStopStatus !== null &&
-          projection.thread.remoteStopStatus.state !== "remote_terminal_confirmed"
+          persistedRemoteStop !== undefined &&
+          persistedRemoteStop !== null &&
+          persistedRemoteStop.state !== "remote_terminal_confirmed" &&
+          persistedStopRunId != null &&
+          routes.hasConfirmedStop(threadId, (ownerRunId) => ownerRunId === persistedStopRunId)
         ) {
           const confirmedAt = yield* DateTime.now;
           yield* eventSink
@@ -1615,14 +1618,12 @@ export const layer: Layer.Layer<
                   id: yield* idAllocator.allocate.event({ threadId }),
                   type: "thread.remote-stop-updated",
                   threadId,
-                  ...(projection.thread.remoteStopStatus.runId == null
-                    ? {}
-                    : { runId: projection.thread.remoteStopStatus.runId }),
+                  runId: persistedStopRunId,
                   occurredAt: confirmedAt,
                   payload: {
                     state: "remote_terminal_confirmed",
                     needsAttention: false,
-                    runId: projection.thread.remoteStopStatus.runId ?? null,
+                    runId: persistedStopRunId,
                     writerLockHolderThreadId: routes.getWriterLockHolder(threadId),
                     detail: null,
                     updatedAt: DateTime.formatIso(confirmedAt),
@@ -1630,7 +1631,20 @@ export const layer: Layer.Layer<
                 },
               ],
             })
-            .pipe(Effect.ignoreCause);
+            .pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning(
+                    "orchestration-v2.turn-start-remote-stop-confirm-persist-failed",
+                    {
+                      threadId,
+                      runId: persistedStopRunId,
+                      cause: Cause.pretty(cause),
+                    },
+                  ),
+              ),
+            );
         }
       }
       if (effectiveRemoteBinding && routes && cwd && !lease.release) {

@@ -106,6 +106,10 @@ function makeOrchestratorTestLayer(
   dbLayer:
     | typeof SqlitePersistence.layerMemory
     | Layer.Layer<SqlClient.SqlClient> = SqlitePersistence.layerMemory,
+  faults?: {
+    readonly shouldFailGetThreadRecords?: () => boolean;
+    readonly shouldFailRemoteStopWrite?: () => boolean;
+  },
 ) {
   const instanceId = ProviderInstanceId.make("codex");
   const adapter = {
@@ -115,7 +119,7 @@ function makeOrchestratorTestLayer(
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
     openSession: () => Effect.die("unused"),
   } as ProviderAdapter.ProviderAdapterV2["Service"];
-  const storesLayer = Layer.mergeAll(
+  const rawStoresLayer = Layer.mergeAll(
     EventStore.layer,
     ProjectionStore.layer,
     ProjectStore.layer,
@@ -123,9 +127,60 @@ function makeOrchestratorTestLayer(
     EffectOutbox.layer,
     TurnItemPositionStore.layer,
   ).pipe(Layer.provide(dbLayer));
-  const eventSinkLayer = EventSink.layerFromStores.pipe(
-    Layer.provide(Layer.mergeAll(storesLayer, dbLayer, ThreadViewers.layer)),
+  const faultProjectionLayer =
+    faults?.shouldFailGetThreadRecords === undefined
+      ? Layer.empty
+      : Layer.effect(
+          ProjectionStore.ProjectionStoreV2,
+          Effect.gen(function* () {
+            const base = yield* ProjectionStore.ProjectionStoreV2;
+            return ProjectionStore.ProjectionStoreV2.of({
+              ...base,
+              getThreadRecords: ((threadId, tables, options) =>
+                faults.shouldFailGetThreadRecords?.()
+                  ? Effect.fail(
+                      new ProjectionStore.ProjectionStoreReadError({
+                        threadId,
+                        cause: new Error("simulated transient projection read failure"),
+                      }),
+                    )
+                  : base.getThreadRecords(
+                      threadId,
+                      tables,
+                      options,
+                    )) as typeof base.getThreadRecords,
+            });
+          }),
+        ).pipe(Layer.provide(rawStoresLayer));
+  const storesLayer =
+    faults?.shouldFailGetThreadRecords === undefined
+      ? rawStoresLayer
+      : Layer.merge(rawStoresLayer, faultProjectionLayer);
+  const rawEventSinkLayer = EventSink.layerFromStores.pipe(
+    Layer.provide(Layer.mergeAll(rawStoresLayer, dbLayer, ThreadViewers.layer)),
   );
+  const eventSinkLayer =
+    faults?.shouldFailRemoteStopWrite === undefined
+      ? rawEventSinkLayer
+      : Layer.effect(
+          EventSink.EventSinkV2,
+          Effect.gen(function* () {
+            const base = yield* EventSink.EventSinkV2;
+            return EventSink.EventSinkV2.of({
+              ...base,
+              write: (input) =>
+                input.events.some((event) => event.type === "thread.remote-stop-updated") &&
+                faults.shouldFailRemoteStopWrite?.()
+                  ? Effect.fail(
+                      new EventSink.EventSinkWriteError({
+                        eventCount: input.events.length,
+                        cause: new Error("simulated transient eventSink write failure"),
+                      }),
+                    )
+                  : base.write(input),
+            });
+          }),
+        ).pipe(Layer.provide(rawEventSinkLayer));
   const sessionsLayer = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
     remoteRoutes: routes,
     get: () => Effect.succeedNone,
@@ -582,6 +637,141 @@ effectIt.effect(
         if (isRemoteWorkspaceStopError(squashed)) {
           expect(squashed.reason).toBe("persistence");
         }
+      }
+
+      // Final worker settlement (attempt 5): a transient write or projection-read failure on the
+      // last attempt must NOT mark the outbox row failed while needsAttention is still false.
+      for (const finalFailureKind of [
+        "write",
+        "read-then-confirm",
+        "confirm-then-write",
+      ] as const) {
+        const workerRoutes = new RemoteRoutes();
+        let failReadOnce = false;
+        let failWriteOnce = false;
+        const workerTestLayer = makeOrchestratorTestLayer(
+          workerRoutes,
+          SqlitePersistence.layerMemory,
+          {
+            shouldFailGetThreadRecords: () => {
+              if (!failReadOnce) return false;
+              failReadOnce = false;
+              return true;
+            },
+            shouldFailRemoteStopWrite: () => {
+              if (!failWriteOnce) return false;
+              failWriteOnce = false;
+              return true;
+            },
+          },
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const projectId = ProjectId.make(`project:final-persist:${finalFailureKind}`);
+          const workerThreadId = ThreadId.make(`thread:final-persist:${finalFailureKind}`);
+          const instanceId = ProviderInstanceId.make("codex");
+          const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`cmd:create:final:${finalFailureKind}`),
+            threadId: workerThreadId,
+            projectId,
+            title: "Final worker persistence failure",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:send:final:${finalFailureKind}`),
+            threadId: workerThreadId,
+            messageId: MessageId.make(`msg:send:final:${finalFailureKind}`),
+            text: "run remote job",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const run = (yield* orchestrator.getThreadProjection(workerThreadId)).runs.at(-1)!;
+          const workerProxyState = { confirmed: false, pending: true, stopCalls: 0 };
+          const workerRelease = workerRoutes.bind(
+            workerThreadId,
+            binding,
+            makeStubProxy(workerProxyState),
+            run.id,
+          );
+          workerRelease();
+
+          const stopCommandId = CommandId.make(`cmd:stop:final:${finalFailureKind}`);
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: stopCommandId,
+            threadId: workerThreadId,
+          });
+          const effectId = `effect:${stopCommandId}:remote-workspace.stop`;
+
+          // Attempts 2..4 time out normally, persisting needsAttention=false while retries remain.
+          for (let attempt = 2; attempt <= 4; attempt += 1) {
+            yield* TestClock.adjust("35 seconds");
+            expect(yield* worker.runOnce()).toBe(true);
+            expect(Option.getOrUndefined(yield* outbox.get(effectId))?.status).toBe("pending");
+          }
+          const beforeFinal = yield* orchestrator.getThreadProjection(workerThreadId);
+          expect(beforeFinal.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+          expect(beforeFinal.thread.remoteStopStatus?.needsAttention).toBe(false);
+
+          // Attempt 5 hits a transient persistence error before terminal status is durable.
+          if (finalFailureKind === "write") {
+            failWriteOnce = true;
+          } else if (finalFailureKind === "confirm-then-write") {
+            workerProxyState.confirmed = true;
+            failWriteOnce = true;
+          } else {
+            failReadOnce = true;
+          }
+          yield* TestClock.adjust("35 seconds");
+          expect(yield* worker.runOnce()).toBe(true);
+          const afterTransientFailure = Option.getOrUndefined(yield* outbox.get(effectId));
+          expect(afterTransientFailure?.attemptCount).toBe(5);
+          expect(afterTransientFailure?.status).toBe("pending");
+          if (finalFailureKind !== "confirm-then-write") {
+            expect(workerRoutes.getWriterLockHolder(workerThreadId)).toBe(workerThreadId);
+          }
+
+          // Attempt 6 runs once storage recovers: either persists needsAttention=true and fails the
+          // outbox row, or confirms/releases and marks the outbox row succeeded.
+          if (finalFailureKind === "read-then-confirm") {
+            workerProxyState.confirmed = true;
+          }
+          yield* TestClock.adjust("35 seconds");
+          expect(yield* worker.runOnce()).toBe(true);
+          const afterRecovery = Option.getOrUndefined(yield* outbox.get(effectId));
+          expect(afterRecovery?.attemptCount).toBe(6);
+          const finalProj = yield* orchestrator.getThreadProjection(workerThreadId);
+          if (finalFailureKind === "write") {
+            expect(afterRecovery?.status).toBe("failed");
+            expect(finalProj.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+            expect(finalProj.thread.remoteStopStatus?.needsAttention).toBe(true);
+            expect(finalProj.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(
+              workerThreadId,
+            );
+            yield* TestClock.adjust("1 minute");
+            expect(yield* worker.runOnce()).toBe(false);
+          } else {
+            expect(afterRecovery?.status).toBe("succeeded");
+            expect(finalProj.thread.remoteStopStatus?.state).toBe("remote_terminal_confirmed");
+            expect(finalProj.thread.remoteStopStatus?.needsAttention).toBe(false);
+            expect(finalProj.thread.remoteStopStatus?.writerLockHolderThreadId).toBeNull();
+            expect(workerRoutes.getWriterLockHolder(workerThreadId)).toBeNull();
+          }
+        }).pipe(Effect.provide(workerTestLayer));
       }
     }),
 );

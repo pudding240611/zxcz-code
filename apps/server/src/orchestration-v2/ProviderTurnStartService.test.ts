@@ -3391,6 +3391,94 @@ effectIt.effect(
     }),
 );
 
+effectIt.effect.each([
+  {
+    name: "keeps persisted remote_state_unknown when retiring an active empty-job route owned by a different run",
+    persistedRunId: RunId.make("run:persisted-stop-a"),
+    routeOwnerRunId: RunId.make("run:active-route-b"),
+    attempted: false,
+    expectedState: "remote_state_unknown" as const,
+    expectedNeedsAttention: true,
+  },
+  {
+    name: "keeps persisted remote_state_unknown when retiring an active job-stopping route owned by a different run",
+    persistedRunId: RunId.make("run:persisted-stop-a"),
+    routeOwnerRunId: RunId.make("run:active-route-b"),
+    attempted: true,
+    expectedState: "remote_state_unknown" as const,
+    expectedNeedsAttention: true,
+  },
+  {
+    name: "confirms persisted remote_state_unknown when recovering a route owned by the persisted run",
+    persistedRunId: RunId.make("run:persisted-stop-a"),
+    routeOwnerRunId: RunId.make("run:persisted-stop-a"),
+    attempted: false,
+    expectedState: "remote_terminal_confirmed" as const,
+    expectedNeedsAttention: false,
+  },
+])(
+  "$name",
+  ({ persistedRunId, routeOwnerRunId, attempted, expectedState, expectedNeedsAttention }) =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:project",
+        runnerId: "fixture",
+        access: "write",
+      };
+      const routes = new RemoteBinding.RemoteRoutes();
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+        remoteFixture: { routes, binding },
+      });
+      const base = harness.projection();
+      harness.setProjection({
+        ...base,
+        thread: {
+          ...base.thread,
+          remoteStopStatus: {
+            state: "remote_state_unknown",
+            needsAttention: true,
+            runId: persistedRunId,
+            writerLockHolderThreadId: base.thread.id,
+            detail: "Remote runner timed out before confirming terminal state.",
+            updatedAt: "2026-12-17T00:00:00.000Z",
+          },
+        },
+      });
+      const close = vi.fn();
+      const stopJobs = vi.fn(async () => ({
+        attempted,
+        confirmed: true,
+        stoppedJobIds: attempted ? ["wc_job_recovered"] : [],
+      }));
+      routes.bind(
+        base.thread.id,
+        binding,
+        {
+          close,
+          handle: async () => undefined,
+          hasPendingStopWork: () => false,
+          stopJobs,
+        },
+        routeOwnerRunId,
+      );
+
+      yield* harness.start;
+
+      expect(stopJobs).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+      expect(harness.projection().thread.remoteStopStatus?.state).toBe(expectedState);
+      expect(harness.projection().thread.remoteStopStatus?.needsAttention).toBe(
+        expectedNeedsAttention,
+      );
+      expect(harness.projection().thread.remoteStopStatus?.runId).toBe(persistedRunId);
+    }),
+);
+
 effectIt.effect("retries abandoned-turn cleanup without failing the continuation early", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({

@@ -87,6 +87,24 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
     ),
   );
 
+const hasDurableRemoteWorkspaceStopFailure = (cause: Cause.Cause<unknown>) =>
+  Cause.findErrorOption(cause).pipe(
+    Option.exists(
+      (error) =>
+        isOrchestrationEffectExecutionError(error) &&
+        ProviderTurnControlService.isRemoteWorkspaceStopError(error.cause) &&
+        error.cause.reason === "unconfirmed" &&
+        error.cause.needsAttention === true,
+    ),
+  );
+
+const mustRetryUntilSettled = (
+  request: EffectOutbox.OrchestrationEffectV2["request"],
+  cause: Cause.Cause<unknown>,
+) =>
+  (ownsStartingRun(request) && !cannotSettleRun(cause)) ||
+  (request.type === "remote-workspace.stop" && !hasDurableRemoteWorkspaceStopFailure(cause));
+
 export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
     effect: EffectOutbox.OrchestrationEffectV2,
@@ -1055,6 +1073,7 @@ export const layerWithOptions = (
         cause: Cause.Cause<unknown>,
         updatedRequest?: EffectOutbox.OrchestrationEffectRequestV2,
       ) =>
+        effect.request.type === "remote-workspace.stop" ||
         EffectOutbox.REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS.some(
           (effectType) => effectType === effect.request.type,
         )
@@ -1177,9 +1196,8 @@ export const layerWithOptions = (
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : terminalFailure ||
-                (effect.attemptCount >= maxAttempts &&
-                  (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause)))
+            : !mustRetryUntilSettled(effect.request, exit.cause) &&
+                (terminalFailure || effect.attemptCount >= maxAttempts)
               ? yield* outbox
                   .fail({
                     effectId: effect.id,
