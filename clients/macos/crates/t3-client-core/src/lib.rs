@@ -642,6 +642,35 @@ struct DraftDispatch {
 #[derive(uniffi::Object)]
 pub struct PreparedMessage(Mutex<Option<DraftDispatch>>);
 
+struct RichDraftDispatch {
+    environment_id: String,
+    thread_id: String,
+    text: String,
+    revision: Option<DraftRevision>,
+    cache: Arc<Mutex<CacheStore>>,
+}
+
+impl RichDraftDispatch {
+    fn clear_draft(self) -> bool {
+        match self.revision {
+            Some(revision) => self
+                .cache
+                .lock()
+                .ok()
+                .and_then(|mut cache| {
+                    cache
+                        .clear_sent_draft(&self.environment_id, &self.thread_id, &self.text, revision)
+                        .ok()
+                })
+                .unwrap_or(false),
+            None => true,
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct PreparedRichMessage(BoundOperation<RichDraftDispatch>);
+
 struct SessionTicket<T> {
     origin: Arc<()>,
     payload: Mutex<Option<T>>,
@@ -1297,21 +1326,50 @@ impl T3ClientCore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_message_json(
+    pub fn prepare_rich_message(
         &self,
         environment_id: String,
         thread_id: String,
-        message_id: String,
         text: String,
+    ) -> Result<Arc<PreparedRichMessage>, CoreError> {
+        let (origin, handle) = self.bound_handle(&environment_id)?;
+        let revision = if text.is_empty() {
+            None
+        } else {
+            let rev = self
+                .cache
+                .lock()
+                .map_err(lock_err)?
+                .draft_revision(&environment_id, &thread_id, &text)?
+                .ok_or_else(|| CoreError::InvalidArgument {
+                    message: "The saved draft changed. Reopen the thread before sending.".into(),
+                })?;
+            Some(rev)
+        };
+        let dispatch = RichDraftDispatch {
+            environment_id,
+            thread_id,
+            text,
+            revision,
+            cache: self.cache.clone(),
+        };
+        Ok(Arc::new(PreparedRichMessage(SessionTicket {
+            origin,
+            payload: Mutex::new(Some((handle, dispatch))),
+        })))
+    }
+
+    /// Dispatches a prepared rich message and clears its saved draft transactionally via
+    /// `clear_sent_draft`. Returns `false` after server ACK if the saved draft had to be kept.
+    pub fn dispatch_prepared_rich_message(
+        &self,
+        prepared: Arc<PreparedRichMessage>,
+        message_id: String,
         attachments_json: String,
         dispatch_mode: String,
         target_run_id: Option<String>,
-    ) -> Result<(), CoreError> {
-        let (active_env, handle) = self.active_env_and_handle()?;
-        if active_env != environment_id {
-            return Err(CoreError::NotConnected);
-        }
+    ) -> Result<bool, CoreError> {
+        let (handle, send) = self.claim(&prepared.0)?;
         let attachments: Vec<serde_json::Value> = serde_json::from_str(&attachments_json)
             .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
         let mode = match dispatch_mode.as_str() {
@@ -1325,9 +1383,9 @@ impl T3ClientCore {
             _ => t3_wire::DispatchMode::StartImmediately,
         };
         let cmd = t3_wire::DispatchMessageCommand::with_details(
-            thread_id,
+            send.thread_id.clone(),
             message_id,
-            text,
+            send.text.clone(),
             attachments,
             mode,
         );
@@ -1336,7 +1394,7 @@ impl T3ClientCore {
         let _ = self
             .runtime
             .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, payload))?;
-        Ok(())
+        Ok(send.clear_draft())
     }
 
     pub fn open_stream_json(

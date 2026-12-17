@@ -30,8 +30,15 @@ private func checkModelSelectionAndEffort() {
     precondition(workTarget.effortOptionId == "reasoningEffort" && workTarget.displayModelName == "GPT-5")
     precondition(workTarget.preservedOptions == workSel.options)
     precondition(ThreadModelSelectionResolver.isSelected(providerInstanceId: "codex-work", driver: "codex", modelSlug: "gpt-5", in: workSel))
+    precondition(!ThreadModelSelectionResolver.shouldDispatchModelChange(providerInstanceId: "codex-work", driver: "codex", modelSlug: "gpt-5", in: workSel))
+    precondition(ThreadModelSelectionResolver.shouldDispatchModelChange(providerInstanceId: "codex-personal", driver: "codex", modelSlug: "gpt-5", in: workSel))
+    precondition(ThreadModelSelectionResolver.shouldDispatchModelChange(providerInstanceId: "codex-work", driver: "codex", modelSlug: "gpt-6.3-astra", in: workSel))
     precondition(!ThreadModelSelectionResolver.isSelected(providerInstanceId: "codex-personal", driver: "codex", modelSlug: "gpt-5", in: workSel))
     precondition(ThreadModelSelectionResolver.effort(from: workSel).level == .high)
+    // Codex and non-Claude providers must never offer `.max`; Claude offers both `.xhigh` and `.max`.
+    precondition(ThreadModelSelectionResolver.availableEfforts(for: workTarget) == [.auto, .low, .medium, .high, .xhigh])
+    precondition(!ThreadModelSelectionResolver.availableEfforts(for: workTarget).contains(.max))
+    precondition(ThreadModelSelectionResolver.availableEfforts(for: nil) == [.auto, .low, .medium, .high, .xhigh])
 
     // Verify every menu effort level round-trips distinctly through wireValue and parse (xhigh != max).
     precondition(ReasoningEffortLevel.xhigh.label == "Extra High" && ReasoningEffortLevel.xhigh.wireValue == "xhigh")
@@ -61,6 +68,7 @@ private func checkModelSelectionAndEffort() {
     let claudeTarget = ThreadModelSelectionResolver.resolveTarget(selection: claudeSel, providers: providers)!
     precondition(claudeTarget.providerInstanceId == "claude-main" && claudeTarget.effortOptionId == "effort")
     precondition(claudeTarget.preservedOptions == claudeSel.options)
+    precondition(ThreadModelSelectionResolver.availableEfforts(for: claudeTarget) == [.auto, .low, .medium, .high, .xhigh, .max])
     let claudeEffort = ThreadModelSelectionResolver.effort(from: claudeSel)
     precondition(claudeEffort.level == .max && claudeEffort.label == "Max" && claudeEffort.level?.wireValue == "max")
 
@@ -77,6 +85,7 @@ private func checkModelSelectionAndEffort() {
         options: [.init(id: "thought_level", value: .text("minimal"))]
     )
     let customTarget = ThreadModelSelectionResolver.resolveTarget(selection: customSel, providers: providers)!
+    precondition(!ThreadModelSelectionResolver.availableEfforts(for: customTarget).contains(.max))
     precondition(customTarget.providerInstanceId == "agy-1" && customTarget.model == "gemini-4-neon" && customTarget.effortOptionId == "thought_level")
     let customEffort = ThreadModelSelectionResolver.effort(from: customSel)
     precondition(customEffort.level == nil && customEffort.label == "minimal" && customEffort.isExplicit)

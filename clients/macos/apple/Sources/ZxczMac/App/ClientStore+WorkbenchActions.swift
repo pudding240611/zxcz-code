@@ -237,9 +237,10 @@ extension ClientStore {
         let environmentId = visit.origin.environment
         guard activeProfile?.environmentId == environmentId else { return nil }
         guard let session = beginRichSend(on: visit, secondary: secondary) else { return nil }
-        let threadId = session.draft.visit.origin.thread
-        let text = session.draft.text
+        let origin = session.draft.visit.origin
+        let threadId = origin.thread
         let sendImages = session.images
+        let prepared = session.prepared
         let generation = connectionGeneration
         return Task {
             guard self.connectionGeneration == generation,
@@ -252,7 +253,7 @@ extension ClientStore {
                     environmentId: environmentId,
                     on: generation,
                     threadId: threadId,
-                    text: text,
+                    prepared: prepared,
                     images: sendImages,
                     dispatchMode: dispatchMode,
                     targetRunId: targetRunId
@@ -264,12 +265,11 @@ extension ClientStore {
                     self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
                 }
             } catch {
-                let stillViewing = self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
+                self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
                 if self.connectionGeneration == generation,
                    self.activeProfile?.environmentId == environmentId,
-                   !(error is CancellationError),
-                   (!secondary || stillViewing) {
-                    self.showPaneError(error.localizedDescription, secondary: secondary)
+                   !(error is CancellationError) {
+                    self.reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
                 }
             }
         }
@@ -279,7 +279,7 @@ extension ClientStore {
         environmentId: String,
         on generation: UUID,
         threadId: String,
-        text: String,
+        prepared: PreparedRichMessage,
         images: [PendingImageAttachment],
         dispatchMode: String,
         targetRunId: String?
@@ -326,28 +326,13 @@ extension ClientStore {
         let attachJson = String(data: attachData, encoding: .utf8) ?? "[]"
         let core = self.core
         return try await Task.detached(priority: .userInitiated) {
-            try core.dispatchMessageJson(
-                environmentId: environmentId,
-                threadId: threadId,
+            try core.dispatchPreparedRichMessage(
+                prepared: prepared,
                 messageId: messageId,
-                text: text,
                 attachmentsJson: attachJson,
                 dispatchMode: dispatchMode,
                 targetRunId: targetRunId
             )
-            if text.isEmpty {
-                return true
-            }
-            do {
-                let saved = try core.loadDraft(environmentId: environmentId, threadId: threadId)
-                if saved == nil || saved == text {
-                    try core.saveDraft(environmentId: environmentId, threadId: threadId, text: "")
-                    return true
-                }
-                return false
-            } catch {
-                return false
-            }
         }.value
     }
 

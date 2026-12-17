@@ -27,6 +27,12 @@ private final class Pair: PreparedPairing, @unchecked Sendable {
 private final class Seen: PreparedThreadAction, @unchecked Sendable {
     var thread = ""
 }
+private final class RichDraft: PreparedRichMessage, @unchecked Sendable {
+    var environmentId = ""
+    var threadId = ""
+    var text = ""
+    var revision: UInt64 = 0
+}
 private enum CommitFault { case none, before, after }
 
 private final class Core: T3ClientCore, @unchecked Sendable {
@@ -65,6 +71,8 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var dispatchMessageError: Error?
     var failEmptyDraftSave = false
     private var storedDrafts: [String: String] = [:]
+    private var storedDraftRevisions: [String: UInt64] = [:]
+    private var nextDraftRevision: UInt64 = 0
     var savedDrafts: [String: String] {
         get { recordsLock.withLock { storedDrafts } }
         set { recordsLock.withLock { storedDrafts = newValue } }
@@ -89,10 +97,14 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
     }
     override func saveDraft(environmentId: String, threadId: String, text: String) throws {
-        if text.isEmpty && recordsLock.withLock({ failEmptyDraftSave }) {
-            throw NSError(domain: "Fixture", code: 91, userInfo: [NSLocalizedDescriptionKey: "disk full clearing draft"])
+        recordsLock.withLock {
+            let key = "\(environmentId):\(threadId)"
+            if storedDrafts[key] != text {
+                nextDraftRevision &+= 1
+                storedDraftRevisions[key] = nextDraftRevision
+            }
+            storedDrafts[key] = text
         }
-        recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] = text }
     }
     override func prepareSecondaryThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
         try prepareThreadOpen(environmentId: environmentId, threadId: threadId)
@@ -212,26 +224,51 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         }
         return "{}"
     }
-    override func dispatchMessageJson(
-        environmentId: String,
-        threadId: String,
+    override func prepareRichMessage(environmentId: String, threadId: String, text: String) throws -> PreparedRichMessage {
+        let revision: UInt64 = try recordsLock.withLock {
+            if text.isEmpty { return 0 }
+            let key = "\(environmentId):\(threadId)"
+            guard storedDrafts[key] == text else {
+                throw NSError(domain: "Fixture", code: 409, userInfo: [NSLocalizedDescriptionKey: "The saved draft changed."])
+            }
+            return storedDraftRevisions[key] ?? 0
+        }
+        let prepared = RichDraft(noPointer: .init())
+        prepared.environmentId = environmentId
+        prepared.threadId = threadId
+        prepared.text = text
+        prepared.revision = revision
+        return prepared
+    }
+    override func dispatchPreparedRichMessage(
+        prepared: PreparedRichMessage,
         messageId: String,
-        text: String,
         attachmentsJson: String,
         dispatchMode: String,
         targetRunId: String?
-    ) throws {
+    ) throws -> Bool {
         if let err = recordsLock.withLock({ dispatchMessageError }) {
             throw err
         }
-        recordsLock.withLock {
+        let draft = prepared as! RichDraft
+        return recordsLock.withLock {
             recordedDispatchedMessages.append((
-                env: environmentId,
-                threadId: threadId,
-                text: text,
+                env: draft.environmentId,
+                threadId: draft.threadId,
+                text: draft.text,
                 attachmentsJson: attachmentsJson,
                 dispatchMode: dispatchMode
             ))
+            if draft.text.isEmpty { return true }
+            if failEmptyDraftSave { return false }
+            let key = "\(draft.environmentId):\(draft.threadId)"
+            guard storedDrafts[key] == draft.text, (storedDraftRevisions[key] ?? 0) == draft.revision else {
+                return false
+            }
+            nextDraftRevision &+= 1
+            storedDraftRevisions[key] = nextDraftRevision
+            storedDrafts[key] = ""
+            return true
         }
     }
 }
@@ -1013,7 +1050,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
               pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
               visibleItemCount: 0, updatedAt: nil)
     }
-    var shell = store.sidebar; shell.status = .live; shell.threads = [row("t1"), row("t2")]
+    var shell = store.sidebar; shell.status = .live; shell.threads = [row("t1"), row("t2"), row("t3")]
     obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
     obs.onSidebarUpdated(view: shell)
     await drainObserver()
@@ -1086,6 +1123,12 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(core.modelEdits[1].effort == "xhigh" && core.modelEdits[1].preservedOptions == sel2.options)
     precondition(core.modelEdits[2].effort == nil && core.modelEdits[2].preservedOptions == sel2.options)
 
+    // Reselecting the already-selected model is a no-op so options are never wiped; switching models dispatches.
+    precondition(store.selectActiveThreadModel(providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5") == nil)
+    precondition(core.modelEdits.count == 3)
+    await store.selectActiveThreadModel(providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra")?.value
+    precondition(core.modelEdits.count == 4 && core.modelEdits[3].model == "gpt-6.3-astra" && core.modelEdits[3].preservedOptions.isEmpty)
+
     core.actionDispatchError = NSError(domain: "Fixture", code: 500, userInfo: [NSLocalizedDescriptionKey: "policy rejected auto mode"])
     await store.setActiveThreadRuntimeMode("auto")?.value
     precondition(store.errorBanner?.contains("policy rejected auto mode") == true)
@@ -1137,6 +1180,45 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(!store.composer.isSending && store.pendingAttachments(for: visit1).isEmpty)
     precondition(store.composer.text == "retry me")
     precondition(store.errorBanner?.contains("saved draft could not be cleared") == true)
+    store.errorBanner = nil
+
+    // Offscreen draft-clear failure retains the warning by origin until the user revisits the thread.
+    let offscreenGate = Gate()
+    core.setRpcGate(offscreenGate)
+    core.failEmptyDraftSave = true
+    precondition(store.appendAttachments([img], on: visit1))
+    let offscreenClearSend = store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)!
+    await offscreenGate.waitUntilStarted()
+    await store.selectThread("t2")?.value
+    core.setRpcGate(nil)
+    offscreenGate.finish()
+    await offscreenClearSend.value
+    core.failEmptyDraftSave = false
+    precondition(store.errorBanner == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text == "retry me")
+    precondition(store.errorBanner?.contains("saved draft could not be cleared") == true)
+    store.errorBanner = nil
+
+    // Offscreen secondary rich-send failure is retained by origin and shown when returning to that thread.
+    await store.selectSecondaryThread("t2")?.value
+    let secVisit2 = store.secondaryComposer.visit!
+    store.editSecondaryDraft("sec unsent", on: secVisit2)
+    precondition(store.appendAttachments([img], on: secVisit2, secondary: true))
+    let secGate = Gate()
+    core.setRpcGate(secGate)
+    core.dispatchMessageError = NSError(domain: "Fixture", code: 503, userInfo: [NSLocalizedDescriptionKey: "secondary failed offscreen"])
+    let secSend = store.submitRichMessage(on: secVisit2, dispatchMode: "start_immediately", targetRunId: nil, secondary: true)!
+    await secGate.waitUntilStarted()
+    await store.selectSecondaryThread("t3")?.value
+    core.setRpcGate(nil)
+    secGate.finish()
+    await secSend.value
+    core.dispatchMessageError = nil
+    precondition(store.secondaryError == nil)
+    await store.selectSecondaryThread("t2")?.value
+    precondition(store.secondaryComposer.text == "sec unsent")
+    precondition(store.secondaryError?.contains("secondary failed offscreen") == true)
 }
 
 try await check()

@@ -91,6 +91,7 @@ final class ClientStore {
     private(set) var secondaryComposer = ComposerDraftState()
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryError: String?
+    private var pendingThreadErrors: [ComposerDraftState.Origin: String] = [:]
     private var secondaryVisitId: UInt64?
     private var secondaryDiffState = ThreadDiffState<FfiParsedDiff>()
     var secondaryDiff: FfiParsedDiff? { secondaryDiffState.value }
@@ -343,6 +344,7 @@ final class ClientStore {
         secondaryAttachments.reset()
         secondaryDiffState.reset()
         secondaryError = nil
+        pendingThreadErrors.removeAll()
         diff.reset()
         proposals = []
         proposalsProjectId = nil
@@ -430,6 +432,9 @@ final class ClientStore {
             activeThread = nil
             activeThreadRows.clear()
             diff.reset()
+            if let origin, let retainedError = pendingThreadErrors.removeValue(forKey: origin) {
+                errorBanner = retainedError
+            }
             return perform(on: connectionGeneration, { [core] in
                 try core.openPreparedThread(open: open)
                 if let seen { try core.dispatchPreparedThreadAction(action: seen) }
@@ -463,7 +468,7 @@ final class ClientStore {
             secondaryComposer.open(origin, draft: draft)
             secondaryAttachments.open(secondaryComposer.visit)
             secondaryDiffState.reset()
-            secondaryError = nil
+            secondaryError = origin.flatMap { pendingThreadErrors.removeValue(forKey: $0) }
             return perform(on: connectionGeneration, { [core] in try core.openPreparedThread(open: open) }) { result in
                 if self.secondaryVisitId == visit, case .failure(let error) = result {
                     self.secondaryError = error.localizedDescription
@@ -508,6 +513,27 @@ final class ClientStore {
         dispatch(on: connectionGeneration, secondary: secondary) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: threadId, edit: change)
         }
+    }
+
+    @discardableResult
+    func selectActiveThreadModel(
+        providerInstanceId: String,
+        driver: String,
+        model: String
+    ) -> Task<Void, Never>? {
+        guard ThreadModelSelectionResolver.shouldDispatchModelChange(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            modelSlug: model,
+            in: activeThread?.modelSelection?.descriptor
+        ) else {
+            return nil
+        }
+        return setActiveThreadModel(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model
+        )
     }
 
     @discardableResult
@@ -781,6 +807,7 @@ final class ClientStore {
         let draft: ComposerDraftState.Submission
         let attachments: ComposerAttachmentStore<PendingImageAttachment>.Submission
         let images: [PendingImageAttachment]
+        let prepared: PreparedRichMessage
     }
 
     func pendingAttachments(for visit: ComposerDraftState.Visit?, secondary: Bool = false) -> [PendingImageAttachment] {
@@ -845,10 +872,26 @@ final class ClientStore {
             _ = finishSubmission(draftSubmission, cleared: false, secondary: secondary)
             return nil
         }
+        let prepared: PreparedRichMessage
+        do {
+            prepared = try core.prepareRichMessage(
+                environmentId: visit.origin.environment,
+                threadId: visit.origin.thread,
+                text: draftSubmission.text
+            )
+        } catch {
+            _ = secondary
+                ? secondaryAttachments.finishSend(started.submission, cleared: false)
+                : primaryAttachments.finishSend(started.submission, cleared: false)
+            _ = finishSubmission(draftSubmission, cleared: false, secondary: secondary)
+            reportThreadError(error.localizedDescription, for: visit.origin, secondary: secondary)
+            return nil
+        }
         return RichSendSession(
             draft: draftSubmission,
             attachments: started.submission,
-            images: started.items
+            images: started.items,
+            prepared: prepared
         )
     }
 
@@ -862,17 +905,22 @@ final class ClientStore {
         _ = secondary
             ? secondaryAttachments.finishSend(session.attachments, cleared: dispatched)
             : primaryAttachments.finishSend(session.attachments, cleared: dispatched)
+        let origin = session.draft.visit.origin
         let cleared = dispatched && draftCleared
         let stillViewingOrigin = finishSubmission(session.draft, cleared: cleared, secondary: secondary)
-        if dispatched && !draftCleared && stillViewingOrigin {
-            let origin = session.draft.visit.origin
-            do {
-                let saved = try core.loadDraft(environmentId: origin.environment, threadId: origin.thread)
-                if secondary { secondaryComposer.reloadSaved(saved ?? "") }
-                else { composer.reloadSaved(saved ?? "") }
-            } catch { /* Keep the recoverable draft in the composer. */ }
-            showPaneError(
+        if cleared {
+            pendingThreadErrors.removeValue(forKey: origin)
+        } else if dispatched && !draftCleared {
+            if stillViewingOrigin {
+                do {
+                    let saved = try core.loadDraft(environmentId: origin.environment, threadId: origin.thread)
+                    if secondary { secondaryComposer.reloadSaved(saved ?? "") }
+                    else { composer.reloadSaved(saved ?? "") }
+                } catch { /* Keep the recoverable draft in the composer. */ }
+            }
+            reportThreadError(
                 "Message sent. The saved draft could not be cleared safely; check the conversation before sending again.",
+                for: origin,
                 secondary: secondary
             )
         }
@@ -894,6 +942,19 @@ final class ClientStore {
 
     func showPaneError(_ message: String, secondary: Bool) {
         if secondary { secondaryError = message } else { errorBanner = message }
+    }
+
+    func reportThreadError(_ message: String, for origin: ComposerDraftState.Origin, secondary: Bool) {
+        guard activeProfile?.environmentId == origin.environment else { return }
+        if composer.visit?.origin == origin {
+            pendingThreadErrors.removeValue(forKey: origin)
+            showPaneError(message, secondary: false)
+        } else if secondaryComposer.visit?.origin == origin {
+            pendingThreadErrors.removeValue(forKey: origin)
+            showPaneError(message, secondary: true)
+        } else {
+            pendingThreadErrors[origin] = message
+        }
     }
 
     func clearSecondaryError() {
@@ -938,17 +999,26 @@ final class ClientStore {
         }) { result in
             switch result {
             case .success(let cleared):
-                guard self.finishSubmission(submission, cleared: cleared, secondary: secondary), !cleared else { return }
-                do {
-                    let saved = try self.core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
-                    if secondary { self.secondaryComposer.reloadSaved(saved ?? "") }
-                    else { self.composer.reloadSaved(saved ?? "") }
-                } catch { /* Keep the recoverable draft in the composer. */ }
-                self.showPaneError("Message sent. The saved draft could not be cleared safely; check the conversation before sending again.", secondary: secondary)
-            case .failure(let error):
-                if self.finishSubmission(submission, cleared: false, secondary: secondary) {
-                    self.showPaneError(error.localizedDescription, secondary: secondary)
+                let stillViewing = self.finishSubmission(submission, cleared: cleared, secondary: secondary)
+                if cleared {
+                    self.pendingThreadErrors.removeValue(forKey: visit.origin)
+                    return
                 }
+                if stillViewing {
+                    do {
+                        let saved = try self.core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
+                        if secondary { self.secondaryComposer.reloadSaved(saved ?? "") }
+                        else { self.composer.reloadSaved(saved ?? "") }
+                    } catch { /* Keep the recoverable draft in the composer. */ }
+                }
+                self.reportThreadError(
+                    "Message sent. The saved draft could not be cleared safely; check the conversation before sending again.",
+                    for: visit.origin,
+                    secondary: secondary
+                )
+            case .failure(let error):
+                _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
+                self.reportThreadError(error.localizedDescription, for: visit.origin, secondary: secondary)
             }
         }
     }

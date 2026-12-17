@@ -239,3 +239,51 @@ fn prepare_user_input_response_and_dismiss_enforce_session_scope_and_payloads() 
     assert!(matches!(core.dispatch_prepared_thread_action(stale_respond), Err(CoreError::NotConnected)));
     assert!(matches!(core.dispatch_prepared_thread_action(stale_dismiss), Err(CoreError::NotConnected)));
 }
+
+#[test]
+fn prepare_rich_message_uses_transactional_draft_revision_and_session_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("rich-draft.sqlite");
+    let core = T3ClientCore::new(db_path.to_string_lossy().into_owned()).unwrap();
+    let mut peer = CacheStore::open(&db_path).unwrap();
+
+    // Disconnected core rejects preparation.
+    assert!(matches!(
+        core.prepare_rich_message("A".into(), "t-1".into(), "hello".into()),
+        Err(CoreError::NotConnected)
+    ));
+
+    select_fixture(&core, "A");
+    // Missing saved draft rejects non-empty rich send, while empty text (image-only) succeeds.
+    assert!(matches!(
+        core.prepare_rich_message("A".into(), "t-1".into(), "unsaved".into()),
+        Err(CoreError::InvalidArgument { .. })
+    ));
+    let image_only = core.prepare_rich_message("A".into(), "t-1".into(), String::new()).unwrap();
+    let (_, img_dispatch) = core.claim(&image_only.0).unwrap();
+    assert!(img_dispatch.revision.is_none() && img_dispatch.clear_draft());
+
+    // Capturing revision before a concurrent peer ABA write preserves the peer's draft on clear.
+    core.save_draft("A".into(), "t-1".into(), "original".into()).unwrap();
+    let guarded = core.prepare_rich_message("A".into(), "t-1".into(), "original".into()).unwrap();
+    peer.save_draft("A", "t-1", "replacement").unwrap();
+    peer.save_draft("A", "t-1", "original").unwrap();
+    let (_, guarded_dispatch) = core.claim(&guarded.0).unwrap();
+    assert!(!guarded_dispatch.clear_draft(), "ABA peer write must not be deleted");
+    assert_eq!(core.load_draft("A".into(), "t-1".into()).unwrap().as_deref(), Some("original"));
+
+    // An untouched draft revision clears atomically.
+    let untouched = core.prepare_rich_message("A".into(), "t-1".into(), "original".into()).unwrap();
+    let (_, untouched_dispatch) = core.claim(&untouched.0).unwrap();
+    assert!(untouched_dispatch.clear_draft());
+    assert!(core.load_draft("A".into(), "t-1".into()).unwrap().is_none());
+
+    // Reconnecting invalidates a previously prepared rich message.
+    core.save_draft("A".into(), "t-1".into(), "stale".into()).unwrap();
+    let stale = core.prepare_rich_message("A".into(), "t-1".into(), "stale".into()).unwrap();
+    select_fixture(&core, "A");
+    assert!(matches!(
+        core.dispatch_prepared_rich_message(stale, "msg:1".into(), "[]".into(), "start_immediately".into(), None),
+        Err(CoreError::NotConnected)
+    ));
+}

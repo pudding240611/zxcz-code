@@ -409,8 +409,8 @@ private struct WorkspaceSessionPane: View {
                                 in: selection
                             )
                             Button {
-                                guard owns(visit), canAct else { return }
-                                store.setActiveThreadModel(
+                                guard owns(visit), canAct, !selected else { return }
+                                store.selectActiveThreadModel(
                                     providerInstanceId: provider.instanceId,
                                     driver: provider.driver,
                                     model: model.slug
@@ -489,7 +489,7 @@ private struct WorkspaceSessionPane: View {
             .help(isPlan ? "Switch to Build (Default) mode" : "Switch to Plan mode")
 
             Menu {
-                ForEach(ReasoningEffortLevel.allCases) { level in
+                ForEach(ThreadModelSelectionResolver.availableEfforts(for: modelTarget)) { level in
                     Button {
                         guard owns(visit), canAct, let target = modelTarget else { return }
                         store.setActiveThreadModelWithEffort(

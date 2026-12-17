@@ -48,6 +48,13 @@ enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Sendable {
         case .max: return "Max"
         }
     }
+    static func availableCases(forDriver driver: String?) -> [ReasoningEffortLevel] {
+        if driver == "claudeAgent" {
+            return [.auto, .low, .medium, .high, .xhigh, .max]
+        }
+        return [.auto, .low, .medium, .high, .xhigh]
+    }
+
     static func parse(_ raw: String) -> ReasoningEffortLevel? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "low": return .low
@@ -145,6 +152,16 @@ enum ThreadModelSelectionResolver {
         if let model = selection?.model.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty { return model }
         if let fallback = fallbackLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty { return fallback }
         return "Select Model"
+    }
+
+    static func availableEfforts(for target: ResolvedThreadModelTarget?) -> [ReasoningEffortLevel] {
+        ReasoningEffortLevel.availableCases(forDriver: target?.driver)
+    }
+
+    static func shouldDispatchModelChange(
+        providerInstanceId: String, driver: String, modelSlug: String, in selection: ThreadModelSelectionDescriptor?
+    ) -> Bool {
+        !isSelected(providerInstanceId: providerInstanceId, driver: driver, modelSlug: modelSlug, in: selection)
     }
 
     static func isSelected(
