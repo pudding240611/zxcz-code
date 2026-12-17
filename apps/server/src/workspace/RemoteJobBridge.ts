@@ -3379,9 +3379,6 @@ export function createRemoteJobTracker(input: {
         markJobContradicted(contradictedId);
       }
     }
-    if (state.uncertainExecute) {
-      markUncertainExecute();
-    }
     if (
       typeof state.uncertainExecuteDeadlineMs === "number" &&
       state.uncertainExecuteDeadlineMs > 0
@@ -3391,6 +3388,15 @@ export function createRemoteJobTracker(input: {
         uncertainExecuteDeadlineMs,
         state.uncertainExecuteDeadlineMs,
       );
+    } else if (state.uncertainExecute) {
+      markUncertainExecute();
+      if ((state.inFlightExecutes?.length ?? 0) === 0) {
+        // Conservatively restart execute settlement grace when adopting uncertainExecute without an explicit deadline (e.g. after a crash/restart).
+        uncertainExecuteDeadlineMs = Math.max(
+          uncertainExecuteDeadlineMs,
+          performance.now() + executeRecoveryGraceMs,
+        );
+      }
     }
     if (state.uncertainMutation) {
       uncertainMutation = true;
@@ -4188,14 +4194,14 @@ export function createRemoteJobTracker(input: {
         ? "Remote file mutation is still in flight; could not confirm workspace is idle."
         : uncertainMutation
           ? "Remote file mutation did not confirm completion; could not confirm workspace is idle."
-          : hasPendingExecuteGrace()
-            ? "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace."
-            : discoveryFailed || !allUncertainResolved
-              ? "Remote runner could not confirm whether the interrupted command left a running job."
-              : observeUnavailable
-                ? `Remote runner cannot confirm terminal state for ${unconfirmedIds.size} job(s): observe_jobs is unavailable.`
-                : activeIds.size > 0
-                  ? `Remote workspace still has active remote job(s): ${Array.from(activeIds).join(", ")}.`
+          : activeIds.size > 0
+            ? `Remote workspace still has active remote job(s): ${Array.from(activeIds).join(", ")}.`
+            : hasPendingExecuteGrace()
+              ? "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace."
+              : discoveryFailed || !allUncertainResolved
+                ? "Remote runner could not confirm whether the interrupted command left a running job."
+                : observeUnavailable
+                  ? `Remote runner cannot confirm terminal state for ${unconfirmedIds.size} job(s): observe_jobs is unavailable.`
                   : `Remote runner did not confirm terminal state for ${unconfirmedIds.size} job(s): ${Array.from(unconfirmedIds).join(", ")}.`;
     return {
       attempted: true,
