@@ -479,8 +479,14 @@ export class RemoteRoutes {
     };
   }
 
-  private persistState(): void {
-    if (!this.persistence || this.corruptedPersistedState) return;
+  private persistState(options?: { readonly throwOnFailure?: boolean }): void {
+    if (this.corruptedPersistedState) {
+      if (options?.throwOnFailure) {
+        throw new Error(CORRUPTED_STATE_LOCK_ERROR);
+      }
+      return;
+    }
+    if (!this.persistence) return;
     const records: Array<PersistedUnsettledRemoteWorkspace> = [];
     const seenThreads = new Set<ThreadId>();
     const consider = (threadId: ThreadId, entry: RouteEntry) => {
@@ -505,10 +511,14 @@ export class RemoteRoutes {
     for (const [threadId, pending] of this.pendingStopEntries.entries()) {
       consider(threadId, pending);
     }
+    if (options?.throwOnFailure) {
+      this.persistence.save(records);
+      return;
+    }
     try {
       this.persistence.save(records);
     } catch {
-      // Keep in-memory locks authoritative even if state disk flush fails transiently.
+      // Keep in-memory locks authoritative even if a post-dispatch disk flush fails transiently.
     }
   }
 
@@ -1005,12 +1015,27 @@ export class RemoteRoutes {
       needsReconcile: false,
       unsubscribeStateChange: undefined,
     };
-    entry.unsubscribeStateChange = proxy.onStateChange?.(() => {
-      this.persistState();
+    entry.unsubscribeStateChange = proxy.onStateChange?.((options) => {
+      this.persistState({ throwOnFailure: options?.requireDurable === true });
     });
     this.routes.set(thread, entry);
     if (this.entryHasPendingWork(entry)) {
-      this.persistState();
+      try {
+        this.persistState({ throwOnFailure: true });
+      } catch (error) {
+        entry.unsubscribeStateChange?.();
+        entry.unsubscribeStateChange = undefined;
+        this.routes.set(thread, null);
+        if (priorPending !== undefined) {
+          this.pendingStopEntries.set(thread, priorPending);
+          if (priorPending.binding.access === "write") {
+            this.writers.set(target, priorPending.lease);
+          }
+        } else if (binding.access === "write" && this.writers.get(target) === lease) {
+          this.writers.delete(target);
+        }
+        throw error;
+      }
     }
     return () => {
       if (entry.released) return;

@@ -60,6 +60,7 @@ import {
   RemoteRoutes,
   type RemoteBinding,
 } from "./RemoteBinding.ts";
+import type { PersistedUnsettledRemoteWorkspace } from "./RemotePersistence.ts";
 import { connectWorkspace } from "./RemotePolicy.ts";
 
 const PROJECT_ID = ProjectId.make("proj-remote-restart");
@@ -110,8 +111,13 @@ const setupRemoteFixture = Effect.fn("RemoteRestartReconciliation.setupFixture")
 interface RunnerController {
   jobState: "running" | "completed" | "stopped";
   stopTransitionsToStopped: boolean;
+  observeMode: "normal" | "http_503" | "transient_envelope";
+  exposeObserveJobs: boolean;
+  listJobsEmpty: boolean;
+  readonly dispatchedTools: string[];
   readonly observedJobIds: string[];
   readonly stoppedJobIds: string[];
+  onToolCall?: ((name: string) => void) | undefined;
   readonly transport: typeof fetch;
 }
 
@@ -119,6 +125,10 @@ function makeMockRunner(jobId: string, initialState: "running" | "completed" = "
   const controller: RunnerController = {
     jobState: initialState,
     stopTransitionsToStopped: false,
+    observeMode: "normal",
+    exposeObserveJobs: true,
+    listJobsEmpty: false,
+    dispatchedTools: [],
     observedJobIds: [],
     stoppedJobIds: [],
     transport: (async (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -147,19 +157,34 @@ function makeMockRunner(jobId: string, initialState: "running" | "completed" = "
                 inputSchema: { type: "object", properties: { project: { type: "string" } } },
               },
               {
+                name: "write_project_file",
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    project: { type: "string" },
+                    path: { type: "string" },
+                    content: { type: "string" },
+                  },
+                },
+              },
+              {
                 name: "run_shell",
                 inputSchema: {
                   type: "object",
                   properties: { project: { type: "string" }, command: { type: "string" } },
                 },
               },
-              {
-                name: "observe_jobs",
-                inputSchema: {
-                  type: "object",
-                  properties: { items: { type: "array" } },
-                },
-              },
+              ...(controller.exposeObserveJobs
+                ? [
+                    {
+                      name: "observe_jobs",
+                      inputSchema: {
+                        type: "object",
+                        properties: { items: { type: "array" } },
+                      },
+                    },
+                  ]
+                : []),
               {
                 name: "stop_job",
                 inputSchema: {
@@ -181,11 +206,22 @@ function makeMockRunner(jobId: string, initialState: "running" | "completed" = "
       if (req.method === "tools/call") {
         const name = req.params?.name;
         const args = req.params?.arguments ?? {};
+        if (typeof name === "string") {
+          controller.dispatchedTools.push(name);
+          controller.onToolCall?.(name);
+        }
         if (name === "list_project_files") {
           return Response.json({
             jsonrpc: "2.0",
             id: req.id,
             result: { content: [{ type: "text", text: "README.md\n" }] },
+          });
+        }
+        if (name === "write_project_file") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text: "written\n" }] },
           });
         }
         if (name === "run_shell") {
@@ -233,6 +269,19 @@ function makeMockRunner(jobId: string, initialState: "running" | "completed" = "
             .map((item) => item.job_id)
             .filter((id): id is string => typeof id === "string");
           controller.observedJobIds.push(...observedIds);
+          if (controller.observeMode === "http_503") {
+            return new Response("Service Unavailable", { status: 503 });
+          }
+          if (controller.observeMode === "transient_envelope") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                isError: true,
+                content: [{ type: "text", text: "temporarily unavailable; retry" }],
+              },
+            });
+          }
           const id = observedIds[0] ?? jobId;
           const text =
             controller.jobState === "running"
@@ -246,7 +295,9 @@ function makeMockRunner(jobId: string, initialState: "running" | "completed" = "
         }
         if (name === "call_runtime_tool" && args.tool === "list_jobs") {
           const text =
-            controller.jobState === "running" ? `running\njob_id: ${jobId}\n` : "No jobs.\n";
+            controller.listJobsEmpty || controller.jobState !== "running"
+              ? "No jobs.\n"
+              : `running\njob_id: ${jobId}\n`;
           return Response.json({
             jsonrpc: "2.0",
             id: req.id,
@@ -904,6 +955,223 @@ effectIt.layer(NodeServices.layer)("Remote workspace restart reconciliation", (i
         const isInternal = yield* makeIsServerInternalPath.pipe(Effect.provide(configLayer));
         expect(yield* isInternal(stateFile)).toBe(true);
         expect(yield* isInternal(`${stateFile}.123.1.tmp`)).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "persists the transition from in-flight execute to tracked job atomically without an empty intermediate snapshot",
+    () =>
+      Effect.gen(function* () {
+        const { stateDir, secretsDir, placeholder } = yield* setupRemoteFixture();
+        const runner = makeMockRunner("wc_job_atomic_1", "running");
+        const baseOptions = makeFileBackedRemoteRoutesOptions({
+          stateDir,
+          secretsDir,
+          transport: runner.transport,
+        });
+        const savedSnapshots: Array<ReadonlyArray<PersistedUnsettledRemoteWorkspace>> = [];
+        let snapshotsAtDispatch = -1;
+        runner.onToolCall = (name) => {
+          if (name === "run_shell") {
+            snapshotsAtDispatch = savedSnapshots.length;
+          }
+        };
+
+        const routes = new RemoteRoutes({
+          ...baseOptions,
+          persistence: {
+            load: () => baseOptions.persistence!.load(),
+            save: (entries) => {
+              savedSnapshots.push(entries.map((entry) => ({ ...entry })));
+              baseOptions.persistence!.save(entries);
+            },
+          },
+        });
+        const thread1 = ThreadId.make("thread-atomic-1");
+        const run1 = RunId.make("run-atomic-1");
+        const proxy = yield* Effect.promise(() =>
+          connectWorkspace(REMOTE_BINDING, "test-remote-token-value", runner.transport),
+        );
+        routes.bind(thread1, REMOTE_BINDING, proxy, run1, {
+          projectId: PROJECT_ID,
+          cwd: placeholder,
+        });
+
+        yield* Effect.promise(() =>
+          proxy.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "sleep 60" } },
+          }),
+        );
+
+        // Reservation was saved before dispatching run_shell, and transition to wc_job_atomic_1 had no empty snapshot.
+        expect(snapshotsAtDispatch).toBe(1);
+        expect(savedSnapshots.length).toBe(2);
+        expect(savedSnapshots.every((snapshot) => snapshot.length === 1)).toBe(true);
+        expect(savedSnapshots[0]![0]).toMatchObject({
+          threadId: thread1,
+          ownerRunId: run1,
+          uncertainExecute: true,
+          activeJobIds: [],
+        });
+        expect(savedSnapshots[1]![0]).toMatchObject({
+          threadId: thread1,
+          ownerRunId: run1,
+          uncertainExecute: false,
+          activeJobIds: ["wc_job_atomic_1"],
+        });
+        proxy.close();
+      }),
+  );
+
+  it.effect("refuses to dispatch remote writes when durable reservation persistence fails", () =>
+    Effect.gen(function* () {
+      const { placeholder } = yield* setupRemoteFixture();
+      const runner = makeMockRunner("wc_job_nondurable_1", "running");
+      const routes = new RemoteRoutes({
+        persistence: {
+          load: () => [],
+          save: () => {
+            throw new Error("ENOSPC: no space left on device");
+          },
+        },
+      });
+      const thread1 = ThreadId.make("thread-nondurable-1");
+      const run1 = RunId.make("run-nondurable-1");
+      const proxy = yield* Effect.promise(() =>
+        connectWorkspace(REMOTE_BINDING, "test-remote-token-value", runner.transport),
+      );
+      const release = routes.bind(thread1, REMOTE_BINDING, proxy, run1, {
+        projectId: PROJECT_ID,
+        cwd: placeholder,
+      });
+
+      runner.dispatchedTools.length = 0;
+
+      yield* Effect.promise(() =>
+        expect(
+          proxy.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "sleep 60" } },
+          }),
+        ).rejects.toThrow(/durable workspace lock state could not be persisted/),
+      );
+
+      yield* Effect.promise(() =>
+        expect(
+          proxy.handle({
+            method: "tools/call",
+            params: {
+              name: "write_project_file",
+              arguments: { path: "note.txt", content: "hello" },
+            },
+          }),
+        ).rejects.toThrow(/durable workspace lock state could not be persisted/),
+      );
+
+      // Neither execute nor file mutation reached the remote runner, and no phantom slot remains.
+      expect(runner.dispatchedTools).toEqual([]);
+      expect(routes.hasPendingStop(thread1)).toBe(false);
+      release();
+    }),
+  );
+
+  it.effect(
+    "keeps known persisted job IDs locked when observe_jobs transiently fails or is unavailable even if list_jobs(running) is empty",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { stateDir, secretsDir, placeholder } = yield* setupRemoteFixture();
+        const runner = makeMockRunner("wc_job_queued_1", "running");
+        const options = makeFileBackedRemoteRoutesOptions({
+          stateDir,
+          secretsDir,
+          transport: runner.transport,
+          connectOptions: { stopTimeoutMs: 1_500 },
+        });
+        const stateFile = path.join(stateDir, remoteWorkspaceStateFile);
+
+        const thread1 = ThreadId.make("thread-transient-1");
+        const thread2 = ThreadId.make("thread-transient-2");
+        const run1 = RunId.make("run-transient-1");
+        const run2 = RunId.make("run-transient-2");
+
+        const routesBeforeRestart = new RemoteRoutes(options);
+        const proxy1 = yield* Effect.promise(() =>
+          connectWorkspace(REMOTE_BINDING, "test-remote-token-value", runner.transport),
+        );
+        routesBeforeRestart.bind(thread1, REMOTE_BINDING, proxy1, run1, {
+          projectId: PROJECT_ID,
+          cwd: placeholder,
+        });
+        yield* Effect.promise(() =>
+          proxy1.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "sleep 60" } },
+          }),
+        );
+        proxy1.close();
+
+        // Simulate restart where the job is queued (absent from running-only list_jobs) and observe_jobs transiently fails.
+        const routesAfterRestart = new RemoteRoutes(options);
+        runner.listJobsEmpty = true;
+        runner.observeMode = "http_503";
+
+        const proxy2 = yield* Effect.promise(() =>
+          connectWorkspace(REMOTE_BINDING, "test-remote-token-value", runner.transport),
+        );
+
+        const http503Result = yield* Effect.promise(() =>
+          routesAfterRestart.reconcileProject(REMOTE_BINDING.remoteProject),
+        );
+        expect(http503Result.confirmed).toBe(false);
+        expect(routesAfterRestart.hasPendingStop(thread1)).toBe(true);
+        expect(yield* fs.exists(stateFile)).toBe(true);
+        expect(() => routesAfterRestart.bind(thread2, REMOTE_BINDING, proxy2, run2)).toThrow(
+          /Remote workspace busy: unsettled remote work/,
+        );
+
+        // Pure transient observe_jobs error envelope + empty running list must also keep the lock.
+        runner.observeMode = "transient_envelope";
+        const transientEnvResult = yield* Effect.promise(() =>
+          routesAfterRestart.reconcileProject(REMOTE_BINDING.remoteProject),
+        );
+        expect(transientEnvResult.confirmed).toBe(false);
+        expect(routesAfterRestart.hasPendingStop(thread1)).toBe(true);
+        expect(() => routesAfterRestart.bind(thread2, REMOTE_BINDING, proxy2, run2)).toThrow(
+          /Remote workspace busy: unsettled remote work/,
+        );
+
+        // Missing observe_jobs + empty running list must also keep the lock.
+        runner.exposeObserveJobs = false;
+        const missingObserveResult = yield* Effect.promise(() =>
+          routesAfterRestart.reconcileProject(REMOTE_BINDING.remoteProject),
+        );
+        expect(missingObserveResult.confirmed).toBe(false);
+        expect(missingObserveResult.detail).toContain("observe_jobs is unavailable");
+        expect(routesAfterRestart.hasPendingStop(thread1)).toBe(true);
+        expect(() => routesAfterRestart.bind(thread2, REMOTE_BINDING, proxy2, run2)).toThrow(
+          /Remote workspace busy: unsettled remote work/,
+        );
+
+        // Only explicit terminal confirmation from observe_jobs releases the writer lock.
+        runner.exposeObserveJobs = true;
+        runner.observeMode = "normal";
+        runner.jobState = "completed";
+        const confirmed = yield* Effect.promise(() =>
+          routesAfterRestart.reconcileProject(REMOTE_BINDING.remoteProject),
+        );
+        expect(confirmed.confirmed).toBe(true);
+        expect(routesAfterRestart.hasPendingStop(thread1)).toBe(false);
+        expect(yield* fs.exists(stateFile)).toBe(false);
+
+        const release2 = routesAfterRestart.bind(thread2, REMOTE_BINDING, proxy2, run2, {
+          projectId: PROJECT_ID,
+          cwd: placeholder,
+        });
+        expect(routesAfterRestart.hasActiveRoute(thread2)).toBe(true);
+        release2();
       }),
   );
 });

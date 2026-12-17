@@ -418,7 +418,9 @@ export interface RemoteWorkspaceProxy {
   readonly reconcilePendingWork?: () => Promise<RemoteStopResult>;
   readonly exportPendingState?: () => RemotePendingWorkState;
   readonly adoptPendingState?: (state: RemotePendingWorkState) => void;
-  readonly onStateChange?: (listener: () => void) => () => void;
+  readonly onStateChange?: (
+    listener: (options?: { readonly requireDurable?: boolean }) => void,
+  ) => () => void;
 }
 
 async function readChunkWithAbort(
@@ -748,7 +750,7 @@ export async function connectWorkspace(
       },
     ];
   });
-  const stateListeners = new Set<() => void>();
+  const stateListeners = new Set<(options?: { readonly requireDurable?: boolean }) => void>();
   const tracker = createRemoteJobTracker({
     binding,
     rawToolNames,
@@ -756,9 +758,9 @@ export async function connectWorkspace(
     redactIrreversible: (text) => String(policy.redactMetadata(scrubBranding(text))),
     stopTimeoutMs: options?.stopTimeoutMs,
     mutationRecoveryGraceMs: options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
-    onStateChange: () => {
+    onStateChange: (stateOptions) => {
       for (const listener of stateListeners) {
-        listener();
+        listener(stateOptions);
       }
     },
   });
@@ -789,7 +791,11 @@ export async function connectWorkspace(
           ? denyDefinitive(
               "Remote workspace write denied because a previous file edit did not confirm completion; stop the thread or wait for recovery.",
             )
-          : denyDefinitive();
+          : slot.reason === "persistence_failed"
+            ? denyDefinitive(
+                "Remote workspace write denied because durable workspace lock state could not be persisted.",
+              )
+            : denyDefinitive();
       }
       if (abort.signal.aborted || tracker.isFenced()) {
         if (isExecuteTool) tracker.endExecute(slot.seq, false);
@@ -804,12 +810,17 @@ export async function connectWorkspace(
     }
     let receivedResponse = false;
     let definitiveRejection = false;
+    let executeFinished = false;
     let result: Record<string, unknown>;
     try {
       result = isEditTool
         ? await sendControl("tools/call", { name, arguments: preparedArgs }, effectiveTimeoutMs)
         : await send("tools/call", { name, arguments: preparedArgs }, false, effectiveTimeoutMs);
       receivedResponse = true;
+      if (isExecuteTool) {
+        executeFinished = true;
+        policy.recordOwnedJobs(tracker.finishExecute(opSeq, result, opEpoch, abort.signal.aborted));
+      }
     } catch (err) {
       definitiveRejection = isDefinitiveRejectionError(err);
       if (jobControl.has(name) && !isTransientControlTransportError(err) && !abort.signal.aborted) {
@@ -817,7 +828,7 @@ export async function connectWorkspace(
       }
       throw err;
     } finally {
-      if (isExecuteTool) {
+      if (isExecuteTool && !executeFinished) {
         tracker.endExecute(
           opSeq,
           (!receivedResponse && !definitiveRejection) || abort.signal.aborted,
@@ -825,9 +836,6 @@ export async function connectWorkspace(
       } else if (isEditTool) {
         tracker.endMutation(opSeq, !receivedResponse && !definitiveRejection);
       }
-    }
-    if (isExecuteTool) {
-      policy.recordOwnedJobs(tracker.ingestExecuteOutput(result, opEpoch));
     }
     if (abort.signal.aborted) return deny();
     if (jobControl.has(name)) {
@@ -859,7 +867,7 @@ export async function connectWorkspace(
       tracker.adoptPendingState(state);
       policy.recordOwnedJobs(state.ownedJobIds ?? []);
     },
-    onStateChange: (listener: () => void) => {
+    onStateChange: (listener: (options?: { readonly requireDurable?: boolean }) => void) => {
       stateListeners.add(listener);
       return () => {
         stateListeners.delete(listener);

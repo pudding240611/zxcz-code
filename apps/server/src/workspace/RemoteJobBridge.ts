@@ -25,9 +25,18 @@ interface RemoteJobTracker {
     signal?: AbortSignal,
   ) => Promise<
     | { readonly ok: true; readonly seq: number; readonly epoch: number }
-    | { readonly ok: false; readonly reason: "uncertain_mutation" | "fenced_or_timeout" }
+    | {
+        readonly ok: false;
+        readonly reason: "uncertain_mutation" | "fenced_or_timeout" | "persistence_failed";
+      }
   >;
   readonly endExecute: (tokenSeq: number, transportFailed: boolean) => void;
+  readonly finishExecute: (
+    tokenSeq: number,
+    result: Readonly<Record<string, unknown>>,
+    startedAtEpoch: number | undefined,
+    transportFailed: boolean,
+  ) => ReadonlyArray<string>;
   readonly endMutation: (tokenSeq: number, transportFailed: boolean) => void;
   readonly isFenced: () => boolean;
   readonly ingestExecuteOutput: (
@@ -2227,13 +2236,17 @@ export function createRemoteJobTracker(input: {
   readonly redactIrreversible: (text: string) => string;
   readonly stopTimeoutMs?: number | undefined;
   readonly mutationRecoveryGraceMs?: number | undefined;
-  readonly onStateChange?: (() => void) | undefined;
+  readonly onStateChange?: ((options?: { readonly requireDurable?: boolean }) => void) | undefined;
 }): RemoteJobTracker {
-  const notifyStateChange = () => {
+  const notifyStateChange = (requireDurable = false) => {
+    if (requireDurable) {
+      input.onStateChange?.({ requireDurable: true });
+      return;
+    }
     try {
       input.onStateChange?.();
     } catch {
-      // Persistence listeners must not disrupt remote tool execution or job control.
+      // Post-dispatch persistence errors must not drop in-memory job tracking.
     }
   };
   const jobs = new Map<string, "active" | "terminal">();
@@ -2302,7 +2315,9 @@ export function createRemoteJobTracker(input: {
 
   const allocateWriteSlot = (
     kind: "mutation" | "execute",
-  ): { readonly ok: true; readonly seq: number; readonly epoch: number } => {
+  ):
+    | { readonly ok: true; readonly seq: number; readonly epoch: number }
+    | { readonly ok: false; readonly reason: "persistence_failed" } => {
     if (kind === "mutation") {
       const seq = ++nextMutationSeq;
       let resolve!: () => void;
@@ -2313,7 +2328,13 @@ export function createRemoteJobTracker(input: {
       });
       promise.catch(() => undefined);
       activeMutations.set(seq, { promise, resolve, reject });
-      notifyStateChange();
+      try {
+        notifyStateChange(true);
+      } catch {
+        activeMutations.delete(seq);
+        resolve();
+        return { ok: false, reason: "persistence_failed" };
+      }
       return { ok: true, seq, epoch: currentExecuteEpoch };
     }
     const epoch = ++currentExecuteEpoch;
@@ -2323,7 +2344,13 @@ export function createRemoteJobTracker(input: {
       resolve = res;
     });
     activeExecutes.set(seq, { promise, resolve });
-    notifyStateChange();
+    try {
+      notifyStateChange(true);
+    } catch {
+      activeExecutes.delete(seq);
+      resolve();
+      return { ok: false, reason: "persistence_failed" };
+    }
     return { ok: true, seq, epoch };
   };
 
@@ -2890,7 +2917,7 @@ export function createRemoteJobTracker(input: {
     };
   }
 
-  const ingestExecuteOutput = (
+  const ingestExecuteOutputInternal = (
     result: Readonly<Record<string, unknown>>,
     startedAtEpoch?: number,
   ): ReadonlyArray<string> => {
@@ -3057,7 +3084,6 @@ export function createRemoteJobTracker(input: {
       } else if (payloadEnvelopes.length === 0) {
         uncertainExecute = true;
       }
-      notifyStateChange();
       return [];
     }
 
@@ -3200,8 +3226,16 @@ export function createRemoteJobTracker(input: {
     for (const ownedId of idInfo.ownedIds) {
       ownedJobIds.add(ownedId);
     }
-    notifyStateChange();
     return idInfo.ownedIds;
+  };
+
+  const ingestExecuteOutput = (
+    result: Readonly<Record<string, unknown>>,
+    startedAtEpoch?: number,
+  ): ReadonlyArray<string> => {
+    const ownedIds = ingestExecuteOutputInternal(result, startedAtEpoch);
+    notifyStateChange();
+    return ownedIds;
   };
 
   const ingestJobControlOutput = (
@@ -3838,11 +3872,10 @@ export function createRemoteJobTracker(input: {
     const targetList = Array.from(targets);
     for (const id of targetList) unconfirmedIds.add(id);
 
+    let observeUnavailable = false;
     if (targetList.length > 0) {
-      const absenceEligibleIds = new Set<string>();
-      const cleanlyObservedActiveIds = new Set<string>();
       if (!input.rawToolNames.has("observe_jobs")) {
-        for (const jobId of targetList) absenceEligibleIds.add(jobId);
+        observeUnavailable = true;
       } else {
         for (let offset = 0; offset < targetList.length; offset += OBSERVE_BATCH_SIZE) {
           const budget = rawRemainingMs();
@@ -3873,9 +3906,7 @@ export function createRemoteJobTracker(input: {
               evalRes.hasEnvelopeFailure;
             const obsPureTransientError =
               obsFailed && isPureTransientControlResult(observed, evalRes.repr, batchSet);
-            if (obsPureTransientError) {
-              for (const jobId of batch) absenceEligibleIds.add(jobId);
-            } else {
+            if (!obsPureTransientError) {
               for (const jobId of batch) {
                 const evaluatedState = evalRes.states.get(jobId);
                 if (
@@ -3897,7 +3928,6 @@ export function createRemoteJobTracker(input: {
                   evaluatedState === "active"
                 ) {
                   setJobActive(jobId);
-                  cleanlyObservedActiveIds.add(jobId);
                   activeIds.add(jobId);
                 } else {
                   markJobContradicted(jobId);
@@ -3905,42 +3935,8 @@ export function createRemoteJobTracker(input: {
               }
             }
           } catch (err) {
-            if (isTransientControlTransportError(err)) {
-              for (const jobId of batch) absenceEligibleIds.add(jobId);
-            } else {
+            if (!isTransientControlTransportError(err)) {
               for (const jobId of batch) markJobContradicted(jobId);
-            }
-          }
-        }
-      }
-
-      const canConfirmByAbsence = (id: string): boolean =>
-        absenceEligibleIds.has(id) && !contradictedJobIds.has(id);
-      const stillUnconfirmed = targetList.filter((id) => unconfirmedIds.has(id));
-      const needRecheck = stillUnconfirmed.some((id) => !cleanlyObservedActiveIds.has(id));
-      if (needRecheck && input.rawToolNames.has("call_runtime_tool") && hasBudget()) {
-        const recheckEpoch = currentExecuteEpoch;
-        const recheck = await listRunningJobs(boundedTimeoutMs(3_000));
-        if (!recheck.available || !recheck.ok || recheck.truncated) {
-          discoveryFailed = true;
-          uncertainExecute = true;
-        } else {
-          const stillRunning = new Set(recheck.ids);
-          for (const id of recheck.ids) {
-            setJobActive(id);
-            confirmedIds.delete(id);
-            unconfirmedIds.add(id);
-            activeIds.add(id);
-          }
-          for (const jobId of stillUnconfirmed) {
-            if (
-              canConfirmByAbsence(jobId) &&
-              !stillRunning.has(jobId) &&
-              (jobActiveEpoch.get(jobId) ?? 0) <= recheckEpoch
-            ) {
-              jobs.set(jobId, "terminal");
-              confirmedIds.add(jobId);
-              unconfirmedIds.delete(jobId);
             }
           }
         }
@@ -3979,9 +3975,11 @@ export function createRemoteJobTracker(input: {
           ? "Remote file mutation did not confirm completion; could not confirm workspace is idle."
           : discoveryFailed || !allUncertainResolved
             ? "Remote runner could not confirm whether the interrupted command left a running job."
-            : activeIds.size > 0
-              ? `Remote workspace still has active remote job(s): ${Array.from(activeIds).join(", ")}.`
-              : `Remote runner did not confirm terminal state for ${unconfirmedIds.size} job(s): ${Array.from(unconfirmedIds).join(", ")}.`;
+            : observeUnavailable
+              ? `Remote runner cannot confirm terminal state for ${unconfirmedIds.size} job(s): observe_jobs is unavailable.`
+              : activeIds.size > 0
+                ? `Remote workspace still has active remote job(s): ${Array.from(activeIds).join(", ")}.`
+                : `Remote runner did not confirm terminal state for ${unconfirmedIds.size} job(s): ${Array.from(unconfirmedIds).join(", ")}.`;
     return {
       attempted: true,
       confirmed: false,
@@ -4063,6 +4061,17 @@ export function createRemoteJobTracker(input: {
       }
       notifyStateChange();
       entry?.resolve();
+    },
+    finishExecute: (tokenSeq, result, startedAtEpoch, transportFailed) => {
+      const entry = activeExecutes.get(tokenSeq);
+      activeExecutes.delete(tokenSeq);
+      if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
+        uncertainExecute = true;
+      }
+      const ownedIds = ingestExecuteOutputInternal(result, startedAtEpoch);
+      notifyStateChange();
+      entry?.resolve();
+      return ownedIds;
     },
     endMutation: (tokenSeq, transportFailed) => {
       const entry = activeMutations.get(tokenSeq);
