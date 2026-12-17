@@ -70,6 +70,10 @@ final class ClientStore {
         projects: [], threads: [], hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0,
         pendingInputCount: 0, unreadThreadCount: 0))
     var sidebar = ClientStore.emptySidebar
+    @ObservationIgnored private var sidebarSnapshotVersion: UInt64 = 0
+    @ObservationIgnored private var sidebarGroupCache = SidebarGroupCache<FfiProjectRow, FfiThreadRow>()
+    private(set) var sidebarSections: [SidebarProjectSection<FfiProjectRow, FfiThreadRow>] = []
+    var sidebarGroupRebuildCount: UInt64 { sidebarGroupCache.rebuildCount }
     var providers: [FfiProviderEntry] = []
     var quotaAccounts: [FfiQuotaAccount] = []
     var hostTelemetry: FfiHostTelemetry?
@@ -117,12 +121,25 @@ final class ClientStore {
     var threadArchive: ThreadArchiveBrowser<FfiArchivedThread>? {
         willSet { threadArchive?.close() }
     }
-    var showSettledThreads: Bool = false
-    var searchQuery: String = ""
+    var showSettledThreads: Bool = false {
+        didSet {
+            guard showSettledThreads != oldValue else { return }
+            refreshSidebarSections()
+        }
+    }
+    var searchQuery: String = "" {
+        didSet {
+            guard searchQuery != oldValue else { return }
+            refreshSidebarSections()
+        }
+    }
     var errorBanner: String?
     var diffError: String?
     var secondaryDiffError: String?
-    var serverSettingsJson: String?
+    private(set) var serverSettingsCache = ServerSettingsCache()
+    var serverSettingsJson: String? { serverSettingsCache.rawJson }
+    var decodedServerSettings: DecodedServerSettings { serverSettingsCache.decoded }
+    var serverSettingsDecodeCount: UInt64 { serverSettingsCache.decodeCount }
     private(set) var serverSettingsEnvironmentId: String?
     private var serverSettingsRequestId: UUID?
     var isLoadingServerSettings: Bool = false
@@ -298,6 +315,11 @@ final class ClientStore {
         activeProfile = nil
         connectionState = .disconnected
         sidebar = Self.emptySidebar
+        sidebarSnapshotVersion &+= 1
+        sidebarGroupCache.reset()
+        if !sidebarSections.isEmpty {
+            sidebarSections = []
+        }
         providers = []
         quotaAccounts = []
         hostTelemetry = nil
@@ -328,7 +350,9 @@ final class ClientStore {
         errorBanner = nil
         diffError = nil
         secondaryDiffError = nil
-        serverSettingsJson = nil
+        if serverSettingsCache.rawJson != nil || serverSettingsCache.decoded != .empty {
+            serverSettingsCache.clear()
+        }
         serverSettingsEnvironmentId = nil
         serverSettingsRequestId = nil
         isLoadingServerSettings = false
@@ -514,6 +538,20 @@ final class ClientStore {
         }
     }
 
+    private struct LoadedServerSettings: Sendable {
+        let json: String
+        let decoded: DecodedServerSettings
+    }
+
+    private func applyServerSettings(json: String, decoded: DecodedServerSettings, environmentId: String) {
+        if serverSettingsCache.rawJson != json {
+            serverSettingsCache.store(json: json, predecoded: decoded)
+        }
+        if serverSettingsEnvironmentId != environmentId {
+            serverSettingsEnvironmentId = environmentId
+        }
+    }
+
     @discardableResult
     func loadServerSettings() -> Task<Void, Never>? {
         guard let environmentId = activeProfile?.environmentId else { return nil }
@@ -522,15 +560,15 @@ final class ClientStore {
         isLoadingServerSettings = true
         serverSettingsError = nil
         return perform(on: connectionGeneration, { [core] in
-            try core.getServerSettingsJson(environmentId: environmentId)
+            let json = try core.getServerSettingsJson(environmentId: environmentId)
+            return LoadedServerSettings(json: json, decoded: DecodedServerSettings.decode(json: json))
         }) { result in
             guard self.serverSettingsRequestId == requestId,
                   self.activeProfile?.environmentId == environmentId else { return }
             self.isLoadingServerSettings = false
             switch result {
-            case .success(let json):
-                self.serverSettingsJson = json
-                self.serverSettingsEnvironmentId = environmentId
+            case .success(let payload):
+                self.applyServerSettings(json: payload.json, decoded: payload.decoded, environmentId: environmentId)
             case .failure(let err):
                 self.serverSettingsError = err.localizedDescription
             }
@@ -552,13 +590,13 @@ final class ClientStore {
               let patchJson = String(data: data, encoding: .utf8) else { return nil }
         serverSettingsError = nil
         return perform(on: connectionGeneration, { [core] in
-            try core.updateServerSettingsJson(environmentId: environmentId, patchJson: patchJson)
+            let json = try core.updateServerSettingsJson(environmentId: environmentId, patchJson: patchJson)
+            return LoadedServerSettings(json: json, decoded: DecodedServerSettings.decode(json: json))
         }) { result in
             guard self.activeProfile?.environmentId == environmentId else { return }
             switch result {
-            case .success(let json):
-                self.serverSettingsJson = json
-                self.serverSettingsEnvironmentId = environmentId
+            case .success(let payload):
+                self.applyServerSettings(json: payload.json, decoded: payload.decoded, environmentId: environmentId)
             case .failure(let err):
                 self.serverSettingsError = err.localizedDescription
             }
@@ -965,8 +1003,39 @@ final class ClientStore {
         }
     }
 
+    private func refreshSidebarSections() {
+        let rebuilt = sidebarGroupCache.update(
+            snapshotVersion: sidebarSnapshotVersion,
+            projects: sidebar.projects,
+            threads: sidebar.threads,
+            searchQuery: searchQuery,
+            showSettledThreads: showSettledThreads,
+            projectId: \.id,
+            isProjectArchived: \.archived,
+            threadProjectId: \.projectId,
+            isThreadArchived: \.archived,
+            isThreadSettled: \.settled,
+            threadTitle: \.title,
+            threadBranch: \.branch
+        )
+        if rebuilt && !(sidebarSections.isEmpty && sidebarGroupCache.sections.isEmpty) {
+            sidebarSections = sidebarGroupCache.sections
+        }
+    }
+
     fileprivate func handleSidebarUpdated(_ view: FfiSidebarViewModel) {
+        let contentChanged =
+            sidebar.generation != view.generation
+            || sidebar.snapshotSequence != view.snapshotSequence
+            || sidebar.projects.count != view.projects.count
+            || sidebar.threads.count != view.threads.count
+            || sidebar.projects != view.projects
+            || sidebar.threads != view.threads
         sidebar = view
+        if contentChanged {
+            sidebarSnapshotVersion &+= 1
+            refreshSidebarSections()
+        }
     }
 
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {

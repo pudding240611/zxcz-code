@@ -183,7 +183,7 @@ private struct WorkspaceSessionPane: View {
             mentionResults = []
             slashQuery = nil
         }
-        .onChange(of: thread?.activeRunId) { _, newRun in
+        .onChange(of: thread?.activeRunId, initial: true) { _, newRun in
             runSpeed.observe(
                 threadId: threadId,
                 activeRunId: newRun,
