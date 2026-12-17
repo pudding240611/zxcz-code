@@ -66,6 +66,32 @@ mod tests {
     }
 
     #[test]
+    fn retains_byte_distinct_git_paths_in_each_repository() {
+        let patch = include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/git_paths_patch.rs"
+        ));
+        let result = parse(&json!({"diff": "", "repositories": [
+            repository("/fixture/one", "one", patch),
+            repository("/fixture/two", "two", patch),
+        ]})).unwrap();
+        let paths = ["cafe\u{301}", "caf\u{e9}", "note", "note ", "quote\"\\\t "];
+        let expected: Vec<_> = ["/fixture/one", "/fixture/two"].into_iter()
+            .flat_map(|repo| paths.map(|path| (repo, path))).collect();
+        let actual: Vec<_> = result.files.iter()
+            .map(|file| (file.repository.as_ref().unwrap().id.as_str(), file.path.as_str()))
+            .collect();
+        assert_eq!(actual, expected);
+        let keys: std::collections::HashSet<_> = actual.into_iter().collect();
+        assert_eq!(keys.len(), 10);
+        assert_eq!((result.total_additions, result.total_deletions, result.truncated), (10, 10, false));
+        for file in &result.files {
+            assert_eq!((file.additions, file.deletions, file.hunks.len()), (1, 1, 1));
+            assert_eq!(file.hunks[0].lines.len(), 3);
+        }
+    }
+
+    #[test]
     fn legacy_root_repository_only_and_marker_only_results_keep_their_meaning() {
         let root = parse(&json!({"diff": patch("root")})).unwrap();
         assert_eq!(root.files.len(), 1);
