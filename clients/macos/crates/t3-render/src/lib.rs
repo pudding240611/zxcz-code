@@ -930,6 +930,33 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn preserves_git_generated_path_bytes_and_hunk_rows() {
+        let raw = include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/git_paths_patch.rs"
+        ));
+        let parsed = parse_unified_diff(raw);
+        let paths: Vec<_> = parsed.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["cafe\u{301}", "caf\u{e9}", "note", "note ", "quote\"\\\t "]
+        );
+        assert_eq!((parsed.total_additions, parsed.total_deletions, parsed.truncated), (5, 5, false));
+        for file in &parsed.files {
+            assert_eq!((file.additions, file.deletions, file.hunks.len()), (1, 1, 1));
+            let rows: Vec<_> = file.hunks[0]
+                .lines
+                .iter()
+                .map(|line| (line.old_line, line.new_line, line.text.as_str()))
+                .collect();
+            assert_eq!(
+                rows,
+                [(Some(1), None, "old"), (None, Some(1), "new"), (Some(2), Some(2), "context")]
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_paths_are_partial_and_cannot_claim_another_files_hunk() {
         for name in [r#"bad\377"#, r#"bad\q"#, r#"bad\000"#, r#"bad\400"#] {
             let patch = format!(
