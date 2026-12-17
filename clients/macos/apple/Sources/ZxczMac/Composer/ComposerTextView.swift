@@ -1,58 +1,107 @@
 import AppKit
 import SwiftUI
 
-/// Native AppKit `NSTextView` composer with full Chinese Pinyin IME support.
-/// Checks `hasMarkedText()` before intercepting Return so confirming an IME candidate
-/// never prematurely dispatches a message.
+/// Native AppKit `NSTextView` composer with full Chinese Pinyin IME support
+/// and true single-line-to-multiline auto-growing height.
 struct ComposerTextView: NSViewRepresentable {
     @Binding var text: String
+    @Binding var measuredHeight: CGFloat
     var isEditable: Bool
+    var sendWithCommandEnter: Bool = false
+    var minHeight: CGFloat = 28
+    var maxHeight: CGFloat = 160
+    var hasActivePopup: Bool = false
     var onSubmit: () -> Void
+    var onPasteImageURLs: ([URL]) -> Void = { _ in }
+    var onPasteImageTiff: (Data) -> Void = { _ in }
+    var onPopupMove: (Int) -> Void = { _ in }
+    var onPopupAccept: () -> Void = {}
+    var onPopupDismiss: () -> Void = {}
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let scrollView = AutoSizingScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.onWidthChange = { [weak coordinator = context.coordinator] in
+            coordinator?.recalculateHeight()
+        }
 
-        let textView = IMEAwareTextView()
+        let textView = IMEAwareTextView(frame: NSRect(x: 0, y: 0, width: 400, height: minHeight))
         textView.delegate = context.coordinator
+        textView.sendWithCommandEnter = sendWithCommandEnter
+        textView.hasActivePopup = hasActivePopup
         textView.onSubmit = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onSubmit()
         }
+        textView.onPasteImageURLs = { [weak coordinator = context.coordinator] urls in
+            coordinator?.parent.onPasteImageURLs(urls)
+        }
+        textView.onPasteImageTiff = { [weak coordinator = context.coordinator] tiff in
+            coordinator?.parent.onPasteImageTiff(tiff)
+        }
+        textView.onPopupMove = { [weak coordinator = context.coordinator] delta in
+            coordinator?.parent.onPopupMove(delta)
+        }
+        textView.onPopupAccept = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onPopupAccept()
+        }
+        textView.onPopupDismiss = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onPopupDismiss()
+        }
         textView.isEditable = isEditable
+        textView.isSelectable = true
         textView.isRichText = false
         textView.allowsUndo = true
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.font = NSFont.systemFont(ofSize: 13.5)
         textView.textColor = .labelColor
+        textView.insertionPointColor = .labelColor
         textView.backgroundColor = .clear
-        textView.textContainerInset = NSSize(width: 6, height: 8)
+        textView.textContainerInset = NSSize(width: 2, height: 5)
+        textView.textContainer?.lineFragmentPadding = 2
+        textView.minSize = NSSize(width: 0, height: minHeight)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
         textView.string = text
 
         scrollView.documentView = textView
+        context.coordinator.textView = textView
+        DispatchQueue.main.async {
+            scrollView.syncDocumentFrame()
+            context.coordinator.recalculateHeight()
+        }
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
-        guard let textView = scrollView.documentView as? NSTextView else { return }
+        guard let textView = scrollView.documentView as? IMEAwareTextView else { return }
+        context.coordinator.textView = textView
         textView.isEditable = isEditable
+        textView.sendWithCommandEnter = sendWithCommandEnter
+        textView.hasActivePopup = hasActivePopup
         if !textView.hasMarkedText(), textView.string != text {
             textView.string = text
+            DispatchQueue.main.async {
+                context.coordinator.recalculateHeight()
+            }
         }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextView
+        weak var textView: NSTextView?
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
@@ -60,26 +109,134 @@ struct ComposerTextView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
+            self.textView = textView
+            recalculateHeight()
             if textView.hasMarkedText() { return }
             parent.text = textView.string
+        }
+
+        func recalculateHeight() {
+            guard let textView,
+                  let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer else { return }
+            layoutManager.ensureLayout(for: textContainer)
+            let used = layoutManager.usedRect(for: textContainer).height
+            let inset = textView.textContainerInset.height * 2
+            let extraLine: CGFloat = textView.string.hasSuffix("\n")
+                ? (textView.font?.boundingRectForFont.height ?? 18)
+                : 0
+            let clamped = min(max(ceil(used + inset + extraLine), parent.minHeight), parent.maxHeight)
+            if abs(parent.measuredHeight - clamped) > 0.5 {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.parent.measuredHeight = clamped
+                }
+            }
         }
     }
 }
 
+private final class AutoSizingScrollView: NSScrollView {
+    var onWidthChange: (() -> Void)?
+    private var lastWidth: CGFloat = 0
+
+    func syncDocumentFrame() {
+        guard let tv = documentView as? NSTextView else { return }
+        let targetWidth = max(contentSize.width, 100)
+        let targetHeight = max(tv.frame.height, contentSize.height, 28)
+        if abs(tv.frame.width - targetWidth) > 0.5 || tv.frame.height < contentSize.height {
+            tv.frame = NSRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+            tv.textContainer?.containerSize = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        syncDocumentFrame()
+        let width = bounds.width
+        if abs(width - lastWidth) > 1 {
+            lastWidth = width
+            onWidthChange?()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let tv = documentView as? NSTextView {
+            window?.makeFirstResponder(tv)
+        }
+        super.mouseDown(with: event)
+    }
+}
+
 private final class IMEAwareTextView: NSTextView {
+    var sendWithCommandEnter: Bool = false
+    var hasActivePopup: Bool = false
     var onSubmit: (() -> Void)?
+    var onPasteImageURLs: (([URL]) -> Void)?
+    var onPasteImageTiff: ((Data) -> Void)?
+    var onPopupMove: ((Int) -> Void)?
+    var onPopupAccept: (() -> Void)?
+    var onPopupDismiss: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func paste(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        // 1. Check for image file URLs on pasteboard without reading file contents on the main thread
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            let imageUrls = urls.filter { PendingImageAttachment.isSupportedImageURL($0) }
+            if !imageUrls.isEmpty {
+                onPasteImageURLs?(imageUrls)
+                return
+            }
+        }
+        // 2. Check for raw screenshot / image data on pasteboard (when no plain text is preferred)
+        if pb.string(forType: .string) == nil,
+           let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let first = images.first,
+           let tiff = first.tiffRepresentation {
+            onPasteImageTiff?(tiff)
+            return
+        }
+        super.paste(sender)
+    }
 
     override func keyDown(with event: NSEvent) {
+        if hasActivePopup && !hasMarkedText() {
+            switch event.keyCode {
+            case 126: // Up arrow
+                onPopupMove?(-1)
+                return
+            case 125: // Down arrow
+                onPopupMove?(1)
+                return
+            case 48, 36, 76: // Tab, Return, Enter
+                onPopupAccept?()
+                return
+            case 53: // Escape
+                onPopupDismiss?()
+                return
+            default:
+                break
+            }
+        }
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn, !hasMarkedText() {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags.contains(.shift) {
-                insertNewline(nil)
-                return
-            }
-            if flags.isEmpty || flags.contains(.command) {
-                onSubmit?()
-                return
+            if sendWithCommandEnter {
+                if flags.contains(.command) {
+                    onSubmit?()
+                    return
+                }
+            } else {
+                if flags.contains(.shift) {
+                    insertNewline(nil)
+                    return
+                }
+                if flags.isEmpty || flags.contains(.command) {
+                    onSubmit?()
+                    return
+                }
             }
         }
         super.keyDown(with: event)

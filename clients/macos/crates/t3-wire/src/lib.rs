@@ -17,6 +17,9 @@ pub mod methods {
     pub const SUBSCRIBE_SERVER_CONFIG: &str = "subscribeServerConfig";
     pub const SERVER_PROBE: &str = "server.probe";
     pub const SERVER_GET_CONFIG: &str = "server.getConfig";
+    pub const SERVER_GET_SETTINGS: &str = "server.getSettings";
+    pub const SERVER_UPDATE_SETTINGS: &str = "server.updateSettings";
+    pub const SERVER_REFRESH_PROVIDERS: &str = "server.refreshProviders";
     pub const SUBSCRIBE_SHELL: &str = "orchestration.subscribeShell";
     pub const SUBSCRIBE_THREAD: &str = "orchestration.subscribeThread";
     pub const DISPATCH_COMMAND: &str = "orchestration.dispatchCommand";
@@ -686,13 +689,29 @@ impl DispatchMessageCommand {
         text: impl Into<String>,
         dispatch_mode: DispatchMode,
     ) -> Self {
+        Self::with_details(
+            thread_id,
+            format!("msg:{}", uuid::Uuid::new_v4()),
+            text,
+            Vec::new(),
+            dispatch_mode,
+        )
+    }
+
+    pub fn with_details(
+        thread_id: impl Into<String>,
+        message_id: impl Into<String>,
+        text: impl Into<String>,
+        attachments: Vec<Value>,
+        dispatch_mode: DispatchMode,
+    ) -> Self {
         Self {
             command_type: "message.dispatch",
             command_id: format!("cmd:{}", uuid::Uuid::new_v4()),
             thread_id: thread_id.into(),
-            message_id: format!("msg:{}", uuid::Uuid::new_v4()),
+            message_id: message_id.into(),
             text: text.into(),
-            attachments: Vec::new(),
+            attachments,
             dispatch_mode,
             created_by: Some("user"),
             creation_source: Some("desktop"),
@@ -786,6 +805,40 @@ pub fn thread_simple_command(command_type: &str, thread_id: &str) -> Value {
     })
 }
 
+pub fn thread_visit_command(thread_id: &str) -> Value {
+    let visited_at = utc_iso_now();
+    serde_json::json!({
+        "type": "thread.visit",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "visitedAt": visited_at,
+    })
+}
+
+fn utc_iso_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    // Howard Hinnant's civil_from_days algorithm for UTC YYYY-MM-DDTHH:MM:SS.sssZ
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 pub fn thread_snooze_command(thread_id: &str, until_iso: &str) -> Value {
     serde_json::json!({
         "type": "thread.snooze",
@@ -801,15 +854,57 @@ pub fn thread_model_selection_command(
     driver: &str,
     model: &str,
 ) -> Value {
+    thread_model_selection_with_options_command(
+        thread_id,
+        provider_instance_id,
+        driver,
+        model,
+        None,
+    )
+}
+
+pub fn thread_model_selection_with_options_command(
+    thread_id: &str,
+    provider_instance_id: &str,
+    driver: &str,
+    model: &str,
+    reasoning_effort: Option<&str>,
+) -> Value {
+    let mut selection = serde_json::json!({
+        "provider": driver,
+        "instanceId": provider_instance_id,
+        "model": model,
+    });
+    if let Some(effort) = reasoning_effort.filter(|s| !s.trim().is_empty())
+        && let Some(map) = selection.as_object_mut()
+    {
+        map.insert(
+            "options".to_string(),
+            serde_json::json!({ "reasoningEffort": effort }),
+        );
+    }
     serde_json::json!({
         "type": "thread.model-selection.set",
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
         "threadId": thread_id,
-        "modelSelection": {
-            "provider": driver,
-            "instanceId": provider_instance_id,
-            "model": model,
-        },
+        "modelSelection": selection,
+    })
+}
+
+pub fn thread_rename_command(thread_id: &str, title: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.metadata.update",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "title": title,
+    })
+}
+
+pub fn thread_delete_command(thread_id: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.delete",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
     })
 }
 
@@ -985,5 +1080,54 @@ mod tests {
         let steer_val = serde_json::to_value(&steer).unwrap();
         assert_eq!(steer_val["dispatchMode"]["type"], "steer_active");
         assert_eq!(steer_val["dispatchMode"]["targetRunId"], "run-9");
+    }
+
+    #[test]
+    fn thread_shell_and_commands_preserve_worktree_question_ids_and_attachments() {
+        let shell: ThreadShell = serde_json::from_value(serde_json::json!({
+            "id": "t-wt",
+            "projectId": "p-1",
+            "title": "Feature worktree",
+            "branch": "feat/worktree",
+            "worktreePath": "/repos/app/.worktrees/feat-worktree",
+            "status": "idle"
+        }))
+        .unwrap();
+        assert_eq!(
+            shell.worktree_path.as_deref(),
+            Some("/repos/app/.worktrees/feat-worktree")
+        );
+        assert_eq!(shell.branch.as_deref(), Some("feat/worktree"));
+
+        let mut answers = BTreeMap::new();
+        answers.insert("region".to_string(), serde_json::json!("eu-west-1"));
+        answers.insert("checks".to_string(), serde_json::json!(["lint", "test"]));
+        let reply = RespondRuntimeRequestCommand::user_input("t-wt", "req-1", answers);
+        let reply_val = serde_json::to_value(&reply).unwrap();
+        assert_eq!(reply_val["type"], "runtime-request.respond");
+        assert_eq!(reply_val["requestId"], "req-1");
+        assert_eq!(reply_val["answers"]["region"], "eu-west-1");
+        assert_eq!(reply_val["answers"]["checks"], serde_json::json!(["lint", "test"]));
+        assert!(reply_val["answers"].get("answer").is_none());
+
+        let attachment = serde_json::json!({
+            "id": "img_1",
+            "type": "image",
+            "name": "shot.png",
+            "mimeType": "image/png",
+            "sizeBytes": 128
+        });
+        let msg = DispatchMessageCommand::with_details(
+            "t-wt",
+            "msg:1",
+            "inspect this",
+            vec![attachment.clone()],
+            DispatchMode::QueueAfterActive,
+        );
+        let msg_val = serde_json::to_value(&msg).unwrap();
+        assert_eq!(msg_val["threadId"], "t-wt");
+        assert_eq!(msg_val["messageId"], "msg:1");
+        assert_eq!(msg_val["dispatchMode"]["type"], "queue_after_active");
+        assert_eq!(msg_val["attachments"], serde_json::json!([attachment]));
     }
 }

@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 private extension WorkbenchSession {
     var label: LocalizedStringKey { self == .primary ? "Session 1" : "Session 2" }
@@ -58,11 +60,13 @@ struct RemoteWorkbenchView: View {
         .onChange(of: store.selectedThreadId) { _, _ in
             primarySurface = .conversation
             primaryFileID = nil
+            store.diffError = nil
             compactSession = .primary
         }
         .onChange(of: store.secondaryThreadId) { _, value in
             secondarySurface = .conversation
             secondaryFileID = nil
+            store.secondaryDiffError = nil
             compactSession = value == nil ? .primary : .secondary
         }
     }
@@ -80,15 +84,31 @@ struct RemoteWorkbenchView: View {
 
 private struct WorkspaceSessionPane: View {
     @Environment(ClientStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
     let lane: WorkbenchSession
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
+    @State private var composerHeight: CGFloat = 28
+    @State private var reasoningEffort: ReasoningEffortLevel = .auto
+    @State private var isDropTargeted: Bool = false
+    @State private var mentionResults: [String] = []
+    @State private var mentionQuery: String? = nil
+    @State private var mentionTask: Task<Void, Never>?
+    @State private var slashQuery: String? = nil
+    @State private var providerSlashCommands: [SlashCommandOption] = []
+    @State private var loadedSlashCommands = false
+    @State private var popupSelectedIndex: Int = 0
+    @State private var showTerminalDrawer: Bool = false
+    @State private var showThreadFamilySheet: Bool = false
+    @State private var runSpeed = RunSpeedTracker()
 
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var isPrimary: Bool { lane == .primary }
     private var thread: FfiThreadDetailViewModel? { isPrimary ? store.activeThread : store.secondaryThread }
     private var threadId: String? { isPrimary ? store.selectedThreadId : store.secondaryThreadId }
     private var draft: ComposerDraftState { isPrimary ? store.composer : store.secondaryComposer }
     private var diff: FfiParsedDiff? { isPrimary ? store.activeDiff : store.secondaryDiff }
+    private var diffError: String? { isPrimary ? store.diffError : store.secondaryDiffError }
     private var isLoadingDiff: Bool { isPrimary ? store.isLoadingDiff : store.isLoadingSecondaryDiff }
 
     private var sessionStatus: WorkbenchSession.Status { lane.summary(in: store).status }
@@ -96,8 +116,10 @@ private struct WorkspaceSessionPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
+            if thread != nil || threadId != nil {
+                header
+                Divider().opacity(0.6)
+            }
             if !isPrimary, let error = store.secondaryError {
                 Label(error, systemImage: "exclamationmark.circle")
                     .font(.caption)
@@ -115,102 +137,238 @@ private struct WorkspaceSessionPane: View {
                 } else {
                     ContentUnavailableView("Conversation Unavailable", systemImage: "wifi.slash",
                                            description: Text("Waiting for the paired server."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
-                ContentUnavailableView("Select a Conversation", systemImage: "bubble.left.and.bubble.right",
-                                       description: Text("Open a conversation from the sidebar."))
+                ContentUnavailableView {
+                    Label("Select a Conversation", systemImage: "bubble.left.and.bubble.right")
+                } description: {
+                    Text("Choose a thread from the sidebar or start a new one.")
+                } actions: {
+                    Button {
+                        store.showNewThreadSheet = true
+                    } label: {
+                        Label("New Thread", systemImage: "square.and.pencil")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .disabled(store.activeProfile == nil)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.bgApp)
+        .tint(theme.accent)
         .onChange(of: surface, initial: true) { _, value in
-            if value == .changes, canAct, diff == nil, !isLoadingDiff { refreshDiff() }
+            if value == .changes, canAct, diff == nil, diffError == nil, !isLoadingDiff { refreshDiff() }
         }
         .onChange(of: canAct) { _, value in
-            if value, surface == .changes, diff == nil, !isLoadingDiff { refreshDiff() }
+            if value, surface == .changes, diff == nil, diffError == nil, !isLoadingDiff { refreshDiff() }
+            if value, !loadedSlashCommands {
+                loadedSlashCommands = true
+                Task { providerSlashCommands = await store.fetchProviderSlashCommands() }
+            }
+        }
+        .onAppear {
+            if canAct, !loadedSlashCommands {
+                loadedSlashCommands = true
+                Task { providerSlashCommands = await store.fetchProviderSlashCommands() }
+            }
+        }
+        .onChange(of: threadId) { _, newThreadId in
+            runSpeed.reset(for: newThreadId)
+            mentionTask?.cancel()
+            mentionQuery = nil
+            mentionResults = []
+            slashQuery = nil
+        }
+        .onChange(of: thread?.activeRunId) { _, newRun in
+            runSpeed.observe(
+                threadId: threadId,
+                activeRunId: newRun,
+                latestRunOutputChars: thread?.latestRunOutputChars ?? 0
+            )
+        }
+        .onChange(of: thread?.latestRunOutputChars ?? 0) { _, newChars in
+            runSpeed.observe(
+                threadId: threadId,
+                activeRunId: thread?.activeRunId,
+                latestRunOutputChars: newChars
+            )
         }
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "server.rack").foregroundStyle(.secondary)
-                Text(verbatim: store.activeProfile?.label ?? "—")
-                    .lineLimit(1)
-                Text(lane.label).foregroundStyle(.secondary)
-                Spacer(minLength: 4)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    if let title = thread?.title, !title.isEmpty {
+                        Text(verbatim: title)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .lineLimit(1)
+                            .accessibilityAddTraits(.isHeader)
+                    } else {
+                        Text("Conversation")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    statusPill
+                    telemetryHudPills
+                }
                 if !isPrimary {
-                    let generation = store.connectionGeneration
-                    let expectedThreadId = threadId
-                    Button {
-                        guard store.connectionGeneration == generation,
-                              store.secondaryThreadId == expectedThreadId else { return }
-                        store.selectSecondaryThread(nil)
-                    } label: {
-                        Label("Close Second Session", systemImage: "xmark")
-                            .labelStyle(.iconOnly)
+                    HStack(spacing: 5) {
+                        Text(lane.label)
+                        Text("·")
+                        Text(verbatim: store.activeProfile?.label ?? "—")
                     }
-                    .buttonStyle(.borderless)
-                    .help("Close Second Session")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
                 }
             }
-            .font(.caption)
 
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                if let title = thread?.title, !title.isEmpty {
-                    Text(verbatim: title)
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                        .accessibilityAddTraits(.isHeader)
-                } else {
-                    Text("Conversation")
-                        .font(.title3.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+
+            if thread != nil, store.workspaceRoot(for: threadId) != nil {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showTerminalDrawer.toggle()
+                    }
+                } label: {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(showTerminalDrawer ? theme.accent : Color.secondary)
+                        .frame(width: 24, height: 22)
+                        .background(showTerminalDrawer ? theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                Spacer(minLength: 6)
-                status
+                .buttonStyle(.plain)
+                .keyboardShortcut("j", modifiers: [.command])
+                .help("Toggle Remote Terminal (⌘J)")
             }
 
-            HStack(spacing: 8) {
-                modelLabel
-                Spacer(minLength: 3)
-                Picker("Session view", selection: $surface) {
-                    ForEach(SessionSurface.allCases) { item in
-                        Text(item.label).tag(item)
-                    }
+            if thread != nil {
+                Button {
+                    showThreadFamilySheet = true
+                } label: {
+                    Image(systemName: "person.2")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 22)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .fixedSize()
-                .disabled(thread == nil)
+                .buttonStyle(.plain)
+                .help("Subagents & Thread Family")
+            }
+
+            Picker("Session view", selection: $surface) {
+                ForEach(SessionSurface.allCases) { item in
+                    Text(item.label).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(thread == nil)
+
+            if !isPrimary {
+                let generation = store.connectionGeneration
+                let expectedThreadId = threadId
+                Button {
+                    guard store.connectionGeneration == generation,
+                          store.secondaryThreadId == expectedThreadId else { return }
+                    store.selectSecondaryThread(nil)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Close Second Session")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.bar)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(theme.bgHeader)
     }
 
     @ViewBuilder
-    private var status: some View {
-        Group {
-            let state = sessionStatus
-            switch state {
-            case .waiting, .notLive:
-                Label(state.rawValue, systemImage: "clock").foregroundStyle(.secondary)
-            case .attention:
-                Label(state.rawValue, systemImage: "hand.raised").foregroundStyle(.orange)
-            case .active:
-                Label(state.rawValue, systemImage: "bolt").foregroundStyle(Color.accentColor)
-            case .ready:
-                Label(state.rawValue, systemImage: "circle").foregroundStyle(.secondary)
-            }
+    private var statusPill: some View {
+        let state = sessionStatus
+        let tint: Color = switch state {
+        case .waiting, .notLive: .secondary
+        case .attention: .orange
+        case .active: theme.accent
+        case .ready: theme.doneGreen
         }
-        .font(.caption)
-        .lineLimit(1)
+        HStack(spacing: 4) {
+            Circle()
+                .fill(tint)
+                .frame(width: 6, height: 6)
+            Text(state.rawValue)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(tint.opacity(0.12), in: Capsule())
     }
 
     @ViewBuilder
-    private var modelLabel: some View {
+    private var telemetryHudPills: some View {
+        if let tps = runSpeed.liveTps, tps >= 0.5 {
+            HStack(spacing: 4) {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(theme.accent)
+                Text(String(format: "%.0f tok/s", tps))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                if let dur = runSpeed.lastTurnDurationSec, thread?.activeRunId == nil {
+                    Text(String(format: "· %.1fs", dur))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(theme.bgSubtle, in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
+            .help("Estimated token generation speed")
+        }
+
+        if let tel = store.hostTelemetry {
+            Button {
+                store.mainDestination = .usage
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(tel.cpuPercent >= 80 ? Color.red : Color.secondary)
+                    Text(String(format: "%.0f%%", tel.cpuPercent))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if tel.rssBytes > 0 {
+                        let mb = Double(tel.rssBytes) / 1_048_576.0
+                        Text(mb >= 1024 ? String(format: "· %.1fG", mb / 1024.0) : String(format: "· %.0fM", mb))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(theme.bgSubtle, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+            .help("Host CPU & Memory RSS (click to open Usage & Monitor)")
+        }
+    }
+
+    @ViewBuilder
+    private var modelMenuPill: some View {
         let visit = draft.visit
         if isPrimary, let thread, let visit {
             Menu {
@@ -224,22 +382,142 @@ private struct WorkspaceSessionPane: View {
                         }
                     }
                 }
-                Divider()
-                Button(thread.interactionMode == "plan" ? "Use Default Mode" : "Use Plan Mode") {
-                    guard owns(visit), canAct else { return }
-                    store.setActiveThreadInteractionMode(thread.interactionMode == "plan" ? "default" : "plan")
-                }
             } label: {
-                Text(thread.modelLabel ?? "Select Model").font(.caption).lineLimit(1)
+                HStack(spacing: 5) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Text(thread.modelLabel ?? "Select Model")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(theme.bgSubtle, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
             }
             .menuStyle(.borderlessButton)
+            .fixedSize()
             .disabled(!canAct)
         } else if let model = thread?.modelLabel {
-            Text(verbatim: model)
-                .font(.caption)
-                .lineLimit(1)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Image(systemName: "cpu").font(.system(size: 10))
+                Text(verbatim: model).font(.system(size: 11.5)).lineLimit(1)
+            }
+            .foregroundStyle(.secondary)
         }
+    }
+
+    @ViewBuilder
+    private var modeTogglePill: some View {
+        let visit = draft.visit
+        if isPrimary, let thread, let visit {
+            let isPlan = thread.interactionMode == "plan"
+            Button {
+                guard owns(visit), canAct else { return }
+                store.setActiveThreadInteractionMode(isPlan ? "default" : "plan")
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isPlan ? "map" : "bolt.fill")
+                        .font(.system(size: 10))
+                    Text(isPlan ? "Plan" : "Build")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(isPlan ? theme.accent : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(isPlan ? theme.accent.opacity(0.14) : theme.bgSubtle, in: Capsule())
+                .overlay(Capsule().strokeBorder(isPlan ? theme.accent.opacity(0.35) : theme.borderSubtle, lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canAct)
+            .help(isPlan ? "Switch to Build (Default) mode" : "Switch to Plan mode")
+
+            Menu {
+                ForEach(ReasoningEffortLevel.allCases) { level in
+                    Button {
+                        reasoningEffort = level
+                        if let currentModel = currentProviderAndModel(for: thread) {
+                            store.setActiveThreadModelWithEffort(
+                                providerInstanceId: currentModel.provider.instanceId,
+                                driver: currentModel.provider.driver,
+                                model: currentModel.model.slug,
+                                reasoningEffort: level
+                            )
+                        }
+                    } label: {
+                        if reasoningEffort == level {
+                            Label("Effort: \(level.label)", systemImage: "checkmark")
+                        } else {
+                            Text("Effort: \(level.label)")
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "brain")
+                        .font(.system(size: 10))
+                        .foregroundStyle(reasoningEffort == .auto ? Color.secondary : theme.accent)
+                    Text(reasoningEffort.label)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(reasoningEffort == .auto ? Color.secondary : theme.accent)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(theme.bgSubtle, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(!canAct)
+            .help("Reasoning Effort")
+
+            let rMode = thread.runtimeMode ?? "full-access"
+            Menu {
+                Button { store.setActiveThreadRuntimeMode("full-access") } label: {
+                    rMode == "full-access" ? Label("Full Access", systemImage: "checkmark") : Label("Full Access", systemImage: "lock.open")
+                }
+                Button { store.setActiveThreadRuntimeMode("auto-accept-edits") } label: {
+                    rMode == "auto-accept-edits" ? Label("Auto-Accept Edits", systemImage: "checkmark") : Label("Auto-Accept Edits", systemImage: "pencil.and.outline")
+                }
+                Button { store.setActiveThreadRuntimeMode("approval-required") } label: {
+                    rMode == "approval-required" ? Label("Approval Required", systemImage: "checkmark") : Label("Approval Required", systemImage: "hand.raised")
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: rMode == "full-access" ? "shield.lefthalf.filled" : "hand.raised")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text(rMode == "full-access" ? "Full" : (rMode == "auto-accept-edits" ? "Auto" : "Ask"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(theme.bgSubtle, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(!canAct)
+            .help("Runtime Permission Mode")
+        }
+    }
+
+    private func currentProviderAndModel(for thread: FfiThreadDetailViewModel) -> (provider: FfiProviderEntry, model: FfiProviderModel)? {
+        let label = thread.modelLabel ?? ""
+        for p in store.providers where p.enabled {
+            for m in p.models {
+                if label.contains(m.slug) || label.contains(m.name) {
+                    return (p, m)
+                }
+            }
+        }
+        if let p = store.providers.first(where: { $0.enabled && !$0.models.isEmpty }),
+           let m = p.models.first {
+            return (p, m)
+        }
+        return nil
     }
 
     private func sessionBody(_ thread: FfiThreadDetailViewModel, visit: ComposerDraftState.Visit) -> some View {
@@ -265,12 +543,18 @@ private struct WorkspaceSessionPane: View {
                 .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .changes:
+                let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId)
                 InlineThreadChanges(
-                    diff: diff, isLoading: isLoadingDiff, canRefresh: canAct,
-                    refresh: { if owns(visit) { refreshDiff() } },
+                    workspaceRoot: resolvedWorkspaceRoot,
+                    initialBranch: store.threadBranch(for: threadId),
+                    checkpointDiff: diff,
+                    isLoadingCheckpoint: isLoadingDiff,
+                    canRefresh: canAct,
+                    checkpointErrorMessage: diffError,
+                    refreshCheckpoint: { if owns(visit) { refreshDiff() } },
                     selectedFileID: $selectedFileID
                 )
-                .id(visit)
+                .id("\(visit.id.uuidString):\(resolvedWorkspaceRoot ?? "")")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
@@ -292,70 +576,470 @@ private struct WorkspaceSessionPane: View {
             }
 
             composer(visit, runId: thread.activeRunId)
+
+            if showTerminalDrawer, let tid = threadId, let checkout = store.checkoutTarget(for: tid) {
+                TerminalDrawerView(
+                    threadId: tid,
+                    cwd: checkout.path,
+                    worktreePath: checkout.isWorktree ? checkout.path : nil
+                ) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showTerminalDrawer = false
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showThreadFamilySheet) {
+            if let tid = threadId {
+                ThreadFamilySheet(threadId: tid).environment(store)
+            }
         }
     }
 
     private func approval(_ request: FfiPendingRequestCard, visit: ComposerDraftState.Visit, generation: UUID) -> some View {
-        ApprovalBannerView(request: request, enabled: canAct) { decision, feedback in
-            guard owns(visit), canAct, store.connectionGeneration == generation else { return }
-            if isPrimary {
-                store.respondApproval(threadId: request.threadId, requestId: request.requestId,
-                                      decision: decision, feedback: feedback, on: generation)
-            } else {
-                store.respondSecondaryApproval(threadId: request.threadId, requestId: request.requestId,
-                                               decision: decision, feedback: feedback, on: generation)
+        ApprovalBannerView(
+            request: request,
+            enabled: canAct,
+            respondApproval: { decision, feedback in
+                guard owns(visit), canAct, store.connectionGeneration == generation else { return }
+                if isPrimary {
+                    store.respondApproval(threadId: request.threadId, requestId: request.requestId,
+                                          decision: decision, feedback: feedback, on: generation)
+                } else {
+                    store.respondSecondaryApproval(threadId: request.threadId, requestId: request.requestId,
+                                                   decision: decision, feedback: feedback, on: generation)
+                }
+            },
+            respondUserInput: { answers in
+                guard owns(visit), canAct, store.connectionGeneration == generation else { return }
+                Task {
+                    do {
+                        try await store.respondUserInput(threadId: request.threadId, requestId: request.requestId, answers: answers)
+                    } catch {
+                        store.errorBanner = error.localizedDescription
+                    }
+                }
             }
-        }
+        )
         .id(request.requestId)
     }
 
     private func composer(_ visit: ComposerDraftState.Visit, runId: String?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ComposerTextView(
-                text: Binding(
-                    get: { owns(visit) ? draft.text : "" },
-                    set: { text in
-                        guard owns(visit) else { return }
-                        if isPrimary { store.editDraft(text, on: visit) }
-                        else { store.editSecondaryDraft(text, on: visit) }
+        let prefs = MacPreferences.shared
+        let currentText = owns(visit) ? draft.text : ""
+        let pendingImages = store.pendingAttachments(for: visit, secondary: !isPrimary)
+        let sending = draft.isSending || store.isRichSending(secondary: !isPrimary)
+        let canSend = canAct && !sending && (!currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
+        let hint = prefs.sendWithCommandEnter ? "Message…  (/ commands · @ files · ⌘V image · ⌘↩ Send)" : "Message…  (/ commands · @ files · ⌘V image · ↩ Send)"
+        let filteredSlash = filteredSlashCommands
+        let activePopupCount = !filteredSlash.isEmpty ? min(filteredSlash.count, 8) : min(mentionResults.count, 6)
+        return VStack(alignment: .leading, spacing: 6) {
+            if !filteredSlash.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(filteredSlash.prefix(8).enumerated()), id: \.element.id) { idx, item in
+                        let selected = idx == min(popupSelectedIndex, activePopupCount - 1)
+                        Button {
+                            applySlashCommand(item, on: visit)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: item.kind == .skill ? "sparkles" : (item.kind == .providerCommand ? "terminal" : "command"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(selected ? theme.accent : Color.secondary)
+                                    .frame(width: 14)
+                                Text(item.displayLabel)
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                Text(item.description)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if let provider = item.providerName {
+                                    Text(provider)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(selected ? theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                ),
-                isEditable: !draft.isSending,
-                onSubmit: { send(visit) }
-            )
-            .id(visit)
-            .frame(minHeight: 44, maxHeight: 102)
-            HStack {
-                Text(draft.isSending ? "Waiting for confirmation" : "↩ Send · ⇧↩ New line")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
+                }
+                .padding(6)
+                .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderDefault, lineWidth: 0.7))
+            } else if !mentionResults.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(mentionResults.prefix(6).enumerated()), id: \.element) { idx, path in
+                        let fStyle = FileTypeStyle.forPath(path)
+                        let selected = idx == min(popupSelectedIndex, activePopupCount - 1)
+                        Button {
+                            insertMention(path, on: visit)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: fStyle.symbol)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(fStyle.color)
+                                Text(path)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(selected ? theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(6)
+                .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderDefault, lineWidth: 0.7))
+            }
+
+            if !pendingImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(pendingImages) { img in
+                            HStack(spacing: 6) {
+                                if let nsImg = NSImage(data: img.data) {
+                                    Image(nsImage: nsImg)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 28, height: 28)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(img.name)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(img.formattedSize)
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .frame(maxWidth: 120, alignment: .leading)
+                                Button {
+                                    store.removeAttachment(id: img.id, on: visit, secondary: !isPrimary)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 5)
+                            .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                        }
+                    }
+                }
+            }
+
+            ZStack(alignment: .topLeading) {
+                if currentText.isEmpty {
+                    Text(sending ? "Sending…" : hint)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 5)
+                        .padding(.top, 5)
+                        .allowsHitTesting(false)
+                }
+                ComposerTextView(
+                    text: Binding(
+                        get: { owns(visit) ? draft.text : "" },
+                        set: { text in
+                            guard owns(visit) else { return }
+                            if isPrimary { store.editDraft(text, on: visit) }
+                            else { store.editSecondaryDraft(text, on: visit) }
+                            updateCompletionTriggers(for: text)
+                        }
+                    ),
+                    measuredHeight: $composerHeight,
+                    isEditable: !sending,
+                    sendWithCommandEnter: prefs.sendWithCommandEnter,
+                    minHeight: 28,
+                    maxHeight: 160,
+                    hasActivePopup: activePopupCount > 0,
+                    onSubmit: { send(visit, runId: runId, queueIfActive: false) },
+                    onPasteImageURLs: { urls in
+                        loadImageURLs(urls, on: visit)
+                    },
+                    onPasteImageTiff: { tiff in
+                        loadPasteboardTiff(tiff, on: visit)
+                    },
+                    onPopupMove: { delta in
+                        guard activePopupCount > 0 else { return }
+                        popupSelectedIndex = (popupSelectedIndex + delta + activePopupCount) % activePopupCount
+                    },
+                    onPopupAccept: {
+                        if !filteredSlash.isEmpty {
+                            let idx = min(popupSelectedIndex, filteredSlash.count - 1)
+                            applySlashCommand(filteredSlash[idx], on: visit)
+                        } else if !mentionResults.isEmpty {
+                            let idx = min(popupSelectedIndex, mentionResults.count - 1)
+                            insertMention(mentionResults[idx], on: visit)
+                        }
+                    },
+                    onPopupDismiss: {
+                        slashQuery = nil
+                        mentionQuery = nil
+                        mentionResults = []
+                    }
+                )
+                .id(visit)
+                .frame(maxWidth: .infinity)
+                .frame(height: composerHeight)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    pickImages(for: visit)
+                } label: {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(theme.bgSubtle, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canAct || sending)
+                .help("Attach image (PNG, JPG, WebP, GIF)")
+
+                modelMenuPill
+                modeTogglePill
+                Spacer(minLength: 6)
                 if let runId {
                     Button(role: .destructive) {
                         guard owns(visit), canAct, thread?.activeRunId == runId else { return }
                         if isPrimary { store.interruptActiveRun() }
                         else { store.interruptSecondaryRun(on: visit, runId: runId) }
                     } label: {
-                        Label("Stop", systemImage: "stop.fill")
+                        HStack(spacing: 4) {
+                            Image(systemName: "stop.fill").font(.system(size: 9.5))
+                            Text("Stop").font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.red.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.red)
                     }
+                    .buttonStyle(.plain)
                     .disabled(!canAct)
+
+                    Button {
+                        send(visit, runId: runId, queueIfActive: true)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "text.append").font(.system(size: 10))
+                            Text("Queue").font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(canSend ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(theme.bgSubtle, in: Capsule())
+                        .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .help("Queue message to run after active turn finishes")
                 }
                 Button {
-                    send(visit)
+                    send(visit, runId: runId, queueIfActive: false)
                 } label: {
-                    Label(runId == nil ? "Send" : "Steer", systemImage: "arrow.up")
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
+                        if runId != nil {
+                            Text("Steer").font(.system(size: 11.5, weight: .semibold))
+                        }
+                    }
+                    .foregroundStyle(canSend ? Color.white : Color.secondary)
+                    .frame(minWidth: 26, minHeight: 26)
+                    .padding(.horizontal, runId != nil ? 9 : 0)
+                    .background(canSend ? theme.accent : theme.bgSubtle, in: Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canAct || draft.isSending || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .help(runId == nil ? "Send message" : "Steer active run")
             }
-            .controlSize(.small)
-            .padding(.horizontal, 5)
         }
-        .padding(8)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isDropTargeted ? theme.accent : theme.borderDefault, lineWidth: isDropTargeted ? 1.5 : 0.8)
+        )
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            let dropVisit = visit
+            let secondaryPane = !isPrimary
+            let targetStore = store
+            for provider in providers {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url else { return }
+                    Task {
+                        let loaded = await PendingImageAttachment.loadFromFileURLs([url])
+                        guard !loaded.isEmpty else { return }
+                        await MainActor.run {
+                            targetStore.appendAttachments(loaded, on: dropVisit, secondary: secondaryPane)
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.08), radius: 12, y: 4)
+        .frame(maxWidth: 780)
+        .padding(.horizontal, 24)
+        .padding(.top, 2)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func pickImages(for visit: ComposerDraftState.Visit) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.png, .jpeg, .webP, .gif]
+        if panel.runModal() == .OK {
+            loadImageURLs(panel.urls, on: visit)
+        }
+    }
+
+    private func loadImageURLs(_ urls: [URL], on visit: ComposerDraftState.Visit) {
+        guard !urls.isEmpty else { return }
+        let secondaryPane = !isPrimary
+        Task {
+            let loaded = await PendingImageAttachment.loadFromFileURLs(urls)
+            guard !loaded.isEmpty, owns(visit) else { return }
+            store.appendAttachments(loaded, on: visit, secondary: secondaryPane)
+        }
+    }
+
+    private func loadPasteboardTiff(_ tiff: Data, on visit: ComposerDraftState.Visit) {
+        let secondaryPane = !isPrimary
+        Task {
+            guard let img = await PendingImageAttachment.loadFromPasteboardTiff(tiff),
+                  owns(visit) else { return }
+            store.appendAttachments([img], on: visit, secondary: secondaryPane)
+        }
+    }
+
+    private var builtInSlashCommands: [SlashCommandOption] {
+        [
+            SlashCommandOption(id: "builtin:plan", command: "plan", description: "Switch to Plan mode", kind: .builtIn, providerName: nil),
+            SlashCommandOption(id: "builtin:build", command: "build", description: "Switch to Build (Default) mode", kind: .builtIn, providerName: nil),
+            SlashCommandOption(id: "builtin:compact", command: "compact", description: "Compact conversation context", kind: .builtIn, providerName: nil),
+            SlashCommandOption(id: "builtin:clear", command: "clear", description: "Start a fresh session; earlier messages stay visible", kind: .builtIn, providerName: nil),
+            SlashCommandOption(id: "builtin:audit", command: "audit", description: "Run a parallel cross-model code audit on current changes", kind: .builtIn, providerName: nil),
+            SlashCommandOption(id: "builtin:side", command: "side", description: "Ask a side question in a new side chat", kind: .builtIn, providerName: nil),
+            SlashCommandOption(id: "builtin:btw", command: "btw", description: "Same as /side", kind: .builtIn, providerName: nil),
+            SlashCommandOption(id: "builtin:model", command: "model", description: "Switch response model for this thread", kind: .builtIn, providerName: nil),
+        ]
+    }
+
+    private var filteredSlashCommands: [SlashCommandOption] {
+        guard let q = slashQuery else { return [] }
+        let all = builtInSlashCommands + providerSlashCommands
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty { return all }
+        return all.filter {
+            $0.command.lowercased().contains(trimmed) || $0.description.lowercased().contains(trimmed)
+        }
+    }
+
+    private func updateCompletionTriggers(for text: String) {
+        popupSelectedIndex = 0
+        // 1. Check "/" slash command trigger (at start or after whitespace)
+        if let slashIdx = text.lastIndex(of: "/") {
+            let afterSlash = String(text[text.index(after: slashIdx)...])
+            let validBoundary = slashIdx == text.startIndex || text[text.index(before: slashIdx)].isWhitespace
+            if validBoundary && !afterSlash.contains(" ") && !afterSlash.contains("\n") && !afterSlash.contains("/") && afterSlash.count <= 48 {
+                slashQuery = afterSlash
+                mentionQuery = nil
+                mentionResults = []
+                return
+            }
+        }
+        slashQuery = nil
+        // 2. Otherwise check "@" file mention trigger
+        updateMentionQuery(for: text)
+    }
+
+    private func applySlashCommand(_ item: SlashCommandOption, on visit: ComposerDraftState.Visit) {
+        guard owns(visit) else { return }
+        slashQuery = nil
+        popupSelectedIndex = 0
+        // Instant mode toggles for /plan and /build when typed at prompt start
+        let current = draft.text
+        if current.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+            if item.command == "plan" {
+                store.setActiveThreadInteractionMode("plan")
+                if isPrimary { store.editDraft("", on: visit) } else { store.editSecondaryDraft("", on: visit) }
+                return
+            } else if item.command == "build" {
+                store.setActiveThreadInteractionMode("default")
+                if isPrimary { store.editDraft("", on: visit) } else { store.editSecondaryDraft("", on: visit) }
+                return
+            }
+        }
+        if let slashIdx = current.lastIndex(of: "/") {
+            let prefix = String(current[..<slashIdx])
+            let updated = "\(prefix)/\(item.command) "
+            if isPrimary { store.editDraft(updated, on: visit) }
+            else { store.editSecondaryDraft(updated, on: visit) }
+        }
+    }
+
+    private func updateMentionQuery(for text: String) {
+        mentionTask?.cancel()
+        guard let cwd = store.workspaceRoot(for: threadId),
+              let atIndex = text.lastIndex(of: "@") else {
+            mentionQuery = nil
+            mentionResults = []
+            return
+        }
+        let afterAt = String(text[text.index(after: atIndex)...])
+        guard !afterAt.contains(" "), !afterAt.contains("\n"), afterAt.count <= 64 else {
+            mentionQuery = nil
+            mentionResults = []
+            return
+        }
+        if atIndex > text.startIndex {
+            let before = text[text.index(before: atIndex)]
+            if !before.isWhitespace {
+                mentionQuery = nil
+                mentionResults = []
+                return
+            }
+        }
+        mentionQuery = afterAt
+        mentionTask = Task {
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            let results = await store.searchProjectFiles(cwd: cwd, query: afterAt)
+            guard !Task.isCancelled else { return }
+            mentionResults = results
+        }
+    }
+
+    private func insertMention(_ path: String, on visit: ComposerDraftState.Visit) {
+        guard owns(visit) else { return }
+        let current = draft.text
+        if let atIndex = current.lastIndex(of: "@") {
+            let prefix = String(current[..<atIndex])
+            let updated = "\(prefix)@\(path) "
+            if isPrimary { store.editDraft(updated, on: visit) }
+            else { store.editSecondaryDraft(updated, on: visit) }
+        }
+        mentionQuery = nil
+        mentionResults = []
     }
 
     private func owns(_ visit: ComposerDraftState.Visit) -> Bool {
@@ -363,8 +1047,25 @@ private struct WorkspaceSessionPane: View {
             store.activeProfile?.environmentId == visit.origin.environment
     }
 
-    private func send(_ visit: ComposerDraftState.Visit) {
+    private func send(_ visit: ComposerDraftState.Visit, runId: String?, queueIfActive: Bool) {
         guard owns(visit), canAct else { return }
+        mentionQuery = nil
+        mentionResults = []
+        let secondaryPane = !isPrimary
+        let text = draft.text
+        let pendingImages = store.pendingAttachments(for: visit, secondary: secondaryPane)
+        // Use the rich path whenever images are attached or user explicitly chose Queue.
+        if !pendingImages.isEmpty || (queueIfActive && runId != nil) {
+            let mode = runId == nil ? "start_immediately" : (queueIfActive ? "queue_after_active" : "steer_active")
+            store.submitRichMessage(
+                on: visit,
+                text: text,
+                dispatchMode: mode,
+                targetRunId: runId,
+                secondary: secondaryPane
+            )
+            return
+        }
         if isPrimary { store.sendCurrentMessage(on: visit) }
         else { store.sendSecondaryMessage(on: visit) }
     }

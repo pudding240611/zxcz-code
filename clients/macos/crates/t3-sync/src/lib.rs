@@ -16,7 +16,8 @@ pub use supervisor::{
     spawn_supervisor,
 };
 pub use thread::{
-    CachedThreadSeed, PendingRequestCard, ThreadApplyOutcome, ThreadDetailViewModel, ThreadStore, ThreadVisit,
-    TranscriptRow, apply_domain_event, apply_domain_event_with_options, is_turn_item_visible,
+    CachedThreadSeed, PendingQuestion, PendingQuestionOption, PendingRequestCard,
+    ThreadApplyOutcome, ThreadDetailViewModel, ThreadStore, ThreadVisit, TranscriptRow,
+    apply_domain_event, apply_domain_event_with_options, is_turn_item_visible,
     restore_snapshot_bodies,
 };

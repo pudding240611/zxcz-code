@@ -10,12 +10,25 @@ const WRITE_BINDING: RemoteBinding = {
   runnerId: "seattle",
   access: "write",
 };
-
 const READ_ONLY_BINDING: RemoteBinding = { ...WRITE_BINDING, access: "read-only" };
-const FULL_CONTROL_TOOLS = new Set(["stop_job", "observe_jobs", "call_runtime_tool"]);
+const FULL_TOOLS = new Set(["stop_job", "observe_jobs", "call_runtime_tool"]);
+const IDLE_OK = { attempted: false, confirmed: true, stoppedJobIds: [] };
+const settled = (...ids: Array<string>) => ({
+  attempted: true,
+  confirmed: true,
+  stoppedJobIds: ids,
+});
+
 const textResult = (text: string): Record<string, unknown> => ({
   content: [{ type: "text", text }],
 });
+const jsonText = (value: unknown) => textResult(JSON.stringify(value));
+const observePayload = (id: string, state: "queued" | "running" | "completed") =>
+  state === "completed"
+    ? `completed; exit_code: 0\njob_id: ${id}\ncommand_execution_state: completed\n`
+    : `${state}\njob_id: ${id}\ncommand_execution_state: ${state}\n`;
+const isObserveCall = (method: string, rec: Record<string, unknown>) =>
+  method === "tools/call" && rec.name === "observe_jobs";
 const isListJobsCall = (method: string, rec: Record<string, unknown>) =>
   method === "tools/call" &&
   rec.name === "call_runtime_tool" &&
@@ -29,117 +42,86 @@ const makeTracker = (
     method: string,
     params: Record<string, unknown>,
   ) => Promise<Record<string, unknown>>,
-  options?: {
-    readonly binding?: RemoteBinding;
-    readonly rawToolNames?: ReadonlySet<string>;
-    readonly executeRecoveryGraceMs?: number;
-    readonly mutationRecoveryGraceMs?: number;
+  opts?: {
+    binding?: RemoteBinding;
+    rawToolNames?: ReadonlySet<string> | undefined;
+    graceMs?: number;
   },
 ) =>
   createRemoteJobTracker({
-    binding: options?.binding ?? WRITE_BINDING,
-    rawToolNames: options?.rawToolNames ?? FULL_CONTROL_TOOLS,
+    binding: opts?.binding ?? WRITE_BINDING,
+    rawToolNames: opts?.rawToolNames ?? FULL_TOOLS,
     sendControl: (method, params) => sendControl(method, (params ?? {}) as Record<string, unknown>),
     redactIrreversible: (text) => text,
     stopTimeoutMs: 1_000,
-    executeRecoveryGraceMs: options?.executeRecoveryGraceMs,
-    mutationRecoveryGraceMs: options?.mutationRecoveryGraceMs,
+    executeRecoveryGraceMs: opts?.graceMs,
+    mutationRecoveryGraceMs: opts?.graceMs,
   });
+
+const adoptOwned = (
+  tracker: ReturnType<typeof makeTracker>,
+  ids: ReadonlyArray<string>,
+  uncertainExecute = false,
+) => tracker.adoptPendingState({ activeJobIds: ids, ownedJobIds: ids, uncertainExecute });
 
 it("reconcilePendingWork is observe-only, coalesces concurrent calls, and settles only on explicit terminal observe_jobs", async () => {
-  const calls: Array<{ method: string; name?: unknown }> = [];
+  const calls: Array<unknown> = [];
   let jobState: "queued" | "running" | "completed" = "queued";
-  let releaseObserve!: () => void;
-  let observeEntered!: () => void;
-  let blockObserve = false;
+  let gate: {
+    entered: PromiseWithResolvers<void>;
+    release: PromiseWithResolvers<void>;
+  } | null = null;
 
   const tracker = makeTracker(async (method, rec) => {
-    calls.push({ method, name: rec.name });
-    if (method === "tools/call" && rec.name === "observe_jobs") {
-      if (blockObserve) {
-        observeEntered();
-        await new Promise<void>((resolve) => {
-          releaseObserve = resolve;
-        });
+    calls.push(rec.name ?? method);
+    if (isObserveCall(method, rec)) {
+      if (gate) {
+        gate.entered.resolve();
+        await gate.release.promise;
       }
-      return textResult(
-        jobState === "completed"
-          ? "completed; exit_code: 0\njob_id: wc_job_active_1\ncommand_execution_state: completed\n"
-          : `${jobState}\njob_id: wc_job_active_1\ncommand_execution_state: ${jobState}\n`,
-      );
+      return textResult(observePayload("wc_job_active_1", jobState));
     }
-    throw new Error(`Unexpected control call: ${method} ${JSON.stringify(rec)}`);
+    throw new Error(`Unexpected call: ${method}`);
   });
+  adoptOwned(tracker, ["wc_job_active_1"]);
 
-  tracker.adoptPendingState({
-    activeJobIds: ["wc_job_active_1"],
-    ownedJobIds: ["wc_job_active_1"],
-    uncertainExecute: false,
-  });
-
-  const queuedResult = await tracker.reconcilePendingWork();
-  expect(queuedResult.confirmed).toBe(false);
-  expect(queuedResult.detail).toContain("wc_job_active_1");
+  const queued = await tracker.reconcilePendingWork();
+  expect(queued.confirmed).toBe(false);
+  expect(queued.detail).toContain("wc_job_active_1");
   expect(tracker.hasPendingStopWork()).toBe(true);
-  expect(calls.some((c) => c.name === "stop_job")).toBe(false);
 
-  // Coalesce concurrent reconciliations while observe_jobs is in flight.
   jobState = "running";
-  blockObserve = true;
-  const enteredPromise = new Promise<void>((resolve) => {
-    observeEntered = resolve;
-  });
+  gate = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
   const callsBefore = calls.length;
   const p1 = tracker.reconcilePendingWork();
   const p2 = tracker.reconcilePendingWork();
-  await enteredPromise;
-  releaseObserve();
+  await gate.entered.promise;
+  gate.release.resolve();
   const [r1, r2] = await Promise.all([p1, p2]);
   expect(r1).toEqual(r2);
   expect(r1.confirmed).toBe(false);
   expect(calls.length - callsBefore).toBe(1);
-  blockObserve = false;
+  gate = null;
 
-  // Explicit terminal observation settles without invoking stop_job.
   jobState = "completed";
-  expect(await tracker.reconcilePendingWork()).toEqual({
-    attempted: true,
-    confirmed: true,
-    stoppedJobIds: ["wc_job_active_1"],
-  });
+  expect(await tracker.reconcilePendingWork()).toEqual(settled("wc_job_active_1"));
   expect(tracker.hasPendingStopWork()).toBe(false);
-  expect(calls.some((c) => c.name === "stop_job")).toBe(false);
+  expect(calls).not.toContain("stop_job");
 
-  // Idle write tracker and read-only tracker are 0-RPC no-ops.
   const callsAfterSettle = calls.length;
-  expect(await tracker.reconcilePendingWork()).toEqual({
-    attempted: false,
-    confirmed: true,
-    stoppedJobIds: [],
-  });
+  expect(await tracker.reconcilePendingWork()).toEqual(IDLE_OK);
   expect(calls.length).toBe(callsAfterSettle);
 
-  let readOnlyCalls = 0;
-  const roTracker = makeTracker(
-    async () => {
-      readOnlyCalls += 1;
-      return textResult("No jobs.\n");
-    },
-    { binding: READ_ONLY_BINDING },
-  );
+  const roSend = vi.fn(async () => textResult("No jobs.\n"));
+  const roTracker = makeTracker(roSend, { binding: READ_ONLY_BINDING });
   roTracker.adoptPendingState({ activeJobIds: ["wc_job_ro_1"], uncertainExecute: true });
-  expect(await roTracker.reconcilePendingWork()).toEqual({
-    attempted: false,
-    confirmed: true,
-    stoppedJobIds: [],
-  });
-  expect(readOnlyCalls).toBe(0);
+  expect(await roTracker.reconcilePendingWork()).toEqual(IDLE_OK);
+  expect(roSend).not.toHaveBeenCalled();
 });
 
-it("keeps persisted jobs unsettled when observe_jobs is missing, transient, or contradictory (both reconcilePendingWork and stopJobs)", async () => {
-  // 1. Missing observe_jobs + empty list_jobs must stay unsettled in BOTH reconcilePendingWork and stopJobs.
+it("keeps persisted jobs unsettled when observe_jobs is missing, transient, or contradictory", async () => {
   const missingCalls: Array<unknown> = [];
-  const missingObserveTracker = makeTracker(
+  const missingTracker = makeTracker(
     async (method, rec) => {
       missingCalls.push(rec.name);
       if (method === "tools/call" && rec.name === "stop_job") throw new Error("stop_job failed");
@@ -148,405 +130,266 @@ it("keeps persisted jobs unsettled when observe_jobs is missing, transient, or c
     },
     { rawToolNames: new Set(["stop_job", "call_runtime_tool"]) },
   );
-  missingObserveTracker.adoptPendingState({
-    activeJobIds: ["wc_job_no_obs"],
-    ownedJobIds: ["wc_job_no_obs"],
-    uncertainExecute: false,
-  });
-
-  const recMissing = await missingObserveTracker.reconcilePendingWork();
+  adoptOwned(missingTracker, ["wc_job_no_obs"]);
+  const recMissing = await missingTracker.reconcilePendingWork();
   expect(recMissing.confirmed).toBe(false);
   expect(recMissing.detail).toContain("observe_jobs is unavailable");
   expect(missingCalls).not.toContain("stop_job");
-
-  const stopMissing = await missingObserveTracker.stopJobs();
+  const stopMissing = await missingTracker.stopJobs();
   expect(stopMissing.confirmed).toBe(false);
   expect(stopMissing.detail).toContain("observe_jobs is unavailable");
-  expect(missingObserveTracker.hasPendingStopWork()).toBe(true);
+  expect(missingTracker.hasPendingStopWork()).toBe(true);
 
-  // 2. Queued job + failed stop_job + transient observe_jobs error: unfiltered list_jobs surfaces queued job,
-  //    and a running-only filtered list_jobs response is rejected.
   for (const mode of ["queued_visible", "filtered_response"] as const) {
     const seenListArgs: Array<Record<string, unknown>> = [];
-    const queuedStopTracker = makeTracker(async (method, rec) => {
+    const queuedStop = makeTracker(async (method, rec) => {
       if (method === "tools/call" && rec.name === "stop_job") throw new Error("stop_job failed");
-      if (method === "tools/call" && rec.name === "observe_jobs") {
+      if (isObserveCall(method, rec))
         throw markTransientControlTransportError(new Error("HTTP 503"));
-      }
       if (isListJobsCall(method, rec)) {
         const listArgs = listJobsArgsOf(rec);
         seenListArgs.push(listArgs);
-        if (mode === "filtered_response") {
-          return textResult(JSON.stringify({ status_filter: "running", jobs: [] }));
-        }
-        return textResult(
-          listArgs.status === "running" ? "No jobs.\n" : "wc_job_queued_stop | queued | sleep 30\n",
-        );
+        return mode === "filtered_response"
+          ? jsonText({ status_filter: "running", jobs: [] })
+          : textResult(
+              listArgs.status === "running"
+                ? "No jobs.\n"
+                : "wc_job_queued_stop | queued | sleep 30\n",
+            );
       }
       throw new Error(`Unexpected call: ${method}`);
     });
-    queuedStopTracker.adoptPendingState({
-      activeJobIds: ["wc_job_queued_stop"],
-      ownedJobIds: ["wc_job_queued_stop"],
-      uncertainExecute: false,
-    });
-    expect((await queuedStopTracker.stopJobs()).confirmed, mode).toBe(false);
-    expect(queuedStopTracker.hasPendingStopWork(), mode).toBe(true);
+    adoptOwned(queuedStop, ["wc_job_queued_stop"]);
+    expect((await queuedStop.stopJobs()).confirmed, mode).toBe(false);
+    expect(queuedStop.hasPendingStopWork(), mode).toBe(true);
     expect(seenListArgs.length, mode).toBeGreaterThan(0);
     for (const args of seenListArgs) expect(args.status, mode).toBeUndefined();
   }
 
-  // 3. Transient observe_jobs errors & malformed payloads in reconcilePendingWork keep lock until explicit terminal.
   let observeMode: "http_503" | "transient_envelope" | "malformed" | "terminal" = "http_503";
   const transientTracker = makeTracker(async (method, rec) => {
-    if (method === "tools/call" && rec.name === "observe_jobs") {
+    if (isObserveCall(method, rec)) {
       if (observeMode === "http_503") throw markTransientControlTransportError(new Error("503"));
-      if (observeMode === "transient_envelope") {
-        return textResult(JSON.stringify({ ok: false, error: "wait timed out" }));
-      }
-      if (observeMode === "malformed") return textResult("completed; exit_code: 0\n");
-      return textResult(
-        "completed; exit_code: 0\njob_id: wc_job_trans_1\ncommand_execution_state: completed\n",
-      );
+      if (observeMode === "transient_envelope")
+        return jsonText({ ok: false, error: "wait timed out" });
+      return observeMode === "malformed"
+        ? textResult("completed; exit_code: 0\n")
+        : textResult(observePayload("wc_job_trans_1", "completed"));
     }
     if (isListJobsCall(method, rec)) return textResult("No jobs.\n");
     throw new Error(`Unexpected call: ${method}`);
   });
-  transientTracker.adoptPendingState({
-    activeJobIds: ["wc_job_trans_1"],
-    ownedJobIds: ["wc_job_trans_1"],
-    uncertainExecute: false,
-  });
-
-  expect((await transientTracker.reconcilePendingWork()).confirmed).toBe(false);
-  expect(transientTracker.exportPendingState().contradictedJobIds).toBeUndefined();
-
-  observeMode = "transient_envelope";
-  expect((await transientTracker.reconcilePendingWork()).confirmed).toBe(false);
-  expect(transientTracker.exportPendingState().contradictedJobIds).toBeUndefined();
-
-  observeMode = "malformed";
-  expect((await transientTracker.reconcilePendingWork()).confirmed).toBe(false);
-  expect(transientTracker.exportPendingState().contradictedJobIds).toEqual(["wc_job_trans_1"]);
-
+  adoptOwned(transientTracker, ["wc_job_trans_1"]);
+  for (const [mode, expectedContra] of [
+    ["http_503", undefined],
+    ["transient_envelope", undefined],
+    ["malformed", ["wc_job_trans_1"]],
+  ] as const) {
+    observeMode = mode;
+    expect((await transientTracker.reconcilePendingWork()).confirmed, mode).toBe(false);
+    expect(transientTracker.exportPendingState().contradictedJobIds, mode).toEqual(expectedContra);
+  }
   observeMode = "terminal";
-  expect(await transientTracker.reconcilePendingWork()).toEqual({
-    attempted: true,
-    confirmed: true,
-    stoppedJobIds: ["wc_job_trans_1"],
-  });
+  expect(await transientTracker.reconcilePendingWork()).toEqual(settled("wc_job_trans_1"));
   expect(transientTracker.hasPendingStopWork()).toBe(false);
 });
 
-it("keeps an interrupted execute with no job ID uncertain across delayed registration until post-grace unfiltered discovery and probe succeed", async () => {
+it("keeps an interrupted execute with no job ID uncertain across delayed registration, pagination cursors, and filtered discovery", async () => {
   let virtualNow = 10_000;
-  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
-  try {
-    // Simulate crash while execute is still in flight, before receiving a job ID or deadline.
-    const preCrashTracker = makeTracker(async () => textResult("No jobs.\n"));
-    const slot = await preCrashTracker.acquireWriteSlot("execute", 1_000);
-    expect(slot.ok).toBe(true);
-    const exported = preCrashTracker.exportPendingState();
-    expect(exported.activeJobIds).toEqual([]);
-    expect(exported.uncertainExecute).toBe(true);
-    expect(exported.uncertainExecuteDeadlineMs).toBeUndefined();
+  using _now = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
 
-    const persistedAfterCrash = {
-      activeJobIds: exported.activeJobIds,
-      uncertainExecute: exported.uncertainExecute,
-    };
+  const preCrash = makeTracker(async () => textResult("No jobs.\n"));
+  expect((await preCrash.acquireWriteSlot("execute", 1_000)).ok).toBe(true);
+  const exported = preCrash.exportPendingState();
+  expect(exported.activeJobIds).toEqual([]);
+  expect(exported.uncertainExecute).toBe(true);
+  expect(exported.uncertainExecuteDeadlineMs).toBeUndefined();
+  const persistedAfterCrash = { activeJobIds: exported.activeJobIds, uncertainExecute: true };
 
-    // 1. Initially empty listing during grace must NOT settle; delayed queued job is discovered and held until terminal + post-grace probe.
-    const listArgumentsSeen: Array<Record<string, unknown>> = [];
-    let runnerPhase: "empty" | "queued" | "completed" = "empty";
-    let probeHealthy = false;
-    let advanceDuringListJobs = 0;
-    const postCrashTracker = makeTracker(
-      async (method, rec) => {
-        if (method === "tools/list") {
-          return probeHealthy ? { tools: [] } : { is_error: true, tools: [] };
-        }
-        if (isListJobsCall(method, rec)) {
-          if (advanceDuringListJobs > 0) {
-            virtualNow += advanceDuringListJobs;
-            advanceDuringListJobs = 0;
-          }
-          const listArgs = listJobsArgsOf(rec);
-          listArgumentsSeen.push(listArgs);
-          if (runnerPhase === "empty" || listArgs.status === "running") {
-            return textResult("No jobs.\n");
-          }
-          return textResult(`wc_job_crash_q1 | ${runnerPhase} | sleep 30\n`);
-        }
-        if (method === "tools/call" && rec.name === "observe_jobs") {
-          return textResult(
-            runnerPhase === "completed"
-              ? "completed; exit_code: 0\njob_id: wc_job_crash_q1\ncommand_execution_state: completed\n"
-              : "queued\njob_id: wc_job_crash_q1\ncommand_execution_state: queued\n",
-          );
-        }
-        throw new Error(`Unexpected call: ${method}`);
-      },
-      { executeRecoveryGraceMs: 2_000 },
-    );
-    postCrashTracker.adoptPendingState(persistedAfterCrash);
+  const listArgsSeen: Array<Record<string, unknown>> = [];
+  let runnerPhase: "empty" | "queued" | "completed" = "empty";
+  let probeHealthy = false;
+  let advanceDuringListMs = 0;
+  const postCrash = makeTracker(
+    async (method, rec) => {
+      if (method === "tools/list") return probeHealthy ? { tools: [] } : { is_error: true };
+      if (isListJobsCall(method, rec)) {
+        virtualNow += advanceDuringListMs;
+        advanceDuringListMs = 0;
+        const listArgs = listJobsArgsOf(rec);
+        listArgsSeen.push(listArgs);
+        return runnerPhase === "empty" || listArgs.status === "running"
+          ? textResult("No jobs.\n")
+          : textResult(`wc_job_crash_q1 | ${runnerPhase} | sleep 30\n`);
+      }
+      if (isObserveCall(method, rec)) {
+        return textResult(
+          observePayload("wc_job_crash_q1", runnerPhase === "completed" ? "completed" : "queued"),
+        );
+      }
+      throw new Error(`Unexpected call: ${method}`);
+    },
+    { graceMs: 2_000 },
+  );
+  postCrash.adoptPendingState(persistedAfterCrash);
 
-    // Before job registers, empty unfiltered listing stays unsettled during grace.
-    const earlyEmpty = await postCrashTracker.reconcilePendingWork();
-    expect(earlyEmpty.confirmed).toBe(false);
-    expect(postCrashTracker.hasPendingStopWork()).toBe(true);
-    expect(postCrashTracker.exportPendingState().uncertainExecute).toBe(true);
-    expect(listArgumentsSeen).toEqual([{ project: WRITE_BINDING.remoteProject }]);
+  expect((await postCrash.reconcilePendingWork()).confirmed).toBe(false);
+  expect(listArgsSeen).toEqual([{ project: WRITE_BINDING.remoteProject }]);
 
-    // Delayed job registers as queued inside the grace window and is discovered on the next reconcile.
-    virtualNow = 10_500;
-    runnerPhase = "queued";
-    const discoveredQueued = await postCrashTracker.reconcilePendingWork();
-    expect(discoveredQueued.confirmed).toBe(false);
-    expect(discoveredQueued.detail).toContain("wc_job_crash_q1");
-    expect(postCrashTracker.exportPendingState().activeJobIds).toContain("wc_job_crash_q1");
+  virtualNow = 10_500;
+  runnerPhase = "queued";
+  const discovered = await postCrash.reconcilePendingWork();
+  expect(discovered.confirmed).toBe(false);
+  expect(discovered.detail).toContain("wc_job_crash_q1");
+  expect(postCrash.exportPendingState().activeJobIds).toContain("wc_job_crash_q1");
 
-    // Job finishes before grace elapses: observed terminal, but lock remains held until grace + post-grace scan + probe.
-    virtualNow = 11_000;
-    runnerPhase = "completed";
-    const terminalDuringGrace = await postCrashTracker.reconcilePendingWork();
-    expect(terminalDuringGrace.confirmed).toBe(false);
-    expect(terminalDuringGrace.stoppedJobIds).toEqual(["wc_job_crash_q1"]);
-    expect(postCrashTracker.hasPendingStopWork()).toBe(true);
+  virtualNow = 11_000;
+  runnerPhase = "completed";
+  const terminalDuringGrace = await postCrash.reconcilePendingWork();
+  expect(terminalDuringGrace.confirmed).toBe(false);
+  expect(terminalDuringGrace.stoppedJobIds).toEqual(["wc_job_crash_q1"]);
 
-    // A scan started before the grace deadline (11_950 < 12_000) and finishing after (12_050) must not settle.
-    probeHealthy = true;
-    virtualNow = 11_950;
-    advanceDuringListJobs = 100;
-    expect((await postCrashTracker.reconcilePendingWork()).confirmed).toBe(false);
+  probeHealthy = true;
+  virtualNow = 11_950;
+  advanceDuringListMs = 100;
+  expect((await postCrash.reconcilePendingWork()).confirmed).toBe(false);
 
-    // Past grace deadline, failing tools/list probe keeps lock held; healthy probe + post-grace scan settles.
-    probeHealthy = false;
-    virtualNow = 12_500;
-    expect((await postCrashTracker.reconcilePendingWork()).confirmed).toBe(false);
-    probeHealthy = true;
-    expect(await postCrashTracker.reconcilePendingWork()).toEqual({
-      attempted: true,
-      confirmed: true,
-      stoppedJobIds: [],
-    });
-    expect(postCrashTracker.hasPendingStopWork()).toBe(false);
+  probeHealthy = false;
+  virtualNow = 12_500;
+  expect((await postCrash.reconcilePendingWork()).confirmed).toBe(false);
+  probeHealthy = true;
+  expect(await postCrash.reconcilePendingWork()).toEqual(settled());
+  expect(postCrash.hasPendingStopWork()).toBe(false);
 
-    // 2. Filtered, wrong-project, truncated, contradictory, or unavailable discovery keeps uncertainExecute unsettled even post-grace.
-    const rejectedListings: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
-      ["plain-status-running", textResult("status: running\nNo jobs.\n")],
-      ["plain-wrong-project", textResult("project: agent:seattle:other-repo\nNo jobs.\n")],
-      ["json-status-filter", textResult(JSON.stringify({ status_filter: "running", jobs: [] }))],
-      [
-        "json-filter-object",
-        textResult(JSON.stringify({ filter: { status: "running" }, jobs: [] })),
-      ],
-      [
-        "json-wrong-filter-project",
-        textResult(JSON.stringify({ filters: { project: "agent:seattle:other-repo" }, jobs: [] })),
-      ],
-      [
-        "json-wrong-top-project",
-        textResult(JSON.stringify({ project: "agent:seattle:other-repo", jobs: [] })),
-      ],
-      [
-        "json-wrong-row-project",
-        textResult(
-          JSON.stringify({
-            jobs: [
-              { job_id: "wc_job_other", status: "completed", project: "agent:seattle:other-repo" },
-            ],
-          }),
-        ),
-      ],
-      ["truncated", textResult("truncated: true\nNo jobs.\n")],
-      [
-        "contradictory-duplicate",
-        textResult("wc_job_dup | queued | sleep 10\nwc_job_dup | completed | sleep 10\n"),
-      ],
-    ];
-    for (const [label, listResponse] of rejectedListings) {
-      virtualNow = 20_000;
-      const tracker = makeTracker(
-        async (method, rec) => {
-          if (method === "tools/list") return { tools: [] };
-          if (isListJobsCall(method, rec)) return listResponse;
-          throw new Error(`Unexpected call (${label}): ${method}`);
-        },
-        { executeRecoveryGraceMs: 2_000 },
-      );
-      tracker.adoptPendingState(persistedAfterCrash);
-      virtualNow = 22_500;
-      expect((await tracker.reconcilePendingWork()).confirmed, label).toBe(false);
-      expect(tracker.exportPendingState().uncertainExecute, label).toBe(true);
-    }
-
-    virtualNow = 25_000;
-    const noListTracker = makeTracker(async () => textResult("No jobs.\n"), {
-      rawToolNames: new Set(["observe_jobs"]),
-      executeRecoveryGraceMs: 2_000,
-    });
-    noListTracker.adoptPendingState(persistedAfterCrash);
-    virtualNow = 27_500;
-    expect((await noListTracker.reconcilePendingWork()).confirmed).toBe(false);
-    expect(noListTracker.exportPendingState().uncertainExecute).toBe(true);
-
-    // 3. Complete unfiltered listing with matching project metadata settles only after grace + healthy probe.
-    virtualNow = 30_000;
-    const cleanTracker = makeTracker(
+  const makePostCrashDiscoveryTracker = (
+    listResponse: Record<string, unknown>,
+    rawToolNames?: ReadonlySet<string>,
+  ) => {
+    const tracker = makeTracker(
       async (method, rec) => {
         if (method === "tools/list") return { tools: [] };
         if (isListJobsCall(method, rec)) {
-          return textResult(
-            JSON.stringify({
-              filters: { project: WRITE_BINDING.remoteProject },
-              jobs: [
-                {
-                  job_id: "wc_job_old",
-                  status: "completed",
-                  project: WRITE_BINDING.remoteProject,
-                },
-              ],
-            }),
-          );
+          return listJobsArgsOf(rec).cursor === "page2"
+            ? jsonText({ jobs: [{ job_id: "wc_job_page2_queued", status: "queued" }] })
+            : listResponse;
         }
         throw new Error(`Unexpected call: ${method}`);
       },
-      { executeRecoveryGraceMs: 2_000 },
+      { rawToolNames, graceMs: 2_000 },
     );
-    cleanTracker.adoptPendingState(persistedAfterCrash);
-    expect((await cleanTracker.reconcilePendingWork()).confirmed).toBe(false);
-    virtualNow = 32_500;
-    expect(await cleanTracker.reconcilePendingWork()).toEqual({
-      attempted: true,
-      confirmed: true,
-      stoppedJobIds: [],
-    });
-    expect(cleanTracker.hasPendingStopWork()).toBe(false);
-  } finally {
-    nowSpy.mockRestore();
+    tracker.adoptPendingState(persistedAfterCrash);
+    return tracker;
+  };
+
+  const otherRepo = "agent:seattle:other-repo";
+  for (const [label, listResponse, tools] of [
+    ["nextCursor-page2", jsonText({ jobs: [], nextCursor: "page2" }), undefined],
+    ["nested-nextCursor", jsonText({ output: { jobs: [], nextCursor: "page2" } }), undefined],
+    ["non-string-nextCursor", jsonText({ jobs: [], nextCursor: 2 }), undefined],
+    ["plain-nextCursor", textResult("nextCursor: page2\nNo jobs.\n"), undefined],
+    ["plain-status-running", textResult("status: running\nNo jobs.\n"), undefined],
+    ["plain-wrong-project", textResult(`project: ${otherRepo}\nNo jobs.\n`), undefined],
+    ["json-status-filter", jsonText({ status_filter: "running", jobs: [] }), undefined],
+    ["json-filter-obj", jsonText({ filter: { status: "running" }, jobs: [] }), undefined],
+    ["json-wrong-filter-proj", jsonText({ filters: { project: otherRepo }, jobs: [] }), undefined],
+    ["json-wrong-top-proj", jsonText({ project: otherRepo, jobs: [] }), undefined],
+    [
+      "json-wrong-row-proj",
+      jsonText({ jobs: [{ job_id: "wc_job_other", status: "completed", project: otherRepo }] }),
+      undefined,
+    ],
+    ["truncated", textResult("truncated: true\nNo jobs.\n"), undefined],
+    [
+      "contradictory-dup",
+      textResult("wc_job_dup | queued | sleep 10\nwc_job_dup | completed | sleep 10\n"),
+      undefined,
+    ],
+    ["missing-runtime-tool", textResult("No jobs.\n"), new Set(["observe_jobs"])],
+  ] as const) {
+    virtualNow = 20_000;
+    const tracker = makePostCrashDiscoveryTracker(listResponse, tools);
+    virtualNow = 22_500;
+    expect((await tracker.reconcilePendingWork()).confirmed, label).toBe(false);
+    expect(tracker.exportPendingState().uncertainExecute, label).toBe(true);
+    expect(tracker.hasPendingStopWork(), label).toBe(true);
   }
+
+  virtualNow = 30_000;
+  const cleanTracker = makePostCrashDiscoveryTracker(
+    jsonText({
+      filters: { project: WRITE_BINDING.remoteProject },
+      jobs: [{ job_id: "wc_job_old", status: "completed", project: WRITE_BINDING.remoteProject }],
+    }),
+  );
+  expect((await cleanTracker.reconcilePendingWork()).confirmed).toBe(false);
+  virtualNow = 32_500;
+  expect(await cleanTracker.reconcilePendingWork()).toEqual(settled());
+  expect(cleanTracker.hasPendingStopWork()).toBe(false);
 });
 
-it("reconcilePendingWork stays unsettled when new active jobs or uncertainty are adopted while observe_jobs is pending", async () => {
+it("reconcilePendingWork stays unsettled on mid-flight adoption and enforces execute and mutation grace windows", async () => {
   let virtualNow = 40_000;
-  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
-  try {
-    let observeEntered!: () => void;
-    let releaseObserve!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      observeEntered = resolve;
-    });
-    const tracker = makeTracker(
-      async (method, rec) => {
-        if (method === "tools/list") return { tools: [] };
-        if (method === "tools/call" && rec.name === "observe_jobs") {
-          const items = ((rec.arguments as { items?: Array<{ job_id: string }> })?.items ?? []).map(
-            (i) => i.job_id,
-          );
-          if (items.includes("wc_job_first")) {
-            observeEntered();
-            await new Promise<void>((resolve) => {
-              releaseObserve = resolve;
-            });
-          }
-          return textResult(
-            items
-              .map(
-                (id) =>
-                  `completed; exit_code: 0\njob_id: ${id}\ncommand_execution_state: completed`,
-              )
-              .join("\n\n"),
-          );
+  using _now = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const midFlightTracker = makeTracker(
+    async (method, rec) => {
+      if (method === "tools/list") return { tools: [] };
+      if (isObserveCall(method, rec)) {
+        const ids = ((rec.arguments as { items?: Array<{ job_id: string }> })?.items ?? []).map(
+          (i) => i.job_id,
+        );
+        if (ids.includes("wc_job_first")) {
+          entered.resolve();
+          await release.promise;
         }
-        if (isListJobsCall(method, rec)) return textResult("No jobs.\n");
-        throw new Error(`Unexpected call: ${method}`);
-      },
-      { executeRecoveryGraceMs: 2_000 },
-    );
+        return textResult(ids.map((id) => observePayload(id, "completed")).join("\n"));
+      }
+      if (isListJobsCall(method, rec)) return textResult("No jobs.\n");
+      throw new Error(`Unexpected call: ${method}`);
+    },
+    { graceMs: 2_000 },
+  );
+  adoptOwned(midFlightTracker, ["wc_job_first"]);
+  const firstPass = midFlightTracker.reconcilePendingWork();
+  await entered.promise;
+  adoptOwned(midFlightTracker, ["wc_job_second"], true);
+  release.resolve();
 
-    tracker.adoptPendingState({ activeJobIds: ["wc_job_first"], uncertainExecute: false });
-    const reconcilePromise = tracker.reconcilePendingWork();
-    await entered;
-    // Adopt a second active job and new execute uncertainty while observe_jobs for wc_job_first is in flight.
-    tracker.adoptPendingState({ activeJobIds: ["wc_job_second"], uncertainExecute: true });
-    releaseObserve();
+  const firstResult = await firstPass;
+  expect(firstResult.confirmed).toBe(false);
+  expect(firstResult.stoppedJobIds).toEqual(["wc_job_first"]);
+  expect(midFlightTracker.exportPendingState().activeJobIds).toEqual(["wc_job_second"]);
+  expect(midFlightTracker.exportPendingState().uncertainExecute).toBe(true);
 
-    const firstResult = await reconcilePromise;
-    expect(firstResult.confirmed).toBe(false);
-    expect(firstResult.stoppedJobIds).toEqual(["wc_job_first"]);
-    expect(tracker.hasPendingStopWork()).toBe(true);
-    expect(tracker.exportPendingState().activeJobIds).toEqual(["wc_job_second"]);
-    expect(tracker.exportPendingState().uncertainExecute).toBe(true);
+  virtualNow = 42_500;
+  expect(await midFlightTracker.reconcilePendingWork()).toEqual(settled("wc_job_second"));
+  expect(midFlightTracker.hasPendingStopWork()).toBe(false);
 
-    // Follow-up reconciliation past grace observes wc_job_second and clears uncertainty cleanly.
-    virtualNow = 42_500;
-    expect(await tracker.reconcilePendingWork()).toEqual({
-      attempted: true,
-      confirmed: true,
-      stoppedJobIds: ["wc_job_second"],
-    });
-    expect(tracker.hasPendingStopWork()).toBe(false);
-  } finally {
-    nowSpy.mockRestore();
-  }
-});
-
-it("reconcilePendingWork enforces execute and mutation grace windows and in-flight settlement", async () => {
-  let virtualNow = 50_000;
-  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
-  try {
-    let probeHealthy = false;
-    const tracker = makeTracker(
-      async (method, rec) => {
-        if (method === "tools/list") {
-          return probeHealthy ? { tools: [] } : { is_error: true, tools: [] };
-        }
-        if (isListJobsCall(method, rec)) return textResult("No jobs.\n");
-        throw new Error(`Unexpected call: ${method}`);
-      },
-      { executeRecoveryGraceMs: 2_000, mutationRecoveryGraceMs: 2_000 },
-    );
-
-    const execSlot = await tracker.acquireWriteSlot("execute", 1_000);
-    expect(execSlot.ok).toBe(true);
-    if (!execSlot.ok) return;
-    expect((await tracker.reconcilePendingWork()).confirmed).toBe(false);
-
-    tracker.endExecute(execSlot.seq, true);
-    expect((await tracker.reconcilePendingWork()).confirmed).toBe(false);
-
-    virtualNow = 52_500;
-    expect((await tracker.reconcilePendingWork()).confirmed).toBe(false);
-
-    probeHealthy = true;
-    expect(await tracker.reconcilePendingWork()).toEqual({
-      attempted: true,
-      confirmed: true,
-      stoppedJobIds: [],
-    });
-    expect(tracker.hasPendingStopWork()).toBe(false);
-
+  virtualNow = 50_000;
+  let probeHealthy = false;
+  const graceTracker = makeTracker(
+    async (method, rec) => {
+      if (method === "tools/list") return probeHealthy ? { tools: [] } : { is_error: true };
+      if (isListJobsCall(method, rec)) return textResult("No jobs.\n");
+      throw new Error(`Unexpected call: ${method}`);
+    },
+    { graceMs: 2_000 },
+  );
+  for (const kind of ["execute", "mutation"] as const) {
     probeHealthy = false;
-    const mutSlot = await tracker.acquireWriteSlot("mutation", 1_000);
-    expect(mutSlot.ok).toBe(true);
-    if (!mutSlot.ok) return;
-    expect((await tracker.reconcilePendingWork()).confirmed).toBe(false);
-
-    tracker.endMutation(mutSlot.seq, true);
-    expect((await tracker.reconcilePendingWork()).confirmed).toBe(false);
-
-    virtualNow = 55_000;
-    expect((await tracker.reconcilePendingWork()).confirmed).toBe(false);
-
+    const slot = await graceTracker.acquireWriteSlot(kind, 1_000);
+    expect(slot.ok).toBe(true);
+    if (!slot.ok) return;
+    expect((await graceTracker.reconcilePendingWork()).confirmed, kind).toBe(false);
+    if (kind === "execute") graceTracker.endExecute(slot.seq, true);
+    else graceTracker.endMutation(slot.seq, true);
+    expect((await graceTracker.reconcilePendingWork()).confirmed, kind).toBe(false);
+    virtualNow += 2_500;
+    expect((await graceTracker.reconcilePendingWork()).confirmed, kind).toBe(false);
     probeHealthy = true;
-    expect(await tracker.reconcilePendingWork()).toEqual({
-      attempted: true,
-      confirmed: true,
-      stoppedJobIds: [],
-    });
-    expect(tracker.hasPendingStopWork()).toBe(false);
-  } finally {
-    nowSpy.mockRestore();
+    expect(await graceTracker.reconcilePendingWork(), kind).toEqual(settled());
+    expect(graceTracker.hasPendingStopWork(), kind).toBe(false);
   }
 });
