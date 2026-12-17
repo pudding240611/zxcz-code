@@ -283,10 +283,87 @@ pub struct FfiTranscriptRow {
     pub detail: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    #[uniffi(default = 0)]
+    pub content_digest: u64,
+}
+
+pub fn transcript_row_content_digest(
+    item_type: &str,
+    status: Option<&str>,
+    streaming: bool,
+    title: Option<&str>,
+    text: Option<&str>,
+    detail: Option<&str>,
+) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET;
+    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+        for &b in &(bytes.len() as u64).to_le_bytes() {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(PRIME);
+        }
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(PRIME);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(PRIME);
+    };
+    let mix_opt = |h: &mut u64, v: Option<&str>| {
+        if let Some(s) = v {
+            *h ^= 1;
+            *h = h.wrapping_mul(PRIME);
+            mix_bytes(h, s.as_bytes());
+        } else {
+            *h ^= 0;
+            *h = h.wrapping_mul(PRIME);
+        }
+    };
+    mix_bytes(&mut h, item_type.as_bytes());
+    mix_opt(&mut h, status);
+    h ^= if streaming { 0x55 } else { 0xaa };
+    h = h.wrapping_mul(PRIME);
+    mix_opt(&mut h, title);
+    mix_opt(&mut h, text);
+    mix_opt(&mut h, detail);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    if h == 0 { 1 } else { h }
+}
+
+#[uniffi::export]
+pub fn compute_transcript_row_digest(
+    item_type: String,
+    status: Option<String>,
+    streaming: bool,
+    title: Option<String>,
+    text: Option<String>,
+    detail: Option<String>,
+) -> u64 {
+    transcript_row_content_digest(
+        &item_type,
+        status.as_deref(),
+        streaming,
+        title.as_deref(),
+        text.as_deref(),
+        detail.as_deref(),
+    )
 }
 
 impl From<TranscriptRow> for FfiTranscriptRow {
     fn from(r: TranscriptRow) -> Self {
+        let content_digest = transcript_row_content_digest(
+            &r.item_type,
+            r.status.as_deref(),
+            r.streaming,
+            r.title.as_deref(),
+            r.text.as_deref(),
+            r.detail.as_deref(),
+        );
         Self {
             position: r.position as u64,
             item_id: r.item_id,
@@ -300,6 +377,7 @@ impl From<TranscriptRow> for FfiTranscriptRow {
             detail: r.detail,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            content_digest,
         }
     }
 }
@@ -1736,5 +1814,43 @@ mod tests {
         core.disconnect();
         assert!(core.streams.lock().unwrap().is_empty());
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn transcript_row_content_digest_is_nonzero_and_tracks_visual_fields() {
+        let base = TranscriptRow {
+            position: 1,
+            item_id: "item-1".to_string(),
+            item_type: "command_execution".to_string(),
+            ordinal: 1,
+            run_id: Some("run-1".to_string()),
+            status: Some("completed".to_string()),
+            streaming: false,
+            title: Some("cargo test".to_string()),
+            text: Some("cargo test --workspace".to_string()),
+            detail: Some("test result: ok".to_string()),
+            created_at: Some("2026-12-17T00:00:00Z".to_string()),
+            updated_at: Some("2026-12-17T00:00:01Z".to_string()),
+        };
+        let ffi_base = FfiTranscriptRow::from(base.clone());
+        assert_ne!(ffi_base.content_digest, 0);
+
+        let mut same_visual = base.clone();
+        same_visual.position = 9;
+        same_visual.updated_at = Some("2026-12-17T01:00:00Z".to_string());
+        assert_eq!(FfiTranscriptRow::from(same_visual).content_digest, ffi_base.content_digest);
+
+        let mut streaming_changed = base.clone();
+        streaming_changed.streaming = true;
+        assert_ne!(FfiTranscriptRow::from(streaming_changed).content_digest, ffi_base.content_digest);
+
+        let mut detail_changed = base.clone();
+        detail_changed.detail = Some("test result: FAILED".to_string());
+        assert_ne!(FfiTranscriptRow::from(detail_changed).content_digest, ffi_base.content_digest);
+
+        // Distinguish boundary split ("ab", None) vs ("a", Some("b")).
+        let d1 = transcript_row_content_digest("assistant_message", None, false, None, Some("ab"), None);
+        let d2 = transcript_row_content_digest("assistant_message", None, false, None, Some("a"), Some("b"));
+        assert_ne!(d1, d2);
     }
 }

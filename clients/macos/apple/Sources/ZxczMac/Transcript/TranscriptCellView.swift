@@ -233,8 +233,14 @@ final class TranscriptCodeCardView: NSView {
     private var lineCount = 1, showLineNumbers = true
     private var codeFontSize: CGFloat = 12, measuredCodeWidth: CGFloat = 80
     private var lastOwnerItemId: String?
+    private var lastGutterKey: (lines: Int, fontTenths: Int)?
     var documentFrame: NSRect { docView.frame }
     var scrollOrigin: NSPoint { scrollView.contentView.bounds.origin }
+    var visibleClipHeight: CGFloat { scrollView.contentView.bounds.height }
+    var scrollerStyle: NSScroller.ScrollerStyle {
+        get { scrollView.scrollerStyle }
+        set { scrollView.scrollerStyle = newValue; needsLayout = true }
+    }
     func scrollContent(to point: NSPoint) {
         scrollView.contentView.scroll(to: point)
         scrollView.reflectScrolledClipView(scrollView.contentView)
@@ -242,6 +248,7 @@ final class TranscriptCodeCardView: NSView {
     func resetForReuse() {
         copyButton.reset()
         lastOwnerItemId = nil
+        lastGutterKey = nil
         scrollContent(to: .zero)
     }
 
@@ -276,6 +283,10 @@ final class TranscriptCodeCardView: NSView {
         self.lineCount = max(1, lineCount)
         showLineNumbers = style.showCodeLineNumbers && self.lineCount > 1
         codeFontSize = CGFloat(style.codeFontSize)
+        let targetScrollerStyle: NSScroller.ScrollerStyle = style.legacyScrollers ? .legacy : NSScroller.preferredScrollerStyle
+        if scrollView.scrollerStyle != targetScrollerStyle {
+            scrollView.scrollerStyle = targetScrollerStyle
+        }
 
         let prepared = renderCache.highlightedCode(code, language: language, fontSize: codeFontSize, style: style)
         measuredCodeWidth = prepared.measuredWidth
@@ -295,12 +306,18 @@ final class TranscriptCodeCardView: NSView {
         codeView.textStorage?.setAttributedString(prepared.attributed)
         gutterView.isHidden = !showLineNumbers; gutterDivider.isHidden = !showLineNumbers
         if showLineNumbers {
-            let lineH = TranscriptLayoutMetrics.codeLineHeight(fontSize: codeFontSize)
-            let para = NSMutableParagraphStyle(); para.alignment = .right; para.minimumLineHeight = lineH; para.maximumLineHeight = lineH
-            gutterView.textStorage?.setAttributedString(NSAttributedString(
-                string: (1...self.lineCount).map(String.init).joined(separator: "\n"),
-                attributes: [.font: NSFont.monospacedSystemFont(ofSize: max(codeFontSize - 0.5, 10), weight: .regular), .foregroundColor: NSColor.quaternaryLabelColor, .paragraphStyle: para]
-            ))
+            let gutterKey = (lines: self.lineCount, fontTenths: style.fontScale.codeTenths)
+            if lastGutterKey == nil || lastGutterKey! != gutterKey {
+                lastGutterKey = gutterKey
+                let lineH = TranscriptLayoutMetrics.codeLineHeight(fontSize: codeFontSize)
+                let para = NSMutableParagraphStyle(); para.alignment = .right; para.minimumLineHeight = lineH; para.maximumLineHeight = lineH
+                gutterView.textStorage?.setAttributedString(NSAttributedString(
+                    string: (1...self.lineCount).map(String.init).joined(separator: "\n"),
+                    attributes: [.font: NSFont.monospacedSystemFont(ofSize: max(codeFontSize - 0.5, 10), weight: .regular), .foregroundColor: NSColor.quaternaryLabelColor, .paragraphStyle: para]
+                ))
+            }
+        } else {
+            lastGutterKey = nil
         }
         needsLayout = true
     }
@@ -328,12 +345,18 @@ final class TranscriptCodeCardView: NSView {
         let neededCodeW = max(80, measuredCodeWidth + 16)
         let docW = max(w, codeX + neededCodeW + M.codePaddingH * 2)
         let textH = CGFloat(lineCount) * M.codeLineHeight(fontSize: codeFontSize)
+        let minContentH = textH + M.codePaddingV * 2
+        docView.frame = NSRect(x: 0, y: 0, width: docW, height: max(bodyH, minContentH))
+        scrollView.tile()
+        let clipH = max(20, scrollView.contentView.bounds.height)
+        let docH = max(clipH, minContentH)
+        docView.frame = NSRect(x: 0, y: 0, width: docW, height: docH)
+        scrollView.allowVerticalScroll = docH > clipH + 1
 
-        docView.frame = NSRect(x: 0, y: 0, width: docW, height: bodyH)
         if showLineNumbers {
             gutterView.frame = NSRect(x: M.codeGutterPaddingH, y: M.codePaddingV, width: gutterW - M.codeGutterPaddingH * 2, height: textH)
             gutterView.textContainer?.containerSize = NSSize(width: gutterView.frame.width, height: .greatestFiniteMagnitude)
-            gutterDivider.frame = NSRect(x: gutterW, y: 0, width: 0.7, height: bodyH)
+            gutterDivider.frame = NSRect(x: gutterW, y: 0, width: 0.7, height: docH)
         }
         let codeW = max(neededCodeW, docW - codeX - M.codePaddingH * 2)
         codeView.frame = NSRect(x: codeX + M.codePaddingH, y: M.codePaddingV, width: codeW, height: textH)
@@ -347,11 +370,16 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
     private let headerLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 11.5, weight: .semibold), color: .secondaryLabelColor)
 
     private(set) var segmentViews: [NSView] = []
+    private(set) var segmentConfigureCount = 0
     private var segments: [TranscriptAssistantSegment] = []
+    private var appliedSegmentDigests: [UInt64] = []
+    private var appliedSegmentStyle: TranscriptRenderStyle?
+    private var appliedOwnerItemId: String?
     private var cachedSegmentHeights: [CGFloat] = []
     private var cachedHeightsWidth: CGFloat = -1
     private var isPlan = false, showHeader = false
     private var currentStyle: TranscriptRenderStyle?
+    private weak var currentRenderCache: TranscriptRenderCache?
     private var lastKey: (itemId: String, contentHash: UInt64, style: TranscriptRenderStyle)?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
@@ -367,6 +395,9 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
     override func prepareForReuse() {
         super.prepareForReuse()
         lastKey = nil
+        appliedSegmentDigests.removeAll(keepingCapacity: true)
+        appliedSegmentStyle = nil
+        appliedOwnerItemId = nil
         for view in segmentViews {
             (view as? TranscriptCodeCardView)?.resetForReuse()
         }
@@ -381,6 +412,7 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         if let lastKey, lastKey.itemId == entry.itemId, lastKey.contentHash == entry.contentHash, lastKey.style == style { return }
         lastKey = (entry.itemId, entry.contentHash, style)
         currentStyle = style
+        currentRenderCache = renderCache
         cachedHeightsWidth = -1
 
         let row = entry.row
@@ -408,38 +440,63 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
     }
 
     private func rebuildSegmentViews(style: TranscriptRenderStyle, renderCache: TranscriptRenderCache, ownerItemId: String) {
+        let sameOwnerAndStyle = appliedOwnerItemId == ownerItemId && appliedSegmentStyle == style
         var next: [NSView] = []
         next.reserveCapacity(segments.count)
         for (i, seg) in segments.enumerated() {
             let cur = i < segmentViews.count ? segmentViews[i] : nil
+            let unchanged = sameOwnerAndStyle && i < appliedSegmentDigests.count && appliedSegmentDigests[i] == seg.digest
             switch seg {
-            case .prose(let attr):
-                let tv = (cur as? NSTextView) ?? Self.makeProseTextView()
-                tv.textStorage?.setAttributedString(attr)
-                if tv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(tv) }
-                next.append(tv)
-            case .quote(let attr):
-                let qv = (cur as? TranscriptQuoteView) ?? TranscriptQuoteView(frame: .zero)
-                qv.configure(attr, isDark: style.isDark)
-                if qv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(qv) }
-                next.append(qv)
-            case .codeBlock(let lang, let code, let lines):
-                let cv = (cur as? TranscriptCodeCardView) ?? TranscriptCodeCardView(frame: .zero)
-                cv.configure(language: lang, code: code, lineCount: lines, style: style, renderCache: renderCache, ownerItemId: ownerItemId)
-                if cv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(cv) }
-                next.append(cv)
+            case .prose(let attr, _):
+                if unchanged, let tv = cur as? NSTextView, tv.superview === cardView {
+                    next.append(tv)
+                } else {
+                    let tv = (cur as? NSTextView) ?? Self.makeProseTextView()
+                    tv.textStorage?.setAttributedString(attr)
+                    if tv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(tv) }
+                    segmentConfigureCount += 1
+                    next.append(tv)
+                }
+            case .quote(let attr, _):
+                if unchanged, let qv = cur as? TranscriptQuoteView, qv.superview === cardView {
+                    next.append(qv)
+                } else {
+                    let qv = (cur as? TranscriptQuoteView) ?? TranscriptQuoteView(frame: .zero)
+                    qv.configure(attr, isDark: style.isDark)
+                    if qv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(qv) }
+                    segmentConfigureCount += 1
+                    next.append(qv)
+                }
+            case .codeBlock(let lang, let code, let lines, _):
+                if unchanged, let cv = cur as? TranscriptCodeCardView, cv.superview === cardView {
+                    next.append(cv)
+                } else {
+                    let cv = (cur as? TranscriptCodeCardView) ?? TranscriptCodeCardView(frame: .zero)
+                    cv.configure(language: lang, code: code, lineCount: lines, style: style, renderCache: renderCache, ownerItemId: ownerItemId)
+                    if cv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(cv) }
+                    segmentConfigureCount += 1
+                    next.append(cv)
+                }
             case .thematicBreak:
-                let line: NSView
-                if let cur, type(of: cur) == NSView.self { line = cur }
-                else { cur?.removeFromSuperview(); let v = NSView(); cardView.addSubview(v); line = v }
-                Self.styleLayer(line, bg: NSColor.separatorColor.withAlphaComponent(0.5), isDark: style.isDark)
-                next.append(line)
+                if unchanged, let cur, type(of: cur) == NSView.self, cur.superview === cardView {
+                    next.append(cur)
+                } else {
+                    let line: NSView
+                    if let cur, type(of: cur) == NSView.self { line = cur }
+                    else { cur?.removeFromSuperview(); let v = NSView(); cardView.addSubview(v); line = v }
+                    Self.styleLayer(line, bg: NSColor.separatorColor.withAlphaComponent(0.5), isDark: style.isDark)
+                    segmentConfigureCount += 1
+                    next.append(line)
+                }
             }
         }
         if segmentViews.count > segments.count {
             for idx in segments.count..<segmentViews.count { segmentViews[idx].removeFromSuperview() }
         }
         segmentViews = next
+        appliedSegmentDigests = segments.map(\.digest)
+        appliedSegmentStyle = style
+        appliedOwnerItemId = ownerItemId
     }
 
     override func layout() {
@@ -457,16 +514,13 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
             y += M.assistantHeaderHeight + (segments.isEmpty ? 0 : M.assistantHeaderGap)
         }
 
-        let codeFont = CGFloat(currentStyle?.codeFontSize ?? 12)
         if abs(cachedHeightsWidth - innerW) > 0.5 || cachedSegmentHeights.count != segments.count {
             cachedHeightsWidth = innerW
-            cachedSegmentHeights = segments.map { seg in
-                switch seg {
-                case .prose(let attr): return TranscriptRowRenderer.measureAttributedHeight(attr, width: innerW)
-                case .quote(let attr): return TranscriptRowRenderer.measureAttributedHeight(attr, width: max(60, innerW - M.quoteRailWidth - M.quoteRailGap)) + M.quotePaddingV * 2
-                case .codeBlock(_, _, let lines): return M.codeCardHeight(lineCount: lines, codeFontSize: codeFont)
-                case .thematicBreak: return M.thematicBreakHeight
-                }
+            let rc = currentRenderCache ?? .shared
+            if let style = currentStyle {
+                cachedSegmentHeights = segments.map { rc.segmentHeight(for: $0, innerWidth: innerW, style: style) }
+            } else {
+                cachedSegmentHeights = Array(repeating: 20, count: segments.count)
             }
         }
 
@@ -586,6 +640,11 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
     var secondaryLabelFrame: NSRect { secondaryLabel.frame }
     var previewLabelFrame: NSRect { previewLabel.frame }
     var drawerScrollOrigin: NSPoint { drawerScroll.contentView.bounds.origin }
+    var visibleDrawerClipHeight: CGFloat { drawerScroll.contentView.bounds.height }
+    var drawerScrollerStyle: NSScroller.ScrollerStyle {
+        get { drawerScroll.scrollerStyle }
+        set { drawerScroll.scrollerStyle = newValue; needsLayout = true }
+    }
     func scrollDrawer(to point: NSPoint) {
         drawerScroll.contentView.scroll(to: point)
         drawerScroll.reflectScrolledClipView(drawerScroll.contentView)
@@ -675,6 +734,10 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
                 lastDrawerItemId = row.itemId
                 scrollDrawer(to: .zero)
             }
+            let targetScrollerStyle: NSScroller.ScrollerStyle = style.legacyScrollers ? .legacy : NSScroller.preferredScrollerStyle
+            if drawerScroll.scrollerStyle != targetScrollerStyle {
+                drawerScroll.scrollerStyle = targetScrollerStyle
+            }
             drawerFontSize = max(CGFloat(style.codeFontSize) - 0.5, 10)
             drawerLines = TranscriptRowRenderer.lineCount(of: body)
             let prepared = renderCache.highlightedCode(body, language: app.highlightLanguage, fontSize: drawerFontSize, style: style)
@@ -725,8 +788,12 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
             drawerBox.frame = NSRect(x: content.minX + M.toolDrawerLeading, y: y, width: w, height: dh)
             drawerScroll.frame = drawerBox.bounds
             let docW = max(w, drawerMeasuredWidth + M.codePaddingH * 2 + 24)
-            let docH = max(dh, CGFloat(drawerLines) * M.codeLineHeight(fontSize: drawerFontSize) + M.codePaddingV * 2)
-            drawerScroll.allowVerticalScroll = docH > dh + 1
+            let naturalH = CGFloat(drawerLines) * M.codeLineHeight(fontSize: drawerFontSize) + M.codePaddingV * 2
+            drawerTextView.frame = NSRect(x: 0, y: 0, width: docW, height: max(dh, naturalH))
+            drawerScroll.tile()
+            let clipH = max(20, drawerScroll.contentView.bounds.height)
+            let docH = max(clipH, naturalH)
+            drawerScroll.allowVerticalScroll = docH > clipH + 1
             drawerTextView.frame = NSRect(x: 0, y: 0, width: docW, height: docH)
             drawerTextView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
             copyButton.frame = NSRect(x: max(6, w - 28), y: 6, width: 22, height: 22)

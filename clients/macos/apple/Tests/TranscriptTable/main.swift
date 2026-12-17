@@ -29,6 +29,33 @@ private final class DeallocProbe {
     init(_ label: String) { self.label = label }
 }
 
+@inline(never)
+private func freshHeapString(_ s: String?) -> String? {
+    guard let s else { return nil }
+    var bytes = Array(s.utf8)
+    bytes.append(0x20)
+    bytes.removeLast()
+    return String(decoding: bytes, as: UTF8.self)
+}
+
+private func freshDecodedRow(_ r: FfiTranscriptRow) -> FfiTranscriptRow {
+    FfiTranscriptRow(
+        position: r.position,
+        itemId: freshHeapString(r.itemId)!,
+        itemType: freshHeapString(r.itemType)!,
+        ordinal: r.ordinal,
+        runId: freshHeapString(r.runId),
+        status: freshHeapString(r.status),
+        streaming: r.streaming,
+        title: freshHeapString(r.title),
+        text: freshHeapString(r.text),
+        detail: freshHeapString(r.detail),
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        contentDigest: r.contentDigest
+    )
+}
+
 private func makeRow(
     position: UInt64,
     id: String,
@@ -39,10 +66,19 @@ private func makeRow(
     text: String? = nil,
     detail: String? = nil
 ) -> FfiTranscriptRow {
-    FfiTranscriptRow(
+    let digest = computeTranscriptRowDigest(
+        itemType: type,
+        status: status,
+        streaming: streaming,
+        title: title,
+        text: text,
+        detail: detail
+    )
+    return FfiTranscriptRow(
         position: position, itemId: id, itemType: type, ordinal: Int64(position),
         runId: "run-1", status: status, streaming: streaming, title: title,
-        text: text, detail: detail, createdAt: "2026-12-17T00:00:00Z", updatedAt: "2026-12-17T00:00:00Z"
+        text: text, detail: detail, createdAt: "2026-12-17T00:00:00Z", updatedAt: "2026-12-17T00:00:00Z",
+        contentDigest: digest
     )
 }
 
@@ -583,6 +619,248 @@ MainActor.assumeIsolated {
           "Disjoint thread switch must perform 1 full reload to 2 rows")
     check(coordinator.tailFollow.isPinnedToBottom, "Disjoint thread switch must reset tail-follow to pinned")
     check(!coordinator.isExpanded(for: otherThread[1]), "Disjoint thread switch must start with clean expanded state")
+
+    // 15. Rust/Swift contentDigest parity + independently decoded 2,000-row streaming snapshots while scrolling.
+    let rustDigest = computeTranscriptRowDigest(
+        itemType: "command_execution",
+        status: "completed",
+        streaming: false,
+        title: "cargo test",
+        text: "中文 🚀 payload",
+        detail: "ok"
+    )
+    let swiftDigest = TranscriptRowDiff.computeContentDigest(
+        itemType: "command_execution",
+        status: "completed",
+        streaming: false,
+        title: "cargo test",
+        text: "中文 🚀 payload",
+        detail: "ok"
+    )
+    check(rustDigest != 0 && rustDigest == swiftDigest,
+          "Rust FFI contentDigest (\(rustDigest)) must match Swift computeContentDigest (\(swiftDigest))")
+
+    coordinator.apply(rows: rows, style: baseStyle)
+    coordinator.scrollToBottom(animated: false)
+
+    // Slow upward scroll (< 48pt threshold, e.g. 10pt) during active 33ms streaming must immediately unpin and NOT pull back.
+    let pinnedBottomMinY = scrollView.contentView.bounds.minY
+    let slowUpMinY = max(0, pinnedBottomMinY - 10)
+    scrollView.contentView.scroll(to: NSPoint(x: 0, y: slowUpMinY))
+    scrollView.reflectScrolledClipView(scrollView.contentView)
+    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+    check(!coordinator.tailFollow.isPinnedToBottom,
+          "Slow upward scroll of 10pt (<48pt bottomThreshold) must immediately unpin tail-follow")
+
+    let lastIdx = rows.count - 1
+    for tick in 1...3 {
+        var decoded = rows.map(freshDecodedRow)
+        decoded[lastIdx] = makeRow(
+            position: UInt64(lastIdx),
+            id: rows[lastIdx].itemId,
+            type: "assistant_message",
+            streaming: true,
+            text: String(repeating: "Streaming while user slowly scrolled up tick \(tick). ", count: 8 + tick * 4)
+        )
+        rows = decoded
+        let diffT0 = CFAbsoluteTimeGetCurrent()
+        coordinator.apply(rows: decoded, style: baseStyle)
+        let diffMs = (CFAbsoluteTimeGetCurrent() - diffT0) * 1_000.0
+        check(diffMs < 10.0, "Main-actor apply on 2,000 independently decoded 25KB rows must be O(rows) via contentDigest, took \(diffMs)ms")
+        check(coordinator.lastReloadedIndexes == IndexSet(integer: lastIdx), "Only streaming tail row may reload on decoded snapshot")
+        check(!coordinator.tailFollow.isPinnedToBottom, "Streaming ticks must not re-pin after slow 10pt upward scroll")
+        check(abs(scrollView.contentView.bounds.minY - slowUpMinY) <= 1.0,
+              "Streaming ticks must not pull user back after slow upward scroll: minY=\(scrollView.contentView.bounds.minY) expected=\(slowUpMinY)")
+    }
+
+    // Mid-flight user upward scroll during 0.16s animated jump-to-latest must cancel the jump and stay unpinned.
+    scrollView.contentView.scroll(to: NSPoint(x: 0, y: 800))
+    scrollView.reflectScrolledClipView(scrollView.contentView)
+    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+    check(!coordinator.tailFollow.isPinnedToBottom, "Must start unpinned before animated jump interrupt test")
+    coordinator.handleScrollToLatestRequest(99)
+    check(coordinator.isProgrammaticScroll && coordinator.tailFollow.isPinnedToBottom, "Animated jump must start active and pinned")
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.03))
+    coordinator.cancelAnimatedScroll()
+    let interruptY = max(0, scrollView.contentView.bounds.minY - 14)
+    scrollView.contentView.scroll(to: NSPoint(x: 0, y: interruptY))
+    scrollView.reflectScrolledClipView(scrollView.contentView)
+    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.20))
+    check(!coordinator.isProgrammaticScroll && !coordinator.tailFollow.isPinnedToBottom,
+          "Interrupting animated jump-to-latest with upward user scroll must cancel animation and stay unpinned")
+    let postInterruptBottom = tableView.frame.height + scrollView.contentInsets.bottom
+    check(abs(scrollView.contentView.bounds.minY - interruptY) <= 1.0 && scrollView.contentView.bounds.maxY <= postInterruptBottom - 12,
+          "Cancelled animated jump completion must not snap viewport back to bottom")
+
+    // 16. Window/sidebar width change while scrolled up preserves visible reading anchor row.
+    scrollView.contentView.scroll(to: NSPoint(x: 0, y: 12_000))
+    scrollView.reflectScrolledClipView(scrollView.contentView)
+    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+    tableView.layoutSubtreeIfNeeded()
+    coordinator.flushPendingHeightRefinements()
+    check(!coordinator.tailFollow.isPinnedToBottom, "Must be scrolled up before width-change anchor check")
+
+    let preResizeClip = tableView.convert(scrollView.contentView.bounds, from: scrollView.contentView).intersection(tableView.bounds)
+    let preResizeVis = tableView.rows(in: preResizeClip)
+    var resizeAnchorRow = preResizeVis.location
+    for r in preResizeVis.location..<(preResizeVis.location + preResizeVis.length) where tableView.rect(ofRow: r).maxY > scrollView.contentView.bounds.minY + 0.5 {
+        resizeAnchorRow = r
+        break
+    }
+    let resizeOffsetBefore = tableView.rect(ofRow: resizeAnchorRow).minY - scrollView.contentView.bounds.minY
+    window.setContentSize(NSSize(width: 560, height: 640))
+    scrollView.layoutSubtreeIfNeeded()
+    coordinator.handleWidthChange(scrollView.contentSize.width)
+    let resizeOffsetNarrow = tableView.rect(ofRow: resizeAnchorRow).minY - scrollView.contentView.bounds.minY
+    check(!coordinator.tailFollow.isPinnedToBottom, "Width change while scrolled up must stay unpinned")
+    check(abs(resizeOffsetNarrow - resizeOffsetBefore) <= 1.5,
+          "Resizing width while scrolled up must keep top visible row \(resizeAnchorRow) anchored: before=\(resizeOffsetBefore) narrow=\(resizeOffsetNarrow)")
+    window.setContentSize(NSSize(width: 960, height: 640))
+    scrollView.layoutSubtreeIfNeeded()
+    coordinator.handleWidthChange(scrollView.contentSize.width)
+
+    // 17. Zero-frame makeNSView lifecycle defers initial measurement until first nonzero width (measures once, never at fallback 780pt).
+    let sixtyRows = (0..<60).map { i in
+        makeRow(position: UInt64(i), id: "zero-open-\(i)", type: i % 3 == 0 ? "user_message" : "assistant_message", text: "Initial open row \(i) with wrapping prose to verify single-pass width measurement.")
+    }
+    var zeroFrameMarkdownCalls = 0
+    let zeroFrameHeightCache = TranscriptHeightCache()
+    let zeroFrameRenderCache = TranscriptRenderCache()
+    let zeroScroll = TranscriptScrollView(frame: .zero)
+    zeroScroll.hasVerticalScroller = true; zeroScroll.automaticallyAdjustsContentInsets = false
+    let zeroTable = NSTableView(frame: .zero)
+    zeroTable.headerView = nil; zeroTable.usesAutomaticRowHeights = false; zeroTable.rowSizeStyle = .custom
+    zeroTable.intercellSpacing = NSSize(width: 0, height: TranscriptLayoutMetrics.intercellSpacing)
+    let zeroCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("TranscriptColumn"))
+    zeroTable.addTableColumn(zeroCol)
+    zeroScroll.documentView = zeroTable
+    let zeroCoordinator = TranscriptTableCoordinator(
+        style: baseStyle,
+        renderMarkdown: { id, text in zeroFrameMarkdownCalls += 1; return renderMd(id, text) },
+        heightCache: zeroFrameHeightCache,
+        renderCache: zeroFrameRenderCache
+    )
+    zeroCoordinator.attach(tableView: zeroTable, scrollView: zeroScroll)
+    zeroCoordinator.apply(rows: sixtyRows, style: baseStyle)
+    check(zeroFrameMarkdownCalls == 0 && zeroFrameHeightCache.count == 0,
+          "makeNSView apply() at .zero frame must defer measurement instead of measuring at fallback 780pt")
+    zeroScroll.frame = NSRect(x: 0, y: 0, width: 580, height: 640)
+    zeroScroll.layoutSubtreeIfNeeded()
+    zeroTable.layoutSubtreeIfNeeded()
+    let expectedAssistantRows = sixtyRows.filter { $0.itemType == "assistant_message" }.count
+    check(zeroTable.numberOfRows == 60 && zeroCoordinator.tailFollow.isPinnedToBottom,
+          "First real layout must apply deferred rows and pin to bottom")
+    check(zeroFrameMarkdownCalls == expectedAssistantRows && zeroCoordinator.liveReflowCount == 0,
+          "First real layout must measure assistant rows once (\(expectedAssistantRows)), got \(zeroFrameMarkdownCalls) parses and \(zeroCoordinator.liveReflowCount) live reflows")
+    let fallback780Key = TranscriptHeightCacheKey(itemId: "zero-open-1", contentHash: sixtyRows[1].contentDigest, width: 780, fontScale: baseStyle.fontScale, expanded: false)
+    check(zeroFrameHeightCache.peek(for: fallback780Key) == nil, "Deferred open must never populate wrong 780pt width entries")
+
+    // 18. Long multi-segment streaming assistant reply updates ONLY the changed trailing segment and reuses measured segment heights.
+    let segCache = TranscriptRenderCache()
+    let segHeightCache = TranscriptHeightCache()
+    let segCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
+    let staticPrefix = """
+    ## Streaming Plan
+
+    First completed paragraph with `TranscriptCellView.swift` details.
+
+    > Stable blockquote that must not reconfigure on every token.
+
+    ```swift
+    let stable = 1
+    let secondLine = 2
+    ```
+
+    ---
+    """
+    let token1Entry = TranscriptRowEntry(row: makeRow(position: 0, id: "seg-stream", type: "assistant_message", streaming: true, text: staticPrefix + "\n\nTrailing token 1"))
+    let token1H = TranscriptRowRenderer.measureHeight(for: token1Entry, contentWidth: 680, style: baseStyle, expanded: false, renderMarkdown: renderMd, heightCache: segHeightCache, renderCache: segCache)
+    let measuresAfterExact1 = segCache.segmentBoundingMeasureCount
+    segCell.configure(entry: token1Entry, style: baseStyle, renderMarkdown: renderMd, renderCache: segCache)
+    segCell.frame = NSRect(x: 0, y: 0, width: 736, height: token1H)
+    segCell.layoutSubtreeIfNeeded()
+    check(segCache.segmentBoundingMeasureCount == measuresAfterExact1,
+          "TranscriptAssistantCellView.layout() must reuse segment heights from computeExactHeight (0 extra boundingRect calls)")
+    let initialSegConfigures = segCell.segmentConfigureCount
+    let stableProseView = segCell.segmentViews[0]
+    let stableCodeCard = segCell.segmentViews[2]
+
+    for step in 2...5 {
+        let nextEntry = TranscriptRowEntry(row: makeRow(position: 0, id: "seg-stream", type: "assistant_message", streaming: true, text: staticPrefix + "\n\nTrailing token \(step) growing longer."))
+        let h = TranscriptRowRenderer.measureHeight(for: nextEntry, contentWidth: 680, style: baseStyle, expanded: false, renderMarkdown: renderMd, heightCache: segHeightCache, renderCache: segCache)
+        let beforeCfg = segCell.segmentConfigureCount
+        let beforeMeas = segCache.segmentBoundingMeasureCount
+        segCell.configure(entry: nextEntry, style: baseStyle, renderMarkdown: renderMd, renderCache: segCache)
+        segCell.frame = NSRect(x: 0, y: 0, width: 736, height: h)
+        segCell.layoutSubtreeIfNeeded()
+        check(segCell.segmentConfigureCount == beforeCfg + 1,
+              "Streaming append must reconfigure only the 1 changed trailing segment, configured \(segCell.segmentConfigureCount - beforeCfg)")
+        check(segCache.segmentBoundingMeasureCount == beforeMeas,
+              "layout() on streaming step \(step) must reuse computeExactHeight segment heights")
+    }
+    check(segCell.segmentViews[0] === stableProseView && segCell.segmentViews[2] === stableCodeCard && initialSegConfigures >= 4,
+          "Unchanged earlier prose and code views must stay mounted in place")
+
+    // 19. Legacy horizontal scrollers do not clip the last line of TranscriptCodeCardView or TranscriptToolCellView.
+    let legacyStyle = TranscriptRenderStyle(
+        isDark: true, accentPreset: .fox, proseFontSize: 13.5, codeFontSize: 12.0,
+        expandThinkingByDefault: false, showCodeLineNumbers: true, legacyScrollers: true
+    )
+    let legacyCodeH = TranscriptRowRenderer.measureHeight(for: tabCjkEntry, contentWidth: 320, style: legacyStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    let legacyCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
+    legacyCell.configure(entry: tabCjkEntry, style: legacyStyle, renderMarkdown: renderMd, renderCache: TranscriptRenderCache())
+    legacyCell.frame = NSRect(x: 0, y: 0, width: 376, height: legacyCodeH)
+    legacyCell.layoutSubtreeIfNeeded()
+    let legacyCard = legacyCell.segmentViews.compactMap { $0 as? TranscriptCodeCardView }.first!
+    check(legacyCard.scrollerStyle == .legacy, "Expected legacy scroller style on code card")
+    check(legacyCard.visibleClipHeight >= legacyCard.codeView.frame.maxY - 0.5,
+          "Legacy horizontal scroller must not clip bottom code line: clipH=\(legacyCard.visibleClipHeight) codeMaxY=\(legacyCard.codeView.frame.maxY)")
+
+    let legacyToolH = TranscriptRowRenderer.measureHeight(for: TranscriptRowEntry(row: crlfToolRow), contentWidth: 320, style: legacyStyle, expanded: true, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    let legacyToolCell = TranscriptToolCellView(identifier: TranscriptRowKind.tool.identifier)
+    legacyToolCell.configure(row: crlfToolRow, style: legacyStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
+    legacyToolCell.frame = NSRect(x: 0, y: 0, width: 376, height: legacyToolH)
+    legacyToolCell.layoutSubtreeIfNeeded()
+    legacyToolCell.drawerTextView.layoutManager?.ensureLayout(for: legacyToolCell.drawerTextView.textContainer!)
+    let legacyDrawerUsed = legacyToolCell.drawerTextView.layoutManager!.usedRect(for: legacyToolCell.drawerTextView.textContainer!)
+    check(legacyToolCell.drawerScrollerStyle == .legacy, "Expected legacy scroller style on tool drawer")
+    check(legacyToolCell.visibleDrawerClipHeight >= legacyDrawerUsed.height + TranscriptLayoutMetrics.codePaddingV - 0.5,
+          "Legacy horizontal scroller must not clip bottom tool drawer line: clipH=\(legacyToolCell.visibleDrawerClipHeight) textBottom=\(legacyDrawerUsed.height + TranscriptLayoutMetrics.codePaddingV)")
+
+    // 20. Collapsing a long expanded thought while unpinned so the transcript fits re-pins tail-follow and follows subsequent streaming.
+    let longThoughtBody = (1...90).map { "Thought step \($0): checking edge cases when collapsing a tall disclosure." }.joined(separator: "\n")
+    var collapseThread = [
+        makeRow(position: 0, id: "short-u", type: "user_message", text: "Explain the collapse transition."),
+        makeRow(position: 1, id: "long-thought", type: "reasoning", streaming: true, text: longThoughtBody),
+        makeRow(position: 2, id: "short-a", type: "assistant_message", streaming: true, text: "Initial short reply."),
+    ]
+    coordinator.apply(rows: collapseThread, style: baseStyle)
+    check(coordinator.isExpanded(for: collapseThread[1]) && tableView.frame.height > 900,
+          "Expanded 90-line thought must exceed viewport height, got \(tableView.frame.height)")
+    scrollView.contentView.scroll(to: NSPoint(x: 0, y: 40))
+    scrollView.reflectScrolledClipView(scrollView.contentView)
+    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+    check(!coordinator.tailFollow.isPinnedToBottom, "Scrolling up >48pt in expanded thought must unpin")
+
+    collapseThread[1] = makeRow(position: 1, id: "long-thought", type: "reasoning", streaming: false, text: longThoughtBody)
+    coordinator.apply(rows: collapseThread, style: baseStyle)
+    coordinator.toggleExpanded(itemId: "long-thought")
+    check(!coordinator.isExpanded(for: collapseThread[1]), "Thought must collapse on toggle")
+    check(coordinator.tailFollow.isPinnedToBottom,
+          "Collapsing expanded thought so transcript fits in viewport must re-pin tail-follow")
+
+    collapseThread[2] = makeRow(
+        position: 2,
+        id: "short-a",
+        type: "assistant_message",
+        streaming: true,
+        text: (1...60).map { "Streaming line \($0) after re-pinning must stay visible at the bottom." }.joined(separator: "\n")
+    )
+    coordinator.apply(rows: collapseThread, style: baseStyle)
+    let expectedPostCollapseBottom = tableView.frame.height + scrollView.contentInsets.bottom
+    check(coordinator.tailFollow.isPinnedToBottom && abs(scrollView.contentView.bounds.maxY - expectedPostCollapseBottom) <= 2.0,
+          "Subsequent streaming growth after collapse re-pin must follow tail: maxY=\(scrollView.contentView.bounds.maxY) expected=\(expectedPostCollapseBottom)")
 
     log("TranscriptTable checks passed")
 }
