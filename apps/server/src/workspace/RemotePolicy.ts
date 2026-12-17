@@ -866,7 +866,7 @@ export async function connectWorkspace(
     const args = asOptionalRecord(req.arguments);
     if (!args) return undefined;
     const ownsJob = (jobId: string) =>
-      scope === "agent" ? policy.hasOwnedJob(jobId) : tracker.hasTrackedJob(jobId);
+      scope === "agent" ? policy.hasOwnedJob(jobId) : tracker.hasVerifiedControlJob(jobId);
 
     if (req.name === "stop_job") {
       if (
