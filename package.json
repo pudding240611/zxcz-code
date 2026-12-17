@@ -67,6 +67,7 @@
     "release:smoke": "node scripts/release-smoke.ts",
     "fork:upstream-status": "node scripts/fork-upstream-sync.ts",
     "clean": "rm -rf node_modules apps/*/node_modules packages/*/node_modules apps/*/dist apps/*/dist-electron packages/*/dist .vite-plus apps/*/.vite-plus packages/*/.vite-plus",
+    "clean:caches": "node scripts/clean-worktree-caches.ts --all",
     "sync:repos": "node scripts/sync-reference-repos.ts"
   },
   "devDependencies": {

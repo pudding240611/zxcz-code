@@ -363,7 +363,9 @@ const make = Effect.gen(function* () {
     liveTerminals.set(terminal.threadId, threadTerminals);
   };
 
-  const isWindows = yield* HostProcess.isWindows;
+  const hostPlatform = yield* HostProcess.Platform;
+  const isWindows = hostPlatform === "win32";
+  const isDarwin = hostPlatform === "darwin";
   const pathKey = (target: string) => {
     const resolved = path.resolve(target);
     return isWindows ? resolved.toLowerCase() : resolved;
@@ -377,12 +379,12 @@ const make = Effect.gen(function* () {
       !path.isAbsolute(relative)
     );
   };
-  // pnpm imports packages by clone or reflink when its store shares a device
-  // with the worktree. Those files have one link but share blocks with the
-  // store, so removing them frees almost nothing. A store on another device
-  // forces real copies, which still count.
+  // macOS APFS clonefile shares blocks while keeping nlink === 1, so skip its virtual store
+  // when it shares a device with the pnpm store. On Linux and Windows, hardlinks already have
+  // nlink > 1 (excluded per file) while nlink === 1 copies are genuinely reclaimed on removal.
   const sharedPnpmVirtualStore = Effect.fnUntraced(
     function* (root: string) {
+      if (!isDarwin) return null;
       const nodeModules = path.join(root, "node_modules");
       const text = yield* fs.readFileString(path.join(nodeModules, ".modules.yaml"));
       const manifest = yield* decodePnpmModulesManifest(

@@ -13,6 +13,12 @@
       "command": "node scripts/setup-worktree.ts",
       "icon": "configure",
       "runOnWorktreeCreate": true
+    },
+    {
+      "name": "Clean Caches",
+      "command": "node scripts/clean-worktree-caches.ts",
+      "icon": "build",
+      "runOnSettle": true
     }
   ]
 }
