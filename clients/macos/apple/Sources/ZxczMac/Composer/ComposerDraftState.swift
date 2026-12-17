@@ -93,12 +93,14 @@ struct ComposerDraftState {
 }
 
 /// Coalesces rapid typing edits off the main thread onto a serial background queue,
-/// saving within the configured max-wait bound (<= 300 ms) and flushing synchronously
-/// on thread switch, send, disconnect, or app termination.
+/// saving within the configured max-wait bound (<= 300 ms). Interactive flushes run
+/// asynchronously in FIFO order; synchronous draining is reserved for app termination.
 @MainActor
 final class DraftSaveDebouncer {
     typealias SaveOperation = @Sendable (ComposerDraftState.PendingSave) throws -> Void
     typealias CompletionHandler = @MainActor (ComposerDraftState.PendingSave, Error?) -> Void
+    typealias ClockNow = @Sendable () -> UInt64
+    typealias SleepOperation = @Sendable (UInt64) async throws -> Void
 
     static let defaultDebounceNanoseconds: UInt64 = 200_000_000
     static let defaultMaxWaitNanoseconds: UInt64 = 280_000_000
@@ -106,6 +108,8 @@ final class DraftSaveDebouncer {
     private let debounceNanoseconds: UInt64
     private let maxWaitNanoseconds: UInt64
     private let writerQueue: DispatchQueue
+    private let now: ClockNow
+    private let sleep: SleepOperation
     private let saveOperation: SaveOperation
     var onComplete: CompletionHandler
 
@@ -118,12 +122,16 @@ final class DraftSaveDebouncer {
         debounceNanoseconds: UInt64 = defaultDebounceNanoseconds,
         maxWaitNanoseconds: UInt64 = defaultMaxWaitNanoseconds,
         writerQueue: DispatchQueue = DispatchQueue(label: "dev.zxcz.code.draft-save", qos: .utility),
+        now: @escaping ClockNow = { DispatchTime.now().uptimeNanoseconds },
+        sleep: @escaping SleepOperation = { try await Task.sleep(nanoseconds: $0) },
         saveOperation: @escaping SaveOperation,
         onComplete: @escaping CompletionHandler = { _, _ in }
     ) {
         self.debounceNanoseconds = debounceNanoseconds
         self.maxWaitNanoseconds = max(debounceNanoseconds, maxWaitNanoseconds)
         self.writerQueue = writerQueue
+        self.now = now
+        self.sleep = sleep
         self.saveOperation = saveOperation
         self.onComplete = onComplete
     }
@@ -133,22 +141,23 @@ final class DraftSaveDebouncer {
     }
 
     func schedule(_ save: ComposerDraftState.PendingSave) {
-        let now = DispatchTime.now().uptimeNanoseconds
+        let current = now()
         if pending?.visit != save.visit || firstPendingUptime == nil {
-            firstPendingUptime = now
+            firstPendingUptime = current
         }
         pending = save
         timerTask?.cancel()
 
-        let start = firstPendingUptime ?? now
-        let elapsed = now >= start ? now - start : 0
+        let start = firstPendingUptime ?? current
+        let elapsed = current >= start ? current - start : 0
         let remainingMax = maxWaitNanoseconds > elapsed ? maxWaitNanoseconds - elapsed : 0
         let delay = min(debounceNanoseconds, remainingMax)
+        let sleep = self.sleep
 
         timerTask = Task { @MainActor [weak self] in
             if delay > 0 {
                 do {
-                    try await Task.sleep(nanoseconds: delay)
+                    try await sleep(delay)
                 } catch {
                     return
                 }
@@ -165,7 +174,19 @@ final class DraftSaveDebouncer {
         firstPendingUptime = nil
     }
 
-    func flushSync(_ latest: ComposerDraftState.PendingSave?) throws {
+    /// Cancels any pending debounce timer and immediately dispatches `save` asynchronously
+    /// onto `writerQueue` in FIFO order without blocking the main actor.
+    func enqueueImmediateFlush(_ save: ComposerDraftState.PendingSave) {
+        timerTask?.cancel()
+        timerTask = nil
+        pending = save
+        firstPendingUptime = nil
+        dispatchPendingAsync()
+    }
+
+    /// Asynchronous FIFO flush for interactive actions (thread switch, send, pairing).
+    /// Runs `saveOperation` off the main thread on `writerQueue` without blocking the UI.
+    func flush(_ latest: ComposerDraftState.PendingSave?) async throws {
         timerTask?.cancel()
         timerTask = nil
         let target = latest ?? pending
@@ -173,6 +194,43 @@ final class DraftSaveDebouncer {
         firstPendingUptime = nil
 
         guard target != nil || inFlightCount > 0 else { return }
+        if target != nil {
+            inFlightCount += 1
+        }
+        let saveOperation = self.saveOperation
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                writerQueue.async {
+                    do {
+                        if let target {
+                            try saveOperation(target)
+                        }
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            if target != nil {
+                inFlightCount = max(0, inFlightCount - 1)
+            }
+        } catch {
+            if target != nil {
+                inFlightCount = max(0, inFlightCount - 1)
+            }
+            throw error
+        }
+    }
+
+    /// Synchronous drain reserved strictly for app termination. Unconditionally drains
+    /// `writerQueue` so any prior async writes finish before the process exits.
+    func flushSyncForTermination(_ latest: ComposerDraftState.PendingSave?) throws {
+        timerTask?.cancel()
+        timerTask = nil
+        let target = latest ?? pending
+        pending = nil
+        firstPendingUptime = nil
+
         let saveOperation = self.saveOperation
         try writerQueue.sync {
             if let target {

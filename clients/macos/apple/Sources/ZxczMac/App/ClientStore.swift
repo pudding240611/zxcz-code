@@ -65,6 +65,9 @@ final class ClientStore {
     private let primaryDraftDebouncer: DraftSaveDebouncer
     private let secondaryDraftDebouncer: DraftSaveDebouncer
     @ObservationIgnored private var willTerminateToken: NotificationToken?
+    @ObservationIgnored private var primarySelectionToken: UInt64 = 0
+    @ObservationIgnored private var secondarySelectionToken: UInt64 = 0
+    @ObservationIgnored private var flushingVisitsForSend: Set<ComposerDraftState.Visit> = []
     private(set) var pairingPresentation: UUID?
     private var pairingAttempt: PairingAttempt? {
         willSet { pairingAttempt?.invalidate() }
@@ -331,7 +334,10 @@ final class ClientStore {
         guard paired.url.utf8.elementsEqual(url.utf8),
               let binding = CredentialBinding(environmentId: paired.environmentId, url: url, slot: paired.credentialSlot)
         else { throw LoginKeychainStore.SaveError.binding }
-        guard saveEditedDraft(), saveEditedDraft(secondary: true) else { throw CocoaError(.fileWriteUnknown) }
+        guard await flushEditedDraftAsync(), await flushEditedDraftAsync(secondary: true) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        guard isCurrentPairing(attempt) else { throw CancellationError() }
         let stagedSlot = try credentials.stage(StoredCredentials(accessToken: paired.accessToken, tokenType: paired.tokenType,
             expiresAtEpochSecs: paired.expiresAtEpochSecs, dpopPrivateKeyPem: paired.dpopPrivateKeyPem,
             cfClientId: cfClientId, cfClientSecret: cfClientSecret), at: binding)
@@ -350,6 +356,9 @@ final class ClientStore {
 
     private func endConnection() {
         connectionGeneration = UUID()
+        primarySelectionToken &+= 1
+        secondarySelectionToken &+= 1
+        flushingVisitsForSend.removeAll()
         pairingAttempt = nil
         selectedVisitId = nil
         activeProfile = nil
@@ -398,7 +407,7 @@ final class ClientStore {
     }
 
     func connectProfile(_ profile: FfiServerProfile) {
-        guard saveEditedDraft(), saveEditedDraft(secondary: true) else { return }
+        enqueuePendingDraftFlushes()
         endConnection()
         guard let binding = profile.credentialBinding, let creds = credentials.load(binding) else {
             errorBanner = "Pair this saved server again to verify its address and credentials. Your local data is unchanged."
@@ -431,7 +440,7 @@ final class ClientStore {
     }
 
     func disconnect() {
-        guard saveEditedDraft(), saveEditedDraft(secondary: true) else { return }
+        enqueuePendingDraftFlushes()
         endConnection()
     }
 
@@ -439,71 +448,146 @@ final class ClientStore {
     func selectThread(_ threadId: String?) -> Task<Void, Never>? {
         guard let environment = activeProfile?.environmentId else { return nil }
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
-        guard composer.visit?.origin != origin, saveEditedDraft() else { return nil }
+        guard composer.visit?.origin != origin else { return nil }
         if let origin, secondaryThreadId == origin.thread || secondaryComposer.hasPendingSubmission(for: origin) {
             return nil
         }
-        do {
-            let draft = try threadId.flatMap { id in
-                try draftWriterQueue.sync {
-                    try core.loadDraft(environmentId: environment, threadId: id)
+        let generation = connectionGeneration
+        primarySelectionToken &+= 1
+        let token = primarySelectionToken
+        return Task { @MainActor in
+            @MainActor func canStillSelect() -> Bool {
+                guard self.connectionGeneration == generation,
+                      self.primarySelectionToken == token,
+                      self.activeProfile?.environmentId == environment,
+                      self.composer.visit?.origin != origin else { return false }
+                if let origin, self.secondaryThreadId == origin.thread || self.secondaryComposer.hasPendingSubmission(for: origin) {
+                    return false
                 }
-            } ?? ""
-            let seen = try threadId.map { try core.prepareThreadEdit(environmentId: environment, threadId: $0, edit: .visit) }
-            // Reserve the view synchronously, including deselection, before a background open can reorder it.
-            let open = try core.prepareThreadOpen(environmentId: environment, threadId: threadId)
-            let visit = open.visitId()
-            selectedVisitId = visit
-            composer.open(origin, draft: draft)
-            primaryAttachments.open(composer.visit)
-            selectedThreadId = threadId
-            activeThread = nil
-            diff.reset()
-            return perform(on: connectionGeneration, { [core] in
-                try core.openPreparedThread(open: open)
-                if let seen { try core.dispatchPreparedThreadAction(action: seen) }
-            }) { result in
-                if self.selectedVisitId == visit, case .failure(let error) = result { self.errorBanner = error.localizedDescription }
+                return true
             }
-        } catch {
-            errorBanner = error.localizedDescription
-            return nil
+
+            guard await self.flushEditedDraftAsync(secondary: false) else { return }
+            guard canStillSelect() else { return }
+
+            let draft: String
+            if let threadId {
+                do {
+                    draft = try await self.loadDraftAsync(environmentId: environment, threadId: threadId)
+                } catch {
+                    if self.connectionGeneration == generation, self.primarySelectionToken == token {
+                        self.errorBanner = error.localizedDescription
+                    }
+                    return
+                }
+                guard canStillSelect() else { return }
+            } else {
+                draft = ""
+            }
+
+            if self.composer.needsSave {
+                guard await self.flushEditedDraftAsync(secondary: false) else { return }
+                guard canStillSelect() else { return }
+            }
+
+            do {
+                let seen = try threadId.map { try self.core.prepareThreadEdit(environmentId: environment, threadId: $0, edit: .visit) }
+                // Reserve the view synchronously, including deselection, before a background open can reorder it.
+                let open = try self.core.prepareThreadOpen(environmentId: environment, threadId: threadId)
+                let visit = open.visitId()
+                self.selectedVisitId = visit
+                self.composer.open(origin, draft: draft)
+                self.primaryAttachments.open(self.composer.visit)
+                self.selectedThreadId = threadId
+                self.activeThread = nil
+                self.diff.reset()
+                let core = self.core
+                let result = await Self.background {
+                    try core.openPreparedThread(open: open)
+                    if let seen { try core.dispatchPreparedThreadAction(action: seen) }
+                }
+                guard self.connectionGeneration == generation else { return }
+                if self.selectedVisitId == visit, case .failure(let error) = result {
+                    self.errorBanner = error.localizedDescription
+                }
+            } catch {
+                if self.connectionGeneration == generation, self.primarySelectionToken == token {
+                    self.errorBanner = error.localizedDescription
+                }
+            }
         }
     }
 
     @discardableResult
     func selectSecondaryThread(_ threadId: String?) -> Task<Void, Never>? {
-        guard let environment = activeProfile?.environmentId, secondaryThreadId != threadId,
-              saveEditedDraft(secondary: true) else { return nil }
+        guard let environment = activeProfile?.environmentId, secondaryThreadId != threadId else { return nil }
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
         if let origin {
             guard canActInSecondary, sidebar.status == .live, selectedThreadId != origin.thread,
                   !composer.hasPendingSubmission(for: origin),
                   sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived }) else { return nil }
         }
-        do {
-            let draft = try threadId.flatMap { id in
-                try draftWriterQueue.sync {
-                    try core.loadDraft(environmentId: environment, threadId: id)
+        let generation = connectionGeneration
+        secondarySelectionToken &+= 1
+        let token = secondarySelectionToken
+        return Task { @MainActor in
+            @MainActor func canStillSelect() -> Bool {
+                guard self.connectionGeneration == generation,
+                      self.secondarySelectionToken == token,
+                      self.activeProfile?.environmentId == environment,
+                      self.secondaryThreadId != threadId else { return false }
+                if let origin {
+                    guard self.canActInSecondary, self.sidebar.status == .live, self.selectedThreadId != origin.thread,
+                          !self.composer.hasPendingSubmission(for: origin),
+                          self.sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived }) else { return false }
                 }
-            } ?? ""
-            let open = try core.prepareSecondaryThreadOpen(environmentId: environment, threadId: threadId)
-            let visit = open.visitId()
-            secondaryVisitId = visit
-            secondaryThreadId = threadId
-            secondaryThread = nil
-            secondaryComposer.open(origin, draft: draft)
-            secondaryAttachments.open(secondaryComposer.visit)
-            secondaryDiffState.reset()
-            secondaryError = nil
-            return perform(on: connectionGeneration, { [core] in try core.openPreparedThread(open: open) }) { result in
+                return true
+            }
+
+            guard await self.flushEditedDraftAsync(secondary: true) else { return }
+            guard canStillSelect() else { return }
+
+            let draft: String
+            if let threadId {
+                do {
+                    draft = try await self.loadDraftAsync(environmentId: environment, threadId: threadId)
+                } catch {
+                    if self.connectionGeneration == generation, self.secondarySelectionToken == token {
+                        self.secondaryError = error.localizedDescription
+                    }
+                    return
+                }
+                guard canStillSelect() else { return }
+            } else {
+                draft = ""
+            }
+
+            if self.secondaryComposer.needsSave {
+                guard await self.flushEditedDraftAsync(secondary: true) else { return }
+                guard canStillSelect() else { return }
+            }
+
+            do {
+                let open = try self.core.prepareSecondaryThreadOpen(environmentId: environment, threadId: threadId)
+                let visit = open.visitId()
+                self.secondaryVisitId = visit
+                self.secondaryThreadId = threadId
+                self.secondaryThread = nil
+                self.secondaryComposer.open(origin, draft: draft)
+                self.secondaryAttachments.open(self.secondaryComposer.visit)
+                self.secondaryDiffState.reset()
+                self.secondaryError = nil
+                let core = self.core
+                let result = await Self.background { try core.openPreparedThread(open: open) }
+                guard self.connectionGeneration == generation else { return }
                 if self.secondaryVisitId == visit, case .failure(let error) = result {
                     self.secondaryError = error.localizedDescription
                 }
+            } catch {
+                if self.connectionGeneration == generation, self.secondarySelectionToken == token {
+                    self.secondaryError = error.localizedDescription
+                }
             }
-        } catch {
-            secondaryError = error.localizedDescription
-            return nil
         }
     }
 
@@ -836,8 +920,11 @@ final class ClientStore {
 
     @discardableResult
     func flushPendingDrafts() -> Bool {
-        let primaryOk = saveEditedDraft()
-        let secondaryOk = saveEditedDraft(secondary: true)
+        let primaryOk = flushEditedDraftForTermination(secondary: false)
+        let secondaryOk = flushEditedDraftForTermination(secondary: true)
+        // Always drain the shared queue so externally enqueued operations (such as
+        // off-thread finishRichSend clears or async disconnect flushes) complete before exit.
+        draftWriterQueue.sync {}
         return primaryOk && secondaryOk
     }
 
@@ -861,11 +948,59 @@ final class ClientStore {
         }
     }
 
-    private func saveEditedDraft(secondary: Bool = false) -> Bool {
+    private func enqueuePendingDraftFlushes() {
+        if let pending = composer.pendingSave() {
+            primaryDraftDebouncer.enqueueImmediateFlush(pending)
+            composer.markSaved(pending)
+        }
+        if let pending = secondaryComposer.pendingSave() {
+            secondaryDraftDebouncer.enqueueImmediateFlush(pending)
+            secondaryComposer.markSaved(pending)
+        }
+    }
+
+    private func loadDraftAsync(environmentId: String, threadId: String) async throws -> String {
+        let core = self.core
+        let queue = self.draftWriterQueue
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let saved = try core.loadDraft(environmentId: environmentId, threadId: threadId) ?? ""
+                    continuation.resume(returning: saved)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func flushEditedDraftAsync(secondary: Bool = false) async -> Bool {
+        let debouncer = secondary ? secondaryDraftDebouncer : primaryDraftDebouncer
+        while true {
+            let pending = secondary ? secondaryComposer.pendingSave() : composer.pendingSave()
+            guard pending != nil || debouncer.hasPendingWork else { return true }
+            do {
+                try await debouncer.flush(pending)
+                if let pending {
+                    if secondary { secondaryComposer.markSaved(pending) }
+                    else { composer.markSaved(pending) }
+                }
+            } catch {
+                showPaneError(error.localizedDescription, secondary: secondary)
+                return false
+            }
+            let stillDirty = secondary ? secondaryComposer.needsSave : composer.needsSave
+            if !stillDirty {
+                return true
+            }
+        }
+    }
+
+    private func flushEditedDraftForTermination(secondary: Bool = false) -> Bool {
         let debouncer = secondary ? secondaryDraftDebouncer : primaryDraftDebouncer
         let pending = secondary ? secondaryComposer.pendingSave() : composer.pendingSave()
         do {
-            try debouncer.flushSync(pending)
+            try debouncer.flushSyncForTermination(pending)
             if let pending {
                 if secondary { secondaryComposer.markSaved(pending) }
                 else { composer.markSaved(pending) }
@@ -886,53 +1021,81 @@ final class ClientStore {
         secondary ? secondaryComposer.finish(submission, cleared: cleared) : composer.finish(submission, cleared: cleared)
     }
 
-    func sendCurrentMessage(on visit: ComposerDraftState.Visit?) {
+    @discardableResult
+    func sendCurrentMessage(on visit: ComposerDraftState.Visit?) -> Task<Void, Never>? {
         sendMessage(on: visit, secondary: false)
     }
 
-    func sendSecondaryMessage(on visit: ComposerDraftState.Visit?) {
+    @discardableResult
+    func sendSecondaryMessage(on visit: ComposerDraftState.Visit?) -> Task<Void, Never>? {
         sendMessage(on: visit, secondary: true)
     }
 
-    private func sendMessage(on visit: ComposerDraftState.Visit?, secondary: Bool) {
+    @discardableResult
+    private func sendMessage(on visit: ComposerDraftState.Visit?, secondary: Bool) -> Task<Void, Never>? {
         guard let visit,
               (secondary ? secondaryComposer.visit : composer.visit) == visit,
               activeProfile?.environmentId == visit.origin.environment,
               let thread = secondary ? secondaryThread : activeThread, thread.threadId == visit.origin.thread,
               !secondary || (canActInSecondary && thread.status == .live),
-              saveEditedDraft(secondary: secondary) else { return }
-        let submission = secondary ? secondaryComposer.begin(on: visit) : composer.begin(on: visit)
-        guard let submission else { return }
-        let prepared: PreparedMessage
-        do {
-            prepared = try core.prepareMessage(
-                environmentId: visit.origin.environment, threadId: visit.origin.thread,
-                text: submission.text, steerRunId: thread.activeRunId
-            )
-        } catch {
-            finishSubmission(submission, cleared: false, secondary: secondary)
-            showPaneError(error.localizedDescription, secondary: secondary)
-            return
-        }
-        perform(on: connectionGeneration, { [core] in try core.sendPreparedMessage(prepared: prepared) }, ifStale: {
-            self.finishSubmission(submission, cleared: false, secondary: secondary)
-        }) { result in
+              !flushingVisitsForSend.contains(visit) else { return nil }
+        let draft = secondary ? secondaryComposer : composer
+        guard !draft.isSending,
+              !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+
+        let generation = connectionGeneration
+        flushingVisitsForSend.insert(visit)
+        return Task { @MainActor in
+            defer { self.flushingVisitsForSend.remove(visit) }
+            guard await self.flushEditedDraftAsync(secondary: secondary) else { return }
+            guard self.connectionGeneration == generation,
+                  (secondary ? self.secondaryComposer.visit : self.composer.visit) == visit,
+                  self.activeProfile?.environmentId == visit.origin.environment,
+                  let currentThread = secondary ? self.secondaryThread : self.activeThread,
+                  currentThread.threadId == visit.origin.thread,
+                  !secondary || (self.canActInSecondary && currentThread.status == .live) else { return }
+            let submission = secondary ? self.secondaryComposer.begin(on: visit) : self.composer.begin(on: visit)
+            guard let submission else { return }
+            let prepared: PreparedMessage
+            do {
+                prepared = try self.core.prepareMessage(
+                    environmentId: visit.origin.environment, threadId: visit.origin.thread,
+                    text: submission.text, steerRunId: currentThread.activeRunId
+                )
+            } catch {
+                self.finishSubmission(submission, cleared: false, secondary: secondary)
+                self.showPaneError(error.localizedDescription, secondary: secondary)
+                return
+            }
+            let core = self.core
+            let result = await Self.background { try core.sendPreparedMessage(prepared: prepared) }
+            guard self.connectionGeneration == generation else {
+                self.finishSubmission(submission, cleared: false, secondary: secondary)
+                return
+            }
             switch result {
             case .success(let cleared):
                 guard self.finishSubmission(submission, cleared: cleared, secondary: secondary), !cleared else { return }
                 do {
-                    let saved = try self.draftWriterQueue.sync {
-                        try self.core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
-                    }
-                    if secondary {
-                        self.secondaryDraftDebouncer.cancel()
-                        self.secondaryComposer.reloadSaved(saved ?? "")
-                    } else {
-                        self.primaryDraftDebouncer.cancel()
-                        self.composer.reloadSaved(saved ?? "")
+                    let saved = try await self.loadDraftAsync(
+                        environmentId: visit.origin.environment,
+                        threadId: visit.origin.thread
+                    )
+                    if self.connectionGeneration == generation,
+                       (secondary ? self.secondaryComposer.visit : self.composer.visit) == visit {
+                        if secondary {
+                            self.secondaryDraftDebouncer.cancel()
+                            self.secondaryComposer.reloadSaved(saved)
+                        } else {
+                            self.primaryDraftDebouncer.cancel()
+                            self.composer.reloadSaved(saved)
+                        }
                     }
                 } catch { /* Keep the recoverable draft in the composer. */ }
-                self.showPaneError("Message sent. The saved draft could not be cleared safely; check the conversation before sending again.", secondary: secondary)
+                if self.connectionGeneration == generation,
+                   (secondary ? self.secondaryComposer.visit : self.composer.visit) == visit {
+                    self.showPaneError("Message sent. The saved draft could not be cleared safely; check the conversation before sending again.", secondary: secondary)
+                }
             case .failure(let error):
                 if self.finishSubmission(submission, cleared: false, secondary: secondary) {
                     self.showPaneError(error.localizedDescription, secondary: secondary)

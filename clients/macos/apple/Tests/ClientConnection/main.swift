@@ -22,6 +22,11 @@ private final class Pair: PreparedPairing, @unchecked Sendable {
 private final class Seen: PreparedThreadAction, @unchecked Sendable {
     var thread = ""
 }
+private final class Sent: PreparedMessage, @unchecked Sendable {
+    var environment = ""
+    var thread = ""
+    var text = ""
+}
 private enum CommitFault { case none, before, after }
 
 private final class Core: T3ClientCore, @unchecked Sendable {
@@ -45,9 +50,13 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var storedDrafts: [String: String] = [:]
     private var recordedDraftSaveCount = 0
     private var recordedDraftSavesOnMain = 0
+    private var draftSaveGate: Gate?
+    private var recordedSentMessages: [(env: String, thread: String, text: String)] = []
     var savedDrafts: [String: String] { recordsLock.withLock { storedDrafts } }
     var draftSaveCount: Int { recordsLock.withLock { recordedDraftSaveCount } }
     var draftSavesOnMain: Int { recordsLock.withLock { recordedDraftSavesOnMain } }
+    var sentMessages: [(env: String, thread: String, text: String)] { recordsLock.withLock { recordedSentMessages } }
+    func setDraftSaveGate(_ gate: Gate?) { recordsLock.withLock { draftSaveGate = gate } }
     private let recordsLock = NSLock()
     private var dispatchedVisits: [String] = []
     private var startedExchanges = 0
@@ -69,11 +78,39 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     }
     override func saveDraft(environmentId: String, threadId: String, text: String) throws {
         let onMain = Thread.isMainThread
+        let gate = recordsLock.withLock { () -> Gate? in
+            let current = draftSaveGate
+            draftSaveGate = nil
+            return current
+        }
+        gate?.hold()
         recordsLock.withLock {
             storedDrafts["\(environmentId):\(threadId)"] = text
             recordedDraftSaveCount += 1
             if onMain { recordedDraftSavesOnMain += 1 }
         }
+    }
+    override func prepareMessage(
+        environmentId: String,
+        threadId: String,
+        text: String,
+        steerRunId: String?
+    ) throws -> PreparedMessage {
+        let saved = recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
+        guard saved == text else { throw CocoaError(.fileReadCorruptFile) }
+        let msg = Sent(noPointer: .init())
+        msg.environment = environmentId
+        msg.thread = threadId
+        msg.text = text
+        return msg
+    }
+    override func sendPreparedMessage(prepared: PreparedMessage) throws -> Bool {
+        let msg = prepared as! Sent
+        recordsLock.withLock {
+            recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text))
+            storedDrafts["\(msg.environment):\(msg.thread)"] = ""
+        }
+        return true
     }
     override func prepareSecondaryThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
         try prepareThreadOpen(environmentId: environmentId, threadId: threadId)
@@ -737,23 +774,78 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     observer.onSidebarUpdated(view: shell)
     await drainObserver()
 
-    // 1. Typing does not call saveDraft on the main thread; switching threads flushes immediately.
+    // 1. Typing does not call saveDraft on the main thread; switching threads flushes asynchronously off-main.
     await store.selectThread("t1")?.value
     let v1 = store.composer.visit!
     store.editDraft("typing-1", on: v1)
     store.editDraft("typing-12", on: v1)
     precondition(core.draftSaveCount == 0 && core.draftSavesOnMain == 0)
 
-    await store.selectThread("t2")?.value
-    precondition(core.savedDrafts["A:t1"] == "typing-12")
+    let switchGate = Gate()
+    core.setDraftSaveGate(switchGate)
+    let switchTask = store.selectThread("t2")!
+    // selectThread must return immediately without blocking the main thread while SQLite is busy.
+    await switchGate.waitUntilStarted()
+    switchGate.finish()
+    await switchTask.value
+    precondition(core.savedDrafts["A:t1"] == "typing-12" && core.draftSavesOnMain == 0)
     let v2 = store.composer.visit!
+
+    // 2. Pressing Return immediately after typing flushes off-main without blocking the main actor.
+    observer.onThreadUpdated(view: FfiThreadDetailViewModel(
+        visitId: store.selectedVisitId!, threadId: "t2", title: "t2", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+        branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+        rows: [], pendingRequests: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    store.editDraft("send immediately", on: v2)
+    let sendGate = Gate()
+    core.setDraftSaveGate(sendGate)
+    let sendTask = store.sendCurrentMessage(on: v2)!
+    await sendGate.waitUntilStarted()
+    precondition(store.sendCurrentMessage(on: v2) == nil)
+    sendGate.finish()
+    await sendTask.value
+    precondition(core.sentMessages.count == 1 && core.sentMessages[0].thread == "t2" && core.sentMessages[0].text == "send immediately")
+    precondition(core.draftSavesOnMain == 0 && core.savedDrafts["A:t2"] == "" && store.composer.text.isEmpty)
+
+    // 3. A blocked finishRichSend clear queued after switching away drains on termination even with clean composers.
+    await store.selectThread("t1")?.value
+    let v1b = store.composer.visit!
+    precondition(store.composer.text == "typing-12")
+    store.editDraft("sent with image", on: v1b)
+    let image = PendingImageAttachment(id: "img_clear", name: "shot.png", mimeType: "image/png", data: Data([7, 8, 9]))
+    precondition(store.appendAttachments([image], on: v1b))
+    let uploadGate = Gate()
+    core.setRpcGate(uploadGate)
+    let richSend = store.submitRichMessage(
+        on: v1b, text: "sent with image", dispatchMode: "start_immediately", targetRunId: nil
+    )!
+    await uploadGate.waitUntilStarted()
+    await store.selectThread("t2")?.value
+    precondition(core.savedDrafts["A:t1"] == "sent with image")
+    precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
+
+    let clearGate = Gate()
+    core.setDraftSaveGate(clearGate)
+    core.setRpcGate(nil)
+    uploadGate.finish()
+    await richSend.value
+    await clearGate.waitUntilStarted()
+    precondition(core.savedDrafts["A:t1"] == "sent with image")
+    precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) { clearGate.finish() }
+    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+    precondition(core.savedDrafts["A:t1"] == "")
+
+    // 4. Unsaved primary & secondary drafts flush synchronously on NSApplication.willTerminateNotification.
+    let v2b = store.composer.visit!
     await store.selectSecondaryThread("t3")?.value
     let v3 = store.secondaryComposer.visit!
-
-    // 2. Unsaved primary & secondary drafts flush synchronously on NSApplication.willTerminateNotification.
-    store.editDraft("before quit primary", on: v2)
+    store.editDraft("before quit primary", on: v2b)
     store.editSecondaryDraft("before quit secondary", on: v3)
-    precondition(core.savedDrafts["A:t2"] == nil && core.savedDrafts["A:t3"] == nil)
+    precondition(core.savedDrafts["A:t2"] == "" && core.savedDrafts["A:t3"] == nil)
 
     NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
     precondition(core.savedDrafts["A:t2"] == "before quit primary")
