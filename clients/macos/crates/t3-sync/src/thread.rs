@@ -130,6 +130,80 @@ impl ThreadVisit {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RunOutputCharCounter {
+    by_run: HashMap<String, u64>,
+    by_item: HashMap<String, (String, u64)>,
+    #[cfg(test)]
+    full_rebuilds: u64,
+}
+
+impl RunOutputCharCounter {
+    fn from_visible_items(rows: &[ProjectedTurnItem]) -> Self {
+        let mut counter = Self::default();
+        counter.rebuild(rows);
+        counter
+    }
+
+    fn rebuild(&mut self, rows: &[ProjectedTurnItem]) {
+        self.by_run.clear();
+        self.by_item.clear();
+        for row in rows {
+            self.update_item(&row.source_item_id, &row.item);
+        }
+        #[cfg(test)]
+        {
+            self.full_rebuilds += 1;
+        }
+    }
+
+    fn update_item(&mut self, source_item_id: &str, item: &Value) {
+        self.remove_item(source_item_id);
+        if let Some((run_id, count)) = item_output_chars(item) {
+            let run_id_owned = run_id.to_string();
+            self.by_item
+                .insert(source_item_id.to_string(), (run_id_owned.clone(), count));
+            *self.by_run.entry(run_id_owned).or_insert(0) += count;
+        }
+    }
+
+    fn remove_item(&mut self, source_item_id: &str) {
+        if let Some((prev_run, prev_count)) = self.by_item.remove(source_item_id)
+            && let Some(total) = self.by_run.get_mut(&prev_run)
+        {
+            *total = total.saturating_sub(prev_count);
+            if *total == 0 {
+                self.by_run.remove(&prev_run);
+            }
+        }
+    }
+
+    fn count_for_run(&self, run_id: &str) -> u64 {
+        self.by_run.get(run_id).copied().unwrap_or(0)
+    }
+}
+
+fn item_output_chars(item: &Value) -> Option<(&str, u64)> {
+    let item_type = str_field(item, "type")?;
+    let text = match item_type {
+        "assistant_message" | "reasoning" => str_field(item, "text"),
+        "proposed_plan" => str_field(item, "markdown"),
+        _ => return None,
+    };
+    let run_id = str_field(item, "runId")?;
+    let detail = str_field(item, "detail");
+    let count = text.map_or(0, |s| s.chars().count()) as u64
+        + detail.map_or(0, |s| s.chars().count()) as u64;
+    Some((run_id, count))
+}
+
+enum VisibleItemsMutation {
+    None,
+    Upserted(usize),
+    Removed(String),
+    Rebuilt,
+}
+
 /// Exact Rust port of `packages/client-runtime/src/state/orchestrationV2Projection.ts`
 /// + `orchestrationV2Timeline.ts` + `orchestrationV2DedupedBodies.ts`.
 #[derive(Debug, Clone)]
@@ -137,6 +211,7 @@ pub struct ThreadStore {
     pub(crate) visit: Option<ThreadVisit>,
     thread_id: String,
     projection: Option<ThreadProjection>,
+    run_output_chars: RunOutputCharCounter,
     last_sequence: Option<u64>,
     status: SyncStatus,
     awaiting_completion: bool,
@@ -151,6 +226,7 @@ impl ThreadStore {
             visit: None,
             thread_id: thread_id.into(),
             projection: None,
+            run_output_chars: RunOutputCharCounter::default(),
             last_sequence: None,
             status: SyncStatus::Empty,
             awaiting_completion: false,
@@ -162,10 +238,13 @@ impl ThreadStore {
 
     pub fn from_cached(thread_id: impl Into<String>, mut seed: CachedThreadSeed) -> Self {
         restore_snapshot_bodies(&mut seed.projection);
+        let run_output_chars =
+            RunOutputCharCounter::from_visible_items(&seed.projection.visible_turn_items);
         Self {
             visit: None,
             thread_id: thread_id.into(),
             projection: Some(seed.projection),
+            run_output_chars,
             last_sequence: Some(seed.sequence),
             status: SyncStatus::Cached,
             awaiting_completion: false,
@@ -277,6 +356,7 @@ impl ThreadStore {
             } => {
                 let mut decoded: ThreadProjection = serde_json::from_str(projection.get())?;
                 restore_snapshot_bodies(&mut decoded);
+                self.run_output_chars.rebuild(&decoded.visible_turn_items);
                 self.projection = Some(decoded);
                 self.last_sequence = Some(snapshot_sequence);
                 self.history_cursor = history_cursor;
@@ -308,7 +388,28 @@ impl ThreadStore {
                 let partial_timeline = self.has_more_history;
                 let latest_local = self.latest_local_turn_ordinal;
                 let unknown = if let Some(proj) = self.projection.as_mut() {
-                    !apply_domain_event_with_options(proj, &domain_event, partial_timeline, latest_local)
+                    let (recognized, mutation) = apply_domain_event_tracked(
+                        proj,
+                        &domain_event,
+                        partial_timeline,
+                        latest_local,
+                    );
+                    match mutation {
+                        VisibleItemsMutation::None => {}
+                        VisibleItemsMutation::Upserted(idx) => {
+                            if let Some(row) = proj.visible_turn_items.get(idx) {
+                                self.run_output_chars
+                                    .update_item(&row.source_item_id, &row.item);
+                            }
+                        }
+                        VisibleItemsMutation::Removed(item_id) => {
+                            self.run_output_chars.remove_item(&item_id);
+                        }
+                        VisibleItemsMutation::Rebuilt => {
+                            self.run_output_chars.rebuild(&proj.visible_turn_items);
+                        }
+                    }
+                    !recognized
                 } else {
                     false
                 };
@@ -391,22 +492,13 @@ impl ThreadStore {
         let target_run_id = active_run_id
             .as_deref()
             .or_else(|| proj.runs.last().and_then(|r| str_field(r, "id")));
-        let mut latest_run_output_chars: u64 = 0;
-        let mut rows: Vec<TranscriptRow> = Vec::with_capacity(proj.visible_turn_items.len());
-        for raw_row in &proj.visible_turn_items {
-            let row = project_transcript_row(raw_row);
-            if target_run_id.is_some()
-                && row.run_id.as_deref() == target_run_id
-                && matches!(
-                    row.item_type.as_str(),
-                    "assistant_message" | "reasoning" | "proposed_plan"
-                )
-            {
-                latest_run_output_chars += row.text.as_deref().map_or(0, |s| s.chars().count()) as u64;
-                latest_run_output_chars += row.detail.as_deref().map_or(0, |s| s.chars().count()) as u64;
-            }
-            rows.push(row);
-        }
+        let latest_run_output_chars =
+            target_run_id.map_or(0, |id| self.run_output_chars.count_for_run(id));
+        let rows: Vec<TranscriptRow> = proj
+            .visible_turn_items
+            .iter()
+            .map(project_transcript_row)
+            .collect();
 
         // Build lookup of approval_request / user_input_request items to enrich pending runtimeRequests.
         let mut item_by_req_id: HashMap<&str, &Value> = HashMap::new();
@@ -602,9 +694,18 @@ pub fn apply_domain_event_with_options(
     partial_timeline: bool,
     latest_local_turn_ordinal: Option<i64>,
 ) -> bool {
+    apply_domain_event_tracked(projection, event, partial_timeline, latest_local_turn_ordinal).0
+}
+
+fn apply_domain_event_tracked(
+    projection: &mut ThreadProjection,
+    event: &DomainEvent,
+    partial_timeline: bool,
+    latest_local_turn_ordinal: Option<i64>,
+) -> (bool, VisibleItemsMutation) {
     let proj_thread_id = str_field(&projection.thread, "id").unwrap_or("");
     if event.thread_id != proj_thread_id {
-        return true;
+        return (true, VisibleItemsMutation::None);
     }
 
     let bump_updated_at = !matches!(
@@ -615,7 +716,8 @@ pub fn apply_domain_event_with_options(
         projection.updated_at = event.occurred_at.clone();
     }
 
-    match event.event_type.as_str() {
+    let mut mutation = VisibleItemsMutation::None;
+    let recognized = match event.event_type.as_str() {
         "thread.created"
         | "thread.archived"
         | "thread.unarchived"
@@ -684,7 +786,9 @@ pub fn apply_domain_event_with_options(
             }
             let new_status_not_queued = str_field(&run, "status") != Some("queued");
             upsert_by_id(&mut projection.runs, run);
-            refresh_active_visible_turn_items(projection);
+            if refresh_active_visible_turn_items(projection) {
+                mutation = VisibleItemsMutation::Rebuilt;
+            }
             if was_queued && new_status_not_queued {
                 restore_queued_user_items(projection, Some(run_id.as_str()));
             }
@@ -718,7 +822,9 @@ pub fn apply_domain_event_with_options(
         }
         "run-attempt.created" | "run-attempt.updated" => {
             upsert_by_id(&mut projection.attempts, event.payload.clone());
-            refresh_active_visible_turn_items(projection);
+            if refresh_active_visible_turn_items(projection) {
+                mutation = VisibleItemsMutation::Rebuilt;
+            }
             true
         }
         "node.updated" => {
@@ -811,7 +917,7 @@ pub fn apply_domain_event_with_options(
                     latest_local_turn_ordinal,
                 )
             {
-                return true;
+                return (true, VisibleItemsMutation::None);
             }
             if let Some(idx) = existing_idx {
                 if let Some(deferred) = projection.turn_items[idx].get("deferredWork").cloned()
@@ -823,23 +929,33 @@ pub fn apply_domain_event_with_options(
             } else {
                 projection.turn_items.push(payload.clone());
             }
-            if str_field(&payload, "type") == Some("run_interrupt_request") || prev_is_interrupt {
-                refresh_active_visible_turn_items(projection);
-            }
+            let rebuilt = (str_field(&payload, "type") == Some("run_interrupt_request")
+                || prev_is_interrupt)
+                && refresh_active_visible_turn_items(projection);
             if is_turn_item_visible(
                 &payload,
                 &projection.runs,
                 &projection.attempts,
                 &projection.turn_items,
             ) {
-                upsert_visible_turn_item(
+                let inserted_idx = upsert_visible_turn_item(
                     projection,
                     payload,
                     partial_timeline,
                     latest_local_turn_ordinal,
                 );
+                if rebuilt {
+                    mutation = VisibleItemsMutation::Rebuilt;
+                } else if let Some(idx) = inserted_idx {
+                    mutation = VisibleItemsMutation::Upserted(idx);
+                }
             } else {
-                remove_visible_item(&mut projection.visible_turn_items, &item_id);
+                let removed = remove_visible_item(&mut projection.visible_turn_items, &item_id);
+                if rebuilt {
+                    mutation = VisibleItemsMutation::Rebuilt;
+                } else if removed {
+                    mutation = VisibleItemsMutation::Removed(item_id);
+                }
             }
             true
         }
@@ -861,7 +977,8 @@ pub fn apply_domain_event_with_options(
             true
         }
         _ => false,
-    }
+    };
+    (recognized, mutation)
 }
 
 fn str_field<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
@@ -937,7 +1054,7 @@ pub fn is_turn_item_visible(
     true
 }
 
-fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) {
+fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) -> bool {
     let mut rolled_back_or_held: HashMap<&str, &str> = HashMap::new();
     for run in &projection.runs {
         let Some(rid) = str_field(run, "id") else {
@@ -963,7 +1080,7 @@ fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) {
     }
 
     if rolled_back_or_held.is_empty() && superseded_roots.is_empty() {
-        return;
+        return false;
     }
 
     let mut interrupt_runs: HashSet<&str> = HashSet::new();
@@ -1014,13 +1131,16 @@ fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) {
         renumber_visible(&mut kept);
         projection.visible_turn_items = kept;
     }
+    removed_any
 }
 
-fn remove_visible_item(rows: &mut Vec<ProjectedTurnItem>, source_item_id: &str) {
+fn remove_visible_item(rows: &mut Vec<ProjectedTurnItem>, source_item_id: &str) -> bool {
     if let Some(pos) = rows.iter().position(|r| r.source_item_id == source_item_id) {
         rows.remove(pos);
         renumber_visible(rows);
+        return true;
     }
+    false
 }
 
 fn renumber_visible(rows: &mut [ProjectedTurnItem]) {
@@ -1089,7 +1209,7 @@ fn upsert_visible_turn_item(
     item: Value,
     partial_timeline: bool,
     latest_local_turn_ordinal: Option<i64>,
-) {
+) -> Option<usize> {
     let source_item_id = str_field(&item, "id").unwrap_or("").to_string();
     let source_thread_id = str_field(&item, "threadId").unwrap_or("").to_string();
     let item_ordinal = item.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
@@ -1107,12 +1227,12 @@ fn upsert_visible_turn_item(
             && prev_ordinal == item_ordinal
         {
             projection.visible_turn_items[idx].item = item;
-            return;
+            return Some(idx);
         }
     } else if partial_timeline
         && should_drop_missing_partial_turn_item(projection, &item, latest_local_turn_ordinal)
     {
-        return;
+        return None;
     }
 
     let next_row = ProjectedTurnItem {
@@ -1143,6 +1263,7 @@ fn upsert_visible_turn_item(
 
     projection.visible_turn_items.insert(insert_pos, next_row);
     renumber_visible(&mut projection.visible_turn_items);
+    Some(insert_pos)
 }
 
 fn restore_queued_user_items(projection: &mut ThreadProjection, run_id_filter: Option<&str>) {
@@ -1625,5 +1746,66 @@ mod tests {
         assert_eq!(req.questions[1].id, "extras");
         assert!(req.questions[1].multi_select);
         assert!(!req.questions[1].required);
+    }
+
+    #[test]
+    fn latest_run_output_chars_updates_incrementally_without_rebuilding_per_delta() {
+        let mut store = ThreadStore::new("t-inc");
+        let projection = json!({
+            "thread": { "id": "t-inc", "title": "Streaming" },
+            "runs": [{ "id": "r-1", "status": "completed" }, { "id": "r-2", "status": "running" }],
+            "visibleTurnItems": [{
+                "position": 0, "visibility": "local", "sourceThreadId": "t-inc", "sourceItemId": "old-a",
+                "item": { "id": "old-a", "threadId": "t-inc", "type": "assistant_message", "runId": "r-1", "ordinal": 1, "text": "Earlier run text" }
+            }],
+            "updatedAt": "2026-12-09T00:00:01Z"
+        });
+        store.apply_stream_item(ThreadStreamItem::Snapshot {
+            snapshot_sequence: 1,
+            projection: serde_json::value::RawValue::from_string(projection.to_string()).unwrap(),
+            history_cursor: None, has_more_history: false, latest_local_turn_ordinal: None,
+        }).unwrap();
+        assert_eq!(store.run_output_chars.full_rebuilds, 1);
+        assert_eq!(store.view_model().latest_run_output_chars, 0);
+
+        let send = |store: &mut ThreadStore, seq: u64, kind: &str, payload: Value| {
+            let ev = json!({ "type": kind, "threadId": "t-inc", "occurredAt": "2026-12-09T00:00:02Z", "payload": payload });
+            store.apply_stream_item(ThreadStreamItem::Event {
+                sequence: seq, event_type: kind.to_string(),
+                event: serde_json::value::RawValue::from_string(ev.to_string()).unwrap(),
+            }).unwrap();
+        };
+
+        send(&mut store, 2, "turn-item.updated", json!({ "id": "r2-reason", "threadId": "t-inc", "type": "reasoning", "runId": "r-2", "ordinal": 2, "text": "Think" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 5);
+        send(&mut store, 3, "turn-item.updated", json!({ "id": "r2-msg", "threadId": "t-inc", "type": "assistant_message", "runId": "r-2", "ordinal": 3, "text": "Hi", "detail": "!" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 8);
+        send(&mut store, 4, "turn-item.updated", json!({ "id": "r2-msg", "threadId": "t-inc", "type": "assistant_message", "runId": "r-2", "ordinal": 3, "text": "Hello 世界", "detail": "" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 13);
+        send(&mut store, 5, "turn-item.updated", json!({ "id": "r2-cmd", "threadId": "t-inc", "type": "command_execution", "runId": "r-2", "ordinal": 4, "input": "ls -la", "output": "ignored output" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 13);
+        send(&mut store, 6, "turn-item.updated", json!({ "id": "r2-plan", "threadId": "t-inc", "type": "proposed_plan", "runId": "r-2", "ordinal": 5, "markdown": "Plan" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 17);
+        assert_eq!(store.run_output_chars.full_rebuilds, 1, "streaming turn-item deltas must update counters incrementally");
+
+        // Rolling back r-2 removes its visible rows and drops its char count to 0.
+        send(&mut store, 7, "run.updated", json!({ "id": "r-2", "status": "rolled_back" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 0);
+        assert_eq!(store.run_output_chars.full_rebuilds, 2);
+
+        // Cached thread seeds initialize the counter without needing a live snapshot.
+        let cached_proj: ThreadProjection = serde_json::from_value(json!({
+            "thread": { "id": "t-cached", "title": "Cached" },
+            "runs": [{ "id": "r-cached", "status": "completed" }],
+            "visibleTurnItems": [{
+                "position": 0, "visibility": "local", "sourceThreadId": "t-cached", "sourceItemId": "c-1",
+                "item": { "id": "c-1", "threadId": "t-cached", "type": "assistant_message", "runId": "r-cached", "ordinal": 1, "text": "Cached!" }
+            }],
+            "updatedAt": "2026-12-09T00:00:01Z"
+        })).unwrap();
+        let cached_store = ThreadStore::from_cached("t-cached", CachedThreadSeed {
+            sequence: 1, projection: cached_proj, has_more_history: false, history_cursor: None, latest_local_turn_ordinal: None,
+        });
+        assert_eq!(cached_store.view_model().latest_run_output_chars, 7);
     }
 }

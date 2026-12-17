@@ -48,21 +48,6 @@ struct SidebarView: View {
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
-    private var filteredThreads: [FfiThreadRow] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.sidebar.threads.filter { t in
-            if t.archived { return false }
-            if !store.showSettledThreads && t.settled { return false }
-            if q.isEmpty { return true }
-            return t.title.lowercased().contains(q)
-                || (t.branch?.lowercased().contains(q) ?? false)
-        }
-    }
-
-    private var threadsByProject: [String: [FfiThreadRow]] {
-        Dictionary(grouping: filteredThreads, by: \.projectId)
-    }
-
     var body: some View {
         let generation = store.connectionGeneration
         VStack(spacing: 0) {
@@ -113,11 +98,10 @@ struct SidebarView: View {
                     }
                 }
             )) {
-                ForEach(store.sidebar.projects.filter { !$0.archived }, id: \.id) { project in
-                    let projectThreads = threadsByProject[project.id] ?? []
-                    if !projectThreads.isEmpty || store.searchQuery.isEmpty {
-                        Section {
-                            ForEach(projectThreads, id: \.id) { thread in
+                ForEach(store.sidebarSections) { section in
+                    let project = section.project
+                    Section {
+                        ForEach(section.threads, id: \.id) { thread in
                                 ThreadSidebarRowView(thread: thread, isInSecondSession: store.secondaryThreadId == thread.id)
                                     .tag(thread.id)
                                     .contextMenu {
@@ -201,7 +185,6 @@ struct SidebarView: View {
                                 }
                             }
                         }
-                    }
                 }
             }
             .listStyle(.sidebar)

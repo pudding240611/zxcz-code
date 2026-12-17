@@ -526,6 +526,11 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await store.loadServerSettings()?.value
     precondition(store.hasLoadedServerSettingsForActiveProfile)
     precondition(store.serverSettingsJson == #"{"defaultAutoPull":true}"#)
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: false) == true)
+    precondition(store.serverSettingsDecodeCount == 1)
+    // Reloading unchanged settings JSON does not re-decode.
+    await store.loadServerSettings()?.value
+    precondition(store.serverSettingsDecodeCount == 1)
     // Read-only session must disable and block settings writes.
     precondition(!store.canWriteServerSettings && !store.canEditServerSettings)
     precondition(store.serverSettingsWriteDisabledReason?.contains("settings:write") == true)
@@ -538,6 +543,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.canWriteServerSettings && store.canEditServerSettings)
     await store.updateServerSettings(patch: ["defaultAutoPull": false])?.value
     precondition(core.settingsWrites.count == 1 && core.settingsWrites[0].0 == "A")
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: true) == false)
+    precondition(store.serverSettingsDecodeCount == 2)
 
     // Start a slow settings load on A, then switch to B before it finishes.
     let slowA = Gate()
@@ -549,6 +556,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     let obsB = core.observers[1]
     // Cache, loading state, and permissions must all clear on server switch.
     precondition(store.serverSettingsJson == nil)
+    precondition(store.decodedServerSettings == .empty)
     precondition(!store.hasLoadedServerSettingsForActiveProfile)
     precondition(!store.isLoadingServerSettings)
     precondition(store.sessionPermissions == nil)
@@ -568,8 +576,12 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await store.loadServerSettings()?.value
     precondition(store.hasLoadedServerSettingsForActiveProfile)
     precondition(store.serverSettingsJson == #"{"defaultAutoPull":false}"#)
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: true) == false)
+    precondition(store.serverSettingsDecodeCount == 3)
     await store.updateServerSettings(patch: ["defaultAutoPull": true])?.value
     precondition(core.settingsWrites.count == 2 && core.settingsWrites[1].0 == "B")
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: false) == true)
+    precondition(store.serverSettingsDecodeCount == 4)
 
     // Verify worktree path takes precedence over project workspace root for Git/terminal/@search.
     var shell = store.sidebar
@@ -587,6 +599,22 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     ]
     obsB.onSidebarUpdated(view: shell)
     await drainObserver()
+    precondition(store.sidebarSections.count == 1 && store.sidebarSections[0].id == "p1")
+    precondition(store.sidebarSections[0].threads.map(\.id) == ["t-wt", "t-root"])
+    let sidebarRebuildsAfterSnapshot = store.sidebarGroupRebuildCount
+    // Re-delivering the identical sidebar snapshot does not rebuild groups.
+    obsB.onSidebarUpdated(view: shell)
+    await drainObserver()
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot)
+    // Filtering rebuilds once; whitespace-equivalent query hits memoized cache.
+    store.searchQuery = "wt"
+    precondition(store.sidebarSections.count == 1 && store.sidebarSections[0].threads.map(\.id) == ["t-wt"])
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 1)
+    store.searchQuery = "  WT  "
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 1)
+    store.searchQuery = ""
+    precondition(store.sidebarSections[0].threads.map(\.id) == ["t-wt", "t-root"])
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 2)
     precondition(store.workspaceRoot(for: "t-wt") == "/repos/worktrees/feat-wt")
     precondition(store.checkoutTarget(for: "t-wt")?.isWorktree == true)
     precondition(store.workspaceRoot(for: "t-root") == "/repos/main")

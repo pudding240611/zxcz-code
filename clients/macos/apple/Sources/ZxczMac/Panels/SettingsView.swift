@@ -46,14 +46,8 @@ struct SettingsView: View {
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
-    private var parsedServer: [String: Any] {
-        guard store.hasLoadedServerSettingsForActiveProfile,
-              let raw = store.serverSettingsJson,
-              let data = raw.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
-        }
-        return dict
+    private var serverSettings: DecodedServerSettings {
+        store.hasLoadedServerSettingsForActiveProfile ? store.decodedServerSettings : .empty
     }
 
     var body: some View {
@@ -611,7 +605,7 @@ struct SettingsView: View {
                 }
                 .disabled(!store.canEditServerSettings)
 
-                if let wtDir = parsedServer["worktreesDirectory"] as? String, !wtDir.isEmpty {
+                if let wtDir = serverSettings.optionalString("worktreesDirectory"), !wtDir.isEmpty {
                     settingsCard {
                         settingsRow("Worktrees Directory") {
                             Text(wtDir)
@@ -695,7 +689,7 @@ struct SettingsView: View {
 
     private func serverBoolBinding(_ key: String, fallback: Bool) -> Binding<Bool> {
         Binding(
-            get: { (parsedServer[key] as? Bool) ?? fallback },
+            get: { serverSettings.bool(key, fallback: fallback) },
             set: { value in
                 guard store.canEditServerSettings else { return }
                 store.updateServerSettings(patch: [key: value])
@@ -705,7 +699,7 @@ struct SettingsView: View {
 
     private func serverStringBinding(_ key: String, fallback: String) -> Binding<String> {
         Binding(
-            get: { (parsedServer[key] as? String) ?? fallback },
+            get: { serverSettings.string(key, fallback: fallback) },
             set: { value in
                 guard store.canEditServerSettings else { return }
                 store.updateServerSettings(patch: [key: value])
@@ -715,7 +709,7 @@ struct SettingsView: View {
 
     private func serverNestedBoolBinding(_ parent: String, key: String, fallback: Bool) -> Binding<Bool> {
         Binding(
-            get: { ((parsedServer[parent] as? [String: Any])?[key] as? Bool) ?? fallback },
+            get: { serverSettings.nestedBool(parent, key: key, fallback: fallback) },
             set: { value in
                 guard store.canEditServerSettings else { return }
                 store.updateServerSettings(patch: [parent: [key: value]])
