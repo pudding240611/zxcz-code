@@ -653,97 +653,20 @@ impl T3ClientCore {
         };
 
         let _guard = self.runtime.enter();
-        let (handle, mut ev_rx) = spawn_supervisor(creds, cached_shell);
+        let (handle, ev_rx) = spawn_supervisor(creds, cached_shell);
         let shutdown = handle.shutdown_signal();
         let cache = Arc::clone(&self.cache);
         let env_for_task = environment_id.clone();
         let observer: Arc<dyn ClientObserver> = Arc::from(observer);
 
-        // Deliver observer callbacks on a dedicated OS thread (NOT a Tokio worker thread)
-        // so Swift can safely call back into T3ClientCore from inside any observer callback
-        // without triggering `block_on` re-entrancy panics or starving network I/O workers.
-        let observer_thread = std::thread::Builder::new()
-            .name("t3-observer".to_string())
-            .spawn(move || {
-                let can_persist = || !*shutdown.borrow();
-                let mut last_server_version = String::new();
-                while let Some(ev) = ev_rx.blocking_recv() {
-                    match ev {
-                        SupervisorEvent::ConnectionChanged(state) => {
-                            if let ConnectionState::Live {
-                                ref server_version, ..
-                            } = state
-                            {
-                                last_server_version = server_version.clone();
-                            }
-                            observer.on_connection_changed(state.into());
-                        }
-                        SupervisorEvent::TokenRenewed {
-                            access_token,
-                            expires_at_epoch_secs,
-                        } => {
-                            observer.on_token_renewed(
-                                env_for_task.clone(),
-                                access_token,
-                                expires_at_epoch_secs,
-                            );
-                        }
-                        SupervisorEvent::ShellUpdated { view, snapshot } => {
-                            if let Some(snap) = snapshot
-                                && let Ok(mut guard) = cache.lock()
-                                && can_persist()
-                            {
-                                let _ = guard.save_shell(
-                                    &env_for_task,
-                                    &snap,
-                                    &last_server_version,
-                                    None,
-                                );
-                            }
-                            observer.on_sidebar_updated(view.into());
-                        }
-                        SupervisorEvent::ThreadUpdated {
-                            thread_id,
-                            view,
-                            persist,
-                        } => {
-                            if let Some(seed) = persist
-                                && let Ok(mut guard) = cache.lock()
-                                && can_persist()
-                            {
-                                let _ = guard.save_thread(
-                                    &env_for_task,
-                                    &thread_id,
-                                    seed.sequence,
-                                    &seed.projection,
-                                    seed.has_more_history,
-                                    seed.history_cursor.as_deref(),
-                                    seed.latest_local_turn_ordinal,
-                                );
-                            }
-                            observer.on_thread_updated(view.into());
-                        }
-                        SupervisorEvent::ConfigUpdated {
-                            providers,
-                            quota_accounts,
-                        } => {
-                            observer.on_config_updated(
-                                providers.into_iter().map(Into::into).collect(),
-                                quota_accounts.into_iter().map(Into::into).collect(),
-                            );
-                        }
-                        SupervisorEvent::SessionPermissionsUpdated(permissions) => {
-                            observer.on_session_permissions_updated(permissions);
-                        }
-                        SupervisorEvent::TelemetryUpdated(telemetry) => {
-                            observer.on_telemetry_updated(telemetry.into());
-                        }
-                    }
-                }
-            })
-            .map_err(|e| CoreError::Internal {
-                message: format!("failed to spawn observer thread: {e}"),
-            })?;
+        let (observer_thread, _cache_writer) = spawn_observer_delivery(
+            self.runtime.handle(),
+            cache,
+            env_for_task,
+            ev_rx,
+            shutdown,
+            observer,
+        )?;
 
         let mut sess = self.session.lock().map_err(lock_err)?;
         *sess = Some(ActiveSession {
@@ -1454,6 +1377,223 @@ impl T3ClientCore {
 
 }
 
+#[derive(Default)]
+struct PendingCacheWrites {
+    shell: Option<(t3_wire::ShellSnapshot, String)>,
+    threads: std::collections::HashMap<String, CachedThreadSeed>,
+    closed: bool,
+}
+
+struct CacheWriteQueue {
+    pending: Mutex<PendingCacheWrites>,
+    notify: tokio::sync::Notify,
+}
+
+impl CacheWriteQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(PendingCacheWrites::default()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn enqueue_shell(&self, snapshot: t3_wire::ShellSnapshot, server_version: String) {
+        if let Ok(mut pending) = self.pending.lock()
+            && !pending.closed
+        {
+            pending.shell = Some((snapshot, server_version));
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn enqueue_thread(&self, thread_id: String, seed: CachedThreadSeed) {
+        if let Ok(mut pending) = self.pending.lock()
+            && !pending.closed
+        {
+            pending.threads.insert(thread_id, seed);
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.closed = true;
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn take_batch(
+        &self,
+    ) -> (
+        Option<(t3_wire::ShellSnapshot, String)>,
+        Vec<(String, CachedThreadSeed)>,
+        bool,
+    ) {
+        let Ok(mut pending) = self.pending.lock() else {
+            return (None, Vec::new(), true);
+        };
+        let shell = pending.shell.take();
+        let threads = pending.threads.drain().collect();
+        (shell, threads, pending.closed)
+    }
+}
+
+fn spawn_cache_writer(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    queue: Arc<CacheWriteQueue>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    runtime.spawn(async move {
+        loop {
+            let (shell, threads, closed) = queue.take_batch();
+            if shell.is_none() && threads.is_empty() {
+                if closed || *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|done| *done) => break,
+                    _ = queue.notify.notified() => continue,
+                }
+            }
+            if *shutdown.borrow() {
+                break;
+            }
+            let cache = Arc::clone(&cache);
+            let env = environment_id.clone();
+            let check_shutdown = shutdown.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some((snap, server_version)) = shell
+                    && !*check_shutdown.borrow()
+                    && let Ok(mut guard) = cache.lock()
+                    && !*check_shutdown.borrow()
+                {
+                    let _ = guard.save_shell(&env, &snap, &server_version, None);
+                }
+                for (thread_id, seed) in threads {
+                    if *check_shutdown.borrow() {
+                        break;
+                    }
+                    if let Ok(mut guard) = cache.lock()
+                        && !*check_shutdown.borrow()
+                    {
+                        let _ = guard.save_thread(
+                            &env,
+                            &thread_id,
+                            seed.sequence,
+                            &seed.projection,
+                            seed.has_more_history,
+                            seed.history_cursor.as_deref(),
+                            seed.latest_local_turn_ordinal,
+                        );
+                    }
+                }
+            })
+            .await;
+        }
+    })
+}
+
+fn spawn_observer_delivery(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    mut ev_rx: tokio::sync::mpsc::Receiver<SupervisorEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    observer: Arc<dyn ClientObserver>,
+) -> Result<(std::thread::JoinHandle<()>, tokio::task::JoinHandle<()>), CoreError> {
+    let persist_queue = CacheWriteQueue::new();
+    let writer_task = spawn_cache_writer(
+        runtime,
+        cache,
+        environment_id.clone(),
+        Arc::clone(&persist_queue),
+        shutdown.clone(),
+    );
+
+    // Deliver observer callbacks on a dedicated OS thread (NOT a Tokio worker thread)
+    // so Swift can safely call back into T3ClientCore from inside any observer callback
+    // without triggering `block_on` re-entrancy panics or starving network I/O workers.
+    let queue_for_observer = Arc::clone(&persist_queue);
+    let observer_thread = std::thread::Builder::new()
+        .name("t3-observer".to_string())
+        .spawn(move || {
+            let can_persist = || !*shutdown.borrow();
+            let mut last_server_version = String::new();
+            while let Some(ev) = ev_rx.blocking_recv() {
+                match ev {
+                    SupervisorEvent::ConnectionChanged(state) => {
+                        if let ConnectionState::Live {
+                            ref server_version, ..
+                        } = state
+                        {
+                            last_server_version = server_version.clone();
+                        }
+                        observer.on_connection_changed(state.into());
+                    }
+                    SupervisorEvent::TokenRenewed {
+                        access_token,
+                        expires_at_epoch_secs,
+                    } => {
+                        observer.on_token_renewed(
+                            environment_id.clone(),
+                            access_token,
+                            expires_at_epoch_secs,
+                        );
+                    }
+                    SupervisorEvent::ShellUpdated { view, snapshot } => {
+                        if let Some(snap) = snapshot
+                            && can_persist()
+                        {
+                            queue_for_observer.enqueue_shell(snap, last_server_version.clone());
+                        }
+                        observer.on_sidebar_updated(view.into());
+                    }
+                    SupervisorEvent::ThreadUpdated {
+                        thread_id,
+                        view,
+                        persist,
+                    } => {
+                        if let Some(seed) = persist
+                            && can_persist()
+                        {
+                            queue_for_observer.enqueue_thread(thread_id, seed);
+                        }
+                        observer.on_thread_updated(view.into());
+                    }
+                    SupervisorEvent::ConfigUpdated {
+                        providers,
+                        quota_accounts,
+                    } => {
+                        observer.on_config_updated(
+                            providers.into_iter().map(Into::into).collect(),
+                            quota_accounts.into_iter().map(Into::into).collect(),
+                        );
+                    }
+                    SupervisorEvent::SessionPermissionsUpdated(permissions) => {
+                        observer.on_session_permissions_updated(permissions);
+                    }
+                    SupervisorEvent::TelemetryUpdated(telemetry) => {
+                        observer.on_telemetry_updated(telemetry.into());
+                    }
+                }
+            }
+            queue_for_observer.close();
+        })
+        .map_err(|e| {
+            persist_queue.close();
+            CoreError::Internal {
+                message: format!("failed to spawn observer thread: {e}"),
+            }
+        })?;
+    Ok((observer_thread, writer_task))
+}
+
 fn build_cf_access(
     url: &str,
     id: Option<String>,
@@ -1736,5 +1876,126 @@ mod tests {
         core.disconnect();
         assert!(core.streams.lock().unwrap().is_empty());
         assert!(rx.try_recv().is_ok());
+    }
+
+    fn test_shell_snapshot(seq: u64) -> t3_wire::ShellSnapshot {
+        t3_wire::ShellSnapshot {
+            schema_version: 1, snapshot_sequence: seq, projects: vec![],
+            threads: vec![], archived_threads: vec![], older_settled: None,
+        }
+    }
+
+    fn test_thread_seed(id: &str, seq: u64) -> CachedThreadSeed {
+        CachedThreadSeed {
+            sequence: seq,
+            projection: serde_json::from_value(serde_json::json!({
+                "thread": { "id": id, "seq": seq },
+                "updatedAt": "2026-12-17T00:00:00Z"
+            })).unwrap(),
+            has_more_history: false, history_cursor: None, latest_local_turn_ordinal: Some(seq as i64),
+        }
+    }
+
+    #[test]
+    fn observer_delivers_updates_without_waiting_for_cache_writes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct RecordingObserver(mpsc::Sender<u64>, mpsc::Sender<u64>);
+        impl ClientObserver for RecordingObserver {
+            fn on_connection_changed(&self, _: FfiConnectionState) {}
+            fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
+            fn on_sidebar_updated(&self, view: FfiSidebarViewModel) { let _ = self.0.send(view.generation); }
+            fn on_thread_updated(&self, view: FfiThreadDetailViewModel) { let _ = self.1.send(view.visit_id); }
+            fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
+            fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+        }
+
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (sidebar_tx, sidebar_rx) = mpsc::channel();
+        let (thread_tx, thread_rx) = mpsc::channel();
+        let observer: Arc<dyn ClientObserver> = Arc::new(RecordingObserver(sidebar_tx, thread_tx));
+        let (observer_thread, writer_task) = spawn_observer_delivery(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-1".into(), ev_rx, shutdown_rx, observer,
+        ).unwrap();
+
+        // Hold the cache mutex to prove delivery does not wait for SQLite writes.
+        let cache_guard = core.cache.lock().unwrap();
+        let sidebar_view = SidebarViewModel {
+            status: SyncStatus::Live, snapshot_sequence: Some(7), generation: 42,
+            projects: vec![], threads: vec![],
+            hud: HudSummary { active_run_count: 0, pending_approval_count: 0, pending_input_count: 0, unread_thread_count: 0 },
+        };
+        let thread_view = ThreadDetailViewModel {
+            visit_id: 99, thread_id: "t-1".into(), title: "T1".into(), status: SyncStatus::Live,
+            sequence: Some(11), active_run_id: None, active_run_status: None, model_label: None,
+            runtime_mode: None, interaction_mode: None, branch: None, worktree_path: None,
+            latest_run_output_chars: 0, rows: vec![], pending_requests: vec![], has_more_history: false, history_cursor: None,
+        };
+        ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
+            environment_id: "env-1".into(), server_version: "1.2.3".into(),
+        })).unwrap();
+        ev_tx.blocking_send(SupervisorEvent::ShellUpdated {
+            view: sidebar_view, snapshot: Some(test_shell_snapshot(7)),
+        }).unwrap();
+        ev_tx.blocking_send(SupervisorEvent::ThreadUpdated {
+            thread_id: "t-1".into(), view: thread_view, persist: Some(test_thread_seed("t-1", 11)),
+        }).unwrap();
+
+        let delivered_sidebar = sidebar_rx.recv_timeout(Duration::from_millis(500));
+        let delivered_thread = thread_rx.recv_timeout(Duration::from_millis(500));
+        drop(cache_guard);
+        drop(ev_tx);
+        observer_thread.join().unwrap();
+        core.runtime.block_on(writer_task).unwrap();
+
+        assert_eq!(delivered_sidebar.expect("sidebar update was blocked by cache write"), 42);
+        assert_eq!(delivered_thread.expect("thread update was blocked by cache write"), 99);
+        let mut cache = core.cache.lock().unwrap();
+        let saved_shell = cache.load_shell("env-1").unwrap().expect("shell persisted");
+        assert_eq!((saved_shell.snapshot.snapshot_sequence, saved_shell.server_version.as_str()), (7, "1.2.3"));
+        let saved_thread = cache.load_thread("env-1", "t-1").unwrap().expect("thread persisted");
+        assert_eq!((saved_thread.snapshot_sequence, saved_thread.latest_local_turn_ordinal), (11, Some(11)));
+    }
+
+    #[test]
+    fn cache_writer_coalesces_pending_writes_and_stops_on_shutdown() {
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let queue = CacheWriteQueue::new();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let cache_guard = core.cache.lock().unwrap();
+        let writer_task = spawn_cache_writer(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-c".into(), Arc::clone(&queue), shutdown_rx,
+        );
+        // Queue older then newer snapshots while SQLite is busy; newer must win.
+        queue.enqueue_shell(test_shell_snapshot(1), "1.0.0".into());
+        queue.enqueue_shell(test_shell_snapshot(2), "2.0.0".into());
+        queue.enqueue_thread("t-c".into(), test_thread_seed("t-c", 10));
+        queue.enqueue_thread("t-c".into(), test_thread_seed("t-c", 20));
+        queue.close();
+        drop(cache_guard);
+        core.runtime.block_on(writer_task).unwrap();
+
+        let mut cache = core.cache.lock().unwrap();
+        let shell = cache.load_shell("env-c").unwrap().unwrap();
+        assert_eq!((shell.snapshot.snapshot_sequence, shell.server_version.as_str()), (2, "2.0.0"));
+        assert_eq!(cache.load_thread("env-c", "t-c").unwrap().unwrap().snapshot_sequence, 20);
+        drop(cache);
+
+        // Shutdown must prevent persisting queued writes and terminate the writer promptly.
+        let queue2 = CacheWriteQueue::new();
+        let cache_guard2 = core.cache.lock().unwrap();
+        let writer_task2 = spawn_cache_writer(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-stopped".into(), Arc::clone(&queue2), shutdown_tx.subscribe(),
+        );
+        queue2.enqueue_shell(test_shell_snapshot(99), "9.9.9".into());
+        shutdown_tx.send_replace(true);
+        drop(cache_guard2);
+        core.runtime.block_on(writer_task2).unwrap();
+        assert!(core.cache.lock().unwrap().load_shell("env-stopped").unwrap().is_none());
     }
 }

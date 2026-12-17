@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 extension FfiArchivedThread: Identifiable {}
@@ -41,7 +42,12 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
-    var savedDrafts: [String: String] = [:]
+    private var storedDrafts: [String: String] = [:]
+    private var recordedDraftSaveCount = 0
+    private var recordedDraftSavesOnMain = 0
+    var savedDrafts: [String: String] { recordsLock.withLock { storedDrafts } }
+    var draftSaveCount: Int { recordsLock.withLock { recordedDraftSaveCount } }
+    var draftSavesOnMain: Int { recordsLock.withLock { recordedDraftSavesOnMain } }
     private let recordsLock = NSLock()
     private var dispatchedVisits: [String] = []
     private var startedExchanges = 0
@@ -59,10 +65,15 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     }
     override func disconnect() {}
     override func loadDraft(environmentId: String, threadId: String) throws -> String? {
-        savedDrafts["\(environmentId):\(threadId)"]
+        recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
     }
     override func saveDraft(environmentId: String, threadId: String, text: String) throws {
-        savedDrafts["\(environmentId):\(threadId)"] = text
+        let onMain = Thread.isMainThread
+        recordsLock.withLock {
+            storedDrafts["\(environmentId):\(threadId)"] = text
+            recordedDraftSaveCount += 1
+            if onMain { recordedDraftSavesOnMain += 1 }
+        }
     }
     override func prepareSecondaryThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
         try prepareThreadOpen(environmentId: environmentId, threadId: threadId)
@@ -437,7 +448,11 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     store.editDraft("must not cross", on: right)
     store.editSecondaryDraft("must not cross", on: left)
     precondition(store.composer.text == "left draft" && store.secondaryComposer.text == "right draft")
+    // Typing must not synchronously write to SQLite on the main thread.
+    precondition(core.draftSaveCount == 0 && core.draftSavesOnMain == 0)
+    await store.waitForPendingDraftSaves()
     precondition(core.savedDrafts == ["A:left": "left draft", "A:right": "right draft"])
+    precondition(core.draftSavesOnMain == 0)
     precondition(store.selectThread("right") == nil && store.selectSecondaryThread("left") == nil)
 
     func detail(_ id: String, visit: UInt64) -> FfiThreadDetailViewModel {
@@ -695,9 +710,62 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.pendingAttachments(for: visitB).isEmpty && store.composer.text.isEmpty)
 }
 
+@MainActor private func checkDraftDebounceAndLifecycleFlush() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault)
+    // Use a long debounce so only explicit flushes (switch / quit) can persist before waitForPendingDraftSaves.
+    let store = try ClientStore(
+        core: core,
+        credentials: vault,
+        draftDebounceNanoseconds: 5_000_000_000,
+        draftMaxWaitNanoseconds: 5_000_000_000
+    )
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
+              isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
+              branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("t1"), row("t2"), row("t3")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    // 1. Typing does not call saveDraft on the main thread; switching threads flushes immediately.
+    await store.selectThread("t1")?.value
+    let v1 = store.composer.visit!
+    store.editDraft("typing-1", on: v1)
+    store.editDraft("typing-12", on: v1)
+    precondition(core.draftSaveCount == 0 && core.draftSavesOnMain == 0)
+
+    await store.selectThread("t2")?.value
+    precondition(core.savedDrafts["A:t1"] == "typing-12")
+    let v2 = store.composer.visit!
+    await store.selectSecondaryThread("t3")?.value
+    let v3 = store.secondaryComposer.visit!
+
+    // 2. Unsaved primary & secondary drafts flush synchronously on NSApplication.willTerminateNotification.
+    store.editDraft("before quit primary", on: v2)
+    store.editSecondaryDraft("before quit secondary", on: v3)
+    precondition(core.savedDrafts["A:t2"] == nil && core.savedDrafts["A:t3"] == nil)
+
+    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+    precondition(core.savedDrafts["A:t2"] == "before quit primary")
+    precondition(core.savedDrafts["A:t3"] == "before quit secondary")
+    precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
+    store.disconnect()
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
 try await checkSettingsPermissionsAndWorktree()
 try await checkRichSendBoundToOriginatingEnvironment()
-print("Native connection, selection, settings, worktree, rich-send and durable pairing ownership checks passed.")
+try await checkDraftDebounceAndLifecycleFlush()
+print("Native connection, selection, settings, worktree, rich-send, draft-flush and durable pairing ownership checks passed.")

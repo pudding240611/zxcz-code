@@ -1,23 +1,30 @@
 import Foundation
 
 struct ComposerDraftState {
-    struct Origin: Hashable {
+    struct Origin: Hashable, Sendable {
         let environment: String
         let thread: String
     }
-    struct Visit: Hashable {
+    struct Visit: Hashable, Sendable {
         let origin: Origin
         let id = UUID()
     }
-    struct Submission: Equatable {
+    struct Submission: Equatable, Sendable {
         let visit: Visit
         let id = UUID()
+        let text: String
+    }
+    struct PendingSave: Equatable, Sendable {
+        let visit: Visit
+        let revision: UInt64
         let text: String
     }
 
     private(set) var visit: Visit?
     private(set) var text = ""
-    private(set) var needsSave = false
+    private(set) var editRevision: UInt64 = 0
+    private(set) var savedRevision: UInt64 = 0
+    var needsSave: Bool { visit != nil && editRevision != savedRevision }
     private var sending: [Origin: Submission] = [:]
     var isSending: Bool { visit.map { sending[$0.origin] != nil } ?? false }
 
@@ -27,17 +34,37 @@ struct ComposerDraftState {
         guard visit?.origin != origin else { return }
         visit = origin.map { Visit(origin: $0) }
         text = origin.flatMap { sending[$0]?.text } ?? draft
-        needsSave = false
+        editRevision = 0
+        savedRevision = 0
     }
 
     mutating func edit(_ value: String, on expected: Visit) -> Bool {
         guard visit == expected, !isSending, text != value else { return false }
         text = value
-        needsSave = true
+        editRevision &+= 1
+        if editRevision == savedRevision { editRevision &+= 1 }
         return true
     }
 
-    mutating func saved() { needsSave = false }
+    func pendingSave() -> PendingSave? {
+        guard needsSave, let visit else { return nil }
+        return PendingSave(visit: visit, revision: editRevision, text: text)
+    }
+
+    mutating func saved() { savedRevision = editRevision }
+
+    @discardableResult
+    mutating func markSaved(_ save: PendingSave) -> Bool {
+        guard visit == save.visit else { return false }
+        if save.revision > savedRevision && save.revision <= editRevision {
+            savedRevision = save.revision
+        }
+        return !needsSave
+    }
+
+    func hasSaved(_ save: PendingSave) -> Bool {
+        visit == save.visit && savedRevision >= save.revision
+    }
 
     mutating func begin(on expected: Visit) -> Submission? {
         guard visit == expected, !needsSave, !isSending,
@@ -60,7 +87,149 @@ struct ComposerDraftState {
 
     mutating func reloadSaved(_ draft: String) {
         text = draft
-        needsSave = false
+        editRevision &+= 1
+        savedRevision = editRevision
+    }
+}
+
+/// Coalesces rapid typing edits off the main thread onto a serial background queue,
+/// saving within the configured max-wait bound (<= 300 ms) and flushing synchronously
+/// on thread switch, send, disconnect, or app termination.
+@MainActor
+final class DraftSaveDebouncer {
+    typealias SaveOperation = @Sendable (ComposerDraftState.PendingSave) throws -> Void
+    typealias CompletionHandler = @MainActor (ComposerDraftState.PendingSave, Error?) -> Void
+
+    static let defaultDebounceNanoseconds: UInt64 = 200_000_000
+    static let defaultMaxWaitNanoseconds: UInt64 = 280_000_000
+
+    private let debounceNanoseconds: UInt64
+    private let maxWaitNanoseconds: UInt64
+    private let writerQueue: DispatchQueue
+    private let saveOperation: SaveOperation
+    var onComplete: CompletionHandler
+
+    private var timerTask: Task<Void, Never>?
+    private var pending: ComposerDraftState.PendingSave?
+    private var firstPendingUptime: UInt64?
+    private var inFlightCount = 0
+
+    init(
+        debounceNanoseconds: UInt64 = defaultDebounceNanoseconds,
+        maxWaitNanoseconds: UInt64 = defaultMaxWaitNanoseconds,
+        writerQueue: DispatchQueue = DispatchQueue(label: "dev.zxcz.code.draft-save", qos: .utility),
+        saveOperation: @escaping SaveOperation,
+        onComplete: @escaping CompletionHandler = { _, _ in }
+    ) {
+        self.debounceNanoseconds = debounceNanoseconds
+        self.maxWaitNanoseconds = max(debounceNanoseconds, maxWaitNanoseconds)
+        self.writerQueue = writerQueue
+        self.saveOperation = saveOperation
+        self.onComplete = onComplete
+    }
+
+    var hasPendingWork: Bool {
+        pending != nil || inFlightCount > 0
+    }
+
+    func schedule(_ save: ComposerDraftState.PendingSave) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if pending?.visit != save.visit || firstPendingUptime == nil {
+            firstPendingUptime = now
+        }
+        pending = save
+        timerTask?.cancel()
+
+        let start = firstPendingUptime ?? now
+        let elapsed = now >= start ? now - start : 0
+        let remainingMax = maxWaitNanoseconds > elapsed ? maxWaitNanoseconds - elapsed : 0
+        let delay = min(debounceNanoseconds, remainingMax)
+
+        timerTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: delay)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.dispatchPendingAsync()
+        }
+    }
+
+    func cancel() {
+        timerTask?.cancel()
+        timerTask = nil
+        pending = nil
+        firstPendingUptime = nil
+    }
+
+    func flushSync(_ latest: ComposerDraftState.PendingSave?) throws {
+        timerTask?.cancel()
+        timerTask = nil
+        let target = latest ?? pending
+        pending = nil
+        firstPendingUptime = nil
+
+        guard target != nil || inFlightCount > 0 else { return }
+        let saveOperation = self.saveOperation
+        try writerQueue.sync {
+            if let target {
+                try saveOperation(target)
+            }
+        }
+    }
+
+    func waitForIdle() async {
+        while true {
+            if let task = timerTask {
+                await task.value
+                continue
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                writerQueue.async {
+                    continuation.resume()
+                }
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+            if timerTask == nil && pending == nil && inFlightCount == 0 {
+                return
+            }
+        }
+    }
+
+    private func dispatchPendingAsync() {
+        timerTask = nil
+        guard let save = pending else {
+            firstPendingUptime = nil
+            return
+        }
+        pending = nil
+        firstPendingUptime = nil
+        inFlightCount += 1
+
+        let saveOperation = self.saveOperation
+        writerQueue.async { [weak self] in
+            let saveError: Error?
+            do {
+                try saveOperation(save)
+                saveError = nil
+            } catch {
+                saveError = error
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.inFlightCount = max(0, self.inFlightCount - 1)
+                    self.onComplete(save, saveError)
+                }
+            }
+        }
     }
 }
 

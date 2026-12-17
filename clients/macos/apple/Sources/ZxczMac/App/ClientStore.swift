@@ -50,11 +50,21 @@ final class PairingAttempt: @unchecked Sendable {
     fileprivate func invalidate() { lock.withLock { mayStart = false } }
 }
 
+private final class NotificationToken: @unchecked Sendable {
+    private let observer: NSObjectProtocol
+    init(_ observer: NSObjectProtocol) { self.observer = observer }
+    deinit { NotificationCenter.default.removeObserver(observer) }
+}
+
 @Observable
 @MainActor
 final class ClientStore {
     let core: T3ClientCore
     private let credentials: LoginKeychainStore
+    private let draftWriterQueue: DispatchQueue
+    private let primaryDraftDebouncer: DraftSaveDebouncer
+    private let secondaryDraftDebouncer: DraftSaveDebouncer
+    @ObservationIgnored private var willTerminateToken: NotificationToken?
     private(set) var pairingPresentation: UUID?
     private var pairingAttempt: PairingAttempt? {
         willSet { pairingAttempt?.invalidate() }
@@ -184,9 +194,56 @@ final class ClientStore {
     convenience init(core: T3ClientCore) throws { try self.init(core: core, credentials: .system) }
     #endif
 
-    init(core: T3ClientCore, credentials: LoginKeychainStore) throws {
+    init(
+        core: T3ClientCore,
+        credentials: LoginKeychainStore,
+        draftDebounceNanoseconds: UInt64 = DraftSaveDebouncer.defaultDebounceNanoseconds,
+        draftMaxWaitNanoseconds: UInt64 = DraftSaveDebouncer.defaultMaxWaitNanoseconds
+    ) throws {
         self.core = core
         self.credentials = credentials
+        let queue = DispatchQueue(label: "dev.zxcz.code.draft-save", qos: .utility)
+        self.draftWriterQueue = queue
+        let saveOp: DraftSaveDebouncer.SaveOperation = { [core] save in
+            try core.saveDraft(
+                environmentId: save.visit.origin.environment,
+                threadId: save.visit.origin.thread,
+                text: save.text
+            )
+        }
+        self.primaryDraftDebouncer = DraftSaveDebouncer(
+            debounceNanoseconds: draftDebounceNanoseconds,
+            maxWaitNanoseconds: draftMaxWaitNanoseconds,
+            writerQueue: queue,
+            saveOperation: saveOp
+        )
+        self.secondaryDraftDebouncer = DraftSaveDebouncer(
+            debounceNanoseconds: draftDebounceNanoseconds,
+            maxWaitNanoseconds: draftMaxWaitNanoseconds,
+            writerQueue: queue,
+            saveOperation: saveOp
+        )
+        self.primaryDraftDebouncer.onComplete = { [weak self] save, error in
+            self?.handleDraftSaveCompleted(save, error: error, secondary: false)
+        }
+        self.secondaryDraftDebouncer.onComplete = { [weak self] save, error in
+            self?.handleDraftSaveCompleted(save, error: error, secondary: true)
+        }
+        self.willTerminateToken = NotificationToken(
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { _ = self?.flushPendingDrafts() }
+                } else {
+                    DispatchQueue.main.sync {
+                        MainActor.assumeIsolated { _ = self?.flushPendingDrafts() }
+                    }
+                }
+            }
+        )
         profiles = try core.listProfiles()
         if let first = profiles.first {
             connectProfile(first)
@@ -274,7 +331,7 @@ final class ClientStore {
         guard paired.url.utf8.elementsEqual(url.utf8),
               let binding = CredentialBinding(environmentId: paired.environmentId, url: url, slot: paired.credentialSlot)
         else { throw LoginKeychainStore.SaveError.binding }
-        guard saveEditedDraft() else { throw CocoaError(.fileWriteUnknown) }
+        guard saveEditedDraft(), saveEditedDraft(secondary: true) else { throw CocoaError(.fileWriteUnknown) }
         let stagedSlot = try credentials.stage(StoredCredentials(accessToken: paired.accessToken, tokenType: paired.tokenType,
             expiresAtEpochSecs: paired.expiresAtEpochSecs, dpopPrivateKeyPem: paired.dpopPrivateKeyPem,
             cfClientId: cfClientId, cfClientSecret: cfClientSecret), at: binding)
@@ -303,11 +360,13 @@ final class ClientStore {
         hostTelemetry = nil
         selectedThreadId = nil
         activeThread = nil
+        primaryDraftDebouncer.cancel()
         composer.open(nil)
         primaryAttachments.reset()
         secondaryVisitId = nil
         secondaryThreadId = nil
         secondaryThread = nil
+        secondaryDraftDebouncer.cancel()
         secondaryComposer.open(nil)
         secondaryAttachments.reset()
         secondaryDiffState.reset()
@@ -385,7 +444,11 @@ final class ClientStore {
             return nil
         }
         do {
-            let draft = try threadId.flatMap { try core.loadDraft(environmentId: environment, threadId: $0) } ?? ""
+            let draft = try threadId.flatMap { id in
+                try draftWriterQueue.sync {
+                    try core.loadDraft(environmentId: environment, threadId: id)
+                }
+            } ?? ""
             let seen = try threadId.map { try core.prepareThreadEdit(environmentId: environment, threadId: $0, edit: .visit) }
             // Reserve the view synchronously, including deselection, before a background open can reorder it.
             let open = try core.prepareThreadOpen(environmentId: environment, threadId: threadId)
@@ -419,7 +482,11 @@ final class ClientStore {
                   sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived }) else { return nil }
         }
         do {
-            let draft = try threadId.flatMap { try core.loadDraft(environmentId: environment, threadId: $0) } ?? ""
+            let draft = try threadId.flatMap { id in
+                try draftWriterQueue.sync {
+                    try core.loadDraft(environmentId: environment, threadId: id)
+                }
+            } ?? ""
             let open = try core.prepareSecondaryThreadOpen(environmentId: environment, threadId: threadId)
             let visit = open.visitId()
             secondaryVisitId = visit
@@ -688,13 +755,13 @@ final class ClientStore {
     }
 
     func editDraft(_ text: String, on visit: ComposerDraftState.Visit?) {
-        guard let visit, composer.edit(text, on: visit) else { return }
-        _ = saveEditedDraft()
+        guard let visit, composer.edit(text, on: visit), let pending = composer.pendingSave() else { return }
+        primaryDraftDebouncer.schedule(pending)
     }
 
     func editSecondaryDraft(_ text: String, on visit: ComposerDraftState.Visit?) {
-        guard let visit, secondaryComposer.edit(text, on: visit) else { return }
-        _ = saveEditedDraft(secondary: true)
+        guard let visit, secondaryComposer.edit(text, on: visit), let pending = secondaryComposer.pendingSave() else { return }
+        secondaryDraftDebouncer.schedule(pending)
     }
 
     func pendingAttachments(for visit: ComposerDraftState.Visit?, secondary: Bool = false) -> [PendingImageAttachment] {
@@ -758,18 +825,51 @@ final class ClientStore {
                 return
             }
         }
-        if let saved = (try? core.loadDraft(environmentId: origin.environment, threadId: origin.thread)) ?? nil,
-           saved == sentText {
-            try? core.saveDraft(environmentId: origin.environment, threadId: origin.thread, text: "")
+        let core = self.core
+        draftWriterQueue.async {
+            if let saved = (try? core.loadDraft(environmentId: origin.environment, threadId: origin.thread)) ?? nil,
+               saved == sentText {
+                try? core.saveDraft(environmentId: origin.environment, threadId: origin.thread, text: "")
+            }
+        }
+    }
+
+    @discardableResult
+    func flushPendingDrafts() -> Bool {
+        let primaryOk = saveEditedDraft()
+        let secondaryOk = saveEditedDraft(secondary: true)
+        return primaryOk && secondaryOk
+    }
+
+    func waitForPendingDraftSaves() async {
+        await primaryDraftDebouncer.waitForIdle()
+        await secondaryDraftDebouncer.waitForIdle()
+    }
+
+    private func handleDraftSaveCompleted(_ save: ComposerDraftState.PendingSave, error: Error?, secondary: Bool) {
+        if let error {
+            let draft = secondary ? secondaryComposer : composer
+            if draft.visit == save.visit && !draft.hasSaved(save) {
+                showPaneError(error.localizedDescription, secondary: secondary)
+            }
+            return
+        }
+        if secondary {
+            secondaryComposer.markSaved(save)
+        } else {
+            composer.markSaved(save)
         }
     }
 
     private func saveEditedDraft(secondary: Bool = false) -> Bool {
-        let draft = secondary ? secondaryComposer : composer
-        guard draft.needsSave, let origin = draft.visit?.origin else { return true }
+        let debouncer = secondary ? secondaryDraftDebouncer : primaryDraftDebouncer
+        let pending = secondary ? secondaryComposer.pendingSave() : composer.pendingSave()
         do {
-            try core.saveDraft(environmentId: origin.environment, threadId: origin.thread, text: draft.text)
-            if secondary { secondaryComposer.saved() } else { composer.saved() }
+            try debouncer.flushSync(pending)
+            if let pending {
+                if secondary { secondaryComposer.markSaved(pending) }
+                else { composer.markSaved(pending) }
+            }
             return true
         } catch {
             showPaneError(error.localizedDescription, secondary: secondary)
@@ -821,9 +921,16 @@ final class ClientStore {
             case .success(let cleared):
                 guard self.finishSubmission(submission, cleared: cleared, secondary: secondary), !cleared else { return }
                 do {
-                    let saved = try self.core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
-                    if secondary { self.secondaryComposer.reloadSaved(saved ?? "") }
-                    else { self.composer.reloadSaved(saved ?? "") }
+                    let saved = try self.draftWriterQueue.sync {
+                        try self.core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
+                    }
+                    if secondary {
+                        self.secondaryDraftDebouncer.cancel()
+                        self.secondaryComposer.reloadSaved(saved ?? "")
+                    } else {
+                        self.primaryDraftDebouncer.cancel()
+                        self.composer.reloadSaved(saved ?? "")
+                    }
                 } catch { /* Keep the recoverable draft in the composer. */ }
                 self.showPaneError("Message sent. The saved draft could not be cleared safely; check the conversation before sending again.", secondary: secondary)
             case .failure(let error):

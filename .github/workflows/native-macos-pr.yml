@@ -48,6 +48,9 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
             Tests/ComposerDraftTests.swift -o "$RUNNER_TEMP/composer-draft-check"
           "$RUNNER_TEMP/composer-draft-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
+            Tests/DraftDebounce/main.swift -o "$RUNNER_TEMP/draft-debounce-check"
+          "$RUNNER_TEMP/draft-debounce-check"
           swiftc -swift-version 5 Sources/ZxczMac/Diff/ThreadDiffState.swift \
             Tests/ThreadDiffState/main.swift -o "$RUNNER_TEMP/thread-diff-check"
           "$RUNNER_TEMP/thread-diff-check"
