@@ -74,6 +74,17 @@ struct ComposerDraftState {
         return submission
     }
 
+    /// Reserves a submission immediately on Return so edits stay locked (`isSending == true`)
+    /// while any pending draft flushes asynchronously off the main thread.
+    mutating func beginPendingFlush(on expected: Visit) -> (submission: Submission, pendingSave: PendingSave?)? {
+        guard visit == expected, !isSending,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let pending = pendingSave()
+        let submission = Submission(visit: expected, text: text)
+        sending[expected.origin] = submission
+        return (submission, pending)
+    }
+
     // A return visit to the same origin remains locked to this submission until its ACK.
     @discardableResult
     mutating func finish(_ submission: Submission, cleared: Bool) -> Bool {

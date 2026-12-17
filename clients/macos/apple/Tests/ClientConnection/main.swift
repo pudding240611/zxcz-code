@@ -26,6 +26,7 @@ private final class Sent: PreparedMessage, @unchecked Sendable {
     var environment = ""
     var thread = ""
     var text = ""
+    var steerRunId: String?
 }
 private enum CommitFault { case none, before, after }
 
@@ -50,13 +51,23 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var storedDrafts: [String: String] = [:]
     private var recordedDraftSaveCount = 0
     private var recordedDraftSavesOnMain = 0
+    private var recordedPrepareMessagesOnMain = 0
     private var draftSaveGate: Gate?
-    private var recordedSentMessages: [(env: String, thread: String, text: String)] = []
+    private var draftLoadGate: Gate?
+    private var prepareMessageGate: Gate?
+    private var nextSendClearsDraft = true
+    private var nextDraftSaveFails = false
+    private var recordedSentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] = []
     var savedDrafts: [String: String] { recordsLock.withLock { storedDrafts } }
     var draftSaveCount: Int { recordsLock.withLock { recordedDraftSaveCount } }
     var draftSavesOnMain: Int { recordsLock.withLock { recordedDraftSavesOnMain } }
-    var sentMessages: [(env: String, thread: String, text: String)] { recordsLock.withLock { recordedSentMessages } }
+    var prepareMessagesOnMain: Int { recordsLock.withLock { recordedPrepareMessagesOnMain } }
+    var sentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] { recordsLock.withLock { recordedSentMessages } }
     func setDraftSaveGate(_ gate: Gate?) { recordsLock.withLock { draftSaveGate = gate } }
+    func setDraftLoadGate(_ gate: Gate?) { recordsLock.withLock { draftLoadGate = gate } }
+    func setPrepareMessageGate(_ gate: Gate?) { recordsLock.withLock { prepareMessageGate = gate } }
+    func setNextSendClearsDraft(_ clears: Bool) { recordsLock.withLock { nextSendClearsDraft = clears } }
+    func setNextDraftSaveFails(_ fails: Bool) { recordsLock.withLock { nextDraftSaveFails = fails } }
     private let recordsLock = NSLock()
     private var dispatchedVisits: [String] = []
     private var startedExchanges = 0
@@ -74,16 +85,25 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     }
     override func disconnect() {}
     override func loadDraft(environmentId: String, threadId: String) throws -> String? {
-        recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
-    }
-    override func saveDraft(environmentId: String, threadId: String, text: String) throws {
-        let onMain = Thread.isMainThread
         let gate = recordsLock.withLock { () -> Gate? in
-            let current = draftSaveGate
-            draftSaveGate = nil
+            let current = draftLoadGate
+            draftLoadGate = nil
             return current
         }
         gate?.hold()
+        return recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
+    }
+    override func saveDraft(environmentId: String, threadId: String, text: String) throws {
+        let onMain = Thread.isMainThread
+        let (gate, shouldFail) = recordsLock.withLock { () -> (Gate?, Bool) in
+            let current = draftSaveGate
+            draftSaveGate = nil
+            let fail = nextDraftSaveFails
+            nextDraftSaveFails = false
+            return (current, fail)
+        }
+        gate?.hold()
+        if shouldFail { throw CocoaError(.fileWriteUnknown) }
         recordsLock.withLock {
             storedDrafts["\(environmentId):\(threadId)"] = text
             recordedDraftSaveCount += 1
@@ -96,21 +116,34 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         text: String,
         steerRunId: String?
     ) throws -> PreparedMessage {
+        let onMain = Thread.isMainThread
+        let gate = recordsLock.withLock { () -> Gate? in
+            if onMain { recordedPrepareMessagesOnMain += 1 }
+            let current = prepareMessageGate
+            prepareMessageGate = nil
+            return current
+        }
+        gate?.hold()
         let saved = recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
         guard saved == text else { throw CocoaError(.fileReadCorruptFile) }
         let msg = Sent(noPointer: .init())
         msg.environment = environmentId
         msg.thread = threadId
         msg.text = text
+        msg.steerRunId = steerRunId
         return msg
     }
     override func sendPreparedMessage(prepared: PreparedMessage) throws -> Bool {
         let msg = prepared as! Sent
-        recordsLock.withLock {
-            recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text))
-            storedDrafts["\(msg.environment):\(msg.thread)"] = ""
+        return recordsLock.withLock {
+            recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text, steerRunId: msg.steerRunId))
+            let clears = nextSendClearsDraft
+            nextSendClearsDraft = true
+            if clears {
+                storedDrafts["\(msg.environment):\(msg.thread)"] = ""
+            }
+            return clears
         }
-        return true
     }
     override func prepareSecondaryThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
         try prepareThreadOpen(environmentId: environmentId, threadId: threadId)
@@ -854,10 +887,137 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     store.disconnect()
 }
 
+@MainActor private func checkSendSelectionAndFailureRaces() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault)
+    let store = try ClientStore(
+        core: core,
+        credentials: vault,
+        draftDebounceNanoseconds: 5_000_000_000,
+        draftMaxWaitNanoseconds: 5_000_000_000
+    )
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
+              isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
+              branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    func detail(_ id: String, visit: UInt64, runId: String?) -> FfiThreadDetailViewModel {
+        .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1,
+              activeRunId: runId, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+              branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+              rows: [], pendingRequests: [], hasMoreHistory: false, historyCursor: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("t1"), row("t2"), row("t3")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    // 1. Reserve text and steerRunId at Return, lock edits during flush, and run prepareMessage off-main.
+    await store.selectThread("t2")?.value
+    let v2 = store.composer.visit!
+    observer.onThreadUpdated(view: detail("t2", visit: store.selectedVisitId!, runId: "run-steer"))
+    await drainObserver()
+    store.editDraft("steer me", on: v2)
+    let saveGate = Gate()
+    let prepGate = Gate()
+    core.setDraftSaveGate(saveGate)
+    core.setPrepareMessageGate(prepGate)
+    let sendTask = store.sendCurrentMessage(on: v2)!
+    precondition(store.composer.isSending)
+    await saveGate.waitUntilStarted()
+    // Typing and run changes after Return must not alter the reserved submission.
+    store.editDraft("must not sneak into send", on: v2)
+    precondition(store.composer.text == "steer me")
+    observer.onThreadUpdated(view: detail("t2", visit: store.selectedVisitId!, runId: nil))
+    await drainObserver()
+    saveGate.finish()
+    await prepGate.waitUntilStarted()
+    precondition(core.prepareMessagesOnMain == 0)
+    prepGate.finish()
+    await sendTask.value
+    precondition(core.sentMessages.count == 1)
+    precondition(core.sentMessages[0].text == "steer me" && core.sentMessages[0].steerRunId == "run-steer")
+    precondition(core.draftSavesOnMain == 0 && core.prepareMessagesOnMain == 0)
+
+    // 2. Keep submission locked during !cleared recovery load so edits cannot be discarded.
+    await store.selectThread("t1")?.value
+    let v1 = store.composer.visit!
+    observer.onThreadUpdated(view: detail("t1", visit: store.selectedVisitId!, runId: nil))
+    await drainObserver()
+    store.editDraft("keep locked", on: v1)
+    let recoveryGate = Gate()
+    core.setNextSendClearsDraft(false)
+    core.setDraftLoadGate(recoveryGate)
+    let uncleanedSend = store.sendCurrentMessage(on: v1)!
+    await recoveryGate.waitUntilStarted()
+    precondition(store.composer.isSending)
+    store.editDraft("blocked during recovery", on: v1)
+    precondition(store.composer.text == "keep locked")
+    recoveryGate.finish()
+    await uncleanedSend.value
+    precondition(!store.composer.isSending && store.composer.text == "keep locked" && !store.composer.needsSave)
+    precondition(store.errorBanner != nil)
+    store.errorBanner = nil
+
+    // 3. Re-selecting the already-selected destination cancels an in-flight switch (primary and secondary).
+    store.editDraft("stay on t1", on: v1)
+    let primaryGate = Gate()
+    core.setDraftSaveGate(primaryGate)
+    let cancelledPrimary = store.selectThread("t2")!
+    await primaryGate.waitUntilStarted()
+    precondition(store.selectThread("t1") == nil)
+    primaryGate.finish()
+    await cancelledPrimary.value
+    precondition(store.selectedThreadId == "t1" && store.composer.visit?.origin.thread == "t1")
+
+    let secLoadGate = Gate()
+    core.setDraftLoadGate(secLoadGate)
+    let cancelledSecondary = store.selectSecondaryThread("t3")!
+    await secLoadGate.waitUntilStarted()
+    precondition(store.selectSecondaryThread(nil) == nil)
+    secLoadGate.finish()
+    await cancelledSecondary.value
+    precondition(store.secondaryThreadId == nil && store.secondaryComposer.visit == nil)
+
+    // 4. Disconnecting while prepareMessage is in flight aborts before dispatch.
+    store.editDraft("abort before dispatch", on: v1)
+    let abortPrepGate = Gate()
+    core.setPrepareMessageGate(abortPrepGate)
+    let abortedSend = store.sendCurrentMessage(on: v1)!
+    await abortPrepGate.waitUntilStarted()
+    let sentBeforeDisconnect = core.sentMessages.count
+    store.disconnect()
+    abortPrepGate.finish()
+    await abortedSend.value
+    precondition(core.sentMessages.count == sentBeforeDisconnect)
+
+    // 5. Failing draft flush on disconnect surfaces a visible error instead of dropping it silently.
+    store.connectProfile(a)
+    let observer2 = core.observers[1]
+    observer2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer2.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    let v1Fail = store.composer.visit!
+    store.editDraft("unsaved fail on disconnect", on: v1Fail)
+    core.setNextDraftSaveFails(true)
+    store.disconnect()
+    await store.waitForPendingDraftSaves()
+    precondition(store.errorBanner != nil)
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
 try await checkSettingsPermissionsAndWorktree()
 try await checkRichSendBoundToOriginatingEnvironment()
 try await checkDraftDebounceAndLifecycleFlush()
+try await checkSendSelectionAndFailureRaces()
 print("Native connection, selection, settings, worktree, rich-send, draft-flush and durable pairing ownership checks passed.")
