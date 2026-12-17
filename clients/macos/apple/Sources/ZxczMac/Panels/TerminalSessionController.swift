@@ -51,8 +51,9 @@ final class TerminalSessionController {
     static let maxOutputChars = 120_000
     static let trimmedOutputChars = 96_000
 
-    private static let ansiRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: "\\u{001B}\\][^\\u{0007}\\u{001B}]*(?:\\u{0007}|\\u{001B}\\\\)|\\u{001B}\\[[0-9;?]*[ -/]*[@-~]|\\u{001B}[()][AB012]"
+    // ICU syntax (\x{..}); the \u{..} form is not valid ICU and made this regex nil.
+    private static let ansiRegex = try! NSRegularExpression(
+        pattern: #"\x{1B}\][^\x{07}\x{1B}]*(?:\x{07}|\x{1B}\\)|\x{1B}\[[0-9;?]*[ -/]*[@-~]|\x{1B}[()][AB012]"#
     )
 
     var outputBuffer: String = ""
@@ -254,9 +255,7 @@ final class TerminalSessionController {
 
     static func stripAnsi(_ input: String) -> String {
         let normalized = input.replacingOccurrences(of: "\r\n", with: "\n")
-        guard let regex = ansiRegex else {
-            return normalized.replacingOccurrences(of: "\r", with: "")
-        }
+        let regex = ansiRegex
         let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
         return regex.stringByReplacingMatches(in: normalized, options: [], range: range, withTemplate: "")
             .replacingOccurrences(of: "\r", with: "")
