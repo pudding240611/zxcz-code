@@ -410,6 +410,15 @@ const startFailureMessage = (error: Error): string => {
   );
 };
 
+const joinRecoveryFailures = (providerFailure: string, remoteStopFailure: string): string => {
+  const providerText = providerFailure.trim();
+  const remoteText = remoteStopFailure.trim();
+  if (providerText.length === 0) return remoteText;
+  if (remoteText.length === 0) return providerText;
+  const separator = /[.!?]$/.test(providerText) ? " " : "; ";
+  return `${providerText}${separator}${remoteText}`;
+};
+
 export interface ProviderTurnStartServiceV2Shape {
   readonly start: (input: {
     readonly threadId: ThreadId;
@@ -1447,6 +1456,21 @@ export const layer: Layer.Layer<
       let providerTurns = projection.providerTurns;
       if (abandoned !== undefined) {
         const { turn: abandonedTurn, run: abandonedRun } = abandoned;
+        const abandonedRunIds = new Set(abandonedTurns.map((candidate) => candidate.run.id));
+        const ownsAbandonedRoute = (ownerRunId: RunId | undefined) =>
+          ownerRunId !== undefined && abandonedRunIds.has(ownerRunId);
+        // Freeze the abandoned run's proxy before interrupting the provider so it cannot
+        // issue new remote calls while provider interruption is in flight or fails.
+        if (routes && !lease.release) {
+          const canFreezeUnowned =
+            routes.getStopTargetOwnerRunId(threadId) === null &&
+            (yield* isCurrentAttemptInStatus("starting").pipe(Effect.orElseSucceed(() => false)));
+          routes.fenceIfOwned(
+            threadId,
+            (ownerRunId) =>
+              ownsAbandonedRoute(ownerRunId) || (ownerRunId === undefined && canFreezeUnowned),
+          );
+        }
         const liveSession = yield* providerSessions.get(providerSessionId);
         if (Option.isSome(liveSession)) {
           // The run already ended without stopping its provider — a failed start, an
@@ -1462,6 +1486,7 @@ export const layer: Layer.Layer<
           if (recovered._tag === "Failure") {
             // Provider cancellation and the job stop are independent. Only touch the route
             // of this abandoned run, and leave normal route retirement to successful recovery.
+            let remoteStopFailure: string | undefined;
             if (
               routes &&
               !lease.release &&
@@ -1470,9 +1495,11 @@ export const layer: Layer.Layer<
               const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
                 routes,
                 threadId,
-                (ownerRunId) => ownerRunId === abandonedRun.id,
+                (ownerRunId) => ownsAbandonedRoute(ownerRunId) || ownerRunId === undefined,
               );
               if (remoteStop.matchedOwner && !remoteStop.confirmed) {
+                remoteStopFailure =
+                  remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
                 yield* Effect.logWarning(
                   "orchestration-v2.abandoned-turn-remote-stop-unconfirmed",
                   {
@@ -1481,6 +1508,24 @@ export const layer: Layer.Layer<
                   },
                 );
               }
+            }
+            if (remoteStopFailure !== undefined) {
+              const combinedMessage = joinRecoveryFailures(
+                startFailureMessage(recovered.failure),
+                remoteStopFailure,
+              );
+              const combinedCause = new AggregateError(
+                [recovered.failure, new Error(remoteStopFailure)],
+                combinedMessage,
+              );
+              if (input.willRetry === true) return yield* Effect.fail(combinedCause);
+              yield* settleStartFailure({
+                signal: "provider-turn-recovery-failure",
+                title: "Provider turn recovery failed",
+                error: combinedCause,
+                message: combinedMessage,
+              });
+              return;
             }
             if (input.willRetry === true) return yield* recovered.failure;
             yield* settleStartFailure({
