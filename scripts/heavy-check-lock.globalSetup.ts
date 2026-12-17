@@ -3,6 +3,7 @@
 import * as NodePath from "node:path";
 import type { TestProject } from "vite-plus/test/node";
 import { acquireHeavyCheckLock } from "./lib/heavy-check-lock.ts";
+import { pruneOrphanedVitestCache } from "./lib/vitest-cache-gc.ts";
 
 // These suites exercise small, pure planning helpers. A .test.ts suffix alone does not
 // distinguish a cheap unit test from a server, browser, or subprocess fixture.
@@ -58,5 +59,11 @@ export default async function setup(project: TestProject) {
       // If the test selection cannot be determined, retain the lock.
     }
   }
-  return acquireHeavyCheckLock("vitest");
+  const release = await acquireHeavyCheckLock("vitest");
+  try {
+    pruneOrphanedVitestCache(NodePath.join(repoRoot, "node_modules", ".vitest-cache"));
+  } catch {
+    // Cache GC is best-effort and never blocks test runs.
+  }
+  return release;
 }

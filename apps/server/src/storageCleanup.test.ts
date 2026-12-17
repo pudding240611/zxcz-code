@@ -984,7 +984,9 @@ const submoduleCleanupFixture = () =>
 it.live("inspects a pnpm store excluded from reclaimed bytes for nested repositories", () =>
   runCleanupTest(
     Effect.gen(function* () {
-      const { service, fs, repo, worktree, command, setPolicy } = yield* cleanupFixture();
+      const { service, fs, repo, worktree, command, setPolicy } = yield* cleanupFixture().pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
       setPolicy("tracked-changes");
       const storeDir = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-store-" });
       const nested = `${worktree}/node_modules/.pnpm/nested`;
@@ -3289,6 +3291,7 @@ describe("storage cleanup reports and local file policies", () => {
           const storeDir = yield* fs.makeTempDirectoryScoped({ prefix: "pnpm-store-" });
           const statted: string[] = [];
           const { service, worktree, setPolicy } = yield* cleanupFixture().pipe(
+            Effect.provideService(HostProcess.Platform, "darwin"),
             Effect.provideService(FileSystem.FileSystem, {
               ...fs,
               lstat: (target) => {
@@ -3341,6 +3344,44 @@ describe("storage cleanup reports and local file policies", () => {
         }),
       ),
   );
+  it.live(
+    "counts unlinked pnpm virtual-store copies on Linux while excluding hardlinked store files",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const storeDir = yield* fs.makeTempDirectoryScoped({ prefix: "pnpm-store-" });
+          const { service, worktree, setPolicy } = yield* cleanupFixture().pipe(
+            Effect.provideService(HostProcess.Platform, "linux"),
+          );
+          setPolicy("tracked-changes");
+          const nodeModules = `${worktree}/node_modules`;
+          yield* fs.makeDirectory(`${nodeModules}/.pnpm/pkg@1.0.0`, { recursive: true });
+          const storeFile = `${storeDir}/shared.js`;
+          const hardlinked = `${nodeModules}/.pnpm/pkg@1.0.0/hardlinked.js`;
+          const unlinkedCopy = `${nodeModules}/.pnpm/pkg@1.0.0/copied.js`;
+          yield* fs.writeFileString(storeFile, "hardlinked ".repeat(2_000));
+          yield* fs.link(storeFile, hardlinked);
+          yield* fs.writeFileString(unlinkedCopy, "copied ".repeat(2_000));
+          yield* fs.writeFileString(
+            `${nodeModules}/.modules.yaml`,
+            JSON.stringify({ storeDir, virtualStoreDir: ".pnpm" }),
+          );
+          const counted = [
+            ...(yield* fs.readDirectory(worktree)).flatMap((name) =>
+              name === "node_modules" ? [] : [`${worktree}/${name}`],
+            ),
+            `${nodeModules}/.modules.yaml`,
+            unlinkedCopy,
+          ];
+          const expectedBytes = (yield* Effect.forEach(counted, (file) =>
+            allocatedBytes(fs, file),
+          )).reduce((sum, size) => sum + size, 0);
+          const report = yield* service.runNow;
+          expect(report.entries[0]).toMatchObject({ outcome: "removed", bytes: expectedBytes });
+        }),
+      ),
+  );
   // An agent can write this manifest. Statting its store sent the Windows
   // user's NTLM credentials to attacker.test during a background sweep.
   it.live.each([
@@ -3352,6 +3393,7 @@ describe("storage cleanup reports and local file policies", () => {
         const fs = yield* FileSystem.FileSystem;
         const statted: Array<string> = [];
         const { service, worktree, setPolicy } = yield* cleanupFixture().pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
             stat: (target) => {

@@ -49,54 +49,110 @@ if (!projectRoot) {
 // Use the shell for Windows vp shims. Unattended installs need pnpm's confirmation
 // flag and closed stdin so other prompts fail. A stale lockfile must fail, not be rewritten.
 // Pipe output so the failure marker can keep its tail.
-const install = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
-  cwd: worktree,
-  shell: true,
-  stdio: ["ignore", "pipe", "pipe"],
-});
-activeInstall = install;
-let installOutput = "";
-for (const [source, target] of [
-  [install.stdout, process.stdout],
-  [install.stderr, process.stderr],
-] as const) {
-  source.setEncoding("utf8");
-  source.on("data", (chunk: string) => {
-    target.write(chunk);
-    installOutput = (installOutput + chunk).slice(-8_000);
-  });
+const rootLockPath = NodePath.join(worktree, "pnpm-lock.yaml");
+const installedLockPath = NodePath.join(worktree, "node_modules", ".pnpm", "lock.yaml");
+const modulesYamlPath = NodePath.join(worktree, "node_modules", ".modules.yaml");
+
+function installedMatchesLockfile(): boolean {
+  try {
+    if (!NodeFS.existsSync(modulesYamlPath) || !NodeFS.existsSync(installedLockPath)) return false;
+    return NodeFS.readFileSync(installedLockPath).equals(NodeFS.readFileSync(rootLockPath));
+  } catch {
+    return false;
+  }
 }
-const installStatus = await new Promise<number | null>((resolve) => install.on("close", resolve));
-activeInstall = undefined;
-if (installStatus !== 0 || cancelSignal) {
-  failureDetail = cancelSignal
-    ? `Cancelled by ${cancelSignal}.`
-    : installOutput.trimEnd().split("\n").slice(-30).join("\n");
-  process.exit(installStatus || 1);
+
+function findSamplePackageFile(root: string, maxEntries = 64): string | undefined {
+  const stack = [root];
+  let visited = 0;
+  while (stack.length > 0 && visited < maxEntries) {
+    const current = stack.pop()!;
+    let entries: ReadonlyArray<NodeFS.Dirent>;
+    try {
+      entries = NodeFS.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (++visited > maxEntries) break;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = NodePath.join(current, entry.name);
+      if (entry.isFile() && (entry.name.endsWith(".js") || entry.name.endsWith(".json"))) {
+        return fullPath;
+      }
+      if (entry.isDirectory()) stack.push(fullPath);
+    }
+  }
+  return undefined;
+}
+
+if (installedMatchesLockfile()) {
+  process.stdout.write("Dependencies already match pnpm-lock.yaml; skipping install.\n");
+} else {
+  const install = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
+    cwd: worktree,
+    shell: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  activeInstall = install;
+  let installOutput = "";
+  for (const [source, target] of [
+    [install.stdout, process.stdout],
+    [install.stderr, process.stderr],
+  ] as const) {
+    source.setEncoding("utf8");
+    source.on("data", (chunk: string) => {
+      target.write(chunk);
+      installOutput = (installOutput + chunk).slice(-8_000);
+    });
+  }
+  const installStatus = await new Promise<number | null>((resolve) => install.on("close", resolve));
+  activeInstall = undefined;
+  if (installStatus !== 0 || cancelSignal) {
+    failureDetail = cancelSignal
+      ? `Cancelled by ${cancelSignal}.`
+      : installOutput.trimEnd().split("\n").slice(-30).join("\n");
+    process.exit(installStatus || 1);
+  }
 }
 
 // pnpm cannot clone or hardlink across filesystems, so a store on another
 // device silently turns every worktree install into a full copy.
-const storeDir: unknown = JSON.parse(
-  NodeFS.readFileSync(NodePath.join(worktree, "node_modules", ".modules.yaml"), "utf8"),
-).storeDir;
-if (
-  typeof storeDir === "string" &&
-  NodeFS.statSync(storeDir).dev !== NodeFS.statSync(NodePath.join(worktree, "node_modules")).dev
-) {
-  process.stderr.write(
-    [
-      "",
-      "WARNING: the pnpm store is on a different filesystem than this worktree.",
-      `  store:    ${storeDir}`,
-      `  worktree: ${worktree}`,
-      "pnpm cannot hardlink or clone across filesystems, so it copied every package into node_modules.",
-      "Fix: put the store on the worktree's filesystem, for example:",
-      `  pnpm config set store-dir ${JSON.stringify(NodePath.join(NodePath.dirname(worktree), ".pnpm-store"))} --global`,
-      "",
-      "",
-    ].join("\n"),
-  );
+const storeDir: unknown = JSON.parse(NodeFS.readFileSync(modulesYamlPath, "utf8")).storeDir;
+const nodeModulesDir = NodePath.join(worktree, "node_modules");
+if (typeof storeDir === "string") {
+  const sameDevice = NodeFS.statSync(storeDir).dev === NodeFS.statSync(nodeModulesDir).dev;
+  if (!sameDevice) {
+    process.stderr.write(
+      [
+        "",
+        "WARNING: the pnpm store is on a different filesystem than this worktree.",
+        `  store:    ${storeDir}`,
+        `  worktree: ${worktree}`,
+        "pnpm cannot hardlink or clone across filesystems, so it copied every package into node_modules.",
+        "Fix: put the store on the worktree's filesystem, for example:",
+        `  pnpm config set store-dir ${JSON.stringify(NodePath.join(NodePath.dirname(worktree), ".pnpm-store"))} --global`,
+        "",
+        "",
+      ].join("\n"),
+    );
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone Node tooling has no Effect runtime.
+  } else if (process.platform !== "darwin") {
+    const sample = findSamplePackageFile(NodePath.join(nodeModulesDir, ".pnpm"));
+    if (sample !== undefined && NodeFS.statSync(sample).nlink === 1) {
+      process.stderr.write(
+        [
+          "",
+          "WARNING: node_modules/.pnpm files are unlinked copies (nlink=1) despite sharing a filesystem with storeDir.",
+          `  store:    ${storeDir}`,
+          `  worktree: ${worktree}`,
+          "Fix: run `vp i --force` to restore hardlinks and avoid per-worktree dependency copies.",
+          "",
+          "",
+        ].join("\n"),
+      );
+    }
+  }
 }
 
 // Worktrees link main-checkout env files; replace only symlinks so real files always survive.
