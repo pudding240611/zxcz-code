@@ -3274,6 +3274,8 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
       "## main...origin/main",
       "RM src/old.ts -> src/new.ts",
       "R  src/{v1}/old.ts -> src/{v1}/new.ts",
+      'R  old -> "new{a => b}.ts"',
+      'R  "src/{a => b}/old.ts" -> "src/{a => b}/new.ts"',
       "R  src/sub/move_up.ts -> src/move_up.ts",
       "R  src/move_down.ts -> src/sub/move_down.ts",
       "R  sub/root_up.ts -> root_up.ts",
@@ -3290,6 +3292,8 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
       '?? "\\056\\056/escape.ts"',
       " src/{old.ts => new.ts} | 3 ++-",
       " src/{v1}/{old.ts => new.ts} | 0",
+      " old => new{a => b}.ts | 0",
+      " src/{a => b}/{old.ts => new.ts} | 0",
       " src/{sub => }/move_up.ts | 0",
       " src/{ => sub}/move_down.ts | 0",
       " {sub => }/root_up.ts | 0",
@@ -3309,6 +3313,8 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
   expect(wc.files).toEqual([
     { path: "src/new.ts", insertions: 2, deletions: 1 },
     { path: "src/{v1}/new.ts", insertions: 0, deletions: 0 },
+    { path: "new{a => b}.ts", insertions: 0, deletions: 0 },
+    { path: "src/{a => b}/new.ts", insertions: 0, deletions: 0 },
     { path: "src/move_up.ts", insertions: 0, deletions: 0 },
     { path: "src/sub/move_down.ts", insertions: 0, deletions: 0 },
     { path: "root_up.ts", insertions: 0, deletions: 0 },
@@ -3496,5 +3502,52 @@ effectIt.effect(
           ].join("\n"),
         );
       }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "reports non-Git remote workspaces when review_changes fails and read_workspace_changes returns non_git_project: true",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      for (const fallbackPayload of [
+        JSON.stringify({ non_git_project: true }),
+        JSON.stringify({ summary: { non_git_project: true } }),
+        "summary:\n  non_git_project: true\n",
+      ]) {
+        const transport = makeMcpFetch((tool) =>
+          tool === "review_changes"
+            ? { text: "error: review_changes unavailable", isError: true }
+            : { text: fallbackPayload },
+        );
+        yield* Effect.gen(function* () {
+          const status = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, { transport });
+          expect(status).toEqual({
+            isRepo: false,
+            hasPrimaryRemote: false,
+            isDefaultRef: false,
+            refName: null,
+            hasWorkingTreeChanges: false,
+            workingTree: { files: [], insertions: 0, deletions: 0 },
+          });
+          const commits = yield* readRemoteBranchCommitsIfRemote(
+            { cwd: fixture.placeholder },
+            { transport },
+          );
+          expect(commits).toEqual({ commits: [], truncated: false });
+        }).pipe(Effect.provide(fixture.layer));
+      }
+
+      const errorFallbackTransport = makeMcpFetch((tool) =>
+        tool === "review_changes"
+          ? { text: "error: review_changes unavailable", isError: true }
+          : { text: "non_git_project: true\nerror: runner failed\n" },
+      );
+      const err = yield* Effect.flip(
+        readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: errorFallbackTransport,
+        }).pipe(Effect.provide(fixture.layer)),
+      );
+      expect(err._tag).toBe("GitCommandError");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

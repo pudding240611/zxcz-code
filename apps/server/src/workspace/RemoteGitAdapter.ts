@@ -220,9 +220,10 @@ function findAllArrowPositions(text: string, arrow: string): number[] {
   return positions;
 }
 
-function findBraceRenameSpan(
+function findBraceRenameSpans(
   field: string,
-): { readonly open: number; readonly close: number } | null {
+): Array<{ readonly open: number; readonly close: number }> {
+  const spans: Array<{ readonly open: number; readonly close: number }> = [];
   for (let open = field.indexOf("{"); open !== -1; open = field.indexOf("{", open + 1)) {
     let depth = 0;
     for (let i = open; i < field.length; i += 1) {
@@ -232,14 +233,14 @@ function findBraceRenameSpan(
         depth -= 1;
         if (depth === 0) {
           if (field.slice(open + 1, i).includes(" => ")) {
-            return { open, close: i };
+            spans.push({ open, close: i });
           }
           break;
         }
       }
     }
   }
-  return null;
+  return spans;
 }
 
 function parseDiffStatPath(
@@ -265,49 +266,48 @@ function parseDiffStatPath(
       return unquoteIfGitQuoted(field.slice(end + 5).trim());
     }
   }
-  const braceSpan = findBraceRenameSpan(field);
-  if (braceSpan !== null) {
-    const prefix = field.slice(0, braceSpan.open);
-    const inner = field.slice(braceSpan.open + 1, braceSpan.close);
-    const suffix = field.slice(braceSpan.close + 1);
-    const arrows = findAllArrowPositions(inner, " => ");
-    if (arrows.length > 1 && (knownRenames.length > 0 || knownStatusPaths.size > 0)) {
-      for (const pos of arrows) {
-        const oldCandidate = unquoteIfGitQuoted(
+  const braceCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
+  for (const span of findBraceRenameSpans(field)) {
+    const prefix = field.slice(0, span.open);
+    const inner = field.slice(span.open + 1, span.close);
+    const suffix = field.slice(span.close + 1);
+    for (const pos of findAllArrowPositions(inner, " => ")) {
+      braceCandidates.push({
+        oldPath: unquoteIfGitQuoted(
           joinBraceRenameParts(prefix, unquoteIfGitQuoted(inner.slice(0, pos)), suffix),
-        );
-        const newCandidate = unquoteIfGitQuoted(
+        ),
+        newPath: unquoteIfGitQuoted(
           joinBraceRenameParts(prefix, unquoteIfGitQuoted(inner.slice(pos + 4)), suffix),
-        );
-        if (
-          knownRenames.some((r) => r.oldPath === oldCandidate && r.newPath === newCandidate) ||
-          knownStatusPaths.has(newCandidate)
-        ) {
-          return newCandidate;
-        }
-      }
+        ),
+      });
     }
-    const firstArrow = arrows[0]!;
-    return joinBraceRenameParts(prefix, unquoteIfGitQuoted(inner.slice(firstArrow + 4)), suffix);
   }
-  const topArrows = findAllArrowPositions(field, " => ");
-  if (topArrows.length > 0) {
-    if (topArrows.length > 1 && (knownRenames.length > 0 || knownStatusPaths.size > 0)) {
-      for (const pos of topArrows) {
-        const oldCandidate = unquoteIfGitQuoted(field.slice(0, pos).trim());
-        const newCandidate = unquoteIfGitQuoted(field.slice(pos + 4).trim());
-        if (
-          knownRenames.some((r) => r.oldPath === oldCandidate && r.newPath === newCandidate) ||
-          knownStatusPaths.has(newCandidate)
-        ) {
-          return newCandidate;
-        }
-      }
-    }
-    const firstArrow = topArrows[0]!;
-    return unquoteIfGitQuoted(field.slice(firstArrow + 4).trim());
+  const topCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
+  for (const pos of findAllArrowPositions(field, " => ")) {
+    topCandidates.push({
+      oldPath: unquoteIfGitQuoted(field.slice(0, pos).trim()),
+      newPath: unquoteIfGitQuoted(field.slice(pos + 4).trim()),
+    });
   }
-  return field;
+  const allCandidates = [...braceCandidates, ...topCandidates];
+  if (allCandidates.length === 0) {
+    return field;
+  }
+  if (knownRenames.length > 0) {
+    const matchedRename = allCandidates.find((candidate) =>
+      knownRenames.some(
+        (rename) => rename.oldPath === candidate.oldPath && rename.newPath === candidate.newPath,
+      ),
+    );
+    if (matchedRename) return matchedRename.newPath;
+  }
+  if (knownStatusPaths.size > 0) {
+    const matchedStatus = allCandidates.find((candidate) =>
+      knownStatusPaths.has(candidate.newPath),
+    );
+    if (matchedStatus) return matchedStatus.newPath;
+  }
+  return allCandidates[0]!.newPath;
 }
 
 function stripLeadingKey(line: string, keyPrefix: string): string | undefined {
