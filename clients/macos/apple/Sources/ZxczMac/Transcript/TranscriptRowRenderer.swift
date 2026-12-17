@@ -66,14 +66,15 @@ struct TranscriptRenderStyle: Equatable {
     }
 
     @MainActor
-    static func current(colorScheme: ColorScheme, prefs: MacPreferences = .shared) -> TranscriptRenderStyle {
-        TranscriptRenderStyle(
+    static func current(colorScheme: ColorScheme, prefs: MacPreferences? = nil) -> TranscriptRenderStyle {
+        let p = prefs ?? .shared
+        return TranscriptRenderStyle(
             isDark: colorScheme == .dark,
-            accentPreset: prefs.accentPreset,
-            proseFontSize: prefs.proseFontSize,
-            codeFontSize: prefs.codeFontSize,
-            expandThinkingByDefault: prefs.expandThinkingByDefault,
-            showCodeLineNumbers: prefs.showCodeLineNumbers
+            accentPreset: p.accentPreset,
+            proseFontSize: p.proseFontSize,
+            codeFontSize: p.codeFontSize,
+            expandThinkingByDefault: p.expandThinkingByDefault,
+            showCodeLineNumbers: p.showCodeLineNumbers
         )
     }
 }
@@ -206,18 +207,10 @@ final class TranscriptHeightCache {
     }
 }
 
-struct TranscriptPreparedCodeBlock {
-    let language: String?
-    let code: String
-    let lineCount: Int
-    let attributed: NSAttributedString
-    let measuredWidth: CGFloat
-}
-
 enum TranscriptAssistantSegment {
     case prose(NSAttributedString)
     case quote(NSAttributedString)
-    case codeBlock(TranscriptPreparedCodeBlock)
+    case codeBlock(language: String?, code: String, lineCount: Int)
     case thematicBreak
 }
 
@@ -245,6 +238,7 @@ final class TranscriptRenderCache {
 
     var rowCount: Int { rowLRU.count }
     var codeCount: Int { codeLRU.count }
+    var streamingMetadataCount: Int { streamingCodeKeysByItemId.count }
 
     func segments(
         for entry: TranscriptRowEntry,
@@ -263,14 +257,15 @@ final class TranscriptRenderCache {
         let built = build()
         if let evicted = rowLRU.set(built, for: key), activeRowKeyByItemId[evicted.itemId] == evicted {
             activeRowKeyByItemId.removeValue(forKey: evicted.itemId)
+            streamingCodeKeysByItemId.removeValue(forKey: evicted.itemId)
         }
         activeRowKeyByItemId[entry.itemId] = key
 
         var currentCodeKeys = Set<CodeKey>()
         let fontTenths = Int((CGFloat(style.codeFontSize) * 10).rounded())
         for seg in built {
-            if case .codeBlock(let cb) = seg {
-                currentCodeKeys.insert(CodeKey(language: cb.language, codeHash: TranscriptRowDiff.hashString(cb.code), fontTenths: fontTenths, isDark: style.isDark))
+            if case .codeBlock(let lang, let code, _) = seg {
+                currentCodeKeys.insert(CodeKey(language: lang, codeHash: TranscriptRowDiff.hashString(code), fontTenths: fontTenths, isDark: style.isDark))
             }
         }
         if let prevStreamingCodeKeys {
@@ -502,7 +497,7 @@ enum TranscriptRowRenderer {
     }
 
     static func lineCount(of text: String) -> Int {
-        text.isEmpty ? 1 : max(1, text.split(separator: "\n", omittingEmptySubsequences: false).count)
+        text.isEmpty ? 1 : max(1, text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count)
     }
 
     static func toolAppearance(for row: FfiTranscriptRow) -> TranscriptToolAppearance {
@@ -643,7 +638,7 @@ enum TranscriptRowRenderer {
                 switch seg {
                 case .prose(let attr): total += measureAttributedHeight(attr, width: innerW)
                 case .quote(let attr): total += measureAttributedHeight(attr, width: max(60, innerW - M.quoteRailWidth - M.quoteRailGap)) + M.quotePaddingV * 2
-                case .codeBlock(let cb): total += M.codeCardHeight(lineCount: cb.lineCount, codeFontSize: CGFloat(style.codeFontSize))
+                case .codeBlock(_, _, let lines): total += M.codeCardHeight(lineCount: lines, codeFontSize: CGFloat(style.codeFontSize))
                 case .thematicBreak: total += M.thematicBreakHeight
                 }
             }
@@ -707,11 +702,7 @@ enum TranscriptRowRenderer {
                     segments.append(.quote(out))
                 case .codeBlock(let language, let codeText):
                     flushProse()
-                    let prepared = renderCache.highlightedCode(codeText, language: language, fontSize: code, style: style)
-                    segments.append(.codeBlock(TranscriptPreparedCodeBlock(
-                        language: language, code: codeText, lineCount: lineCount(of: codeText),
-                        attributed: prepared.attributed, measuredWidth: prepared.measuredWidth
-                    )))
+                    segments.append(.codeBlock(language: language, code: codeText, lineCount: lineCount(of: codeText)))
                 case .thematicBreak:
                     flushProse()
                     segments.append(.thematicBreak)
@@ -723,13 +714,16 @@ enum TranscriptRowRenderer {
     }
 
     static func buildHighlightedCode(_ code: String, language: String?, fontSize: CGFloat, style: TranscriptRenderStyle) -> NSAttributedString {
+        let normalized = code.contains("\r")
+            ? code.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : code
         let lineH = TranscriptLayoutMetrics.codeLineHeight(fontSize: fontSize)
         let para = NSMutableParagraphStyle(); para.minimumLineHeight = lineH; para.maximumLineHeight = lineH
         let baseFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let italicFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
         let fallback = NSColor(style.isDark ? Color(red: 0.85, green: 0.87, blue: 0.92) : Color(red: 0.14, green: 0.16, blue: 0.20))
 
-        let highlighted = CodeSyntaxHighlighter.highlight(code, language: language, colorScheme: style.colorScheme)
+        let highlighted = CodeSyntaxHighlighter.highlight(normalized, language: language, colorScheme: style.colorScheme)
         let out = NSMutableAttributedString()
         for run in highlighted.runs {
             let chunk = String(highlighted[run.range].characters)

@@ -134,7 +134,7 @@ jobs:
         working-directory: clients/macos/apple
         run: |
           s=Sources/ZxczMac
-          swiftc -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
+          swiftc -O -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -framework QuartzCore -framework SwiftUI -liconv -lz \
             "$s/Generated/t3_client_core.swift" \
