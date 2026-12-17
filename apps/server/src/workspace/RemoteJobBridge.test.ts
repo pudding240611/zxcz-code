@@ -13486,7 +13486,9 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
 });
 
 interface SessionedMockOptions {
-  readonly tools?: ReadonlyArray<Record<string, unknown>>;
+  readonly tools?:
+    | ReadonlyArray<Record<string, unknown>>
+    | (() => ReadonlyArray<Record<string, unknown>>);
   readonly jobId: string;
   readonly onToolCall?: (input: {
     readonly toolName: string;
@@ -13551,10 +13553,12 @@ function makeSessionedMockServer(options: SessionedMockOptions) {
       return new Response(null, { status: 202 });
     }
     if (req.method === "tools/list") {
+      const listedTools =
+        typeof options.tools === "function" ? options.tools() : (options.tools ?? ALL_TOOLS);
       return Response.json({
         jsonrpc: "2.0",
         id: req.id,
-        result: { tools: options.tools ?? ALL_TOOLS },
+        result: { tools: listedTools },
       });
     }
     const toolName = req.params?.name ?? "";
@@ -13893,6 +13897,63 @@ it("bounds control-session rebuilds and never releases the writer lock without a
     expect(() => routes.bind(ThreadId.make("thread-404-loop-b"), binding, proxy)).toThrow(
       "Remote workspace busy",
     );
+    proxy.close();
+  }
+
+  // 4. Restarted session with a valid probe that temporarily omits stop_job must not strand the lock;
+  // once stop_job returns, a subsequent Stop rebuilds cleanly and releases the writer lock.
+  {
+    let omitStopJob = false;
+    let jobStopped = false;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_restored_stop_tool",
+      tools: () => (omitStopJob ? ALL_TOOLS.filter((tool) => tool.name !== "stop_job") : ALL_TOOLS),
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "stop_job") {
+          jobStopped = true;
+          return undefined;
+        }
+        if (toolName === "observe_jobs" && !jobStopped) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: "running\njob_id: wc_job_restored_stop_tool" }],
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-omitted-stop-a");
+    const threadB = ThreadId.make("thread-omitted-stop-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 1_500 });
+    const release = routes.bind(threadA, binding, proxy);
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 30" } },
+    });
+    release();
+
+    mock.expire();
+    omitStopJob = true;
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(jobStopped).toBe(false);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    // Once stop_job returns on the runner, a subsequent Stop must recover and release the lock.
+    omitStopJob = false;
+    expect(await routes.prepareStop(threadA)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_restored_stop_tool"],
+    });
+    expect(jobStopped).toBe(true);
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 1_500,
+    });
+    routes.bind(threadB, binding, otherProxy)();
     proxy.close();
   }
 });

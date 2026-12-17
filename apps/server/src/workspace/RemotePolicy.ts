@@ -837,6 +837,10 @@ export async function connectWorkspace(
   const toolInjectProject = initialTools.toolInjectProject;
   const controlToolInjectProject = new Map(toolInjectProject);
   const tools = initialTools.publicTools;
+  const initialHadStopJob =
+    rawToolNames.has("stop_job") && controlToolInjectProject.get("stop_job") === true;
+  const initialHadObserveJobs = rawToolNames.has("observe_jobs");
+  const initialHadRuntimeTool = rawToolNames.has("call_runtime_tool");
 
   let tracker!: ReturnType<typeof createRemoteJobTracker>;
 
@@ -918,7 +922,10 @@ export async function connectWorkspace(
     return undefined;
   };
 
-  const performControlSessionRebuild = async (maxTimeoutMs: number): Promise<void> => {
+  const performControlSessionRebuild = async (
+    maxTimeoutMs: number,
+    requiredKind: "tools_list" | "list_jobs" | "stop_job" | "observe_jobs",
+  ): Promise<void> => {
     const deadlineMs = performance.now() + Math.max(1, Math.floor(maxTimeoutMs));
     const stepSignal = (capMs: number): AbortSignal => {
       const remaining = Math.floor(deadlineMs - performance.now());
@@ -945,6 +952,20 @@ export async function connectWorkspace(
     const rebuiltList = await candidate("tools/list", {}, false, stepSignal(requestTimeoutMs));
     if (isMcpResultErrorEnvelope(rebuiltList) || !Array.isArray(rebuiltList.tools)) return deny();
     const parsed = parseToolList(rebuiltList.tools);
+    const candidateHasStopJob =
+      parsed.rawToolNames.has("stop_job") && parsed.toolInjectProject.get("stop_job") === true;
+    const candidateHasObserveJobs = parsed.rawToolNames.has("observe_jobs");
+    const candidateHasRuntimeTool = parsed.rawToolNames.has("call_runtime_tool");
+    if (
+      (initialHadStopJob && !candidateHasStopJob) ||
+      (initialHadObserveJobs && !candidateHasObserveJobs) ||
+      (initialHadRuntimeTool && !candidateHasRuntimeTool) ||
+      (requiredKind === "stop_job" && !candidateHasStopJob) ||
+      (requiredKind === "observe_jobs" && !candidateHasObserveJobs) ||
+      (requiredKind === "list_jobs" && !candidateHasRuntimeTool)
+    ) {
+      return deny();
+    }
     const probe = selectBindingProbe(parsed.toolInjectProject);
     if (!probe) return deny();
     const probeArgs = policy.args(probe.name, probe.args, { injectProject: true });
@@ -1044,6 +1065,7 @@ export async function connectWorkspace(
           controlOptions.rebuildBudget.remaining -= 1;
           const started = performControlSessionRebuild(
             Math.min(requestTimeoutMs, remainingBeforeRebuild),
+            validated.kind,
           ).finally(() => {
             if (inFlightControlRebuild?.promise === started) {
               inFlightControlRebuild = undefined;
