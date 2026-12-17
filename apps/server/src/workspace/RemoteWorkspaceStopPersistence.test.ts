@@ -802,3 +802,264 @@ effectIt.effect(
       }).pipe(Effect.provide(testLayer));
     }),
 );
+
+effectIt.effect(
+  "preserves remote_state_unknown + needsAttention for a legacy pending outbox row with no remoteStopStatus across restart, while settling superseded legacy stops",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const testLayer = makeOrchestratorTestLayer(routes);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("project:remote-stop-legacy");
+        const threadId = ThreadId.make("thread:remote-stop-legacy");
+        const instanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:legacy"),
+          threadId,
+          projectId,
+          title: "Legacy upgrade stop",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:legacy-a"),
+          threadId,
+          messageId: MessageId.make("msg:send:legacy-a"),
+          text: "run A",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runA = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        expect((yield* orchestrator.getThreadProjection(threadId)).thread.remoteStopStatus).toBe(
+          undefined,
+        );
+
+        // Simulate a pre-upgrade pending remote-workspace.stop outbox row (no remoteStopStatus persisted,
+        // and fresh RemoteRoutes has no route entry).
+        const legacyCmdId = CommandId.make("cmd:legacy-stop-a");
+        const legacyEffectId = `effect:${legacyCmdId}:remote-workspace.stop`;
+        yield* outbox.enqueue([
+          {
+            id: legacyEffectId,
+            commandId: legacyCmdId,
+            threadId,
+            request: {
+              type: "remote-workspace.stop",
+              targetRunId: runA.id,
+              routeOwnerRunId: runA.id,
+              warnRunId: runA.id,
+            },
+          },
+        ]);
+
+        // Cancel the initial provider-turn.start effect so the worker claims the legacy stop next.
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "test setup",
+        });
+
+        expect(yield* worker.runOnce()).toBe(true);
+        const legacyRow = Option.getOrUndefined(yield* outbox.get(legacyEffectId));
+        expect(legacyRow?.status).not.toBe("succeeded");
+        expect(legacyRow?.status).toBe("failed");
+
+        const projAfterLegacy = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterLegacy.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterLegacy.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterLegacy.thread.remoteStopStatus?.runId).toBe(runA.id);
+
+        // A separate thread where a newer run B superseded a legacy run A stop without remoteStopStatus
+        // should still settle cleanly as superseded.
+        const threadSuperseded = ThreadId.make("thread:remote-stop-legacy-superseded");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:legacy-sup"),
+          threadId: threadSuperseded,
+          projectId,
+          title: "Legacy superseded stop",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:legacy-sup-a"),
+          threadId: threadSuperseded,
+          messageId: MessageId.make("msg:send:legacy-sup-a"),
+          text: "run A",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const supRunA = (yield* orchestrator.getThreadProjection(threadSuperseded)).runs.at(-1)!;
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("cmd:stop:legacy-sup-a"),
+          threadId: threadSuperseded,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:legacy-sup-b"),
+          threadId: threadSuperseded,
+          messageId: MessageId.make("msg:send:legacy-sup-b"),
+          text: "run B",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* outbox.cancelUnsettled({
+          threadId: threadSuperseded,
+          effectTypes: ["provider-turn.start"],
+          reason: "test setup",
+        });
+        const supCmdId = CommandId.make("cmd:legacy-sup-stop-a");
+        const supEffectId = `effect:${supCmdId}:remote-workspace.stop`;
+        yield* outbox.enqueue([
+          {
+            id: supEffectId,
+            commandId: supCmdId,
+            threadId: threadSuperseded,
+            request: {
+              type: "remote-workspace.stop",
+              targetRunId: supRunA.id,
+              routeOwnerRunId: supRunA.id,
+            },
+          },
+        ]);
+        expect(yield* worker.runOnce()).toBe(true);
+        expect(Option.getOrUndefined(yield* outbox.get(supEffectId))?.status).toBe("succeeded");
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "records run B (not prior confirmed run A) on unconfirmed forceStopThread and preserves unknown across restart",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sharedDbLayer = Layer.succeed(SqlClient.SqlClient, sql);
+      const projectId = ProjectId.make("project:remote-force-consecutive");
+      const threadId = ThreadId.make("thread:remote-force-consecutive");
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+
+      // Process 1: Run A force-stops cleanly (confirmed), then Run B force-stops with a timed-out runner.
+      const routesBeforeRestart = new RemoteRoutes();
+      const runBId = yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:consec"),
+          threadId,
+          projectId,
+          title: "Consecutive runs force stop",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:consec-a"),
+          threadId,
+          messageId: MessageId.make("msg:send:consec-a"),
+          text: "run A",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runA = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        const releaseA = routesBeforeRestart.bind(
+          threadId,
+          binding,
+          makeStubProxy({ confirmed: true, pending: true }),
+          runA.id,
+        );
+        releaseA();
+
+        const forceStopA = yield* threads.forceStopThread({ threadId, runId: runA.id });
+        expect(forceStopA.outcome).toBe("released");
+        expect(forceStopA.remoteStop?.state).toBe("remote_terminal_confirmed");
+        expect(forceStopA.remoteStop?.runId).toBe(runA.id);
+
+        // Start Run B on the same thread and bind a timing-out remote job.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:consec-b"),
+          threadId,
+          messageId: MessageId.make("msg:send:consec-b"),
+          text: "run B",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runB = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        expect(runB.id).not.toBe(runA.id);
+        const releaseB = routesBeforeRestart.bind(
+          threadId,
+          binding,
+          makeStubProxy({ confirmed: false, pending: true }),
+          runB.id,
+        );
+        releaseB();
+
+        const forceStopB = yield* threads.forceStopThread({ threadId, runId: runB.id });
+        expect(forceStopB.outcome).toBe("remote_state_unknown");
+        expect(forceStopB.remoteStop?.state).toBe("remote_state_unknown");
+        expect(forceStopB.remoteStop?.needsAttention).toBe(true);
+        expect(forceStopB.remoteStop?.runId).toBe(runB.id);
+        expect(forceStopB.remoteStop?.writerLockHolderThreadId).toBe(threadId);
+
+        const projAfterB = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterB.thread.remoteStopStatus?.runId).toBe(runB.id);
+        return runB.id;
+      }).pipe(Effect.provide(makeOrchestratorTestLayer(routesBeforeRestart, sharedDbLayer)));
+
+      // Process 2: fresh RemoteRoutes after restart must keep Run B unknown, never reporting released.
+      const routesAfterRestart = new RemoteRoutes();
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+
+        const forceStopAfterRestart = yield* threads.forceStopThread({ threadId, runId: runBId });
+        expect(forceStopAfterRestart.outcome).toBe("remote_state_unknown");
+        expect(forceStopAfterRestart.remoteStop?.state).toBe("remote_state_unknown");
+        expect(forceStopAfterRestart.remoteStop?.needsAttention).toBe(true);
+        expect(forceStopAfterRestart.remoteStop?.runId).toBe(runBId);
+        expect(forceStopAfterRestart.remoteStop?.writerLockHolderThreadId).toBe(threadId);
+
+        const projAfterRestart = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterRestart.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterRestart.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterRestart.thread.remoteStopStatus?.runId).toBe(runBId);
+      }).pipe(Effect.provide(makeOrchestratorTestLayer(routesAfterRestart, sharedDbLayer)));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

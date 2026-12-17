@@ -2683,7 +2683,12 @@ const make = Effect.gen(function* () {
         (priorRemoteStop.runId == null || target == null || priorRemoteStop.runId === target.id);
       const remoteStopConfirmedInProcess =
         (remoteStop !== undefined && remoteStop.confirmed && remoteStop.attempted) ||
-        remoteRoutes?.hasConfirmedStop(input.threadId) === true;
+        remoteRoutes?.hasConfirmedStop(
+          input.threadId,
+          target === undefined
+            ? undefined
+            : (ownerRunId) => ownerRunId === undefined || ownerRunId === target.id,
+        ) === true;
       const unrecoverableRemoteStop =
         priorRemoteStopBelongsToTarget && !remoteStopConfirmedInProcess;
       const remoteStopUnconfirmed =
@@ -2693,7 +2698,7 @@ const make = Effect.gen(function* () {
           threadId: input.threadId,
           detail:
             (remoteStop !== undefined && !remoteStop.confirmed ? remoteStop.detail : undefined) ??
-            priorRemoteStop?.detail,
+            (priorRemoteStopBelongsToTarget ? priorRemoteStop?.detail : undefined),
         });
       }
       const stopReason = remoteStopUnconfirmed
@@ -2833,18 +2838,23 @@ const make = Effect.gen(function* () {
         const now = yield* DateTime.now;
         const writerLockHolderThreadId =
           remoteRoutes?.getWriterLockHolder(input.threadId) ??
-          (stillRemoteUnconfirmed ? (priorRemoteStop?.writerLockHolderThreadId ?? null) : null);
+          (stillRemoteUnconfirmed && priorRemoteStopBelongsToTarget
+            ? (priorRemoteStop?.writerLockHolderThreadId ?? null)
+            : null);
         remoteStopStatus = stillRemoteUnconfirmed
           ? {
               state: "remote_state_unknown",
               needsAttention: true,
-              runId: priorRemoteStop?.runId ?? target?.id ?? null,
+              runId:
+                (priorRemoteStopBelongsToTarget ? priorRemoteStop?.runId : undefined) ??
+                target?.id ??
+                null,
               writerLockHolderThreadId,
               detail:
                 (remoteStop !== undefined && !remoteStop.confirmed
                   ? remoteStop.detail
                   : undefined) ??
-                priorRemoteStop?.detail ??
+                (priorRemoteStopBelongsToTarget ? priorRemoteStop?.detail : undefined) ??
                 "Remote stop confirmation could not be recovered because the remote route is no longer active.",
               updatedAt: DateTime.formatIso(now),
             }
