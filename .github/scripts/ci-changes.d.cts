@@ -33,3 +33,5 @@ export function decide(
     mobile_native: boolean;
   };
 };
+
+export function isStandaloneMacosPath(file: string): boolean;

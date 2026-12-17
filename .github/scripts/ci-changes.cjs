@@ -12,6 +12,15 @@ const INERT = [
   /^LICENSE$/,
 ];
 
+// Apple Silicon's native workflow owns these paths. The tooling under
+// clients/macos/tools reads the TypeScript contracts, so keep the normal fallback for it.
+function isStandaloneMacosPath(file) {
+  return (
+    file === ".github/workflows/native-macos-pr.yml" ||
+    (/^clients\/macos\//.test(file) && !/^clients\/macos\/tools(?:\/|$)/.test(file))
+  );
+}
+
 // Shared test setup and vendored mobile dependencies affect every package.
 const RUNS_EVERYTHING = [
   /^packages\/shared\/src\/(HostProcess|testing\/(longTempDir|providerEnv|gitEnv|gitRepositoryEnv))\.ts$/,
@@ -178,6 +187,7 @@ function ownersOf(file, packages) {
   if (INERT.some((pattern) => pattern.test(file))) return extra;
   // A manifest can change dependencies or versions other packages read.
   if (path.posix.basename(file) === "package.json") return null;
+  if (isStandaloneMacosPath(file)) return extra;
   if (RUNS_EVERYTHING.some((pattern) => pattern.test(file))) return null;
   // scripts/build-desktop-artifact.test.ts reads the crates' sources.
   if (RUST.test(file)) return ["@t3tools/scripts", ...extra];
@@ -298,6 +308,7 @@ function main() {
 module.exports = {
   readWorkspace,
   decide,
+  isStandaloneMacosPath,
   NON_CORE_PACKAGES,
   NON_CORE_PACKAGE_DIRS,
   UNUSED_SERVER_PROVIDER_TESTS,
