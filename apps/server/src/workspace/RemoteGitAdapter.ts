@@ -1757,9 +1757,9 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
 });
 
 async function withReadOnlyMcpClient<A>(
-  binding: RemoteBinding,
-  token: string,
+  { binding, token }: { readonly binding: RemoteBinding; readonly token: string },
   transport: typeof fetch | undefined,
+  interrupt: AbortSignal,
   fn: (client: {
     readonly rawTools: ReadonlySet<string>;
     readonly callGateway: (tool: string, args: Record<string, unknown>) => Promise<string>;
@@ -1768,18 +1768,19 @@ async function withReadOnlyMcpClient<A>(
   }) => Promise<A>,
 ): Promise<A> {
   const abort = new AbortController();
+  // The handshake and all pages share the caller's cancellation and one deadline.
+  const signal = AbortSignal.any([
+    interrupt,
+    abort.signal,
+    AbortSignal.timeout(READONLY_TIMEOUT_MS),
+  ]);
   const sendWithSignal = createMcpHttpClient({
     mcpEndpoint: binding.mcpEndpoint,
     token,
     transport,
   });
   const send = (method: string, params: unknown, notify = false) =>
-    sendWithSignal(
-      method,
-      params,
-      notify,
-      AbortSignal.any([abort.signal, AbortSignal.timeout(READONLY_TIMEOUT_MS)]),
-    );
+    sendWithSignal(method, params, notify, signal);
   const policy = workspacePolicy({ ...binding, access: "read-only" });
   const redactDisplayText = (text: string): string => {
     if (text.length === 0) return "";
@@ -1877,8 +1878,8 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
     if (!ctx) return null;
 
     return yield* Effect.tryPromise({
-      try: () =>
-        withReadOnlyMcpClient(ctx.binding, ctx.token, options?.transport, async (client) => {
+      try: (signal) =>
+        withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
           try {
             const text = await client.callGateway("review_changes", {
               scope: { kind: "workspace" },
@@ -2121,8 +2122,8 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
     if (!ctx) return null;
 
     return yield* Effect.tryPromise({
-      try: () =>
-        withReadOnlyMcpClient(ctx.binding, ctx.token, options?.transport, async (client) => {
+      try: (signal) =>
+        withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
           let initialBranchLabel: string | null = null;
           let initialHeadCommit: string | null = null;
           if (input.baseRef === undefined) {
@@ -2238,8 +2239,8 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
     const ignoreWhitespace = input.ignoreWhitespace === true;
 
     const rawResult = yield* Effect.tryPromise({
-      try: () =>
-        withReadOnlyMcpClient(ctx.binding, ctx.token, options?.transport, async (client) => {
+      try: (signal) =>
+        withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
           const readScopeWithPagination = async (
             scope: Record<string, unknown>,
             overridePathsFilter?: ReadonlyArray<string>,
@@ -2958,8 +2959,8 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
     }
 
     return yield* Effect.tryPromise({
-      try: () =>
-        withReadOnlyMcpClient(ctx.binding, ctx.token, options?.transport, async (client) => {
+      try: (signal) =>
+        withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
           const text = await client.readFiles({
             items: [{ path: input.newPath }],
             with_line_numbers: false,
