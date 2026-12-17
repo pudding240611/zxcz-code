@@ -1,0 +1,109 @@
+import Foundation
+
+private func checkRuntimeModes() {
+    precondition(ThreadRuntimeMode.allCases.map(\.rawValue) == ["full-access", "auto", "auto-accept-edits", "approval-required"])
+    precondition(ThreadRuntimeMode.resolve("auto") == .auto && ThreadRuntimeMode.resolve("auto-accept-edits") == .autoAcceptEdits)
+    precondition(ThreadRuntimeMode.resolve("approval-required") == .approvalRequired && ThreadRuntimeMode.resolve(nil) == .fullAccess)
+    precondition(ThreadRuntimeMode.resolve("unknown") == .fullAccess)
+    precondition(ThreadRuntimeMode.auto.pillLabel != ThreadRuntimeMode.autoAcceptEdits.pillLabel)
+}
+
+private func checkModelSelectionAndEffort() {
+    let providers: [ProviderCatalogDescriptor] = [
+        .init(instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true, models: [
+            .init(slug: "gpt-5", name: "GPT-5"), .init(slug: "gpt-5-codex", name: "GPT-5 Codex"),
+        ]),
+        .init(instanceId: "codex-work", driver: "codex", displayName: "Codex Work", enabled: true, models: [
+            .init(slug: "gpt-5", name: "GPT-5"), .init(slug: "gpt-6.3-astra", name: "GPT-6.3 Astra"),
+        ]),
+        .init(instanceId: "claude-main", driver: "claudeAgent", displayName: "Claude", enabled: true, models: [
+            .init(slug: "claude-opus-5-5", name: "Claude Opus 5.5"),
+        ]),
+    ]
+
+    let workSel = ThreadModelSelectionDescriptor(
+        instanceId: "codex-work", provider: "codex", model: "gpt-5",
+        options: [.init(id: "reasoningEffort", value: "high")]
+    )
+    let workTarget = ThreadModelSelectionResolver.resolveTarget(selection: workSel, providers: providers)!
+    precondition(workTarget.providerInstanceId == "codex-work" && workTarget.driver == "codex" && workTarget.model == "gpt-5")
+    precondition(workTarget.effortOptionId == "reasoningEffort" && workTarget.displayModelName == "GPT-5")
+    precondition(ThreadModelSelectionResolver.isSelected(providerInstanceId: "codex-work", driver: "codex", modelSlug: "gpt-5", in: workSel))
+    precondition(!ThreadModelSelectionResolver.isSelected(providerInstanceId: "codex-personal", driver: "codex", modelSlug: "gpt-5", in: workSel))
+    precondition(ThreadModelSelectionResolver.effort(from: workSel).level == .high)
+
+    let claudeSel = ThreadModelSelectionDescriptor(
+        instanceId: "claude-main", provider: "claudeAgent", model: "claude-opus-5-5",
+        options: [.init(id: "contextWindow", value: "expanded"), .init(id: "effort", value: "max")]
+    )
+    let claudeTarget = ThreadModelSelectionResolver.resolveTarget(selection: claudeSel, providers: providers)!
+    precondition(claudeTarget.providerInstanceId == "claude-main" && claudeTarget.effortOptionId == "effort")
+    let claudeEffort = ThreadModelSelectionResolver.effort(from: claudeSel)
+    precondition(claudeEffort.level == .xhigh && claudeEffort.label == "Max")
+
+    // Unlisted custom model & effort stay intact instead of falling back to providers.first.
+    let customSel = ThreadModelSelectionDescriptor(
+        instanceId: "agy-1", provider: "antigravity", model: "gemini-4-neon",
+        options: [.init(id: "thought_level", value: "minimal")]
+    )
+    let customTarget = ThreadModelSelectionResolver.resolveTarget(selection: customSel, providers: providers)!
+    precondition(customTarget.providerInstanceId == "agy-1" && customTarget.model == "gemini-4-neon" && customTarget.effortOptionId == "thought_level")
+    let customEffort = ThreadModelSelectionResolver.effort(from: customSel)
+    precondition(customEffort.level == nil && customEffort.label == "minimal" && customEffort.isExplicit)
+
+    precondition(ThreadModelSelectionResolver.resolveTarget(selection: nil, providers: providers) == nil)
+    let noneEffort = ThreadModelSelectionResolver.effort(from: nil)
+    precondition(noneEffort.level == .auto && !noneEffort.isExplicit)
+    precondition(ThreadModelSelectionResolver.displayModelName(selection: nil, fallbackLabel: nil, providers: providers) == "Select Model")
+
+    let noEffort = ThreadModelSelectionDescriptor(instanceId: "codex-work", provider: "codex", model: "gpt-6.3-astra", options: [])
+    precondition(ThreadModelSelectionResolver.effort(from: noEffort).level == .auto)
+}
+
+private func checkPerVisitPopupsAndTpsReset() {
+    let originA = ComposerDraftState.Origin(environment: "env-1", thread: "thread-a")
+    let originB = ComposerDraftState.Origin(environment: "env-1", thread: "thread-b")
+    let originOtherEnv = ComposerDraftState.Origin(environment: "env-2", thread: "thread-a")
+
+    var draft = ComposerDraftState()
+    draft.open(originA, draft: "")
+    let visitA1 = draft.visit!
+    var popup = ComposerPopupState()
+    popup.reset(for: visitA1)
+    let startA = popup.updateTriggers(for: "check @App", on: visitA1, hasWorkspaceRoot: true)
+    precondition(startA.mentionSearchQuery == "App" && startA.token != nil)
+    precondition(popup.applyMentionResults(["App/Main.swift", "App/Store.swift"], for: visitA1, query: "App", token: startA.token!))
+    popup.moveSelection(delta: 1, activeCount: 2)
+    precondition(popup.selectedIndex == 1)
+
+    draft.open(originB, draft: "")
+    let visitB1 = draft.visit!
+    popup.reset(for: visitB1)
+    precondition(popup.mentionQuery == nil && popup.mentionResults.isEmpty && popup.slashQuery == nil && popup.selectedIndex == 0)
+    precondition(!popup.applyMentionResults(["App/Stale.swift"], for: visitA1, query: "App", token: startA.token!))
+
+    let mentionB = popup.updateTriggers(for: "@src", on: visitB1, hasWorkspaceRoot: true)
+    let slashB = popup.updateTriggers(for: "/pl", on: visitB1, hasWorkspaceRoot: true)
+    precondition(slashB.mentionSearchQuery == nil && popup.slashQuery == "pl" && popup.mentionQuery == nil)
+    precondition(!popup.applyMentionResults(["src/a.ts"], for: visitB1, query: "src", token: mentionB.token!))
+
+    let mentionB2 = popup.updateTriggers(for: "@lib", on: visitB1, hasWorkspaceRoot: true)
+    popup.dismiss()
+    precondition(popup.mentionQuery == nil && popup.mentionResults.isEmpty && popup.slashQuery == nil)
+    precondition(!popup.applyMentionResults(["lib/x.ts"], for: visitB1, query: "lib", token: mentionB2.token!))
+
+    var tps = RunSpeedTracker()
+    let t0 = Date(timeIntervalSince1970: 10_000)
+    tps.reset(for: visitA1.id.uuidString)
+    tps.observe(threadId: visitA1.id.uuidString, activeRunId: "run-1", latestRunOutputChars: 0, now: t0)
+    tps.observe(threadId: visitA1.id.uuidString, activeRunId: "run-1", latestRunOutputChars: 380, now: t0.addingTimeInterval(2.0))
+    precondition(tps.liveTps != nil && abs(tps.liveTps! - 50.0) < 0.01)
+    draft.open(originOtherEnv, draft: "")
+    tps.reset(for: draft.visit!.id.uuidString)
+    precondition(tps.liveTps == nil && tps.lastTurnDurationSec == nil)
+}
+
+checkRuntimeModes()
+checkModelSelectionAndEffort()
+checkPerVisitPopupsAndTpsReset()
+print("Thread composer selection, runtime mode, popup scoping, and visit TPS tests passed.")

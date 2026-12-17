@@ -49,6 +49,20 @@ struct ComposerDraftTests {
         state.open(nil)
         precondition(state.visit == nil && state.text.isEmpty && state.begin(on: a3) == nil)
 
+        // Empty-text submissions are rejected by default, but allowed when images are attached.
+        state.open(a, draft: "")
+        let emptyVisit = state.visit!
+        precondition(state.begin(on: emptyVisit) == nil)
+        let imageOnly = state.begin(on: emptyVisit, allowEmptyText: true)!
+        precondition(state.isSending && state.hasPendingSubmission(for: a) && imageOnly.text.isEmpty)
+        precondition(!state.edit("blocked while sending", on: emptyVisit))
+        precondition(state.begin(on: emptyVisit, allowEmptyText: true) == nil)
+        state.open(b, draft: "other")
+        precondition(!state.isSending && state.text == "other")
+        state.open(a, draft: "")
+        precondition(state.isSending && state.text.isEmpty)
+        precondition(state.finish(imageOnly, cleared: true) && !state.isSending && !state.hasPendingSubmission(for: a))
+
         // Verify attachments are strictly per-thread and visit-scoped.
         struct FakeAttachment: Identifiable, Equatable {
             let id: String

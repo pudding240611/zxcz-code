@@ -57,6 +57,20 @@ pub struct PendingRequestCard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelectionOption {
+    pub id: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadModelSelection {
+    pub instance_id: String,
+    pub provider: Option<String>,
+    pub model: String,
+    pub options: Vec<ModelSelectionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMetadata {
     pub title: String,
     pub status: SyncStatus,
@@ -64,6 +78,7 @@ pub struct ThreadMetadata {
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
     pub model_label: Option<String>,
+    pub model_selection: Option<ThreadModelSelection>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
     pub branch: Option<String>,
@@ -131,6 +146,7 @@ pub struct ThreadDetailViewModel {
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
     pub model_label: Option<String>,
+    pub model_selection: Option<ThreadModelSelection>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
     pub branch: Option<String>,
@@ -151,6 +167,7 @@ impl ThreadDetailViewModel {
             active_run_id: self.active_run_id.clone(),
             active_run_status: self.active_run_status.clone(),
             model_label: self.model_label.clone(),
+            model_selection: self.model_selection.clone(),
             runtime_mode: self.runtime_mode.clone(),
             interaction_mode: self.interaction_mode.clone(),
             branch: self.branch.clone(),
@@ -175,6 +192,7 @@ impl ThreadDetailViewModel {
             self.active_run_id = meta.active_run_id.clone();
             self.active_run_status = meta.active_run_status.clone();
             self.model_label = meta.model_label.clone();
+            self.model_selection = meta.model_selection.clone();
             self.runtime_mode = meta.runtime_mode.clone();
             self.interaction_mode = meta.interaction_mode.clone();
             self.branch = meta.branch.clone();
@@ -944,6 +962,7 @@ impl ThreadStore {
                 active_run_id: None,
                 active_run_status: None,
                 model_label: None,
+                model_selection: None,
                 runtime_mode: None,
                 interaction_mode: None,
                 branch: None,
@@ -960,11 +979,8 @@ impl ThreadStore {
         let interaction_mode = str_field(&proj.thread, "interactionMode").map(ToString::to_string);
         let branch = str_field(&proj.thread, "branch").map(ToString::to_string);
         let worktree_path = str_field(&proj.thread, "worktreePath").map(ToString::to_string);
-        let model_label = proj
-            .thread
-            .get("modelSelection")
-            .and_then(|ms| str_field(ms, "model"))
-            .map(ToString::to_string);
+        let model_selection = parse_model_selection(&proj.thread);
+        let model_label = model_selection.as_ref().map(|ms| ms.model.clone());
 
         let active_run = proj.runs.iter().rev().find(|r| {
             matches!(
@@ -1063,6 +1079,7 @@ impl ThreadStore {
             active_run_id,
             active_run_status,
             model_label,
+            model_selection,
             runtime_mode,
             interaction_mode,
             branch,
@@ -1097,6 +1114,7 @@ impl ThreadStore {
             active_run_id: meta.active_run_id,
             active_run_status: meta.active_run_status,
             model_label: meta.model_label,
+            model_selection: meta.model_selection,
             runtime_mode: meta.runtime_mode,
             interaction_mode: meta.interaction_mode,
             branch: meta.branch,
@@ -1107,6 +1125,80 @@ impl ThreadStore {
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
+    }
+}
+
+fn parse_model_selection(thread: &Value) -> Option<ThreadModelSelection> {
+    let ms = thread.get("modelSelection")?;
+    let model = str_field(ms, "model")?.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let provider = str_field(ms, "provider")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let instance_id = str_field(ms, "instanceId")
+        .or_else(|| str_field(thread, "providerInstanceId"))
+        .or_else(|| str_field(ms, "provider"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let options = parse_model_selection_options(ms.get("options"));
+    Some(ThreadModelSelection {
+        instance_id,
+        provider,
+        model: model.to_string(),
+        options,
+    })
+}
+
+fn parse_model_selection_option_value(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_model_selection_options(raw: Option<&Value>) -> Vec<ModelSelectionOption> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    match raw {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|entry| {
+                let id = str_field(entry, "id")?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let value = parse_model_selection_option_value(entry.get("value")?)?;
+                Some(ModelSelectionOption {
+                    id: id.to_string(),
+                    value,
+                })
+            })
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(raw_id, raw_val)| {
+                let id = raw_id.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let value = parse_model_selection_option_value(raw_val)?;
+                Some(ModelSelectionOption {
+                    id: id.to_string(),
+                    value,
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -2462,5 +2554,88 @@ mod tests {
             sequence: 1, projection: cached_proj, has_more_history: false, history_cursor: None, latest_local_turn_ordinal: None,
         });
         assert_eq!(cached_store.view_model().latest_run_output_chars, 7);
+    }
+
+    #[test]
+    fn model_selection_and_options_roundtrip_through_snapshot_and_delta() {
+        let mut store = ThreadStore::new("t-model");
+        let projection = json!({
+            "thread": {
+                "id": "t-model",
+                "title": "Model Selection",
+                "providerInstanceId": "codex-work",
+                "runtimeMode": "auto",
+                "modelSelection": {
+                    "instanceId": "codex-work",
+                    "provider": "codex",
+                    "model": "gpt-6.3-astra",
+                    "options": [
+                        { "id": "reasoningEffort", "value": "high" },
+                        { "id": "fastMode", "value": true }
+                    ]
+                }
+            },
+            "visibleTurnItems": [],
+            "updatedAt": "2026-12-09T00:00:01Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(projection.to_string()).unwrap(),
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        let mut vm = store.take_snapshot_view();
+        assert_eq!(vm.runtime_mode.as_deref(), Some("auto"));
+        assert_eq!(vm.model_label.as_deref(), Some("gpt-6.3-astra"));
+        let sel = vm.model_selection.as_ref().expect("model_selection exposed");
+        assert_eq!(sel.instance_id, "codex-work");
+        assert_eq!(sel.provider.as_deref(), Some("codex"));
+        assert_eq!(sel.model, "gpt-6.3-astra");
+        assert_eq!(
+            sel.options,
+            vec![
+                ModelSelectionOption { id: "reasoningEffort".into(), value: "high".into() },
+                ModelSelectionOption { id: "fastMode".into(), value: "true".into() },
+            ]
+        );
+
+        // Apply a model-selection update with legacy object-shaped options and verify delta propagation.
+        let ev = json!({
+            "type": "thread.model-selection-updated",
+            "threadId": "t-model",
+            "occurredAt": "2026-12-09T00:00:02Z",
+            "payload": {
+                "id": "t-model",
+                "title": "Model Selection",
+                "runtimeMode": "auto",
+                "modelSelection": {
+                    "provider": "claudeAgent",
+                    "model": "claude-opus-5-5",
+                    "options": { "effort": "max", "empty": "   " }
+                }
+            }
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 2,
+                event_type: "thread.model-selection-updated".into(),
+                event: serde_json::value::RawValue::from_string(ev.to_string()).unwrap(),
+            })
+            .unwrap();
+        let Some(ThreadUpdate::Delta(delta)) = store.take_update() else {
+            panic!("expected metadata delta on model-selection-updated");
+        };
+        assert!(vm.apply_delta(&delta));
+        let updated = vm.model_selection.as_ref().expect("updated model_selection");
+        assert_eq!(updated.instance_id, "claudeAgent");
+        assert_eq!(updated.provider.as_deref(), Some("claudeAgent"));
+        assert_eq!(updated.model, "claude-opus-5-5");
+        assert_eq!(
+            updated.options,
+            vec![ModelSelectionOption { id: "effort".into(), value: "max".into() }]
+        );
     }
 }

@@ -20,17 +20,17 @@ use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::RenderCache;
 use t3_sync::{
-    CachedThreadSeed, ConnectionState, HudSummary, PendingQuestion, PendingQuestionOption,
-    PendingRequestCard, SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel,
-    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
-    ThreadMetadata, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
+    CachedThreadSeed, ConnectionState, HudSummary, ModelSelectionOption, PendingQuestion,
+    PendingQuestionOption, PendingRequestCard, SessionCredentials, SidebarProjectRow,
+    SidebarThreadRow, SidebarViewModel, SupervisorEvent, SupervisorHandle, SyncError, SyncStatus,
+    ThreadDelta, ThreadDetailViewModel, ThreadMetadata, ThreadModelSelection, ThreadVisit,
+    TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
     get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
-    optimization_proposals_triage_payload, thread_runtime_mode_command, thread_simple_command,
-    thread_snooze_command,
+    optimization_proposals_triage_payload, thread_simple_command, thread_snooze_command,
 };
 use thiserror::Error;
 
@@ -380,6 +380,40 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiModelSelectionOption {
+    pub id: String,
+    pub value: String,
+}
+
+impl From<ModelSelectionOption> for FfiModelSelectionOption {
+    fn from(o: ModelSelectionOption) -> Self {
+        Self {
+            id: o.id,
+            value: o.value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiThreadModelSelection {
+    pub instance_id: String,
+    pub provider: Option<String>,
+    pub model: String,
+    pub options: Vec<FfiModelSelectionOption>,
+}
+
+impl From<ThreadModelSelection> for FfiThreadModelSelection {
+    fn from(ms: ThreadModelSelection) -> Self {
+        Self {
+            instance_id: ms.instance_id,
+            provider: ms.provider,
+            model: ms.model,
+            options: ms.options.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
     pub visit_id: u64,
     pub thread_id: String,
@@ -389,6 +423,7 @@ pub struct FfiThreadDetailViewModel {
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
     pub model_label: Option<String>,
+    pub model_selection: Option<FfiThreadModelSelection>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
     pub branch: Option<String>,
@@ -411,6 +446,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             active_run_id: vm.active_run_id,
             active_run_status: vm.active_run_status,
             model_label: vm.model_label,
+            model_selection: vm.model_selection.map(Into::into),
             runtime_mode: vm.runtime_mode,
             interaction_mode: vm.interaction_mode,
             branch: vm.branch,
@@ -432,6 +468,7 @@ pub struct FfiThreadMetadata {
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
     pub model_label: Option<String>,
+    pub model_selection: Option<FfiThreadModelSelection>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
     pub branch: Option<String>,
@@ -451,6 +488,7 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             active_run_id: meta.active_run_id,
             active_run_status: meta.active_run_status,
             model_label: meta.model_label,
+            model_selection: meta.model_selection.map(Into::into),
             runtime_mode: meta.runtime_mode,
             interaction_mode: meta.interaction_mode,
             branch: meta.branch,
@@ -1126,17 +1164,6 @@ impl T3ClientCore {
         Ok(thread_id.to_string())
     }
 
-    pub fn set_thread_runtime_mode(
-        &self,
-        thread_id: String,
-        runtime_mode: String,
-    ) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
-        let payload = thread_runtime_mode_command(&thread_id, &runtime_mode);
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        Ok(())
-    }
-
     pub fn get_full_thread_diff(
         &self,
         environment_id: String,
@@ -1249,32 +1276,6 @@ impl T3ClientCore {
             return Err(CoreError::NotConnected);
         }
         let cmd = t3_wire::thread_delete_command(&thread_id);
-        let _ = self
-            .runtime
-            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
-        Ok(())
-    }
-
-    pub fn set_thread_model_with_effort(
-        &self,
-        environment_id: String,
-        thread_id: String,
-        provider_instance_id: String,
-        driver: String,
-        model: String,
-        reasoning_effort: Option<String>,
-    ) -> Result<(), CoreError> {
-        let (active_env, handle) = self.active_env_and_handle()?;
-        if active_env != environment_id {
-            return Err(CoreError::NotConnected);
-        }
-        let cmd = t3_wire::thread_model_selection_with_options_command(
-            &thread_id,
-            &provider_instance_id,
-            &driver,
-            &model,
-            reasoning_effort.as_deref(),
-        );
         let _ = self
             .runtime
             .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
@@ -1902,7 +1903,14 @@ mod tests {
             metadata: Some(ThreadMetadata {
                 title: "Renamed".into(), status: SyncStatus::Live, sequence: Some(2),
                 active_run_id: Some("run-1".into()), active_run_status: Some("running".into()),
-                model_label: Some("model-a".into()), runtime_mode: None, interaction_mode: None,
+                model_label: Some("model-a".into()),
+                model_selection: Some(ThreadModelSelection {
+                    instance_id: "codex".into(),
+                    provider: Some("codex".into()),
+                    model: "model-a".into(),
+                    options: vec![ModelSelectionOption { id: "reasoningEffort".into(), value: "high".into() }],
+                }),
+                runtime_mode: Some("auto".into()), interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
                 pending_requests: Vec::new(), has_more_history: false, history_cursor: None,
             }),

@@ -29,6 +29,15 @@ struct RemoteWorkbenchView: View {
                     Spacer()
                     Button("Reconnect") { store.reconnectNow() }
                         .controlSize(.small)
+                    Button {
+                        store.errorBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss error")
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 9)
@@ -89,15 +98,12 @@ private struct WorkspaceSessionPane: View {
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
     @State private var composerHeight: CGFloat = 28
-    @State private var reasoningEffort: ReasoningEffortLevel = .auto
     @State private var isDropTargeted: Bool = false
-    @State private var mentionResults: [String] = []
-    @State private var mentionQuery: String? = nil
+    @State private var popup = ComposerPopupState()
     @State private var mentionTask: Task<Void, Never>?
-    @State private var slashQuery: String? = nil
     @State private var providerSlashCommands: [SlashCommandOption] = []
     @State private var loadedSlashCommands = false
-    @State private var popupSelectedIndex: Int = 0
+    @State private var slashCommandsTask: Task<Void, Never>?
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
     @State private var runSpeed = RunSpeedTracker()
@@ -121,12 +127,24 @@ private struct WorkspaceSessionPane: View {
                 Divider().opacity(0.6)
             }
             if !isPrimary, let error = store.secondaryError {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                HStack(spacing: 8) {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button {
+                        store.clearSecondaryError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss error")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
             }
             if let thread, let visit = draft.visit {
                 sessionBody(thread, visit: visit)
@@ -163,39 +181,41 @@ private struct WorkspaceSessionPane: View {
         .onChange(of: surface, initial: true) { _, value in
             if value == .changes, canAct, diff == nil, diffError == nil, !isLoadingDiff { refreshDiff() }
         }
+        .onChange(of: store.connectionGeneration) { _, _ in
+            slashCommandsTask?.cancel()
+            slashCommandsTask = nil
+            providerSlashCommands = []
+            loadedSlashCommands = false
+        }
         .onChange(of: canAct) { _, value in
             if value, surface == .changes, diff == nil, diffError == nil, !isLoadingDiff { refreshDiff() }
             if value, !loadedSlashCommands {
-                loadedSlashCommands = true
-                Task { providerSlashCommands = await store.fetchProviderSlashCommands() }
+                loadSlashCommandsIfNeeded()
             }
         }
         .onAppear {
             if canAct, !loadedSlashCommands {
-                loadedSlashCommands = true
-                Task { providerSlashCommands = await store.fetchProviderSlashCommands() }
+                loadSlashCommandsIfNeeded()
             }
         }
-        .onChange(of: threadId) { _, newThreadId in
-            runSpeed.reset(for: newThreadId)
+        .onDisappear {
             mentionTask?.cancel()
-            mentionQuery = nil
-            mentionResults = []
-            slashQuery = nil
+            mentionTask = nil
+            slashCommandsTask?.cancel()
+            slashCommandsTask = nil
         }
-        .onChange(of: thread?.activeRunId, initial: true) { _, newRun in
-            runSpeed.observe(
-                threadId: threadId,
-                activeRunId: newRun,
-                latestRunOutputChars: thread?.latestRunOutputChars ?? 0
-            )
+        .onChange(of: draft.visit, initial: true) { _, newVisit in
+            runSpeed.reset(for: newVisit?.id.uuidString)
+            mentionTask?.cancel()
+            mentionTask = nil
+            popup.reset(for: newVisit)
+            isDropTargeted = false
         }
-        .onChange(of: thread?.latestRunOutputChars ?? 0) { _, newChars in
-            runSpeed.observe(
-                threadId: threadId,
-                activeRunId: thread?.activeRunId,
-                latestRunOutputChars: newChars
-            )
+        .onChange(of: thread?.activeRunId, initial: true) { _, _ in
+            observeRunSpeed()
+        }
+        .onChange(of: thread?.latestRunOutputChars ?? 0) { _, _ in
+            observeRunSpeed()
         }
     }
 
@@ -370,14 +390,37 @@ private struct WorkspaceSessionPane: View {
     @ViewBuilder
     private var modelMenuPill: some View {
         let visit = draft.visit
+        let selection = thread?.modelSelection?.descriptor
+        let providerDescriptors = store.providers.map(\.descriptor)
         if isPrimary, let thread, let visit {
+            let modelDisplay = ThreadModelSelectionResolver.displayModelName(
+                selection: selection,
+                fallbackLabel: thread.modelLabel,
+                providers: providerDescriptors
+            )
             Menu {
                 ForEach(store.providers.filter { $0.enabled && !$0.models.isEmpty }, id: \.instanceId) { provider in
                     Section(provider.displayName) {
                         ForEach(provider.models, id: \.slug) { model in
-                            Button(model.name) {
+                            let selected = ThreadModelSelectionResolver.isSelected(
+                                providerInstanceId: provider.instanceId,
+                                driver: provider.driver,
+                                modelSlug: model.slug,
+                                in: selection
+                            )
+                            Button {
                                 guard owns(visit), canAct else { return }
-                                store.setActiveThreadModel(providerInstanceId: provider.instanceId, driver: provider.driver, model: model.slug)
+                                store.setActiveThreadModel(
+                                    providerInstanceId: provider.instanceId,
+                                    driver: provider.driver,
+                                    model: model.slug
+                                )
+                            } label: {
+                                if selected {
+                                    Label(model.name, systemImage: "checkmark")
+                                } else {
+                                    Text(model.name)
+                                }
                             }
                         }
                     }
@@ -387,7 +430,7 @@ private struct WorkspaceSessionPane: View {
                     Image(systemName: "cpu")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                    Text(thread.modelLabel ?? "Select Model")
+                    Text(verbatim: modelDisplay)
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                 }
@@ -399,10 +442,15 @@ private struct WorkspaceSessionPane: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
             .disabled(!canAct)
-        } else if let model = thread?.modelLabel {
+        } else if selection != nil || thread?.modelLabel != nil {
+            let modelDisplay = ThreadModelSelectionResolver.displayModelName(
+                selection: selection,
+                fallbackLabel: thread?.modelLabel,
+                providers: providerDescriptors
+            )
             HStack(spacing: 4) {
                 Image(systemName: "cpu").font(.system(size: 10))
-                Text(verbatim: model).font(.system(size: 11.5)).lineLimit(1)
+                Text(verbatim: modelDisplay).font(.system(size: 11.5)).lineLimit(1)
             }
             .foregroundStyle(.secondary)
         }
@@ -413,6 +461,13 @@ private struct WorkspaceSessionPane: View {
         let visit = draft.visit
         if isPrimary, let thread, let visit {
             let isPlan = thread.interactionMode == "plan"
+            let selection = thread.modelSelection?.descriptor
+            let providerDescriptors = store.providers.map(\.descriptor)
+            let currentEffort = ThreadModelSelectionResolver.effort(from: selection)
+            let modelTarget = ThreadModelSelectionResolver.resolveTarget(
+                selection: selection,
+                providers: providerDescriptors
+            )
             Button {
                 guard owns(visit), canAct else { return }
                 store.setActiveThreadInteractionMode(isPlan ? "default" : "plan")
@@ -436,17 +491,16 @@ private struct WorkspaceSessionPane: View {
             Menu {
                 ForEach(ReasoningEffortLevel.allCases) { level in
                     Button {
-                        reasoningEffort = level
-                        if let currentModel = currentProviderAndModel(for: thread) {
-                            store.setActiveThreadModelWithEffort(
-                                providerInstanceId: currentModel.provider.instanceId,
-                                driver: currentModel.provider.driver,
-                                model: currentModel.model.slug,
-                                reasoningEffort: level
-                            )
-                        }
+                        guard owns(visit), canAct, let target = modelTarget else { return }
+                        store.setActiveThreadModelWithEffort(
+                            providerInstanceId: target.providerInstanceId,
+                            driver: target.driver,
+                            model: target.model,
+                            reasoningEffort: level,
+                            effortOptionId: target.effortOptionId
+                        )
                     } label: {
-                        if reasoningEffort == level {
+                        if currentEffort.level == level {
                             Label("Effort: \(level.label)", systemImage: "checkmark")
                         } else {
                             Text("Effort: \(level.label)")
@@ -457,10 +511,10 @@ private struct WorkspaceSessionPane: View {
                 HStack(spacing: 3) {
                     Image(systemName: "brain")
                         .font(.system(size: 10))
-                        .foregroundStyle(reasoningEffort == .auto ? Color.secondary : theme.accent)
-                    Text(reasoningEffort.label)
+                        .foregroundStyle(currentEffort.isExplicit ? theme.accent : Color.secondary)
+                    Text(verbatim: currentEffort.label)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(reasoningEffort == .auto ? Color.secondary : theme.accent)
+                        .foregroundStyle(currentEffort.isExplicit ? theme.accent : Color.secondary)
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
@@ -469,26 +523,29 @@ private struct WorkspaceSessionPane: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .disabled(!canAct)
+            .disabled(!canAct || modelTarget == nil)
             .help("Reasoning Effort")
 
-            let rMode = thread.runtimeMode ?? "full-access"
+            let rMode = ThreadRuntimeMode.resolve(thread.runtimeMode)
             Menu {
-                Button { store.setActiveThreadRuntimeMode("full-access") } label: {
-                    rMode == "full-access" ? Label("Full Access", systemImage: "checkmark") : Label("Full Access", systemImage: "lock.open")
-                }
-                Button { store.setActiveThreadRuntimeMode("auto-accept-edits") } label: {
-                    rMode == "auto-accept-edits" ? Label("Auto-Accept Edits", systemImage: "checkmark") : Label("Auto-Accept Edits", systemImage: "pencil.and.outline")
-                }
-                Button { store.setActiveThreadRuntimeMode("approval-required") } label: {
-                    rMode == "approval-required" ? Label("Approval Required", systemImage: "checkmark") : Label("Approval Required", systemImage: "hand.raised")
+                ForEach(ThreadRuntimeMode.allCases) { mode in
+                    Button {
+                        guard owns(visit), canAct else { return }
+                        store.setActiveThreadRuntimeMode(mode.rawValue)
+                    } label: {
+                        if rMode == mode {
+                            Label(mode.menuLabel, systemImage: "checkmark")
+                        } else {
+                            Label(mode.menuLabel, systemImage: mode.symbolName)
+                        }
+                    }
                 }
             } label: {
                 HStack(spacing: 3) {
-                    Image(systemName: rMode == "full-access" ? "shield.lefthalf.filled" : "hand.raised")
+                    Image(systemName: rMode.symbolName)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                    Text(rMode == "full-access" ? "Full" : (rMode == "auto-accept-edits" ? "Auto" : "Ask"))
+                    Text(rMode.pillLabel)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -502,22 +559,6 @@ private struct WorkspaceSessionPane: View {
             .disabled(!canAct)
             .help("Runtime Permission Mode")
         }
-    }
-
-    private func currentProviderAndModel(for thread: FfiThreadDetailViewModel) -> (provider: FfiProviderEntry, model: FfiProviderModel)? {
-        let label = thread.modelLabel ?? ""
-        for p in store.providers where p.enabled {
-            for m in p.models {
-                if label.contains(m.slug) || label.contains(m.name) {
-                    return (p, m)
-                }
-            }
-        }
-        if let p = store.providers.first(where: { $0.enabled && !$0.models.isEmpty }),
-           let m = p.models.first {
-            return (p, m)
-        }
-        return nil
     }
 
     private func sessionBody(_ thread: FfiThreadDetailViewModel, visit: ComposerDraftState.Visit) -> some View {
@@ -644,12 +685,13 @@ private struct WorkspaceSessionPane: View {
         let canSend = canAct && !sending && (!currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
         let hint = prefs.sendWithCommandEnter ? "Message…  (/ commands · @ files · ⌘V image · ⌘↩ Send)" : "Message…  (/ commands · @ files · ⌘V image · ↩ Send)"
         let filteredSlash = filteredSlashCommands
-        let activePopupCount = !filteredSlash.isEmpty ? min(filteredSlash.count, 8) : min(mentionResults.count, 6)
+        let activeMentionResults = popup.visit == visit ? popup.mentionResults : []
+        let activePopupCount = !filteredSlash.isEmpty ? min(filteredSlash.count, 8) : min(activeMentionResults.count, 6)
         return VStack(alignment: .leading, spacing: 6) {
             if !filteredSlash.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(filteredSlash.prefix(8).enumerated()), id: \.element.id) { idx, item in
-                        let selected = idx == min(popupSelectedIndex, activePopupCount - 1)
+                        let selected = idx == min(popup.selectedIndex, activePopupCount - 1)
                         Button {
                             applySlashCommand(item, on: visit)
                         } label: {
@@ -683,11 +725,11 @@ private struct WorkspaceSessionPane: View {
                 .padding(6)
                 .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderDefault, lineWidth: 0.7))
-            } else if !mentionResults.isEmpty {
+            } else if !activeMentionResults.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(mentionResults.prefix(6).enumerated()), id: \.element) { idx, path in
+                    ForEach(Array(activeMentionResults.prefix(6).enumerated()), id: \.element) { idx, path in
                         let fStyle = FileTypeStyle.forPath(path)
-                        let selected = idx == min(popupSelectedIndex, activePopupCount - 1)
+                        let selected = idx == min(popup.selectedIndex, activePopupCount - 1)
                         Button {
                             insertMention(path, on: visit)
                         } label: {
@@ -769,7 +811,7 @@ private struct WorkspaceSessionPane: View {
                             guard owns(visit) else { return }
                             if isPrimary { store.editDraft(text, on: visit) }
                             else { store.editSecondaryDraft(text, on: visit) }
-                            updateCompletionTriggers(for: text)
+                            updateCompletionTriggers(for: text, on: visit)
                         }
                     ),
                     measuredHeight: $composerHeight,
@@ -786,22 +828,19 @@ private struct WorkspaceSessionPane: View {
                         loadPasteboardTiff(tiff, on: visit)
                     },
                     onPopupMove: { delta in
-                        guard activePopupCount > 0 else { return }
-                        popupSelectedIndex = (popupSelectedIndex + delta + activePopupCount) % activePopupCount
+                        popup.moveSelection(delta: delta, activeCount: activePopupCount)
                     },
                     onPopupAccept: {
                         if !filteredSlash.isEmpty {
-                            let idx = min(popupSelectedIndex, filteredSlash.count - 1)
+                            let idx = min(popup.selectedIndex, filteredSlash.count - 1)
                             applySlashCommand(filteredSlash[idx], on: visit)
-                        } else if !mentionResults.isEmpty {
-                            let idx = min(popupSelectedIndex, mentionResults.count - 1)
-                            insertMention(mentionResults[idx], on: visit)
+                        } else if !activeMentionResults.isEmpty {
+                            let idx = min(popup.selectedIndex, activeMentionResults.count - 1)
+                            insertMention(activeMentionResults[idx], on: visit)
                         }
                     },
                     onPopupDismiss: {
-                        slashQuery = nil
-                        mentionQuery = nil
-                        mentionResults = []
+                        dismissPopups()
                     }
                 )
                 .id(visit)
@@ -957,7 +996,7 @@ private struct WorkspaceSessionPane: View {
     }
 
     private var filteredSlashCommands: [SlashCommandOption] {
-        guard let q = slashQuery else { return [] }
+        guard popup.visit == draft.visit, let q = popup.slashQuery else { return [] }
         let all = builtInSlashCommands + providerSlashCommands
         let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if trimmed.isEmpty { return all }
@@ -966,37 +1005,103 @@ private struct WorkspaceSessionPane: View {
         }
     }
 
-    private func updateCompletionTriggers(for text: String) {
-        popupSelectedIndex = 0
-        // 1. Check "/" slash command trigger (at start or after whitespace)
-        if let slashIdx = text.lastIndex(of: "/") {
-            let afterSlash = String(text[text.index(after: slashIdx)...])
-            let validBoundary = slashIdx == text.startIndex || text[text.index(before: slashIdx)].isWhitespace
-            if validBoundary && !afterSlash.contains(" ") && !afterSlash.contains("\n") && !afterSlash.contains("/") && afterSlash.count <= 48 {
-                slashQuery = afterSlash
-                mentionQuery = nil
-                mentionResults = []
-                return
+    private func observeRunSpeed() {
+        guard let thread, let visit = draft.visit, thread.threadId == visit.origin.thread else {
+            runSpeed.reset(for: draft.visit?.id.uuidString)
+            return
+        }
+        runSpeed.observe(
+            threadId: visit.id.uuidString,
+            activeRunId: thread.activeRunId,
+            latestRunOutputChars: thread.latestRunOutputChars
+        )
+    }
+
+    private func loadSlashCommandsIfNeeded() {
+        guard !loadedSlashCommands, slashCommandsTask == nil,
+              let envId = store.activeProfile?.environmentId else { return }
+        let generation = store.connectionGeneration
+        let secondaryPane = !isPrimary
+        slashCommandsTask = Task {
+            defer {
+                if store.connectionGeneration == generation {
+                    slashCommandsTask = nil
+                }
+            }
+            do {
+                let commands = try await store.fetchProviderSlashCommands(
+                    environmentId: envId,
+                    on: generation
+                )
+                guard !Task.isCancelled,
+                      store.connectionGeneration == generation,
+                      store.activeProfile?.environmentId == envId else { return }
+                providerSlashCommands = commands
+                loadedSlashCommands = true
+            } catch {
+                guard !Task.isCancelled,
+                      !(error is CancellationError),
+                      store.connectionGeneration == generation,
+                      store.activeProfile?.environmentId == envId else { return }
+                store.showPaneError(error.localizedDescription, secondary: secondaryPane)
             }
         }
-        slashQuery = nil
-        // 2. Otherwise check "@" file mention trigger
-        updateMentionQuery(for: text)
+    }
+
+    private func dismissPopups() {
+        mentionTask?.cancel()
+        mentionTask = nil
+        popup.dismiss()
+    }
+
+    private func updateCompletionTriggers(for text: String, on visit: ComposerDraftState.Visit) {
+        mentionTask?.cancel()
+        mentionTask = nil
+        let cwd = store.workspaceRoot(for: visit.origin.thread)
+        let action = popup.updateTriggers(for: text, on: visit, hasWorkspaceRoot: cwd != nil)
+        guard let query = action.mentionSearchQuery, let token = action.token, let cwd else {
+            return
+        }
+        let generation = store.connectionGeneration
+        let environmentId = visit.origin.environment
+        let secondaryPane = !isPrimary
+        mentionTask = Task {
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled, owns(visit), store.connectionGeneration == generation else { return }
+            do {
+                let results = try await store.searchProjectFiles(
+                    cwd: cwd,
+                    query: query,
+                    environmentId: environmentId,
+                    on: generation
+                )
+                guard !Task.isCancelled, owns(visit), store.connectionGeneration == generation else { return }
+                popup.applyMentionResults(results, for: visit, query: query, token: token)
+            } catch {
+                guard !Task.isCancelled,
+                      !(error is CancellationError),
+                      owns(visit),
+                      store.connectionGeneration == generation,
+                      popup.mentionToken == token else { return }
+                store.showPaneError(error.localizedDescription, secondary: secondaryPane)
+            }
+        }
     }
 
     private func applySlashCommand(_ item: SlashCommandOption, on visit: ComposerDraftState.Visit) {
         guard owns(visit) else { return }
-        slashQuery = nil
-        popupSelectedIndex = 0
+        dismissPopups()
         // Instant mode toggles for /plan and /build when typed at prompt start
         let current = draft.text
         if current.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
             if item.command == "plan" {
-                store.setActiveThreadInteractionMode("plan")
+                if isPrimary { store.setActiveThreadInteractionMode("plan") }
+                else { store.setSecondaryThreadInteractionMode("plan", on: visit) }
                 if isPrimary { store.editDraft("", on: visit) } else { store.editSecondaryDraft("", on: visit) }
                 return
             } else if item.command == "build" {
-                store.setActiveThreadInteractionMode("default")
+                if isPrimary { store.setActiveThreadInteractionMode("default") }
+                else { store.setSecondaryThreadInteractionMode("default", on: visit) }
                 if isPrimary { store.editDraft("", on: visit) } else { store.editSecondaryDraft("", on: visit) }
                 return
             }
@@ -1009,38 +1114,6 @@ private struct WorkspaceSessionPane: View {
         }
     }
 
-    private func updateMentionQuery(for text: String) {
-        mentionTask?.cancel()
-        guard let cwd = store.workspaceRoot(for: threadId),
-              let atIndex = text.lastIndex(of: "@") else {
-            mentionQuery = nil
-            mentionResults = []
-            return
-        }
-        let afterAt = String(text[text.index(after: atIndex)...])
-        guard !afterAt.contains(" "), !afterAt.contains("\n"), afterAt.count <= 64 else {
-            mentionQuery = nil
-            mentionResults = []
-            return
-        }
-        if atIndex > text.startIndex {
-            let before = text[text.index(before: atIndex)]
-            if !before.isWhitespace {
-                mentionQuery = nil
-                mentionResults = []
-                return
-            }
-        }
-        mentionQuery = afterAt
-        mentionTask = Task {
-            try? await Task.sleep(nanoseconds: 140_000_000)
-            guard !Task.isCancelled else { return }
-            let results = await store.searchProjectFiles(cwd: cwd, query: afterAt)
-            guard !Task.isCancelled else { return }
-            mentionResults = results
-        }
-    }
-
     private func insertMention(_ path: String, on visit: ComposerDraftState.Visit) {
         guard owns(visit) else { return }
         let current = draft.text
@@ -1050,8 +1123,7 @@ private struct WorkspaceSessionPane: View {
             if isPrimary { store.editDraft(updated, on: visit) }
             else { store.editSecondaryDraft(updated, on: visit) }
         }
-        mentionQuery = nil
-        mentionResults = []
+        dismissPopups()
     }
 
     private func owns(_ visit: ComposerDraftState.Visit) -> Bool {
@@ -1061,17 +1133,14 @@ private struct WorkspaceSessionPane: View {
 
     private func send(_ visit: ComposerDraftState.Visit, runId: String?, queueIfActive: Bool) {
         guard owns(visit), canAct else { return }
-        mentionQuery = nil
-        mentionResults = []
+        dismissPopups()
         let secondaryPane = !isPrimary
-        let text = draft.text
         let pendingImages = store.pendingAttachments(for: visit, secondary: secondaryPane)
         // Use the rich path whenever images are attached or user explicitly chose Queue.
         if !pendingImages.isEmpty || (queueIfActive && runId != nil) {
             let mode = runId == nil ? "start_immediately" : (queueIfActive ? "queue_after_active" : "steer_active")
             store.submitRichMessage(
                 on: visit,
-                text: text,
                 dispatchMode: mode,
                 targetRunId: runId,
                 secondary: secondaryPane

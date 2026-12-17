@@ -881,6 +881,7 @@ pub fn thread_model_selection_command(
         driver,
         model,
         None,
+        None,
     )
 }
 
@@ -890,18 +891,29 @@ pub fn thread_model_selection_with_options_command(
     driver: &str,
     model: &str,
     reasoning_effort: Option<&str>,
+    effort_option_id: Option<&str>,
 ) -> Value {
     let mut selection = serde_json::json!({
         "provider": driver,
         "instanceId": provider_instance_id,
         "model": model,
     });
-    if let Some(effort) = reasoning_effort.filter(|s| !s.trim().is_empty())
+    if let Some(effort) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty())
         && let Some(map) = selection.as_object_mut()
     {
+        let option_id = effort_option_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if driver == "claudeAgent" {
+                    "effort"
+                } else {
+                    "reasoningEffort"
+                }
+            });
         map.insert(
             "options".to_string(),
-            serde_json::json!({ "reasoningEffort": effort }),
+            serde_json::json!([{ "id": option_id, "value": effort }]),
         );
     }
     serde_json::json!({
@@ -1161,5 +1173,64 @@ mod tests {
         assert_eq!(val["threadId"], "t-wt");
         assert_eq!(val["requestId"], "req-9");
         assert_eq!(val.as_object().map(serde_json::Map::len), Some(4));
+    }
+
+    #[test]
+    fn model_selection_and_runtime_mode_commands_encode_canonical_options_and_auto_mode() {
+        let codex = thread_model_selection_with_options_command(
+            "t-1",
+            "codex-work",
+            "codex",
+            "gpt-6.3-astra",
+            Some("high"),
+            None,
+        );
+        assert_eq!(codex["type"], "thread.model-selection.set");
+        assert_eq!(codex["modelSelection"]["instanceId"], "codex-work");
+        assert_eq!(codex["modelSelection"]["model"], "gpt-6.3-astra");
+        assert_eq!(
+            codex["modelSelection"]["options"],
+            serde_json::json!([{ "id": "reasoningEffort", "value": "high" }])
+        );
+
+        let claude = thread_model_selection_with_options_command(
+            "t-1",
+            "claude-main",
+            "claudeAgent",
+            "claude-opus-5-5",
+            Some("max"),
+            None,
+        );
+        assert_eq!(
+            claude["modelSelection"]["options"],
+            serde_json::json!([{ "id": "effort", "value": "max" }])
+        );
+
+        let custom = thread_model_selection_with_options_command(
+            "t-1",
+            "agy-1",
+            "antigravity",
+            "gemini-4-neon",
+            Some("high"),
+            Some("thought_level"),
+        );
+        assert_eq!(
+            custom["modelSelection"]["options"],
+            serde_json::json!([{ "id": "thought_level", "value": "high" }])
+        );
+
+        let auto_effort = thread_model_selection_with_options_command(
+            "t-1",
+            "codex-work",
+            "codex",
+            "gpt-6.3-astra",
+            None,
+            None,
+        );
+        assert!(auto_effort["modelSelection"].get("options").is_none());
+
+        let runtime = thread_runtime_mode_command("t-1", "auto");
+        assert_eq!(runtime["type"], "thread.runtime-mode.set");
+        assert_eq!(runtime["runtimeMode"], "auto");
     }
 }

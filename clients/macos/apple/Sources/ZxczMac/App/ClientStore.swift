@@ -503,20 +503,49 @@ final class ClientStore {
         selectThread(try result.get())
     }
 
-    private func edit(_ threadId: String, _ change: FfiThreadEdit) {
-        dispatch(on: connectionGeneration) { environment in
+    @discardableResult
+    private func edit(_ threadId: String, _ change: FfiThreadEdit, secondary: Bool = false) -> Task<Void, Never>? {
+        dispatch(on: connectionGeneration, secondary: secondary) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: threadId, edit: change)
         }
     }
 
-    func setActiveThreadModel(providerInstanceId: String, driver: String, model: String) {
-        guard let thread = selectedThreadId else { return }
-        edit(thread, .setModel(providerInstanceId: providerInstanceId, driver: driver, model: model))
+    @discardableResult
+    func setActiveThreadModel(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        reasoningEffort: String? = nil,
+        effortOptionId: String? = nil
+    ) -> Task<Void, Never>? {
+        guard let thread = selectedThreadId else { return nil }
+        return edit(
+            thread,
+            .setModel(
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                model: model,
+                reasoningEffort: reasoningEffort,
+                effortOptionId: effortOptionId
+            )
+        )
     }
 
     func setActiveThreadInteractionMode(_ mode: String) {
         guard let thread = selectedThreadId else { return }
         edit(thread, .setInteractionMode(mode: mode))
+    }
+
+    func setSecondaryThreadInteractionMode(_ mode: String, on visit: ComposerDraftState.Visit?) {
+        guard let visit, secondaryComposer.visit == visit, canActInSecondary,
+              secondaryThreadId == visit.origin.thread, secondaryThread?.status == .live else { return }
+        edit(visit.origin.thread, .setInteractionMode(mode: mode), secondary: true)
+    }
+
+    @discardableResult
+    func setActiveThreadRuntimeMode(_ mode: String) -> Task<Void, Never>? {
+        guard let thread = selectedThreadId else { return nil }
+        return edit(thread, .setRuntimeMode(mode: mode))
     }
 
     func refreshActiveDiff() {
@@ -746,6 +775,12 @@ final class ClientStore {
         _ = saveEditedDraft(secondary: true)
     }
 
+    struct RichSendSession {
+        let draft: ComposerDraftState.Submission
+        let attachments: ComposerAttachmentStore<PendingImageAttachment>.Submission
+        let images: [PendingImageAttachment]
+    }
+
     func pendingAttachments(for visit: ComposerDraftState.Visit?, secondary: Bool = false) -> [PendingImageAttachment] {
         secondary ? secondaryAttachments.items(for: visit) : primaryAttachments.items(for: visit)
     }
@@ -760,6 +795,10 @@ final class ClientStore {
         on visit: ComposerDraftState.Visit,
         secondary: Bool = false
     ) -> Bool {
+        let draftSending = secondary
+            ? secondaryComposer.hasPendingSubmission(for: visit.origin)
+            : composer.hasPendingSubmission(for: visit.origin)
+        guard !draftSending else { return false }
         if secondary {
             return secondaryAttachments.append(images, on: visit)
         }
@@ -772,6 +811,10 @@ final class ClientStore {
         on visit: ComposerDraftState.Visit,
         secondary: Bool = false
     ) -> Bool {
+        let draftSending = secondary
+            ? secondaryComposer.hasPendingSubmission(for: visit.origin)
+            : composer.hasPendingSubmission(for: visit.origin)
+        guard !draftSending else { return false }
         if secondary {
             return secondaryAttachments.remove(id: id, on: visit)
         }
@@ -781,36 +824,57 @@ final class ClientStore {
     func beginRichSend(
         on visit: ComposerDraftState.Visit,
         secondary: Bool = false
-    ) -> (submission: ComposerAttachmentStore<PendingImageAttachment>.Submission, images: [PendingImageAttachment])? {
-        if secondary {
-            return secondaryAttachments.beginSend(on: visit).map { (submission: $0.submission, images: $0.items) }
+    ) -> RichSendSession? {
+        guard activeProfile?.environmentId == visit.origin.environment,
+              (secondary ? secondaryComposer.visit : composer.visit) == visit,
+              saveEditedDraft(secondary: secondary) else {
+            return nil
         }
-        return primaryAttachments.beginSend(on: visit).map { (submission: $0.submission, images: $0.items) }
+        let pendingImages = pendingAttachments(for: visit, secondary: secondary)
+        let allowEmptyText = !pendingImages.isEmpty
+        guard let draftSubmission = secondary
+            ? secondaryComposer.begin(on: visit, allowEmptyText: allowEmptyText)
+            : composer.begin(on: visit, allowEmptyText: allowEmptyText) else {
+            return nil
+        }
+        guard let started = secondary
+            ? secondaryAttachments.beginSend(on: visit)
+            : primaryAttachments.beginSend(on: visit) else {
+            _ = finishSubmission(draftSubmission, cleared: false, secondary: secondary)
+            return nil
+        }
+        return RichSendSession(
+            draft: draftSubmission,
+            attachments: started.submission,
+            images: started.items
+        )
     }
 
+    @discardableResult
     func finishRichSend(
-        _ submission: ComposerAttachmentStore<PendingImageAttachment>.Submission,
-        cleared: Bool,
-        sentText: String,
+        _ session: RichSendSession,
+        dispatched: Bool,
+        draftCleared: Bool,
         secondary: Bool = false
-    ) {
-        let stillViewingOrigin = secondary
-            ? secondaryAttachments.finishSend(submission, cleared: cleared)
-            : primaryAttachments.finishSend(submission, cleared: cleared)
-        guard cleared else { return }
-        let origin = submission.visit.origin
-        if stillViewingOrigin {
-            let currentVisit = secondary ? secondaryComposer.visit : composer.visit
-            if currentVisit == submission.visit {
-                if secondary { editSecondaryDraft("", on: submission.visit) }
-                else { editDraft("", on: submission.visit) }
-                return
-            }
+    ) -> Bool {
+        _ = secondary
+            ? secondaryAttachments.finishSend(session.attachments, cleared: dispatched)
+            : primaryAttachments.finishSend(session.attachments, cleared: dispatched)
+        let cleared = dispatched && draftCleared
+        let stillViewingOrigin = finishSubmission(session.draft, cleared: cleared, secondary: secondary)
+        if dispatched && !draftCleared && stillViewingOrigin {
+            let origin = session.draft.visit.origin
+            do {
+                let saved = try core.loadDraft(environmentId: origin.environment, threadId: origin.thread)
+                if secondary { secondaryComposer.reloadSaved(saved ?? "") }
+                else { composer.reloadSaved(saved ?? "") }
+            } catch { /* Keep the recoverable draft in the composer. */ }
+            showPaneError(
+                "Message sent. The saved draft could not be cleared safely; check the conversation before sending again.",
+                secondary: secondary
+            )
         }
-        if let saved = (try? core.loadDraft(environmentId: origin.environment, threadId: origin.thread)) ?? nil,
-           saved == sentText {
-            try? core.saveDraft(environmentId: origin.environment, threadId: origin.thread, text: "")
-        }
+        return stillViewingOrigin
     }
 
     private func saveEditedDraft(secondary: Bool = false) -> Bool {
@@ -828,6 +892,10 @@ final class ClientStore {
 
     func showPaneError(_ message: String, secondary: Bool) {
         if secondary { secondaryError = message } else { errorBanner = message }
+    }
+
+    func clearSecondaryError() {
+        secondaryError = nil
     }
 
     @discardableResult
@@ -897,21 +965,22 @@ final class ClientStore {
         }
     }
 
+    @discardableResult
     private func dispatch(
         on generation: UUID,
         completed: (() -> Void)? = nil,
         finished: (() -> Void)? = nil,
         secondary: Bool = false,
         _ prepare: (String) throws -> PreparedThreadAction
-    ) {
+    ) -> Task<Void, Never>? {
         guard connectionGeneration == generation, let environment = activeProfile?.environmentId else {
             finished?()
-            return
+            return nil
         }
         let capturedSecondaryVisit = secondaryVisitId
         do {
             let action = try prepare(environment)
-            perform(
+            return perform(
                 on: generation,
                 { [core] in try core.dispatchPreparedThreadAction(action: action) },
                 ifStale: { finished?() }
@@ -926,6 +995,7 @@ final class ClientStore {
         } catch {
             finished?()
             showPaneError(error.localizedDescription, secondary: secondary)
+            return nil
         }
     }
 
@@ -1165,6 +1235,7 @@ final class ClientStore {
         thread.activeRunId = meta.activeRunId
         thread.activeRunStatus = meta.activeRunStatus
         thread.modelLabel = meta.modelLabel
+        thread.modelSelection = meta.modelSelection
         thread.runtimeMode = meta.runtimeMode
         thread.interactionMode = meta.interactionMode
         thread.branch = meta.branch

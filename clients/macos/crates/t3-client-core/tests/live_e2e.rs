@@ -84,6 +84,7 @@ impl ClientObserver for RecordingObserver {
                 next.active_run_id = meta.active_run_id;
                 next.active_run_status = meta.active_run_status;
                 next.model_label = meta.model_label;
+                next.model_selection = meta.model_selection;
                 next.runtime_mode = meta.runtime_mode;
                 next.interaction_mode = meta.interaction_mode;
                 next.branch = meta.branch;

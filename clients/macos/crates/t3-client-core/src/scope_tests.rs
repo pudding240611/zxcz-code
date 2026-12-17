@@ -117,8 +117,18 @@ fn typed_edits_preserve_reverse_actions_and_the_selected_thread() {
         (Pin { pinned: true }, "thread.pin"), (Pin { pinned: false }, "thread.unpin"),
         (Settle { settled: true }, "thread.settle"), (Settle { settled: false }, "thread.unsettle"),
         (Visit, "thread.visit"),
-        (SetModel { provider_instance_id: "i".into(), driver: "d".into(), model: "m".into() }, "thread.model-selection.set"),
+        (
+            SetModel {
+                provider_instance_id: "i".into(),
+                driver: "d".into(),
+                model: "m".into(),
+                reasoning_effort: Some("high".into()),
+                effort_option_id: None,
+            },
+            "thread.model-selection.set",
+        ),
         (SetInteractionMode { mode: "plan".into() }, "thread.interaction-mode.set"),
+        (SetRuntimeMode { mode: "auto".into() }, "thread.runtime-mode.set"),
     ] {
         let click = core.prepare_thread_edit("A".into(), "selected".into(), edit).unwrap();
         let (_, (method, payload)) = core.claim(&click.0).unwrap();
@@ -126,6 +136,14 @@ fn typed_edits_preserve_reverse_actions_and_the_selected_thread() {
         assert_eq!(payload["type"], name);
         assert_eq!(payload["threadId"], "selected");
     }
+    assert!(matches!(
+        core.prepare_thread_edit(
+            "A".into(),
+            "selected".into(),
+            SetRuntimeMode { mode: "bogus".into() }
+        ),
+        Err(CoreError::InvalidArgument { .. })
+    ));
 }
 
 #[test]
