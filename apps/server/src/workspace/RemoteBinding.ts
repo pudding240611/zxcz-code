@@ -9,8 +9,17 @@ import { isNetworkPath, isUncPath } from "@t3tools/shared/path";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
-import { type RemoteStopResult } from "./RemoteJobBridge.ts";
+import { type RemotePendingWorkState, type RemoteStopResult } from "./RemoteJobBridge.ts";
+import {
+  makeFileBackedRemoteRoutesOptions,
+  type PersistedRemoteWorkspaceConnector,
+  type PersistedUnsettledRemoteWorkspace,
+  type RemoteRoutesOptions,
+  type RemoteRoutesPersistence,
+} from "./RemotePersistence.ts";
 import { connectWorkspace, type RemoteWorkspaceProxy } from "./RemotePolicy.ts";
+
+export { makeFileBackedRemoteRoutesOptions };
 
 export const unavailable = () => ({ _tag: "RemoteWorkspaceUnavailable" as const });
 
@@ -142,15 +151,43 @@ export function selectBinding(
 }
 
 type Proxy = RemoteWorkspaceProxy;
+interface PersistedPendingWorkSnapshot {
+  readonly activeJobIds: ReadonlyArray<string>;
+  readonly ownedJobIds?: ReadonlyArray<string> | undefined;
+  readonly contradictedJobIds?: ReadonlyArray<string> | undefined;
+  readonly uncertainExecute: boolean;
+  readonly uncertainMutation?: boolean | undefined;
+  readonly uncertainMutationDeadlineMs?: number | undefined;
+}
+
 interface RouteEntry {
   readonly binding: RemoteBinding;
-  readonly proxy: Proxy;
+  readonly projectId: ProjectId | undefined;
+  readonly cwd: string | undefined;
+  readonly proxy: Proxy | undefined;
+  persistedState: PersistedPendingWorkSnapshot | undefined;
   readonly lease: symbol;
   readonly ownerRunId: RunId | undefined;
   released: boolean;
   stopping: Promise<RemoteStopResult> | undefined;
+  reconciling: Promise<RemoteStopResult> | undefined;
   unconfirmedStop: boolean;
+  needsReconcile: boolean;
+  unsubscribeStateChange: (() => void) | undefined;
 }
+
+interface RemoteBindMetadata {
+  readonly projectId?: ProjectId | undefined;
+  readonly cwd?: string | undefined;
+}
+
+interface RemoteReconcileSummary {
+  readonly reconciled: number;
+  readonly confirmed: number;
+  readonly unconfirmed: number;
+}
+
+const DEFAULT_PERSISTED_MUTATION_GRACE_MS = 60_000;
 
 const NOOP_STOP_RESULT: RemoteStopResult = {
   attempted: false,
@@ -164,6 +201,62 @@ const UNCONFIRMED_STOP_RESULT: RemoteStopResult = {
   stoppedJobIds: [],
   detail: "Remote runner did not confirm that running jobs stopped.",
 };
+
+const UNSETTLED_LOCK_ERROR =
+  "Remote workspace busy: unsettled remote work from a previous run has not confirmed a terminal state.";
+const CORRUPTED_STATE_LOCK_ERROR =
+  "Remote workspace busy: persisted remote workspace state is unreadable.";
+
+function persistedToPendingState(snapshot: PersistedPendingWorkSnapshot): RemotePendingWorkState {
+  const hasSpecificWork =
+    snapshot.activeJobIds.length > 0 ||
+    (snapshot.contradictedJobIds?.length ?? 0) > 0 ||
+    snapshot.uncertainMutation === true;
+  return {
+    activeJobIds: snapshot.activeJobIds,
+    ...(snapshot.ownedJobIds && snapshot.ownedJobIds.length > 0
+      ? { ownedJobIds: snapshot.ownedJobIds }
+      : {}),
+    ...(snapshot.contradictedJobIds && snapshot.contradictedJobIds.length > 0
+      ? { contradictedJobIds: snapshot.contradictedJobIds }
+      : {}),
+    uncertainExecute: snapshot.uncertainExecute || !hasSpecificWork,
+    ...(snapshot.uncertainMutation
+      ? {
+          uncertainMutation: true,
+          uncertainMutationDeadlineMs: snapshot.uncertainMutationDeadlineMs ?? performance.now(),
+        }
+      : {}),
+  };
+}
+
+function pendingStateToSnapshot(
+  state: RemotePendingWorkState,
+  fallbackUncertainExecute = false,
+): PersistedPendingWorkSnapshot {
+  const hasInFlightMutations = (state.inFlightMutations?.length ?? 0) > 0;
+  const uncertainMutation = state.uncertainMutation === true || hasInFlightMutations;
+  const uncertainMutationDeadlineMs =
+    state.uncertainMutation && state.uncertainMutationDeadlineMs !== undefined
+      ? state.uncertainMutationDeadlineMs
+      : hasInFlightMutations
+        ? performance.now() + DEFAULT_PERSISTED_MUTATION_GRACE_MS
+        : undefined;
+  return {
+    activeJobIds: [...state.activeJobIds],
+    ...(state.ownedJobIds && state.ownedJobIds.length > 0
+      ? { ownedJobIds: [...state.ownedJobIds] }
+      : {}),
+    ...(state.contradictedJobIds && state.contradictedJobIds.length > 0
+      ? { contradictedJobIds: [...state.contradictedJobIds] }
+      : {}),
+    uncertainExecute: state.uncertainExecute || fallbackUncertainExecute,
+    ...(uncertainMutation ? { uncertainMutation: true } : {}),
+    ...(uncertainMutation && uncertainMutationDeadlineMs !== undefined
+      ? { uncertainMutationDeadlineMs }
+      : {}),
+  };
+}
 
 export function awaitRemoteStopEffect(
   stopPromise: Promise<RemoteStopResult>,
@@ -185,6 +278,35 @@ export function prepareRemoteStopEffect(
   return Effect.tryPromise({
     try: () => routes.prepareStop(thread),
     catch: () => UNCONFIRMED_STOP_RESULT,
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
+}
+
+export function reconcileRemoteThreadEffect(
+  routes: RemoteRoutes,
+  thread: ThreadId,
+): Effect.Effect<RemoteStopResult> {
+  return Effect.tryPromise({
+    try: () => routes.reconcileThread(thread),
+    catch: () => UNCONFIRMED_STOP_RESULT,
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
+}
+
+export function reconcileRemoteProjectEffect(
+  routes: RemoteRoutes,
+  remoteProject: string,
+): Effect.Effect<RemoteStopResult> {
+  return Effect.tryPromise({
+    try: () => routes.reconcileProject(remoteProject),
+    catch: () => UNCONFIRMED_STOP_RESULT,
+  }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
+}
+
+export function reconcilePersistedRemoteWorkspacesEffect(
+  routes: RemoteRoutes,
+): Effect.Effect<RemoteReconcileSummary> {
+  return Effect.tryPromise({
+    try: () => routes.reconcilePersisted(),
+    catch: () => ({ reconciled: 0, confirmed: 0, unconfirmed: 0 }),
   }).pipe(Effect.catch((fallback) => Effect.succeed(fallback)));
 }
 
@@ -214,6 +336,210 @@ export class RemoteRoutes {
   private readonly routes = new Map<ThreadId, RouteEntry | null>();
   private readonly pendingStopEntries = new Map<ThreadId, RouteEntry>();
   private readonly writers = new Map<string, symbol>();
+  private readonly persistence: RemoteRoutesPersistence | undefined;
+  private readonly connectPersisted: PersistedRemoteWorkspaceConnector | undefined;
+  private corruptedPersistedState = false;
+
+  constructor(options?: RemoteRoutesOptions) {
+    this.persistence = options?.persistence;
+    this.connectPersisted = options?.connectPersisted;
+    this.loadPersistedState();
+  }
+
+  private loadPersistedState(): void {
+    if (!this.persistence) return;
+    let persistedEntries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>;
+    try {
+      persistedEntries = this.persistence.load();
+    } catch {
+      this.corruptedPersistedState = true;
+      return;
+    }
+    const seenThreads = new Set<ThreadId>();
+    const seenProjects = new Set<string>();
+    for (const persisted of persistedEntries) {
+      const validBinding = normalizedBinding(persisted.binding);
+      if (
+        !validBinding ||
+        validBinding.access !== "write" ||
+        seenThreads.has(persisted.threadId) ||
+        seenProjects.has(validBinding.remoteProject)
+      ) {
+        this.routes.clear();
+        this.pendingStopEntries.clear();
+        this.writers.clear();
+        this.corruptedPersistedState = true;
+        return;
+      }
+      seenThreads.add(persisted.threadId);
+      seenProjects.add(validBinding.remoteProject);
+      const hasSpecificWork =
+        persisted.activeJobIds.length > 0 ||
+        (persisted.contradictedJobIds?.length ?? 0) > 0 ||
+        persisted.uncertainMutation === true;
+      const lease = Symbol("remote-route-lease");
+      const entry: RouteEntry = {
+        binding: validBinding,
+        projectId: persisted.projectId,
+        cwd: persisted.cwd,
+        proxy: undefined,
+        persistedState: {
+          activeJobIds: [...persisted.activeJobIds],
+          ...(persisted.ownedJobIds && persisted.ownedJobIds.length > 0
+            ? { ownedJobIds: [...persisted.ownedJobIds] }
+            : {}),
+          ...(persisted.contradictedJobIds && persisted.contradictedJobIds.length > 0
+            ? { contradictedJobIds: [...persisted.contradictedJobIds] }
+            : {}),
+          uncertainExecute: persisted.uncertainExecute || !hasSpecificWork,
+          ...(persisted.uncertainMutation
+            ? {
+                uncertainMutation: true,
+                uncertainMutationDeadlineMs:
+                  performance.now() + Math.max(0, persisted.uncertainMutationRemainingMs ?? 0),
+              }
+            : {}),
+        },
+        lease,
+        ownerRunId: persisted.ownerRunId,
+        released: true,
+        stopping: undefined,
+        reconciling: undefined,
+        unconfirmedStop: persisted.unconfirmedStop,
+        needsReconcile: true,
+        unsubscribeStateChange: undefined,
+      };
+      this.routes.set(persisted.threadId, null);
+      this.pendingStopEntries.set(persisted.threadId, entry);
+      this.writers.set(validBinding.remoteProject, lease);
+    }
+  }
+
+  private entryHasPendingWork(entry: RouteEntry): boolean {
+    if (entry.proxy) {
+      return Boolean(entry.proxy.hasPendingStopWork?.());
+    }
+    const persisted = entry.persistedState;
+    if (!persisted || entry.binding.access !== "write") return false;
+    return (
+      persisted.activeJobIds.length > 0 ||
+      (persisted.contradictedJobIds?.length ?? 0) > 0 ||
+      persisted.uncertainExecute ||
+      persisted.uncertainMutation === true
+    );
+  }
+
+  private snapshotEntryPendingWork(entry: RouteEntry): PersistedPendingWorkSnapshot {
+    if (entry.proxy) {
+      const exported = entry.proxy.exportPendingState?.();
+      if (exported) {
+        return pendingStateToSnapshot(exported);
+      }
+      return {
+        activeJobIds: [],
+        uncertainExecute: Boolean(entry.proxy.hasPendingStopWork?.()),
+      };
+    }
+    return (
+      entry.persistedState ?? {
+        activeJobIds: [],
+        uncertainExecute: entry.unconfirmedStop || entry.needsReconcile,
+      }
+    );
+  }
+
+  private toPersistedRecord(
+    threadId: ThreadId,
+    entry: RouteEntry,
+  ): PersistedUnsettledRemoteWorkspace {
+    const snapshot = this.snapshotEntryPendingWork(entry);
+    const remainingMs =
+      snapshot.uncertainMutation && snapshot.uncertainMutationDeadlineMs !== undefined
+        ? Math.max(0, Math.ceil(snapshot.uncertainMutationDeadlineMs - performance.now()))
+        : undefined;
+    return {
+      threadId,
+      binding: entry.binding,
+      ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
+      ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
+      ...(entry.ownerRunId !== undefined ? { ownerRunId: entry.ownerRunId } : {}),
+      activeJobIds: [...snapshot.activeJobIds],
+      ...(snapshot.ownedJobIds && snapshot.ownedJobIds.length > 0
+        ? { ownedJobIds: [...snapshot.ownedJobIds] }
+        : {}),
+      ...(snapshot.contradictedJobIds && snapshot.contradictedJobIds.length > 0
+        ? { contradictedJobIds: [...snapshot.contradictedJobIds] }
+        : {}),
+      uncertainExecute: snapshot.uncertainExecute,
+      ...(snapshot.uncertainMutation ? { uncertainMutation: true } : {}),
+      ...(snapshot.uncertainMutation && remainingMs !== undefined
+        ? { uncertainMutationRemainingMs: remainingMs }
+        : {}),
+      unconfirmedStop: entry.unconfirmedStop || entry.stopping !== undefined,
+    };
+  }
+
+  private persistState(): void {
+    if (!this.persistence || this.corruptedPersistedState) return;
+    const records: Array<PersistedUnsettledRemoteWorkspace> = [];
+    const seenThreads = new Set<ThreadId>();
+    const consider = (threadId: ThreadId, entry: RouteEntry) => {
+      if (seenThreads.has(threadId) || entry.binding.access !== "write") return;
+      seenThreads.add(threadId);
+      const snapshot = this.snapshotEntryPendingWork(entry);
+      const isUnsettled =
+        entry.unconfirmedStop ||
+        entry.needsReconcile ||
+        entry.stopping !== undefined ||
+        entry.reconciling !== undefined ||
+        snapshot.activeJobIds.length > 0 ||
+        (snapshot.contradictedJobIds?.length ?? 0) > 0 ||
+        snapshot.uncertainExecute ||
+        snapshot.uncertainMutation === true;
+      if (!isUnsettled) return;
+      records.push(this.toPersistedRecord(threadId, entry));
+    };
+    for (const [threadId, active] of this.routes.entries()) {
+      if (active !== null) consider(threadId, active);
+    }
+    for (const [threadId, pending] of this.pendingStopEntries.entries()) {
+      consider(threadId, pending);
+    }
+    try {
+      this.persistence.save(records);
+    } catch {
+      // Keep in-memory locks authoritative even if state disk flush fails transiently.
+    }
+  }
+
+  private releaseSettledEntry(thread: ThreadId, entry: RouteEntry): void {
+    entry.unsubscribeStateChange?.();
+    entry.unsubscribeStateChange = undefined;
+    if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
+      this.pendingStopEntries.delete(thread);
+    }
+    if (
+      entry.released &&
+      entry.binding.access === "write" &&
+      this.writers.get(entry.binding.remoteProject) === entry.lease
+    ) {
+      this.writers.delete(entry.binding.remoteProject);
+    }
+  }
+
+  private findPendingWriterEntry(
+    remoteProject: string,
+  ): readonly [ThreadId, RouteEntry] | undefined {
+    const writerLease = this.writers.get(remoteProject);
+    if (writerLease === undefined) return undefined;
+    for (const [thread, pending] of this.pendingStopEntries.entries()) {
+      if (pending.binding.remoteProject === remoteProject && pending.lease === writerLease) {
+        return [thread, pending] as const;
+      }
+    }
+    return undefined;
+  }
+
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
     return entry === undefined ? undefined : entry === null ? null : entry.proxy;
@@ -225,22 +551,35 @@ export class RemoteRoutes {
   isKnownRemote(thread: ThreadId): boolean {
     return this.routes.has(thread);
   }
+  needsReconcile(thread: ThreadId): boolean {
+    this.pruneSettledPendingEntries();
+    return this.pendingStopEntries.get(thread)?.needsReconcile === true;
+  }
+  hasUnreconciledWriter(remoteProject: string): boolean {
+    this.pruneSettledPendingEntries();
+    if (this.corruptedPersistedState) return true;
+    const holder = this.findPendingWriterEntry(remoteProject);
+    if (!holder) return false;
+    const [, entry] = holder;
+    return entry.needsReconcile || entry.unconfirmedStop || entry.proxy === undefined;
+  }
   private pruneSettledPendingEntries(): void {
+    let changed = false;
     for (const [thread, pending] of this.pendingStopEntries.entries()) {
       if (
         pending.released &&
         pending.stopping === undefined &&
+        pending.reconciling === undefined &&
         !pending.unconfirmedStop &&
-        !pending.proxy.hasPendingStopWork?.()
+        !pending.needsReconcile &&
+        !this.entryHasPendingWork(pending)
       ) {
-        this.pendingStopEntries.delete(thread);
-        if (
-          pending.binding.access === "write" &&
-          this.writers.get(pending.binding.remoteProject) === pending.lease
-        ) {
-          this.writers.delete(pending.binding.remoteProject);
-        }
+        this.releaseSettledEntry(thread, pending);
+        changed = true;
       }
+    }
+    if (changed) {
+      this.persistState();
     }
   }
   hasUnconfirmedStop(thread: ThreadId): boolean {
@@ -257,9 +596,11 @@ export class RemoteRoutes {
       (active !== undefined && active !== null ? active : undefined) ??
       this.pendingStopEntries.get(thread);
     return entry !== undefined
-      ? Boolean(entry.proxy.hasPendingStopWork?.()) ||
+      ? this.entryHasPendingWork(entry) ||
           entry.unconfirmedStop ||
-          entry.stopping !== undefined
+          entry.needsReconcile ||
+          entry.stopping !== undefined ||
+          entry.reconciling !== undefined
       : false;
   }
   retireConfirmedRoute(thread: ThreadId): void {
@@ -267,36 +608,186 @@ export class RemoteRoutes {
     if (active === undefined || active === null) return;
     if (
       active.stopping !== undefined ||
+      active.reconciling !== undefined ||
       active.unconfirmedStop ||
-      Boolean(active.proxy.hasPendingStopWork?.())
+      active.needsReconcile ||
+      this.entryHasPendingWork(active)
     ) {
       return;
     }
     active.released = true;
-    active.proxy.fenceStop?.();
-    active.proxy.close();
+    active.proxy?.fenceStop?.();
+    active.proxy?.close();
     this.routes.set(thread, null);
-    if (this.pendingStopEntries.get(thread)?.lease === active.lease) {
-      this.pendingStopEntries.delete(thread);
-    }
-    if (
-      active.binding.access === "write" &&
-      this.writers.get(active.binding.remoteProject) === active.lease
-    ) {
-      this.writers.delete(active.binding.remoteProject);
-    }
+    this.releaseSettledEntry(thread, active);
+    this.persistState();
   }
   markRemote(thread: ThreadId): void {
     if (!this.routes.has(thread)) {
       this.routes.set(thread, null);
     }
   }
-  private stopRouteEntry(thread: ThreadId, entry: RouteEntry): Promise<RemoteStopResult> {
-    entry.proxy.fenceStop?.();
-    if (!entry.stopping) {
-      entry.stopping = (
-        entry.proxy.stopJobs ? entry.proxy.stopJobs() : Promise.resolve(NOOP_STOP_RESULT)
+  private async runPersistedOperation(
+    thread: ThreadId,
+    entry: RouteEntry,
+    mode: "reconcile" | "stop",
+  ): Promise<RemoteStopResult> {
+    if (!this.connectPersisted) {
+      if (mode === "stop") entry.unconfirmedStop = true;
+      entry.needsReconcile = true;
+      this.persistState();
+      return {
+        attempted: true,
+        confirmed: false,
+        stoppedJobIds: [],
+        detail:
+          mode === "stop"
+            ? "Remote runner reconciliation is unavailable; could not confirm that running jobs stopped."
+            : "Remote runner reconciliation is unavailable; could not confirm workspace is idle.",
+      };
+    }
+    const record = this.toPersistedRecord(thread, entry);
+    let tempProxy: Proxy;
+    try {
+      tempProxy = await this.connectPersisted(record);
+    } catch {
+      if (mode === "stop") entry.unconfirmedStop = true;
+      entry.needsReconcile = true;
+      this.persistState();
+      return {
+        attempted: true,
+        confirmed: false,
+        stoppedJobIds: [],
+        detail:
+          mode === "stop"
+            ? "Remote runner is unreachable; could not confirm that running jobs stopped."
+            : "Remote runner is unreachable; could not reconcile unsettled remote workspace.",
+      };
+    }
+    try {
+      const snapshot = this.snapshotEntryPendingWork(entry);
+      tempProxy.adoptPendingState?.(persistedToPendingState(snapshot));
+      tempProxy.fenceStop?.();
+      let result: RemoteStopResult;
+      if (mode === "stop") {
+        result = tempProxy.stopJobs ? await tempProxy.stopJobs() : NOOP_STOP_RESULT;
+      } else {
+        result = tempProxy.reconcilePendingWork
+          ? await tempProxy.reconcilePendingWork()
+          : tempProxy.stopJobs
+            ? await tempProxy.stopJobs()
+            : NOOP_STOP_RESULT;
+        if (!result.confirmed && entry.unconfirmedStop && tempProxy.stopJobs) {
+          result = await tempProxy.stopJobs();
+        }
+      }
+      const exported = tempProxy.exportPendingState?.();
+      if (exported) {
+        entry.persistedState = pendingStateToSnapshot(exported);
+      } else if (result.confirmed) {
+        entry.persistedState = undefined;
+      }
+      const stillPending = this.entryHasPendingWork(entry);
+      const confirmedClean = result.confirmed && !stillPending;
+      if (confirmedClean) {
+        entry.unconfirmedStop = false;
+        entry.needsReconcile = false;
+        entry.persistedState = undefined;
+        this.releaseSettledEntry(thread, entry);
+        this.persistState();
+        return result;
+      }
+      if (mode === "stop") entry.unconfirmedStop = true;
+      entry.needsReconcile = true;
+      this.persistState();
+      return {
+        ...result,
+        confirmed: false,
+        detail: result.detail ?? "Remote workspace still has pending work.",
+      };
+    } catch {
+      if (mode === "stop") entry.unconfirmedStop = true;
+      entry.needsReconcile = true;
+      this.persistState();
+      return UNCONFIRMED_STOP_RESULT;
+    } finally {
+      tempProxy.close();
+    }
+  }
+  private reconcileRouteEntry(thread: ThreadId, entry: RouteEntry): Promise<RemoteStopResult> {
+    if (entry.stopping) return entry.stopping;
+    if (entry.reconciling) return entry.reconciling;
+    if (entry.proxy) {
+      if (!entry.needsReconcile && !entry.unconfirmedStop && !this.entryHasPendingWork(entry)) {
+        return Promise.resolve(NOOP_STOP_RESULT);
+      }
+      if (entry.unconfirmedStop) {
+        return this.stopRouteEntry(thread, entry);
+      }
+      const proxy = entry.proxy;
+      entry.reconciling = (
+        proxy.reconcilePendingWork
+          ? proxy.reconcilePendingWork()
+          : proxy.stopJobs
+            ? proxy.stopJobs()
+            : Promise.resolve(NOOP_STOP_RESULT)
       )
+        .catch(() => UNCONFIRMED_STOP_RESULT)
+        .then((result) => {
+          entry.reconciling = undefined;
+          const stillPending = this.entryHasPendingWork(entry);
+          const confirmedClean = result.confirmed && !stillPending;
+          entry.needsReconcile = !confirmedClean;
+          if (confirmedClean) {
+            entry.unconfirmedStop = false;
+            if (entry.released) {
+              this.releaseSettledEntry(thread, entry);
+            }
+            this.persistState();
+            return result;
+          }
+          this.persistState();
+          return {
+            ...result,
+            confirmed: false,
+            detail: result.detail ?? "Remote workspace still has pending work.",
+          };
+        })
+        .finally(() => {
+          entry.reconciling = undefined;
+        });
+      return entry.reconciling;
+    }
+    entry.reconciling = this.runPersistedOperation(thread, entry, "reconcile").finally(() => {
+      entry.reconciling = undefined;
+    });
+    return entry.reconciling;
+  }
+  private stopRouteEntry(thread: ThreadId, entry: RouteEntry): Promise<RemoteStopResult> {
+    entry.proxy?.fenceStop?.();
+    if (!entry.stopping) {
+      if (!entry.proxy) {
+        const waitForReconcile = entry.reconciling;
+        entry.stopping = (
+          waitForReconcile
+            ? waitForReconcile
+                .catch(() => UNCONFIRMED_STOP_RESULT)
+                .then((reconcileResult) =>
+                  reconcileResult.confirmed &&
+                  !entry.needsReconcile &&
+                  !this.entryHasPendingWork(entry)
+                    ? reconcileResult
+                    : this.runPersistedOperation(thread, entry, "stop"),
+                )
+            : this.runPersistedOperation(thread, entry, "stop")
+        ).finally(() => {
+          entry.stopping = undefined;
+        });
+        this.persistState();
+        return entry.stopping;
+      }
+      const proxy = entry.proxy;
+      entry.stopping = (proxy.stopJobs ? proxy.stopJobs() : Promise.resolve(NOOP_STOP_RESULT))
         .catch((): RemoteStopResult => ({
           attempted: true,
           confirmed: false,
@@ -305,22 +796,20 @@ export class RemoteRoutes {
         }))
         .then((result) => {
           entry.stopping = undefined;
-          const stillPending = Boolean(entry.proxy.hasPendingStopWork?.());
+          const stillPending = Boolean(proxy.hasPendingStopWork?.());
           const confirmedClean = result.confirmed && !stillPending;
           entry.unconfirmedStop = !confirmedClean;
+          entry.needsReconcile = !confirmedClean;
           if (confirmedClean) {
-            if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
+            if (entry.released) {
+              this.releaseSettledEntry(thread, entry);
+            } else if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
               this.pendingStopEntries.delete(thread);
             }
-            if (
-              entry.released &&
-              entry.binding.access === "write" &&
-              this.writers.get(entry.binding.remoteProject) === entry.lease
-            ) {
-              this.writers.delete(entry.binding.remoteProject);
-            }
+            this.persistState();
             return result;
           }
+          this.persistState();
           return {
             ...result,
             confirmed: false,
@@ -330,8 +819,55 @@ export class RemoteRoutes {
         .finally(() => {
           entry.stopping = undefined;
         });
+      this.persistState();
     }
     return entry.stopping;
+  }
+  async reconcileThread(thread: ThreadId): Promise<RemoteStopResult> {
+    this.pruneSettledPendingEntries();
+    if (this.corruptedPersistedState) {
+      return {
+        attempted: true,
+        confirmed: false,
+        stoppedJobIds: [],
+        detail: CORRUPTED_STATE_LOCK_ERROR,
+      };
+    }
+    const pending = this.pendingStopEntries.get(thread);
+    if (!pending) return NOOP_STOP_RESULT;
+    return this.reconcileRouteEntry(thread, pending);
+  }
+  async reconcileProject(remoteProject: string): Promise<RemoteStopResult> {
+    this.pruneSettledPendingEntries();
+    if (this.corruptedPersistedState) {
+      return {
+        attempted: true,
+        confirmed: false,
+        stoppedJobIds: [],
+        detail: CORRUPTED_STATE_LOCK_ERROR,
+      };
+    }
+    const holder = this.findPendingWriterEntry(remoteProject);
+    if (!holder) return NOOP_STOP_RESULT;
+    const [thread, entry] = holder;
+    if (!entry.needsReconcile && !entry.unconfirmedStop && entry.proxy !== undefined) {
+      return NOOP_STOP_RESULT;
+    }
+    return this.reconcileRouteEntry(thread, entry);
+  }
+  async reconcilePersisted(): Promise<RemoteReconcileSummary> {
+    this.pruneSettledPendingEntries();
+    const candidates = Array.from(this.pendingStopEntries.entries()).filter(
+      ([, entry]) => entry.needsReconcile || entry.unconfirmedStop || entry.proxy === undefined,
+    );
+    let confirmed = 0;
+    let unconfirmed = 0;
+    for (const [thread, entry] of candidates) {
+      const result = await this.reconcileRouteEntry(thread, entry);
+      if (result.confirmed) confirmed += 1;
+      else unconfirmed += 1;
+    }
+    return { reconciled: candidates.length, confirmed, unconfirmed };
   }
   async prepareStop(thread: ThreadId): Promise<RemoteStopResult> {
     this.pruneSettledPendingEntries();
@@ -385,9 +921,11 @@ export class RemoteRoutes {
       return false;
     }
     return (
-      Boolean(pending.proxy.hasPendingStopWork?.()) ||
+      this.entryHasPendingWork(pending) ||
       pending.unconfirmedStop ||
-      pending.stopping !== undefined
+      pending.needsReconcile ||
+      pending.stopping !== undefined ||
+      pending.reconciling !== undefined
     );
   }
   prepareIdleStop(thread: ThreadId, expectedRunId?: RunId): Promise<RemoteStopResult> | undefined {
@@ -395,9 +933,18 @@ export class RemoteRoutes {
     const pending = this.pendingStopEntries.get(thread);
     return pending ? this.stopRouteEntry(thread, pending) : undefined;
   }
-  bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy, ownerRunId?: RunId) {
+  bind(
+    thread: ThreadId,
+    binding: RemoteBinding,
+    proxy: Proxy,
+    ownerRunId?: RunId,
+    metadata?: RemoteBindMetadata,
+  ) {
     this.pruneSettledPendingEntries();
     const target = binding.remoteProject;
+    if (this.corruptedPersistedState && binding.access === "write") {
+      throw new Error(CORRUPTED_STATE_LOCK_ERROR);
+    }
     const current = this.routes.get(thread);
     const priorPending = this.pendingStopEntries.get(thread);
     if (current !== undefined && current !== null) {
@@ -407,20 +954,33 @@ export class RemoteRoutes {
       priorPending !== undefined &&
       (priorPending.binding.remoteProject !== target ||
         priorPending.stopping !== undefined ||
+        priorPending.reconciling !== undefined ||
         priorPending.unconfirmedStop ||
+        priorPending.needsReconcile ||
         binding.access !== "write")
     ) {
-      throw new Error("Remote workspace busy");
+      throw new Error(
+        priorPending.needsReconcile || priorPending.proxy === undefined
+          ? UNSETTLED_LOCK_ERROR
+          : "Remote workspace busy",
+      );
     }
     const writerLease = this.writers.get(target);
     const writerOwnedByPriorSameThread =
       priorPending !== undefined &&
       (writerLease === undefined || writerLease === priorPending.lease);
     if (binding.access === "write" && writerLease !== undefined && !writerOwnedByPriorSameThread) {
-      throw new Error("Remote workspace busy");
+      const pendingHolder = this.findPendingWriterEntry(target)?.[1];
+      throw new Error(
+        pendingHolder && (pendingHolder.needsReconcile || pendingHolder.proxy === undefined)
+          ? UNSETTLED_LOCK_ERROR
+          : "Remote workspace busy",
+      );
     }
     if (priorPending !== undefined) {
-      const pendingState = priorPending.proxy.exportPendingState?.();
+      priorPending.unsubscribeStateChange?.();
+      priorPending.unsubscribeStateChange = undefined;
+      const pendingState = priorPending.proxy?.exportPendingState?.();
       if (pendingState) {
         proxy.adoptPendingState?.(pendingState);
       }
@@ -432,14 +992,26 @@ export class RemoteRoutes {
     }
     const entry: RouteEntry = {
       binding,
+      projectId: metadata?.projectId,
+      cwd: metadata?.cwd,
       proxy,
+      persistedState: undefined,
       lease,
       ownerRunId,
       released: false,
       stopping: undefined,
+      reconciling: undefined,
       unconfirmedStop: false,
+      needsReconcile: false,
+      unsubscribeStateChange: undefined,
     };
+    entry.unsubscribeStateChange = proxy.onStateChange?.(() => {
+      this.persistState();
+    });
     this.routes.set(thread, entry);
+    if (this.entryHasPendingWork(entry)) {
+      this.persistState();
+    }
     return () => {
       if (entry.released) return;
       entry.released = true;
@@ -448,18 +1020,23 @@ export class RemoteRoutes {
       // Only clear if this lease still owns the route/writer lock so stale attempts cannot evict newer ones.
       if (this.routes.get(thread)?.lease === lease) this.routes.set(thread, null);
       const hasPending = Boolean(proxy.hasPendingStopWork?.()) || entry.unconfirmedStop;
-      if (hasPending || entry.stopping) {
+      if (hasPending || entry.stopping || entry.reconciling) {
         this.pendingStopEntries.set(thread, entry);
+      } else {
+        entry.unsubscribeStateChange?.();
+        entry.unsubscribeStateChange = undefined;
       }
       // Keep the exclusive writer lock until active/unconfirmed remote work settles cleanly.
       if (
         !entry.stopping &&
+        !entry.reconciling &&
         !hasPending &&
         entry.binding.access === "write" &&
         this.writers.get(target) === lease
       ) {
         this.writers.delete(target);
       }
+      this.persistState();
     };
   }
 }

@@ -1,4 +1,4 @@
-import { RemoteRoutes } from "../workspace/RemoteBinding.ts";
+import { makeFileBackedRemoteRoutesOptions, RemoteRoutes } from "../workspace/RemoteBinding.ts";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -6,10 +6,12 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
+import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
@@ -99,6 +101,15 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const remoteRoutes = Option.isSome(serverConfig)
+    ? new RemoteRoutes(
+        makeFileBackedRemoteRoutesOptions({
+          stateDir: serverConfig.value.stateDir,
+          secretsDir: serverConfig.value.secretsDir,
+        }),
+      )
+    : new RemoteRoutes();
   const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
   const { now } = options;
   const currentAliveMark: Effect.Effect<AliveMark> = now
@@ -215,7 +226,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     }));
 
   return McpSessionRegistry.of({
-    remoteRoutes: new RemoteRoutes(),
+    remoteRoutes,
     issue,
     resolve,
     touch,

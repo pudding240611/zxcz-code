@@ -23,7 +23,10 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
   restartContinuationBlocked,
   restartContinuationRun,
@@ -179,6 +182,19 @@ export const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const providerSessions = yield* Effect.serviceOption(
+    ProviderSessionManager.ProviderSessionManagerV2,
+  );
+  const mcpSessionRegistry = yield* Effect.serviceOption(McpSessionRegistry.McpSessionRegistry);
+  const remoteRoutes =
+    (Option.isSome(providerSessions) &&
+    providerSessions.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+      ? providerSessions.value.remoteRoutes
+      : undefined) ??
+    (Option.isSome(mcpSessionRegistry) &&
+    mcpSessionRegistry.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+      ? mcpSessionRegistry.value.remoteRoutes
+      : undefined);
   type RecoverySession = ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"][number];
   /** Shared sessions stop on their first recovered thread; later threads still decide wakes from pre-recovery liveness. */
   const sessionsLiveAtStart = (
@@ -1158,6 +1174,16 @@ export const make = Effect.gen(function* () {
         (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),
       ),
     );
+    if (trigger === "startup" && remoteRoutes !== undefined) {
+      const remoteReconciliation =
+        yield* RemoteBinding.reconcilePersistedRemoteWorkspacesEffect(remoteRoutes);
+      if (remoteReconciliation.unconfirmed > 0) {
+        yield* Effect.logWarning(
+          "Unsettled remote workspaces remain locked after startup reconciliation",
+          remoteReconciliation,
+        );
+      }
+    }
     // After the drain, which cancels every unsettled provider start. A crash before this write
     // leaves the run unstarted, so the next recovery sends it again.
     if (resends.length > 0) {

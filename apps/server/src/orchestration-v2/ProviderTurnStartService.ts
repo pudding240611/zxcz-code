@@ -1533,6 +1533,55 @@ export const layer: Layer.Layer<
           return;
         }
         routes.retireConfirmedRoute(threadId);
+      } else if (!lease.release && routes && routes.needsReconcile(threadId)) {
+        if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+        const reconciled = yield* RemoteBinding.reconcileRemoteThreadEffect(routes, threadId);
+        if (!reconciled.confirmed) {
+          const recoveryError = new ProviderTurnStartError({
+            runId: run.id,
+            attemptId: attempt.id,
+            rootNodeId: rootNode.id,
+            cause: new Error(
+              reconciled.detail ?? "Remote workspace still has unsettled remote work.",
+            ),
+          });
+          if (input.willRetry === true) return yield* recoveryError;
+          yield* settleStartFailure({
+            signal: "provider-turn-recovery-failure",
+            title: "Provider turn recovery failed",
+            error: recoveryError,
+          });
+          return;
+        }
+      }
+      if (
+        !lease.release &&
+        routes &&
+        effectiveRemoteBinding?.access === "write" &&
+        routes.hasUnreconciledWriter(effectiveRemoteBinding.remoteProject)
+      ) {
+        if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+        const reconciled = yield* RemoteBinding.reconcileRemoteProjectEffect(
+          routes,
+          effectiveRemoteBinding.remoteProject,
+        );
+        if (!reconciled.confirmed) {
+          const recoveryError = new ProviderTurnStartError({
+            runId: run.id,
+            attemptId: attempt.id,
+            rootNodeId: rootNode.id,
+            cause: new Error(
+              reconciled.detail ?? "Remote workspace still has unsettled remote work.",
+            ),
+          });
+          if (input.willRetry === true) return yield* recoveryError;
+          yield* settleStartFailure({
+            signal: "provider-turn-recovery-failure",
+            title: "Provider turn recovery failed",
+            error: recoveryError,
+          });
+          return;
+        }
       }
       if (effectiveRemoteBinding && routes && cwd && !lease.release) {
         const policy = resolvedPolicy.success;
@@ -1543,12 +1592,27 @@ export const layer: Layer.Layer<
         if (Option.isNone(prepared)) return yield* failRemote();
         const acquired = yield* Effect.try({
           try: () => {
-            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id);
+            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id, {
+              projectId,
+              cwd,
+            });
           },
-          catch: RemoteBinding.unavailable,
+          catch: (cause) =>
+            cause instanceof Error && cause.message.startsWith("Remote workspace")
+              ? cause
+              : RemoteBinding.unavailable(),
         }).pipe(Effect.result);
         if (acquired._tag === "Failure") {
           prepared.value.close();
+          if (acquired.failure instanceof Error) {
+            routes.markRemote(threadId);
+            yield* settleStartFailure({
+              signal: "remote-unavailable",
+              title: "Remote workspace unavailable",
+              error: acquired.failure,
+            });
+            return;
+          }
           return yield* failRemote();
         }
       }
