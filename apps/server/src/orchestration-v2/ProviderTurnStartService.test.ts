@@ -556,6 +556,7 @@ function makeLocalCommandHarness(input: {
     readonly differentThread?: boolean;
     readonly liveSession?: boolean;
     readonly interruptFailure?: boolean;
+    readonly onInterruptTurn?: () => void;
     readonly interruptCurrentRun?: boolean;
     /** Puts the running turn on an attempt a steering restart superseded. */
     readonly supersededTurn?: boolean;
@@ -1138,6 +1139,7 @@ function makeLocalCommandHarness(input: {
     Effect.gen(function* () {
       expect(request.providerTurnId).toBe(previousTurnId);
       expect(request.providerThread.id).toBe(providerThreadId);
+      input.previousTurn?.onInterruptTurn?.();
       if (input.previousTurn?.interruptFailure) {
         return yield* new ProviderAdapter.ProviderAdapterInterruptError({
           driver: providerThread.driver,
@@ -3136,44 +3138,257 @@ effectIt.effect("does not start another turn when abandoned-turn cleanup fails",
   }),
 );
 
-effectIt.effect("tries the owned runner cleanup even when provider cleanup fails", () =>
-  Effect.gen(function* () {
-    const binding: RemoteBinding.RemoteBinding = {
-      workspaceKind: "remote",
-      backend: "mcp",
-      mcpEndpoint: "http://127.0.0.1:18480/mcp",
-      remoteProject: "agent:fixture:project",
-      runnerId: "fixture",
-      access: "write",
-    };
-    const routes = new RemoteBinding.RemoteRoutes();
-    const harness = makeLocalCommandHarness({
-      text: "Continue",
-      workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
-      remoteFixture: { routes, binding },
-      previousTurn: { runStatus: "failed", turnStatus: "running", interruptFailure: true },
-    });
-    const close = vi.fn();
-    const stopJobs = vi.fn(async () => ({
-      attempted: true,
-      confirmed: false,
-      stoppedJobIds: [],
-    }));
-    routes.bind(
-      harness.projection().thread.id,
-      binding,
-      { close, handle: async () => undefined, stopJobs },
-      harness.projection().runs[0]!.id,
-    );
+effectIt.effect(
+  "freezes the abandoned remote proxy early and surfaces both recovery failures",
+  () =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:project",
+        runnerId: "fixture",
+        access: "write",
+      };
+      const routes = new RemoteBinding.RemoteRoutes();
+      const order: Array<string> = [];
+      let routeDuringInterrupt: ReturnType<RemoteBinding.RemoteRoutes["get"]> | "unset" = "unset";
+      let writerBlockedDuringInterrupt = false;
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+        remoteFixture: { routes, binding },
+        previousTurn: {
+          runStatus: "failed",
+          turnStatus: "running",
+          interruptFailure: true,
+          onInterruptTurn: () => {
+            order.push("interruptTurn");
+            routeDuringInterrupt = routes.get(harness.projection().thread.id);
+            try {
+              routes.bind(ThreadId.make("other-writer-during-interrupt"), binding, {
+                close: () => {},
+                handle: async () => undefined,
+              });
+            } catch {
+              writerBlockedDuringInterrupt = true;
+            }
+          },
+        },
+      });
+      const close = vi.fn();
+      const fenceStop = vi.fn(() => {
+        order.push("fenceStop");
+      });
+      const stopDetail = "Remote runner did not confirm that wc_job_1 stopped.";
+      const stopJobs = vi.fn(async () => {
+        order.push("stopJobs");
+        return {
+          attempted: true,
+          confirmed: false,
+          stoppedJobIds: [],
+          detail: stopDetail,
+        };
+      });
+      routes.bind(
+        harness.projection().thread.id,
+        binding,
+        { close, fenceStop, handle: async () => undefined, stopJobs },
+        harness.projection().runs[0]!.id,
+      );
 
-    yield* harness.start;
+      yield* harness.start;
 
-    expect(harness.interruptTurn).toHaveBeenCalledOnce();
-    expect(stopJobs).toHaveBeenCalledOnce();
-    expect(harness.startRootRun).not.toHaveBeenCalled();
-    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
-    expect(close).not.toHaveBeenCalled();
-  }),
+      expect(order.slice(0, 2)).toEqual(["fenceStop", "interruptTurn"]);
+      expect(order).toContain("stopJobs");
+      expect(routeDuringInterrupt).toBeNull();
+      expect(writerBlockedDuringInterrupt).toBe(true);
+      expect(harness.interruptTurn).toHaveBeenCalledOnce();
+      expect(stopJobs).toHaveBeenCalledOnce();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(close).not.toHaveBeenCalled();
+      expect(routes.get(harness.projection().thread.id)).toBeNull();
+      expect(routes.hasUnconfirmedStop(harness.projection().thread.id)).toBe(true);
+      expect(() =>
+        routes.bind(ThreadId.make("other-writer-after-failure"), binding, {
+          close: () => {},
+          handle: async () => undefined,
+        }),
+      ).toThrow(/busy/i);
+      const errorItem = harness.projection().turnItems.findLast((item) => item.type === "error");
+      expect(errorItem?.type).toBe("error");
+      if (errorItem?.type === "error") {
+        expect(errorItem.failure?.message).toContain("provider interrupt failed");
+        expect(errorItem.failure?.message).toContain(stopDetail);
+      }
+    }),
+);
+
+effectIt.effect(
+  "surfaces both abandoned-turn recovery failures on retry without dropping the writer lock",
+  () =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:project",
+        runnerId: "fixture",
+        access: "write",
+      };
+      const routes = new RemoteBinding.RemoteRoutes();
+      const order: Array<string> = [];
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+        remoteFixture: { routes, binding },
+        previousTurn: {
+          runStatus: "failed",
+          turnStatus: "running",
+          interruptFailure: true,
+          onInterruptTurn: () => {
+            order.push("interruptTurn");
+          },
+        },
+      });
+      const close = vi.fn();
+      const fenceStop = vi.fn(() => {
+        order.push("fenceStop");
+      });
+      const stopDetail = "Remote runner did not confirm that wc_job_2 stopped.";
+      const stopJobs = vi.fn(async () => {
+        order.push("stopJobs");
+        return {
+          attempted: true,
+          confirmed: false,
+          stoppedJobIds: [],
+          detail: stopDetail,
+        };
+      });
+      routes.bind(
+        harness.projection().thread.id,
+        binding,
+        { close, fenceStop, handle: async () => undefined, stopJobs },
+        harness.projection().runs[0]!.id,
+      );
+
+      const error = yield* harness.startWithRetry.pipe(Effect.flip);
+
+      expect(order.slice(0, 2)).toEqual(["fenceStop", "interruptTurn"]);
+      expect(stopJobs).toHaveBeenCalledOnce();
+      expect(error._tag).toBe("ProviderTurnStartError");
+      expect(error.cause).toBeInstanceOf(AggregateError);
+      if (error.cause instanceof AggregateError) {
+        expect(error.cause.errors).toHaveLength(2);
+        expect(error.cause.message).toContain("provider interrupt failed");
+        expect(error.cause.message).toContain(stopDetail);
+      }
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+      expect(close).not.toHaveBeenCalled();
+      expect(() =>
+        routes.bind(ThreadId.make("other-writer-on-retry"), binding, {
+          close: () => {},
+          handle: async () => undefined,
+        }),
+      ).toThrow(/busy/i);
+    }),
+);
+
+effectIt.effect(
+  "keeps the writer lock and reports only provider failure when abandoned runner stop confirms",
+  () =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:project",
+        runnerId: "fixture",
+        access: "write",
+      };
+      const routes = new RemoteBinding.RemoteRoutes();
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+        remoteFixture: { routes, binding },
+        previousTurn: { runStatus: "failed", turnStatus: "running", interruptFailure: true },
+      });
+      const close = vi.fn();
+      const fenceStop = vi.fn();
+      const stopJobs = vi.fn(async () => ({
+        attempted: true,
+        confirmed: true,
+        stoppedJobIds: ["wc_job_3"],
+      }));
+      routes.bind(
+        harness.projection().thread.id,
+        binding,
+        { close, fenceStop, handle: async () => undefined, stopJobs },
+        harness.projection().runs[0]!.id,
+      );
+
+      yield* harness.start;
+
+      expect(fenceStop).toHaveBeenCalled();
+      expect(stopJobs).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      expect(routes.get(harness.projection().thread.id)).toBeNull();
+      expect(() =>
+        routes.bind(ThreadId.make("other-writer-after-confirmed-stop"), binding, {
+          close: () => {},
+          handle: async () => undefined,
+        }),
+      ).toThrow(/busy/i);
+      const errorItem = harness.projection().turnItems.findLast((item) => item.type === "error");
+      expect(errorItem?.type).toBe("error");
+      if (errorItem?.type === "error") {
+        expect(errorItem.failure?.message).toBe("provider interrupt failed");
+      }
+    }),
+);
+
+effectIt.effect(
+  "does not freeze or stop a remote route owned by a different run during abandoned-turn recovery",
+  () =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:project",
+        runnerId: "fixture",
+        access: "write",
+      };
+      const routes = new RemoteBinding.RemoteRoutes();
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+        remoteFixture: { routes, binding },
+        previousTurn: { runStatus: "failed", turnStatus: "running", interruptFailure: true },
+      });
+      const close = vi.fn();
+      const fenceStop = vi.fn();
+      const stopJobs = vi.fn(async () => ({
+        attempted: true,
+        confirmed: false,
+        stoppedJobIds: [],
+      }));
+      const foreignProxy = { close, fenceStop, handle: async () => undefined, stopJobs };
+      routes.bind(
+        harness.projection().thread.id,
+        binding,
+        foreignProxy,
+        RunId.make("run:newer-owner"),
+      );
+
+      yield* harness.start;
+
+      expect(fenceStop).not.toHaveBeenCalled();
+      expect(stopJobs).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+      expect(routes.get(harness.projection().thread.id)).toBe(foreignProxy);
+    }),
 );
 
 effectIt.effect("retries abandoned-turn cleanup without failing the continuation early", () =>

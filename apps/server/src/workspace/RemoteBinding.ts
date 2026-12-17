@@ -148,6 +148,7 @@ interface RouteEntry {
   readonly lease: symbol;
   readonly ownerRunId: RunId | undefined;
   released: boolean;
+  fenced: boolean;
   stopping: Promise<RemoteStopResult> | undefined;
   unconfirmedStop: boolean;
 }
@@ -216,7 +217,24 @@ export class RemoteRoutes {
   private readonly writers = new Map<string, symbol>();
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
-    return entry === undefined ? undefined : entry === null ? null : entry.proxy;
+    return entry === undefined ? undefined : entry === null || entry.fenced ? null : entry.proxy;
+  }
+  private fenceEntry(entry: RouteEntry): void {
+    if (entry.fenced) return;
+    entry.fenced = true;
+    entry.proxy.fenceStop?.();
+  }
+  fenceIfOwned(thread: ThreadId, predicate: (ownerRunId: RunId | undefined) => boolean): boolean {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    if (!entry || !predicate(entry.ownerRunId)) {
+      return false;
+    }
+    this.fenceEntry(entry);
+    return true;
   }
   hasActiveRoute(thread: ThreadId): boolean {
     const entry = this.routes.get(thread);
@@ -273,7 +291,7 @@ export class RemoteRoutes {
       return;
     }
     active.released = true;
-    active.proxy.fenceStop?.();
+    this.fenceEntry(active);
     active.proxy.close();
     this.routes.set(thread, null);
     if (this.pendingStopEntries.get(thread)?.lease === active.lease) {
@@ -292,7 +310,7 @@ export class RemoteRoutes {
     }
   }
   private stopRouteEntry(thread: ThreadId, entry: RouteEntry): Promise<RemoteStopResult> {
-    entry.proxy.fenceStop?.();
+    this.fenceEntry(entry);
     if (!entry.stopping) {
       entry.stopping = (
         entry.proxy.stopJobs ? entry.proxy.stopJobs() : Promise.resolve(NOOP_STOP_RESULT)
@@ -436,6 +454,7 @@ export class RemoteRoutes {
       lease,
       ownerRunId,
       released: false,
+      fenced: false,
       stopping: undefined,
       unconfirmedStop: false,
     };
@@ -443,7 +462,7 @@ export class RemoteRoutes {
     return () => {
       if (entry.released) return;
       entry.released = true;
-      proxy.fenceStop?.();
+      this.fenceEntry(entry);
       proxy.close();
       // Only clear if this lease still owns the route/writer lock so stale attempts cannot evict newer ones.
       if (this.routes.get(thread)?.lease === lease) this.routes.set(thread, null);
