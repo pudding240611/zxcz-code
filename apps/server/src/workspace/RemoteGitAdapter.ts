@@ -220,6 +220,67 @@ function findAllArrowPositions(text: string, arrow: string): number[] {
   return positions;
 }
 
+function renderGitRenameStat(oldPath: string, newPath: string): string {
+  let prefixEnd = 0;
+  const minLen = Math.min(oldPath.length, newPath.length);
+  for (let i = 0; i < minLen && oldPath.charCodeAt(i) === newPath.charCodeAt(i); i += 1) {
+    if (oldPath.charAt(i) === "/") {
+      prefixEnd = i + 1;
+    }
+  }
+  let suffixLen = 0;
+  const maxSuffix = minLen - Math.max(0, prefixEnd - 1);
+  for (let i = 1; i <= maxSuffix; i += 1) {
+    const oldCh = oldPath.charAt(oldPath.length - i);
+    const newCh = newPath.charAt(newPath.length - i);
+    if (oldCh !== newCh) break;
+    if (oldCh === "/") {
+      suffixLen = i;
+    }
+  }
+  if (prefixEnd === 0 && suffixLen === 0) {
+    return `${oldPath} => ${newPath}`;
+  }
+  const prefix = oldPath.slice(0, prefixEnd);
+  const suffix = suffixLen > 0 ? oldPath.slice(oldPath.length - suffixLen) : "";
+  const oldMidEnd = Math.max(prefixEnd, oldPath.length - suffixLen);
+  const newMidEnd = Math.max(prefixEnd, newPath.length - suffixLen);
+  const oldMid = oldPath.slice(prefixEnd, oldMidEnd);
+  const newMid = newPath.slice(prefixEnd, newMidEnd);
+  return `${prefix}{${oldMid} => ${newMid}}${suffix}`;
+}
+
+function matchAbbreviatedStatPath(
+  field: string,
+  knownStatusPaths: ReadonlySet<string>,
+  knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
+): string | null {
+  const rawSuffix = field.slice(3);
+  if (rawSuffix.length === 0) return null;
+  const unquotedSuffix = rawSuffix.endsWith('"')
+    ? unquoteGitPatchPath(rawSuffix.slice(0, -1))
+    : null;
+  const matches = new Set<string>();
+  for (const statusPath of knownStatusPaths) {
+    if (
+      (statusPath.length > rawSuffix.length && statusPath.endsWith(rawSuffix)) ||
+      (unquotedSuffix !== null &&
+        unquotedSuffix.length > 0 &&
+        statusPath.length >= unquotedSuffix.length &&
+        statusPath.endsWith(unquotedSuffix))
+    ) {
+      matches.add(statusPath);
+    }
+  }
+  for (const rename of knownRenames) {
+    const rendered = renderGitRenameStat(rename.oldPath, rename.newPath);
+    if (rendered.length > rawSuffix.length && rendered.endsWith(rawSuffix)) {
+      matches.add(rename.newPath);
+    }
+  }
+  return matches.size === 1 ? (matches.values().next().value ?? null) : null;
+}
+
 function findBraceRenameSpans(
   field: string,
 ): Array<{ readonly open: number; readonly close: number }> {
@@ -247,7 +308,7 @@ function parseDiffStatPath(
   rawField: string,
   knownStatusPaths: ReadonlySet<string>,
   knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
-): string {
+): string | null {
   const field = rawField.trim();
   if (
     field.length >= 2 &&
@@ -259,6 +320,19 @@ function parseDiffStatPath(
   }
   if (knownStatusPaths.has(field)) {
     return field;
+  }
+  if (field.startsWith("...")) {
+    return matchAbbreviatedStatPath(field, knownStatusPaths, knownRenames);
+  }
+  if (knownRenames.length > 0) {
+    const exactRenames = knownRenames.filter(
+      (rename) =>
+        renderGitRenameStat(rename.oldPath, rename.newPath) === field ||
+        `${rename.oldPath} => ${rename.newPath}` === field,
+    );
+    if (exactRenames.length === 1) {
+      return exactRenames[0]!.newPath;
+    }
   }
   if (field.startsWith('"')) {
     const end = findQuotedTokenEnd(field);
@@ -660,7 +734,7 @@ export function parseReadWorkspaceChangesOutput(text: string): {
   const stats = new Map<string, { insertions: number; deletions: number }>();
   for (const entry of rawStats) {
     const filePath = parseDiffStatPath(entry.rawPath, knownStatusPaths, knownRenames);
-    if (isSafeRelativePath(filePath)) {
+    if (filePath !== null && isSafeRelativePath(filePath)) {
       stats.set(filePath, { insertions: entry.insertions, deletions: entry.deletions });
     }
   }

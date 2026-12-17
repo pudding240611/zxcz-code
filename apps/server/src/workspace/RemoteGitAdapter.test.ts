@@ -3273,6 +3273,7 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
     [
       "## main...origin/main",
       "RM src/old.ts -> src/new.ts",
+      "RM src/old -> src/new}.ts",
       "R  src/{v1}/old.ts -> src/{v1}/new.ts",
       'R  old -> "new{a => b}.ts"',
       'R  "src/{a => b}/old.ts" -> "src/{a => b}/new.ts"',
@@ -3291,6 +3292,7 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
       '?? "untracked \\"q\\" caf\\303\\251.ts"',
       '?? "\\056\\056/escape.ts"',
       " src/{old.ts => new.ts} | 3 ++-",
+      " src/{old => new}.ts} | 1 +",
       " src/{v1}/{old.ts => new.ts} | 0",
       " old => new{a => b}.ts | 0",
       " src/{a => b}/{old.ts => new.ts} | 0",
@@ -3312,6 +3314,7 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
   expect(wc.branch).toBe("main");
   expect(wc.files).toEqual([
     { path: "src/new.ts", insertions: 2, deletions: 1 },
+    { path: "src/new}.ts", insertions: 1, deletions: 0 },
     { path: "src/{v1}/new.ts", insertions: 0, deletions: 0 },
     { path: "new{a => b}.ts", insertions: 0, deletions: 0 },
     { path: "src/{a => b}/new.ts", insertions: 0, deletions: 0 },
@@ -3329,7 +3332,50 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
     { path: "c -> d.ts", insertions: 0, deletions: 0 },
     { path: 'untracked "q" café.ts', insertions: 0, deletions: 0 },
   ]);
-  expect(wc.insertions).toBe(8);
+  expect(wc.insertions).toBe(9);
+  expect(wc.deletions).toBe(2);
+});
+
+it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbreviations without inventing phantom files", () => {
+  const longBase = `${"0".repeat(90)}001.ts`;
+  const longDirFile = "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/file.ts";
+  const longRenameOld =
+    "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/old.ts";
+  const longRenameNew =
+    "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/new.ts";
+  const longQuotedTail = `${"k".repeat(70)}.ts`;
+  const longQuotedPath = `src/café/${longQuotedTail}`;
+  const ambigTail = `${"z".repeat(80)}.ts`;
+  const ambig1 = `src/ambig1/${ambigTail}`;
+  const ambig2 = `src/ambig2/${ambigTail}`;
+
+  const wc = parseReadWorkspaceChangesOutput(
+    [
+      "## main",
+      ` M ${longBase}`,
+      ` M ${longDirFile}`,
+      `RM ${longRenameOld} -> ${longRenameNew}`,
+      ` M "src/caf\\303\\251/${longQuotedTail}"`,
+      ` M ${ambig1}`,
+      ` M ${ambig2}`,
+      ` ...${longBase.slice(28)} | 2 +-`,
+      " .../e/very-long-directory-name-one/very-long-directory-name-two/file.ts | 1 +",
+      " .../very-long-directory-name-two/{old.ts => new.ts} | 3 ++-",
+      ` ...${longQuotedTail.slice(5)}" | 1 +`,
+      ` ...${ambigTail.slice(12)} | 4 ++++`,
+      ` ...${ambigTail.slice(12)} | 2 --`,
+    ].join("\n"),
+  );
+
+  expect(wc.files).toEqual([
+    { path: longBase, insertions: 1, deletions: 1 },
+    { path: longDirFile, insertions: 1, deletions: 0 },
+    { path: longRenameNew, insertions: 2, deletions: 1 },
+    { path: longQuotedPath, insertions: 1, deletions: 0 },
+    { path: ambig1, insertions: 0, deletions: 0 },
+    { path: ambig2, insertions: 0, deletions: 0 },
+  ]);
+  expect(wc.insertions).toBe(5);
   expect(wc.deletions).toBe(2);
 });
 
