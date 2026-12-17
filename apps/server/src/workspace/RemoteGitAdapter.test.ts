@@ -3358,6 +3358,54 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
   expect(wc.deletions).toBe(4);
 });
 
+it("reconciles repeated diffstat labels across colliding tracked literal files and renames", () => {
+  const wc = parseReadWorkspaceChangesOutput(
+    [
+      "## main",
+      ' M "a => b"',
+      "RM a -> b",
+      "R  z -> c",
+      ' M "z => c"',
+      "RM src/old.ts -> src/new.ts",
+      ' M "src/{old.ts => new.ts}"',
+      ' M "p => q => r"',
+      'RM p -> "q => r"',
+      'RM "p => q" -> r',
+      ' M "x => y"',
+      "RD x -> y",
+      " a => b | 1 +",
+      " a => b | 1 +",
+      " z => c | 1 +",
+      " z => c | 3 +++",
+      " src/{old.ts => new.ts} | 2 +-",
+      " src/{old.ts => new.ts} | 3 +++",
+      " p => q => r | 1 +",
+      " p => q => r | 2 ++",
+      " p => q => r | 3 +++",
+      " x | 4 ----",
+      " x => y | 1 +",
+      " 11 files changed, 17 insertions(+), 5 deletions(-)",
+    ].join("\n"),
+  );
+
+  expect(wc.files).toEqual([
+    { path: "a => b", insertions: 1, deletions: 0 },
+    { path: "b", insertions: 1, deletions: 0 },
+    { path: "c", insertions: 1, deletions: 0 },
+    { path: "z => c", insertions: 3, deletions: 0 },
+    { path: "src/new.ts", insertions: 1, deletions: 1 },
+    { path: "src/{old.ts => new.ts}", insertions: 3, deletions: 0 },
+    { path: "p => q => r", insertions: 1, deletions: 0 },
+    { path: "q => r", insertions: 2, deletions: 0 },
+    { path: "r", insertions: 3, deletions: 0 },
+    { path: "x", insertions: 0, deletions: 4 },
+    { path: "x => y", insertions: 1, deletions: 0 },
+    { path: "y", insertions: 0, deletions: 0 },
+  ]);
+  expect(wc.insertions).toBe(17);
+  expect(wc.deletions).toBe(5);
+});
+
 it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbreviations without inventing phantom files", () => {
   const longBase = `${"0".repeat(90)}001.ts`;
   const longDirFile = "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/file.ts";

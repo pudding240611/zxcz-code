@@ -250,6 +250,16 @@ function renderGitRenameStat(oldPath: string, newPath: string): string {
   return `${prefix}{${oldMid} => ${newMid}}${suffix}`;
 }
 
+interface KnownTrackedRename {
+  readonly oldPath: string;
+  readonly newPath: string;
+  readonly worktreeDeleted: boolean;
+}
+
+function compareGitPathsUtf8(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+}
+
 function matchAbbreviatedStatPath(
   field: string,
   knownStatusPaths: ReadonlySet<string>,
@@ -304,45 +314,29 @@ function findBraceRenameSpans(
   return spans;
 }
 
-function parseDiffStatPath(
-  rawField: string,
-  knownDiffStatPaths: ReadonlySet<string>,
-  knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
-  rejectedUnsafeStatusPaths: ReadonlySet<string>,
-): string | null {
-  // Leading spaces after the single diffstat indent belong to the filename and must survive validation.
-  const field = rawField;
-  if (
-    field.length >= 2 &&
-    field.startsWith('"') &&
-    field.endsWith('"') &&
-    findQuotedTokenEnd(field) === field.length - 1
-  ) {
-    return unquoteGitPatchPath(field);
-  }
-  if (knownDiffStatPaths.has(field)) {
-    return field;
-  }
-  if (field.startsWith("...")) {
-    return matchAbbreviatedStatPath(field, knownDiffStatPaths, knownRenames);
-  }
-  if (knownRenames.length > 0) {
-    const exactRenames = knownRenames.filter(
-      (rename) =>
-        renderGitRenameStat(rename.oldPath, rename.newPath) === field ||
-        `${rename.oldPath} => ${rename.newPath}` === field,
-    );
-    if (exactRenames.length === 1) {
-      return exactRenames[0]!.newPath;
-    }
-  }
-  if (rejectedUnsafeStatusPaths.has(field)) {
-    return null;
-  }
+function extractDiffStatRenameCandidates(field: string): {
+  readonly quotedCandidates: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>;
+  readonly braceCandidates: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>;
+  readonly topCandidates: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>;
+} {
+  const quotedCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
   if (field.startsWith('"')) {
     const end = findQuotedTokenEnd(field);
     if (end !== -1 && field.slice(end + 1).startsWith(" => ")) {
-      return unquoteIfGitQuoted(field.slice(end + 5));
+      quotedCandidates.push({
+        oldPath: unquoteGitPatchPath(field.slice(0, end + 1)),
+        newPath: unquoteIfGitQuoted(field.slice(end + 5)),
+      });
+    }
+  } else if (field.endsWith('"')) {
+    for (const pos of findAllArrowPositions(field, " => ")) {
+      const rightRaw = field.slice(pos + 4);
+      if (rightRaw.startsWith('"') && findQuotedTokenEnd(rightRaw) === rightRaw.length - 1) {
+        quotedCandidates.push({
+          oldPath: field.slice(0, pos),
+          newPath: unquoteGitPatchPath(rightRaw),
+        });
+      }
     }
   }
   const braceCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
@@ -367,6 +361,83 @@ function parseDiffStatPath(
       oldPath: unquoteIfGitQuoted(field.slice(0, pos)),
       newPath: unquoteIfGitQuoted(field.slice(pos + 4)),
     });
+  }
+  return { quotedCandidates, braceCandidates, topCandidates };
+}
+
+function findMatchingTrackedDiffStatPaths(
+  field: string,
+  knownDiffStatPaths: ReadonlySet<string>,
+  knownRenames: ReadonlyArray<KnownTrackedRename>,
+  rawStatLabels: ReadonlySet<string>,
+): {
+  readonly livePaths: ReadonlyArray<string>;
+  readonly allPaths: ReadonlyArray<string>;
+} {
+  if (
+    field.length >= 2 &&
+    field.startsWith('"') &&
+    field.endsWith('"') &&
+    findQuotedTokenEnd(field) === field.length - 1
+  ) {
+    const unquoted = unquoteGitPatchPath(field);
+    const matched = knownDiffStatPaths.has(unquoted) ? [unquoted] : [];
+    return { livePaths: matched, allPaths: matched };
+  }
+  const liveSet = new Set<string>();
+  const allSet = new Set<string>();
+  if (knownDiffStatPaths.has(field)) {
+    liveSet.add(field);
+    allSet.add(field);
+  }
+  if (knownRenames.length > 0) {
+    const { quotedCandidates, braceCandidates } = extractDiffStatRenameCandidates(field);
+    const structuredCandidates = [...quotedCandidates, ...braceCandidates];
+    for (const rename of knownRenames) {
+      const rendered = renderGitRenameStat(rename.oldPath, rename.newPath);
+      const matches =
+        rendered === field ||
+        structuredCandidates.some(
+          (cand) => cand.oldPath === rename.oldPath && cand.newPath === rename.newPath,
+        ) ||
+        (`${rename.oldPath} => ${rename.newPath}` === field && !rawStatLabels.has(rendered));
+      if (matches) {
+        allSet.add(rename.newPath);
+        if (!rename.worktreeDeleted) {
+          liveSet.add(rename.newPath);
+        }
+      }
+    }
+  }
+  return {
+    livePaths: Array.from(liveSet).sort(compareGitPathsUtf8),
+    allPaths: Array.from(allSet).sort(compareGitPathsUtf8),
+  };
+}
+
+function parseFallbackDiffStatPath(
+  rawField: string,
+  knownDiffStatPaths: ReadonlySet<string>,
+  knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
+  rejectedUnsafeStatusPaths: ReadonlySet<string>,
+): string | null {
+  // Leading spaces after the single diffstat indent belong to the filename and must survive validation.
+  const field = rawField;
+  if (
+    field.length >= 2 &&
+    field.startsWith('"') &&
+    field.endsWith('"') &&
+    findQuotedTokenEnd(field) === field.length - 1
+  ) {
+    return unquoteGitPatchPath(field);
+  }
+  if (rejectedUnsafeStatusPaths.has(field)) {
+    return null;
+  }
+  const { quotedCandidates, braceCandidates, topCandidates } =
+    extractDiffStatRenameCandidates(field);
+  if (quotedCandidates.length > 0) {
+    return quotedCandidates[0]!.newPath;
   }
   const allCandidates = [...braceCandidates, ...topCandidates];
   if (allCandidates.length === 0) {
@@ -672,7 +743,8 @@ export function parseReadWorkspaceChangesOutput(text: string): {
   const knownDiffStatPaths = new Set<string>();
   const rejectedUnsafeStatusPaths = new Set<string>();
   const rejectedRightTrimmedPaths = new Set<string>();
-  const knownRenames: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
+  const rejectedRightTrimmedRenameLabels = new Set<string>();
+  const knownRenames: KnownTrackedRename[] = [];
 
   for (const line of lines) {
     if (line.startsWith("## ")) {
@@ -729,7 +801,11 @@ export function parseReadWorkspaceChangesOutput(text: string): {
         if (statusCode !== "??" && statusCode !== "!!") {
           knownDiffStatPaths.add(parsedStatus.path);
           if (parsedStatus.oldPath) {
-            knownRenames.push({ oldPath: parsedStatus.oldPath, newPath: parsedStatus.path });
+            knownRenames.push({
+              oldPath: parsedStatus.oldPath,
+              newPath: parsedStatus.path,
+              worktreeDeleted: statusCode.endsWith("D"),
+            });
           }
         }
       } else if (parsedStatus.path && statusCode !== "??" && statusCode !== "!!") {
@@ -738,6 +814,12 @@ export function parseReadWorkspaceChangesOutput(text: string): {
         if (rightTrimmed !== parsedStatus.path) {
           rejectedUnsafeStatusPaths.add(rightTrimmed);
           rejectedRightTrimmedPaths.add(rightTrimmed);
+          if (parsedStatus.oldPath) {
+            rejectedRightTrimmedRenameLabels.add(
+              renderGitRenameStat(parsedStatus.oldPath, rightTrimmed),
+            );
+            rejectedRightTrimmedRenameLabels.add(`${parsedStatus.oldPath} => ${rightTrimmed}`);
+          }
         }
       }
       continue;
@@ -751,14 +833,66 @@ export function parseReadWorkspaceChangesOutput(text: string): {
     return { branch: null, nonGitProject: true, files: [], insertions: 0, deletions: 0 };
   }
 
-  const stats = new Map<string, { insertions: number; deletions: number }>();
+  const rawStatCounts = new Map<string, number>();
   for (const entry of rawStats) {
-    const filePath = parseDiffStatPath(
-      entry.rawPath,
+    rawStatCounts.set(entry.rawPath, (rawStatCounts.get(entry.rawPath) ?? 0) + 1);
+  }
+  const rawStatLabels = new Set(rawStatCounts.keys());
+  const resolvedTargetsByLabel = new Map<string, ReadonlyArray<string | null>>();
+  for (const [rawPath, rowCount] of rawStatCounts) {
+    if (rawPath.startsWith("...")) {
+      const matched = matchAbbreviatedStatPath(rawPath, knownDiffStatPaths, knownRenames);
+      resolvedTargetsByLabel.set(
+        rawPath,
+        Array.from({ length: rowCount }, () => matched),
+      );
+      continue;
+    }
+    const { livePaths, allPaths } = findMatchingTrackedDiffStatPaths(
+      rawPath,
       knownDiffStatPaths,
       knownRenames,
-      rejectedUnsafeStatusPaths,
+      rawStatLabels,
     );
+    if (allPaths.length === 1) {
+      const singleTarget =
+        rowCount > 1 &&
+        (rejectedUnsafeStatusPaths.has(rawPath) || rejectedRightTrimmedRenameLabels.has(rawPath))
+          ? null
+          : allPaths[0]!;
+      resolvedTargetsByLabel.set(
+        rawPath,
+        Array.from({ length: rowCount }, () => singleTarget),
+      );
+    } else if (allPaths.length >= 2) {
+      // Git sorts diffstat rows by destination path in UTF-8 byte order, matching sorted tracked targets.
+      const aligned =
+        rowCount === livePaths.length
+          ? livePaths
+          : rowCount === allPaths.length
+            ? allPaths
+            : Array.from({ length: rowCount }, () => null);
+      resolvedTargetsByLabel.set(rawPath, aligned);
+    } else {
+      const fallback = parseFallbackDiffStatPath(
+        rawPath,
+        knownDiffStatPaths,
+        knownRenames,
+        rejectedUnsafeStatusPaths,
+      );
+      resolvedTargetsByLabel.set(
+        rawPath,
+        Array.from({ length: rowCount }, () => fallback),
+      );
+    }
+  }
+
+  const stats = new Map<string, { insertions: number; deletions: number }>();
+  const nextRowIndexByLabel = new Map<string, number>();
+  for (const entry of rawStats) {
+    const rowIndex = nextRowIndexByLabel.get(entry.rawPath) ?? 0;
+    nextRowIndexByLabel.set(entry.rawPath, rowIndex + 1);
+    const filePath = resolvedTargetsByLabel.get(entry.rawPath)?.[rowIndex] ?? null;
     if (
       filePath !== null &&
       isSafeRelativePath(filePath) &&
