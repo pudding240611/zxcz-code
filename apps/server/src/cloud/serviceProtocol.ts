@@ -1,4 +1,5 @@
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
+import { preferredZxczEnvValue } from "@t3tools/shared/zxczEnv";
 
 // Protocol 4 launchers coordinate selection writes and reconcile the unit. A remote update
 // replaces only the child, so an installed protocol-3 launcher stays until a local update or
@@ -74,9 +75,10 @@ export function serviceUnitEnvironmentValueOf(
 }
 
 export function serviceUnitBaseDirOf(contents: string): string | undefined {
-  const unix =
-    serviceUnitEnvironmentValueOf(contents, "ZXCZ_HOME") ??
-    serviceUnitEnvironmentValueOf(contents, "T3CODE_HOME");
+  const unix = preferredZxczEnvValue(
+    serviceUnitEnvironmentValueOf(contents, "ZXCZ_HOME"),
+    serviceUnitEnvironmentValueOf(contents, "T3CODE_HOME"),
+  );
   if (unix !== undefined) return unix;
   const task = /<Arguments>[^<]* "--base-dir" "([^"]*)"/.exec(contents)?.[1];
   return task === undefined ? undefined : unquoteWindowsArgument(task);

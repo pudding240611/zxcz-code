@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./zxczEnv": {
+      "types": "./src/zxczEnv.ts",
+      "import": "./src/zxczEnv.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"
