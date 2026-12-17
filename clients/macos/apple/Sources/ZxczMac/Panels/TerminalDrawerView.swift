@@ -47,6 +47,32 @@ struct TerminalDrawerView: View {
                 Divider().opacity(0.45)
             }
 
+            if let actionError = controller.actionError {
+                HStack(spacing: 8) {
+                    Image(systemName: "xmark.octagon.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                    Text(actionError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    Button {
+                        controller.dismissActionError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Dismiss error")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.14))
+                Divider().opacity(0.45)
+            }
+
             ScrollViewReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
                     Text(controller.outputBuffer.isEmpty ? " " : controller.outputBuffer)
@@ -71,11 +97,7 @@ struct TerminalDrawerView: View {
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .foregroundStyle(controller.canWrite ? theme.accent : Color.secondary)
                 TextField(
-                    controller.canWrite
-                        ? "Run command in remote terminal… (↩ send)"
-                        : (controller.isCheckoutMismatched
-                            ? "Input disabled (terminal is in a different checkout)"
-                            : "Waiting for terminal checkout verification…"),
+                    controller.inputPlaceholder,
                     text: $commandInput
                 )
                     .textFieldStyle(.plain)
@@ -83,7 +105,7 @@ struct TerminalDrawerView: View {
                     .disabled(!controller.canWrite)
                     .onSubmit { sendCommandLine() }
                 Button("Ctrl+C") {
-                    sendRaw("\u{03}")
+                    controller.sendInterrupt()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -129,7 +151,7 @@ struct TerminalDrawerView: View {
                 .lineLimit(1)
             Spacer()
             Button {
-                clearTerminal()
+                controller.clearTerminal()
             } label: {
                 Image(systemName: "trash")
                     .font(.system(size: 11))
@@ -166,69 +188,35 @@ struct TerminalDrawerView: View {
         controller.attach(
             environmentId: store.activeProfile?.environmentId,
             threadId: threadId,
-            terminalId: "term-1",
             cwd: cwd,
             worktreePath: worktreePath,
             resume: true,
-            transport: CoreTerminalStreamTransport(core: store.core)
+            transport: CoreTerminalStreamTransport(
+                core: store.core,
+                store: store,
+                generation: store.connectionGeneration
+            )
         )
     }
 
     private func sendCommandLine() {
-        guard controller.canWrite else { return }
         let cmd = commandInput
-        commandInput = ""
-        sendRaw(cmd + "\n")
-    }
-
-    private func sendRaw(_ data: String) {
-        guard controller.canWrite,
-              let envId = controller.activeEnvironmentId,
-              let targetThreadId = controller.activeThreadId else { return }
-        let targetTerminalId = controller.terminalId
-        let generation = store.connectionGeneration
-        Task {
-            guard store.connectionGeneration == generation else { return }
-            _ = try? await store.callRpc(
-                "terminal.write",
-                payload: [
-                    "threadId": targetThreadId,
-                    "terminalId": targetTerminalId,
-                    "data": data,
-                ],
-                environmentId: envId,
-                on: generation
-            )
+        if controller.canWrite {
+            commandInput = ""
         }
-    }
-
-    private func clearTerminal() {
-        guard controller.canWrite,
-              let envId = controller.activeEnvironmentId,
-              let targetThreadId = controller.activeThreadId else { return }
-        controller.clearBuffer()
-        let targetTerminalId = controller.terminalId
-        let generation = store.connectionGeneration
-        Task {
-            guard store.connectionGeneration == generation else { return }
-            _ = try? await store.callRpc(
-                "terminal.clear",
-                payload: [
-                    "threadId": targetThreadId,
-                    "terminalId": targetTerminalId,
-                ],
-                environmentId: envId,
-                on: generation
-            )
-        }
+        controller.sendInput(cmd + "\n")
     }
 }
 
 private final class CoreTerminalStreamTransport: TerminalStreamTransport, @unchecked Sendable {
     private let core: T3ClientCore
+    private let store: ClientStore
+    private let generation: UUID
 
-    init(core: T3ClientCore) {
+    init(core: T3ClientCore, store: ClientStore, generation: UUID) {
         self.core = core
+        self.store = store
+        self.generation = generation
     }
 
     func openStream(
@@ -249,6 +237,36 @@ private final class CoreTerminalStreamTransport: TerminalStreamTransport, @unche
 
     func closeStream(streamId: UInt64) {
         core.closeStream(streamId: streamId)
+    }
+
+    func callRpc(
+        environmentId: String,
+        method: String,
+        payloadJson: String
+    ) async throws -> String {
+        let store = self.store
+        let generation = self.generation
+        let valid = await MainActor.run {
+            store.connectionGeneration == generation && store.activeProfile?.environmentId == environmentId
+        }
+        guard valid else {
+            throw CancellationError()
+        }
+        let core = self.core
+        let raw = try await Task.detached(priority: .userInitiated) {
+            try core.callRpcJson(
+                environmentId: environmentId,
+                method: method,
+                payloadJson: payloadJson
+            )
+        }.value
+        let stillValid = await MainActor.run {
+            store.connectionGeneration == generation && store.activeProfile?.environmentId == environmentId
+        }
+        guard stillValid else {
+            throw CancellationError()
+        }
+        return raw
     }
 }
 
