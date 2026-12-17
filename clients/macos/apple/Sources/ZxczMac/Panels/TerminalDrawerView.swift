@@ -8,21 +8,44 @@ struct TerminalDrawerView: View {
 
     let threadId: String
     let cwd: String
+    let worktreePath: String?
     let onClose: () -> Void
 
     @State private var controller = TerminalSessionController()
     @State private var commandInput: String = ""
     @State private var isExpanded: Bool = false
-    @State private var terminalId: String = "term-1"
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
-    private var attachKey: String { "\(store.connectionGeneration.uuidString):\(threadId):\(cwd)" }
+    private var attachKey: String { "\(store.connectionGeneration.uuidString):\(threadId):\(cwd):\(worktreePath ?? "")" }
 
     var body: some View {
         VStack(spacing: 0) {
             Divider()
             headerBar
             Divider().opacity(0.45)
+
+            if let warning = controller.checkoutWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                    Text(warning)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    Button("Open Separate Terminal") {
+                        controller.openSeparateTerminal()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.14))
+                Divider().opacity(0.45)
+            }
 
             ScrollViewReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
@@ -46,23 +69,32 @@ struct TerminalDrawerView: View {
             HStack(spacing: 8) {
                 Text("$")
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundStyle(theme.accent)
-                TextField("Run command in remote terminal… (↩ send)", text: $commandInput)
+                    .foregroundStyle(controller.canWrite ? theme.accent : Color.secondary)
+                TextField(
+                    controller.canWrite
+                        ? "Run command in remote terminal… (↩ send)"
+                        : (controller.isCheckoutMismatched
+                            ? "Input disabled (terminal is in a different checkout)"
+                            : "Waiting for terminal checkout verification…"),
+                    text: $commandInput
+                )
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
+                    .disabled(!controller.canWrite)
                     .onSubmit { sendCommandLine() }
                 Button("Ctrl+C") {
                     sendRaw("\u{03}")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
+                .disabled(!controller.canWrite)
                 .help("Send SIGINT (Ctrl+C)")
                 Button("Send") {
                     sendCommandLine()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
-                .disabled(commandInput.isEmpty && !controller.isRunning)
+                .disabled(!controller.canWrite)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -79,16 +111,16 @@ struct TerminalDrawerView: View {
     private var headerBar: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(controller.isRunning ? Color.green : Color.secondary)
+                .fill(controller.canWrite ? Color.green : (controller.isCheckoutMismatched ? Color.orange : Color.secondary))
                 .frame(width: 7, height: 7)
             Image(systemName: "terminal")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Text("Terminal")
                 .font(.system(size: 12, weight: .semibold))
-            Text(cwd)
+            Text(controller.displayedCheckoutPath)
                 .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(controller.isCheckoutMismatched ? Color.orange : Color.secondary)
                 .lineLimit(1)
                 .truncationMode(.head)
             Text("· \(controller.statusText)")
@@ -103,6 +135,7 @@ struct TerminalDrawerView: View {
                     .font(.system(size: 11))
             }
             .buttonStyle(.borderless)
+            .disabled(!controller.canWrite)
             .help("Clear terminal")
 
             Button {
@@ -133,39 +166,60 @@ struct TerminalDrawerView: View {
         controller.attach(
             environmentId: store.activeProfile?.environmentId,
             threadId: threadId,
-            terminalId: terminalId,
+            terminalId: "term-1",
             cwd: cwd,
+            worktreePath: worktreePath,
+            resume: true,
             transport: CoreTerminalStreamTransport(core: store.core)
         )
     }
 
     private func sendCommandLine() {
+        guard controller.canWrite else { return }
         let cmd = commandInput
         commandInput = ""
         sendRaw(cmd + "\n")
     }
 
     private func sendRaw(_ data: String) {
-        let targetThreadId = threadId
-        let targetTerminalId = terminalId
+        guard controller.canWrite,
+              let envId = controller.activeEnvironmentId,
+              let targetThreadId = controller.activeThreadId else { return }
+        let targetTerminalId = controller.terminalId
+        let generation = store.connectionGeneration
         Task {
-            _ = try? await store.callRpc("terminal.write", payload: [
-                "threadId": targetThreadId,
-                "terminalId": targetTerminalId,
-                "data": data,
-            ])
+            guard store.connectionGeneration == generation else { return }
+            _ = try? await store.callRpc(
+                "terminal.write",
+                payload: [
+                    "threadId": targetThreadId,
+                    "terminalId": targetTerminalId,
+                    "data": data,
+                ],
+                environmentId: envId,
+                on: generation
+            )
         }
     }
 
     private func clearTerminal() {
+        guard controller.canWrite,
+              let envId = controller.activeEnvironmentId,
+              let targetThreadId = controller.activeThreadId else { return }
         controller.clearBuffer()
-        let targetThreadId = threadId
-        let targetTerminalId = terminalId
+        let targetTerminalId = controller.terminalId
+        let generation = store.connectionGeneration
         Task {
-            _ = try? await store.callRpc("terminal.clear", payload: [
-                "threadId": targetThreadId,
-                "terminalId": targetTerminalId,
-            ])
+            guard store.connectionGeneration == generation else { return }
+            _ = try? await store.callRpc(
+                "terminal.clear",
+                payload: [
+                    "threadId": targetThreadId,
+                    "terminalId": targetTerminalId,
+                ],
+                environmentId: envId,
+                on: generation
+            )
         }
     }
 }

@@ -28,8 +28,16 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     let proposal = Gate(), slowOpen = Gate()
     var pairing: Gate?
     var settingsGate: Gate?
+    private var rpcGate: Gate?
     var settingsByEnv: [String: String] = [:]
     var settingsWrites: [(String, String)] = []
+    private var recordedRpcCalls: [(env: String, method: String, payloadJson: String)] = []
+    private var recordedDispatchedMessages: [(env: String, threadId: String, text: String, attachmentsJson: String, dispatchMode: String)] = []
+    var rpcCalls: [(env: String, method: String, payloadJson: String)] { recordsLock.withLock { recordedRpcCalls } }
+    var dispatchedMessages: [(env: String, threadId: String, text: String, attachmentsJson: String, dispatchMode: String)] {
+        recordsLock.withLock { recordedDispatchedMessages }
+    }
+    func setRpcGate(_ gate: Gate?) { recordsLock.withLock { rpcGate = gate } }
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
@@ -129,6 +137,36 @@ private final class Core: T3ClientCore, @unchecked Sendable {
             settingsByEnv[environmentId] = patchJson
         }
         return patchJson
+    }
+    override func callRpcJson(environmentId: String, method: String, payloadJson: String) throws -> String {
+        let gate = recordsLock.withLock { () -> Gate? in
+            recordedRpcCalls.append((env: environmentId, method: method, payloadJson: payloadJson))
+            return rpcGate
+        }
+        gate?.hold()
+        if method == "assets.persistChatAttachments" {
+            return #"{"attachments":[{"id":"persisted-1","type":"image","name":"secret.png","mimeType":"image/png","sizeBytes":3}]}"#
+        }
+        return "{}"
+    }
+    override func dispatchMessageJson(
+        environmentId: String,
+        threadId: String,
+        messageId: String,
+        text: String,
+        attachmentsJson: String,
+        dispatchMode: String,
+        targetRunId: String?
+    ) throws {
+        recordsLock.withLock {
+            recordedDispatchedMessages.append((
+                env: environmentId,
+                threadId: threadId,
+                text: text,
+                attachmentsJson: attachmentsJson,
+                dispatchMode: dispatchMode
+            ))
+        }
     }
 }
 
@@ -579,8 +617,87 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(!store.appendAttachments([shot], on: visitWt))
 }
 
+@MainActor private func checkRichSendBoundToOriginatingEnvironment() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault), b = try seed("B", in: vault)
+    let store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let obsA = core.observers[0]
+    obsA.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+
+    await store.selectThread("t-a")?.value
+    let visitA = store.composer.visit!
+    store.editDraft("secret for A", on: visitA)
+    let secretImage = PendingImageAttachment(id: "img_secret", name: "secret.png", mimeType: "image/png", data: Data([1, 2, 3]))
+    precondition(store.appendAttachments([secretImage], on: visitA))
+
+    // Queue a rich send on A, then switch to profile B before the scheduled Task executes.
+    let queuedSend = store.submitRichMessage(
+        on: visitA,
+        text: "secret for A",
+        dispatchMode: "start_immediately",
+        targetRunId: nil
+    )!
+    store.connectProfile(b)
+    await queuedSend.value
+    precondition(core.rpcCalls.isEmpty, "queued rich upload must make zero calls after profile switch, got: \(core.rpcCalls)")
+    precondition(core.dispatchedMessages.isEmpty, "queued rich send must not dispatch after profile switch")
+    precondition(store.activeProfile == b && store.errorBanner == nil)
+
+    // Also verify switching profile while A's attachment upload is in flight stops dispatch and never touches B.
+    store.connectProfile(a)
+    let obsA2 = core.observers[2]
+    obsA2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+    await store.selectThread("t-a")?.value
+    let visitA2 = store.composer.visit!
+    precondition(store.appendAttachments([secretImage], on: visitA2))
+
+    let uploadGate = Gate()
+    core.setRpcGate(uploadGate)
+    let inFlightSend = store.submitRichMessage(
+        on: visitA2,
+        text: "in-flight A",
+        dispatchMode: "start_immediately",
+        targetRunId: nil
+    )!
+    await uploadGate.waitUntilStarted()
+    store.connectProfile(b)
+    let obsB = core.observers[3]
+    core.setRpcGate(nil)
+    uploadGate.finish()
+    await inFlightSend.value
+    precondition(core.rpcCalls.count == 1 && core.rpcCalls[0].env == "A")
+    precondition(!core.rpcCalls.contains(where: { $0.env == "B" }))
+    precondition(core.dispatchedMessages.isEmpty, "switching profile mid-upload must abort message dispatch")
+    precondition(store.errorBanner == nil)
+
+    // Normal rich send on B uploads and dispatches explicitly to B and clears the draft/attachments.
+    obsB.onConnectionChanged(state: .live(environmentId: "B", serverVersion: "1.0"))
+    await drainObserver()
+    await store.selectThread("t-b")?.value
+    let visitB = store.composer.visit!
+    store.editDraft("hello B", on: visitB)
+    let okImage = PendingImageAttachment(id: "img_b", name: "b.png", mimeType: "image/png", data: Data([4, 5, 6]))
+    precondition(store.appendAttachments([okImage], on: visitB))
+    await store.submitRichMessage(
+        on: visitB,
+        text: "hello B",
+        dispatchMode: "queue_after_active",
+        targetRunId: "run-1"
+    )?.value
+    precondition(core.rpcCalls.count == 2 && core.rpcCalls[1].env == "B" && core.rpcCalls[1].method == "assets.persistChatAttachments")
+    precondition(core.dispatchedMessages.count == 1 && core.dispatchedMessages[0].env == "B" && core.dispatchedMessages[0].threadId == "t-b")
+    precondition(core.dispatchedMessages[0].dispatchMode == "queue_after_active")
+    precondition(store.pendingAttachments(for: visitB).isEmpty && store.composer.text.isEmpty)
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
 try await checkSettingsPermissionsAndWorktree()
-print("Native connection, selection, settings, worktree and durable pairing ownership checks passed.")
+try await checkRichSendBoundToOriginatingEnvironment()
+print("Native connection, selection, settings, worktree, rich-send and durable pairing ownership checks passed.")

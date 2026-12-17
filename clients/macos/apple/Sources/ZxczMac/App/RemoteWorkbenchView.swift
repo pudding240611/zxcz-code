@@ -543,8 +543,9 @@ private struct WorkspaceSessionPane: View {
                 .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .changes:
+                let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId)
                 InlineThreadChanges(
-                    workspaceRoot: store.workspaceRoot(for: threadId),
+                    workspaceRoot: resolvedWorkspaceRoot,
                     initialBranch: store.threadBranch(for: threadId),
                     checkpointDiff: diff,
                     isLoadingCheckpoint: isLoadingDiff,
@@ -553,7 +554,7 @@ private struct WorkspaceSessionPane: View {
                     refreshCheckpoint: { if owns(visit) { refreshDiff() } },
                     selectedFileID: $selectedFileID
                 )
-                .id(visit)
+                .id("\(visit.id.uuidString):\(resolvedWorkspaceRoot ?? "")")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
@@ -576,8 +577,12 @@ private struct WorkspaceSessionPane: View {
 
             composer(visit, runId: thread.activeRunId)
 
-            if showTerminalDrawer, let tid = threadId, let cwd = store.workspaceRoot(for: tid) {
-                TerminalDrawerView(threadId: tid, cwd: cwd) {
+            if showTerminalDrawer, let tid = threadId, let checkout = store.checkoutTarget(for: tid) {
+                TerminalDrawerView(
+                    threadId: tid,
+                    cwd: checkout.path,
+                    worktreePath: checkout.isWorktree ? checkout.path : nil
+                ) {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showTerminalDrawer = false
                     }
@@ -1051,31 +1056,14 @@ private struct WorkspaceSessionPane: View {
         let pendingImages = store.pendingAttachments(for: visit, secondary: secondaryPane)
         // Use the rich path whenever images are attached or user explicitly chose Queue.
         if !pendingImages.isEmpty || (queueIfActive && runId != nil) {
-            guard let started = store.beginRichSend(on: visit, secondary: secondaryPane) else { return }
-            let submission = started.submission
-            let sendImages = started.images
-            let tid = visit.origin.thread
-            let generation = store.connectionGeneration
             let mode = runId == nil ? "start_immediately" : (queueIfActive ? "queue_after_active" : "steer_active")
-            Task {
-                do {
-                    try await store.sendRichMessage(
-                        threadId: tid,
-                        text: text,
-                        images: sendImages,
-                        dispatchMode: mode,
-                        targetRunId: runId
-                    )
-                    if store.connectionGeneration == generation {
-                        store.finishRichSend(submission, cleared: true, sentText: text, secondary: secondaryPane)
-                    }
-                } catch {
-                    if store.connectionGeneration == generation {
-                        store.finishRichSend(submission, cleared: false, sentText: text, secondary: secondaryPane)
-                        store.errorBanner = error.localizedDescription
-                    }
-                }
-            }
+            store.submitRichMessage(
+                on: visit,
+                text: text,
+                dispatchMode: mode,
+                targetRunId: runId,
+                secondary: secondaryPane
+            )
             return
         }
         if isPrimary { store.sendCurrentMessage(on: visit) }

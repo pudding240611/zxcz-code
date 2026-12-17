@@ -131,25 +131,20 @@ struct InlineThreadChanges: View {
     @Binding var selectedFileID: DiffFileID?
 
     @State private var sourceMode: ChangesSourceMode = .workingTree
-    @State private var liveDiff: LiveDiffPreviewResult?
-    @State private var isLoadingLive = false
-    @State private var liveError: String?
-    @State private var gitRefs: [GitRefItem] = []
-    @State private var isGitBusy = false
-    @State private var gitStatusNote: String?
+    @State private var controller = LiveGitChangesController<LiveDiffPreviewResult, GitRefItem>()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var activeDiff: FfiParsedDiff? {
-        sourceMode == .checkpoint ? checkpointDiff : liveDiff?.parsed
+        sourceMode == .checkpoint ? checkpointDiff : controller.liveDiff?.parsed
     }
     private var activeLoading: Bool {
-        sourceMode == .checkpoint ? isLoadingCheckpoint : isLoadingLive
+        sourceMode == .checkpoint ? isLoadingCheckpoint : controller.isLoadingLive
     }
     private var activeError: String? {
-        sourceMode == .checkpoint ? checkpointErrorMessage : liveError
+        sourceMode == .checkpoint ? checkpointErrorMessage : controller.liveError
     }
     private var currentBranchLabel: String {
-        gitRefs.first(where: { $0.current })?.name ?? liveDiff?.headRef ?? initialBranch ?? "Git"
+        controller.gitRefs.first(where: { $0.current })?.name ?? controller.liveDiff?.headRef ?? initialBranch ?? "Git"
     }
 
     var body: some View {
@@ -234,21 +229,22 @@ struct InlineThreadChanges: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
+            controller.setWorkspaceRoot(workspaceRoot)
             if workspaceRoot == nil {
                 sourceMode = .checkpoint
             }
             triggerRefresh()
             loadRefsIfNeeded()
         }
+        .onDisappear {
+            controller.invalidate()
+        }
         .onChange(of: sourceMode) { _, _ in
             selectedFileID = nil
             triggerRefresh()
         }
         .onChange(of: workspaceRoot) { _, updatedRoot in
-            liveDiff = nil
-            liveError = nil
-            gitRefs = []
-            gitStatusNote = nil
+            controller.setWorkspaceRoot(updatedRoot)
             selectedFileID = nil
             if updatedRoot == nil {
                 sourceMode = .checkpoint
@@ -273,7 +269,7 @@ struct InlineThreadChanges: View {
 
             if let cwd = workspaceRoot {
                 Menu {
-                    let localRefs = gitRefs.filter { !$0.isRemote }
+                    let localRefs = controller.gitRefs.filter { !$0.isRemote }
                     if localRefs.isEmpty {
                         Text("No branches loaded")
                     } else {
@@ -306,7 +302,7 @@ struct InlineThreadChanges: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .disabled(!canRefresh || isGitBusy)
+                .disabled(!canRefresh || controller.isGitBusy)
 
                 Button {
                     pullBranch(cwd: cwd)
@@ -315,7 +311,7 @@ struct InlineThreadChanges: View {
                         .labelStyle(.iconOnly)
                 }
                 .buttonStyle(.borderless)
-                .disabled(!canRefresh || isGitBusy)
+                .disabled(!canRefresh || controller.isGitBusy)
                 .help("Git Pull")
             } else {
                 Text("Checkout unavailable")
@@ -329,14 +325,14 @@ struct InlineThreadChanges: View {
                     .foregroundStyle(.secondary)
                 Text("+\(diff.totalAdditions)").foregroundStyle(.green)
                 Text("-\(diff.totalDeletions)").foregroundStyle(.red)
-                if diff.truncated || (liveDiff?.truncated == true && sourceMode != .checkpoint) {
+                if diff.truncated || (controller.liveDiff?.truncated == true && sourceMode != .checkpoint) {
                     Label("Partial", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                         .help("This diff is truncated.")
                 }
             }
 
-            if let note = gitStatusNote {
+            if let note = controller.gitStatusNote {
                 Text(note)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -361,80 +357,67 @@ struct InlineThreadChanges: View {
 
     private func triggerRefresh() {
         if sourceMode == .checkpoint {
+            controller.cancelLiveDiff()
             refreshCheckpoint()
             return
         }
-        guard let cwd = workspaceRoot else { return }
-        isLoadingLive = true
-        liveError = nil
+        guard workspaceRoot != nil else { return }
         let kind = sourceMode.rawValue
-        Task {
-            do {
-                let fetched = try await store.fetchLiveGitDiff(cwd: cwd, sourceKind: kind)
-                guard workspaceRoot == cwd else { return }
-                liveDiff = fetched
-            } catch {
-                guard workspaceRoot == cwd else { return }
-                liveDiff = nil
-                liveError = "Live git diff unavailable: \(error.localizedDescription)"
-            }
-            if workspaceRoot == cwd {
-                isLoadingLive = false
-            }
+        let envId = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        controller.refreshLiveDiff(sourceKind: kind) { cwd, sourceKind in
+            try await store.fetchLiveGitDiff(
+                cwd: cwd,
+                sourceKind: sourceKind,
+                environmentId: envId,
+                on: generation
+            )
         }
     }
 
     private func loadRefsIfNeeded(force: Bool = false) {
-        guard let cwd = workspaceRoot, force || gitRefs.isEmpty else { return }
-        Task {
-            let fetched = await store.fetchGitRefs(cwd: cwd)
-            guard workspaceRoot == cwd else { return }
-            gitRefs = fetched
+        let envId = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        controller.loadRefs(force: force) { cwd in
+            await store.fetchGitRefs(cwd: cwd, environmentId: envId, on: generation)
         }
     }
 
     private func switchBranch(cwd: String, refName: String) {
-        guard workspaceRoot == cwd else { return }
-        isGitBusy = true
-        gitStatusNote = "Switching…"
-        Task {
-            do {
-                try await store.switchGitRef(cwd: cwd, refName: refName)
-                guard workspaceRoot == cwd else { return }
-                gitRefs = await store.fetchGitRefs(cwd: cwd)
-                guard workspaceRoot == cwd else { return }
-                gitStatusNote = "Switched to \(refName)"
+        let envId = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        controller.switchBranch(
+            cwd: cwd,
+            refName: refName,
+            switchRef: { targetCwd, targetRef in
+                try await store.switchGitRef(
+                    cwd: targetCwd,
+                    refName: targetRef,
+                    environmentId: envId,
+                    on: generation
+                )
+            },
+            fetchRefs: { targetCwd in
+                await store.fetchGitRefs(cwd: targetCwd, environmentId: envId, on: generation)
+            },
+            onSwitched: {
                 triggerRefresh()
-            } catch {
-                if workspaceRoot == cwd {
-                    gitStatusNote = "Switch failed"
-                }
             }
-            if workspaceRoot == cwd {
-                isGitBusy = false
-            }
-        }
+        )
     }
 
     private func pullBranch(cwd: String) {
-        guard workspaceRoot == cwd else { return }
-        isGitBusy = true
-        gitStatusNote = "Pulling…"
-        Task {
-            do {
-                try await store.pullGit(cwd: cwd)
-                guard workspaceRoot == cwd else { return }
-                gitStatusNote = "Pulled"
+        let envId = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        controller.pullBranch(
+            cwd: cwd,
+            pull: { targetCwd in
+                try await store.pullGit(cwd: targetCwd, environmentId: envId, on: generation)
+            },
+            onPulled: {
                 triggerRefresh()
-            } catch {
-                if workspaceRoot == cwd {
-                    gitStatusNote = "Pull failed"
-                }
             }
-            if workspaceRoot == cwd {
-                isGitBusy = false
-            }
-        }
+        )
     }
 }
 

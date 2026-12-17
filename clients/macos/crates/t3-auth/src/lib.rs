@@ -266,7 +266,7 @@ const LEGACY_SCOPE_PARENTS: &[(&str, &str)] = &[
     ("providers:manage", "orchestration:operate"),
     ("environment:maintain", "orchestration:operate"),
     ("preview:operate", "orchestration:operate"),
-    ("source_control:write", "orchestration:operate"),
+    ("source-control:write", "orchestration:operate"),
     ("filesystem:write", "orchestration:operate"),
     ("terminal:read", "terminal:operate"),
 ];
@@ -809,5 +809,92 @@ mod tests {
         };
         assert!(!unauthenticated.grants_scope("settings:write"));
         assert!(unauthenticated.effective_permissions().is_empty());
+    }
+
+    #[test]
+    fn legacy_scope_expansion_matches_all_contract_children() {
+        let expected_children: &[(&str, &str)] = &[
+            ("proposals:submit", "orchestration:operate"),
+            ("filesystem:read", "orchestration:read"),
+            ("diagnostics:read", "orchestration:read"),
+            ("settings:write", "orchestration:operate"),
+            ("providers:manage", "orchestration:operate"),
+            ("environment:maintain", "orchestration:operate"),
+            ("preview:operate", "orchestration:operate"),
+            ("source-control:write", "orchestration:operate"),
+            ("filesystem:write", "orchestration:operate"),
+            ("terminal:read", "terminal:operate"),
+        ];
+
+        for (child, parent) in expected_children {
+            let legacy_with_parent = SessionStateResponse {
+                authenticated: true,
+                scopes: Some(vec![(*parent).into()]),
+                permissions: None,
+                auth: None,
+            };
+            assert!(
+                legacy_with_parent.grants_scope(child),
+                "expected legacy parent {parent} to grant {child}"
+            );
+            assert!(
+                legacy_with_parent
+                    .effective_permissions()
+                    .iter()
+                    .any(|s| s == child),
+                "expected effective_permissions for {parent} to include {child}"
+            );
+
+            let split_server = SessionStateResponse {
+                authenticated: true,
+                scopes: Some(vec![(*parent).into()]),
+                permissions: None,
+                auth: Some(SessionAuthInfo {
+                    server_update_scope: Some("environment:maintain".into()),
+                }),
+            };
+            assert!(
+                !split_server.grants_scope(child),
+                "split server without explicit permissions must not expand {child}"
+            );
+            assert!(
+                !split_server
+                    .effective_permissions()
+                    .iter()
+                    .any(|s| s == child),
+                "split server effective_permissions must not expand {child}"
+            );
+
+            let wrong_parent = if *parent == "terminal:operate" {
+                "orchestration:operate"
+            } else {
+                "terminal:operate"
+            };
+            let legacy_wrong_parent = SessionStateResponse {
+                authenticated: true,
+                scopes: Some(vec![wrong_parent.into()]),
+                permissions: None,
+                auth: None,
+            };
+            assert!(
+                !legacy_wrong_parent.grants_scope(child),
+                "unrelated parent {wrong_parent} must not grant {child}"
+            );
+        }
+
+        // Guard against the prior underscore typo.
+        let operate = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:operate".into()]),
+            permissions: None,
+            auth: None,
+        };
+        assert!(!operate.grants_scope("source_control:write"));
+        assert!(
+            !operate
+                .effective_permissions()
+                .iter()
+                .any(|s| s == "source_control:write")
+        );
     }
 }

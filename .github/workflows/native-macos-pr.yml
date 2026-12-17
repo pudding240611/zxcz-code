@@ -51,6 +51,9 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Diff/ThreadDiffState.swift \
             Tests/ThreadDiffState/main.swift -o "$RUNNER_TEMP/thread-diff-check"
           "$RUNNER_TEMP/thread-diff-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Diff/LiveGitChangesController.swift \
+            Tests/LiveGitChanges/main.swift -o "$RUNNER_TEMP/live-git-changes-check"
+          "$RUNNER_TEMP/live-git-changes-check"
           swiftc -swift-version 5 Sources/ZxczMac/Diff/DiffHunkNavigation.swift \
             Tests/DiffHunkNavigation/main.swift -o "$RUNNER_TEMP/diff-hunk-check"
           "$RUNNER_TEMP/diff-hunk-check"
@@ -117,10 +120,12 @@ jobs:
           swiftc -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -liconv -lz \
-            "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" "$s/App/WorkbenchSession.swift" \
+            "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
+            "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/WorkbenchSession.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
             "$s/Composer/PendingImageAttachment.swift" "$s/Diff/ThreadCheckoutResolver.swift" \
             "$s/Diff/ThreadDiffState.swift" "$s/Platform/LoginKeychainStore.swift" \
+            "$s/Transcript/UserInputAnswerState.swift" \
             Tests/Support/MemoryKeychain.swift Tests/ClientConnection/main.swift \
             -o "$RUNNER_TEMP/native-connection-check"
           "$RUNNER_TEMP/native-connection-check"

@@ -45,6 +45,13 @@ private final class TerminalAttachGate: @unchecked Sendable {
     }
 }
 
+enum TerminalCheckoutVerification: Equatable, Sendable {
+    case pending
+    case verified(actualPath: String)
+    case mismatched(requestedPath: String, actualPath: String)
+    case unverified(requestedPath: String)
+}
+
 @Observable
 @MainActor
 final class TerminalSessionController {
@@ -59,39 +66,119 @@ final class TerminalSessionController {
     var outputBuffer: String = ""
     var statusText: String = "Connecting…"
     var isRunning: Bool = false
+    var checkoutVerification: TerminalCheckoutVerification = .pending
+    private(set) var requestedCheckoutPath: String?
+    private(set) var actualCheckoutPath: String?
+    private(set) var activeEnvironmentId: String?
+    private(set) var activeThreadId: String?
+    private(set) var terminalId: String = "term-1"
 
+    private var requestedWorktreePath: String?
     private var activeToken: UUID?
     private var activeGate: TerminalAttachGate?
     private var activeTransport: (any TerminalStreamTransport)?
     private var pendingOpenTask: Task<Void, Never>?
+
+    var canWrite: Bool {
+        guard isRunning else { return false }
+        if case .verified = checkoutVerification {
+            return true
+        }
+        return false
+    }
+
+    var isCheckoutMismatched: Bool {
+        if case .mismatched = checkoutVerification {
+            return true
+        }
+        return false
+    }
+
+    var checkoutWarning: String? {
+        switch checkoutVerification {
+        case .mismatched(let requested, let actual):
+            return "Terminal \(terminalId) is running in \(actual) instead of \(requested). Input is disabled to avoid mutating the wrong checkout."
+        case .unverified(let requested):
+            return "Terminal snapshot did not confirm checkout \(requested). Input remains disabled."
+        case .pending, .verified:
+            return nil
+        }
+    }
+
+    var displayedCheckoutPath: String {
+        if let actual = actualCheckoutPath {
+            return actual
+        }
+        return "Verifying checkout…"
+    }
+
+    static func normalizePath(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        var normalized = trimmed
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    static func makeFreshTerminalId(excluding current: String? = nil) -> String {
+        while true {
+            let candidate = "term-\(UUID().uuidString.prefix(8).lowercased())"
+            if candidate != current {
+                return candidate
+            }
+        }
+    }
 
     func attach(
         environmentId: String?,
         threadId: String,
         terminalId: String = "term-1",
         cwd: String,
+        worktreePath: String? = nil,
+        resume: Bool = true,
         transport: any TerminalStreamTransport
     ) {
         detach()
         outputBuffer = ""
         isRunning = false
+        checkoutVerification = .pending
+        actualCheckoutPath = nil
+
+        let normalizedCwd = Self.normalizePath(cwd)
+        let normalizedWorktree = Self.normalizePath(worktreePath)
+        requestedCheckoutPath = normalizedCwd
+        requestedWorktreePath = normalizedWorktree
+        activeEnvironmentId = environmentId
+        activeThreadId = threadId
+        self.terminalId = terminalId
 
         guard let env = environmentId, !env.isEmpty else {
             statusText = "Not connected"
             return
         }
+        guard let targetCwd = normalizedCwd else {
+            statusText = "Checkout unavailable"
+            return
+        }
 
         statusText = "Attaching…"
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "threadId": threadId,
             "terminalId": terminalId,
-            "cwd": cwd,
+            "cwd": targetCwd,
             "cols": 110,
             "rows": 28,
             "restartIfNotRunning": true,
-            "resume": true,
+            "resume": resume,
             "maxHistoryBytes": 131072,
         ]
+        if let wt = normalizedWorktree {
+            payload["worktreePath"] = wt
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let payloadJson = String(data: data, encoding: .utf8) else {
             statusText = "Failed to encode terminal request"
@@ -161,6 +248,28 @@ final class TerminalSessionController {
         }
     }
 
+    @discardableResult
+    func openSeparateTerminal() -> String? {
+        guard let env = activeEnvironmentId,
+              let tid = activeThreadId,
+              let cwd = requestedCheckoutPath,
+              let transport = activeTransport else {
+            return nil
+        }
+        let wt = requestedWorktreePath
+        let nextId = Self.makeFreshTerminalId(excluding: terminalId)
+        attach(
+            environmentId: env,
+            threadId: tid,
+            terminalId: nextId,
+            cwd: cwd,
+            worktreePath: wt,
+            resume: false,
+            transport: transport
+        )
+        return nextId
+    }
+
     func detach() {
         activeToken = nil
         pendingOpenTask?.cancel()
@@ -169,6 +278,13 @@ final class TerminalSessionController {
         let transport = activeTransport
         activeGate = nil
         activeTransport = nil
+        isRunning = false
+        checkoutVerification = .pending
+        actualCheckoutPath = nil
+        requestedCheckoutPath = nil
+        requestedWorktreePath = nil
+        activeEnvironmentId = nil
+        activeThreadId = nil
         if let id = gate?.cancel(), let transport {
             transport.closeStream(streamId: id)
         }
@@ -193,7 +309,9 @@ final class TerminalSessionController {
             if let chunk = obj["data"] as? String {
                 appendOutput(Self.stripAnsi(chunk))
                 isRunning = true
-                statusText = "Running"
+                if case .verified = checkoutVerification {
+                    statusText = "Running"
+                }
             }
         case "cleared":
             outputBuffer = ""
@@ -210,7 +328,9 @@ final class TerminalSessionController {
         case "activity":
             if let label = obj["label"] as? String, !label.isEmpty {
                 isRunning = true
-                statusText = label
+                if case .verified = checkoutVerification {
+                    statusText = label
+                }
             }
         default:
             break
@@ -218,6 +338,24 @@ final class TerminalSessionController {
     }
 
     private func applySnapshot(_ snap: [String: Any]) {
+        let snapCwd = Self.normalizePath(snap["cwd"] as? String)
+        let snapWorktree = Self.normalizePath(snap["worktreePath"] as? String)
+        let reportedPaths = [snapCwd, snapWorktree].compactMap { $0 }
+
+        if let requested = requestedCheckoutPath, !reportedPaths.isEmpty {
+            if let mismatchedPath = reportedPaths.first(where: { $0 != requested }) {
+                actualCheckoutPath = mismatchedPath
+                checkoutVerification = .mismatched(requestedPath: requested, actualPath: mismatchedPath)
+            } else {
+                let confirmed = snapCwd ?? snapWorktree ?? requested
+                actualCheckoutPath = confirmed
+                checkoutVerification = .verified(actualPath: confirmed)
+            }
+        } else {
+            actualCheckoutPath = snapCwd ?? snapWorktree
+            checkoutVerification = .unverified(requestedPath: requestedCheckoutPath ?? "")
+        }
+
         let hist = (snap["history"] as? String) ?? ""
         let cleaned = Self.stripAnsi(hist)
         if cleaned.count > Self.maxOutputChars {
@@ -229,10 +367,28 @@ final class TerminalSessionController {
         switch status {
         case "running":
             isRunning = true
-            statusText = "Running"
+            switch checkoutVerification {
+            case .verified:
+                statusText = "Running"
+            case .mismatched:
+                statusText = "Wrong checkout"
+            case .unverified:
+                statusText = "Unverified checkout"
+            case .pending:
+                statusText = "Verifying checkout…"
+            }
         case "starting":
             isRunning = true
-            statusText = "Starting"
+            switch checkoutVerification {
+            case .verified:
+                statusText = "Starting"
+            case .mismatched:
+                statusText = "Wrong checkout"
+            case .unverified:
+                statusText = "Unverified checkout"
+            case .pending:
+                statusText = "Verifying checkout…"
+            }
         case "exited":
             isRunning = false
             let code = snap["exitCode"] as? Int

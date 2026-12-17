@@ -777,7 +777,7 @@ final class ClientStore {
         }
     }
 
-    private func showPaneError(_ message: String, secondary: Bool) {
+    func showPaneError(_ message: String, secondary: Bool) {
         if secondary { secondaryError = message } else { errorBanner = message }
     }
 

@@ -110,23 +110,33 @@ private final class FakeTerminalTransport: TerminalStreamTransport, @unchecked S
     )
     await waitForStream(transport, id: 1)
     let stream = transport.opened(id: 1)!
+    // Before the snapshot arrives, input must stay disabled.
+    precondition(!controller.canWrite)
+    precondition(controller.checkoutVerification == .pending)
+    precondition(controller.displayedCheckoutPath == "Verifying checkout…")
+
     // Initial attach emits only a "snapshot" event with no subsequent "output" events.
     stream.onEvent(#"{"type":"snapshot","snapshot":{"threadId":"thread-quiet","terminalId":"term-1","cwd":"/repo/.worktrees/quiet","worktreePath":"/repo/.worktrees/quiet","status":"running","pid":123,"history":"\u001b[32mready>\u001b[0m \r\n","exitCode":null,"exitSignal":null,"label":"zsh","updatedAt":"2026-12-17T00:00:00Z"}}"#)
     await drainMain()
     precondition(controller.outputBuffer == "ready> \n", "expected decoded snapshot history, got: \(controller.outputBuffer)")
     precondition(controller.isRunning == true)
+    precondition(controller.canWrite == true)
+    precondition(controller.checkoutVerification == .verified(actualPath: "/repo/.worktrees/quiet"))
+    precondition(controller.displayedCheckoutPath == "/repo/.worktrees/quiet")
     precondition(controller.statusText == "Running", "expected Running status, got: \(controller.statusText)")
 
-    // Also verify exited and error snapshots.
-    stream.onEvent(#"{"type":"snapshot","snapshot":{"status":"exited","history":"done\n","exitCode":2}}"#)
+    // Also verify exited and error snapshots disable writes.
+    stream.onEvent(#"{"type":"snapshot","snapshot":{"cwd":"/repo/.worktrees/quiet","worktreePath":"/repo/.worktrees/quiet","status":"exited","history":"done\n","exitCode":2}}"#)
     await drainMain()
     precondition(controller.outputBuffer == "done\n")
     precondition(controller.isRunning == false)
+    precondition(controller.canWrite == false)
     precondition(controller.statusText == "Exited (2)")
 
-    stream.onEvent(#"{"type":"snapshot","snapshot":{"status":"error","history":"","error":"spawn failed"}}"#)
+    stream.onEvent(#"{"type":"snapshot","snapshot":{"cwd":"/repo/.worktrees/quiet","worktreePath":"/repo/.worktrees/quiet","status":"error","history":"","error":"spawn failed"}}"#)
     await drainMain()
     precondition(controller.isRunning == false)
+    precondition(controller.canWrite == false)
     precondition(controller.statusText == "spawn failed")
 
     controller.detach()
@@ -184,10 +194,10 @@ private final class FakeTerminalTransport: TerminalStreamTransport, @unchecked S
     )
     await waitForStream(transport, id: 1)
     let streamB = transport.opened(id: 1)!
-    streamB.onEvent(#"{"type":"snapshot","snapshot":{"status":"running","history":"from-B\n"}}"#)
+    streamB.onEvent(#"{"type":"snapshot","snapshot":{"cwd":"/repo/.worktrees/b","worktreePath":"/repo/.worktrees/b","status":"running","history":"from-B\n"}}"#)
     await drainMain()
     precondition(controller.outputBuffer == "from-B\n")
-    precondition(controller.isRunning && controller.statusText == "Running")
+    precondition(controller.isRunning && controller.canWrite && controller.statusText == "Running")
 
     // Now thread A's delayed openStream finishes (gets ID 2): it must be closed immediately.
     slowA.finish()
@@ -208,7 +218,110 @@ private final class FakeTerminalTransport: TerminalStreamTransport, @unchecked S
     precondition(transport.closedIds == [2, 1])
 }
 
+@MainActor private func checkDelayedSnapshotKeepsInputDisabledUntilVerified() async {
+    let transport = FakeTerminalTransport()
+    let controller = TerminalSessionController()
+    controller.attach(
+        environmentId: "env-1",
+        threadId: "thread-delayed",
+        cwd: "/repo/.worktrees/wt/",
+        worktreePath: "/repo/.worktrees/wt",
+        transport: transport
+    )
+    await waitForStream(transport, id: 1)
+    let stream = transport.opened(id: 1)!
+
+    // Output or activity arriving before the snapshot must not enable writes.
+    stream.onEvent(#"{"type":"output","data":"early output\n"}"#)
+    stream.onEvent(#"{"type":"activity","label":"zsh"}"#)
+    await drainMain()
+    precondition(controller.outputBuffer == "early output\n")
+    precondition(controller.checkoutVerification == .pending)
+    precondition(!controller.canWrite, "input must remain disabled until snapshot verifies checkout")
+    precondition(controller.displayedCheckoutPath == "Verifying checkout…")
+
+    // Once the matching snapshot arrives (trailing slash normalized), input is enabled.
+    stream.onEvent(#"{"type":"snapshot","snapshot":{"threadId":"thread-delayed","terminalId":"term-1","cwd":"/repo/.worktrees/wt","worktreePath":"/repo/.worktrees/wt","status":"running","history":"verified\n"}}"#)
+    await drainMain()
+    precondition(controller.checkoutVerification == .verified(actualPath: "/repo/.worktrees/wt"))
+    precondition(controller.canWrite, "matching snapshot should enable input")
+    precondition(controller.displayedCheckoutPath == "/repo/.worktrees/wt")
+    precondition(controller.checkoutWarning == nil)
+
+    controller.detach()
+    await transport.waitForClose(of: 1)
+}
+
+@MainActor private func checkMismatchedSnapshotDisablesInputAndOpensSeparateTerminal() async {
+    let transport = FakeTerminalTransport()
+    let controller = TerminalSessionController()
+    controller.attach(
+        environmentId: "env-1",
+        threadId: "thread-wt",
+        cwd: "/repo/.worktrees/feat",
+        worktreePath: "/repo/.worktrees/feat",
+        transport: transport
+    )
+    await waitForStream(transport, id: 1)
+    let reusedStream = transport.opened(id: 1)!
+
+    // Server reused term-1 from the main checkout instead of the requested worktree.
+    reusedStream.onEvent(#"{"type":"snapshot","snapshot":{"threadId":"thread-wt","terminalId":"term-1","cwd":"/repo/main","worktreePath":null,"status":"running","history":"main$\n"}}"#)
+    await drainMain()
+    precondition(!controller.canWrite, "mismatched cwd must keep input disabled")
+    precondition(controller.isCheckoutMismatched)
+    precondition(controller.actualCheckoutPath == "/repo/main")
+    precondition(controller.displayedCheckoutPath == "/repo/main")
+    precondition(controller.checkoutVerification == .mismatched(requestedPath: "/repo/.worktrees/feat", actualPath: "/repo/main"))
+    precondition(controller.checkoutWarning?.contains("/repo/main") == true)
+    precondition(controller.checkoutWarning?.contains("/repo/.worktrees/feat") == true)
+
+    // Subsequent output/activity on the mismatched terminal must not unlock writes.
+    reusedStream.onEvent(#"{"type":"output","data":"still-main\n"}"#)
+    reusedStream.onEvent(#"{"type":"activity","label":"git"}"#)
+    await drainMain()
+    precondition(!controller.canWrite)
+    precondition(controller.isCheckoutMismatched)
+
+    // Snapshot with matching cwd but mismatched worktreePath must also keep input disabled.
+    reusedStream.onEvent(#"{"type":"snapshot","snapshot":{"threadId":"thread-wt","terminalId":"term-1","cwd":"/repo/.worktrees/feat","worktreePath":"/repo/.worktrees/other","status":"running","history":"other$\n"}}"#)
+    await drainMain()
+    precondition(!controller.canWrite)
+    precondition(controller.checkoutVerification == .mismatched(requestedPath: "/repo/.worktrees/feat", actualPath: "/repo/.worktrees/other"))
+
+    // Snapshot omitting both cwd and worktreePath cannot verify checkout and keeps input disabled.
+    reusedStream.onEvent(#"{"type":"snapshot","snapshot":{"status":"running","history":"unknown$\n"}}"#)
+    await drainMain()
+    precondition(!controller.canWrite)
+    precondition(controller.checkoutVerification == .unverified(requestedPath: "/repo/.worktrees/feat"))
+
+    // Offering a separate terminal attaches with a new terminalId, resume=false, and requested checkout.
+    let freshId = controller.openSeparateTerminal()
+    precondition(freshId != nil && freshId != "term-1")
+    precondition(!controller.canWrite, "new terminal must stay disabled until its own snapshot arrives")
+    await transport.waitForClose(of: 1)
+    await waitForStream(transport, id: 2)
+    let freshStream = transport.opened(id: 2)!
+    let freshPayload = (try? JSONSerialization.jsonObject(with: Data(freshStream.payloadJson.utf8)) as? [String: Any]) ?? [:]
+    precondition((freshPayload["terminalId"] as? String) == freshId)
+    precondition((freshPayload["cwd"] as? String) == "/repo/.worktrees/feat")
+    precondition((freshPayload["worktreePath"] as? String) == "/repo/.worktrees/feat")
+    precondition((freshPayload["resume"] as? Bool) == false)
+
+    freshStream.onEvent(#"{"type":"snapshot","snapshot":{"threadId":"thread-wt","terminalId":"\#(freshId!)","cwd":"/repo/.worktrees/feat","worktreePath":"/repo/.worktrees/feat","status":"running","history":"feat$\n"}}"#)
+    await drainMain()
+    precondition(controller.canWrite)
+    precondition(!controller.isCheckoutMismatched)
+    precondition(controller.displayedCheckoutPath == "/repo/.worktrees/feat")
+    precondition(controller.checkoutWarning == nil)
+
+    controller.detach()
+    await transport.waitForClose(of: 2)
+}
+
 await checkSnapshotHistoryAndStatus()
 await checkCloseBeforeOpenReturnsCancelsLateStream()
 await checkSwitchThreadRejectsStaleCallbacksAndClosesLateId()
-print("Terminal session snapshot and late-subscription cancellation tests passed.")
+await checkDelayedSnapshotKeepsInputDisabledUntilVerified()
+await checkMismatchedSnapshotDisablesInputAndOpensSeparateTerminal()
+print("Terminal session snapshot, checkout verification, and late-subscription cancellation tests passed.")

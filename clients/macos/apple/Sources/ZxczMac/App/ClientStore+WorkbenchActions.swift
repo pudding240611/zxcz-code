@@ -1,6 +1,4 @@
-import AppKit
 import Foundation
-import SwiftUI
 
 struct GitRefItem: Identifiable, Hashable, Sendable {
     var id: String { name }
@@ -72,9 +70,26 @@ enum ReasoningEffortLevel: String, CaseIterable, Identifiable {
 extension ClientStore {
     // MARK: - Generic RPC Bridge
 
-    func callRpc(_ method: String, payload: [String: Any] = [:]) async throws -> [String: Any] {
-        guard let env = activeProfile?.environmentId else {
+    func callRpc(
+        _ method: String,
+        payload: [String: Any] = [:],
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws -> [String: Any] {
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        guard let activeEnv = activeProfile?.environmentId else {
             throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
+        }
+        let env: String
+        if let explicitEnvironmentId {
+            guard activeEnv == explicitEnvironmentId else {
+                throw CancellationError()
+            }
+            env = explicitEnvironmentId
+        } else {
+            env = activeEnv
         }
         let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [])
         let payloadJson = String(data: payloadData, encoding: .utf8) ?? "{}"
@@ -82,6 +97,12 @@ extension ClientStore {
         let raw: String = try await Task.detached(priority: .userInitiated) {
             try core.callRpcJson(environmentId: env, method: method, payloadJson: payloadJson)
         }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        if let explicitEnvironmentId, activeProfile?.environmentId != explicitEnvironmentId {
+            throw CancellationError()
+        }
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
@@ -193,15 +214,64 @@ extension ClientStore {
 
     // MARK: - Rich Message Dispatch (Attachments + Queue/Steer)
 
+    @discardableResult
+    func submitRichMessage(
+        on visit: ComposerDraftState.Visit,
+        text: String,
+        dispatchMode: String,
+        targetRunId: String?,
+        secondary: Bool = false
+    ) -> Task<Void, Never>? {
+        let environmentId = visit.origin.environment
+        guard activeProfile?.environmentId == environmentId else { return nil }
+        guard let started = beginRichSend(on: visit, secondary: secondary) else { return nil }
+        let submission = started.submission
+        let sendImages = started.images
+        let threadId = submission.visit.origin.thread
+        let generation = connectionGeneration
+        return Task {
+            guard self.connectionGeneration == generation,
+                  self.activeProfile?.environmentId == environmentId else {
+                return
+            }
+            do {
+                try await self.sendRichMessage(
+                    environmentId: environmentId,
+                    on: generation,
+                    threadId: threadId,
+                    text: text,
+                    images: sendImages,
+                    dispatchMode: dispatchMode,
+                    targetRunId: targetRunId
+                )
+                if self.connectionGeneration == generation,
+                   self.activeProfile?.environmentId == environmentId {
+                    self.finishRichSend(submission, cleared: true, sentText: text, secondary: secondary)
+                }
+            } catch {
+                if self.connectionGeneration == generation,
+                   self.activeProfile?.environmentId == environmentId {
+                    self.finishRichSend(submission, cleared: false, sentText: text, secondary: secondary)
+                    if !(error is CancellationError) {
+                        self.showPaneError(error.localizedDescription, secondary: secondary)
+                    }
+                }
+            }
+        }
+    }
+
     func sendRichMessage(
+        environmentId: String,
+        on generation: UUID,
         threadId: String,
         text: String,
         images: [PendingImageAttachment],
         dispatchMode: String,
         targetRunId: String?
     ) async throws {
-        guard let env = activeProfile?.environmentId else {
-            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected."])
+        guard connectionGeneration == generation,
+              activeProfile?.environmentId == environmentId else {
+            throw CancellationError()
         }
         let messageId = "msg:\(UUID().uuidString.lowercased())"
         var persistedAttachments: [[String: Any]] = []
@@ -217,14 +287,24 @@ extension ClientStore {
                     "dataUrl": img.dataUrl,
                 ]
             }
-            let res = try await callRpc("assets.persistChatAttachments", payload: [
-                "threadId": threadId,
-                "messageId": messageId,
-                "attachments": uploadPayload,
-            ])
+            let res = try await callRpc(
+                "assets.persistChatAttachments",
+                payload: [
+                    "threadId": threadId,
+                    "messageId": messageId,
+                    "attachments": uploadPayload,
+                ],
+                environmentId: environmentId,
+                on: generation
+            )
             if let list = res["attachments"] as? [[String: Any]] {
                 persistedAttachments = list
             }
+        }
+
+        guard connectionGeneration == generation,
+              activeProfile?.environmentId == environmentId else {
+            throw CancellationError()
         }
 
         let attachData = try JSONSerialization.data(withJSONObject: persistedAttachments, options: [])
@@ -232,7 +312,7 @@ extension ClientStore {
         let core = self.core
         try await Task.detached(priority: .userInitiated) {
             try core.dispatchMessageJson(
-                environmentId: env,
+                environmentId: environmentId,
                 threadId: threadId,
                 messageId: messageId,
                 text: text,
@@ -259,11 +339,21 @@ extension ClientStore {
         }
     }
 
-    func fetchLiveGitDiff(cwd: String, sourceKind: String) async throws -> LiveDiffPreviewResult {
-        let res = try await callRpc("review.getDiffPreview", payload: [
-            "cwd": cwd,
-            "sourceKind": sourceKind,
-        ])
+    func fetchLiveGitDiff(
+        cwd: String,
+        sourceKind: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> LiveDiffPreviewResult {
+        let res = try await callRpc(
+            "review.getDiffPreview",
+            payload: [
+                "cwd": cwd,
+                "sourceKind": sourceKind,
+            ],
+            environmentId: environmentId,
+            on: generation
+        )
         let sources = res["sources"] as? [[String: Any]] ?? []
         let chosen = sources.first(where: { ($0["kind"] as? String) == sourceKind }) ?? sources.first
         let rawDiff = (chosen?["diff"] as? String) ?? ""
@@ -284,9 +374,18 @@ extension ClientStore {
         )
     }
 
-    func fetchGitRefs(cwd: String) async -> [GitRefItem] {
+    func fetchGitRefs(
+        cwd: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async -> [GitRefItem] {
         do {
-            let res = try await callRpc("vcs.listRefs", payload: ["cwd": cwd])
+            let res = try await callRpc(
+                "vcs.listRefs",
+                payload: ["cwd": cwd],
+                environmentId: environmentId,
+                on: generation
+            )
             guard let refs = res["refs"] as? [[String: Any]] else { return [] }
             return refs.compactMap { item in
                 guard let name = item["name"] as? String else { return nil }
@@ -302,15 +401,34 @@ extension ClientStore {
         }
     }
 
-    func switchGitRef(cwd: String, refName: String) async throws {
-        _ = try await callRpc("vcs.switchRef", payload: [
-            "cwd": cwd,
-            "refName": refName,
-        ])
+    func switchGitRef(
+        cwd: String,
+        refName: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws {
+        _ = try await callRpc(
+            "vcs.switchRef",
+            payload: [
+                "cwd": cwd,
+                "refName": refName,
+            ],
+            environmentId: environmentId,
+            on: generation
+        )
     }
 
-    func pullGit(cwd: String) async throws {
-        _ = try await callRpc("vcs.pull", payload: ["cwd": cwd])
+    func pullGit(
+        cwd: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws {
+        _ = try await callRpc(
+            "vcs.pull",
+            payload: ["cwd": cwd],
+            environmentId: environmentId,
+            on: generation
+        )
     }
 
     func respondUserInput(
