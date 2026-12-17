@@ -76,6 +76,10 @@ jobs:
             Tests/RenderMemoization/main.swift -framework CoreFoundation \
             -o "$RUNNER_TEMP/render-memoization-check"
           "$RUNNER_TEMP/render-memoization-check"
+          swiftc -swift-version 5 Sources/ZxczMac/App/ThreadRowDeltaStore.swift \
+            Tests/ThreadDelta/main.swift -framework CoreFoundation \
+            -o "$RUNNER_TEMP/thread-delta-check"
+          "$RUNNER_TEMP/thread-delta-check"
 
       - name: Test AppKit command palette keyboard handling
         working-directory: clients/macos/apple
@@ -128,7 +132,7 @@ jobs:
             -framework AppKit -liconv -lz \
             "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
             "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/SidebarGrouping.swift" \
-            "$s/App/WorkbenchSession.swift" \
+            "$s/App/ThreadRowDeltaStore.swift" "$s/App/WorkbenchSession.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
             "$s/Composer/PendingImageAttachment.swift" "$s/Diff/ThreadCheckoutResolver.swift" \
             "$s/Diff/ThreadDiffState.swift" "$s/Panels/ServerSettingsSnapshot.swift" \

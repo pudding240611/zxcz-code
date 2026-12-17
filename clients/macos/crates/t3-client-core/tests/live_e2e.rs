@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use t3_client_core::{
     ClientObserver, FfiConnectionState, FfiHostTelemetry, FfiProviderEntry, FfiQuotaAccount,
-    FfiSidebarViewModel, FfiSyncStatus, FfiThreadDetailViewModel, T3ClientCore,
+    FfiSidebarViewModel, FfiSyncStatus, FfiThreadDelta, FfiThreadDetailViewModel, T3ClientCore,
 };
 
 #[derive(Default)]
@@ -64,6 +64,51 @@ impl ClientObserver for RecordingObserver {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap();
         guard.thread_updates.push(view);
+        cv.notify_all();
+    }
+
+    fn on_thread_delta(&self, delta: FfiThreadDelta) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        if let Some(mut next) = guard
+            .thread_updates
+            .iter()
+            .rev()
+            .find(|t| t.thread_id == delta.thread_id && t.visit_id == delta.visit_id)
+            .cloned()
+        {
+            if let Some(meta) = delta.metadata {
+                next.title = meta.title;
+                next.status = meta.status;
+                next.sequence = meta.sequence;
+                next.active_run_id = meta.active_run_id;
+                next.active_run_status = meta.active_run_status;
+                next.model_label = meta.model_label;
+                next.runtime_mode = meta.runtime_mode;
+                next.interaction_mode = meta.interaction_mode;
+                next.branch = meta.branch;
+                next.worktree_path = meta.worktree_path;
+                next.latest_run_output_chars = meta.latest_run_output_chars;
+                next.pending_requests = meta.pending_requests;
+                next.has_more_history = meta.has_more_history;
+                next.history_cursor = meta.history_cursor;
+            }
+            next.rows.retain(|r| !delta.removed_item_ids.contains(&r.item_id));
+            for upsert in delta.upserts {
+                next.rows.retain(|r| r.item_id != upsert.item_id);
+                let pos = (upsert.position as usize).min(next.rows.len());
+                next.rows.insert(pos, upsert);
+            }
+            for (i, row) in next.rows.iter_mut().enumerate() { row.position = i as u64; }
+            for a in delta.text_appends {
+                if let Some(r) = next.rows.iter_mut().find(|r| r.item_id == a.item_id) {
+                    if let Some(s) = a.text_append { r.text.get_or_insert_with(String::new).push_str(&s); }
+                    if let Some(s) = a.detail_append { r.detail.get_or_insert_with(String::new).push_str(&s); }
+                    r.status = a.status; r.streaming = a.streaming; r.updated_at = a.updated_at;
+                }
+            }
+            guard.thread_updates.push(next);
+        }
         cv.notify_all();
     }
 

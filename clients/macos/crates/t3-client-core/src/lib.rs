@@ -22,8 +22,8 @@ use t3_render::RenderCache;
 use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, PendingQuestion, PendingQuestionOption,
     PendingRequestCard, SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel,
-    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDetailViewModel, ThreadVisit,
-    TranscriptRow, spawn_supervisor,
+    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
+    ThreadMetadata, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
@@ -138,7 +138,7 @@ impl From<ConnectionState> for FfiConnectionState {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiSyncStatus {
     Empty,
     Cached,
@@ -269,7 +269,7 @@ impl From<SidebarViewModel> for FfiSidebarViewModel {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiTranscriptRow {
     pub position: u64,
     pub item_id: String,
@@ -304,7 +304,7 @@ impl From<TranscriptRow> for FfiTranscriptRow {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPendingQuestionOption {
     pub label: String,
     pub description: String,
@@ -321,7 +321,7 @@ impl From<PendingQuestionOption> for FfiPendingQuestionOption {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPendingQuestion {
     pub id: String,
     pub header: String,
@@ -348,7 +348,7 @@ impl From<PendingQuestion> for FfiPendingQuestion {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPendingRequestCard {
     pub request_id: String,
     pub thread_id: String,
@@ -377,7 +377,7 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
     pub visit_id: u64,
     pub thread_id: String,
@@ -418,6 +418,93 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiThreadMetadata {
+    pub title: String,
+    pub status: FfiSyncStatus,
+    pub sequence: Option<u64>,
+    pub active_run_id: Option<String>,
+    pub active_run_status: Option<String>,
+    pub model_label: Option<String>,
+    pub runtime_mode: Option<String>,
+    pub interaction_mode: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub latest_run_output_chars: u64,
+    pub pending_requests: Vec<FfiPendingRequestCard>,
+    pub has_more_history: bool,
+    pub history_cursor: Option<String>,
+}
+
+impl From<ThreadMetadata> for FfiThreadMetadata {
+    fn from(meta: ThreadMetadata) -> Self {
+        Self {
+            title: meta.title,
+            status: meta.status.into(),
+            sequence: meta.sequence,
+            active_run_id: meta.active_run_id,
+            active_run_status: meta.active_run_status,
+            model_label: meta.model_label,
+            runtime_mode: meta.runtime_mode,
+            interaction_mode: meta.interaction_mode,
+            branch: meta.branch,
+            worktree_path: meta.worktree_path,
+            latest_run_output_chars: meta.latest_run_output_chars,
+            pending_requests: meta.pending_requests.into_iter().map(Into::into).collect(),
+            has_more_history: meta.has_more_history,
+            history_cursor: meta.history_cursor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTranscriptRowTextAppend {
+    pub position: u64,
+    pub item_id: String,
+    pub text_append: Option<String>,
+    pub detail_append: Option<String>,
+    pub status: Option<String>,
+    pub streaming: bool,
+    pub updated_at: Option<String>,
+}
+
+impl From<TranscriptRowTextAppend> for FfiTranscriptRowTextAppend {
+    fn from(append: TranscriptRowTextAppend) -> Self {
+        Self {
+            position: append.position as u64,
+            item_id: append.item_id,
+            text_append: append.text_append,
+            detail_append: append.detail_append,
+            status: append.status,
+            streaming: append.streaming,
+            updated_at: append.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiThreadDelta {
+    pub visit_id: u64,
+    pub thread_id: String,
+    pub metadata: Option<FfiThreadMetadata>,
+    pub removed_item_ids: Vec<String>,
+    pub upserts: Vec<FfiTranscriptRow>,
+    pub text_appends: Vec<FfiTranscriptRowTextAppend>,
+}
+
+impl From<ThreadDelta> for FfiThreadDelta {
+    fn from(delta: ThreadDelta) -> Self {
+        Self {
+            visit_id: delta.visit_id,
+            thread_id: delta.thread_id,
+            metadata: delta.metadata.map(Into::into),
+            removed_item_ids: delta.removed_item_ids,
+            upserts: delta.upserts.into_iter().map(Into::into).collect(),
+            text_appends: delta.text_appends.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -469,6 +556,7 @@ pub trait ClientObserver: Send + Sync {
     );
     fn on_sidebar_updated(&self, view: FfiSidebarViewModel);
     fn on_thread_updated(&self, view: FfiThreadDetailViewModel);
+    fn on_thread_delta(&self, delta: FfiThreadDelta);
     fn on_config_updated(
         &self,
         providers: Vec<FfiProviderEntry>,
@@ -655,7 +743,6 @@ impl T3ClientCore {
         let _guard = self.runtime.enter();
         let (handle, mut ev_rx) = spawn_supervisor(creds, cached_shell);
         let shutdown = handle.shutdown_signal();
-        let visit_tracker = handle.visit_tracker();
         let cache = Arc::clone(&self.cache);
         let env_for_task = environment_id.clone();
         let observer: Arc<dyn ClientObserver> = Arc::from(observer);
@@ -668,24 +755,6 @@ impl T3ClientCore {
             .spawn(move || {
                 let can_persist = || !*shutdown.borrow();
                 let mut last_server_version = String::new();
-                let mut thread_views: std::collections::HashMap<u64, ThreadDetailViewModel> =
-                    std::collections::HashMap::new();
-                let persist_thread = |thread_id: &str, persist: Option<CachedThreadSeed>| {
-                    if let Some(seed) = persist
-                        && let Ok(mut guard) = cache.lock()
-                        && can_persist()
-                    {
-                        let _ = guard.save_thread(
-                            &env_for_task,
-                            thread_id,
-                            seed.sequence,
-                            &seed.projection,
-                            seed.has_more_history,
-                            seed.history_cursor.as_deref(),
-                            seed.latest_local_turn_ordinal,
-                        );
-                    }
-                };
                 while let Some(ev) = ev_rx.blocking_recv() {
                     match ev {
                         SupervisorEvent::ConnectionChanged(state) => {
@@ -726,9 +795,7 @@ impl T3ClientCore {
                             view,
                             persist,
                         } => {
-                            persist_thread(&thread_id, persist);
-                            thread_views.retain(|id, _| visit_tracker.is_current(*id));
-                            thread_views.insert(view.visit_id, view.clone());
+                            persist_thread_seed(&cache, &env_for_task, &thread_id, persist, &shutdown);
                             observer.on_thread_updated(view.into());
                         }
                         SupervisorEvent::ThreadDelta {
@@ -736,13 +803,15 @@ impl T3ClientCore {
                             delta,
                             persist,
                         } => {
-                            persist_thread(&thread_id, persist);
-                            if !delta.is_empty()
-                                && let Some(view) = thread_views.get_mut(&delta.visit_id)
-                                && view.apply_delta(&delta)
-                            {
-                                observer.on_thread_updated(view.clone().into());
-                            }
+                            deliver_thread_delta(
+                                &cache,
+                                &env_for_task,
+                                &thread_id,
+                                delta,
+                                persist,
+                                &shutdown,
+                                observer.as_ref(),
+                            );
                         }
                         SupervisorEvent::ConfigUpdated {
                             providers,
@@ -1475,6 +1544,44 @@ impl T3ClientCore {
 
 }
 
+fn persist_thread_seed(
+    cache: &Arc<Mutex<CacheStore>>,
+    environment_id: &str,
+    thread_id: &str,
+    persist: Option<CachedThreadSeed>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) {
+    if let Some(seed) = persist
+        && let Ok(mut guard) = cache.lock()
+        && !*shutdown.borrow()
+    {
+        let _ = guard.save_thread(
+            environment_id,
+            thread_id,
+            seed.sequence,
+            &seed.projection,
+            seed.has_more_history,
+            seed.history_cursor.as_deref(),
+            seed.latest_local_turn_ordinal,
+        );
+    }
+}
+
+fn deliver_thread_delta(
+    cache: &Arc<Mutex<CacheStore>>,
+    environment_id: &str,
+    thread_id: &str,
+    delta: ThreadDelta,
+    persist: Option<CachedThreadSeed>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    observer: &dyn ClientObserver,
+) {
+    persist_thread_seed(cache, environment_id, thread_id, persist, shutdown);
+    if !delta.is_empty() {
+        observer.on_thread_delta(delta.into());
+    }
+}
+
 fn build_cf_access(
     url: &str,
     id: Option<String>,
@@ -1631,6 +1738,7 @@ mod tests {
             fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
             fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
+            fn on_thread_delta(&self, _: FfiThreadDelta) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
@@ -1683,6 +1791,7 @@ mod tests {
             fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
             fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
+            fn on_thread_delta(&self, _: FfiThreadDelta) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
@@ -1757,5 +1866,69 @@ mod tests {
         core.disconnect();
         assert!(core.streams.lock().unwrap().is_empty());
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn thread_delta_delivers_ffi_delta_without_resending_full_snapshot() {
+        #[derive(Default)]
+        struct Recording {
+            snapshots: Mutex<Vec<FfiThreadDetailViewModel>>,
+            deltas: Mutex<Vec<FfiThreadDelta>>,
+        }
+        impl ClientObserver for Recording {
+            fn on_connection_changed(&self, _: FfiConnectionState) {}
+            fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
+            fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
+            fn on_thread_updated(&self, v: FfiThreadDetailViewModel) { self.snapshots.lock().unwrap().push(v); }
+            fn on_thread_delta(&self, d: FfiThreadDelta) { self.deltas.lock().unwrap().push(d); }
+            fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
+            fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+        }
+
+        let cache = Arc::new(Mutex::new(CacheStore::open_in_memory().unwrap()));
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let observer = Recording::default();
+        let delta = ThreadDelta {
+            visit_id: 7, thread_id: "t-1".into(),
+            metadata: Some(ThreadMetadata {
+                title: "Renamed".into(), status: SyncStatus::Live, sequence: Some(2),
+                active_run_id: Some("run-1".into()), active_run_status: Some("running".into()),
+                model_label: Some("model-a".into()), runtime_mode: None, interaction_mode: None,
+                branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
+                pending_requests: Vec::new(), has_more_history: false, history_cursor: None,
+            }),
+            removed_item_ids: vec!["old-row".into()],
+            upserts: vec![TranscriptRow {
+                position: 1, item_id: "row-2".into(), item_type: "command_execution".into(),
+                ordinal: 2, run_id: Some("run-1".into()), status: Some("running".into()),
+                streaming: true, title: Some("cargo test".into()), text: None,
+                detail: Some("running".into()), created_at: None, updated_at: None,
+            }],
+            text_appends: vec![TranscriptRowTextAppend {
+                position: 0, item_id: "row-1".into(), text_append: Some(" world".into()),
+                detail_append: None, status: Some("streaming".into()), streaming: true,
+                updated_at: Some("t2".into()),
+            }],
+        };
+
+        deliver_thread_delta(&cache, "env-1", "t-1", delta.clone(), None, &shutdown, &observer);
+        assert!(observer.snapshots.lock().unwrap().is_empty());
+        assert_eq!(*observer.deltas.lock().unwrap(), vec![FfiThreadDelta::from(delta)]);
+
+        let seed_projection: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
+            "thread": { "id": "t-1", "projectId": "p-1", "title": "Renamed" },
+            "visibleTurnItems": [], "updatedAt": "2026-01-01T00:00:01Z"
+        })).unwrap();
+        deliver_thread_delta(
+            &cache, "env-1", "t-1", ThreadDelta::empty(7, "t-1"),
+            Some(CachedThreadSeed {
+                sequence: 2, projection: seed_projection, has_more_history: false,
+                history_cursor: None, latest_local_turn_ordinal: None,
+            }),
+            &shutdown, &observer,
+        );
+        assert_eq!(observer.deltas.lock().unwrap().len(), 1);
+        assert_eq!(cache.lock().unwrap().load_thread("env-1", "t-1").unwrap().map(|e| e.snapshot_sequence), Some(2));
     }
 }

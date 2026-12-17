@@ -80,10 +80,14 @@ final class ClientStore {
 
     var selectedThreadId: String?
     var activeThread: FfiThreadDetailViewModel?
+    @ObservationIgnored private var activeRowIndex = ThreadRowIndex()
+    var activeThreadRowIndexCount: Int { activeRowIndex.count }
     private(set) var composer = ComposerDraftState()
     private(set) var primaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryThreadId: String?
     private(set) var secondaryThread: FfiThreadDetailViewModel?
+    @ObservationIgnored private var secondaryRowIndex = ThreadRowIndex()
+    var secondaryThreadRowIndexCount: Int { secondaryRowIndex.count }
     private(set) var secondaryComposer = ComposerDraftState()
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryError: String?
@@ -218,6 +222,9 @@ final class ClientStore {
         }
     }
 
+    func activeThreadRowIndex(for itemId: String) -> Int? { activeRowIndex.index(for: itemId) }
+    func secondaryThreadRowIndex(for itemId: String) -> Int? { secondaryRowIndex.index(for: itemId) }
+
     func renderMarkdown(itemId: String, text: String) -> [FfiRenderedBlock] {
         core.renderMarkdown(itemId: itemId, markdown: text)
     }
@@ -325,11 +332,13 @@ final class ClientStore {
         hostTelemetry = nil
         selectedThreadId = nil
         activeThread = nil
+        activeRowIndex.clear()
         composer.open(nil)
         primaryAttachments.reset()
         secondaryVisitId = nil
         secondaryThreadId = nil
         secondaryThread = nil
+        secondaryRowIndex.clear()
         secondaryComposer.open(nil)
         secondaryAttachments.reset()
         secondaryDiffState.reset()
@@ -419,6 +428,7 @@ final class ClientStore {
             primaryAttachments.open(composer.visit)
             selectedThreadId = threadId
             activeThread = nil
+            activeRowIndex.clear()
             diff.reset()
             return perform(on: connectionGeneration, { [core] in
                 try core.openPreparedThread(open: open)
@@ -449,6 +459,7 @@ final class ClientStore {
             secondaryVisitId = visit
             secondaryThreadId = threadId
             secondaryThread = nil
+            secondaryRowIndex.clear()
             secondaryComposer.open(origin, draft: draft)
             secondaryAttachments.open(secondaryComposer.visit)
             secondaryDiffState.reset()
@@ -1042,9 +1053,53 @@ final class ClientStore {
         guard activeProfile?.environmentId == environmentId else { return }
         if view.threadId == selectedThreadId, view.visitId == selectedVisitId {
             activeThread = view
+            activeRowIndex.rebuild(from: view.rows)
         } else if view.threadId == secondaryThreadId, view.visitId == secondaryVisitId {
             secondaryThread = view
+            secondaryRowIndex.rebuild(from: view.rows)
         }
+    }
+
+    fileprivate func handleThreadDelta(_ delta: FfiThreadDelta, environmentId: String) {
+        guard activeProfile?.environmentId == environmentId, !delta.isEmpty else { return }
+        if delta.threadId == selectedThreadId, delta.visitId == selectedVisitId {
+            guard activeThread?.visitId == delta.visitId,
+                  activeThread?.threadId == delta.threadId else { return }
+            Self.applyDelta(delta, to: &activeThread!, rowIndex: &activeRowIndex)
+        } else if delta.threadId == secondaryThreadId, delta.visitId == secondaryVisitId {
+            guard secondaryThread?.visitId == delta.visitId,
+                  secondaryThread?.threadId == delta.threadId else { return }
+            Self.applyDelta(delta, to: &secondaryThread!, rowIndex: &secondaryRowIndex)
+        }
+    }
+
+    private static func applyDelta(
+        _ delta: FfiThreadDelta,
+        to thread: inout FfiThreadDetailViewModel,
+        rowIndex: inout ThreadRowIndex
+    ) {
+        if let meta = delta.metadata {
+            thread.title = meta.title
+            thread.status = meta.status
+            thread.sequence = meta.sequence
+            thread.activeRunId = meta.activeRunId
+            thread.activeRunStatus = meta.activeRunStatus
+            thread.modelLabel = meta.modelLabel
+            thread.runtimeMode = meta.runtimeMode
+            thread.interactionMode = meta.interactionMode
+            thread.branch = meta.branch
+            thread.worktreePath = meta.worktreePath
+            thread.latestRunOutputChars = meta.latestRunOutputChars
+            thread.pendingRequests = meta.pendingRequests
+            thread.hasMoreHistory = meta.hasMoreHistory
+            thread.historyCursor = meta.historyCursor
+        }
+        rowIndex.apply(
+            rows: &thread.rows,
+            removedItemIds: delta.removedItemIds,
+            upserts: delta.upserts,
+            textAppends: delta.textAppends
+        )
     }
 
     fileprivate func handleConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
@@ -1066,6 +1121,15 @@ private extension FfiServerProfile {
         CredentialBinding(environmentId: environmentId, url: url, slot: credentialSlot)
     }
 }
+
+private extension FfiThreadDelta {
+    var isEmpty: Bool {
+        metadata == nil && removedItemIds.isEmpty && upserts.isEmpty && textAppends.isEmpty
+    }
+}
+
+extension FfiTranscriptRow: TranscriptRowPatchable {}
+extension FfiTranscriptRowTextAppend: TranscriptRowTextAppendable {}
 
 private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     private weak var store: ClientStore?
@@ -1099,6 +1163,9 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     func onSidebarUpdated(view: FfiSidebarViewModel) { deliver { $0.handleSidebarUpdated(view) } }
     func onThreadUpdated(view: FfiThreadDetailViewModel) {
         deliver { [environmentId] in $0.handleThreadUpdated(view, environmentId: environmentId) }
+    }
+    func onThreadDelta(delta: FfiThreadDelta) {
+        deliver { [environmentId] in $0.handleThreadDelta(delta, environmentId: environmentId) }
     }
     func onConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
         deliver { $0.handleConfigUpdated(providers: providers, quotaAccounts: quotaAccounts) }
