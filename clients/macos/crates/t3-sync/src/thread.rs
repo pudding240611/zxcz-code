@@ -50,6 +50,7 @@ pub struct PendingRequestCard {
     pub prompt: Option<String>,
     pub reason: Option<String>,
     pub response_capability: String,
+    pub dismissible: bool,
     pub created_at: String,
     pub options: Vec<String>,
     pub questions: Vec<PendingQuestion>,
@@ -992,7 +993,11 @@ impl ThreadStore {
             .any(|req| str_field(req, "status") == Some("pending"))
         {
             for item in &proj.turn_items {
-                if let Some(req_id) = str_field(item, "requestId") {
+                if matches!(
+                    str_field(item, "type"),
+                    Some("approval_request" | "user_input_request")
+                ) && let Some(req_id) = str_field(item, "requestId")
+                {
                     item_by_req_id.insert(req_id, item);
                 }
             }
@@ -1012,6 +1017,7 @@ impl ThreadStore {
                 .and_then(|c| str_field(c, "type"))
                 .unwrap_or("live")
                 .to_string();
+            let dismissible = kind == "user_input" && cap == "message";
             let created_at = str_field(req, "createdAt").unwrap_or("").to_string();
             let item = item_by_req_id.get(req_id).copied();
             let prompt = item
@@ -1043,6 +1049,7 @@ impl ThreadStore {
                 prompt,
                 reason,
                 response_capability: cap,
+                dismissible,
                 created_at,
                 options,
                 questions,
@@ -1138,7 +1145,11 @@ fn parse_pending_questions(raw_questions: &[Value]) -> Vec<PendingQuestion> {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let initial_answer = str_field(q, "initialAnswer").map(ToString::to_string);
-            let required = q.get("required").and_then(Value::as_bool).unwrap_or(true);
+            // Multi-select prompts allow checking nothing (`[]`) unless `required: true`.
+            let required = q
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(!multi_select);
             Some(PendingQuestion {
                 id: id.to_string(),
                 header,
@@ -2344,6 +2355,52 @@ mod tests {
         assert_eq!(req.questions[1].id, "extras");
         assert!(req.questions[1].multi_select);
         assert!(!req.questions[1].required);
+    }
+
+    #[test]
+    fn pending_user_input_defaults_multi_select_to_optional_and_ignores_non_request_items() {
+        let mut store = ThreadStore::new("t-ui");
+        let projection = json!({
+            "thread": { "id": "t-ui", "title": "User Input" },
+            "runtimeRequests": [
+                { "id": "req-live", "status": "pending", "kind": "user_input",
+                  "createdAt": "2026-12-09T00:00:01Z",
+                  "responseCapability": { "type": "live", "providerSessionId": "ps-1" } },
+                { "id": "req-msg", "status": "pending", "kind": "user_input",
+                  "createdAt": "2026-12-09T00:00:02Z",
+                  "responseCapability": { "type": "message" } }
+            ],
+            "turnItems": [
+                { "id": "item-live", "type": "user_input_request", "requestId": "req-live",
+                  "questions": [{ "id": "checks", "header": "Checks", "question": "Which checks?",
+                                  "options": [{ "label": "Lint", "description": "Run linter" }],
+                                  "multiSelect": true }] },
+                { "id": "item-other", "type": "system_notice", "requestId": "req-live",
+                  "summary": "Must not overwrite user_input_request" },
+                { "id": "item-msg", "type": "user_input_request", "requestId": "req-msg",
+                  "responseMode": "message",
+                  "questions": [{ "id": "confirm", "header": "Confirm", "question": "Proceed?",
+                                  "options": [{ "label": "Yes", "description": "Continue" }] }] }
+            ],
+            "visibleTurnItems": [],
+            "updatedAt": "2026-12-09T00:00:02Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(projection.to_string()).unwrap(),
+                history_cursor: None, has_more_history: false, latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        let vm = store.view_model();
+        assert_eq!(vm.pending_requests.len(), 2);
+        let (live, msg) = (&vm.pending_requests[0], &vm.pending_requests[1]);
+        assert_eq!((live.request_id.as_str(), live.response_capability.as_str(), live.dismissible), ("req-live", "live", false));
+        assert_eq!(live.questions.len(), 1);
+        assert_eq!((live.questions[0].id.as_str(), live.questions[0].multi_select, live.questions[0].required), ("checks", true, false));
+        assert_eq!((msg.request_id.as_str(), msg.response_capability.as_str(), msg.dismissible), ("req-msg", "message", true));
+        assert_eq!(msg.questions.len(), 1);
+        assert!(msg.questions[0].required);
     }
 
     #[test]

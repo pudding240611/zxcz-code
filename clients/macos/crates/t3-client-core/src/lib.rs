@@ -27,7 +27,7 @@ use t3_sync::{
 };
 use t3_wire::methods;
 use t3_wire::{
-    DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
+    DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
     get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
     optimization_proposals_triage_payload, thread_runtime_mode_command, thread_simple_command,
     thread_snooze_command,
@@ -356,6 +356,7 @@ pub struct FfiPendingRequestCard {
     pub prompt: Option<String>,
     pub reason: Option<String>,
     pub response_capability: String,
+    pub dismissible: bool,
     pub created_at: String,
     pub options: Vec<String>,
     pub questions: Vec<FfiPendingQuestion>,
@@ -370,6 +371,7 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
             prompt: c.prompt,
             reason: c.reason,
             response_capability: c.response_capability,
+            dismissible: c.dismissible,
             created_at: c.created_at,
             options: c.options,
             questions: c.questions.into_iter().map(Into::into).collect(),
@@ -990,6 +992,37 @@ impl T3ClientCore {
         self.prepare_thread_action(&environment_id, payload)
     }
 
+    pub fn prepare_user_input_response(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        request_id: String,
+        answers_json: String,
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
+        let answers: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&answers_json)
+                .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        validate_user_input_answers(&answers)?;
+        let cmd = RespondRuntimeRequestCommand::user_input(thread_id, request_id, answers);
+        let payload = serde_json::to_value(cmd).map_err(|e| CoreError::Internal {
+            message: e.to_string(),
+        })?;
+        self.prepare_thread_action(&environment_id, payload)
+    }
+
+    pub fn prepare_user_input_dismiss(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        request_id: String,
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
+        let cmd = DismissUserInputCommand::new(thread_id, request_id);
+        let payload = serde_json::to_value(cmd).map_err(|e| CoreError::Internal {
+            message: e.to_string(),
+        })?;
+        self.prepare_thread_action(&environment_id, payload)
+    }
+
     pub fn prepare_thread_edit(
         &self,
         environment_id: String,
@@ -1282,30 +1315,6 @@ impl T3ClientCore {
             attachments,
             mode,
         );
-        let payload = serde_json::to_value(cmd)
-            .map_err(|e| CoreError::Internal { message: e.to_string() })?;
-        let _ = self
-            .runtime
-            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, payload))?;
-        Ok(())
-    }
-
-    pub fn respond_user_input_json(
-        &self,
-        environment_id: String,
-        thread_id: String,
-        request_id: String,
-        answers_json: String,
-    ) -> Result<(), CoreError> {
-        let (active_env, handle) = self.active_env_and_handle()?;
-        if active_env != environment_id {
-            return Err(CoreError::NotConnected);
-        }
-        let answers: std::collections::BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(&answers_json)
-                .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
-        validate_user_input_answers(&answers)?;
-        let cmd = t3_wire::RespondRuntimeRequestCommand::user_input(thread_id, request_id, answers);
         let payload = serde_json::to_value(cmd)
             .map_err(|e| CoreError::Internal { message: e.to_string() })?;
         let _ = self
@@ -1624,11 +1633,6 @@ mod scope_tests;
 fn validate_user_input_answers(
     answers: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<(), CoreError> {
-    if answers.is_empty() {
-        return Err(CoreError::InvalidArgument {
-            message: "At least one question answer is required.".to_string(),
-        });
-    }
     for (question_id, value) in answers {
         if question_id.trim().is_empty() {
             return Err(CoreError::InvalidArgument {
@@ -1838,8 +1842,12 @@ mod tests {
         assert!(validate_user_input_answers(&valid).is_ok());
 
         let empty = std::collections::BTreeMap::new();
+        assert!(validate_user_input_answers(&empty).is_ok());
+
+        let mut blank_id = std::collections::BTreeMap::new();
+        blank_id.insert("   ".to_string(), serde_json::json!("ok"));
         assert!(matches!(
-            validate_user_input_answers(&empty),
+            validate_user_input_answers(&blank_id),
             Err(CoreError::InvalidArgument { .. })
         ));
 

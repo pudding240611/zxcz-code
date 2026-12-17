@@ -127,3 +127,48 @@ fn typed_edits_preserve_reverse_actions_and_the_selected_thread() {
         assert_eq!(payload["threadId"], "selected");
     }
 }
+
+#[test]
+fn prepare_user_input_response_and_dismiss_enforce_session_scope_and_payloads() {
+    let core = T3ClientCore::new_in_memory().unwrap();
+    assert!(matches!(core.prepare_user_input_response("A".into(), "t-1".into(), "req-1".into(), "{}".into()), Err(CoreError::NotConnected)));
+    assert!(matches!(core.prepare_user_input_dismiss("A".into(), "t-1".into(), "req-1".into()), Err(CoreError::NotConnected)));
+
+    select_fixture(&core, "A");
+
+    let answers_json = serde_json::json!({ "region": "us-east-1", "features": ["Metrics", "otlp-tracing"], "optional_multi": [] }).to_string();
+    let respond = core.prepare_user_input_response("A".into(), "t-1".into(), "req-1".into(), answers_json).unwrap();
+    let (_, (method, payload)) = core.claim(&respond.0).unwrap();
+    assert_eq!(method, methods::DISPATCH_COMMAND);
+    assert_eq!(payload["type"], "runtime-request.respond");
+    assert_eq!(payload["threadId"], "t-1");
+    assert_eq!(payload["requestId"], "req-1");
+    assert_eq!(payload["answers"]["region"], "us-east-1");
+    assert_eq!(payload["answers"]["features"], serde_json::json!(["Metrics", "otlp-tracing"]));
+    assert_eq!(payload["answers"]["optional_multi"], serde_json::json!([]));
+    assert!(payload["answers"].get("answer").is_none() && payload.get("decision").is_none());
+
+    // All-optional single-choice prompt with none selected sends `{}`.
+    let empty_respond = core.prepare_user_input_response("A".into(), "t-1".into(), "req-empty".into(), "{}".into()).unwrap();
+    let (_, (_, empty_payload)) = core.claim(&empty_respond.0).unwrap();
+    assert_eq!(empty_payload["answers"], serde_json::json!({}));
+    assert!(matches!(
+        core.prepare_user_input_response("A".into(), "t-1".into(), "req-bad".into(), r#"{"region":123}"#.into()),
+        Err(CoreError::InvalidArgument { .. })
+    ));
+
+    let dismiss = core.prepare_user_input_dismiss("A".into(), "t-1".into(), "req-2".into()).unwrap();
+    let (_, (dismiss_method, dismiss_payload)) = core.claim(&dismiss.0).unwrap();
+    assert_eq!(dismiss_method, methods::DISPATCH_COMMAND);
+    assert_eq!(dismiss_payload["type"], "thread.user-input.dismiss");
+    assert_eq!(dismiss_payload["threadId"], "t-1");
+    assert_eq!(dismiss_payload["requestId"], "req-2");
+    assert!(dismiss_payload["commandId"].as_str().is_some_and(|id| id.starts_with("cmd:")));
+
+    // Stale session actions cannot dispatch after reconnecting.
+    let stale_respond = core.prepare_user_input_response("A".into(), "t-1".into(), "req-1".into(), r#"{"region":"eu-west-1"}"#.into()).unwrap();
+    let stale_dismiss = core.prepare_user_input_dismiss("A".into(), "t-1".into(), "req-2".into()).unwrap();
+    select_fixture(&core, "A");
+    assert!(matches!(core.dispatch_prepared_thread_action(stale_respond), Err(CoreError::NotConnected)));
+    assert!(matches!(core.dispatch_prepared_thread_action(stale_dismiss), Err(CoreError::NotConnected)));
+}

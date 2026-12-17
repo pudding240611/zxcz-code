@@ -431,24 +431,6 @@ extension ClientStore {
         )
     }
 
-    func respondUserInput(
-        threadId: String,
-        requestId: String,
-        answers: [String: UserInputAnswerValue]
-    ) async throws {
-        guard let env = activeProfile?.environmentId else { return }
-        let answersJson = try UserInputAnswerBuilder.encodeAnswersJson(answers)
-        let core = self.core
-        try await Task.detached(priority: .userInitiated) {
-            try core.respondUserInputJson(
-                environmentId: env,
-                threadId: threadId,
-                requestId: requestId,
-                answersJson: answersJson
-            )
-        }.value
-    }
-
     // MARK: - Provider Slash Commands & Skills (from server.getConfig)
 
     func fetchProviderSlashCommands() async -> [SlashCommandOption] {

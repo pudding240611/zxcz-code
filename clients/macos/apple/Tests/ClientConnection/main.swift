@@ -47,6 +47,8 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
+    var recordedUserInputResponses: [(env: String, threadId: String, requestId: String, answersJson: String)] = []
+    var recordedUserInputDismissals: [(env: String, threadId: String, requestId: String)] = []
     var savedDrafts: [String: String] = [:]
     private let recordsLock = NSLock()
     private var dispatchedVisits: [String] = []
@@ -93,6 +95,17 @@ private final class Core: T3ClientCore, @unchecked Sendable {
                                   feedback: String?) throws -> PreparedThreadAction {
         preparedWrites += 1
         recordedApprovalTargets.append("\(environmentId):\(threadId):\(requestId)")
+        return PreparedThreadAction(noPointer: .init())
+    }
+    override func prepareUserInputResponse(environmentId: String, threadId: String, requestId: String,
+                                           answersJson: String) throws -> PreparedThreadAction {
+        preparedWrites += 1
+        recordedUserInputResponses.append((environmentId, threadId, requestId, answersJson))
+        return PreparedThreadAction(noPointer: .init())
+    }
+    override func prepareUserInputDismiss(environmentId: String, threadId: String, requestId: String) throws -> PreparedThreadAction {
+        preparedWrites += 1
+        recordedUserInputDismissals.append((environmentId, threadId, requestId))
         return PreparedThreadAction(noPointer: .init())
     }
     override func prepareThreadArchive(environmentId: String, threadId: String, archived: Bool) throws -> PreparedThreadAction {
@@ -210,7 +223,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
         pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)]
     let request = FfiPendingRequestCard(requestId: "request", threadId: "same", kind: "approval", prompt: nil,
-        reason: nil, responseCapability: "", createdAt: "", options: [], questions: [])
+        reason: nil, responseCapability: "", dismissible: false, createdAt: "", options: [], questions: [])
     await store.selectThread("same")?.value
     var detail = FfiThreadDetailViewModel(visitId: store.selectedVisitId!, threadId: "same", title: "A only", status: .empty, sequence: nil,
         activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
@@ -448,7 +461,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     func detail(_ id: String, visit: UInt64) -> FfiThreadDetailViewModel {
         let request = FfiPendingRequestCard(requestId: "same-request-id", threadId: id,
-            kind: "approval", prompt: nil, reason: nil, responseCapability: "", createdAt: "", options: [], questions: [])
+            kind: "approval", prompt: nil, reason: nil, responseCapability: "", dismissible: false,
+            createdAt: "", options: [], questions: [])
         return .init(visitId: visit, threadId: id, title: id, status: .live, sequence: nil,
             activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
             branch: nil, worktreePath: nil, latestRunOutputChars: 0,
@@ -877,10 +891,75 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(!memory.reads.isEmpty)
 }
 
+@MainActor private func checkUserInputActions() async throws {
+    let core = Core(noPointer: .init()), memory = MemoryKeychain(), vault = memory.store
+    let a = try seed("A", in: vault), store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false, isUnread: false, pinned: false,
+              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil,
+              latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("primary"), row("secondary")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    await store.selectThread("primary")?.value
+    await store.selectSecondaryThread("secondary")?.value
+    let primaryVisit = store.selectedVisitId!, secondaryVisit = UInt64(core.reserved.count)
+    let generation = store.connectionGeneration, staleGeneration = UUID()
+    func card(_ id: String, thread: String, cap: String, dismissible: Bool) -> FfiPendingRequestCard {
+        .init(requestId: id, threadId: thread, kind: "user_input", prompt: nil, reason: nil,
+              responseCapability: cap, dismissible: dismissible, createdAt: "", options: [], questions: [])
+    }
+    func detail(_ id: String, visit: UInt64, requests: [FfiPendingRequestCard]) -> FfiThreadDetailViewModel {
+        .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1, activeRunId: nil, activeRunStatus: nil,
+              modelLabel: nil, runtimeMode: nil, interactionMode: nil, branch: nil, worktreePath: nil,
+              latestRunOutputChars: 0, rows: [], pendingRequests: requests, hasMoreHistory: false, historyCursor: nil)
+    }
+    observer.onThreadUpdated(view: detail("primary", visit: primaryVisit, requests: [
+        card("req-live", thread: "primary", cap: "live", dismissible: false),
+        card("req-msg", thread: "primary", cap: "message", dismissible: true),
+        card("req-dead", thread: "primary", cap: "not_resumable", dismissible: false),
+    ]))
+    observer.onThreadUpdated(view: detail("secondary", visit: secondaryVisit, requests: [
+        card("req-sec", thread: "secondary", cap: "message", dismissible: true),
+    ]))
+    await drainObserver()
+
+    var finishedCount = 0
+    store.respondUserInput(threadId: "primary", requestId: "req-live", answers: ["region": .text("us-east-1")], on: staleGeneration) { finishedCount += 1 }
+    store.respondUserInput(threadId: "primary", requestId: "req-dead", answers: ["region": .text("us-east-1")], on: generation) { finishedCount += 1 }
+    store.dismissUserInput(threadId: "primary", requestId: "req-live", on: generation) { finishedCount += 1 }
+    store.dismissUserInput(threadId: "primary", requestId: "req-msg", on: staleGeneration) { finishedCount += 1 }
+    precondition(core.recordedUserInputResponses.isEmpty && core.recordedUserInputDismissals.isEmpty && finishedCount == 4)
+
+    store.respondUserInput(threadId: "primary", requestId: "req-live",
+                           answers: ["region": .text("us-east-1"), "extras": .choices(["Metrics"])], on: generation)
+    store.respondUserInput(threadId: "primary", requestId: "req-msg", answers: ["confirm": .text("Yes")], on: generation)
+    store.dismissUserInput(threadId: "primary", requestId: "req-msg", on: generation)
+    store.respondSecondaryUserInput(threadId: "secondary", requestId: "req-sec", answers: ["confirm": .text("Proceed")], on: generation)
+    store.dismissSecondaryUserInput(threadId: "secondary", requestId: "req-sec", on: generation)
+    await drainObserver()
+
+    precondition(core.recordedUserInputResponses.count == 3)
+    precondition(core.recordedUserInputResponses[0].requestId == "req-live" && core.recordedUserInputResponses[0].answersJson == #"{"extras":["Metrics"],"region":"us-east-1"}"#)
+    precondition(core.recordedUserInputResponses[1].requestId == "req-msg" && core.recordedUserInputResponses[1].answersJson == #"{"confirm":"Yes"}"#)
+    precondition(core.recordedUserInputResponses[2].threadId == "secondary" && core.recordedUserInputResponses[2].requestId == "req-sec")
+    precondition(core.recordedUserInputDismissals.count == 2)
+    precondition(core.recordedUserInputDismissals[0].threadId == "primary" && core.recordedUserInputDismissals[0].requestId == "req-msg")
+    precondition(core.recordedUserInputDismissals[1].threadId == "secondary" && core.recordedUserInputDismissals[1].requestId == "req-sec")
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
 try await checkSettingsPermissionsAndWorktree()
 try await checkRichSendBoundToOriginatingEnvironment()
 try await checkThreadDeltas()
-print("Native connection, selection, settings, worktree, rich-send, thread-delta and durable pairing ownership checks passed.")
+try await checkUserInputActions()
+print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input and durable pairing ownership checks passed.")

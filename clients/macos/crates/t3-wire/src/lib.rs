@@ -797,6 +797,27 @@ impl RespondRuntimeRequestCommand {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissUserInputCommand {
+    #[serde(rename = "type")]
+    pub command_type: &'static str,
+    pub command_id: String,
+    pub thread_id: String,
+    pub request_id: String,
+}
+
+impl DismissUserInputCommand {
+    pub fn new(thread_id: impl Into<String>, request_id: impl Into<String>) -> Self {
+        Self {
+            command_type: "thread.user-input.dismiss",
+            command_id: format!("cmd:{}", uuid::Uuid::new_v4()),
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
+        }
+    }
+}
+
 pub fn thread_simple_command(command_type: &str, thread_id: &str) -> Value {
     serde_json::json!({
         "type": command_type,
@@ -1129,5 +1150,16 @@ mod tests {
         assert_eq!(msg_val["messageId"], "msg:1");
         assert_eq!(msg_val["dispatchMode"]["type"], "queue_after_active");
         assert_eq!(msg_val["attachments"], serde_json::json!([attachment]));
+    }
+
+    #[test]
+    fn dismiss_user_input_command_matches_wire_contract() {
+        let dismiss = DismissUserInputCommand::new("t-wt", "req-9");
+        let val = serde_json::to_value(&dismiss).unwrap();
+        assert_eq!(val["type"], "thread.user-input.dismiss");
+        assert!(val["commandId"].as_str().is_some_and(|id| id.starts_with("cmd:")));
+        assert_eq!(val["threadId"], "t-wt");
+        assert_eq!(val["requestId"], "req-9");
+        assert_eq!(val.as_object().map(serde_json::Map::len), Some(4));
     }
 }

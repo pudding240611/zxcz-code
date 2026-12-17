@@ -612,14 +612,24 @@ private struct WorkspaceSessionPane: View {
                                                    decision: decision, feedback: feedback, on: generation)
                 }
             },
-            respondUserInput: { answers in
-                guard owns(visit), canAct, store.connectionGeneration == generation else { return }
-                Task {
-                    do {
-                        try await store.respondUserInput(threadId: request.threadId, requestId: request.requestId, answers: answers)
-                    } catch {
-                        store.errorBanner = error.localizedDescription
-                    }
+            respondUserInput: { answers, done in
+                guard owns(visit), canAct, store.connectionGeneration == generation else { done(); return }
+                if isPrimary {
+                    store.respondUserInput(threadId: request.threadId, requestId: request.requestId,
+                                           answers: answers, on: generation, finished: done)
+                } else {
+                    store.respondSecondaryUserInput(threadId: request.threadId, requestId: request.requestId,
+                                                    answers: answers, on: generation, finished: done)
+                }
+            },
+            dismissUserInput: { done in
+                guard owns(visit), canAct, store.connectionGeneration == generation else { done(); return }
+                if isPrimary {
+                    store.dismissUserInput(threadId: request.threadId, requestId: request.requestId,
+                                           on: generation, finished: done)
+                } else {
+                    store.dismissSecondaryUserInput(threadId: request.threadId, requestId: request.requestId,
+                                                    on: generation, finished: done)
                 }
             }
         )

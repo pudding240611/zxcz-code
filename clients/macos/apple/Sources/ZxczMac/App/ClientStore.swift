@@ -897,19 +897,36 @@ final class ClientStore {
         }
     }
 
-    private func dispatch(on generation: UUID, completed: (() -> Void)? = nil, secondary: Bool = false, _ prepare: (String) throws -> PreparedThreadAction) {
-        guard connectionGeneration == generation, let environment = activeProfile?.environmentId else { return }
+    private func dispatch(
+        on generation: UUID,
+        completed: (() -> Void)? = nil,
+        finished: (() -> Void)? = nil,
+        secondary: Bool = false,
+        _ prepare: (String) throws -> PreparedThreadAction
+    ) {
+        guard connectionGeneration == generation, let environment = activeProfile?.environmentId else {
+            finished?()
+            return
+        }
         let capturedSecondaryVisit = secondaryVisitId
         do {
             let action = try prepare(environment)
-            perform(on: generation, { [core] in try core.dispatchPreparedThreadAction(action: action) }) { result in
+            perform(
+                on: generation,
+                { [core] in try core.dispatchPreparedThreadAction(action: action) },
+                ifStale: { finished?() }
+            ) { result in
+                finished?()
                 guard !secondary || self.secondaryVisitId == capturedSecondaryVisit else { return }
                 switch result {
                 case .success: completed?()
                 case .failure(let error): self.showPaneError(error.localizedDescription, secondary: secondary)
                 }
             }
-        } catch { showPaneError(error.localizedDescription, secondary: secondary) }
+        } catch {
+            finished?()
+            showPaneError(error.localizedDescription, secondary: secondary)
+        }
     }
 
     func respondApproval(threadId: String, requestId: String, decision: String, feedback: String? = nil, on generation: UUID) {
@@ -928,6 +945,62 @@ final class ClientStore {
         dispatch(on: generation, secondary: true) { environment in
             try core.prepareApproval(environmentId: environment, threadId: threadId, requestId: requestId,
                                      decision: decision, feedback: feedback)
+        }
+    }
+
+    func respondUserInput(threadId: String, requestId: String, answers: [String: UserInputAnswerValue],
+                          on generation: UUID, finished: (() -> Void)? = nil) {
+        submitUserInput(threadId: threadId, requestId: requestId, answers: answers, on: generation, secondary: false, finished: finished)
+    }
+
+    func respondSecondaryUserInput(threadId: String, requestId: String, answers: [String: UserInputAnswerValue],
+                                   on generation: UUID, finished: (() -> Void)? = nil) {
+        submitUserInput(threadId: threadId, requestId: requestId, answers: answers, on: generation, secondary: true, finished: finished)
+    }
+
+    func dismissUserInput(threadId: String, requestId: String, on generation: UUID, finished: (() -> Void)? = nil) {
+        submitUserInputDismiss(threadId: threadId, requestId: requestId, on: generation, secondary: false, finished: finished)
+    }
+
+    func dismissSecondaryUserInput(threadId: String, requestId: String, on generation: UUID, finished: (() -> Void)? = nil) {
+        submitUserInputDismiss(threadId: threadId, requestId: requestId, on: generation, secondary: true, finished: finished)
+    }
+
+    private func matchingPendingRequest(threadId: String, requestId: String, secondary: Bool) -> FfiPendingRequestCard? {
+        let thread: FfiThreadDetailViewModel?
+        if secondary {
+            guard canActInSecondary, secondaryThreadId == threadId, secondaryThread?.status == .live else { return nil }
+            thread = secondaryThread
+        } else {
+            guard selectedThreadId == threadId else { return nil }
+            thread = activeThread
+        }
+        return thread?.pendingRequests.first { $0.threadId == threadId && $0.requestId == requestId }
+    }
+
+    private func submitUserInput(threadId: String, requestId: String, answers: [String: UserInputAnswerValue],
+                                 on generation: UUID, secondary: Bool, finished: (() -> Void)?) {
+        guard let request = matchingPendingRequest(threadId: threadId, requestId: requestId, secondary: secondary),
+              UserInputFormState.canRespond(responseCapability: request.responseCapability) else {
+            finished?()
+            return
+        }
+        dispatch(on: generation, finished: finished, secondary: secondary) { environment in
+            let answersJson = try UserInputAnswerBuilder.encodeAnswersJson(answers)
+            return try core.prepareUserInputResponse(environmentId: environment, threadId: threadId,
+                                                     requestId: requestId, answersJson: answersJson)
+        }
+    }
+
+    private func submitUserInputDismiss(threadId: String, requestId: String,
+                                        on generation: UUID, secondary: Bool, finished: (() -> Void)?) {
+        guard let request = matchingPendingRequest(threadId: threadId, requestId: requestId, secondary: secondary),
+              request.dismissible else {
+            finished?()
+            return
+        }
+        dispatch(on: generation, finished: finished, secondary: secondary) { environment in
+            try core.prepareUserInputDismiss(environmentId: environment, threadId: threadId, requestId: requestId)
         }
     }
 
