@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct ZxczMacApp: App {
     @State private var startup = CacheStartup<ClientStore>()
+    @State private var prefs = MacPreferences.shared
 
     private var store: ClientStore? { startup.value }
 
@@ -24,6 +25,7 @@ struct ZxczMacApp: App {
                 }
             }
             .frame(minWidth: 920, minHeight: 600)
+            .preferredColorScheme(prefs.appearanceMode.colorScheme)
             .task {
                 if case .idle = startup.phase { await openLocalCache() }
             }
@@ -104,6 +106,15 @@ struct ZxczMacApp: App {
             }
         }
         .menuBarExtraStyle(.menu)
+
+        Settings {
+            if let store {
+                SettingsView().environment(store)
+            } else {
+                ProgressView("Loading settings…")
+                    .frame(width: 480, height: 320)
+            }
+        }
     }
 
     @MainActor private func openLocalCache() async {
@@ -183,6 +194,9 @@ private struct MainContentView: View {
         }
         .sheet(isPresented: $bindable.showNewThreadSheet) {
             NewThreadSheet().environment(store)
+        }
+        .sheet(isPresented: $bindable.showNewProjectSheet) {
+            NewProjectSheet().environment(store)
         }
         .sheet(isPresented: $bindable.showCommandPalette) {
             CommandPaletteView().environment(store)

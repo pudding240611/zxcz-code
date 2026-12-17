@@ -31,7 +31,7 @@ final class PairingAttempt: @unchecked Sendable {
 @Observable
 @MainActor
 final class ClientStore {
-    private let core: T3ClientCore
+    let core: T3ClientCore
     private let credentials: LoginKeychainStore
     private(set) var pairingPresentation: UUID?
     private var pairingAttempt: PairingAttempt? {
@@ -72,6 +72,8 @@ final class ClientStore {
         }
     }
     var showNewThreadSheet: Bool = false
+    var newThreadDefaultProjectId: String? = nil
+    var showNewProjectSheet: Bool = false
     var showCommandPalette: Bool = false
     var showDiffInspector: Bool = false
     var showControlCenter: Bool = false
@@ -93,6 +95,12 @@ final class ClientStore {
     var showSettledThreads: Bool = false
     var searchQuery: String = ""
     var errorBanner: String?
+    var diffError: String?
+    var secondaryDiffError: String?
+    var serverSettingsJson: String?
+    var isLoadingServerSettings: Bool = false
+    var serverSettingsError: String?
+    var isRefreshingProviders: Bool = false
 
     nonisolated static func openLocalCore() throws -> T3ClientCore {
         let manager = FileManager.default
@@ -249,6 +257,8 @@ final class ClientStore {
         searchQuery = ""
         credentialWarning = nil
         errorBanner = nil
+        diffError = nil
+        secondaryDiffError = nil
         core.disconnect()
     }
 
@@ -397,6 +407,7 @@ final class ClientStore {
     }
 
     func refreshActiveDiff() {
+        diffError = nil
         guard let threadId = selectedThreadId, let environmentId = activeProfile?.environmentId else {
             diff.reset()
             return
@@ -405,19 +416,89 @@ final class ClientStore {
         perform(on: connectionGeneration, { [core] in
             try core.getFullThreadDiff(environmentId: environmentId, threadId: threadId)
         }) { result in
-            if let message = self.diff.finish(request, result) { self.errorBanner = message }
+            if let message = self.diff.finish(request, result) {
+                self.diffError = Self.friendlyDiffError(message)
+            }
         }
     }
 
     func refreshSecondaryDiff() {
+        secondaryDiffError = nil
         guard canActInSecondary, let visit = secondaryComposer.visit,
               secondaryThread?.threadId == visit.origin.thread, secondaryThread?.status == .live else { return }
         let request = secondaryDiffState.begin()
         perform(on: connectionGeneration, { [core] in
             try core.getFullThreadDiff(environmentId: visit.origin.environment, threadId: visit.origin.thread)
         }) { result in
-            if let message = self.secondaryDiffState.finish(request, result) { self.secondaryError = message }
+            if let message = self.secondaryDiffState.finish(request, result) {
+                self.secondaryDiffError = Self.friendlyDiffError(message)
+            }
         }
+    }
+
+    func loadServerSettings() {
+        guard let environmentId = activeProfile?.environmentId else { return }
+        isLoadingServerSettings = true
+        serverSettingsError = nil
+        perform(on: connectionGeneration, { [core] in
+            try core.getServerSettingsJson(environmentId: environmentId)
+        }) { result in
+            self.isLoadingServerSettings = false
+            switch result {
+            case .success(let json):
+                self.serverSettingsJson = json
+            case .failure(let err):
+                self.serverSettingsError = err.localizedDescription
+            }
+        }
+    }
+
+    func updateServerSettings(patch: [String: Any]) {
+        guard let environmentId = activeProfile?.environmentId,
+              let data = try? JSONSerialization.data(withJSONObject: patch),
+              let patchJson = String(data: data, encoding: .utf8) else { return }
+        serverSettingsError = nil
+        perform(on: connectionGeneration, { [core] in
+            try core.updateServerSettingsJson(environmentId: environmentId, patchJson: patchJson)
+        }) { result in
+            switch result {
+            case .success(let json):
+                self.serverSettingsJson = json
+            case .failure(let err):
+                self.serverSettingsError = err.localizedDescription
+            }
+        }
+    }
+
+    func refreshServerProviders() {
+        guard let environmentId = activeProfile?.environmentId else { return }
+        isRefreshingProviders = true
+        serverSettingsError = nil
+        perform(on: connectionGeneration, { [core] in
+            try core.refreshServerProviders(environmentId: environmentId)
+        }) { result in
+            self.isRefreshingProviders = false
+            if case .failure(let err) = result {
+                self.serverSettingsError = err.localizedDescription
+            }
+        }
+    }
+
+    func openServerWebSettingsInBrowser() {
+        guard let rawUrl = activeProfile?.url,
+              let base = URL(string: rawUrl) else { return }
+        let target = base.appendingPathComponent("settings")
+        NSWorkspace.shared.open(target)
+    }
+
+    private static func friendlyDiffError(_ raw: String) -> String {
+        if raw.contains("OrchestrationGetFullThreadDiffError") || raw.contains("VcsProcessExitError") || raw.contains("diffCheck") {
+            return "Git checkpoint diff is unavailable for this conversation (the checkpoint ref may not exist or this is a remote workspace)."
+        }
+        if raw.count > 180 {
+            return String(raw.prefix(180)) + "…"
+        }
+        return raw
     }
 
     @discardableResult

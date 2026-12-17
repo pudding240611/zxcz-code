@@ -88,7 +88,13 @@ struct NewThreadSheet: View {
         .frame(width: 480)
         .onDisappear { work?.cancel() }
         .onAppear {
-            projectId = store.sidebar.projects.first(where: { !$0.archived })?.id ?? ""
+            if let preset = store.newThreadDefaultProjectId,
+               store.sidebar.projects.contains(where: { $0.id == preset && !$0.archived }) {
+                projectId = preset
+                store.newThreadDefaultProjectId = nil
+            } else {
+                projectId = store.sidebar.projects.first(where: { !$0.archived })?.id ?? ""
+            }
             if let first = enabledProviders.first {
                 providerInstanceId = first.instanceId
                 modelSlug = first.models.first?.slug ?? ""

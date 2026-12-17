@@ -31,6 +31,8 @@ case "${MACOSX_DEPLOYMENT_TARGET:-15.0}" in
   *) echo "Warning: overriding MACOSX_DEPLOYMENT_TARGET to 15.0 to match the native app's minimum." >&2 ;;
 esac
 export MACOSX_DEPLOYMENT_TARGET=15.0
+# Avoid newer macOS ld64 stripping Rust metadata from proc-macro .dylibs under release profile.
+export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-none}"
 
 echo "==> 1. Building Rust staticlib + cdylib (release)"
 cd "$MACOS_ROOT"

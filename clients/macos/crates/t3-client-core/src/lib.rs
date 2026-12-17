@@ -961,6 +961,173 @@ impl T3ClientCore {
         checkpoint_diff::parse(&res).map(Some)
     }
 
+    pub fn get_server_settings_json(&self, environment_id: String) -> Result<String, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let res = self
+            .runtime
+            .block_on(handle.call_rpc(methods::SERVER_GET_SETTINGS, serde_json::json!({})))?;
+        serde_json::to_string(&res).map_err(|e| CoreError::Internal { message: e.to_string() })
+    }
+
+    pub fn update_server_settings_json(
+        &self,
+        environment_id: String,
+        patch_json: String,
+    ) -> Result<String, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let patch: serde_json::Value = serde_json::from_str(&patch_json)
+            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        let res = self.runtime.block_on(handle.call_rpc(
+            methods::SERVER_UPDATE_SETTINGS,
+            serde_json::json!({ "patch": patch }),
+        ))?;
+        serde_json::to_string(&res).map_err(|e| CoreError::Internal { message: e.to_string() })
+    }
+
+    pub fn refresh_server_providers(&self, environment_id: String) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::SERVER_REFRESH_PROVIDERS, serde_json::json!({})))?;
+        Ok(())
+    }
+
+    pub fn call_rpc_json(
+        &self,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+    ) -> Result<String, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let payload: serde_json::Value = serde_json::from_str(&payload_json)
+            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        let res = self.runtime.block_on(handle.call_rpc(&method, payload))?;
+        serde_json::to_string(&res).map_err(|e| CoreError::Internal { message: e.to_string() })
+    }
+
+    pub fn parse_unified_diff(&self, raw_diff: String) -> FfiParsedDiff {
+        FfiParsedDiff::from(t3_render::parse_unified_diff(&raw_diff))
+    }
+
+    pub fn rename_thread(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        title: String,
+    ) -> Result<(), CoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "Thread title cannot be empty".to_string(),
+            });
+        }
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let cmd = t3_wire::thread_rename_command(&thread_id, trimmed);
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
+        Ok(())
+    }
+
+    pub fn delete_thread(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let cmd = t3_wire::thread_delete_command(&thread_id);
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
+        Ok(())
+    }
+
+    pub fn set_thread_model_with_effort(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        provider_instance_id: String,
+        driver: String,
+        model: String,
+        reasoning_effort: Option<String>,
+    ) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let cmd = t3_wire::thread_model_selection_with_options_command(
+            &thread_id,
+            &provider_instance_id,
+            &driver,
+            &model,
+            reasoning_effort.as_deref(),
+        );
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_message_json(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        message_id: String,
+        text: String,
+        attachments_json: String,
+        dispatch_mode: String,
+        target_run_id: Option<String>,
+    ) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let attachments: Vec<serde_json::Value> = serde_json::from_str(&attachments_json)
+            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        let mode = match dispatch_mode.as_str() {
+            "queue_after_active" => t3_wire::DispatchMode::QueueAfterActive,
+            "steer_active" => {
+                let run_id = target_run_id.ok_or_else(|| CoreError::InvalidArgument {
+                    message: "steer_active requires target_run_id".to_string(),
+                })?;
+                t3_wire::DispatchMode::SteerActive { target_run_id: run_id }
+            }
+            _ => t3_wire::DispatchMode::StartImmediately,
+        };
+        let cmd = t3_wire::DispatchMessageCommand::with_details(
+            thread_id,
+            message_id,
+            text,
+            attachments,
+            mode,
+        );
+        let payload = serde_json::to_value(cmd)
+            .map_err(|e| CoreError::Internal { message: e.to_string() })?;
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, payload))?;
+        Ok(())
+    }
+
     pub fn prepare_proposal_read(
         &self,
         environment_id: String,
