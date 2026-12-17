@@ -350,6 +350,15 @@ export function applyOrchestrationV2ProjectionEvent(
         ...projection,
         thread: applyOrchestrationV2ThreadVisit(projection.thread, event.payload),
       };
+    case "thread.remote-stop-updated":
+      return {
+        ...base,
+        thread: {
+          ...base.thread,
+          remoteStopStatus: event.payload,
+          updatedAt: event.occurredAt,
+        },
+      };
     case "run.created":
     case "run.updated": {
       // Lifecycle updates carry the run as it was when the turn started. What the run returned

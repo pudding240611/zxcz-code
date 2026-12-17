@@ -214,7 +214,10 @@ export function prepareIdleRemoteStopEffect(
 export class RemoteRoutes {
   private readonly routes = new Map<ThreadId, RouteEntry | null>();
   private readonly pendingStopEntries = new Map<ThreadId, RouteEntry>();
-  private readonly writers = new Map<string, symbol>();
+  private readonly writers = new Map<
+    string,
+    { readonly lease: symbol; readonly threadId: ThreadId }
+  >();
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
     return entry === undefined ? undefined : entry === null || entry.fenced ? null : entry.proxy;
@@ -254,12 +257,21 @@ export class RemoteRoutes {
         this.pendingStopEntries.delete(thread);
         if (
           pending.binding.access === "write" &&
-          this.writers.get(pending.binding.remoteProject) === pending.lease
+          this.writers.get(pending.binding.remoteProject)?.lease === pending.lease
         ) {
           this.writers.delete(pending.binding.remoteProject);
         }
       }
     }
+  }
+  getWriterLockHolder(thread: ThreadId): ThreadId | null {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    if (!entry) return null;
+    return this.writers.get(entry.binding.remoteProject)?.threadId ?? null;
   }
   hasUnconfirmedStop(thread: ThreadId): boolean {
     this.pruneSettledPendingEntries();
@@ -299,7 +311,7 @@ export class RemoteRoutes {
     }
     if (
       active.binding.access === "write" &&
-      this.writers.get(active.binding.remoteProject) === active.lease
+      this.writers.get(active.binding.remoteProject)?.lease === active.lease
     ) {
       this.writers.delete(active.binding.remoteProject);
     }
@@ -333,7 +345,7 @@ export class RemoteRoutes {
             if (
               entry.released &&
               entry.binding.access === "write" &&
-              this.writers.get(entry.binding.remoteProject) === entry.lease
+              this.writers.get(entry.binding.remoteProject)?.lease === entry.lease
             ) {
               this.writers.delete(entry.binding.remoteProject);
             }
@@ -430,7 +442,7 @@ export class RemoteRoutes {
     ) {
       throw new Error("Remote workspace busy");
     }
-    const writerLease = this.writers.get(target);
+    const writerLease = this.writers.get(target)?.lease;
     const writerOwnedByPriorSameThread =
       priorPending !== undefined &&
       (writerLease === undefined || writerLease === priorPending.lease);
@@ -446,7 +458,7 @@ export class RemoteRoutes {
     }
     const lease = Symbol("remote-route-lease");
     if (binding.access === "write") {
-      this.writers.set(target, lease);
+      this.writers.set(target, { lease, threadId: thread });
     }
     const entry: RouteEntry = {
       binding,
@@ -475,7 +487,7 @@ export class RemoteRoutes {
         !entry.stopping &&
         !hasPending &&
         entry.binding.access === "write" &&
-        this.writers.get(target) === lease
+        this.writers.get(target)?.lease === lease
       ) {
         this.writers.delete(target);
       }

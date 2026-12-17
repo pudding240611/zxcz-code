@@ -279,6 +279,7 @@ export const layerExecutor: Layer.Layer<
                     targetRunId: effect.request.targetRunId,
                     routeOwnerRunId: effect.request.routeOwnerRunId,
                     warnRunId: effect.request.warnRunId,
+                    willRetry,
                   })
                 : Effect.void
             ).pipe(

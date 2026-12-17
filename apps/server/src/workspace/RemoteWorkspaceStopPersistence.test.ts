@@ -1,0 +1,578 @@
+import { it as effectIt } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  CheckpointScopeId,
+  CommandId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import { expect } from "vite-plus/test";
+
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as CheckpointRollbackService from "../orchestration-v2/CheckpointRollbackService.ts";
+import * as CheckpointService from "../orchestration-v2/CheckpointService.ts";
+import * as CommandPolicy from "../orchestration-v2/CommandPolicy.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
+import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
+import * as ProviderSwitchService from "../orchestration-v2/ProviderSwitchService.ts";
+import * as ProviderTurnControlService from "../orchestration-v2/ProviderTurnControlService.ts";
+import * as ProviderTurnStartService from "../orchestration-v2/ProviderTurnStartService.ts";
+import * as ResourceCleanupService from "../orchestration-v2/ResourceCleanupService.ts";
+import * as RunFinalizationService from "../orchestration-v2/RunFinalizationService.ts";
+import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
+import * as RuntimeRequestService from "../orchestration-v2/RuntimeRequestService.ts";
+import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadTitleRegenerationService from "../orchestration-v2/ThreadTitleRegenerationService.ts";
+import * as ThreadViewers from "../orchestration-v2/ThreadViewers.ts";
+import * as TurnItemPositionStore from "../orchestration-v2/TurnItemPositionStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { RemoteRoutes, type RemoteBinding } from "./RemoteBinding.ts";
+import type { RemoteWorkspaceProxy } from "./RemotePolicy.ts";
+import * as TaskFolderStore from "./TaskFolderStore.ts";
+
+const binding: RemoteBinding = {
+  workspaceKind: "remote",
+  backend: "mcp",
+  mcpEndpoint: "http://127.0.0.1:18480/mcp",
+  remoteProject: "agent:seattle:stop-persist",
+  runnerId: "seattle",
+  access: "write",
+};
+
+const isRemoteWorkspaceStopError = Schema.is(ProviderTurnControlService.RemoteWorkspaceStopError);
+
+function makeStubProxy(state: {
+  confirmed: boolean;
+  pending: boolean;
+  stopCalls?: number;
+}): RemoteWorkspaceProxy {
+  return {
+    handle: async () => ({ content: [] }),
+    close: () => {},
+    hasPendingStopWork: () => state.pending,
+    stopJobs: async () => {
+      state.stopCalls = (state.stopCalls ?? 0) + 1;
+      if (state.confirmed) {
+        state.pending = false;
+        return {
+          attempted: true,
+          confirmed: true,
+          stoppedJobIds: ["wc_job_timeout"],
+        };
+      }
+      return {
+        attempted: true,
+        confirmed: false,
+        stoppedJobIds: [],
+        detail: "Remote runner timed out before confirming terminal state.",
+      };
+    },
+  };
+}
+
+function makeOrchestratorTestLayer(routes: RemoteRoutes) {
+  const instanceId = ProviderInstanceId.make("codex");
+  const adapter = {
+    instanceId,
+    driver: ProviderDriverKind.make("codex"),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("unused"),
+  } as ProviderAdapter.ProviderAdapterV2["Service"];
+  const dbLayer = SqlitePersistence.layerMemory;
+  const storesLayer = Layer.mergeAll(
+    EventStore.layer,
+    ProjectionStore.layer,
+    ProjectStore.layer,
+    CommandReceiptStore.layer,
+    EffectOutbox.layer,
+    TurnItemPositionStore.layer,
+  ).pipe(Layer.provide(dbLayer));
+  const eventSinkLayer = EventSink.layerFromStores.pipe(
+    Layer.provide(Layer.mergeAll(storesLayer, dbLayer, ThreadViewers.layer)),
+  );
+  const sessionsLayer = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+    remoteRoutes: routes,
+    get: () => Effect.succeedNone,
+    isLive: () => Effect.succeed(false),
+  });
+  const settingsLayer = ServerSettings.layerTest();
+  const orchestratorLayer = Orchestrator.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        CommandPolicy.layer,
+        storesLayer,
+        eventSinkLayer,
+        IdAllocator.layer,
+        ProviderAdapterRegistry.layerFromAdapters([adapter]).pipe(
+          Layer.provide(McpProviderSessions.layer),
+        ),
+        Layer.mock(CheckpointService.CheckpointServiceV2)({
+          prepareRootRunScope: (input) =>
+            Effect.succeed({
+              id: CheckpointScopeId.make(`scope:${input.runId}`),
+              threadId: input.threadId,
+              runId: input.runId,
+              nodeId: input.rootNodeId,
+              parentScopeId: null,
+              providerThreadId: input.providerThreadId,
+              kind: "root_run",
+              ordinalWithinParent: 0,
+              advancesAppRunCount: true,
+              cwd: input.cwd,
+              createdAt: input.createdAt,
+            }),
+        }),
+        Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+        sessionsLayer,
+        Layer.mock(ProviderSwitchService.ProviderSwitchServiceV2)({}),
+        Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+          resolve: (input) =>
+            Effect.succeed({
+              runtimeMode: input.thread.runtimeMode,
+              interactionMode: input.thread.interactionMode,
+              cwd: input.thread.worktreePath ?? "/tmp/remote-stop-persist-test",
+            }),
+        }),
+        settingsLayer,
+        Layer.mock(TaskFolderStore.TaskFolderStore)({}),
+        Layer.mock(ThreadForkService.ThreadForkServiceV2)({}),
+      ),
+    ),
+  );
+  const threadManagementLayer = ThreadManagementService.layer.pipe(
+    Layer.provide(Layer.mergeAll(orchestratorLayer, sessionsLayer, settingsLayer, storesLayer)),
+  );
+  const turnControlLayer = ProviderTurnControlService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(eventSinkLayer, McpAppModelContext.layerEmpty, storesLayer, sessionsLayer),
+    ),
+  );
+  const workerLayer = EffectWorker.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        storesLayer,
+        EffectWorker.layerExecutor.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              sessionsLayer,
+              Layer.mock(RunFinalizationService.RunFinalizationService)({}),
+              Layer.mock(ResourceCleanupService.ResourceCleanupService)({}),
+              Layer.mock(CheckpointRollbackService.CheckpointRollbackServiceV2)({}),
+              turnControlLayer,
+              Layer.mock(ProviderTurnStartService.ProviderTurnStartServiceV2)({}),
+              Layer.mock(RuntimeRequestService.RuntimeRequestServiceV2)({}),
+              Layer.mock(ThreadTitleRegenerationService.ThreadTitleRegenerationService)({}),
+              threadManagementLayer,
+              storesLayer,
+              Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
+              settingsLayer,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  return Layer.mergeAll(
+    orchestratorLayer,
+    threadManagementLayer,
+    workerLayer,
+    storesLayer,
+    eventSinkLayer,
+    sessionsLayer,
+    dbLayer,
+  );
+}
+
+effectIt.effect(
+  "persists three-state remote stop lifecycle, does not mark timed-out outbox succeeded, and confirms/releases on replay",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const testLayer = makeOrchestratorTestLayer(routes);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const projectId = ProjectId.make("project:remote-stop-timeout");
+        const threadId = ThreadId.make("thread:remote-stop-timeout");
+        const instanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:timeout"),
+          threadId,
+          projectId,
+          title: "Timeout stop",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:timeout"),
+          threadId,
+          messageId: MessageId.make("msg:send:timeout"),
+          text: "run remote job",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        const proxyState = { confirmed: false, pending: true };
+        const release = routes.bind(threadId, binding, makeStubProxy(proxyState), run.id);
+        release();
+
+        const stopCommandId = CommandId.make("cmd:stop:timeout");
+        const stopResult = yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId,
+        });
+
+        // Commit transaction records state 1: stop_accepted.
+        const acceptedEvent = stopResult.storedEvents.find(
+          ({ event }) => event.type === "thread.remote-stop-updated",
+        );
+        expect(acceptedEvent?.event.type).toBe("thread.remote-stop-updated");
+        if (acceptedEvent?.event.type === "thread.remote-stop-updated") {
+          expect(acceptedEvent.event.payload?.state).toBe("stop_accepted");
+          expect(acceptedEvent.event.payload?.writerLockHolderThreadId).toBe(threadId);
+        }
+
+        // Timed-out runner persists state 3: remote_state_unknown and keeps outbox pending (not succeeded).
+        const effectId = `effect:${stopCommandId}:remote-workspace.stop`;
+        const effectAfterTimeout = Option.getOrUndefined(yield* outbox.get(effectId));
+        expect(effectAfterTimeout?.status).toBe("pending");
+        expect(effectAfterTimeout?.attemptCount).toBe(1);
+        expect(routes.hasUnconfirmedStop(threadId)).toBe(true);
+        expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
+
+        const projectionAfterTimeout = yield* orchestrator.getThreadProjection(threadId);
+        expect(projectionAfterTimeout.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projectionAfterTimeout.thread.remoteStopStatus?.needsAttention).toBe(false);
+        expect(projectionAfterTimeout.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(
+          threadId,
+        );
+        expect(projectionAfterTimeout.thread.remoteStopStatus?.runId).toBe(run.id);
+        const shellAfterTimeout = yield* projections.getThreadShell(threadId);
+        expect(shellAfterTimeout?.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(shellAfterTimeout?.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
+
+        expect(() =>
+          routes.bind(
+            ThreadId.make("thread:other-writer"),
+            binding,
+            makeStubProxy({ confirmed: true, pending: false }),
+          ),
+        ).toThrow(/busy/i);
+
+        // Once the runner recovers and confirms terminal state, replaying the stop confirms and releases.
+        proxyState.confirmed = true;
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId,
+        });
+
+        const effectAfterRetry = Option.getOrUndefined(yield* outbox.get(effectId));
+        expect(effectAfterRetry?.status).toBe("succeeded");
+        expect(routes.hasUnconfirmedStop(threadId)).toBe(false);
+        expect(routes.getWriterLockHolder(threadId)).toBeNull();
+
+        const projectionAfterRetry = yield* orchestrator.getThreadProjection(threadId);
+        expect(projectionAfterRetry.thread.remoteStopStatus?.state).toBe(
+          "remote_terminal_confirmed",
+        );
+        expect(projectionAfterRetry.thread.remoteStopStatus?.needsAttention).toBe(false);
+        expect(projectionAfterRetry.thread.remoteStopStatus?.writerLockHolderThreadId).toBeNull();
+        const shellAfterRetry = yield* projections.getThreadShell(threadId);
+        expect(shellAfterRetry?.remoteStopStatus?.state).toBe("remote_terminal_confirmed");
+
+        const nextRelease = routes.bind(
+          ThreadId.make("thread:other-writer"),
+          binding,
+          makeStubProxy({ confirmed: true, pending: false }),
+        );
+        nextRelease();
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "bounds automatic worker retries, transitions to needsAttention + failed outbox, and still allows later manual recovery",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const testLayer = makeOrchestratorTestLayer(routes);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("project:remote-stop-bounded");
+        const threadId = ThreadId.make("thread:remote-stop-bounded");
+        const instanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:bounded"),
+          threadId,
+          projectId,
+          title: "Bounded stop retries",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:bounded"),
+          threadId,
+          messageId: MessageId.make("msg:send:bounded"),
+          text: "run remote job",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        const proxyState = { confirmed: false, pending: true, stopCalls: 0 };
+        const release = routes.bind(threadId, binding, makeStubProxy(proxyState), run.id);
+        release();
+
+        const stopCommandId = CommandId.make("cmd:stop:bounded");
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId,
+        });
+        const effectId = `effect:${stopCommandId}:remote-workspace.stop`;
+        expect(Option.getOrUndefined(yield* outbox.get(effectId))?.status).toBe("pending");
+        expect(proxyState.stopCalls).toBe(1);
+
+        // Drain the remaining 4 bounded worker retries (attempts 2..5) with backoff.
+        for (let attempt = 2; attempt <= 5; attempt += 1) {
+          yield* TestClock.adjust("35 seconds");
+          expect(yield* worker.runOnce()).toBe(true);
+          expect(proxyState.stopCalls).toBe(attempt);
+          const row = Option.getOrUndefined(yield* outbox.get(effectId));
+          expect(row?.attemptCount).toBe(attempt);
+          expect(row?.status).toBe(attempt < 5 ? "pending" : "failed");
+        }
+
+        // Bounded: no further automatic worker attempts once failed.
+        yield* TestClock.adjust("1 minute");
+        expect(yield* worker.runOnce()).toBe(false);
+        expect(proxyState.stopCalls).toBe(5);
+
+        const needsAttentionProjection = yield* orchestrator.getThreadProjection(threadId);
+        expect(needsAttentionProjection.thread.remoteStopStatus?.state).toBe(
+          "remote_state_unknown",
+        );
+        expect(needsAttentionProjection.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(needsAttentionProjection.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(
+          threadId,
+        );
+
+        // A later manual replay can still reclaim the failed effect, confirm, and release the lock.
+        proxyState.confirmed = true;
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId,
+        });
+        expect(Option.getOrUndefined(yield* outbox.get(effectId))?.status).toBe("succeeded");
+        expect(routes.hasUnconfirmedStop(threadId)).toBe(false);
+        const recoveredProjection = yield* orchestrator.getThreadProjection(threadId);
+        expect(recoveredProjection.thread.remoteStopStatus?.state).toBe(
+          "remote_terminal_confirmed",
+        );
+        expect(recoveredProjection.thread.remoteStopStatus?.needsAttention).toBe(false);
+        expect(recoveredProjection.thread.remoteStopStatus?.writerLockHolderThreadId).toBeNull();
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "reports remote_state_unknown with writer lock holder from forceStopThread and confirms on retry",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const testLayer = makeOrchestratorTestLayer(routes);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const projectId = ProjectId.make("project:remote-force-stop");
+        const threadId = ThreadId.make("thread:remote-force-stop");
+        const instanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:force"),
+          threadId,
+          projectId,
+          title: "Force stop remote",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:force"),
+          threadId,
+          messageId: MessageId.make("msg:send:force"),
+          text: "run remote job",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        const proxyState = { confirmed: false, pending: true };
+        const release = routes.bind(threadId, binding, makeStubProxy(proxyState), run.id);
+        release();
+
+        const firstResult = yield* threads.forceStopThread({ threadId, runId: run.id });
+        expect(firstResult.outcome).toBe("remote_state_unknown");
+        expect(firstResult.remoteStop?.state).toBe("remote_state_unknown");
+        expect(firstResult.remoteStop?.needsAttention).toBe(true);
+        expect(firstResult.remoteStop?.writerLockHolderThreadId).toBe(threadId);
+        expect(firstResult.remoteStop?.runId).toBe(run.id);
+
+        const projAfterFirst = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterFirst.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterFirst.thread.remoteStopStatus?.needsAttention).toBe(true);
+
+        // Retrying forceStopThread once the runner confirms releases the lock and updates state.
+        proxyState.confirmed = true;
+        const retryResult = yield* threads.forceStopThread({ threadId, runId: run.id });
+        expect(retryResult.outcome).toBe("released");
+        expect(retryResult.remoteStop?.state).toBe("remote_terminal_confirmed");
+        expect(retryResult.remoteStop?.needsAttention).toBe(false);
+        expect(retryResult.remoteStop?.writerLockHolderThreadId).toBeNull();
+        expect(routes.hasUnconfirmedStop(threadId)).toBe(false);
+
+        const projAfterRetry = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterRetry.thread.remoteStopStatus?.state).toBe("remote_terminal_confirmed");
+        expect(projAfterRetry.thread.remoteStopStatus?.writerLockHolderThreadId).toBeNull();
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "propagates projection read and warning write failures from executeCommittedRemoteWorkspaceStop",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const threadId = ThreadId.make("thread:remote-stop-proj-fail");
+      const proxyState = { confirmed: false, pending: true };
+      const release = routes.bind(threadId, binding, makeStubProxy(proxyState));
+      release();
+
+      const failingReadProjections = {
+        getThreadRecords: () =>
+          Effect.fail(
+            new ProjectionStore.ProjectionStoreReadError({
+              threadId,
+              cause: new Error("simulated sqlite read failure"),
+            }),
+          ),
+      } as unknown as ProjectionStore.ProjectionStoreV2["Service"];
+      const okEventSink = {
+        write: () => Effect.succeed([]),
+      } as unknown as EventSink.EventSinkV2["Service"];
+
+      const readExit = yield* Effect.exit(
+        ProviderTurnControlService.executeCommittedRemoteWorkspaceStop({
+          remoteRoutes: routes,
+          projections: failingReadProjections,
+          eventSink: okEventSink,
+          threadId,
+        }),
+      );
+      expect(Exit.isFailure(readExit)).toBe(true);
+      if (Exit.isFailure(readExit)) {
+        const squashed = Cause.squash(readExit.cause);
+        expect(isRemoteWorkspaceStopError(squashed)).toBe(true);
+        if (isRemoteWorkspaceStopError(squashed)) {
+          expect(squashed.reason).toBe("persistence");
+        }
+      }
+
+      const okProjections = {
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: { id: threadId, remoteStopStatus: null },
+            runs: [],
+            turnItems: [],
+          }),
+      } as unknown as ProjectionStore.ProjectionStoreV2["Service"];
+      const failingEventSink = {
+        write: () =>
+          Effect.fail(
+            new EventSink.EventSinkWriteError({
+              eventCount: 1,
+              cause: new Error("simulated eventSink write failure"),
+            }),
+          ),
+      } as unknown as EventSink.EventSinkV2["Service"];
+
+      const writeExit = yield* Effect.exit(
+        ProviderTurnControlService.executeCommittedRemoteWorkspaceStop({
+          remoteRoutes: routes,
+          projections: okProjections,
+          eventSink: failingEventSink,
+          threadId,
+        }),
+      );
+      expect(Exit.isFailure(writeExit)).toBe(true);
+      if (Exit.isFailure(writeExit)) {
+        const squashed = Cause.squash(writeExit.cause);
+        expect(isRemoteWorkspaceStopError(squashed)).toBe(true);
+        if (isRemoteWorkspaceStopError(squashed)) {
+          expect(squashed.reason).toBe("persistence");
+        }
+      }
+    }),
+);

@@ -23,6 +23,7 @@ import {
   OrchestrationV2ForceStopThreadError,
   type OrchestrationV2ForceStopThreadInput,
   type OrchestrationV2ForceStopThreadResult,
+  type OrchestrationV2RemoteStopStatus,
   type ModelOrchestrationTaskRole,
   type ModelSelection,
   type OrchestrationV2Actor,
@@ -1185,7 +1186,36 @@ const make = Effect.gen(function* () {
                   params.threadId,
                   reservedRunId,
                 );
+                const recordIdleRemoteStop = (status: OrchestrationV2RemoteStopStatus) =>
+                  Object.prototype.hasOwnProperty.call(orchestrator, "recordRemoteStopStatus") &&
+                  orchestrator.recordRemoteStopStatus !== undefined
+                    ? orchestrator
+                        .recordRemoteStopStatus({
+                          threadId: params.threadId,
+                          runId: reservedRunId,
+                          status,
+                        })
+                        .pipe(
+                          Effect.catch((cause) =>
+                            Effect.logWarning("Failed to persist idle remote stop status", {
+                              threadId: params.threadId,
+                              cause,
+                            }),
+                          ),
+                        )
+                    : Effect.void;
                 if (remoteStop === undefined || remoteStop.confirmed) {
+                  if (remoteStop !== undefined) {
+                    const confirmedAt = yield* DateTime.now;
+                    yield* recordIdleRemoteStop({
+                      state: "remote_terminal_confirmed",
+                      needsAttention: false,
+                      runId: reservedRunId,
+                      writerLockHolderThreadId: remoteRoutes.getWriterLockHolder(params.threadId),
+                      detail: null,
+                      updatedAt: DateTime.formatIso(confirmedAt),
+                    });
+                  }
                   unpersistedIdleOutcomes.set(params.commandId, {
                     threadId: params.threadId,
                     status: "accepted",
@@ -1202,6 +1232,15 @@ const make = Effect.gen(function* () {
                 }
                 const detail =
                   remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
+                const unknownAt = yield* DateTime.now;
+                yield* recordIdleRemoteStop({
+                  state: "remote_state_unknown",
+                  needsAttention: true,
+                  runId: reservedRunId,
+                  writerLockHolderThreadId: remoteRoutes.getWriterLockHolder(params.threadId),
+                  detail,
+                  updatedAt: DateTime.formatIso(unknownAt),
+                });
                 unpersistedIdleOutcomes.set(params.commandId, {
                   threadId: params.threadId,
                   status: "rejected",
@@ -1342,9 +1381,36 @@ const make = Effect.gen(function* () {
               params.threadId,
               params.expectedRunId,
             );
+            const recordIdleRemoteStop = (status: OrchestrationV2RemoteStopStatus) =>
+              Object.prototype.hasOwnProperty.call(orchestrator, "recordRemoteStopStatus") &&
+              orchestrator.recordRemoteStopStatus !== undefined
+                ? orchestrator
+                    .recordRemoteStopStatus({
+                      threadId: params.threadId,
+                      runId: recordedTargetRunId ?? undefined,
+                      status,
+                    })
+                    .pipe(
+                      Effect.catch((cause) =>
+                        Effect.logWarning("Failed to persist idle remote stop status", {
+                          threadId: params.threadId,
+                          cause,
+                        }),
+                      ),
+                    )
+                : Effect.void;
             if (remoteStop !== undefined && !remoteStop.confirmed) {
               const detail =
                 remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
+              const unknownAt = yield* DateTime.now;
+              yield* recordIdleRemoteStop({
+                state: "remote_state_unknown",
+                needsAttention: true,
+                runId: recordedTargetRunId,
+                writerLockHolderThreadId: remoteRoutes.getWriterLockHolder(params.threadId),
+                detail,
+                updatedAt: DateTime.formatIso(unknownAt),
+              });
               unpersistedIdleOutcomes.set(params.commandId, {
                 threadId: params.threadId,
                 status: "rejected",
@@ -1361,6 +1427,17 @@ const make = Effect.gen(function* () {
                 commandId: params.commandId,
                 commandType: "run.interrupt",
                 cause: detail,
+              });
+            }
+            if (remoteStop !== undefined && remoteStop.confirmed) {
+              const confirmedAt = yield* DateTime.now;
+              yield* recordIdleRemoteStop({
+                state: "remote_terminal_confirmed",
+                needsAttention: false,
+                runId: recordedTargetRunId,
+                writerLockHolderThreadId: remoteRoutes.getWriterLockHolder(params.threadId),
+                detail: null,
+                updatedAt: DateTime.formatIso(confirmedAt),
               });
             }
             unpersistedIdleOutcomes.set(params.commandId, {
@@ -2724,9 +2801,57 @@ const make = Effect.gen(function* () {
           yield* detach(release.providerSessionId);
         }
       }
+      const remoteRoutes =
+        sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+          ? sessions.remoteRoutes
+          : undefined;
+      const stillRemoteUnconfirmed =
+        remoteStopUnconfirmed &&
+        (remoteRoutes === undefined || remoteRoutes.hasUnconfirmedStop(input.threadId));
+      const priorRemoteStopState = records.thread.remoteStopStatus?.state;
+      const shouldReportRemoteStop =
+        stillRemoteUnconfirmed ||
+        (remoteStop !== undefined &&
+          (remoteStop.attempted ||
+            remoteStopUnconfirmed ||
+            priorRemoteStopState === "stop_accepted" ||
+            priorRemoteStopState === "remote_state_unknown"));
+      let remoteStopStatus: OrchestrationV2RemoteStopStatus | undefined;
+      if (shouldReportRemoteStop) {
+        const now = yield* DateTime.now;
+        const writerLockHolderThreadId = remoteRoutes?.getWriterLockHolder(input.threadId) ?? null;
+        remoteStopStatus = stillRemoteUnconfirmed
+          ? {
+              state: "remote_state_unknown",
+              needsAttention: true,
+              runId: target?.id ?? null,
+              writerLockHolderThreadId,
+              detail:
+                remoteStop?.detail ?? "Remote runner did not confirm that running jobs stopped.",
+              updatedAt: DateTime.formatIso(now),
+            }
+          : {
+              state: "remote_terminal_confirmed",
+              needsAttention: false,
+              runId: target?.id ?? null,
+              writerLockHolderThreadId,
+              detail: null,
+              updatedAt: DateTime.formatIso(now),
+            };
+        if (
+          Object.prototype.hasOwnProperty.call(orchestrator, "recordRemoteStopStatus") &&
+          orchestrator.recordRemoteStopStatus !== undefined
+        ) {
+          yield* orchestrator.recordRemoteStopStatus({
+            threadId: input.threadId,
+            runId: target?.id,
+            status: remoteStopStatus,
+          });
+        }
+      }
       return {
-        outcome: remoteStopUnconfirmed
-          ? "releasing"
+        outcome: stillRemoteUnconfirmed
+          ? "remote_state_unknown"
           : killed
             ? "killed"
             : shared
@@ -2735,6 +2860,7 @@ const make = Effect.gen(function* () {
                 ? "releasing"
                 : "released",
         sharedWithThreadIds: [...sharedWith],
+        ...(remoteStopStatus === undefined ? {} : { remoteStop: remoteStopStatus }),
       } as const;
     },
     (effect, input) =>

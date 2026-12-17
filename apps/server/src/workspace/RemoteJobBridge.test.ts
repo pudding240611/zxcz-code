@@ -621,11 +621,19 @@ effectIt.effect(
 
       release();
       expect(Exit.isFailure(exit)).toBe(true);
-      expect(writtenEvents).toHaveLength(1);
-      const firstEvent = writtenEvents[0];
-      expect(firstEvent).toBeDefined();
-      expect(firstEvent?.type).toBe("turn-item.updated");
-      expect((firstEvent?.payload as { title?: string } | undefined)?.title).toBe(
+      expect(writtenEvents).toHaveLength(2);
+      const statusEvent = writtenEvents.find(
+        (event) => event.type === "thread.remote-stop-updated",
+      );
+      expect(statusEvent?.type).toBe("thread.remote-stop-updated");
+      if (statusEvent?.type === "thread.remote-stop-updated") {
+        expect(statusEvent.payload?.state).toBe("remote_state_unknown");
+        expect(statusEvent.payload?.needsAttention).toBe(true);
+        expect(statusEvent.payload?.writerLockHolderThreadId).toBe(threadId);
+      }
+      const turnItemEvent = writtenEvents.find((event) => event.type === "turn-item.updated");
+      expect(turnItemEvent).toBeDefined();
+      expect((turnItemEvent?.payload as { title?: string } | undefined)?.title).toBe(
         "Remote job stop unconfirmed",
       );
 
@@ -2588,8 +2596,18 @@ effectIt.effect(
 
       release();
       expect(Exit.isFailure(exit)).toBe(true);
-      expect(writtenEvents).toHaveLength(1);
-      expect((writtenEvents[0]?.payload as { title?: string } | undefined)?.title).toBe(
+      expect(writtenEvents).toHaveLength(2);
+      const statusEvent = writtenEvents.find(
+        (event) => event.type === "thread.remote-stop-updated",
+      );
+      expect(statusEvent?.type).toBe("thread.remote-stop-updated");
+      if (statusEvent?.type === "thread.remote-stop-updated") {
+        expect(statusEvent.payload?.state).toBe("remote_state_unknown");
+        expect(statusEvent.payload?.needsAttention).toBe(true);
+        expect(statusEvent.payload?.writerLockHolderThreadId).toBe(threadId);
+      }
+      const turnItemEvent = writtenEvents.find((event) => event.type === "turn-item.updated");
+      expect((turnItemEvent?.payload as { title?: string } | undefined)?.title).toBe(
         "Remote job stop unconfirmed",
       );
     }),

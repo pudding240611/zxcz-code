@@ -1156,6 +1156,15 @@ export function applyToProjection(
         ...projection,
         thread: applyOrchestrationV2ThreadVisit(projection.thread, event.payload),
       };
+    case "thread.remote-stop-updated":
+      return {
+        ...base,
+        thread: {
+          ...base.thread,
+          remoteStopStatus: event.payload,
+          updatedAt: event.occurredAt,
+        },
+      };
     case "run.created":
     case "run.updated":
       return withLocalVisibleTurnItems({
@@ -2105,6 +2114,7 @@ export function threadShellFromProjection(
     titleRegeneration: projection.thread.titleRegeneration ?? null,
     lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
     limitRecovery: projection.thread.limitRecovery ?? null,
+    remoteStopStatus: projection.thread.remoteStopStatus ?? null,
     deletedAt: projection.thread.deletedAt,
   };
 }
@@ -2410,6 +2420,7 @@ function shellFromState(input: {
     titleRegeneration: input.state.thread.titleRegeneration ?? null,
     lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,
     limitRecovery: input.state.thread.limitRecovery ?? null,
+    remoteStopStatus: input.state.thread.remoteStopStatus ?? null,
     deletedAt: input.state.thread.deletedAt,
   };
 }
@@ -2593,6 +2604,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ...event,
                 type: "thread.visited",
                 payload: applyOrchestrationV2ThreadVisit(thread, event.payload),
+              });
+              break;
+            }
+            case "thread.remote-stop-updated": {
+              const thread = yield* getThread(event.threadId);
+              yield* apply({
+                ...event,
+                type: "thread.metadata-updated",
+                payload: {
+                  ...thread,
+                  remoteStopStatus: event.payload,
+                  updatedAt: event.occurredAt,
+                },
               });
               break;
             }
@@ -3490,6 +3514,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             event.type !== "thread.tags-updated" &&
             event.type !== "thread.visited" &&
             event.type !== "thread.visit-recorded" &&
+            event.type !== "thread.remote-stop-updated" &&
             event.type !== "thread.marked-unread" &&
             event.type !== "thread.metadata-updated" &&
             event.type !== "thread.pull-request-synced" &&

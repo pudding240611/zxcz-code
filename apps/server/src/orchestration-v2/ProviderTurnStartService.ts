@@ -1601,6 +1601,36 @@ export const layer: Layer.Layer<
           return;
         }
         routes.retireConfirmedRoute(threadId);
+        if (
+          projection.thread.remoteStopStatus !== undefined &&
+          projection.thread.remoteStopStatus !== null &&
+          projection.thread.remoteStopStatus.state !== "remote_terminal_confirmed"
+        ) {
+          const confirmedAt = yield* DateTime.now;
+          yield* eventSink
+            .write({
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({ threadId }),
+                  type: "thread.remote-stop-updated",
+                  threadId,
+                  ...(projection.thread.remoteStopStatus.runId == null
+                    ? {}
+                    : { runId: projection.thread.remoteStopStatus.runId }),
+                  occurredAt: confirmedAt,
+                  payload: {
+                    state: "remote_terminal_confirmed",
+                    needsAttention: false,
+                    runId: projection.thread.remoteStopStatus.runId ?? null,
+                    writerLockHolderThreadId: routes.getWriterLockHolder(threadId),
+                    detail: null,
+                    updatedAt: DateTime.formatIso(confirmedAt),
+                  },
+                },
+              ],
+            })
+            .pipe(Effect.ignoreCause);
+        }
       }
       if (effectiveRemoteBinding && routes && cwd && !lease.release) {
         const policy = resolvedPolicy.success;
