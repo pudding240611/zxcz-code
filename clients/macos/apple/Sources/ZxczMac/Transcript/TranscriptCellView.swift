@@ -237,7 +237,7 @@ final class TranscriptCodeCardView: NSView {
     var documentFrame: NSRect { docView.frame }
     var scrollOrigin: NSPoint { scrollView.contentView.bounds.origin }
     var visibleClipHeight: CGFloat { scrollView.contentView.bounds.height }
-    var scrollerStyle: NSScroller.ScrollerStyle {
+    var scrollerStyle: NSScroller.Style {
         get { scrollView.scrollerStyle }
         set { scrollView.scrollerStyle = newValue; needsLayout = true }
     }
@@ -283,7 +283,7 @@ final class TranscriptCodeCardView: NSView {
         self.lineCount = max(1, lineCount)
         showLineNumbers = style.showCodeLineNumbers && self.lineCount > 1
         codeFontSize = CGFloat(style.codeFontSize)
-        let targetScrollerStyle: NSScroller.ScrollerStyle = style.legacyScrollers ? .legacy : NSScroller.preferredScrollerStyle
+        let targetScrollerStyle: NSScroller.Style = style.legacyScrollers ? .legacy : NSScroller.preferredScrollerStyle
         if scrollView.scrollerStyle != targetScrollerStyle {
             scrollView.scrollerStyle = targetScrollerStyle
         }
@@ -415,12 +415,47 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         currentRenderCache = renderCache
         cachedHeightsWidth = -1
 
-        let row = entry.row
+        applyChrome(row: entry.row, style: style)
+        segments = TranscriptRowRenderer.buildAssistantSegments(entry: entry, style: style, renderMarkdown: renderMarkdown, renderCache: renderCache)
+        rebuildSegmentViews(style: style, renderCache: renderCache, ownerItemId: entry.itemId)
+        needsLayout = true
+    }
+
+    func configurePending(
+        entry: TranscriptRowEntry,
+        style: TranscriptRenderStyle,
+        renderCache: TranscriptRenderCache,
+        fallbackSegments: [TranscriptAssistantSegment]?
+    ) {
+        lastKey = nil
+        currentStyle = style
+        currentRenderCache = renderCache
+        applyChrome(row: entry.row, style: style)
+        if appliedOwnerItemId == entry.itemId, appliedSegmentStyle == style, !segmentViews.isEmpty {
+            needsLayout = true
+            return
+        }
+        cachedHeightsWidth = -1
+        if let fallbackSegments, !fallbackSegments.isEmpty {
+            segments = fallbackSegments
+        } else {
+            let preview = String(copyableText.prefix(4_000))
+            segments = preview.isEmpty ? [] : [
+                .prose(
+                    TranscriptRowRenderer.styledText(preview, font: .systemFont(ofSize: CGFloat(style.proseFontSize)), color: .labelColor, lineSpacing: 4.5),
+                    digest: 0
+                )
+            ]
+        }
+        rebuildSegmentViews(style: style, renderCache: renderCache, ownerItemId: entry.itemId)
+        needsLayout = true
+    }
+
+    private func applyChrome(row: FfiTranscriptRow, style: TranscriptRenderStyle) {
         isPlan = row.itemType == "proposed_plan"; showHeader = isPlan || row.streaming
         copyableText = TranscriptRowRenderer.combinedBody(for: row)
         copyButton.configure(text: copyableText, isDark: style.isDark)
         syncCopyVisibility()
-
         if isPlan {
             Self.styleLayer(cardView, bg: style.accentNSColor.withAlphaComponent(0.06), border: style.accentNSColor.withAlphaComponent(0.22), borderWidth: 0.8, radius: 12, isDark: style.isDark)
             Self.setSymbol(headerIcon, name: "list.bullet.clipboard", size: 11, weight: .semibold, color: style.accentNSColor)
@@ -433,10 +468,6 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
             }
         }
         headerIcon.isHidden = !showHeader; headerLabel.isHidden = !showHeader
-
-        segments = TranscriptRowRenderer.buildAssistantSegments(entry: entry, style: style, renderMarkdown: renderMarkdown, renderCache: renderCache)
-        rebuildSegmentViews(style: style, renderCache: renderCache, ownerItemId: entry.itemId)
-        needsLayout = true
     }
 
     private func rebuildSegmentViews(style: TranscriptRenderStyle, renderCache: TranscriptRenderCache, ownerItemId: String) {
@@ -641,7 +672,7 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
     var previewLabelFrame: NSRect { previewLabel.frame }
     var drawerScrollOrigin: NSPoint { drawerScroll.contentView.bounds.origin }
     var visibleDrawerClipHeight: CGFloat { drawerScroll.contentView.bounds.height }
-    var drawerScrollerStyle: NSScroller.ScrollerStyle {
+    var drawerScrollerStyle: NSScroller.Style {
         get { drawerScroll.scrollerStyle }
         set { drawerScroll.scrollerStyle = newValue; needsLayout = true }
     }
@@ -689,6 +720,7 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
         style: TranscriptRenderStyle,
         expanded: Bool,
         renderCache: TranscriptRenderCache,
+        allowSyncHighlight: Bool = true,
         onToggleExpand: @escaping (String) -> Void
     ) {
         let row = entry.row
@@ -734,17 +766,28 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
                 lastDrawerItemId = row.itemId
                 scrollDrawer(to: .zero)
             }
-            let targetScrollerStyle: NSScroller.ScrollerStyle = style.legacyScrollers ? .legacy : NSScroller.preferredScrollerStyle
+            let targetScrollerStyle: NSScroller.Style = style.legacyScrollers ? .legacy : NSScroller.preferredScrollerStyle
             if drawerScroll.scrollerStyle != targetScrollerStyle {
                 drawerScroll.scrollerStyle = targetScrollerStyle
             }
             drawerFontSize = max(CGFloat(style.codeFontSize) - 0.5, 10)
             drawerLines = TranscriptRowRenderer.lineCount(of: body)
-            let prepared = renderCache.highlightedCode(body, language: app.highlightLanguage, fontSize: drawerFontSize, style: style)
-            drawerMeasuredWidth = prepared.measuredWidth
             Self.styleLayer(drawerBox, bg: NSColor(style.theme.bgCodeBlock), border: NSColor.separatorColor.withAlphaComponent(0.55), borderWidth: 0.7, radius: 8, isDark: style.isDark)
             drawerTextView.textContainerInset = NSSize(width: TranscriptLayoutMetrics.codePaddingH, height: TranscriptLayoutMetrics.codePaddingV)
-            drawerTextView.textStorage?.setAttributedString(prepared.attributed)
+            if allowSyncHighlight {
+                let prepared = renderCache.highlightedCode(body, language: app.highlightLanguage, fontSize: drawerFontSize, style: style)
+                drawerMeasuredWidth = prepared.measuredWidth
+                drawerTextView.textStorage?.setAttributedString(prepared.attributed)
+            } else {
+                let plain = TranscriptRowRenderer.styledText(
+                    TranscriptRowRenderer.normalizeCodeLineEndings(String(body.prefix(8_000))),
+                    font: .monospacedSystemFont(ofSize: drawerFontSize, weight: .regular),
+                    color: .labelColor,
+                    lineSpacing: 2
+                )
+                drawerMeasuredWidth = max(80, bounds.width)
+                drawerTextView.textStorage?.setAttributedString(plain)
+            }
             copyButton.configure(text: body, isDark: style.isDark)
         }
         needsLayout = true

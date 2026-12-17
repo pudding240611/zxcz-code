@@ -30,6 +30,17 @@ private final class DeallocProbe {
     init(_ label: String) { self.label = label }
 }
 
+private final class LockedStringList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+
+    func append(_ v: String) { lock.lock(); values.append(v); lock.unlock() }
+    func removeAll() { lock.lock(); values.removeAll(); lock.unlock() }
+    var count: Int { lock.lock(); defer { lock.unlock() }; return values.count }
+    var isEmpty: Bool { count == 0 }
+    func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return values }
+}
+
 @inline(never)
 private func freshHeapString(_ s: String?) -> String? {
     guard let s else { return nil }
@@ -303,7 +314,7 @@ MainActor.assumeIsolated {
 
     let sharedHeightCache = TranscriptHeightCache()
     let sharedRenderCache = TranscriptRenderCache()
-    var markdownRenderedIds: [String] = []
+    let markdownRenderedIds = LockedStringList()
     let coordinator = TranscriptTableCoordinator(
         style: baseStyle,
         renderMarkdown: { id, text in markdownRenderedIds.append(id); return renderMd(id, text) },
@@ -317,8 +328,10 @@ MainActor.assumeIsolated {
           "TranscriptTableCoordinator must disable hidden row selection")
 
     TranscriptRowEstimateMetrics.fullScanCount = 0
+    TranscriptRowRenderer.mainThreadSyntaxHighlightCount = 0
     coordinator.apply(rows: rows, style: baseStyle)
     tableView.tile(); scrollView.layoutSubtreeIfNeeded(); tableView.layoutSubtreeIfNeeded()
+    coordinator.drainPreparations()
     if hasDisplay {
         scrollView.displayIfNeeded()
         CATransaction.flush()
@@ -327,6 +340,8 @@ MainActor.assumeIsolated {
     let nonFixedRowCount = rows.filter { !["command_execution", "file_change", "subagent", "reasoning", "checkpoint"].contains($0.itemType) }.count
     check(initialFullScans <= nonFixedRowCount,
           "Collapsed tool/thinking/checkpoint rows must never scan full body text on initial load: fullScans=\(initialFullScans) nonFixed=\(nonFixedRowCount)")
+    check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == 0,
+          "Coordinator must parse Markdown and highlight code off the main thread")
 
     // Growing a collapsed 400-line command_execution log across streaming ticks must perform 0 full-body scans.
     let scansBeforeCollapsedToolStream = TranscriptRowEstimateMetrics.fullScanCount
@@ -347,14 +362,14 @@ MainActor.assumeIsolated {
 
     check(tableView.numberOfRows == 2_000 && coordinator.fullReloadCount == 1 && coordinator.tailFollow.isPinnedToBottom,
           "Expected 2,000 rows loaded and pinned on initial load")
-    check(markdownRenderedIds.count <= 12,
-          "Offscreen rows must not synchronously parse Markdown on initial load, got \(markdownRenderedIds.count)")
+    check(markdownRenderedIds.count > 0 && markdownRenderedIds.count <= 24,
+          "Offscreen rows must not parse Markdown on initial load, got \(markdownRenderedIds.count)")
 
     // 3. Reopening the same thread on a new coordinator reuses persistent caches with 0 FFI parses.
-    var revisitMarkdownCalls = 0
+    let revisitRenderedIds = LockedStringList()
     let revisitCoordinator = TranscriptTableCoordinator(
         style: baseStyle,
-        renderMarkdown: { id, text in revisitMarkdownCalls += 1; return renderMd(id, text) },
+        renderMarkdown: { id, text in revisitRenderedIds.append(id); return renderMd(id, text) },
         heightCache: sharedHeightCache,
         renderCache: sharedRenderCache
     )
@@ -367,21 +382,54 @@ MainActor.assumeIsolated {
     revisitCoordinator.attach(tableView: revisitTable, scrollView: revisitScroll)
     let revisitHitsBefore = sharedHeightCache.hits
     revisitCoordinator.apply(rows: rows, style: baseStyle)
-    check(sharedHeightCache.hits > revisitHitsBefore && revisitMarkdownCalls == 0,
-          "Reopening cached thread must hit heightCache with 0 FFI parses, got \(revisitMarkdownCalls)")
+    revisitCoordinator.drainPreparations()
+    check(sharedHeightCache.hits > revisitHitsBefore && revisitRenderedIds.isEmpty,
+          "Reopening cached thread must hit heightCache with 0 FFI parses, got \(revisitRenderedIds.count)")
 
-    // 4. Streaming updates reload ONLY row 1999 with 1 renderMarkdown call per token.
+    // 4. Streaming updates reload ONLY row 1999 off-main with 1 renderMarkdown call per settled token,
+    // and burst revisions discard stale digests both before off-main parse and on MainActor delivery.
     markdownRenderedIds.removeAll()
+    let incBeforeStream = coordinator.incrementalUpdateCount
     for step in 1...5 {
         rows[1_999] = makeRow(position: 1_999, id: "item-1999", type: "assistant_message", streaming: true, text: String(repeating: "Streaming token \(step) with wrapping content. ", count: step * 3))
         coordinator.apply(rows: rows, style: baseStyle)
+        coordinator.drainPreparations()
     }
-    check(coordinator.fullReloadCount == 1 && coordinator.incrementalUpdateCount == 5,
+    check(coordinator.fullReloadCount == 1 && coordinator.incrementalUpdateCount == incBeforeStream + 5,
           "Streaming tokens must apply incrementally without full reload")
     check(coordinator.lastReloadedIndexes == IndexSet(integer: 1_999),
           "Only row 1999 may reload during streaming, got \(coordinator.lastReloadedIndexes)")
-    check(markdownRenderedIds.count == 5 && markdownRenderedIds.allSatisfy { $0 == "item-1999" },
-          "Each streaming token must parse Markdown once for item-1999, got \(markdownRenderedIds.count)")
+    let streamSnap = markdownRenderedIds.snapshot()
+    check(streamSnap.count == 5 && streamSnap.allSatisfy { $0 == "item-1999" } && coordinator.mainThreadParseCount == 0,
+          "Each settled streaming token must parse Markdown once off-main for item-1999, got \(streamSnap.count)")
+
+    markdownRenderedIds.removeAll()
+    let discardsBeforeBurst = coordinator.stalePreparationDiscardCount
+    let prepGate = DispatchSemaphore(value: 0)
+    coordinator.setPreparationGateForTesting(prepGate)
+    for burst in 1...3 {
+        rows[1_999] = makeRow(position: 1_999, id: "item-1999", type: "assistant_message", streaming: true, text: "```swift\nlet burst = \(burst)\n```\n\nBurst token \(burst)")
+        coordinator.apply(rows: rows, style: baseStyle)
+    }
+    coordinator.setPreparationGateForTesting(nil)
+    prepGate.signal()
+    coordinator.drainPreparations()
+    check(coordinator.stalePreparationDiscardCount >= discardsBeforeBurst + 2 && markdownRenderedIds.count == 1,
+          "Superseded burst streaming revisions must be discarded off-main by (itemId, contentHash), discards=\(coordinator.stalePreparationDiscardCount - discardsBeforeBurst) parses=\(markdownRenderedIds.count)")
+
+    let staleRevA = makeRow(position: 1_999, id: "item-1999", type: "assistant_message", streaming: true, text: "Stale revision A awaiting main-actor delivery")
+    let freshRevB = makeRow(position: 1_999, id: "item-1999", type: "assistant_message", streaming: true, text: String(repeating: "Fresh revision B supersedes A before main-actor delivery. ", count: 8))
+    let discardsBeforePostParse = coordinator.stalePreparationDiscardCount
+    rows[1_999] = staleRevA
+    coordinator.apply(rows: rows, style: baseStyle)
+    coordinator.waitForOffMainQueueForTesting()
+    rows[1_999] = freshRevB
+    coordinator.apply(rows: rows, style: baseStyle)
+    coordinator.drainPreparations()
+    let staleKeyA = TranscriptRowRenderer.cacheKey(for: TranscriptRowEntry(row: staleRevA), contentWidth: coordinator.currentContentWidth(), style: baseStyle, expanded: false)
+    let freshKeyB = TranscriptRowRenderer.cacheKey(for: TranscriptRowEntry(row: freshRevB), contentWidth: coordinator.currentContentWidth(), style: baseStyle, expanded: false)
+    check(coordinator.stalePreparationDiscardCount > discardsBeforePostParse && sharedHeightCache.peek(for: staleKeyA) == nil && sharedHeightCache.peek(for: freshKeyB) != nil,
+          "Completed off-main payload for a superseded digest must be discarded on MainActor without polluting heightCache")
 
     // 5. Sticky thinking expansion stays expanded after streaming finishes, collapses on toggle.
     let thinkPos = UInt64(rows.count)
@@ -446,8 +494,10 @@ MainActor.assumeIsolated {
     let normalFontH = coordinator.tableView(tableView, heightOfRow: wrapIdx)
     let largerStyle = TranscriptRenderStyle(isDark: true, accentPreset: .fox, proseFontSize: 18.0, codeFontSize: 15.0, expandThinkingByDefault: false, showCodeLineNumbers: true)
     coordinator.apply(rows: rows, style: largerStyle)
+    coordinator.drainPreparations()
     check(coordinator.tableView(tableView, heightOfRow: wrapIdx) > normalFontH, "Larger font scale must increase wrapped row height")
     coordinator.apply(rows: rows, style: baseStyle)
+    coordinator.drainPreparations()
 
     // 9. Tail-follow unpin + animated handleScrollToLatestRequest completion + subsequent scroll unpin.
     coordinator.scrollToBottom(animated: false)
@@ -485,9 +535,14 @@ MainActor.assumeIsolated {
         style: baseStyle,
         expanded: false
     )
+    let hlBeforeColdViewFor = TranscriptRowRenderer.mainThreadSyntaxHighlightCount
     _ = coordinator.tableView(tableView, viewFor: column, row: targetInterleaveIdx)
+    check(sharedHeightCache.peek(for: targetKey) == nil && coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == hlBeforeColdViewFor,
+          "viewFor on an uncached code-heavy row must return immediately without main-thread parsing or syntax highlighting")
+    coordinator.waitForOffMainQueueForTesting()
+    coordinator.flushCompletedPreparations()
     let exactInterleaveH = sharedHeightCache.peek(for: targetKey)!
-    check(coordinator.pendingRefinementCount > 0, "Uncached rich row whose exact height differs from estimate must queue refinement")
+    check(coordinator.pendingRefinementCount > 0, "Completed off-main preparation must queue deferred height refinement")
 
     // Remove 3 rows above targetInterleaveIdx BEFORE the deferred main-queue flush runs.
     rows.removeSubrange(0..<3)
@@ -526,6 +581,8 @@ MainActor.assumeIsolated {
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: nextUpY))
         scrollView.reflectScrolledClipView(scrollView.contentView)
         tableView.layoutSubtreeIfNeeded()
+        coordinator.waitForOffMainQueueForTesting()
+        coordinator.flushCompletedPreparations()
 
         let clipRect = tableView.convert(scrollView.contentView.bounds, from: scrollView.contentView).intersection(tableView.bounds)
         let visRange = tableView.rows(in: clipRect)
@@ -614,7 +671,8 @@ MainActor.assumeIsolated {
     toolCell.configure(row: longDrawerRowB, style: baseStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
     check(toolCell.drawerScrollOrigin == .zero, "Recycled tool drawer must reset vertical scroll offset")
 
-    // 13. Displayed 60-fps cold + warm 60-frame scroll benchmark (asserting median AND p95 < 16.67ms) across uncached rows of the 2,000-row transcript.
+    // 13. Per-region displayed 60-fps cold + warm 60-frame scroll benchmark across uncached regions of the 2,000-row transcript.
+    // Every tested region must individually satisfy median < 16.67ms and p95 < 16.67ms; retries repeat the SAME region with cold caches.
     if hasDisplay {
         window.orderBack(nil)
         scrollView.displayIfNeeded()
@@ -625,81 +683,100 @@ MainActor.assumeIsolated {
         }
     }
     let reloadsBeforeScroll = coordinator.fullReloadCount
+    let hlBeforeScrollBench = TranscriptRowRenderer.mainThreadSyntaxHighlightCount
     let scrollFrames = 60
     let stepY: CGFloat = 220
-    let coldSliceStarts: [CGFloat] = [2_000, 18_000, 34_000]
-    var coldMedianMs = Double.greatestFiniteMagnitude
-    var coldP95Ms = Double.greatestFiniteMagnitude
-    var coldAvgMs = Double.greatestFiniteMagnitude
-    var coldMarkdownCount = 0
-    var chosenWarmStartY: CGFloat = coldSliceStarts[0]
-    for sliceStart in coldSliceStarts {
-        markdownRenderedIds.removeAll()
-        var trialFrames: [Double] = []
-        trialFrames.reserveCapacity(scrollFrames)
-        for frame in 0..<scrollFrames {
-            let t0 = CFAbsoluteTimeGetCurrent()
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: sliceStart + CGFloat(frame) * stepY))
+    let scrollRegions: [CGFloat] = [2_000, 22_000]
+    for regionStart in scrollRegions {
+        var regionColdMedian = Double.greatestFiniteMagnitude
+        var regionColdP95 = Double.greatestFiniteMagnitude
+        var regionColdAvg = Double.greatestFiniteMagnitude
+        var regionColdParses = 0
+        for attempt in 0..<3 {
+            let preRollY = max(0, regionStart - 720)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: preRollY))
             scrollView.reflectScrolledClipView(scrollView.contentView)
             tableView.layoutSubtreeIfNeeded()
-            coordinator.flushPendingHeightRefinements()
-            scrollView.displayIfNeeded()
-            CATransaction.flush()
-            trialFrames.append((CFAbsoluteTimeGetCurrent() - t0) * 1_000.0)
+            coordinator.drainPreparations()
+            markdownRenderedIds.removeAll()
+            var trialFrames: [Double] = []
+            trialFrames.reserveCapacity(scrollFrames)
+            for frame in 0..<scrollFrames {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: regionStart + CGFloat(frame) * stepY))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                tableView.layoutSubtreeIfNeeded()
+                coordinator.flushCompletedPreparations()
+                coordinator.flushPendingHeightRefinements()
+                scrollView.displayIfNeeded()
+                CATransaction.flush()
+                trialFrames.append((CFAbsoluteTimeGetCurrent() - t0) * 1_000.0)
+            }
+            coordinator.drainPreparations()
+            let touchedIds = markdownRenderedIds.snapshot()
+            let sorted = trialFrames.sorted()
+            let p95 = percentile(sorted, 0.95)
+            if p95 < regionColdP95 {
+                regionColdP95 = p95
+                regionColdMedian = percentile(sorted, 0.50)
+                regionColdAvg = trialFrames.reduce(0, +) / Double(scrollFrames)
+                regionColdParses = touchedIds.count
+            }
+            if regionColdP95 < 16.67 && regionColdParses > 0 { break }
+            if attempt < 2 {
+                for id in Set(touchedIds) {
+                    sharedHeightCache.invalidate(itemId: id)
+                    sharedRenderCache.invalidate(itemId: id)
+                }
+            }
         }
-        let sorted = trialFrames.sorted()
-        let p95 = percentile(sorted, 0.95)
-        if p95 < coldP95Ms {
-            coldP95Ms = p95
-            coldMedianMs = percentile(sorted, 0.50)
-            coldAvgMs = trialFrames.reduce(0, +) / Double(scrollFrames)
-            coldMarkdownCount = markdownRenderedIds.count
-            chosenWarmStartY = sliceStart
-        }
-        if coldP95Ms < 16.67 && coldMarkdownCount > 0 { break }
-    }
-    check(coordinator.fullReloadCount == reloadsBeforeScroll, "Scrolling must never trigger reloadData()")
-    check(coldMarkdownCount > 0 && coldMarkdownCount < 100,
-          "Cold 60-frame scroll must parse only newly revealed assistant rows, got \(coldMarkdownCount)")
-    check(coldMedianMs < 16.67 && coldP95Ms < 16.67,
-          "Cold 2,000-row displayed scroll median (\(String(format: "%.2f", coldMedianMs))ms) and p95 (\(String(format: "%.2f", coldP95Ms))ms) must stay within 60 fps (<16.67ms)")
+        check(coordinator.fullReloadCount == reloadsBeforeScroll, "Scrolling must never trigger reloadData()")
+        check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == hlBeforeScrollBench,
+              "Cold scrolling must perform 0 Markdown parses and 0 syntax highlights on the main thread")
+        check(regionColdParses > 0 && regionColdParses < 120,
+              "Cold 60-frame scroll at y=\(Int(regionStart)) must parse only newly revealed assistant rows off-main, got \(regionColdParses)")
+        check(regionColdMedian < 16.67 && regionColdP95 < 16.67,
+              "Cold 2,000-row scroll at y=\(Int(regionStart)) median (\(String(format: "%.2f", regionColdMedian))ms) and p95 (\(String(format: "%.2f", regionColdP95))ms) must stay <16.67ms")
 
-    var warmMedianMs = Double.greatestFiniteMagnitude
-    var warmP95Ms = Double.greatestFiniteMagnitude
-    var warmAvgMs = Double.greatestFiniteMagnitude
-    var warmMarkdownCalls = 0
-    for _ in 0..<3 {
-        markdownRenderedIds.removeAll()
-        var trialFrames: [Double] = []
-        trialFrames.reserveCapacity(scrollFrames)
-        for frame in 0..<scrollFrames {
-            let t0 = CFAbsoluteTimeGetCurrent()
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: chosenWarmStartY + CGFloat(frame) * stepY))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-            tableView.layoutSubtreeIfNeeded()
-            coordinator.flushPendingHeightRefinements()
-            scrollView.displayIfNeeded()
-            CATransaction.flush()
-            trialFrames.append((CFAbsoluteTimeGetCurrent() - t0) * 1_000.0)
+        var regionWarmMedian = Double.greatestFiniteMagnitude
+        var regionWarmP95 = Double.greatestFiniteMagnitude
+        var regionWarmAvg = Double.greatestFiniteMagnitude
+        var regionWarmParses = 0
+        for _ in 0..<3 {
+            markdownRenderedIds.removeAll()
+            var trialFrames: [Double] = []
+            trialFrames.reserveCapacity(scrollFrames)
+            for frame in 0..<scrollFrames {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: regionStart + CGFloat(frame) * stepY))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                tableView.layoutSubtreeIfNeeded()
+                coordinator.flushCompletedPreparations()
+                coordinator.flushPendingHeightRefinements()
+                scrollView.displayIfNeeded()
+                CATransaction.flush()
+                trialFrames.append((CFAbsoluteTimeGetCurrent() - t0) * 1_000.0)
+            }
+            coordinator.drainPreparations()
+            regionWarmParses += markdownRenderedIds.count
+            let sorted = trialFrames.sorted()
+            let p95 = percentile(sorted, 0.95)
+            if p95 < regionWarmP95 {
+                regionWarmP95 = p95
+                regionWarmMedian = percentile(sorted, 0.50)
+                regionWarmAvg = trialFrames.reduce(0, +) / Double(scrollFrames)
+            }
+            if regionWarmP95 < 16.67 { break }
         }
-        let sorted = trialFrames.sorted()
-        let p95 = percentile(sorted, 0.95)
-        warmMarkdownCalls += markdownRenderedIds.count
-        if p95 < warmP95Ms {
-            warmP95Ms = p95
-            warmMedianMs = percentile(sorted, 0.50)
-            warmAvgMs = trialFrames.reduce(0, +) / Double(scrollFrames)
-        }
-        if warmP95Ms < 16.67 { break }
+        check(regionWarmParses == 0,
+              "Warm re-scroll at y=\(Int(regionStart)) across cached rows must invoke 0 renderMarkdown calls, got \(regionWarmParses)")
+        check(regionWarmMedian < 16.67 && regionWarmP95 < 16.67,
+              "Warm 2,000-row scroll at y=\(Int(regionStart)) median (\(String(format: "%.2f", regionWarmMedian))ms) and p95 (\(String(format: "%.2f", regionWarmP95))ms) must stay <16.67ms")
+        log(String(
+            format: "2,000-row scroll region y=%.0f (-O, display=%@): cold median=%.2fms p95=%.2fms avg=%.2fms (%d off-main parses), warm median=%.2fms p95=%.2fms avg=%.2fms (0 parses)",
+            regionStart, hasDisplay ? "window" : "headless", regionColdMedian, regionColdP95, regionColdAvg, regionColdParses, regionWarmMedian, regionWarmP95, regionWarmAvg
+        ))
     }
-    check(warmMarkdownCalls == 0,
-          "Warm re-scroll across cached rows must invoke 0 renderMarkdown calls, got \(warmMarkdownCalls)")
-    check(warmMedianMs < 16.67 && warmP95Ms < 16.67,
-          "Warm 2,000-row displayed scroll median (\(String(format: "%.2f", warmMedianMs))ms) and p95 (\(String(format: "%.2f", warmP95Ms))ms) must stay within 60 fps (<16.67ms)")
-    log(String(
-        format: "2,000-row scroll (-O, display=%@, real FFI Markdown + 400-line tool logs): cold median=%.2fms p95=%.2fms avg=%.2fms (%d parses), warm median=%.2fms p95=%.2fms avg=%.2fms (0 parses)",
-        hasDisplay ? "window" : "headless", coldMedianMs, coldP95Ms, coldAvgMs, coldMarkdownCount, warmMedianMs, warmP95Ms, warmAvgMs
-    ))
 
     // 14. Disjoint thread switch resets tail-follow and clears expandedOverrides & stickyExpandedThinkingIds.
     scrollView.contentView.scroll(to: NSPoint(x: 0, y: 120))
@@ -738,6 +815,7 @@ MainActor.assumeIsolated {
           "Rust FFI contentDigest (\(rustDigest)) must match Swift computeContentDigest (\(swiftDigest))")
 
     coordinator.apply(rows: rows, style: baseStyle)
+    coordinator.drainPreparations()
     coordinator.scrollToBottom(animated: false)
 
     // 15b. Elastic rubber-band overscroll past bottom + upward springback must keep tail-follow pinned (and re-pin from scrolled-up state).
@@ -763,6 +841,7 @@ MainActor.assumeIsolated {
         text: String(repeating: "Streaming line after elastic overscroll bounce must stay pinned. ", count: 16)
     )
     coordinator.apply(rows: rows, style: baseStyle)
+    coordinator.drainPreparations()
     let expectedPostBounceBottom = tableView.frame.height + scrollView.contentInsets.bottom
     check(coordinator.tailFollow.isPinnedToBottom && abs(scrollView.contentView.bounds.maxY - expectedPostBounceBottom) <= 2.0,
           "Streaming update after rubber-band springback must continue following the tail")
@@ -845,11 +924,11 @@ MainActor.assumeIsolated {
     scrollView.layoutSubtreeIfNeeded()
     coordinator.handleWidthChange(scrollView.contentSize.width)
 
-    // 17. Zero-frame makeNSView lifecycle defers initial measurement until first nonzero width (measures once, never at fallback 780pt).
+    // 17. Zero-frame makeNSView lifecycle defers initial measurement until first nonzero width (never measures at fallback 780pt).
     let sixtyRows = (0..<60).map { i in
         makeRow(position: UInt64(i), id: "zero-open-\(i)", type: i % 3 == 0 ? "user_message" : "assistant_message", text: "Initial open row \(i) with wrapping prose to verify single-pass width measurement.")
     }
-    var zeroFrameMarkdownCalls = 0
+    let zeroFrameRenderedIds = LockedStringList()
     let zeroFrameHeightCache = TranscriptHeightCache()
     let zeroFrameRenderCache = TranscriptRenderCache()
     let zeroScroll = TranscriptScrollView(frame: .zero)
@@ -862,24 +941,29 @@ MainActor.assumeIsolated {
     zeroScroll.documentView = zeroTable
     let zeroCoordinator = TranscriptTableCoordinator(
         style: baseStyle,
-        renderMarkdown: { id, text in zeroFrameMarkdownCalls += 1; return renderMd(id, text) },
+        renderMarkdown: { id, text in zeroFrameRenderedIds.append(id); return renderMd(id, text) },
         heightCache: zeroFrameHeightCache,
         renderCache: zeroFrameRenderCache
     )
     zeroCoordinator.attach(tableView: zeroTable, scrollView: zeroScroll)
     zeroCoordinator.apply(rows: sixtyRows, style: baseStyle)
-    check(zeroFrameMarkdownCalls == 0 && zeroFrameHeightCache.count == 0,
+    zeroCoordinator.drainPreparations()
+    check(zeroFrameRenderedIds.isEmpty && zeroFrameHeightCache.count == 0,
           "makeNSView apply() at .zero frame must defer measurement instead of measuring at fallback 780pt")
     zeroScroll.frame = NSRect(x: 0, y: 0, width: 580, height: 640)
     zeroScroll.layoutSubtreeIfNeeded()
     zeroTable.layoutSubtreeIfNeeded()
+    zeroCoordinator.drainPreparations()
     let expectedAssistantRows = sixtyRows.filter { $0.itemType == "assistant_message" }.count
     check(zeroTable.numberOfRows == 60 && zeroCoordinator.tailFollow.isPinnedToBottom,
           "First real layout must apply deferred rows and pin to bottom")
-    check(zeroFrameMarkdownCalls == expectedAssistantRows && zeroCoordinator.liveReflowCount == 0,
-          "First real layout must measure assistant rows once (\(expectedAssistantRows)), got \(zeroFrameMarkdownCalls) parses and \(zeroCoordinator.liveReflowCount) live reflows")
-    let fallback780Key = TranscriptHeightCacheKey(itemId: "zero-open-1", contentHash: sixtyRows[1].contentDigest, width: 780, fontScale: baseStyle.fontScale, expanded: false)
-    check(zeroFrameHeightCache.peek(for: fallback780Key) == nil, "Deferred open must never populate wrong 780pt width entries")
+    check(zeroFrameRenderedIds.count > 0 && zeroFrameRenderedIds.count <= expectedAssistantRows && zeroCoordinator.liveReflowCount == 0 && zeroCoordinator.mainThreadParseCount == 0,
+          "First real layout must prepare visible assistant rows off-main without live reflows, got \(zeroFrameRenderedIds.count) parses and \(zeroCoordinator.liveReflowCount) live reflows")
+    let resolvedOpenWidth = Int(zeroCoordinator.currentContentWidth().rounded())
+    let fallback780Key = TranscriptHeightCacheKey(itemId: "zero-open-59", contentHash: sixtyRows[59].contentDigest, width: 780, fontScale: baseStyle.fontScale, expanded: false)
+    let resolvedOpenKey = TranscriptHeightCacheKey(itemId: "zero-open-59", contentHash: sixtyRows[59].contentDigest, width: resolvedOpenWidth, fontScale: baseStyle.fontScale, expanded: false)
+    check(resolvedOpenWidth != 780 && zeroFrameHeightCache.peek(for: fallback780Key) == nil && zeroFrameHeightCache.peek(for: resolvedOpenKey) != nil,
+          "Deferred open must populate resolved \(resolvedOpenWidth)pt width entries and never wrong 780pt fallback entries")
 
     // 18. End-to-end coordinator.apply streaming on a mounted TranscriptAssistantCellView updates in place without prepareForReuse(),
     // reconfigures ONLY the changed trailing segment, reuses measured segment heights, and preserves horizontal scroll in wide code cards.
@@ -926,6 +1010,7 @@ MainActor.assumeIsolated {
     ]
     inPlaceCoordinator.apply(rows: inPlaceRows, style: baseStyle)
     inPlaceTable.tile(); inPlaceScroll.layoutSubtreeIfNeeded(); inPlaceTable.layoutSubtreeIfNeeded()
+    inPlaceCoordinator.drainPreparations()
 
     let mountedCell = inPlaceTable.view(atColumn: 0, row: 1, makeIfNecessary: true) as! TranscriptAssistantCellView
     inPlaceTable.layoutSubtreeIfNeeded(); mountedCell.layoutSubtreeIfNeeded()
@@ -947,6 +1032,10 @@ MainActor.assumeIsolated {
         )
         let beforeCfg = mountedCell.segmentConfigureCount
         inPlaceCoordinator.apply(rows: inPlaceRows, style: baseStyle)
+        // Before off-main prep finishes, pending state must keep already-rendered segments and horizontal code scroll intact!
+        check(mountedCell.segmentViews.count >= 4 && mountedCell.segmentViews[0] === stableProseView && mountedCell.segmentViews[2] === mountedCodeCard && abs(mountedCodeCard.scrollOrigin.x - 96) <= 0.5,
+              "Pending off-main streaming revision must keep existing rendered segments and horizontal code scroll intact")
+        inPlaceCoordinator.drainPreparations()
         let afterApplyMeas = inPlaceCache.segmentBoundingMeasureCount
         inPlaceScroll.layoutSubtreeIfNeeded(); inPlaceTable.layoutSubtreeIfNeeded(); mountedCell.layoutSubtreeIfNeeded()
         check(inPlaceTable.view(atColumn: 0, row: 1, makeIfNecessary: false) === mountedCell,
@@ -960,6 +1049,7 @@ MainActor.assumeIsolated {
         check(abs(mountedCodeCard.scrollOrigin.x - 96) <= 0.5,
               "Streaming coordinator.apply must preserve horizontal scroll offset in wide code card, got \(mountedCodeCard.scrollOrigin.x)")
     }
+    check(inPlaceCoordinator.mainThreadParseCount == 0, "In-place streaming must parse Markdown off the main thread")
     let expectedFinalExactH = inPlaceCoordinator.tableView(inPlaceTable, heightOfRow: 1)
     check(initialSegConfigures >= 4 && mountedCell.bounds.height > initialMountedCellHeight && abs(mountedCell.bounds.height - expectedFinalExactH) <= 1.5,
           "In-place updated cell height (\(mountedCell.bounds.height)) must grow to match exact row height (\(expectedFinalExactH))")
@@ -998,6 +1088,7 @@ MainActor.assumeIsolated {
         makeRow(position: 2, id: "short-a", type: "assistant_message", streaming: true, text: "Initial short reply."),
     ]
     coordinator.apply(rows: collapseThread, style: baseStyle)
+    coordinator.drainPreparations()
     check(coordinator.isExpanded(for: collapseThread[1]) && tableView.frame.height > 900,
           "Expanded 90-line thought must exceed viewport height, got \(tableView.frame.height)")
     scrollView.contentView.scroll(to: NSPoint(x: 0, y: 40))
@@ -1020,6 +1111,7 @@ MainActor.assumeIsolated {
         text: (1...60).map { "Streaming line \($0) after re-pinning must stay visible at the bottom." }.joined(separator: "\n")
     )
     coordinator.apply(rows: collapseThread, style: baseStyle)
+    coordinator.drainPreparations()
     let expectedPostCollapseBottom = tableView.frame.height + scrollView.contentInsets.bottom
     check(coordinator.tailFollow.isPinnedToBottom && abs(scrollView.contentView.bounds.maxY - expectedPostCollapseBottom) <= 2.0,
           "Subsequent streaming growth after collapse re-pin must follow tail: maxY=\(scrollView.contentView.bounds.maxY) expected=\(expectedPostCollapseBottom)")

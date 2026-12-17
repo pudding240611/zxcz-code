@@ -267,13 +267,22 @@ enum TranscriptAssistantSegment {
     }
 }
 
-/// Bounded O(1) LRU cache for built assistant segments, per-segment heights, and highlighted code blocks.
+struct TranscriptCodeHighlightKey: Hashable {
+    let language: String?
+    let codeHash: UInt64
+    let isDark: Bool
+}
+
+/// Bounded O(1) LRU cache for built assistant segments, per-segment heights, off-main parsed blocks, and highlighted code blocks.
 /// Streaming updates replace the previous revision for the same `itemId` rather than filling slots with dead snapshots.
 final class TranscriptRenderCache {
     @MainActor static let shared = TranscriptRenderCache()
 
     private struct RowKey: Hashable {
         let itemId: String, contentHash: UInt64, fontScale: TranscriptFontScale, isDark: Bool, accent: MacAccentPreset
+    }
+    private struct BlocksKey: Hashable {
+        let itemId: String, contentHash: UInt64
     }
     private struct CodeKey: Hashable {
         let language: String?, codeHash: UInt64, fontTenths: Int, isDark: Bool
@@ -284,20 +293,125 @@ final class TranscriptRenderCache {
 
     private let rowLRU: TranscriptLRUCache<RowKey, [TranscriptAssistantSegment]>
     private var activeRowKeyByItemId: [String: RowKey] = [:]
+    private let parsedBlocksLRU: TranscriptLRUCache<BlocksKey, [FfiRenderedBlock]>
+    private var activeBlocksKeyByItemId: [String: BlocksKey] = [:]
     private let codeLRU: TranscriptLRUCache<CodeKey, (NSAttributedString, CGFloat)>
     private var streamingCodeKeysByItemId: [String: Set<CodeKey>] = [:]
+    private let rawHighlightLock = NSLock()
+    private let rawHighlightLRU: TranscriptLRUCache<TranscriptCodeHighlightKey, AttributedString>
     private let segmentHeightLRU: TranscriptLRUCache<SegmentHeightKey, CGFloat>
     private(set) var segmentBoundingMeasureCount = 0
 
     init(maxRows: Int = 256, maxCodeBlocks: Int = 256) {
         self.rowLRU = TranscriptLRUCache(capacity: max(32, maxRows))
+        self.parsedBlocksLRU = TranscriptLRUCache(capacity: max(32, maxRows))
         self.codeLRU = TranscriptLRUCache(capacity: max(32, maxCodeBlocks))
+        self.rawHighlightLRU = TranscriptLRUCache(capacity: max(32, maxCodeBlocks))
         self.segmentHeightLRU = TranscriptLRUCache(capacity: max(128, maxRows * 4))
     }
 
     var rowCount: Int { rowLRU.count }
     var codeCount: Int { codeLRU.count }
     var streamingMetadataCount: Int { streamingCodeKeysByItemId.count }
+
+    func cachedRawHighlight(for key: TranscriptCodeHighlightKey) -> AttributedString? {
+        rawHighlightLock.lock()
+        defer { rawHighlightLock.unlock() }
+        return rawHighlightLRU.get(key)
+    }
+
+    func peekRawHighlight(for key: TranscriptCodeHighlightKey) -> AttributedString? {
+        rawHighlightLock.lock()
+        defer { rawHighlightLock.unlock() }
+        return rawHighlightLRU.peek(key)
+    }
+
+    func storeRawHighlight(_ value: AttributedString, for key: TranscriptCodeHighlightKey) {
+        rawHighlightLock.lock()
+        _ = rawHighlightLRU.set(value, for: key)
+        rawHighlightLock.unlock()
+    }
+
+    private func removeRawHighlight(_ key: TranscriptCodeHighlightKey) {
+        rawHighlightLock.lock()
+        _ = rawHighlightLRU.remove(key)
+        rawHighlightLock.unlock()
+    }
+
+    func seedPreparedContent(
+        itemId: String,
+        contentHash: UInt64,
+        blocks: [FfiRenderedBlock]?,
+        highlights: [TranscriptCodeHighlightKey: AttributedString]
+    ) {
+        for (k, v) in highlights { storeRawHighlight(v, for: k) }
+        if let blocks {
+            let bk = BlocksKey(itemId: itemId, contentHash: contentHash)
+            if let prev = activeBlocksKeyByItemId[itemId], prev != bk {
+                _ = parsedBlocksLRU.remove(prev)
+            }
+            if let evicted = parsedBlocksLRU.set(blocks, for: bk), activeBlocksKeyByItemId[evicted.itemId] == evicted {
+                activeBlocksKeyByItemId.removeValue(forKey: evicted.itemId)
+            }
+            activeBlocksKeyByItemId[itemId] = bk
+        }
+    }
+
+    func parsedBlocks(itemId: String, contentHash: UInt64) -> [FfiRenderedBlock]? {
+        parsedBlocksLRU.get(BlocksKey(itemId: itemId, contentHash: contentHash))
+    }
+
+    func hasCachedCodeHighlight(language: String?, normalizedCode: String, fontTenths: Int, isDark: Bool) -> Bool {
+        let h = TranscriptRowDiff.hashString(normalizedCode)
+        if codeLRU.peek(CodeKey(language: language, codeHash: h, fontTenths: fontTenths, isDark: isDark)) != nil {
+            return true
+        }
+        return peekRawHighlight(for: TranscriptCodeHighlightKey(language: language, codeHash: h, isDark: isDark)) != nil
+    }
+
+    func hasPreparedContent(for entry: TranscriptRowEntry, style: TranscriptRenderStyle, expanded: Bool) -> Bool {
+        switch TranscriptRowKind.classify(entry.row) {
+        case .checkpoint, .user, .error, .thinking:
+            return true
+        case .tool:
+            guard expanded, entry.hasNonEmptyBody else { return true }
+            let app = TranscriptRowRenderer.toolAppearance(for: entry.row)
+            let norm = TranscriptRowRenderer.normalizeCodeLineEndings(TranscriptRowRenderer.combinedBody(for: entry.row))
+            let tenths = Int((max(CGFloat(style.codeFontSize) - 0.5, 10) * 10).rounded())
+            return hasCachedCodeHighlight(language: app.highlightLanguage, normalizedCode: norm, fontTenths: tenths, isDark: style.isDark)
+        case .assistant:
+            guard entry.hasNonEmptyBody else { return true }
+            let tenths = Int((CGFloat(style.codeFontSize) * 10).rounded())
+            let rk = RowKey(itemId: entry.itemId, contentHash: entry.contentHash, fontScale: style.fontScale, isDark: style.isDark, accent: style.accentPreset)
+            if let segs = rowLRU.peek(rk) {
+                for seg in segs {
+                    if case .codeBlock(let lang, let code, _, _) = seg,
+                       !hasCachedCodeHighlight(language: lang, normalizedCode: TranscriptRowRenderer.normalizeCodeLineEndings(code), fontTenths: tenths, isDark: style.isDark) {
+                        return false
+                    }
+                }
+                return true
+            }
+            if let blocks = parsedBlocksLRU.peek(BlocksKey(itemId: entry.itemId, contentHash: entry.contentHash)) {
+                for block in blocks {
+                    if case .codeBlock(let lang, let code) = block,
+                       !hasCachedCodeHighlight(language: lang, normalizedCode: TranscriptRowRenderer.normalizeCodeLineEndings(code), fontTenths: tenths, isDark: style.isDark) {
+                        return false
+                    }
+                }
+                return true
+            }
+            return false
+        }
+    }
+
+    func previousSegments(forItemId itemId: String, style: TranscriptRenderStyle) -> [TranscriptAssistantSegment]? {
+        guard let active = activeRowKeyByItemId[itemId],
+              active.fontScale == style.fontScale,
+              active.isDark == style.isDark,
+              active.accent == style.accentPreset else { return nil }
+        return rowLRU.peek(active)
+    }
 
     func segmentHeight(for segment: TranscriptAssistantSegment, innerWidth: CGFloat, style: TranscriptRenderStyle) -> CGFloat {
         let M = TranscriptLayoutMetrics.self
@@ -348,12 +462,14 @@ final class TranscriptRenderCache {
         let fontTenths = Int((CGFloat(style.codeFontSize) * 10).rounded())
         for seg in built {
             if case .codeBlock(let lang, let code, _, _) = seg {
-                currentCodeKeys.insert(CodeKey(language: lang, codeHash: TranscriptRowDiff.hashString(code), fontTenths: fontTenths, isDark: style.isDark))
+                let norm = TranscriptRowRenderer.normalizeCodeLineEndings(code)
+                currentCodeKeys.insert(CodeKey(language: lang, codeHash: TranscriptRowDiff.hashString(norm), fontTenths: fontTenths, isDark: style.isDark))
             }
         }
         if let prevStreamingCodeKeys {
             for dead in prevStreamingCodeKeys where !currentCodeKeys.contains(dead) {
                 _ = codeLRU.remove(dead)
+                removeRawHighlight(TranscriptCodeHighlightKey(language: dead.language, codeHash: dead.codeHash, isDark: dead.isDark))
             }
         }
         if entry.row.streaming && !currentCodeKeys.isEmpty {
@@ -366,8 +482,14 @@ final class TranscriptRenderCache {
         if let key = activeRowKeyByItemId.removeValue(forKey: itemId) {
             _ = rowLRU.remove(key)
         }
+        if let bk = activeBlocksKeyByItemId.removeValue(forKey: itemId) {
+            _ = parsedBlocksLRU.remove(bk)
+        }
         if let codeKeys = streamingCodeKeysByItemId.removeValue(forKey: itemId) {
-            for k in codeKeys { _ = codeLRU.remove(k) }
+            for k in codeKeys {
+                _ = codeLRU.remove(k)
+                removeRawHighlight(TranscriptCodeHighlightKey(language: k.language, codeHash: k.codeHash, isDark: k.isDark))
+            }
         }
     }
 
@@ -377,14 +499,17 @@ final class TranscriptRenderCache {
         fontSize: CGFloat,
         style: TranscriptRenderStyle
     ) -> (attributed: NSAttributedString, measuredWidth: CGFloat) {
+        let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(code)
+        let codeHash = TranscriptRowDiff.hashString(normalized)
         let key = CodeKey(
             language: language,
-            codeHash: TranscriptRowDiff.hashString(code),
+            codeHash: codeHash,
             fontTenths: Int((fontSize * 10).rounded()),
             isDark: style.isDark
         )
         if let cached = codeLRU.get(key) { return cached }
-        let attr = TranscriptRowRenderer.buildHighlightedCode(code, language: language, fontSize: fontSize, style: style)
+        let preHighlighted = cachedRawHighlight(for: TranscriptCodeHighlightKey(language: language, codeHash: codeHash, isDark: style.isDark))
+        let attr = TranscriptRowRenderer.buildHighlightedCode(normalized, language: language, fontSize: fontSize, style: style, preHighlighted: preHighlighted)
         let width = TranscriptRowRenderer.measureSingleLineMaxWidth(attr)
         _ = codeLRU.set((attr, width), for: key)
         return (attr, width)
@@ -703,6 +828,14 @@ struct TranscriptToolAppearance {
 }
 
 enum TranscriptRowRenderer {
+    static var mainThreadSyntaxHighlightCount = 0
+
+    static func normalizeCodeLineEndings(_ code: String) -> String {
+        code.contains("\r")
+            ? code.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : code
+    }
+
     static func combinedBody(for row: FfiTranscriptRow) -> String {
         var combined = row.text ?? ""
         if let detail = row.detail, !detail.isEmpty {
@@ -951,7 +1084,7 @@ enum TranscriptRowRenderer {
             let row = entry.row
             let body = combinedBody(for: row)
             guard !body.isEmpty else { return [] }
-            let blocks = renderMarkdown(row.itemId, body)
+            let blocks = renderCache.parsedBlocks(itemId: row.itemId, contentHash: entry.contentHash) ?? renderMarkdown(row.itemId, body)
             if blocks.isEmpty {
                 let d = TranscriptRowDiff.hashString(body) ^ (style.isDark ? 1 : 2)
                 return [.prose(styledText(body, font: .systemFont(ofSize: CGFloat(style.proseFontSize)), color: .labelColor, lineSpacing: 4.5), digest: d == 0 ? 1 : d)]
@@ -1041,17 +1174,27 @@ enum TranscriptRowRenderer {
         }
     }
 
-    static func buildHighlightedCode(_ code: String, language: String?, fontSize: CGFloat, style: TranscriptRenderStyle) -> NSAttributedString {
-        let normalized = code.contains("\r")
-            ? code.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            : code
+    static func buildHighlightedCode(
+        _ code: String,
+        language: String?,
+        fontSize: CGFloat,
+        style: TranscriptRenderStyle,
+        preHighlighted: AttributedString? = nil
+    ) -> NSAttributedString {
+        let normalized = normalizeCodeLineEndings(code)
         let lineH = TranscriptLayoutMetrics.codeLineHeight(fontSize: fontSize)
         let para = NSMutableParagraphStyle(); para.minimumLineHeight = lineH; para.maximumLineHeight = lineH
         let baseFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let italicFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
         let fallback = NSColor(style.isDark ? Color(red: 0.85, green: 0.87, blue: 0.92) : Color(red: 0.14, green: 0.16, blue: 0.20))
 
-        let highlighted = CodeSyntaxHighlighter.highlight(normalized, language: language, colorScheme: style.colorScheme)
+        let highlighted: AttributedString
+        if let preHighlighted {
+            highlighted = preHighlighted
+        } else {
+            if Thread.isMainThread { mainThreadSyntaxHighlightCount += 1 }
+            highlighted = CodeSyntaxHighlighter.highlight(normalized, language: language, colorScheme: style.colorScheme)
+        }
         let out = NSMutableAttributedString()
         for run in highlighted.runs {
             let chunk = String(highlighted[run.range].characters)
