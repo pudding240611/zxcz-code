@@ -319,6 +319,59 @@ it("keeps an interrupted execute with no job ID uncertain across delayed registr
   expect(mixedState.probes).toBe(1);
   expect(mixedState.observedIds).not.toContain("wc_job_unverified_bg");
 
+  virtualNow = 200_000;
+  const overlapPre = makeTracker(async () => textResult("No jobs.\n"), { graceMs: 2_000 });
+  const failedExec = await overlapPre.acquireWriteSlot("execute", 1_000);
+  expect(failedExec.ok).toBe(true);
+  if (!failedExec.ok) return;
+  overlapPre.endExecute(failedExec.seq, true);
+
+  virtualNow = 201_999;
+  const existingGraceOnly = JSON.parse(JSON.stringify(overlapPre.exportPendingState()));
+  const { tracker: graceOnlyRestored } = makeDelayedCrashRunner("wc_job_unused", 2_000);
+  graceOnlyRestored.adoptPendingState(existingGraceOnly);
+  expect((await graceOnlyRestored.reconcilePendingWork()).confirmed).toBe(false);
+  virtualNow = 202_001;
+  expect(await graceOnlyRestored.reconcilePendingWork()).toEqual(settled());
+
+  virtualNow = 201_999;
+  expect((await overlapPre.acquireWriteSlot("execute", 1_000)).ok).toBe(true);
+  const {
+    inFlightExecutes: _overlapExec,
+    inFlightMutations: _overlapMut,
+    ...overlapDropped
+  } = overlapPre.exportPendingState();
+  const overlapJson = JSON.parse(
+    JSON.stringify(overlapPre.exportPendingState()),
+  ) as typeof overlapDropped;
+  for (const [snapLabel, snap] of [
+    ["dropped-promises", overlapDropped],
+    ["json-roundtrip", overlapJson],
+  ] as const) {
+    virtualNow = 202_001;
+    const { tracker: overlapPost, state: overlapState } = makeDelayedCrashRunner(
+      "wc_job_overlap_q2",
+      2_000,
+    );
+    overlapPost.adoptPendingState(snap);
+    expect((await overlapPost.reconcilePendingWork()).confirmed, snapLabel).toBe(false);
+    expect(overlapPost.hasPendingStopWork(), snapLabel).toBe(true);
+    expect(overlapState.probes, snapLabel).toBe(0);
+
+    virtualNow = 202_500;
+    overlapState.phase = "queued";
+    expect((await overlapPost.reconcilePendingWork()).confirmed, snapLabel).toBe(false);
+    expect(overlapPost.exportPendingState().activeJobIds, snapLabel).toContain("wc_job_overlap_q2");
+
+    virtualNow = 203_000;
+    overlapState.phase = "completed";
+    expect((await overlapPost.reconcilePendingWork()).confirmed, snapLabel).toBe(false);
+
+    virtualNow = 204_500;
+    expect(await overlapPost.reconcilePendingWork(), snapLabel).toEqual(settled());
+    expect(overlapPost.hasPendingStopWork(), snapLabel).toBe(false);
+  }
+
   const makePostCrashDiscoveryTracker = (
     listResponse: Record<string, unknown>,
     rawToolNames?: ReadonlySet<string>,

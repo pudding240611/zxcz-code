@@ -18,8 +18,10 @@ export interface RemotePendingWorkState {
   readonly confirmedProjectJobIds?: ReadonlyArray<string> | undefined;
   readonly contradictedJobIds?: ReadonlyArray<string> | undefined;
   readonly uncertainExecute: boolean;
+  readonly hasInFlightExecute?: boolean | undefined;
   readonly uncertainExecuteDeadlineMs?: number | undefined;
   readonly uncertainMutation?: boolean | undefined;
+  readonly hasInFlightMutation?: boolean | undefined;
   readonly uncertainMutationDeadlineMs?: number | undefined;
   readonly inFlightExecutes?: ReadonlyArray<Promise<void>> | undefined;
   readonly inFlightMutations?: ReadonlyArray<Promise<void>> | undefined;
@@ -3445,13 +3447,14 @@ export function createRemoteJobTracker(input: {
         : {}),
       uncertainExecute:
         uncertainExecute || unsettledExecutes.length > 0 || hasPendingExecuteGrace(),
-      ...(uncertainExecuteDeadlineMs > 0 &&
-      (unsettledExecutes.length === 0 || uncertainExecuteDeadlineMs > performance.now())
+      ...(unsettledExecutes.length > 0 ? { hasInFlightExecute: true } : {}),
+      ...(uncertainExecuteDeadlineMs > 0
         ? { uncertainExecuteDeadlineMs }
         : uncertainExecute && unsettledExecutes.length === 0
           ? { uncertainExecuteDeadlineMs: 0 }
           : {}),
       ...(uncertainMutation ? { uncertainMutation: true, uncertainMutationDeadlineMs } : {}),
+      ...(unsettledMutations.length > 0 ? { hasInFlightMutation: true } : {}),
       ...(unsettledExecutes.length > 0 ? { inFlightExecutes: unsettledExecutes } : {}),
       ...(unsettledMutations.length > 0 ? { inFlightMutations: unsettledMutations } : {}),
     };
@@ -3479,6 +3482,14 @@ export function createRemoteJobTracker(input: {
         markJobContradicted(contradictedId);
       }
     }
+    const liveInFlightExecutes = (state.inFlightExecutes ?? []).filter(
+      (pending): pending is Promise<void> =>
+        typeof (pending as { then?: unknown } | null)?.then === "function",
+    );
+    const liveInFlightMutations = (state.inFlightMutations ?? []).filter(
+      (pending): pending is Promise<void> =>
+        typeof (pending as { then?: unknown } | null)?.then === "function",
+    );
     if (
       typeof state.uncertainExecuteDeadlineMs === "number" &&
       state.uncertainExecuteDeadlineMs > 0
@@ -3490,24 +3501,34 @@ export function createRemoteJobTracker(input: {
       );
     } else if (state.uncertainExecute) {
       markUncertainExecute();
-      if (
-        state.uncertainExecuteDeadlineMs === undefined &&
-        (state.inFlightExecutes?.length ?? 0) === 0
-      ) {
+      if (state.uncertainExecuteDeadlineMs === undefined && liveInFlightExecutes.length === 0) {
         uncertainExecuteDeadlineMs = Math.max(
           uncertainExecuteDeadlineMs,
           performance.now() + executeRecoveryGraceMs,
         );
       }
     }
-    if (state.uncertainMutation) {
+    if (state.hasInFlightExecute && liveInFlightExecutes.length === 0) {
+      markUncertainExecute();
+      uncertainExecuteDeadlineMs = Math.max(
+        uncertainExecuteDeadlineMs,
+        performance.now() + executeRecoveryGraceMs,
+      );
+    }
+    if (
+      state.uncertainMutation ||
+      (state.hasInFlightMutation && liveInFlightMutations.length === 0)
+    ) {
       uncertainMutation = true;
       uncertainMutationDeadlineMs = Math.max(
         uncertainMutationDeadlineMs,
-        state.uncertainMutationDeadlineMs ?? performance.now() + mutationRecoveryGraceMs,
+        state.uncertainMutationDeadlineMs ?? 0,
+        state.hasInFlightMutation && liveInFlightMutations.length === 0
+          ? performance.now() + mutationRecoveryGraceMs
+          : (state.uncertainMutationDeadlineMs ?? performance.now() + mutationRecoveryGraceMs),
       );
     }
-    for (const rawPending of state.inFlightExecutes ?? []) {
+    for (const rawPending of liveInFlightExecutes) {
       if (inheritedExecutes.has(rawPending)) continue;
       inheritedExecutes.add(rawPending);
       rawPending.then(
@@ -3531,7 +3552,7 @@ export function createRemoteJobTracker(input: {
         },
       );
     }
-    for (const rawPending of state.inFlightMutations ?? []) {
+    for (const rawPending of liveInFlightMutations) {
       if (inheritedMutations.has(rawPending)) continue;
       inheritedMutations.add(rawPending);
       rawPending.then(
