@@ -655,6 +655,7 @@ impl T3ClientCore {
         let _guard = self.runtime.enter();
         let (handle, mut ev_rx) = spawn_supervisor(creds, cached_shell);
         let shutdown = handle.shutdown_signal();
+        let visit_tracker = handle.visit_tracker();
         let cache = Arc::clone(&self.cache);
         let env_for_task = environment_id.clone();
         let observer: Arc<dyn ClientObserver> = Arc::from(observer);
@@ -667,6 +668,24 @@ impl T3ClientCore {
             .spawn(move || {
                 let can_persist = || !*shutdown.borrow();
                 let mut last_server_version = String::new();
+                let mut thread_views: std::collections::HashMap<u64, ThreadDetailViewModel> =
+                    std::collections::HashMap::new();
+                let persist_thread = |thread_id: &str, persist: Option<CachedThreadSeed>| {
+                    if let Some(seed) = persist
+                        && let Ok(mut guard) = cache.lock()
+                        && can_persist()
+                    {
+                        let _ = guard.save_thread(
+                            &env_for_task,
+                            thread_id,
+                            seed.sequence,
+                            &seed.projection,
+                            seed.has_more_history,
+                            seed.history_cursor.as_deref(),
+                            seed.latest_local_turn_ordinal,
+                        );
+                    }
+                };
                 while let Some(ev) = ev_rx.blocking_recv() {
                     match ev {
                         SupervisorEvent::ConnectionChanged(state) => {
@@ -707,21 +726,23 @@ impl T3ClientCore {
                             view,
                             persist,
                         } => {
-                            if let Some(seed) = persist
-                                && let Ok(mut guard) = cache.lock()
-                                && can_persist()
-                            {
-                                let _ = guard.save_thread(
-                                    &env_for_task,
-                                    &thread_id,
-                                    seed.sequence,
-                                    &seed.projection,
-                                    seed.has_more_history,
-                                    seed.history_cursor.as_deref(),
-                                    seed.latest_local_turn_ordinal,
-                                );
-                            }
+                            persist_thread(&thread_id, persist);
+                            thread_views.retain(|id, _| visit_tracker.is_current(*id));
+                            thread_views.insert(view.visit_id, view.clone());
                             observer.on_thread_updated(view.into());
+                        }
+                        SupervisorEvent::ThreadDelta {
+                            thread_id,
+                            delta,
+                            persist,
+                        } => {
+                            persist_thread(&thread_id, persist);
+                            if !delta.is_empty()
+                                && let Some(view) = thread_views.get_mut(&delta.visit_id)
+                                && view.apply_delta(&delta)
+                            {
+                                observer.on_thread_updated(view.clone().into());
+                            }
                         }
                         SupervisorEvent::ConfigUpdated {
                             providers,
