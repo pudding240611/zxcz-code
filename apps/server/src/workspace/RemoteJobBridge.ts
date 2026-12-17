@@ -15,6 +15,7 @@ export interface RemoteControlCallOptions {
 export interface RemotePendingWorkState {
   readonly activeJobIds: ReadonlyArray<string>;
   readonly ownedJobIds?: ReadonlyArray<string> | undefined;
+  readonly confirmedProjectJobIds?: ReadonlyArray<string> | undefined;
   readonly contradictedJobIds?: ReadonlyArray<string> | undefined;
   readonly uncertainExecute: boolean;
   readonly uncertainExecuteDeadlineMs?: number | undefined;
@@ -2273,6 +2274,13 @@ export function createRemoteJobTracker(input: {
     jobActiveEpoch.set(id, epoch);
   };
   const markJobContradicted = (id: string) => {
+    if (!isVerifiedControlJob(id)) {
+      uncertainExecute = true;
+      if (jobs.get(id) !== "terminal") {
+        setJobActive(id);
+      }
+      return;
+    }
     contradictedJobIds.add(id);
     setJobActive(id);
   };
@@ -3200,9 +3208,13 @@ export function createRemoteJobTracker(input: {
     ) {
       uncertainExecute = true;
     }
+    for (const ownedId of idInfo.ownedIds) {
+      ownedJobIds.add(ownedId);
+    }
     for (const id of ids) {
       const evaluatedState = evaluated.get(id);
       const isContradicted = evalRes.contradictedIds.has(id) || evaluatedState === "invalid";
+      const isAuthoritativeForId = collectedOwnedSet.has(id) || idInfo.explicitIds.has(id);
       const isAffirmativeActive =
         !isContradicted && (envelopeActive || evaluatedState === "active");
       const isAffirmativeTerminal =
@@ -3217,7 +3229,11 @@ export function createRemoteJobTracker(input: {
         !isMcpResultFailure(result);
       if (isContradicted) {
         uncertainExecute = true;
-        markJobContradicted(id);
+        if (isVerifiedControlJob(id) && isAuthoritativeForId) {
+          markJobContradicted(id);
+        } else if (jobs.get(id) !== "terminal") {
+          setJobActive(id);
+        }
       } else if (isAffirmativeActive) {
         setJobActive(id);
       } else if (isAffirmativeTerminal) {
@@ -3234,9 +3250,6 @@ export function createRemoteJobTracker(input: {
           setJobActive(id);
         }
       }
-    }
-    for (const ownedId of idInfo.ownedIds) {
-      ownedJobIds.add(ownedId);
     }
     return idInfo.ownedIds;
   };
@@ -3299,6 +3312,9 @@ export function createRemoteJobTracker(input: {
     return {
       activeJobIds,
       ...(ownedJobIds.size > 0 ? { ownedJobIds: Array.from(ownedJobIds) } : {}),
+      ...(confirmedProjectJobIds.size > 0
+        ? { confirmedProjectJobIds: Array.from(confirmedProjectJobIds) }
+        : {}),
       ...(contradictedJobIds.size > 0
         ? { contradictedJobIds: Array.from(contradictedJobIds) }
         : {}),
@@ -3321,6 +3337,11 @@ export function createRemoteJobTracker(input: {
     for (const ownedId of state.ownedJobIds ?? []) {
       if (isValidRemoteJobId(ownedId)) {
         ownedJobIds.add(ownedId);
+      }
+    }
+    for (const confirmedId of state.confirmedProjectJobIds ?? []) {
+      if (isValidRemoteJobId(confirmedId)) {
+        confirmedProjectJobIds.add(confirmedId);
       }
     }
     for (const contradictedId of state.contradictedJobIds ?? []) {
@@ -3526,10 +3547,8 @@ export function createRemoteJobTracker(input: {
           unverifiedActiveIds.delete(id);
           continue;
         }
-        if (contradictedJobIds.has(id)) {
-          continue;
-        }
         if ((jobActiveEpoch.get(id) ?? 0) <= cleanDiscoveryEpoch) {
+          contradictedJobIds.delete(id);
           jobs.delete(id);
           jobActiveEpoch.delete(id);
           unverifiedActiveIds.delete(id);
