@@ -57,9 +57,15 @@ pub struct PendingRequestCard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelSelectionOptionValue {
+    Text(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSelectionOption {
     pub id: String,
-    pub value: String,
+    pub value: ModelSelectionOptionValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1154,13 +1160,13 @@ fn parse_model_selection(thread: &Value) -> Option<ThreadModelSelection> {
     })
 }
 
-fn parse_model_selection_option_value(val: &Value) -> Option<String> {
+fn parse_model_selection_option_value(val: &Value) -> Option<ModelSelectionOptionValue> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
+            (!trimmed.is_empty()).then(|| ModelSelectionOptionValue::Text(trimmed.to_string()))
         }
-        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        Value::Bool(b) => Some(ModelSelectionOptionValue::Bool(*b)),
         _ => None,
     }
 }
@@ -2597,8 +2603,14 @@ mod tests {
         assert_eq!(
             sel.options,
             vec![
-                ModelSelectionOption { id: "reasoningEffort".into(), value: "high".into() },
-                ModelSelectionOption { id: "fastMode".into(), value: "true".into() },
+                ModelSelectionOption {
+                    id: "reasoningEffort".into(),
+                    value: ModelSelectionOptionValue::Text("high".into()),
+                },
+                ModelSelectionOption {
+                    id: "fastMode".into(),
+                    value: ModelSelectionOptionValue::Bool(true),
+                },
             ]
         );
 
@@ -2635,7 +2647,10 @@ mod tests {
         assert_eq!(updated.model, "claude-opus-5-5");
         assert_eq!(
             updated.options,
-            vec![ModelSelectionOption { id: "effort".into(), value: "max".into() }]
+            vec![ModelSelectionOption {
+                id: "effort".into(),
+                value: ModelSelectionOptionValue::Text("max".into()),
+            }]
         );
     }
 }

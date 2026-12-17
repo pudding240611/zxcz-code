@@ -47,13 +47,33 @@ enum ChangesSourceMode: String, CaseIterable, Identifiable {
     }
 }
 
+extension FfiModelSelectionOptionValue {
+    var descriptor: ThreadModelOptionValue {
+        switch self {
+        case .text(let value): return .text(value)
+        case .bool(let value): return .bool(value)
+        }
+    }
+}
+
+extension ThreadModelOptionDescriptor {
+    var ffi: FfiModelSelectionOption {
+        let ffiValue: FfiModelSelectionOptionValue
+        switch value {
+        case .text(let v): ffiValue = .text(value: v)
+        case .bool(let v): ffiValue = .bool(value: v)
+        }
+        return FfiModelSelectionOption(id: id, value: ffiValue)
+    }
+}
+
 extension FfiThreadModelSelection {
     var descriptor: ThreadModelSelectionDescriptor {
         ThreadModelSelectionDescriptor(
             instanceId: instanceId,
             provider: provider,
             model: model,
-            options: options.map { ThreadModelOptionDescriptor(id: $0.id, value: $0.value) }
+            options: options.map { ThreadModelOptionDescriptor(id: $0.id, value: $0.value.descriptor) }
         )
     }
 }
@@ -192,14 +212,16 @@ extension ClientStore {
         driver: String,
         model: String,
         reasoningEffort: ReasoningEffortLevel,
-        effortOptionId: String? = nil
+        effortOptionId: String? = nil,
+        preservedOptions: [ThreadModelOptionDescriptor] = []
     ) -> Task<Void, Never>? {
         setActiveThreadModel(
             providerInstanceId: providerInstanceId,
             driver: driver,
             model: model,
             reasoningEffort: reasoningEffort.wireValue,
-            effortOptionId: effortOptionId
+            effortOptionId: effortOptionId,
+            preservedOptions: preservedOptions.map(\.ffi)
         )
     }
 

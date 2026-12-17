@@ -35,7 +35,7 @@ enum ThreadRuntimeMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Sendable {
-    case auto = "", low = "low", medium = "medium", high = "high", xhigh = "xhigh"
+    case auto = "", low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max"
     var id: Self { self }
     var wireValue: String? { self == .auto ? nil : rawValue }
     var label: String {
@@ -44,7 +44,8 @@ enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Sendable {
         case .low: return "Low"
         case .medium: return "Medium"
         case .high: return "High"
-        case .xhigh: return "Max"
+        case .xhigh: return "Extra High"
+        case .max: return "Max"
         }
     }
     static func parse(_ raw: String) -> ReasoningEffortLevel? {
@@ -52,13 +53,27 @@ enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Sendable {
         case "low": return .low
         case "medium": return .medium
         case "high": return .high
-        case "xhigh", "max": return .xhigh
+        case "xhigh": return .xhigh
+        case "max": return .max
         default: return nil
         }
     }
 }
 
-struct ThreadModelOptionDescriptor: Equatable, Hashable, Sendable { let id, value: String }
+enum ThreadModelOptionValue: Equatable, Hashable, Sendable {
+    case text(String)
+    case bool(Bool)
+
+    var textValue: String? {
+        if case .text(let s) = self { return s }
+        return nil
+    }
+}
+
+struct ThreadModelOptionDescriptor: Equatable, Hashable, Sendable {
+    let id: String
+    let value: ThreadModelOptionValue
+}
 struct ThreadModelSelectionDescriptor: Equatable, Hashable, Sendable {
     let instanceId: String; let provider: String?; let model: String; let options: [ThreadModelOptionDescriptor]
 }
@@ -74,7 +89,10 @@ struct ResolvedThreadEffort: Equatable, Sendable {
 }
 
 struct ResolvedThreadModelTarget: Equatable, Sendable {
-    let providerInstanceId, driver, model: String; let effortOptionId: String?; let displayModelName: String
+    let providerInstanceId, driver, model: String
+    let effortOptionId: String?
+    let preservedOptions: [ThreadModelOptionDescriptor]
+    let displayModelName: String
 }
 
 enum ThreadModelSelectionResolver {
@@ -85,8 +103,9 @@ enum ThreadModelSelectionResolver {
     static func effort(from selection: ThreadModelSelectionDescriptor?) -> ResolvedThreadEffort {
         guard let selection else { return ResolvedThreadEffort(level: .auto, rawValue: nil, optionId: nil) }
         for id in reasoningEffortOptionIds {
-            if let opt = selection.options.first(where: { $0.id == id }) {
-                let value = opt.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let opt = selection.options.first(where: { $0.id == id }),
+               let rawText = opt.value.textValue {
+                let value = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !value.isEmpty {
                     return ResolvedThreadEffort(level: ReasoningEffortLevel.parse(value), rawValue: value, optionId: opt.id)
                 }
@@ -111,7 +130,9 @@ enum ThreadModelSelectionResolver {
         let displayName = matched?.models.first(where: { $0.slug == model })?.name ?? model
         return ResolvedThreadModelTarget(
             providerInstanceId: resolvedInstance, driver: resolvedDriver, model: model,
-            effortOptionId: effort(from: selection).optionId, displayModelName: displayName
+            effortOptionId: effort(from: selection).optionId,
+            preservedOptions: selection.options,
+            displayModelName: displayName
         )
     }
 
@@ -187,7 +208,7 @@ struct ComposerPopupState: Equatable {
             let afterAt = String(text[text.index(after: atIndex)...])
             let validBoundary = atIndex == text.startIndex || text[text.index(before: atIndex)].isWhitespace
             if validBoundary && !afterAt.contains(" ") && !afterAt.contains("\n") && afterAt.count <= 64 {
-                mentionQuery = afterAt; mentionToken &+= 1
+                mentionQuery = afterAt; mentionResults = []; mentionToken &+= 1
                 return TriggerAction(mentionSearchQuery: afterAt, token: mentionToken)
             }
         }

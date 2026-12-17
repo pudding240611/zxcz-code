@@ -124,6 +124,16 @@ fn typed_edits_preserve_reverse_actions_and_the_selected_thread() {
                 model: "m".into(),
                 reasoning_effort: Some("high".into()),
                 effort_option_id: None,
+                preserved_options: vec![
+                    FfiModelSelectionOption {
+                        id: "fastMode".into(),
+                        value: FfiModelSelectionOptionValue::Bool { value: true },
+                    },
+                    FfiModelSelectionOption {
+                        id: "contextWindow".into(),
+                        value: FfiModelSelectionOptionValue::Text { value: "expanded".into() },
+                    },
+                ],
             },
             "thread.model-selection.set",
         ),
@@ -135,7 +145,46 @@ fn typed_edits_preserve_reverse_actions_and_the_selected_thread() {
         assert_eq!(method, methods::DISPATCH_COMMAND);
         assert_eq!(payload["type"], name);
         assert_eq!(payload["threadId"], "selected");
+        if name == "thread.model-selection.set" {
+            assert_eq!(
+                payload["modelSelection"]["options"],
+                serde_json::json!([
+                    { "id": "fastMode", "value": true },
+                    { "id": "contextWindow", "value": "expanded" },
+                    { "id": "reasoningEffort", "value": "high" }
+                ])
+            );
+        }
     }
+    // Clearing effort to Auto preserves non-effort boolean and string options.
+    let clear_effort = core
+        .prepare_thread_edit(
+            "A".into(),
+            "selected".into(),
+            SetModel {
+                provider_instance_id: "claude".into(),
+                driver: "claudeAgent".into(),
+                model: "claude-opus-5-5".into(),
+                reasoning_effort: None,
+                effort_option_id: Some("effort".into()),
+                preserved_options: vec![
+                    FfiModelSelectionOption {
+                        id: "fastMode".into(),
+                        value: FfiModelSelectionOptionValue::Bool { value: true },
+                    },
+                    FfiModelSelectionOption {
+                        id: "effort".into(),
+                        value: FfiModelSelectionOptionValue::Text { value: "max".into() },
+                    },
+                ],
+            },
+        )
+        .unwrap();
+    let (_, (_, cleared_payload)) = core.claim(&clear_effort.0).unwrap();
+    assert_eq!(
+        cleared_payload["modelSelection"]["options"],
+        serde_json::json!([{ "id": "fastMode", "value": true }])
+    );
     assert!(matches!(
         core.prepare_thread_edit(
             "A".into(),

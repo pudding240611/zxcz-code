@@ -869,6 +869,19 @@ pub fn thread_snooze_command(thread_id: &str, until_iso: &str) -> Value {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WireModelOptionValue {
+    Text(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireModelOption {
+    pub id: String,
+    pub value: WireModelOptionValue,
+}
+
 pub fn thread_model_selection_command(
     thread_id: &str,
     provider_instance_id: &str,
@@ -882,6 +895,7 @@ pub fn thread_model_selection_command(
         model,
         None,
         None,
+        &[],
     )
 }
 
@@ -892,29 +906,62 @@ pub fn thread_model_selection_with_options_command(
     model: &str,
     reasoning_effort: Option<&str>,
     effort_option_id: Option<&str>,
+    existing_options: &[WireModelOption],
 ) -> Value {
     let mut selection = serde_json::json!({
         "provider": driver,
         "instanceId": provider_instance_id,
         "model": model,
     });
-    if let Some(effort) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty())
+    let target_option_id = effort_option_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if driver == "claudeAgent" {
+                "effort"
+            } else {
+                "reasoningEffort"
+            }
+        });
+    let next_effort = reasoning_effort.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut options: Vec<WireModelOption> = Vec::with_capacity(existing_options.len() + 1);
+    let mut replaced = false;
+    for opt in existing_options {
+        let id = opt.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if id == target_option_id {
+            if let Some(effort) = next_effort
+                && !replaced
+            {
+                options.push(WireModelOption {
+                    id: target_option_id.to_string(),
+                    value: WireModelOptionValue::Text(effort.to_string()),
+                });
+                replaced = true;
+            }
+            continue;
+        }
+        options.push(WireModelOption {
+            id: id.to_string(),
+            value: opt.value.clone(),
+        });
+    }
+    if let Some(effort) = next_effort
+        && !replaced
+    {
+        options.push(WireModelOption {
+            id: target_option_id.to_string(),
+            value: WireModelOptionValue::Text(effort.to_string()),
+        });
+    }
+
+    if !options.is_empty()
         && let Some(map) = selection.as_object_mut()
     {
-        let option_id = effort_option_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if driver == "claudeAgent" {
-                    "effort"
-                } else {
-                    "reasoningEffort"
-                }
-            });
-        map.insert(
-            "options".to_string(),
-            serde_json::json!([{ "id": option_id, "value": effort }]),
-        );
+        map.insert("options".to_string(), serde_json::json!(options));
     }
     serde_json::json!({
         "type": "thread.model-selection.set",
@@ -1177,33 +1224,80 @@ mod tests {
 
     #[test]
     fn model_selection_and_runtime_mode_commands_encode_canonical_options_and_auto_mode() {
+        let existing = vec![
+            WireModelOption {
+                id: "fastMode".into(),
+                value: WireModelOptionValue::Bool(true),
+            },
+            WireModelOption {
+                id: "reasoningEffort".into(),
+                value: WireModelOptionValue::Text("low".into()),
+            },
+            WireModelOption {
+                id: "contextWindow".into(),
+                value: WireModelOptionValue::Text("expanded".into()),
+            },
+        ];
+
+        // Updating effort preserves unrelated boolean and string options in place.
         let codex = thread_model_selection_with_options_command(
             "t-1",
             "codex-work",
             "codex",
             "gpt-6.3-astra",
             Some("high"),
-            None,
+            Some("reasoningEffort"),
+            &existing,
         );
         assert_eq!(codex["type"], "thread.model-selection.set");
         assert_eq!(codex["modelSelection"]["instanceId"], "codex-work");
         assert_eq!(codex["modelSelection"]["model"], "gpt-6.3-astra");
         assert_eq!(
             codex["modelSelection"]["options"],
-            serde_json::json!([{ "id": "reasoningEffort", "value": "high" }])
+            serde_json::json!([
+                { "id": "fastMode", "value": true },
+                { "id": "reasoningEffort", "value": "high" },
+                { "id": "contextWindow", "value": "expanded" }
+            ])
         );
 
-        let claude = thread_model_selection_with_options_command(
+        // Clearing effort (Auto) removes only the effort option and preserves unrelated boolean/string options.
+        let cleared_with_others = thread_model_selection_with_options_command(
+            "t-1",
+            "codex-work",
+            "codex",
+            "gpt-6.3-astra",
+            None,
+            Some("reasoningEffort"),
+            &existing,
+        );
+        assert_eq!(
+            cleared_with_others["modelSelection"]["options"],
+            serde_json::json!([
+                { "id": "fastMode", "value": true },
+                { "id": "contextWindow", "value": "expanded" }
+            ])
+        );
+
+        // Claude defaults to option id "effort" and preserves distinct "max" vs "xhigh".
+        let claude_max = thread_model_selection_with_options_command(
             "t-1",
             "claude-main",
             "claudeAgent",
             "claude-opus-5-5",
             Some("max"),
             None,
+            &[WireModelOption {
+                id: "fastMode".into(),
+                value: WireModelOptionValue::Bool(false),
+            }],
         );
         assert_eq!(
-            claude["modelSelection"]["options"],
-            serde_json::json!([{ "id": "effort", "value": "max" }])
+            claude_max["modelSelection"]["options"],
+            serde_json::json!([
+                { "id": "fastMode", "value": false },
+                { "id": "effort", "value": "max" }
+            ])
         );
 
         let custom = thread_model_selection_with_options_command(
@@ -1213,19 +1307,25 @@ mod tests {
             "gemini-4-neon",
             Some("high"),
             Some("thought_level"),
+            &[],
         );
         assert_eq!(
             custom["modelSelection"]["options"],
             serde_json::json!([{ "id": "thought_level", "value": "high" }])
         );
 
+        // Clearing effort when no other options remain omits `options`.
         let auto_effort = thread_model_selection_with_options_command(
             "t-1",
             "codex-work",
             "codex",
             "gpt-6.3-astra",
             None,
-            None,
+            Some("reasoningEffort"),
+            &[WireModelOption {
+                id: "reasoningEffort".into(),
+                value: WireModelOptionValue::Text("high".into()),
+            }],
         );
         assert!(auto_effort["modelSelection"].get("options").is_none());
 

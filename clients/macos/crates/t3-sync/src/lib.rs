@@ -16,9 +16,9 @@ pub use supervisor::{
     VisitTracker, spawn_supervisor,
 };
 pub use thread::{
-    CachedThreadSeed, ModelSelectionOption, PendingQuestion, PendingQuestionOption,
-    PendingRequestCard, ThreadApplyOutcome, ThreadDelta, ThreadDetailViewModel, ThreadMetadata,
-    ThreadModelSelection, ThreadStore, ThreadUpdate, ThreadVisit, TranscriptRow,
-    TranscriptRowTextAppend, apply_domain_event, apply_domain_event_with_options,
-    is_turn_item_visible, restore_snapshot_bodies,
+    CachedThreadSeed, ModelSelectionOption, ModelSelectionOptionValue, PendingQuestion,
+    PendingQuestionOption, PendingRequestCard, ThreadApplyOutcome, ThreadDelta,
+    ThreadDetailViewModel, ThreadMetadata, ThreadModelSelection, ThreadStore, ThreadUpdate,
+    ThreadVisit, TranscriptRow, TranscriptRowTextAppend, apply_domain_event,
+    apply_domain_event_with_options, is_turn_item_visible, restore_snapshot_bodies,
 };

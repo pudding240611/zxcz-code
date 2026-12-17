@@ -497,7 +497,8 @@ private struct WorkspaceSessionPane: View {
                             driver: target.driver,
                             model: target.model,
                             reasoningEffort: level,
-                            effortOptionId: target.effortOptionId
+                            effortOptionId: target.effortOptionId,
+                            preservedOptions: target.preservedOptions
                         )
                     } label: {
                         if currentEffort.level == level {

@@ -20,11 +20,11 @@ use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::RenderCache;
 use t3_sync::{
-    CachedThreadSeed, ConnectionState, HudSummary, ModelSelectionOption, PendingQuestion,
-    PendingQuestionOption, PendingRequestCard, SessionCredentials, SidebarProjectRow,
-    SidebarThreadRow, SidebarViewModel, SupervisorEvent, SupervisorHandle, SyncError, SyncStatus,
-    ThreadDelta, ThreadDetailViewModel, ThreadMetadata, ThreadModelSelection, ThreadVisit,
-    TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
+    CachedThreadSeed, ConnectionState, HudSummary, ModelSelectionOption, ModelSelectionOptionValue,
+    PendingQuestion, PendingQuestionOption, PendingRequestCard, SessionCredentials,
+    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SupervisorEvent, SupervisorHandle,
+    SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel, ThreadMetadata,
+    ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
@@ -379,17 +379,32 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiModelSelectionOptionValue {
+    Text { value: String },
+    Bool { value: bool },
+}
+
+impl From<ModelSelectionOptionValue> for FfiModelSelectionOptionValue {
+    fn from(v: ModelSelectionOptionValue) -> Self {
+        match v {
+            ModelSelectionOptionValue::Text(value) => Self::Text { value },
+            ModelSelectionOptionValue::Bool(value) => Self::Bool { value },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiModelSelectionOption {
     pub id: String,
-    pub value: String,
+    pub value: FfiModelSelectionOptionValue,
 }
 
 impl From<ModelSelectionOption> for FfiModelSelectionOption {
     fn from(o: ModelSelectionOption) -> Self {
         Self {
             id: o.id,
-            value: o.value,
+            value: o.value.into(),
         }
     }
 }
@@ -1908,7 +1923,16 @@ mod tests {
                     instance_id: "codex".into(),
                     provider: Some("codex".into()),
                     model: "model-a".into(),
-                    options: vec![ModelSelectionOption { id: "reasoningEffort".into(), value: "high".into() }],
+                    options: vec![
+                        ModelSelectionOption {
+                            id: "reasoningEffort".into(),
+                            value: ModelSelectionOptionValue::Text("high".into()),
+                        },
+                        ModelSelectionOption {
+                            id: "fastMode".into(),
+                            value: ModelSelectionOptionValue::Bool(true),
+                        },
+                    ],
                 }),
                 runtime_mode: Some("auto".into()), interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,

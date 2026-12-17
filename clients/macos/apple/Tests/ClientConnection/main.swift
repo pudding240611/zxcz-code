@@ -49,10 +49,10 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var recordedApprovalTargets: [String] = []
     var recordedUserInputResponses: [(env: String, threadId: String, requestId: String, answersJson: String)] = []
     var recordedUserInputDismissals: [(env: String, threadId: String, requestId: String)] = []
-    private var recordedModelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?)] = []
+    private var recordedModelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?, preservedOptions: [FfiModelSelectionOption])] = []
     private var recordedRuntimeModeEdits: [(env: String, threadId: String, mode: String)] = []
     private var recordedInteractionModeEdits: [(env: String, threadId: String, mode: String)] = []
-    var modelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?)] {
+    var modelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?, preservedOptions: [FfiModelSelectionOption])] {
         recordsLock.withLock { recordedModelEdits }
     }
     var runtimeModeEdits: [(env: String, threadId: String, mode: String)] {
@@ -103,9 +103,9 @@ private final class Core: T3ClientCore, @unchecked Sendable {
             let result = Seen(noPointer: .init())
             result.thread = threadId
             return result
-        case .setModel(let providerInstanceId, let driver, let model, let reasoningEffort, let effortOptionId):
+        case .setModel(let providerInstanceId, let driver, let model, let reasoningEffort, let effortOptionId, let preservedOptions):
             recordsLock.withLock {
-                recordedModelEdits.append((environmentId, threadId, providerInstanceId, driver, model, reasoningEffort, effortOptionId))
+                recordedModelEdits.append((environmentId, threadId, providerInstanceId, driver, model, reasoningEffort, effortOptionId, preservedOptions))
             }
             return PreparedThreadAction(noPointer: .init())
         case .setRuntimeMode(let mode):
@@ -1024,7 +1024,10 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         instanceId: "codex-work",
         provider: "codex",
         model: "gpt-6.3-astra",
-        options: [.init(id: "reasoningEffort", value: "high")]
+        options: [
+            .init(id: "fastMode", value: .bool(value: true)),
+            .init(id: "reasoningEffort", value: .text(value: "high")),
+        ]
     )
     obs.onThreadUpdated(view: .init(
         visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 1,
@@ -1036,12 +1039,16 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.activeThread?.modelSelection == sel1 && store.activeThread?.runtimeMode == "auto")
     precondition(ThreadModelSelectionResolver.effort(from: store.activeThread?.modelSelection?.descriptor).level == .high)
 
-    // Delta updates modelSelection and runtimeMode in place.
+    // Delta updates modelSelection and runtimeMode in place, keeping max distinct from xhigh and preserving non-effort options.
     let sel2 = FfiThreadModelSelection(
         instanceId: "claude-main",
         provider: "claudeAgent",
         model: "claude-opus-5-5",
-        options: [.init(id: "effort", value: "max")]
+        options: [
+            .init(id: "fastMode", value: .bool(value: true)),
+            .init(id: "contextWindow", value: .text(value: "expanded")),
+            .init(id: "effort", value: .text(value: "max")),
+        ]
     )
     obs.onThreadDelta(delta: .init(
         visitId: store.selectedVisitId!, threadId: "t1",
@@ -1055,16 +1062,29 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     ))
     await drainObserver()
     precondition(store.activeThread?.modelSelection == sel2)
-    precondition(ThreadModelSelectionResolver.effort(from: store.activeThread?.modelSelection?.descriptor).level == .xhigh)
+    let resolvedEffort2 = ThreadModelSelectionResolver.effort(from: store.activeThread?.modelSelection?.descriptor)
+    precondition(resolvedEffort2.level == .max && resolvedEffort2.label == "Max")
+    let target2 = ThreadModelSelectionResolver.resolveTarget(selection: sel2.descriptor, providers: [])!
 
-    // Runtime mode ("auto") and effort updates dispatch through PreparedThreadAction and surface errors.
+    // Runtime mode ("auto") and effort updates dispatch through PreparedThreadAction, keep max/xhigh distinct, preserve options, and surface errors.
     await store.setActiveThreadRuntimeMode("auto")?.value
     await store.setActiveThreadModelWithEffort(
-        providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5",
-        reasoningEffort: .medium, effortOptionId: "effort"
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .max, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
+    )?.value
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .xhigh, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
+    )?.value
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .auto, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
     )?.value
     precondition(core.runtimeModeEdits.count == 1 && core.runtimeModeEdits[0].mode == "auto")
-    precondition(core.modelEdits.count == 1 && core.modelEdits[0].effort == "medium" && core.modelEdits[0].effortOptionId == "effort")
+    precondition(core.modelEdits.count == 3)
+    precondition(core.modelEdits[0].effort == "max" && core.modelEdits[0].effortOptionId == "effort" && core.modelEdits[0].preservedOptions == sel2.options)
+    precondition(core.modelEdits[1].effort == "xhigh" && core.modelEdits[1].preservedOptions == sel2.options)
+    precondition(core.modelEdits[2].effort == nil && core.modelEdits[2].preservedOptions == sel2.options)
 
     core.actionDispatchError = NSError(domain: "Fixture", code: 500, userInfo: [NSLocalizedDescriptionKey: "policy rejected auto mode"])
     await store.setActiveThreadRuntimeMode("auto")?.value

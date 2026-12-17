@@ -516,7 +516,8 @@ final class ClientStore {
         driver: String,
         model: String,
         reasoningEffort: String? = nil,
-        effortOptionId: String? = nil
+        effortOptionId: String? = nil,
+        preservedOptions: [FfiModelSelectionOption] = []
     ) -> Task<Void, Never>? {
         guard let thread = selectedThreadId else { return nil }
         return edit(
@@ -526,7 +527,8 @@ final class ClientStore {
                 driver: driver,
                 model: model,
                 reasoningEffort: reasoningEffort,
-                effortOptionId: effortOptionId
+                effortOptionId: effortOptionId,
+                preservedOptions: preservedOptions
             )
         )
     }

@@ -23,28 +23,58 @@ private func checkModelSelectionAndEffort() {
 
     let workSel = ThreadModelSelectionDescriptor(
         instanceId: "codex-work", provider: "codex", model: "gpt-5",
-        options: [.init(id: "reasoningEffort", value: "high")]
+        options: [.init(id: "fastMode", value: .bool(true)), .init(id: "reasoningEffort", value: .text("high"))]
     )
     let workTarget = ThreadModelSelectionResolver.resolveTarget(selection: workSel, providers: providers)!
     precondition(workTarget.providerInstanceId == "codex-work" && workTarget.driver == "codex" && workTarget.model == "gpt-5")
     precondition(workTarget.effortOptionId == "reasoningEffort" && workTarget.displayModelName == "GPT-5")
+    precondition(workTarget.preservedOptions == workSel.options)
     precondition(ThreadModelSelectionResolver.isSelected(providerInstanceId: "codex-work", driver: "codex", modelSlug: "gpt-5", in: workSel))
     precondition(!ThreadModelSelectionResolver.isSelected(providerInstanceId: "codex-personal", driver: "codex", modelSlug: "gpt-5", in: workSel))
     precondition(ThreadModelSelectionResolver.effort(from: workSel).level == .high)
 
+    // Verify every menu effort level round-trips distinctly through wireValue and parse (xhigh != max).
+    precondition(ReasoningEffortLevel.xhigh.label == "Extra High" && ReasoningEffortLevel.xhigh.wireValue == "xhigh")
+    precondition(ReasoningEffortLevel.max.label == "Max" && ReasoningEffortLevel.max.wireValue == "max")
+    for level in ReasoningEffortLevel.allCases {
+        let sel = ThreadModelSelectionDescriptor(
+            instanceId: "claude-main", provider: "claudeAgent", model: "claude-opus-5-5",
+            options: level.wireValue.map { [.init(id: "effort", value: .text($0))] } ?? []
+        )
+        let resolved = ThreadModelSelectionResolver.effort(from: sel)
+        precondition(resolved.level == level && resolved.label == level.label)
+        if let wire = level.wireValue {
+            precondition(ReasoningEffortLevel.parse(wire) == level && resolved.rawValue == wire)
+        } else {
+            precondition(resolved.rawValue == nil && !resolved.isExplicit)
+        }
+    }
+
     let claudeSel = ThreadModelSelectionDescriptor(
         instanceId: "claude-main", provider: "claudeAgent", model: "claude-opus-5-5",
-        options: [.init(id: "contextWindow", value: "expanded"), .init(id: "effort", value: "max")]
+        options: [
+            .init(id: "fastMode", value: .bool(true)),
+            .init(id: "contextWindow", value: .text("expanded")),
+            .init(id: "effort", value: .text("max")),
+        ]
     )
     let claudeTarget = ThreadModelSelectionResolver.resolveTarget(selection: claudeSel, providers: providers)!
     precondition(claudeTarget.providerInstanceId == "claude-main" && claudeTarget.effortOptionId == "effort")
+    precondition(claudeTarget.preservedOptions == claudeSel.options)
     let claudeEffort = ThreadModelSelectionResolver.effort(from: claudeSel)
-    precondition(claudeEffort.level == .xhigh && claudeEffort.label == "Max")
+    precondition(claudeEffort.level == .max && claudeEffort.label == "Max" && claudeEffort.level?.wireValue == "max")
+
+    let claudeXhighSel = ThreadModelSelectionDescriptor(
+        instanceId: "claude-main", provider: "claudeAgent", model: "claude-opus-5-5",
+        options: [.init(id: "effort", value: .text("xhigh"))]
+    )
+    let claudeXhigh = ThreadModelSelectionResolver.effort(from: claudeXhighSel)
+    precondition(claudeXhigh.level == .xhigh && claudeXhigh.label == "Extra High" && claudeXhigh.level?.wireValue == "xhigh")
 
     // Unlisted custom model & effort stay intact instead of falling back to providers.first.
     let customSel = ThreadModelSelectionDescriptor(
         instanceId: "agy-1", provider: "antigravity", model: "gemini-4-neon",
-        options: [.init(id: "thought_level", value: "minimal")]
+        options: [.init(id: "thought_level", value: .text("minimal"))]
     )
     let customTarget = ThreadModelSelectionResolver.resolveTarget(selection: customSel, providers: providers)!
     precondition(customTarget.providerInstanceId == "agy-1" && customTarget.model == "gemini-4-neon" && customTarget.effortOptionId == "thought_level")
@@ -75,6 +105,15 @@ private func checkPerVisitPopupsAndTpsReset() {
     precondition(popup.applyMentionResults(["App/Main.swift", "App/Store.swift"], for: visitA1, query: "App", token: startA.token!))
     popup.moveSelection(delta: 1, activeCount: 2)
     precondition(popup.selectedIndex == 1)
+
+    // Typing a refined query clears stale results immediately so Return cannot insert a path from "@App".
+    let refinedA = popup.updateTriggers(for: "check @Apple", on: visitA1, hasWorkspaceRoot: true)
+    precondition(refinedA.mentionSearchQuery == "Apple" && refinedA.token != nil && refinedA.token != startA.token)
+    precondition(popup.mentionResults.isEmpty && popup.selectedIndex == 0)
+    precondition(!popup.applyMentionResults(["App/Main.swift"], for: visitA1, query: "App", token: startA.token!))
+    precondition(popup.mentionResults.isEmpty)
+    precondition(popup.applyMentionResults(["Apple/Core.swift"], for: visitA1, query: "Apple", token: refinedA.token!))
+    precondition(popup.mentionResults == ["Apple/Core.swift"])
 
     draft.open(originB, draft: "")
     let visitB1 = draft.visit!
