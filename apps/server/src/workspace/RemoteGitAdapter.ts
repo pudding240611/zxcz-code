@@ -14,6 +14,7 @@ import {
   type ReviewDiffPreviewSource,
   type VcsStatusLocalResult,
 } from "@t3tools/contracts";
+import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -135,6 +136,178 @@ function extractTextContent(result: Record<string, unknown>): string {
 function stripOptionalNull(value: string): string | null {
   const trimmed = value.trim();
   return trimmed === "" || trimmed === "null" ? null : trimmed;
+}
+
+function findQuotedTokenEnd(text: string, start = 0): number {
+  for (let at = start + 1; at < text.length; at += 1) {
+    const char = text.charAt(at);
+    if (char === "\\") {
+      at += 1;
+      continue;
+    }
+    if (char === '"') return at;
+  }
+  return -1;
+}
+
+function unquoteIfGitQuoted(token: string): string {
+  if (
+    token.length >= 2 &&
+    token.startsWith('"') &&
+    token.endsWith('"') &&
+    findQuotedTokenEnd(token) === token.length - 1
+  ) {
+    return unquoteGitPatchPath(token);
+  }
+  return token;
+}
+
+function normalizeRemoteGitPath(raw: string): string {
+  return unquoteIfGitQuoted(raw.trim());
+}
+
+function normalizeOptionalRemoteGitPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "null") return null;
+  return unquoteIfGitQuoted(trimmed);
+}
+
+function joinBraceRenameParts(prefix: string, middle: string, suffix: string): string {
+  if (middle.length === 0) {
+    if (prefix.endsWith("/") && suffix.startsWith("/")) {
+      return `${prefix}${suffix.slice(1)}`;
+    }
+    if (prefix.length === 0 && suffix.startsWith("/")) {
+      return suffix.slice(1);
+    }
+  }
+  return `${prefix}${middle}${suffix}`;
+}
+
+function parsePorcelainShortStatusPath(
+  statusCode: string,
+  rawPathField: string,
+): { readonly path: string; readonly oldPath: string | null } {
+  const field = rawPathField.trim();
+  const isRenameOrCopy = statusCode.includes("R") || statusCode.includes("C");
+  if (!isRenameOrCopy) {
+    return { path: unquoteIfGitQuoted(field), oldPath: null };
+  }
+  if (field.startsWith('"')) {
+    const end = findQuotedTokenEnd(field);
+    if (end !== -1 && field.slice(end + 1).startsWith(" -> ")) {
+      return {
+        oldPath: unquoteGitPatchPath(field.slice(0, end + 1)),
+        path: unquoteIfGitQuoted(field.slice(end + 5).trim()),
+      };
+    }
+  }
+  const arrowIndex = field.indexOf(" -> ");
+  if (arrowIndex !== -1) {
+    return {
+      oldPath: unquoteIfGitQuoted(field.slice(0, arrowIndex).trim()),
+      path: unquoteIfGitQuoted(field.slice(arrowIndex + 4).trim()),
+    };
+  }
+  return { path: unquoteIfGitQuoted(field), oldPath: null };
+}
+
+function findAllArrowPositions(text: string, arrow: string): number[] {
+  const positions: number[] = [];
+  for (let at = text.indexOf(arrow); at !== -1; at = text.indexOf(arrow, at + 1)) {
+    positions.push(at);
+  }
+  return positions;
+}
+
+function findBraceRenameSpan(
+  field: string,
+): { readonly open: number; readonly close: number } | null {
+  for (let open = field.indexOf("{"); open !== -1; open = field.indexOf("{", open + 1)) {
+    let depth = 0;
+    for (let i = open; i < field.length; i += 1) {
+      const ch = field.charAt(i);
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          if (field.slice(open + 1, i).includes(" => ")) {
+            return { open, close: i };
+          }
+          break;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseDiffStatPath(
+  rawField: string,
+  knownStatusPaths: ReadonlySet<string>,
+  knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
+): string {
+  const field = rawField.trim();
+  if (
+    field.length >= 2 &&
+    field.startsWith('"') &&
+    field.endsWith('"') &&
+    findQuotedTokenEnd(field) === field.length - 1
+  ) {
+    return unquoteGitPatchPath(field);
+  }
+  if (knownStatusPaths.has(field)) {
+    return field;
+  }
+  if (field.startsWith('"')) {
+    const end = findQuotedTokenEnd(field);
+    if (end !== -1 && field.slice(end + 1).startsWith(" => ")) {
+      return unquoteIfGitQuoted(field.slice(end + 5).trim());
+    }
+  }
+  const braceSpan = findBraceRenameSpan(field);
+  if (braceSpan !== null) {
+    const prefix = field.slice(0, braceSpan.open);
+    const inner = field.slice(braceSpan.open + 1, braceSpan.close);
+    const suffix = field.slice(braceSpan.close + 1);
+    const arrows = findAllArrowPositions(inner, " => ");
+    if (arrows.length > 1 && (knownRenames.length > 0 || knownStatusPaths.size > 0)) {
+      for (const pos of arrows) {
+        const oldCandidate = unquoteIfGitQuoted(
+          joinBraceRenameParts(prefix, unquoteIfGitQuoted(inner.slice(0, pos)), suffix),
+        );
+        const newCandidate = unquoteIfGitQuoted(
+          joinBraceRenameParts(prefix, unquoteIfGitQuoted(inner.slice(pos + 4)), suffix),
+        );
+        if (
+          knownRenames.some((r) => r.oldPath === oldCandidate && r.newPath === newCandidate) ||
+          knownStatusPaths.has(newCandidate)
+        ) {
+          return newCandidate;
+        }
+      }
+    }
+    const firstArrow = arrows[0]!;
+    return joinBraceRenameParts(prefix, unquoteIfGitQuoted(inner.slice(firstArrow + 4)), suffix);
+  }
+  const topArrows = findAllArrowPositions(field, " => ");
+  if (topArrows.length > 0) {
+    if (topArrows.length > 1 && (knownRenames.length > 0 || knownStatusPaths.size > 0)) {
+      for (const pos of topArrows) {
+        const oldCandidate = unquoteIfGitQuoted(field.slice(0, pos).trim());
+        const newCandidate = unquoteIfGitQuoted(field.slice(pos + 4).trim());
+        if (
+          knownRenames.some((r) => r.oldPath === oldCandidate && r.newPath === newCandidate) ||
+          knownStatusPaths.has(newCandidate)
+        ) {
+          return newCandidate;
+        }
+      }
+    }
+    const firstArrow = topArrows[0]!;
+    return unquoteIfGitQuoted(field.slice(firstArrow + 4).trim());
+  }
+  return field;
 }
 
 function stripLeadingKey(line: string, keyPrefix: string): string | undefined {
@@ -363,6 +536,7 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
 
 export function parseReadWorkspaceChangesOutput(text: string): {
   readonly branch: string | null;
+  readonly nonGitProject: boolean;
   readonly files: ReadonlyArray<{
     readonly path: string;
     readonly insertions: number;
@@ -385,8 +559,20 @@ export function parseReadWorkspaceChangesOutput(text: string): {
       throw new Error("Unrecognized remote workspace changes response.");
     }
     const inner = asJsonRecord(root.output);
-    if (hasGatewayErrorRecord(root) || (inner !== undefined && hasGatewayErrorRecord(inner))) {
+    const summaryObj = asJsonRecord(root.summary) ?? asJsonRecord(inner?.summary);
+    if (
+      hasGatewayErrorRecord(root) ||
+      (inner !== undefined && hasGatewayErrorRecord(inner)) ||
+      (summaryObj !== undefined && hasGatewayErrorRecord(summaryObj))
+    ) {
       throw new Error("Remote workspace changes query returned an error.");
+    }
+    if (
+      root.non_git_project === true ||
+      inner?.non_git_project === true ||
+      summaryObj?.non_git_project === true
+    ) {
+      return { branch: null, nonGitProject: true, files: [], insertions: 0, deletions: 0 };
     }
     if (typeof root.output !== "string") {
       throw new Error("Unrecognized remote workspace changes response.");
@@ -396,8 +582,15 @@ export function parseReadWorkspaceChangesOutput(text: string): {
   const lines = sourceText.split(/\r?\n/);
   let branch: string | null = null;
   let sawBranchHeader = false;
-  const stats = new Map<string, { insertions: number; deletions: number }>();
+  let nonGitProject = false;
+  const rawStats: Array<{
+    readonly rawPath: string;
+    readonly insertions: number;
+    readonly deletions: number;
+  }> = [];
   const statusPaths: string[] = [];
+  const knownStatusPaths = new Set<string>();
+  const knownRenames: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
 
   for (const line of lines) {
     if (line.startsWith("## ")) {
@@ -411,49 +604,64 @@ export function parseReadWorkspaceChangesOutput(text: string): {
       }
       continue;
     }
+    if (/^\s*non_git_project:\s*true\s*$/.test(line)) {
+      nonGitProject = true;
+      continue;
+    }
     const binaryStatMatch = /^ (.+?)\s+\|\s+Bin\s+\d+\s+->\s+\d+\s+bytes(?:\s.*)?$/i.exec(line);
     if (binaryStatMatch) {
-      const filePath = binaryStatMatch[1]!.trim();
-      if (isSafeRelativePath(filePath)) {
-        stats.set(filePath, { insertions: 0, deletions: 0 });
-      }
+      rawStats.push({ rawPath: binaryStatMatch[1]!, insertions: 0, deletions: 0 });
       continue;
     }
     const statMatch = /^ (.+?)\s+\|\s+(\d+)\s*([+-]*)$/.exec(line);
     if (statMatch) {
-      const filePath = statMatch[1]!.trim();
-      if (!isSafeRelativePath(filePath)) continue;
       const total = Number(statMatch[2]);
       const plus = (statMatch[3]!.match(/\+/g) ?? []).length;
       const minus = (statMatch[3]!.match(/-/g) ?? []).length;
       if (plus + minus === total) {
-        stats.set(filePath, { insertions: plus, deletions: minus });
+        rawStats.push({ rawPath: statMatch[1]!, insertions: plus, deletions: minus });
       } else if (plus + minus > 0) {
         const insertions = Math.round((total * plus) / (plus + minus));
-        stats.set(filePath, { insertions, deletions: total - insertions });
+        rawStats.push({
+          rawPath: statMatch[1]!,
+          insertions,
+          deletions: total - insertions,
+        });
       } else {
-        stats.set(filePath, { insertions: 0, deletions: 0 });
+        rawStats.push({ rawPath: statMatch[1]!, insertions: 0, deletions: 0 });
       }
       continue;
     }
-    const statusMatch =
-      /^(?:(?:\?\?|!!|[MARCUDT][ MARCUDT?]|[ MARCUDT?][MARCUDT])|[MARCUDT]) (.+)$/.exec(line);
+    const statusMatch = /^(\?\?|!!|[MARCUDT][ MARCUDT?]|[ MARCUDT?][MARCUDT]|[MARCUDT]) (.+)$/.exec(
+      line,
+    );
     if (statusMatch) {
-      let filePath = statusMatch[1]!.trim();
-      const renameIndex = filePath.indexOf(" -> ");
-      if (renameIndex !== -1) {
-        filePath = filePath.slice(renameIndex + 4).trim();
-      }
-      if (filePath.startsWith('"') && filePath.endsWith('"') && filePath.length >= 2) {
-        filePath = filePath.slice(1, -1);
-      }
-      if (filePath && isSafeRelativePath(filePath) && !statusPaths.includes(filePath)) {
-        statusPaths.push(filePath);
+      const parsedStatus = parsePorcelainShortStatusPath(statusMatch[1]!, statusMatch[2]!);
+      if (parsedStatus.path && isSafeRelativePath(parsedStatus.path)) {
+        if (!knownStatusPaths.has(parsedStatus.path)) {
+          knownStatusPaths.add(parsedStatus.path);
+          statusPaths.push(parsedStatus.path);
+        }
+        if (parsedStatus.oldPath && isSafeRelativePath(parsedStatus.oldPath)) {
+          knownRenames.push({ oldPath: parsedStatus.oldPath, newPath: parsedStatus.path });
+        }
       }
       continue;
     }
     if (hasPlainTextGatewayErrorLine(line.trim())) {
       throw new Error("Remote workspace changes query returned an error.");
+    }
+  }
+
+  if (nonGitProject) {
+    return { branch: null, nonGitProject: true, files: [], insertions: 0, deletions: 0 };
+  }
+
+  const stats = new Map<string, { insertions: number; deletions: number }>();
+  for (const entry of rawStats) {
+    const filePath = parseDiffStatPath(entry.rawPath, knownStatusPaths, knownRenames);
+    if (isSafeRelativePath(filePath)) {
+      stats.set(filePath, { insertions: entry.insertions, deletions: entry.deletions });
     }
   }
 
@@ -472,7 +680,13 @@ export function parseReadWorkspaceChangesOutput(text: string): {
     totalDeletions += entry.deletions;
     return { path: filePath, insertions: entry.insertions, deletions: entry.deletions };
   });
-  return { branch, files, insertions: totalInsertions, deletions: totalDeletions };
+  return {
+    branch,
+    nonGitProject: false,
+    files,
+    insertions: totalInsertions,
+    deletions: totalDeletions,
+  };
 }
 
 export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
@@ -496,7 +710,7 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       if (Array.isArray(diffObj?.files)) {
         for (const rawFile of diffObj.files) {
           const df = asJsonRecord(rawFile);
-          const filePath = typeof df?.path === "string" ? df.path.trim() : "";
+          const filePath = typeof df?.path === "string" ? normalizeRemoteGitPath(df.path) : "";
           if (!filePath) continue;
           const hunks: ParsedReviewHunk[] = [];
           if (Array.isArray(df?.hunks)) {
@@ -517,9 +731,9 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
             path: filePath,
             oldPath:
               typeof df?.old_path === "string"
-                ? stripOptionalNull(df.old_path)
+                ? normalizeOptionalRemoteGitPath(df.old_path)
                 : typeof df?.previous_path === "string"
-                  ? stripOptionalNull(df.previous_path)
+                  ? normalizeOptionalRemoteGitPath(df.previous_path)
                   : null,
             status:
               typeof df?.status === "string" && df.status.trim() ? df.status.trim() : "modified",
@@ -531,15 +745,15 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       if (Array.isArray(jsonOutput.files)) {
         for (const rawStat of jsonOutput.files) {
           const stat = asJsonRecord(rawStat);
-          const filePath = typeof stat?.path === "string" ? stat.path.trim() : "";
+          const filePath = typeof stat?.path === "string" ? normalizeRemoteGitPath(stat.path) : "";
           if (!filePath) continue;
           files.push({
             path: filePath,
             oldPath:
               typeof stat?.previous_path === "string"
-                ? stripOptionalNull(stat.previous_path)
+                ? normalizeOptionalRemoteGitPath(stat.previous_path)
                 : typeof stat?.old_path === "string"
-                  ? stripOptionalNull(stat.old_path)
+                  ? normalizeOptionalRemoteGitPath(stat.old_path)
                   : null,
             status:
               typeof stat?.status === "string" && stat.status.trim()
@@ -753,9 +967,14 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
         flushHunk();
         currentDiffFile.inHunks = false;
         const body = line.slice(6);
-        if (body.startsWith("path: ")) currentDiffFile.path = body.slice("path: ".length).trim();
+        if (body.startsWith("path: "))
+          currentDiffFile.path = normalizeRemoteGitPath(body.slice("path: ".length));
         else if (body.startsWith("old_path: "))
-          currentDiffFile.oldPath = stripOptionalNull(body.slice("old_path: ".length));
+          currentDiffFile.oldPath = normalizeOptionalRemoteGitPath(body.slice("old_path: ".length));
+        else if (body.startsWith("previous_path: "))
+          currentDiffFile.oldPath = normalizeOptionalRemoteGitPath(
+            body.slice("previous_path: ".length),
+          );
         else if (body.startsWith("status: "))
           currentDiffFile.status = body.slice("status: ".length).trim();
         continue;
@@ -824,11 +1043,13 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
         else if (body.startsWith("kind: "))
           currentFileStat.kind = body.slice("kind: ".length).trim();
         else if (body.startsWith("path: "))
-          currentFileStat.path = body.slice("path: ".length).trim();
+          currentFileStat.path = normalizeRemoteGitPath(body.slice("path: ".length));
         else if (body.startsWith("old_path: "))
-          currentFileStat.oldPath = stripOptionalNull(body.slice("old_path: ".length));
+          currentFileStat.oldPath = normalizeOptionalRemoteGitPath(body.slice("old_path: ".length));
         else if (body.startsWith("previous_path: "))
-          currentFileStat.oldPath = stripOptionalNull(body.slice("previous_path: ".length));
+          currentFileStat.oldPath = normalizeOptionalRemoteGitPath(
+            body.slice("previous_path: ".length),
+          );
         else if (body.startsWith("status: "))
           currentFileStat.status = body.slice("status: ".length).trim();
       }
@@ -929,12 +1150,6 @@ function countHunkDiffChanges(hunks: ReadonlyArray<ParsedReviewHunk>): {
   return { additions, deletions };
 }
 
-function formatDiffPath(filePath: string): string {
-  return /^[\x20-\x7e]+$/.test(filePath) && !filePath.includes('"')
-    ? filePath
-    : `"${filePath.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-}
-
 function synthesizeUnifiedDiff(diffFiles: ReadonlyArray<ParsedReviewDiffFile>): {
   readonly diff: string;
   readonly truncated: boolean;
@@ -947,30 +1162,25 @@ function synthesizeUnifiedDiff(diffFiles: ReadonlyArray<ParsedReviewDiffFile>): 
     if (!isSafeRelativePath(file.path)) continue;
     const oldPath = file.oldPath && isSafeRelativePath(file.oldPath) ? file.oldPath : file.path;
     const status = file.status;
-    const headerLines: string[] = [
-      `diff --git a/${formatDiffPath(oldPath)} b/${formatDiffPath(file.path)}`,
-    ];
+    const oldSide = quoteGitPatchPath(`a/${oldPath}`);
+    const newSide = quoteGitPatchPath(`b/${file.path}`);
+    const headerLines: string[] = [`diff --git ${oldSide} ${newSide}`];
     if (status === "added" || status === "untracked") {
-      headerLines.push(
-        "new file mode 100644",
-        "--- /dev/null",
-        `+++ b/${formatDiffPath(file.path)}`,
-      );
+      headerLines.push("new file mode 100644", "--- /dev/null", `+++ ${newSide}`);
     } else if (status === "deleted") {
+      headerLines.push("deleted file mode 100644", `--- ${oldSide}`, "+++ /dev/null");
+    } else if ((status === "renamed" || status === "copied") && oldPath !== file.path) {
+      const action = status === "copied" ? "copy" : "rename";
       headerLines.push(
-        "deleted file mode 100644",
-        `--- a/${formatDiffPath(oldPath)}`,
-        "+++ /dev/null",
-      );
-    } else if (status === "renamed" && oldPath !== file.path) {
-      headerLines.push(
-        `rename from ${oldPath}`,
-        `rename to ${file.path}`,
-        `--- a/${formatDiffPath(oldPath)}`,
-        `+++ b/${formatDiffPath(file.path)}`,
+        // Pierre needs a similarity index line to preserve rename/copy metadata.
+        `similarity index ${file.hunks.length > 0 ? 0 : 100}%`,
+        `${action} from ${quoteGitPatchPath(oldPath)}`,
+        `${action} to ${quoteGitPatchPath(file.path)}`,
+        `--- ${oldSide}`,
+        `+++ ${newSide}`,
       );
     } else {
-      headerLines.push(`--- a/${formatDiffPath(oldPath)}`, `+++ b/${formatDiffPath(file.path)}`);
+      headerLines.push(`--- ${oldSide}`, `+++ ${newSide}`);
     }
     const hunkBodies = file.hunks.map((hunk) => {
       if (hunk.truncated) truncated = true;
@@ -1924,6 +2134,16 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
           } catch {
             const fallbackText = await client.callGateway("read_workspace_changes", {});
             const parsed = parseReadWorkspaceChangesOutput(fallbackText);
+            if (parsed.nonGitProject) {
+              return {
+                isRepo: false,
+                hasPrimaryRemote: false,
+                isDefaultRef: false,
+                refName: null,
+                hasWorkingTreeChanges: false,
+                workingTree: { files: [], insertions: 0, deletions: 0 },
+              } satisfies VcsStatusLocalResult;
+            }
             return {
               isRepo: true,
               hasPrimaryRemote: false,
@@ -2141,7 +2361,11 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
             } catch {
               try {
                 const wcText = await client.callGateway("read_workspace_changes", {});
-                initialBranchLabel = parseReadWorkspaceChangesOutput(wcText).branch;
+                const wcParsed = parseReadWorkspaceChangesOutput(wcText);
+                if (wcParsed.nonGitProject) {
+                  return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
+                }
+                initialBranchLabel = wcParsed.branch;
               } catch {
                 // Fall back to read_git_log ref inspection when workspace status tools are absent.
               }

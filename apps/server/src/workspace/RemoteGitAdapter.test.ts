@@ -3267,3 +3267,234 @@ for (const stop of ["interruption", "deadline"] as const) {
     }).pipe(Effect.provide(NodeServices.layer));
   });
 }
+
+it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wrong paths or duplicates", () => {
+  const wc = parseReadWorkspaceChangesOutput(
+    [
+      "## main...origin/main",
+      "RM src/old.ts -> src/new.ts",
+      "R  src/{v1}/old.ts -> src/{v1}/new.ts",
+      "R  src/sub/move_up.ts -> src/move_up.ts",
+      "R  src/move_down.ts -> src/sub/move_down.ts",
+      "R  sub/root_up.ts -> root_up.ts",
+      'RM "dir one/old file.ts" -> "dir two/new file.ts"',
+      'RM "src/caf\\303\\251 old.ts" -> "src/caf\\303\\251 new.ts"',
+      'R  src/dir/old.ts -> "src/dir/caf\\303\\251.ts"',
+      "R  assets/old.png -> assets/new.png",
+      ' M "caf\\303\\251.ts"',
+      ' M "quo\\"te.ts"',
+      ' M "src/a -> b.ts"',
+      ' M "src/a => b.ts"',
+      'R  "a -> b.ts" -> "c -> d.ts"',
+      '?? "untracked \\"q\\" caf\\303\\251.ts"',
+      '?? "\\056\\056/escape.ts"',
+      " src/{old.ts => new.ts} | 3 ++-",
+      " src/{v1}/{old.ts => new.ts} | 0",
+      " src/{sub => }/move_up.ts | 0",
+      " src/{ => sub}/move_down.ts | 0",
+      " {sub => }/root_up.ts | 0",
+      " dir one/old file.ts => dir two/new file.ts | 2 +-",
+      ' "src/caf\\303\\251 old.ts" => "src/caf\\303\\251 new.ts" | 1 +',
+      ' src/dir/old.ts => "src/dir/caf\\303\\251.ts" | 0',
+      " assets/{old.png => new.png} | Bin 10 -> 12 bytes",
+      ' "caf\\303\\251.ts" | 1 +',
+      ' "quo\\"te.ts" | 1 +',
+      " src/a -> b.ts | 1 +",
+      " src/a => b.ts | 1 +",
+      " 12 files changed, 8 insertions(+), 2 deletions(-)",
+    ].join("\n"),
+  );
+
+  expect(wc.branch).toBe("main");
+  expect(wc.files).toEqual([
+    { path: "src/new.ts", insertions: 2, deletions: 1 },
+    { path: "src/{v1}/new.ts", insertions: 0, deletions: 0 },
+    { path: "src/move_up.ts", insertions: 0, deletions: 0 },
+    { path: "src/sub/move_down.ts", insertions: 0, deletions: 0 },
+    { path: "root_up.ts", insertions: 0, deletions: 0 },
+    { path: "dir two/new file.ts", insertions: 1, deletions: 1 },
+    { path: "src/café new.ts", insertions: 1, deletions: 0 },
+    { path: "src/dir/café.ts", insertions: 0, deletions: 0 },
+    { path: "assets/new.png", insertions: 0, deletions: 0 },
+    { path: "café.ts", insertions: 1, deletions: 0 },
+    { path: 'quo"te.ts', insertions: 1, deletions: 0 },
+    { path: "src/a -> b.ts", insertions: 1, deletions: 0 },
+    { path: "src/a => b.ts", insertions: 1, deletions: 0 },
+    { path: "c -> d.ts", insertions: 0, deletions: 0 },
+    { path: 'untracked "q" café.ts', insertions: 0, deletions: 0 },
+  ]);
+  expect(wc.insertions).toBe(8);
+  expect(wc.deletions).toBe(2);
+});
+
+effectIt.effect(
+  "parses Git-quoted review_changes paths and synthesizes Git-standard patch headers for spaces, quotes, non-ASCII, and renames",
+  () =>
+    Effect.gen(function* () {
+      const jsonReview = parseReviewChangesOutput(
+        JSON.stringify({
+          continuation: null,
+          diff: {
+            has_more: false,
+            truncated: false,
+            files: [
+              {
+                path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+                old_path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+                status: "modified",
+                hunks: [{ diff: "@@ -1,1 +1,1 @@\n-a\n+b", header: "@@ -1,1 +1,1 @@" }],
+              },
+              {
+                path: '"new \\"q\\".ts"',
+                previous_path: '"old \\"q\\".ts"',
+                status: "renamed",
+                hunks: [{ diff: "@@ -1,1 +1,1 @@\n-old\n+new", header: "@@ -1,1 +1,1 @@" }],
+              },
+            ],
+          },
+          files: [
+            {
+              path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+              status: "modified",
+              kind: "tracked",
+              additions: 1,
+              deletions: 1,
+            },
+            {
+              path: '"new \\"q\\".ts"',
+              previous_path: '"old \\"q\\".ts"',
+              status: "renamed",
+              kind: "tracked",
+              additions: 1,
+              deletions: 1,
+            },
+          ],
+          summary: { branch: "main", non_git_project: false },
+        }),
+      );
+      expect(jsonReview.files.map((f) => ({ path: f.path, oldPath: f.oldPath }))).toEqual([
+        { path: "café/résumé.ts", oldPath: null },
+        { path: 'new "q".ts', oldPath: 'old "q".ts' },
+      ]);
+      expect(jsonReview.diffFiles.map((f) => ({ path: f.path, oldPath: f.oldPath }))).toEqual([
+        { path: "café/résumé.ts", oldPath: "café/résumé.ts" },
+        { path: 'new "q".ts', oldPath: 'old "q".ts' },
+      ]);
+
+      const fixture = yield* makeRemoteFixture();
+      const transport = makeMcpFetch(() => ({
+        text: [
+          "continuation: null",
+          "diff:",
+          "  files:",
+          "    [0]",
+          "      hunks:",
+          "        [0]",
+          "        diff: @@ -1,1 +1,1 @@",
+          "-before",
+          "+after",
+          "        header: @@ -1,1 +1,1 @@",
+          "        truncated: false",
+          '      old_path: "caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+          '      path: "caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+          "      status: modified",
+          "    [1]",
+          "      hunks:",
+          "        [0]",
+          "        diff: @@ -1,1 +1,1 @@",
+          "-old",
+          "+new",
+          "        header: @@ -1,1 +1,1 @@",
+          "        truncated: false",
+          '      previous_path: "old \\"q\\".ts"',
+          '      path: "new \\"q\\".ts"',
+          "      status: renamed",
+          "    [2]",
+          "      hunks:",
+          '      old_path: "dir one/old file.ts"',
+          '      path: "dir two/new file.ts"',
+          "      status: renamed",
+          "  has_more: false",
+          "  truncated: false",
+          "files:",
+          "  [0]",
+          "    additions: 1",
+          "    deletions: 1",
+          "    kind: tracked",
+          '    path: "caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+          "    status: modified",
+          "  [1]",
+          "    additions: 1",
+          "    deletions: 1",
+          "    kind: tracked",
+          '    previous_path: "old \\"q\\".ts"',
+          '    path: "new \\"q\\".ts"',
+          "    status: renamed",
+          "  [2]",
+          "    additions: 0",
+          "    deletions: 0",
+          "    kind: tracked",
+          '    old_path: "dir one/old file.ts"',
+          '    path: "dir two/new file.ts"',
+          "    status: renamed",
+          "summary:",
+          "  branch: main",
+          "  non_git_project: false",
+        ].join("\n"),
+      }));
+
+      yield* Effect.gen(function* () {
+        const preview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree" },
+          { transport },
+        );
+        const wt = preview?.sources[0];
+        expect(wt?.files).toEqual([
+          {
+            path: "café/résumé.ts",
+            previousPath: null,
+            changeType: "change",
+            additions: 1,
+            deletions: 1,
+          },
+          {
+            path: 'new "q".ts',
+            previousPath: 'old "q".ts',
+            changeType: "rename-changed",
+            additions: 1,
+            deletions: 1,
+          },
+          {
+            path: "dir two/new file.ts",
+            previousPath: "dir one/old file.ts",
+            changeType: "rename-pure",
+            additions: 0,
+            deletions: 0,
+          },
+        ]);
+        expect(wt?.diff).toContain(
+          "diff --git a/café/résumé.ts b/café/résumé.ts\n--- a/café/résumé.ts\n+++ b/café/résumé.ts",
+        );
+        expect(wt?.diff).toContain(
+          [
+            'diff --git "a/old \\"q\\".ts" "b/new \\"q\\".ts"',
+            "similarity index 0%",
+            'rename from "old \\"q\\".ts"',
+            'rename to "new \\"q\\".ts"',
+            '--- "a/old \\"q\\".ts"',
+            '+++ "b/new \\"q\\".ts"',
+          ].join("\n"),
+        );
+        expect(wt?.diff).toContain(
+          [
+            "diff --git a/dir one/old file.ts b/dir two/new file.ts",
+            "similarity index 100%",
+            "rename from dir one/old file.ts",
+            "rename to dir two/new file.ts",
+            "--- a/dir one/old file.ts",
+            "+++ b/dir two/new file.ts",
+          ].join("\n"),
+        );
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
