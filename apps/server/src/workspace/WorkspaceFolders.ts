@@ -254,12 +254,13 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
   // history are offered. A plain child is looked into once: wrappers keep repositories under
   // folders such as `src` or `packages`.
   const children = yield* Effect.forEach(
-    names.filter((name) => !name.startsWith(".") && name !== "node_modules"),
+    names.filter((name) => name !== ".git" && name !== "node_modules"),
     (name) => {
       const folderPath = path.join(root, name);
       return Effect.gen(function* () {
         if (yield* ownsHistory(folderPath)) return [{ path: folderPath, name: boundedName(name) }];
-        if (yield* exists(path.join(folderPath, ".git"))) return [];
+        // Dot-folders without their own `.git` (`.venv`, `.cache`) are never looked inside.
+        if (name.startsWith(".") || (yield* exists(path.join(folderPath, ".git")))) return [];
         const nested = yield* Effect.filter(yield* childFolders(folderPath), ownsHistory, {
           concurrency: DETECTION_CONCURRENCY,
         });

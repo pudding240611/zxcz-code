@@ -3589,6 +3589,44 @@ describe("UsageService", () => {
       }),
   );
 
+  it.effect("persists only changed transcripts and restores their usage after deletion", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const paths = Array.from({ length: 16 }, (_, i) =>
+        NodePath.join(NodePath.dirname(transcript), `session-${i}.jsonl`),
+      );
+      yield* Effect.forEach(paths, (file, i) =>
+        Effect.promise(() => NodeFSP.writeFile(file, claudeLine(i, 1))),
+      );
+      yield* Effect.gen(function* () {
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const cachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+        const service = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 16);
+        yield* service.awaitPersisted;
+        const base = yield* Effect.promise(() => NodeFSP.stat(cachePath));
+        for (const i of [0, 1]) {
+          yield* Effect.promise(() => NodeFSP.appendFile(paths[i]!, claudeLine(20 + i, 2)));
+          const current = i === 0 ? service : yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* current.readSummary(WINDOW)), 18 + i * 2);
+          yield* current.awaitPersisted;
+          const saved = yield* Effect.promise(() => NodeFSP.stat(cachePath));
+          assert.strictEqual(saved.ino, base.ino);
+          assert.strictEqual(saved.size, base.size);
+          const changes = yield* Effect.promise(() => NodeFSP.stat(`${cachePath}.changes`));
+          assert.isBelow(changes.size, base.size);
+        }
+        yield* Effect.forEach(paths, (file) => Effect.promise(() => NodeFSP.rm(file)));
+        const restored = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* restored.readSummary(WINDOW)), 20);
+        yield* restored.awaitPersisted;
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerService({ prefix: "usage-incremental", home, settings })),
+      );
+    }),
+  );
+
   it.effect.each([4, 5, 6, 7, 8, 10, 11, 12, 13, 14])(
     "upgrades a v%s cache: reparses live Codex usage, keeps deleted rollouts, removes the old file",
     (version) =>
@@ -3691,7 +3729,7 @@ describe("UsageService", () => {
             60 + 20 * (version === 4 ? 1 : 2),
           );
           yield* upgraded.awaitPersisted;
-          assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v18.json");
+          assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v19.json");
           assert.deepStrictEqual(
             (yield* Effect.promise(() => NodeFSP.readdir(stateDir)))
               .filter((name) => name.startsWith("usage-scan-cache"))

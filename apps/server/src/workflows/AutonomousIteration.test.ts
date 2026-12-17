@@ -735,6 +735,25 @@ it.live(
   () => exercise("repair-verify", "kept"),
 );
 
+it.live("serializes concurrent stage calls on the same iteration checkout", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const test = yield* fixture("approve");
+    yield* Effect.gen(function* () {
+      const workspace = yield* IterationWorkspace.IterationWorkspace;
+      const key = { projectId, runId: "concurrent-stage", baseRevision: test.base };
+      const checkout = yield* workspace.prepare(key);
+      yield* fs.writeFileString(path.join(checkout.path, "code.txt"), "candidate\n");
+      const [first, second] = yield* Effect.all([workspace.stage(key), workspace.stage(key)], {
+        concurrency: 2,
+      });
+      assert.equal(first.tree, second.tree);
+      yield* workspace.rollback(key);
+    }).pipe(Effect.provide(test.workspace));
+  }).pipe(Effect.provide(integration)),
+);
+
 it.live("rejects a symbolic iteration ref without deleting its target", () =>
   Effect.gen(function* () {
     const test = yield* fixture("approve");

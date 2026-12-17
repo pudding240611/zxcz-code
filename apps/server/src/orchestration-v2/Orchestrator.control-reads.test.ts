@@ -55,7 +55,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 declare module "node:sqlite" {
   interface StatementSync {
     // Node 26 has this; @types/node 24 does not declare it yet.
-    stat(counter: "vmStep"): number;
+    stat?(counter: "vmStep"): number;
   }
 }
 
@@ -2163,14 +2163,15 @@ it.effect("starts, finishes and follows up a task without reading the parent's h
     const reads = statements.filter(
       ([query]) => /^\s*(SELECT|WITH)\b/.test(query) && !query.includes("COUNT(*)"),
     );
+    const canMeasureSteps = typeof copy.prepare("SELECT 1").stat === "function";
     const readSteps = () =>
       reads.reduce((steps, [query, params]) => {
         const statement = copy.prepare(query);
         statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
-        return steps + statement.stat("vmStep");
+        return steps + (statement.stat?.("vmStep") ?? 0);
       }, 0);
     const shortSteps = readSteps();
-    assert.isAbove(shortSteps, 0);
+    if (canMeasureSteps) assert.isAbove(shortSteps, 0);
     const addHistory = (table: string, key: string, renamed: ReadonlyArray<string> = []) => {
       const name = `orchestration_v2_projection_${table}`;
       const columns = copy
@@ -2203,7 +2204,7 @@ it.effect("starts, finishes and follows up a task without reading the parent's h
     addHistory("run_attempts", "attempt_id", ["run_id"]);
     addHistory("messages", "message_id");
     addHistory("provider_turns", "provider_turn_id", ["run_attempt_id"]);
-    assert.isAtMost(readSteps(), shortSteps * 1.1);
+    if (canMeasureSteps) assert.isAtMost(readSteps(), shortSteps * 1.1);
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -2323,6 +2324,7 @@ it.effect("records a secret and a link card without reading the thread's history
     const copyPath = "file:/card-reads?vfs=memdb";
     using copy = new NodeSqlite.DatabaseSync(copyPath);
     yield* sql`VACUUM INTO ${copyPath}`;
+    const canMeasureSteps = typeof copy.prepare("SELECT 1").stat === "function";
     const replay = () =>
       statements
         .filter(([query]) => /^\s*(SELECT|WITH)\b/.test(query))
@@ -2332,7 +2334,7 @@ it.effect("records a secret and a link card without reading the thread's history
             const rows = statement.all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>));
             return {
               rows: total.rows + rows.length,
-              steps: total.steps + statement.stat("vmStep"),
+              steps: total.steps + (statement.stat?.("vmStep") ?? 0),
             };
           },
           { rows: 0, steps: 0 },
@@ -2363,7 +2365,7 @@ it.effect("records a secret and a link card without reading the thread's history
     }
     const long = replay();
     assert.equal(long.rows, short.rows);
-    assert.isAtMost(long.steps, short.steps * 1.1);
+    if (canMeasureSteps) assert.isAtMost(long.steps, short.steps * 1.1);
   }).pipe(Effect.provide(layerTest)),
 );
 

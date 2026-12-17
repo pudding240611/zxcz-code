@@ -15,6 +15,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -68,6 +69,7 @@ import {
   makeScanCacheWriter,
   pruneScanCache,
   SCAN_CACHE_FILE_NAME,
+  scanCacheBase,
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
@@ -125,6 +127,20 @@ const encodeRatesCache = Schema.encodeEffect(Schema.fromJsonString(RatesCacheFil
 
 const ScanCacheJson = Schema.fromJsonString(Schema.Unknown);
 const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
+
+function decodeSnapshot(document: unknown) {
+  const files = decodeScanCache(document, transcriptFormats);
+  const saved = document as { readonly baseId?: unknown; readonly files?: unknown } | null;
+  return {
+    files,
+    id: typeof saved?.baseId === "string" ? saved.baseId : undefined,
+    complete:
+      typeof saved?.files === "object" &&
+      saved.files !== null &&
+      Object.keys(saved.files).length === files.size,
+  };
+}
+
 const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
 const CachedSource = Schema.Struct({ dir: Schema.String, volumeId: Schema.String });
 
@@ -205,6 +221,8 @@ export class UsageService extends Context.Service<
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const random = yield* SecureRandom.SecureRandom;
+  const randomUUID = random.uuidV4();
   const config = yield* ServerConfig.ServerConfig;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const settingsChanges = yield* settingsService.subscribeChanges;
@@ -245,7 +263,7 @@ export const make = Effect.gen(function* () {
   let historyGeneration = 0;
   let currentScopes: ReturnType<typeof historyScopes> | undefined;
   let savedAllowedInstances: Readonly<Record<string, readonly string[]>> | undefined;
-  let writeScanCache = makeScanCacheWriter();
+  let base: ReturnType<typeof scanCacheBase> | undefined;
   const accessLock = yield* Semaphore.make(1);
   const syncHistoryScopes = Effect.fn("UsageService.syncHistoryScopes")(function* (
     settings: ServerSettingsValue,
@@ -267,7 +285,7 @@ export const make = Effect.gen(function* () {
       }),
     );
     savedAllowedInstances = undefined;
-    if (revoked.size > 0) writeScanCache = makeScanCacheWriter();
+    if (revoked.size > 0) base = undefined;
     for (const [file, { provider }] of fileCache) {
       if (revoked.has(provider) && fileCache.delete(file)) cacheDirty = true;
     }
@@ -296,6 +314,7 @@ export const make = Effect.gen(function* () {
 
   const ratesCachePath = path.join(config.stateDir, "usage-model-rates.json");
   const scanCachePath = path.join(config.stateDir, SCAN_CACHE_FILE_NAME);
+  const changesPath = `${scanCachePath}.changes`;
   const writeCacheFile = (filePath: string, contents: string | Iterable<string>) =>
     writeFileStringAtomically({ filePath, contents }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -543,11 +562,22 @@ export const make = Effect.gen(function* () {
         cacheDirty = document !== null;
       }
       if (document === null) return;
-      const decoded = decodeScanCache(document, transcriptFormats);
+      const snapshot = decodeSnapshot(document);
+      const decoded = snapshot.files;
+      let complete = snapshot.complete;
+      if (current && snapshot.id !== undefined) {
+        if (complete) base = scanCacheBase(snapshot.id, decoded);
+        const changes = yield* readDocument(changesPath);
+        if (changes !== null) {
+          const patch = decodeSnapshot(changes);
+          if (patch.id === snapshot.id) {
+            complete = complete && patch.complete;
+            for (const [path, entry] of patch.files) decoded.set(path, entry);
+            document = changes;
+          }
+        }
+      }
       for (const [path, entry] of decoded) fileCache.set(path, entry);
-      const saved = (document as { readonly files?: unknown }).files;
-      const complete =
-        typeof saved === "object" && saved !== null && Object.keys(saved).length === decoded.size;
       const sources = decodeCachedSources(document);
       if (Option.isSome(sources)) {
         savedAllowedInstances = sources.value.allowedInstances;
@@ -595,8 +625,12 @@ export const make = Effect.gen(function* () {
   const persistCaches = Effect.gen(function* () {
     if (cacheDirty) {
       cacheDirty = false;
-      yield* Effect.sync(() =>
-        writeScanCache(fileCache, {
+      yield* Effect.gen(function* () {
+        const changes = base?.changes(fileCache);
+        const snapshot =
+          changes === undefined ? scanCacheBase(yield* randomUUID, fileCache) : base!;
+        const contents = makeScanCacheWriter()(changes ?? fileCache, {
+          baseId: snapshot.id,
           sources: Object.fromEntries(sourceCache),
           coveredSince: Object.fromEntries(coveredSince),
           allowedInstances: Object.fromEntries(
@@ -605,9 +639,11 @@ export const make = Effect.gen(function* () {
               entries.map(({ id }) => id),
             ]),
           ),
-        }),
-      ).pipe(
-        Effect.flatMap((contents) => writeCacheFile(scanCachePath, contents)),
+        });
+        yield* writeCacheFile(changes === undefined ? scanCachePath : changesPath, contents);
+        base = snapshot;
+        if (changes === undefined) yield* fileSystem.remove(changesPath).pipe(Effect.ignore);
+      }).pipe(
         Effect.andThen(
           Effect.suspend(() => {
             if (supersededFilesRemoved) return Effect.void;
