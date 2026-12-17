@@ -270,6 +270,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     if (resuming.has(wait.run_id) || (yield* store.run(wait.run_id))?.status === "paused") return;
     // Resumed, but held back until it has its places again: the resume sends the wake.
     if (yield* store.placesReturning(wait.run_id)) return;
+    // Let in-flight steps (such as Opened starting an immediate turn watch) exit before waking.
+    yield* link.inFlight.settled(wait.run_id);
+    if (resuming.has(wait.run_id) || (yield* store.run(wait.run_id))?.status === "paused") return;
     yield* send(wait, value);
   });
 
