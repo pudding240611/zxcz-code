@@ -734,9 +734,9 @@ final class ClientStore {
         secondary: Bool = false
     ) -> (submission: ComposerAttachmentStore<PendingImageAttachment>.Submission, images: [PendingImageAttachment])? {
         if secondary {
-            return secondaryAttachments.beginSend(on: visit)
+            return secondaryAttachments.beginSend(on: visit).map { (submission: $0.submission, images: $0.items) }
         }
-        return primaryAttachments.beginSend(on: visit)
+        return primaryAttachments.beginSend(on: visit).map { (submission: $0.submission, images: $0.items) }
     }
 
     func finishRichSend(
