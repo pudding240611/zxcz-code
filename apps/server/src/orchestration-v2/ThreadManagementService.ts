@@ -1118,6 +1118,37 @@ const make = Effect.gen(function* () {
       params.threadId,
       Effect.uninterruptible(
         Effect.gen(function* () {
+          const recordIdleRemoteStop = (
+            runId: RunId | null,
+            status: OrchestrationV2RemoteStopStatus,
+          ) =>
+            Object.prototype.hasOwnProperty.call(orchestrator, "recordRemoteStopStatus") &&
+            orchestrator.recordRemoteStopStatus !== undefined
+              ? orchestrator
+                  .recordRemoteStopStatus({
+                    threadId: params.threadId,
+                    runId: runId ?? undefined,
+                    status,
+                  })
+                  .pipe(
+                    Effect.tapError((cause) =>
+                      Effect.logWarning("Failed to persist idle remote stop status", {
+                        threadId: params.threadId,
+                        commandId: params.commandId,
+                        state: status.state,
+                        cause,
+                      }),
+                    ),
+                    Effect.mapError(
+                      (cause) =>
+                        new Orchestrator.OrchestratorDispatchError({
+                          commandId: params.commandId,
+                          commandType: "run.interrupt",
+                          cause,
+                        }),
+                    ),
+                  )
+              : Effect.void;
           const existing = yield* readIdleReceipt(params.commandId, params.threadId);
           const unpersisted = unpersistedIdleOutcomes.get(params.commandId);
           const cached = persistedIdleOutcomes.get(params.commandId);
@@ -1172,42 +1203,27 @@ const make = Effect.gen(function* () {
                   ? sessions.remoteRoutes
                   : undefined;
               const pendingOwner = remoteRoutes?.getIdleStopOwnerRunId(params.threadId);
+              const targetMatchesReservation =
+                reservedRunId !== null
+                  ? currentLatestStartedRun?.id === reservedRunId &&
+                    (params.expectedRunId === undefined || params.expectedRunId === reservedRunId)
+                  : currentLatestStartedRun === undefined && params.expectedRunId === undefined;
               if (
-                reservedRunId !== null &&
                 activeNow === undefined &&
-                currentLatestStartedRun?.id === reservedRunId &&
-                (params.expectedRunId === undefined || params.expectedRunId === reservedRunId) &&
+                targetMatchesReservation &&
                 remoteRoutes !== undefined &&
                 (pendingOwner === reservedRunId || pendingOwner === null) &&
-                remoteRoutes.hasIdleStopTarget(params.threadId, reservedRunId)
+                remoteRoutes.hasIdleStopTarget(params.threadId, reservedRunId ?? undefined)
               ) {
                 const remoteStop = yield* RemoteBinding.prepareIdleRemoteStopEffect(
                   remoteRoutes,
                   params.threadId,
-                  reservedRunId,
+                  reservedRunId ?? undefined,
                 );
-                const recordIdleRemoteStop = (status: OrchestrationV2RemoteStopStatus) =>
-                  Object.prototype.hasOwnProperty.call(orchestrator, "recordRemoteStopStatus") &&
-                  orchestrator.recordRemoteStopStatus !== undefined
-                    ? orchestrator
-                        .recordRemoteStopStatus({
-                          threadId: params.threadId,
-                          runId: reservedRunId,
-                          status,
-                        })
-                        .pipe(
-                          Effect.catch((cause) =>
-                            Effect.logWarning("Failed to persist idle remote stop status", {
-                              threadId: params.threadId,
-                              cause,
-                            }),
-                          ),
-                        )
-                    : Effect.void;
                 if (remoteStop === undefined || remoteStop.confirmed) {
                   if (remoteStop !== undefined) {
                     const confirmedAt = yield* DateTime.now;
-                    yield* recordIdleRemoteStop({
+                    yield* recordIdleRemoteStop(reservedRunId, {
                       state: "remote_terminal_confirmed",
                       needsAttention: false,
                       runId: reservedRunId,
@@ -1233,7 +1249,7 @@ const make = Effect.gen(function* () {
                 const detail =
                   remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
                 const unknownAt = yield* DateTime.now;
-                yield* recordIdleRemoteStop({
+                yield* recordIdleRemoteStop(reservedRunId, {
                   state: "remote_state_unknown",
                   needsAttention: true,
                   runId: reservedRunId,
@@ -1259,7 +1275,64 @@ const make = Effect.gen(function* () {
                   cause: detail,
                 });
               }
+              if (
+                activeNow === undefined &&
+                targetMatchesReservation &&
+                remoteRoutes !== undefined &&
+                !remoteRoutes.hasActiveRoute(params.threadId) &&
+                remoteRoutes.hasConfirmedStop(params.threadId, (ownerRunId) =>
+                  reservedRunId === null
+                    ? ownerRunId === undefined
+                    : ownerRunId === undefined || ownerRunId === reservedRunId,
+                )
+              ) {
+                const confirmedAt = yield* DateTime.now;
+                yield* recordIdleRemoteStop(reservedRunId, {
+                  state: "remote_terminal_confirmed",
+                  needsAttention: false,
+                  runId: reservedRunId,
+                  writerLockHolderThreadId: remoteRoutes.getWriterLockHolder(params.threadId),
+                  detail: null,
+                  updatedAt: DateTime.formatIso(confirmedAt),
+                });
+                unpersistedIdleOutcomes.set(params.commandId, {
+                  threadId: params.threadId,
+                  status: "accepted",
+                  error: null,
+                  reserved: true,
+                  targetRunId: reservedRunId,
+                });
+                yield* finalizeReservedIdleInterruptReceipt(params.commandId, params.threadId, {
+                  status: "accepted",
+                  error: null,
+                  targetRunId: reservedRunId,
+                });
+                return;
+              }
               const detail = "Remote runner did not confirm that running jobs stopped.";
+              if (
+                activeNow === undefined &&
+                targetMatchesReservation &&
+                !(
+                  currentTarget.thread.remoteStopStatus?.state === "remote_terminal_confirmed" &&
+                  currentTarget.thread.remoteStopStatus.runId === reservedRunId
+                )
+              ) {
+                const unknownAt = yield* DateTime.now;
+                const priorStatus = currentTarget.thread.remoteStopStatus;
+                yield* recordIdleRemoteStop(reservedRunId, {
+                  state: "remote_state_unknown",
+                  needsAttention: true,
+                  runId: reservedRunId,
+                  writerLockHolderThreadId:
+                    remoteRoutes?.getWriterLockHolder(params.threadId) ??
+                    (priorStatus?.runId === reservedRunId
+                      ? (priorStatus.writerLockHolderThreadId ?? null)
+                      : null),
+                  detail,
+                  updatedAt: DateTime.formatIso(unknownAt),
+                });
+              }
               unpersistedIdleOutcomes.set(params.commandId, {
                 threadId: params.threadId,
                 status: "rejected",
@@ -1381,29 +1454,11 @@ const make = Effect.gen(function* () {
               params.threadId,
               params.expectedRunId,
             );
-            const recordIdleRemoteStop = (status: OrchestrationV2RemoteStopStatus) =>
-              Object.prototype.hasOwnProperty.call(orchestrator, "recordRemoteStopStatus") &&
-              orchestrator.recordRemoteStopStatus !== undefined
-                ? orchestrator
-                    .recordRemoteStopStatus({
-                      threadId: params.threadId,
-                      runId: recordedTargetRunId ?? undefined,
-                      status,
-                    })
-                    .pipe(
-                      Effect.catch((cause) =>
-                        Effect.logWarning("Failed to persist idle remote stop status", {
-                          threadId: params.threadId,
-                          cause,
-                        }),
-                      ),
-                    )
-                : Effect.void;
             if (remoteStop !== undefined && !remoteStop.confirmed) {
               const detail =
                 remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.";
               const unknownAt = yield* DateTime.now;
-              yield* recordIdleRemoteStop({
+              yield* recordIdleRemoteStop(recordedTargetRunId, {
                 state: "remote_state_unknown",
                 needsAttention: true,
                 runId: recordedTargetRunId,
@@ -1431,7 +1486,7 @@ const make = Effect.gen(function* () {
             }
             if (remoteStop !== undefined && remoteStop.confirmed) {
               const confirmedAt = yield* DateTime.now;
-              yield* recordIdleRemoteStop({
+              yield* recordIdleRemoteStop(recordedTargetRunId, {
                 state: "remote_terminal_confirmed",
                 needsAttention: false,
                 runId: recordedTargetRunId,

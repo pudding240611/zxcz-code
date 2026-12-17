@@ -327,7 +327,12 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
         ? allowedRunIds.has(actualOwner)
         : unownedRouteAllowed;
 
-  if (!input.remoteRoutes.hasPendingStop(input.threadId)) {
+  const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+    input.remoteRoutes,
+    input.threadId,
+    ownerMatches,
+  );
+  if (!remoteStop.matchedOwner) {
     if (Option.isNone(recordsOpt)) {
       return { state: "remote_terminal_confirmed", matchedOwner: false };
     }
@@ -408,15 +413,6 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
       unrecoverable: true,
       status: unrecoverableStatus,
     };
-  }
-
-  const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
-    input.remoteRoutes,
-    input.threadId,
-    ownerMatches,
-  );
-  if (!remoteStop.matchedOwner) {
-    return { state: "remote_terminal_confirmed", matchedOwner: false };
   }
 
   const now = yield* DateTime.now;

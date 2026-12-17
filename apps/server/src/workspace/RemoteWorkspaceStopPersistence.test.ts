@@ -1253,3 +1253,258 @@ effectIt.effect(
       }).pipe(Effect.provide(makeOrchestratorTestLayer(routesAfterRestart, sharedDbLayer)));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+effectIt.effect(
+  "fences and confirms a matching live active route whose last job finishes between enqueue and execution",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const testLayer = makeOrchestratorTestLayer(routes);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const projectId = ProjectId.make("project:active-route-settled-race");
+        const threadId = ThreadId.make("thread:active-route-settled-race");
+        const instanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:active-settled"),
+          threadId,
+          projectId,
+          title: "Active route last job finished before stop execution",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:active-settled"),
+          threadId,
+          messageId: MessageId.make("msg:send:active-settled"),
+          text: "run short remote job",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+
+        // Pending during Orchestrator commit decision, then finishes before executeCommittedRemoteWorkspaceStop runs,
+        // while the live active route lease is still open.
+        let pendingChecks = 0;
+        let fenced = false;
+        let stopCalls = 0;
+        const activeProxy: RemoteWorkspaceProxy = {
+          handle: async () => ({ content: [] }),
+          close: () => {},
+          fenceStop: () => {
+            fenced = true;
+          },
+          hasPendingStopWork: () => {
+            pendingChecks += 1;
+            return pendingChecks === 1;
+          },
+          stopJobs: async () => {
+            stopCalls += 1;
+            return {
+              attempted: false,
+              confirmed: true,
+              stoppedJobIds: [],
+            };
+          },
+        };
+        const release = routes.bind(threadId, binding, activeProxy, run.id);
+
+        const stopCommandId = CommandId.make("cmd:stop:active-settled");
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: stopCommandId,
+          threadId,
+        });
+
+        const effectId = `effect:${stopCommandId}:remote-workspace.stop`;
+        const settledEffect = Option.getOrUndefined(yield* outbox.get(effectId));
+        expect(fenced).toBe(true);
+        expect(routes.get(threadId)).toBeNull();
+        expect(stopCalls).toBe(1);
+        expect(settledEffect?.status).toBe("succeeded");
+
+        const proj = yield* orchestrator.getThreadProjection(threadId);
+        expect(proj.thread.remoteStopStatus?.state).toBe("remote_terminal_confirmed");
+        expect(proj.thread.remoteStopStatus?.needsAttention).toBe(false);
+        expect(proj.thread.remoteStopStatus?.runId).toBe(run.id);
+
+        release();
+        expect(routes.getWriterLockHolder(threadId)).toBeNull();
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "keeps idle interrupt receipt recoverable when unconfirmed remote stop status write fails and persists unknown on replay",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      let remainingWriteFailures = 0;
+      const testLayer = makeOrchestratorTestLayer(routes, SqlitePersistence.layerMemory, {
+        shouldFailRemoteStopWrite: () => {
+          if (remainingWriteFailures <= 0) return false;
+          remainingWriteFailures -= 1;
+          return true;
+        },
+      });
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        const projectId = ProjectId.make("project:idle-stop-write-fail");
+        const threadId = ThreadId.make("thread:idle-stop-write-fail");
+        const instanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:idle-write-fail"),
+          threadId,
+          projectId,
+          title: "Idle interrupt status write failure",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:idle-write-fail"),
+          threadId,
+          messageId: MessageId.make("msg:send:idle-write-fail"),
+          text: "run remote job",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        // Settle the run first so subsequent interruptThread exercises the idle remote stop paths.
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("cmd:stop:settle-before-idle"),
+          threadId,
+        });
+
+        const proxyState = { confirmed: false, pending: true, stopCalls: 0 };
+        const release = routes.bind(threadId, binding, makeStubProxy(proxyState), run.id);
+        release();
+
+        // Fail both the initial idle status write and the first reserved-receipt replay status write,
+        // verifying both idle interrupt paths keep the receipt recoverable until unknown status is durable.
+        remainingWriteFailures = 2;
+        const idleStopCmdId = CommandId.make("cmd:idle-interrupt:write-fail");
+
+        const firstExit = yield* Effect.exit(
+          threads.interruptThread({
+            projectId,
+            commandId: idleStopCmdId,
+            threadId,
+            runId: run.id,
+          }),
+        );
+        expect(Exit.isFailure(firstExit)).toBe(true);
+        expect(proxyState.stopCalls).toBe(1);
+        expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
+        expect(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.remoteStopStatus,
+        ).toBeUndefined();
+        const receiptAfterFirst = Option.getOrUndefined(
+          yield* receipts.getByCommandId(idleStopCmdId),
+        );
+        expect(
+          CommandReceiptStore.isIdlePendingRemoteStopError(receiptAfterFirst?.error ?? null),
+        ).toBe(true);
+
+        const secondExit = yield* Effect.exit(
+          threads.interruptThread({
+            projectId,
+            commandId: idleStopCmdId,
+            threadId,
+            runId: run.id,
+          }),
+        );
+        expect(Exit.isFailure(secondExit)).toBe(true);
+        expect(proxyState.stopCalls).toBe(2);
+        expect(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.remoteStopStatus,
+        ).toBeUndefined();
+        const receiptAfterSecond = Option.getOrUndefined(
+          yield* receipts.getByCommandId(idleStopCmdId),
+        );
+        expect(
+          CommandReceiptStore.isIdlePendingRemoteStopError(receiptAfterSecond?.error ?? null),
+        ).toBe(true);
+
+        // Storage recovers on third replay while runner still times out: unknown status is now durable
+        // and the rejected receipt finalizes.
+        const thirdExit = yield* Effect.exit(
+          threads.interruptThread({
+            projectId,
+            commandId: idleStopCmdId,
+            threadId,
+            runId: run.id,
+          }),
+        );
+        expect(Exit.isFailure(thirdExit)).toBe(true);
+        expect(proxyState.stopCalls).toBe(3);
+        const projAfterReplay = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterReplay.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterReplay.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterReplay.thread.remoteStopStatus?.runId).toBe(run.id);
+        expect(projAfterReplay.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
+        const receiptAfterThird = Option.getOrUndefined(
+          yield* receipts.getByCommandId(idleStopCmdId),
+        );
+        expect(receiptAfterThird?.status).toBe("rejected");
+        expect(
+          CommandReceiptStore.isIdlePendingRemoteStopError(receiptAfterThird?.error ?? null),
+        ).toBe(false);
+
+        // Once the runner recovers on a new idle stop command, even if the confirmed status write
+        // fails transiently once, replay recovers via confirmedStops and finalizes accepted.
+        proxyState.confirmed = true;
+        remainingWriteFailures = 1;
+        const confirmCmdId = CommandId.make("cmd:idle-interrupt:confirm-write-fail");
+        const failedConfirmWrite = yield* Effect.exit(
+          threads.interruptThread({
+            projectId,
+            commandId: confirmCmdId,
+            threadId,
+            runId: run.id,
+          }),
+        );
+        expect(Exit.isFailure(failedConfirmWrite)).toBe(true);
+        const recoveredConfirm = yield* threads.interruptThread({
+          projectId,
+          commandId: confirmCmdId,
+          threadId,
+          runId: run.id,
+        });
+        expect(recoveredConfirm.type).toBe("already_terminal");
+        const projAfterConfirm = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterConfirm.thread.remoteStopStatus?.state).toBe("remote_terminal_confirmed");
+        expect(projAfterConfirm.thread.remoteStopStatus?.needsAttention).toBe(false);
+        expect(routes.getWriterLockHolder(threadId)).toBeNull();
+        const receiptAfterConfirm = Option.getOrUndefined(
+          yield* receipts.getByCommandId(confirmCmdId),
+        );
+        expect(receiptAfterConfirm?.status).toBe("accepted");
+      }).pipe(Effect.provide(testLayer));
+    }),
+);

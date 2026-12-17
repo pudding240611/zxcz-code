@@ -256,6 +256,9 @@ export class RemoteRoutes {
         !pending.proxy.hasPendingStopWork?.()
       ) {
         this.pendingStopEntries.delete(thread);
+        if (!this.hasActiveRoute(thread)) {
+          this.confirmedStops.set(thread, { ownerRunId: pending.ownerRunId });
+        }
         if (
           pending.binding.access === "write" &&
           this.writers.get(pending.binding.remoteProject)?.lease === pending.lease
