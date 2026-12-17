@@ -777,6 +777,8 @@ function* rtf(source: string): Generator<string, void> {
     fontTable: false,
     fontFile: false,
     decoder: new TextDecoder("windows-1252"),
+    fieldBodyStart: -1,
+    groupStart: -1,
   };
   const stack: Array<typeof state> = [];
   // A font's \cpg, else its \fcharset, not the document code page, encodes the bytes written in
@@ -833,6 +835,8 @@ function* rtf(source: string): Generator<string, void> {
     }
     if (char === "{") {
       stack.push({ ...state });
+      state.fieldBodyStart = -1;
+      state.groupStart = i;
       if (stack.length > 128) throw new Truncation("RTF depth limit");
     } else if (char === "}") state = stack.pop() ?? state;
     else if (char === "\\") {
@@ -844,6 +848,7 @@ function* rtf(source: string): Generator<string, void> {
         else if (!hidden()) yield* emitByte(Number.parseInt(hex[1]!, 16));
         i += 3;
       } else if (word) {
+        const controlStart = i;
         i += word[0].length;
         const control = word[1]!;
         const value = Number(word[2]);
@@ -877,6 +882,32 @@ function* rtf(source: string): Generator<string, void> {
           ].includes(control)
         )
           state.skip = true;
+        if (control === "field" && controlStart === state.groupStart + 1) {
+          state.fieldBodyStart = i + 1;
+        }
+        if (control === "fldinst") {
+          // A resultless LibreOffice placeholder stores its visible label in the instruction.
+          // Accept only the direct no-macro form. Let the normal reader decode the label.
+          const parent = stack.at(-1);
+          if (
+            parent?.fieldBodyStart === state.groupStart &&
+            !parent.skip &&
+            !state.deleted &&
+            !state.hiddenText &&
+            (controlStart === state.groupStart + 1 ||
+              (controlStart === state.groupStart + 3 &&
+                source.startsWith("\\*", state.groupStart + 1)))
+          ) {
+            const header =
+              /^ *MACROBUTTON +None +(?! )(?=(?:[^\\{}]|\\(?:u-?\d{1,5}(?!\d)|'[0-9a-fA-F]{2}|[\\{}]))+\}\})/.exec(
+                source.slice(i + 1, i + 4097),
+              );
+            if (header) {
+              state.skip = false;
+              i += header[0].length;
+            }
+          }
+        }
         if (control === "fonttbl") state.fontTable = true;
         else if (control === "fontfile") state.fontFile = true;
         else if (control === "deff") state.font = defaultFont = value;
