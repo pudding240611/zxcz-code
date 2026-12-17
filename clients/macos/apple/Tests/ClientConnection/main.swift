@@ -735,9 +735,12 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
               latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     func row(_ pos: UInt64, _ id: String, text: String? = nil, detail: String? = nil, streaming: Bool = false) -> FfiTranscriptRow {
-        .init(position: pos, itemId: id, itemType: "assistant_message", ordinal: Int64(pos) + 1, runId: "run-1",
-              status: streaming ? "streaming" : "completed", streaming: streaming, title: nil, text: text,
-              detail: detail, createdAt: "t0", updatedAt: "t0")
+        let status = streaming ? "streaming" : "completed"
+        return FfiTranscriptRow(
+            position: pos, itemId: id, itemType: "assistant_message", ordinal: Int64(pos) + 1, runId: "run-1",
+            status: status, streaming: streaming, title: nil, text: text,
+            detail: detail, createdAt: "t0", updatedAt: "t0"
+        )
     }
     func meta(_ title: String, _ status: FfiSyncStatus, _ seq: UInt64?, _ chars: UInt64) -> FfiThreadMetadata {
         .init(title: title, status: status, sequence: seq, activeRunId: "run-1", activeRunStatus: "running",
@@ -800,16 +803,28 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     let rowCount = 2_000, tickCount = 200
     var largeSnap = leftSnap
-    largeSnap.rows = (0..<rowCount).map { row(UInt64($0), "row-\($0)", text: "Message \($0)", streaming: $0 == rowCount - 1) }
+    largeSnap.rows = (0..<rowCount).map { (i: Int) -> FfiTranscriptRow in
+        let isLast = i == rowCount - 1
+        return row(UInt64(i), "row-\(i)", text: "Message \(i)", streaming: isLast)
+    }
     largeSnap.sequence = 10
     obs.onThreadUpdated(view: largeSnap)
     await drainObserver()
     precondition(store.activeThread?.rows.count == rowCount && store.activeThreadRowIndex(for: "row-1999") == 1999)
 
-    let deltas = (0..<tickCount).map { tick in
-        FfiThreadDelta(visitId: leftVisit, threadId: "left", metadata: meta("Left Updated", .live, UInt64(11 + tick), UInt64(100 + tick * 8)),
-            removedItemIds: [], upserts: [],
-            textAppends: [.init(position: UInt64(rowCount - 1), itemId: "row-1999", textAppend: " tok\(tick)", detailAppend: nil, status: "streaming", streaming: true, updatedAt: "t-\(tick)")])
+    let lastPos = UInt64(rowCount - 1)
+    let deltas: [FfiThreadDelta] = (0..<tickCount).map { (tick: Int) -> FfiThreadDelta in
+        let seq = UInt64(11 + tick)
+        let chars = UInt64(100 + tick * 8)
+        let append = FfiTranscriptRowTextAppend(
+            position: lastPos, itemId: "row-1999", textAppend: " tok\(tick)",
+            detailAppend: nil, status: "streaming", streaming: true, updatedAt: "t-\(tick)"
+        )
+        return FfiThreadDelta(
+            visitId: leftVisit, threadId: "left",
+            metadata: meta("Left Updated", .live, seq, chars),
+            removedItemIds: [], upserts: [], textAppends: [append]
+        )
     }
     let start = CFAbsoluteTimeGetCurrent()
     for delta in deltas { obs.onThreadDelta(delta: delta) }

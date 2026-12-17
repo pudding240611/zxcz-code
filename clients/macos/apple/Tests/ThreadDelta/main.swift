@@ -106,8 +106,10 @@ private func checkParityAndEdgeCases() {
 
 private func check2000RowTickBudget() {
     let initialCount = 2_000
-    var rows = (0..<initialCount).map { i in
-        makeRow(UInt64(i), "item-\(i)", text: "Row \(i) body prose.", status: i == initialCount - 1 ? "streaming" : "completed", streaming: i == initialCount - 1)
+    var rows: [FixtureRow] = (0..<initialCount).map { (i: Int) -> FixtureRow in
+        let isLast = i == initialCount - 1
+        let status = isLast ? "streaming" : "completed"
+        return makeRow(UInt64(i), "item-\(i)", text: "Row \(i) body prose.", status: status, streaming: isLast)
     }
     var index = ThreadRowIndex()
     index.rebuild(from: rows)
