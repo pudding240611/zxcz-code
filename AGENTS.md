@@ -4,7 +4,7 @@ zxcz Code is a self-hosted workspace for coding agents maintained by zxcz. It is
 
 The Node WebSocket server runs provider CLIs and serves the web, Electron desktop, and React Native mobile clients. A user can open a thread on one device and continue it from another. Exercise remote connections as well as local ones. Keep WebSocket payloads, long lists, and animation costs in mind when changing the interface.
 
-Development sessions can run inside this workspace. Give each test instance its own data directory and port so contributors can keep using their live session. Preserve established CLI commands, settings paths, and wire identifiers when changing public-facing names.
+Development sessions can run inside this workspace. Give each test instance its own data directory and port so contributors can keep using their live session. Renaming upstream names to zxcz is welcome (see [Long-term fork](#north-star)), but a rename must never strand an existing install: keep reading the old name, migrate it in place, and cover the old-to-new path with a test.
 
 ## Terminology
 
@@ -13,7 +13,7 @@ Development sessions can run inside this workspace. Give each test instance its 
 
 ## North star
 
-For [A+ remote development](docs/REMOTE_WORKSPACES_A_PLUS.md), oracle-phi runs the sole TypeScript workbench (Web and native iOS), sessions, multi-agent orchestration, CPA, model selection and accounts for Codex, Claude and agy. Peer links remain optional for delegation between independent hubs.
+For [A+ remote development](docs/REMOTE_WORKSPACES_A_PLUS.md), oracle-phi runs the sole TypeScript workbench (Web, native iOS and native macOS), sessions, multi-agent orchestration, CPA, model selection and accounts for Codex, Claude and agy. Peer links remain optional for delegation between independent hubs.
 
 New features, settings, and surfaces should make "configure once, work seamlessly across isolated environments from any client" simpler or safer; otherwise they need maintainer sign-off (bug fixes and upstream syncs are exempt).
 
@@ -24,6 +24,7 @@ New features, settings, and surfaces should make "configure once, work seamlessl
 - **Profile-scoped roaming.** Environment profiles (e.g. `work` vs. `personal`) are a proposed concept for carrying approved skills, non-secret MCP templates, and explicitly reviewed memory across environments keyed by repository identity. Recall never crosses profiles implicitly, and running threads stay pinned to their owning environment.
 - **Subtract at the product surface.** Hide or stop extending features outside the north star. Do not delete upstream code unless the maintainer has chosen to hard-fork that area; fork-only code may be deleted outright.
 - **Native projects remain first-class.** Local and desktop-hosted servers still support native projects.
+- **Long-term fork.** zxcz Code no longer tracks upstream wholesale and shares no Git history with it. Port only upstream security fixes and Codex, Claude and agy protocol or adapter fixes; skip upstream polish, new features and fixes to hidden providers or non-core integrations. Replacing upstream branding, names and markers with zxcz ones is in scope, subject to the rename rule above.
 
 ## The three ways to hurt yourself
 
@@ -81,9 +82,11 @@ See [00_development.md](docs/operations/00_development.md) for setup, ports, see
 The maintainer runs one autonomous contributor (currently OpenAI Dot) that keeps opening PRs without being asked; the maintainer reviews them in batches. Only that agent uses this section.
 
 - Work on `dot/<topic>` branches cut from the latest `main`, one problem per PR, opened as a Draft. Never stack branches or push to `main`.
-- Pick work in this order: open issues labeled [`dot`](https://github.com/pudding240611/zxcz-code/issues?q=is%3Aissue+is%3Aopen+label%3Adot) (lowest number first, comment to claim one, `Closes #N` in the PR), then red CI on `main`, then bug fixes with a missing regression test. Do not start features, settings, or surfaces that need a product decision.
+- Pick work in this order: red CI on `main`, then open issues labeled [`dot`](https://github.com/pudding240611/zxcz-code/issues?q=is%3Aissue+is%3Aopen+label%3Adot) (lowest number first, comment to claim one, `Closes #N` in the PR), then a missing regression test for a bug in scope. Upstream ports (`upstream(...)` issues) follow the porting notes in the issue. Do not start features, settings, or surfaces that need a product decision.
+- In scope: A+ remote workspaces, orchestration and delegation, the Codex, Claude and agy adapters, the web, iOS and macOS clients, server updates and service management, CI and test health, and zxcz renames that follow the rename rule above. Out of scope unless a `dot` issue asks for it: hidden providers (Cursor, Grok, Fx, Kiro, Muse, OpenCode, Pi, ACP Registry), non-GitHub source control, file-format previews and terminal-link patterns, and upstream ports outside the [Long-term fork](#north-star) policy.
+- Keep a PR under about 800 changed lines. Larger work needs a `dot` issue with a design first, then a series of PRs.
 - Do not wait for review or green CI before starting the next item. If CI fails on one of your PRs, fix it on the same branch, then continue.
-- Pause when 20 of your Draft PRs are open, and resume once the maintainer closes or merges some. Upstream ports (`upstream(...)` issues) follow the porting notes in the issue.
+- Pause when 5 of your PRs are open, and resume once the maintainer closes or merges some. An independent reviewer agent reviews each PR before the maintainer merges; address its findings on the same branch.
 - Before starting, check open issues and the last 30 PRs so you do not duplicate work.
 
 ## Documentation
