@@ -214,6 +214,7 @@ it("parses webcodex review_changes, read_git_log, and read_workspace_changes out
 
   const log = parseReadGitLogOutput(
     [
+      "head_commit: 2222222222222222222222222222222222222222",
       "commits:",
       "  [0]",
       "    author_date: 2026-12-05T08:42:12Z",
@@ -228,6 +229,7 @@ it("parses webcodex review_changes, read_git_log, and read_workspace_changes out
       "truncated: false",
     ].join("\n"),
   );
+  expect(log.headCommit).toBe("2222222222222222222222222222222222222222");
   expect(log.commits).toEqual([
     {
       sha: "2222222222222222222222222222222222222222",
@@ -496,6 +498,91 @@ effectIt.effect(
         expect(expandedOldErr._tag).toBe("GitCommandError");
       }).pipe(Effect.provide(fixture.layer));
       expect(seenCalls.length).toBeGreaterThan(3);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect.each(["pinned", "moved", "later page moved", "later page unknown"] as const)(
+  "keeps the summary HEAD and first history page consistent when the runner returns %s history",
+  (response) =>
+    Effect.gen(function* () {
+      const summaryHead = "a".repeat(40);
+      const newerHead = "b".repeat(40);
+      const base = "c".repeat(40);
+      const laterPage = response === "later page moved" || response === "later page unknown";
+      const requests: Array<{ head?: unknown; skip?: unknown }> = [];
+      const committedScopes: unknown[] = [];
+      const pinnedPage = Array.from({ length: 100 }, (_, index) => ({
+        hash: index === 0 ? summaryHead : index.toString(16).padStart(40, "d"),
+        subject: "feature change",
+        refs: [],
+      }));
+      const transport = makeMcpFetch((tool, args) => {
+        if (tool === "read_git_log") {
+          requests.push({ head: args.head_commit, skip: args.skip });
+          if (laterPage && args.skip === undefined) {
+            return {
+              text: JSON.stringify({
+                head_commit: summaryHead,
+                commits: pinnedPage,
+                truncated: true,
+              }),
+            };
+          }
+          const hash =
+            response === "pinned" && args.head_commit === summaryHead ? summaryHead : newerHead;
+          return {
+            text: JSON.stringify({
+              head_commit: response === "later page unknown" ? null : hash,
+              commits: [
+                { hash, subject: "feature change", refs: ["HEAD -> feature"] },
+                { hash: base, subject: "main", refs: ["main"] },
+              ],
+              truncated: false,
+            }),
+          };
+        }
+        expect(tool).toBe("review_changes");
+        const scope = args.scope as { kind: string };
+        if (scope.kind === "committed") committedScopes.push(scope);
+        return {
+          text: JSON.stringify({
+            summary: { branch: "feature", head: { commit: summaryHead } },
+            diff: { files: [], has_more: false, truncated: false },
+            files: [],
+          }),
+        };
+      });
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const log = yield* readRemoteBranchCommitsIfRemote(
+          { cwd: fixture.placeholder },
+          { transport },
+        );
+        const preview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport },
+        );
+        if (response === "pinned") {
+          expect(log?.commits.map((commit) => commit.sha)).toEqual([summaryHead]);
+          expect(log?.truncated).toBe(false);
+          expect(preview?.incomplete).toBeUndefined();
+          expect(committedScopes).toEqual([
+            { kind: "committed", base_commit: base, head_commit: summaryHead },
+          ]);
+        } else {
+          expect(log?.commits.map((commit) => commit.sha)).toEqual(
+            response === "moved" ? [] : pinnedPage.map((commit) => commit.hash),
+          );
+          expect(log?.truncated).toBe(true);
+          expect(preview?.incomplete).toBe(true);
+          expect(committedScopes).toEqual([]);
+        }
+        const scanRequests = [
+          { head: summaryHead, skip: undefined },
+          ...(laterPage ? [{ head: summaryHead, skip: 100 }] : []),
+        ];
+        expect(requests).toEqual([...scanRequests, ...scanRequests]);
+      }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

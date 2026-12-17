@@ -55,6 +55,7 @@ interface ParsedLogCommit {
 }
 
 interface ParsedLogOutput {
+  readonly headCommit?: string | null;
   readonly commits: ReadonlyArray<ParsedLogCommit>;
   readonly truncated: boolean;
 }
@@ -260,7 +261,14 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
           refs,
         });
       }
-      return { commits, truncated: jsonOutput.truncated === true };
+      const head = jsonOutput.head_commit;
+      return {
+        commits,
+        truncated: jsonOutput.truncated === true,
+        ...("head_commit" in jsonOutput
+          ? { headCommit: typeof head === "string" && HEX_COMMIT_PATTERN.test(head) ? head : null }
+          : {}),
+      };
     }
     if (typeof jsonOutput.output === "string") {
       plainText = jsonOutput.output;
@@ -272,6 +280,7 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
   const lines = plainText.split(/\r?\n/);
   const commits: ParsedLogCommit[] = [];
   let truncated = false;
+  let headCommit: string | null | undefined;
   let inCommits = false;
   let sawCommitsSection = false;
   let current:
@@ -310,6 +319,10 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
       if (hasPlainTextGatewayErrorLine(line.trim())) {
         throw new Error("Remote git log query returned an error.");
       }
+      if (line.startsWith("head_commit: ")) {
+        const head = line.slice("head_commit: ".length).trim();
+        headCommit = HEX_COMMIT_PATTERN.test(head) ? head : null;
+      }
       if (line.startsWith("truncated: ")) {
         truncated = line.slice("truncated: ".length).trim() === "true";
       }
@@ -345,7 +358,7 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
   if (!sawCommitsSection) {
     throw new Error("Unrecognized remote git log response.");
   }
-  return { commits, truncated };
+  return { commits, truncated, ...(headCommit === undefined ? {} : { headCommit }) };
 }
 
 export function parseReadWorkspaceChangesOutput(text: string): {
@@ -1979,7 +1992,7 @@ async function scanRemoteGitLogForBase(input: {
       logText = await input.client.callGateway("read_git_log", {
         limit: MAX_BRANCH_LOG_COMMITS,
         ...(page > 0 ? { skip: page * MAX_BRANCH_LOG_COMMITS } : {}),
-        ...(page > 0 && headCommit ? { head_commit: headCommit } : {}),
+        ...(headCommit ? { head_commit: headCommit } : {}),
       });
     } catch (err) {
       if (page === 0) throw err;
@@ -1987,11 +2000,21 @@ async function scanRemoteGitLogForBase(input: {
     }
     const log = parseReadGitLogOutput(logText);
     const firstSha = log.commits[0]?.sha;
+    const pageHead = headCommit ?? log.headCommit;
+    // The first row must identify the snapshot. On later pages, only the reported HEAD
+    // identifies it: the first row changes because the log request skips earlier commits.
+    if (
+      (headCommit !== null && log.headCommit !== undefined && log.headCommit !== headCommit) ||
+      (page === 0 && pageHead != null && firstSha !== pageHead)
+    ) {
+      resultIncomplete = true;
+      break;
+    }
     if (page > 0 && firstSha && seenPageFirstShas.has(firstSha)) {
       break;
     }
     if (firstSha) seenPageFirstShas.add(firstSha);
-    headCommit ??= firstSha ?? null;
+    headCommit ??= log.headCommit ?? firstSha ?? null;
     if (page === 0 && !branchLabel) {
       const refs = log.commits[0]?.refs ?? [];
       const pointedHead = refs.find((r) => r.startsWith("HEAD -> "));
@@ -2149,7 +2172,7 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
               subject: client.redactDisplayText(commit.subject),
               committedAt: commit.committedAt,
             })),
-            truncated: scan.commitsCapped || scan.logTruncatedWithoutBase,
+            truncated: scan.commitsCapped || scan.logTruncatedWithoutBase || scan.resultIncomplete,
           } satisfies ReviewBranchCommitsResult;
         }),
       catch: (cause) =>
