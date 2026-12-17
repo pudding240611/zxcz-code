@@ -549,6 +549,20 @@ it("reruns the same check when task caching is disabled", () => {
   ).toBe(true);
 });
 
+it("reports the native macOS job and leaves native code out of workspace formatting", () => {
+  using project = launcherFixture();
+  const swift = "clients/macos/apple/Sources/ZxczMac/App.swift";
+  const workflow = ".github/workflows/native-macos-pr.yml";
+  project.write(swift, "struct Example {}\n");
+  project.write(workflow, "name: Native macOS client\n");
+  const result = project.run();
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(project.calls().map(({ args }) => args)).toEqual([
+    ["fmt", "--check", "--no-error-on-unmatched-pattern", workflow],
+  ]);
+  expect(result.stdout).toContain("CI also runs: native macOS");
+});
+
 it("lints an Astro component, skips knip locally by default, and runs knip with --full", () => {
   using project = launcherFixture();
   const page = "packages/example/Page.astro";

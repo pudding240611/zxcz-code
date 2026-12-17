@@ -41,7 +41,7 @@ import * as Stream from "effect/Stream";
 import { Argument, Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
+import { decide, isStandaloneMacosPath, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { vitePlusCacheFlag, vitePlusCommand } from "./check-changed-command.ts";
 import { detectHostResourceBudget } from "./lib/host-resource-budget.ts";
 
@@ -353,6 +353,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
 
   const present = yield* Effect.filter(files, (file) => fs.exists(inRoot(file)));
   const code = present.filter((file) => CODE.test(file));
+  const formatFiles = present.filter(
+    (file) => !isStandaloneMacosPath(file) || !/\.(rs|swift)$/.test(file),
+  );
   const packages = readWorkspace();
   const { affected, outputs } = decide(files, packages, false, { core: coreMode });
   const skippedNonCorePackages = coreMode
@@ -536,8 +539,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
 
   const steps: Array<Step<never>> = [
     ...(runPatchCheck ? [{ name: "unused patches", run: checkPatches }] : []),
-    ...(present.length > 0
-      ? [command("format", ["fmt", "--check", "--no-error-on-unmatched-pattern", ...present])]
+    ...(formatFiles.length > 0
+      ? [command("format", ["fmt", "--check", "--no-error-on-unmatched-pattern", ...formatFiles])]
       : []),
     ...(code.length > 0
       ? [command("lint", ["lint", "--no-error-on-unmatched-pattern", ...code])]
@@ -629,6 +632,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     "mobile native lint": outputs.mobile_native,
     "release smoke": outputs.release_smoke,
   }).flatMap(([job, runs]) => (runs ? [job] : []));
+  if (files.some(isStandaloneMacosPath)) ciOnly.push("native macOS");
   if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
   if (skippedNonCorePackages > 0) {
     summary.push(
