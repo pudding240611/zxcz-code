@@ -1,12 +1,14 @@
 import { ProjectId } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as NodeOS from "node:os";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { ServerConfig } from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
@@ -3110,3 +3112,71 @@ effectIt.effect(
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+for (const stop of ["interruption", "deadline"] as const) {
+  effectIt.effect(`stops remote diff paging on ${stop}`, () => {
+    // Model the platform's separately owned timeout, not the caller fiber's interruption.
+    const deadline = new AbortController();
+    return Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          deadline.abort();
+          timeout.mockRestore();
+        }),
+      );
+      const secondPage = yield* Deferred.make<AbortSignal>();
+      const bodyCancelled = yield* Deferred.make<void>();
+      const baseFetch = makeMcpFetch(() => ({
+        text: [
+          "continuation: next",
+          "diff:",
+          "  has_more: true",
+          "  truncated: false",
+          "summary:",
+          "  branch: main",
+          "  non_git_project: false",
+        ].join("\n"),
+      }));
+      const signals = new Set<AbortSignal>();
+      let requests = 0;
+      const transport: typeof fetch = async (url, init) => {
+        const signal = init?.signal;
+        if (!signal) throw new Error("Expected an MCP request signal.");
+        signals.add(signal);
+        requests += 1;
+        // Initialize, notify, list tools and finish page one before stalling page two.
+        if (requests !== 5) return baseFetch(url, init);
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull: () => {
+              Deferred.doneUnsafe(secondPage, Effect.succeed(signal));
+            },
+            cancel: () => {
+              Deferred.doneUnsafe(bodyCancelled, Effect.void);
+            },
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      };
+      const preview = yield* readRemoteDiffPreviewIfRemote(
+        { cwd: fixture.placeholder, sourceKind: "working-tree" },
+        { transport },
+      ).pipe(Effect.provide(fixture.layer), Effect.forkScoped);
+      const signal = yield* Deferred.await(secondPage);
+      if (stop === "interruption") {
+        yield* Fiber.interrupt(preview);
+        expect(signal.aborted).toBe(true);
+      } else {
+        expect(timeout).toHaveBeenCalledExactlyOnceWith(20_000);
+        expect(signals.size).toBe(1);
+        deadline.abort();
+        const error = yield* Fiber.join(preview).pipe(Effect.flip);
+        expect(error._tag).toBe("GitCommandError");
+      }
+      yield* Deferred.await(bodyCancelled);
+      expect(requests).toBe(5);
+    }).pipe(Effect.provide(NodeServices.layer));
+  });
+}
