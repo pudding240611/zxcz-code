@@ -113,6 +113,12 @@ enum ControlMsg {
         payload: Value,
         reply: oneshot::Sender<Result<Value, SyncError>>,
     },
+    OpenStream {
+        deadline: Instant,
+        method: String,
+        payload: Value,
+        reply: oneshot::Sender<Result<RpcStream, SyncError>>,
+    },
     ReconnectNow,
     Shutdown,
 }
@@ -192,6 +198,29 @@ impl SupervisorHandle {
             let (reply, received) = oneshot::channel();
             self.tx
                 .send(ControlMsg::CallRpc {
+                    deadline,
+                    method: method.to_string(),
+                    payload,
+                    reply,
+                })
+                .await
+                .map_err(|_| SyncError::Shutdown)?;
+            received.await.map_err(|_| SyncError::Shutdown)?
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|done| *done) => Err(SyncError::Shutdown),
+            res = tokio::time::timeout_at(deadline, response) => res.map_err(|_| ProtoError::RpcTimeout)?,
+        }
+    }
+
+    pub async fn open_stream(&self, method: &str, payload: Value) -> Result<RpcStream, SyncError> {
+        let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+        let mut shutdown = self.shutdown_signal();
+        let response = async {
+            let (reply, received) = oneshot::channel();
+            self.tx
+                .send(ControlMsg::OpenStream {
                     deadline,
                     method: method.to_string(),
                     payload,
@@ -596,6 +625,9 @@ async fn run_supervisor(
                                 Some(ControlMsg::CallRpc { reply, .. }) => {
                                     let _ = reply.send(Err(SyncError::NotConnected));
                                 }
+                                Some(ControlMsg::OpenStream { reply, .. }) => {
+                                    let _ = reply.send(Err(SyncError::NotConnected));
+                                }
                             }
                         }
                     }
@@ -619,6 +651,9 @@ async fn wait_for_manual_retry_or_shutdown(
                 apply_selection(&threads[slot], ev_tx, &visit, target, || ()).await;
             }
             ControlMsg::CallRpc { reply, .. } => {
+                let _ = reply.send(Err(SyncError::NotConnected));
+            }
+            ControlMsg::OpenStream { reply, .. } => {
                 let _ = reply.send(Err(SyncError::NotConnected));
             }
         }
@@ -1002,6 +1037,10 @@ async fn run_connected_session(
                             let raw = conn.call_raw_until(&method, payload, deadline).await?;
                             Ok(serde_json::from_str(raw.get())?)
                         }).await;
+                    }
+                    Some(ControlMsg::OpenStream { deadline: _, method, payload, reply }) => {
+                        let res = conn.subscribe_raw(&method, payload).await.map_err(SyncError::from);
+                        let _ = reply.send(res);
                     }
                 }
             }

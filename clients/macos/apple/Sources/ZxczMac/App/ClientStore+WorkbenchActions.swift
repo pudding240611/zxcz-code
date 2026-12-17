@@ -380,6 +380,22 @@ extension ClientStore {
         _ = try await callRpc("vcs.pull", payload: ["cwd": cwd])
     }
 
+    func respondUserInput(threadId: String, requestId: String, answer: String) async throws {
+        guard let env = activeProfile?.environmentId else { return }
+        let payload: [String: Any] = ["answer": answer]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [])
+        let answersJson = String(data: data, encoding: .utf8) ?? "{}"
+        let core = self.core
+        try await Task.detached(priority: .userInitiated) {
+            try core.respondUserInputJson(
+                environmentId: env,
+                threadId: threadId,
+                requestId: requestId,
+                answersJson: answersJson
+            )
+        }.value
+    }
+
     // MARK: - Provider Slash Commands & Skills (from server.getConfig)
 
     func fetchProviderSlashCommands() async -> [SlashCommandOption] {

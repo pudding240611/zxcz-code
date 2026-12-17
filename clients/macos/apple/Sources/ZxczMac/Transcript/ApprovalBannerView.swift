@@ -3,7 +3,8 @@ import SwiftUI
 struct ApprovalBannerView: View {
     let request: FfiPendingRequestCard
     let enabled: Bool
-    let respond: (String, String?) -> Void
+    let respondApproval: (String, String?) -> Void
+    let respondUserInput: (String) -> Void
 
     @State private var feedbackText = ""
 
@@ -16,7 +17,7 @@ struct ApprovalBannerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(isApproval ? "Approval Required" : "Input Required", systemImage: "hand.raised.fill")
+            Label(isApproval ? "Approval Required" : "Input Required", systemImage: isApproval ? "hand.raised.fill" : "questionmark.bubble.fill")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(.orange)
 
@@ -24,7 +25,7 @@ struct ApprovalBannerView: View {
                 Text(prompt)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
-                    .lineLimit(4)
+                    .lineLimit(6)
             }
 
             if let reason = request.reason, !reason.isEmpty {
@@ -33,14 +34,21 @@ struct ApprovalBannerView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if !isApproval {
-                Text("This request can’t be answered from the native app yet. Open the conversation in the web client.")
+            if request.responseCapability != "live" {
+                Text("This request is no longer live. Check the conversation before retrying.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if request.responseCapability != "live" {
-                Text("This approval is no longer available here. Check the conversation before retrying.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            } else if !isApproval {
+                HStack(spacing: 8) {
+                    TextField("Type your answer…", text: $feedbackText)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { submitUserInput() }
+                    Button("Submit Answer") { submitUserInput() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!enabled || feedbackText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .controlSize(.small)
+                .disabled(!enabled)
             } else {
                 HStack(spacing: 8) {
                     TextField("Optional feedback", text: $feedbackText)
@@ -68,7 +76,15 @@ struct ApprovalBannerView: View {
     private func reply(_ decision: String) {
         guard enabled, isApproval, request.responseCapability == "live" else { return }
         let feedback = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-        respond(decision, feedback.isEmpty ? nil : feedback)
+        respondApproval(decision, feedback.isEmpty ? nil : feedback)
+        feedbackText = ""
+    }
+
+    private func submitUserInput() {
+        guard enabled, !isApproval, request.responseCapability == "live" else { return }
+        let answer = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !answer.isEmpty else { return }
+        respondUserInput(answer)
         feedbackText = ""
     }
 }

@@ -485,12 +485,20 @@ impl PreparedThreadOpen {
 #[derive(uniffi::Object)]
 pub struct PreparedProposalRead(BoundOperation<Value>);
 
+#[uniffi::export(callback_interface)]
+pub trait StreamEventCallback: Send + Sync {
+    fn on_event_json(&self, event_json: String);
+    fn on_closed(&self, reason: Option<String>);
+}
+
 #[derive(uniffi::Object)]
 pub struct T3ClientCore {
     runtime: tokio::runtime::Runtime,
     cache: Arc<Mutex<CacheStore>>,
     render_cache: Mutex<RenderCache>,
     session: Mutex<Option<ActiveSession>>,
+    streams: Arc<Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>>,
+    next_stream_id: std::sync::atomic::AtomicU64,
 }
 
 #[uniffi::export]
@@ -1128,6 +1136,92 @@ impl T3ClientCore {
         Ok(())
     }
 
+    pub fn respond_user_input_json(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        request_id: String,
+        answers_json: String,
+    ) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let answers: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&answers_json)
+                .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        let cmd = t3_wire::RespondRuntimeRequestCommand::user_input(thread_id, request_id, answers);
+        let payload = serde_json::to_value(cmd)
+            .map_err(|e| CoreError::Internal { message: e.to_string() })?;
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, payload))?;
+        Ok(())
+    }
+
+    pub fn open_stream_json(
+        &self,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+        callback: Box<dyn StreamEventCallback>,
+    ) -> Result<u64, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let payload: serde_json::Value = serde_json::from_str(&payload_json)
+            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        let mut stream = self.runtime.block_on(handle.open_stream(&method, payload))?;
+        let stream_id = self
+            .next_stream_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut guard = self.streams.lock().map_err(lock_err)?;
+            guard.insert(stream_id, cancel_tx);
+        }
+        let streams = Arc::clone(&self.streams);
+        self.runtime.spawn(async move {
+            let reason = loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        stream.interrupt().await;
+                        break None;
+                    }
+                    item = stream.next() => {
+                        match item {
+                            Some(Ok(raw)) => {
+                                callback.on_event_json(raw.get().to_string());
+                            }
+                            Some(Err(err)) => {
+                                break Some(err.to_string());
+                            }
+                            None => {
+                                break None;
+                            }
+                        }
+                    }
+                }
+            };
+            if let Ok(mut guard) = streams.lock() {
+                guard.remove(&stream_id);
+            }
+            callback.on_closed(reason);
+        });
+        Ok(stream_id)
+    }
+
+    pub fn close_stream(&self, stream_id: u64) {
+        if let Ok(mut guard) = self.streams.lock()
+            && let Some(cancel_tx) = guard.remove(&stream_id)
+        {
+            let _ = cancel_tx.send(());
+        }
+    }
+
     pub fn prepare_proposal_read(
         &self,
         environment_id: String,
@@ -1217,6 +1311,8 @@ impl T3ClientCore {
             cache: Arc::new(Mutex::new(cache)),
             render_cache: Mutex::new(RenderCache::default()),
             session: Mutex::new(None),
+            streams: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            next_stream_id: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 

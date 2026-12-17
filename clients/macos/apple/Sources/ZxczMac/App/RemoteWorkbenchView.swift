@@ -100,6 +100,8 @@ private struct WorkspaceSessionPane: View {
     @State private var providerSlashCommands: [SlashCommandOption] = []
     @State private var loadedSlashCommands = false
     @State private var popupSelectedIndex: Int = 0
+    @State private var showTerminalDrawer: Bool = false
+    @State private var showThreadFamilySheet: Bool = false
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var isPrimary: Bool { lane == .primary }
@@ -206,6 +208,36 @@ private struct WorkspaceSessionPane: View {
             }
 
             Spacer(minLength: 8)
+
+            if thread != nil, store.workspaceRoot(for: threadId) != nil {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showTerminalDrawer.toggle()
+                    }
+                } label: {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(showTerminalDrawer ? theme.accent : Color.secondary)
+                        .frame(width: 24, height: 22)
+                        .background(showTerminalDrawer ? theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("j", modifiers: [.command])
+                .help("Toggle Remote Terminal (⌘J)")
+            }
+
+            if thread != nil {
+                Button {
+                    showThreadFamilySheet = true
+                } label: {
+                    Image(systemName: "person.2")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("Subagents & Thread Family")
+            }
 
             Picker("Session view", selection: $surface) {
                 ForEach(SessionSurface.allCases) { item in
@@ -471,20 +503,47 @@ private struct WorkspaceSessionPane: View {
             }
 
             composer(visit, runId: thread.activeRunId)
+
+            if showTerminalDrawer, let tid = threadId, let cwd = store.workspaceRoot(for: tid) {
+                TerminalDrawerView(threadId: tid, cwd: cwd) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showTerminalDrawer = false
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showThreadFamilySheet) {
+            if let tid = threadId {
+                ThreadFamilySheet(threadId: tid).environment(store)
+            }
         }
     }
 
     private func approval(_ request: FfiPendingRequestCard, visit: ComposerDraftState.Visit, generation: UUID) -> some View {
-        ApprovalBannerView(request: request, enabled: canAct) { decision, feedback in
-            guard owns(visit), canAct, store.connectionGeneration == generation else { return }
-            if isPrimary {
-                store.respondApproval(threadId: request.threadId, requestId: request.requestId,
-                                      decision: decision, feedback: feedback, on: generation)
-            } else {
-                store.respondSecondaryApproval(threadId: request.threadId, requestId: request.requestId,
-                                               decision: decision, feedback: feedback, on: generation)
+        ApprovalBannerView(
+            request: request,
+            enabled: canAct,
+            respondApproval: { decision, feedback in
+                guard owns(visit), canAct, store.connectionGeneration == generation else { return }
+                if isPrimary {
+                    store.respondApproval(threadId: request.threadId, requestId: request.requestId,
+                                          decision: decision, feedback: feedback, on: generation)
+                } else {
+                    store.respondSecondaryApproval(threadId: request.threadId, requestId: request.requestId,
+                                                   decision: decision, feedback: feedback, on: generation)
+                }
+            },
+            respondUserInput: { answer in
+                guard owns(visit), canAct, store.connectionGeneration == generation else { return }
+                Task {
+                    do {
+                        try await store.respondUserInput(threadId: request.threadId, requestId: request.requestId, answer: answer)
+                    } catch {
+                        store.errorBanner = error.localizedDescription
+                    }
+                }
             }
-        }
+        )
         .id(request.requestId)
     }
 
