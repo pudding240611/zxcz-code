@@ -173,16 +173,25 @@ struct PullRequestsView: View {
         Task {
             do {
                 let res = try await store.callRpc("pullRequests.list", payload: payload)
-                let rawEntries = (res["pullRequests"] as? [[String: Any]]) ?? (res["items"] as? [[String: Any]]) ?? []
+                let rawEntries = (res["entries"] as? [[String: Any]])
+                    ?? (res["pullRequests"] as? [[String: Any]])
+                    ?? (res["items"] as? [[String: Any]])
+                    ?? []
                 items = rawEntries.compactMap { entry in
                     let summary = (entry["summary"] as? [String: Any]) ?? entry
-                    guard let number = summary["number"] as? Int,
+                    guard let number = (summary["number"] as? NSNumber)?.intValue,
                           let title = summary["title"] as? String,
                           let url = summary["url"] as? String else { return nil }
-                    let repo = (entry["repository"] as? [String: Any])
-                    let owner = repo?["owner"] as? String
-                    let name = repo?["name"] as? String
-                    let repoLabel = (owner != nil && name != nil) ? "\(owner!)/\(name!)" : ((entry["projectTitle"] as? String) ?? "")
+                    let repoLabel: String
+                    if let repoStr = entry["repository"] as? String, !repoStr.isEmpty {
+                        repoLabel = repoStr
+                    } else if let repo = entry["repository"] as? [String: Any],
+                              let owner = repo["owner"] as? String,
+                              let name = repo["name"] as? String {
+                        repoLabel = "\(owner)/\(name)"
+                    } else {
+                        repoLabel = (entry["projectTitle"] as? String) ?? ""
+                    }
                     let authorObj = summary["author"] as? [String: Any]
                     let author = (authorObj?["login"] as? String) ?? (authorObj?["name"] as? String)
                     return PRItem(
@@ -195,11 +204,15 @@ struct PullRequestsView: View {
                         headBranch: (summary["headBranch"] as? String) ?? "",
                         baseBranch: (summary["baseBranch"] as? String) ?? "",
                         author: author,
-                        additions: (summary["additions"] as? Int) ?? 0,
-                        deletions: (summary["deletions"] as? Int) ?? 0,
+                        additions: (summary["additions"] as? NSNumber)?.intValue ?? 0,
+                        deletions: (summary["deletions"] as? NSNumber)?.intValue ?? 0,
                         checksState: summary["checksState"] as? String,
                         repoLabel: repoLabel
                     )
+                }
+                if items.isEmpty, let errs = res["errors"] as? [[String: Any]], let first = errs.first,
+                   let msg = first["message"] as? String {
+                    errorMsg = msg
                 }
             } catch {
                 errorMsg = error.localizedDescription
@@ -359,7 +372,10 @@ struct IssuesView: View {
         Task {
             do {
                 let res = try await store.callRpc("issues.list", payload: payload)
-                let rawEntries = (res["issues"] as? [[String: Any]]) ?? (res["items"] as? [[String: Any]]) ?? []
+                let rawEntries = (res["entries"] as? [[String: Any]])
+                    ?? (res["issues"] as? [[String: Any]])
+                    ?? (res["items"] as? [[String: Any]])
+                    ?? []
                 items = rawEntries.compactMap { entry in
                     let summary = (entry["summary"] as? [String: Any]) ?? entry
                     guard let displayKey = summary["displayKey"] as? String,
@@ -375,12 +391,16 @@ struct IssuesView: View {
                         title: title,
                         url: url,
                         state: (summary["state"] as? String) ?? "open",
-                        scope: (summary["scope"] as? String) ?? "",
+                        scope: (summary["scope"] as? String) ?? (entry["projectTitle"] as? String) ?? "",
                         tracker: (summary["tracker"] as? String) ?? "",
                         author: author,
-                        commentCount: (summary["commentCount"] as? Int) ?? 0,
+                        commentCount: (summary["commentCount"] as? NSNumber)?.intValue ?? 0,
                         labels: labels
                     )
+                }
+                if items.isEmpty, let errs = res["errors"] as? [[String: Any]], let first = errs.first,
+                   let msg = first["message"] as? String {
+                    errorMsg = msg
                 }
             } catch {
                 errorMsg = error.localizedDescription

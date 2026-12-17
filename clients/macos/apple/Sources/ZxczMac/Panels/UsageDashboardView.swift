@@ -104,6 +104,41 @@ struct UsageDashboardView: View {
                         kpiCard(title: "Sessions", value: "\(totalSessions)", icon: "bubble.left.and.bubble.right", tint: .purple)
                     }
 
+                    // Live Host Resource Telemetry
+                    if let tel = store.hostTelemetry {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Host Monitor")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                kpiCard(
+                                    title: "Host CPU",
+                                    value: String(format: "%.1f%%", tel.cpuPercent),
+                                    icon: "cpu",
+                                    tint: tel.cpuPercent >= 80 ? .red : .cyan
+                                )
+                                kpiCard(
+                                    title: "Memory RSS",
+                                    value: formatBytes(tel.rssBytes),
+                                    icon: "memorychip",
+                                    tint: .indigo
+                                )
+                                kpiCard(
+                                    title: "Processes",
+                                    value: "\(tel.processCount)",
+                                    icon: "square.stack.3d.up",
+                                    tint: .mint
+                                )
+                                kpiCard(
+                                    title: "Active Runs",
+                                    value: "\(store.sidebar.hud.activeRunCount)",
+                                    icon: "bolt.horizontal.circle",
+                                    tint: theme.accent
+                                )
+                            }
+                        }
+                    }
+
                     // Live Provider Quotas
                     if !store.quotaAccounts.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
@@ -275,8 +310,8 @@ struct UsageDashboardView: View {
                     "sinceDay": sinceDay,
                     "untilDay": untilDay,
                     "timeZone": tz,
-                    "awaitRefresh": awaitRefresh,
-                    "provisional": !awaitRefresh,
+                    "awaitRefresh": true,
+                    "provisional": false,
                 ])
                 let buckets = res["buckets"] as? [[String: Any]] ?? []
                 var byModel: [String: (provider: String, model: String, inp: Int64, out: Int64, cache: Int64, cost: Double, save: Double, sess: Int)] = [:]
@@ -290,14 +325,16 @@ struct UsageDashboardView: View {
                     let day = (b["day"] as? String) ?? ""
                     let provider = (b["provider"] as? String) ?? "unknown"
                     let model = (b["model"] as? String) ?? "unknown"
-                    let cost = (b["costUsd"] as? Double) ?? 0
-                    let savings = (b["cacheSavingsUsd"] as? Double) ?? 0
-                    let sess = (b["sessions"] as? Int) ?? 0
+                    let cost = (b["costUsd"] as? NSNumber)?.doubleValue ?? 0
+                    let savings = (b["cacheSavingsUsd"] as? NSNumber)?.doubleValue ?? 0
+                    let sess = (b["sessions"] as? NSNumber)?.intValue ?? 0
                     let totals = b["totals"] as? [String: Any] ?? [:]
-                    let inp = Int64((totals["inputTokens"] as? NSNumber)?.int64Value ?? 0)
-                    let out = Int64((totals["outputTokens"] as? NSNumber)?.int64Value ?? 0)
-                    let cache = Int64((totals["cacheReadTokens"] as? NSNumber)?.int64Value ?? 0)
-                    let toks = inp + out + cache
+                    let uncached = (totals["uncachedInputTokens"] as? NSNumber)?.int64Value ?? 0
+                    let cached = (totals["cachedInputTokens"] as? NSNumber)?.int64Value ?? 0
+                    let cacheCreate = (totals["cacheCreationTokens"] as? NSNumber)?.int64Value ?? 0
+                    let out = (totals["outputTokens"] as? NSNumber)?.int64Value ?? 0
+                    let inp = uncached + cacheCreate
+                    let toks = uncached + cached + cacheCreate + out
 
                     sumCost += cost
                     sumSavings += savings
@@ -306,7 +343,7 @@ struct UsageDashboardView: View {
 
                     let key = "\(provider)::\(model)"
                     var cur = byModel[key] ?? (provider, model, 0, 0, 0, 0, 0, 0)
-                    cur.inp += inp; cur.out += out; cur.cache += cache
+                    cur.inp += inp; cur.out += out; cur.cache += cached
                     cur.cost += cost; cur.save += savings; cur.sess += sess
                     byModel[key] = cur
 
@@ -315,6 +352,14 @@ struct UsageDashboardView: View {
                         d.cost += cost; d.tokens += toks
                         byDay[day] = d
                     }
+                }
+
+                // Prefer deduplicated session counts from `sources` when present.
+                if let sources = res["sources"] as? [[String: Any]], !sources.isEmpty {
+                    let srcSessions = sources.reduce(0) { acc, s in
+                        acc + ((s["sessions"] as? NSNumber)?.intValue ?? 0)
+                    }
+                    if srcSessions > 0 { sumSessions = srcSessions }
                 }
 
                 totalCost = sumCost
@@ -337,5 +382,9 @@ struct UsageDashboardView: View {
         if count >= 1_000_000 { return String(format: "%.1fM", Double(count) / 1_000_000) }
         if count >= 1_000 { return String(format: "%.1fK", Double(count) / 1_000) }
         return "\(count)"
+    }
+
+    private func formatBytes(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory)
     }
 }

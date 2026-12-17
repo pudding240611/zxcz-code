@@ -102,6 +102,10 @@ private struct WorkspaceSessionPane: View {
     @State private var popupSelectedIndex: Int = 0
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
+    @State private var runStartDate: Date? = nil
+    @State private var runStartChars: Int = 0
+    @State private var liveTps: Double? = nil
+    @State private var lastTurnDurationSec: Double? = nil
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var isPrimary: Bool { lane == .primary }
@@ -177,6 +181,37 @@ private struct WorkspaceSessionPane: View {
                 Task { providerSlashCommands = await store.fetchProviderSlashCommands() }
             }
         }
+        .onChange(of: thread?.activeRunId) { oldRun, newRun in
+            let chars = streamingOutputCharCount(for: thread)
+            if newRun != nil && oldRun == nil {
+                runStartDate = Date()
+                runStartChars = chars
+                liveTps = nil
+                lastTurnDurationSec = nil
+            } else if newRun == nil && oldRun != nil, let start = runStartDate {
+                let elapsed = max(Date().timeIntervalSince(start), 0.2)
+                lastTurnDurationSec = elapsed
+                let deltaChars = max(chars - runStartChars, 0)
+                if deltaChars > 0 {
+                    liveTps = (Double(deltaChars) / 3.8) / elapsed
+                }
+                runStartDate = nil
+            }
+        }
+        .onChange(of: streamingOutputCharCount(for: thread)) { _, newChars in
+            guard thread?.activeRunId != nil else { return }
+            if runStartDate == nil {
+                runStartDate = Date()
+                runStartChars = max(newChars - 1, 0)
+            }
+            if let start = runStartDate {
+                let elapsed = Date().timeIntervalSince(start)
+                let deltaChars = max(newChars - runStartChars, 0)
+                if elapsed >= 0.35 && deltaChars > 0 {
+                    liveTps = (Double(deltaChars) / 3.8) / elapsed
+                }
+            }
+        }
     }
 
     private var header: some View {
@@ -194,6 +229,7 @@ private struct WorkspaceSessionPane: View {
                             .accessibilityAddTraits(.isHeader)
                     }
                     statusPill
+                    telemetryHudPills
                 }
                 if !isPrimary {
                     HStack(spacing: 5) {
@@ -293,6 +329,67 @@ private struct WorkspaceSessionPane: View {
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
         .background(tint.opacity(0.12), in: Capsule())
+    }
+
+    @ViewBuilder
+    private var telemetryHudPills: some View {
+        if let tps = liveTps, tps >= 0.5 {
+            HStack(spacing: 4) {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(theme.accent)
+                Text(String(format: "%.0f tok/s", tps))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                if let dur = lastTurnDurationSec, thread?.activeRunId == nil {
+                    Text(String(format: "· %.1fs", dur))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(theme.bgSubtle, in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
+            .help("Estimated token generation speed")
+        }
+
+        if let tel = store.hostTelemetry {
+            Button {
+                store.mainDestination = .usage
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(tel.cpuPercent >= 80 ? Color.red : Color.secondary)
+                    Text(String(format: "%.0f%%", tel.cpuPercent))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if tel.rssBytes > 0 {
+                        let mb = Double(tel.rssBytes) / 1_048_576.0
+                        Text(mb >= 1024 ? String(format: "· %.1fG", mb / 1024.0) : String(format: "· %.0fM", mb))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(theme.bgSubtle, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+            .help("Host CPU & Memory RSS (click to open Usage & Monitor)")
+        }
+    }
+
+    private func streamingOutputCharCount(for thread: FfiThreadDetailViewModel?) -> Int {
+        guard let rows = thread?.rows else { return 0 }
+        return rows.reduce(0) { acc, row in
+            if row.itemType == "assistant_message" || row.itemType == "reasoning" || row.itemType == "proposed_plan" {
+                return acc + (row.text?.count ?? 0) + (row.detail?.count ?? 0)
+            }
+            return acc
+        }
     }
 
     @ViewBuilder

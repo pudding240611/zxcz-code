@@ -101,35 +101,6 @@ struct SidebarView: View {
             .padding(.vertical, 10)
             Divider()
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
-                ForEach(MainDestination.allCases) { dest in
-                    let active = store.mainDestination == dest
-                    Button {
-                        store.mainDestination = dest
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: dest.symbol)
-                                .font(.system(size: 10.5))
-                            Text(dest.rawValue)
-                                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(active ? theme.accent : Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .background(active ? theme.accent.opacity(0.14) : theme.bgSubtle.opacity(0.55), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(active ? theme.accent.opacity(0.35) : Color.clear, lineWidth: 0.7)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            Divider()
-
             List(selection: Binding(
                 get: { store.mainDestination == .chat ? store.selectedThreadId : nil },
                 set: { id in

@@ -165,6 +165,18 @@ private struct MainContentView: View {
             }
         }
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Section", selection: $bindable.mainDestination) {
+                    ForEach(MainDestination.allCases) { dest in
+                        Text(dest.rawValue).tag(dest)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: 420)
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     store.showNewThreadSheet = true
