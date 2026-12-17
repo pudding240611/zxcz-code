@@ -935,6 +935,41 @@ mod tests {
     }
 
     #[test]
+    fn config_snapshot_keeps_existing_fields_with_new_optional_capabilities() {
+        let value = serde_json::json!({
+            "type": "snapshot",
+            "config": {
+                "environment": {
+                    "environmentId": "fixture",
+                    "label": "Synthetic environment",
+                    "platform": { "os": "linux", "arch": "x64" },
+                    "serverVersion": "0.0.0",
+                    "capabilities": {
+                        "repositoryIdentity": true,
+                        "linkThreadControl": true,
+                        "linkThreadControlState": false,
+                        "profileRoaming": true,
+                        "environmentProfile": true
+                    }
+                },
+                "cwd": "/fixture"
+            }
+        });
+        let stream = RawValue::from_string(value.to_string()).unwrap();
+        let ServerConfigStreamEvent::Snapshot { config, raw } =
+            ServerConfigStreamEvent::from_raw(stream).unwrap()
+        else {
+            panic!("expected a config snapshot");
+        };
+        assert_eq!(config.environment.environment_id, "fixture");
+        assert!(config.environment.capabilities.repository_identity);
+        assert_eq!(config.cwd.as_deref(), Some("/fixture"));
+        assert_eq!(serde_json::from_str::<Value>(raw.get()).unwrap(), value);
+        let queried: ServerConfigSummary = serde_json::from_value(value["config"].clone()).unwrap();
+        assert_eq!(queried.environment, config.environment);
+    }
+
+    #[test]
     fn dispatch_message_command_includes_dispatch_mode() {
         let cmd = DispatchMessageCommand::new("thread-1", "hello");
         let val = serde_json::to_value(&cmd).unwrap();
