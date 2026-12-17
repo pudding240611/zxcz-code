@@ -115,6 +115,10 @@ jobs:
       - name: Check generated Linear GraphQL operations
         run: vp run --filter @t3tools/issue-tracker-linear generate --check
 
+      - name: Check native macOS wire manifest
+        working-directory: packages/contracts
+        run: node ../../clients/macos/tools/dump-wire-schema.ts --check
+
       - name: Check i18n catalogs
         run: vp run i18n:check
 
