@@ -13,8 +13,6 @@ export interface RemotePendingWorkState {
   readonly contradictedJobIds?: ReadonlyArray<string> | undefined;
   readonly uncertainExecute: boolean;
   readonly uncertainExecuteDeadlineMs?: number | undefined;
-  readonly unaccountedInterruptedExecutes?: number | undefined;
-  readonly unaccountedAmbiguousExecutes?: number | undefined;
   readonly uncertainMutation?: boolean | undefined;
   readonly uncertainMutationDeadlineMs?: number | undefined;
   readonly inFlightExecutes?: ReadonlyArray<Promise<void>> | undefined;
@@ -2273,8 +2271,6 @@ export function createRemoteJobTracker(input: {
   let fenced = false;
   let uncertainExecute = false;
   let uncertainExecuteDeadlineMs = 0;
-  let unaccountedInterruptedExecutes = 0;
-  let unaccountedAmbiguousExecutes = 0;
   let uncertainMutation = false;
   let uncertainMutationDeadlineMs = 0;
   let inFlightStop: Promise<RemoteStopResult> | undefined;
@@ -2336,21 +2332,7 @@ export function createRemoteJobTracker(input: {
     return { ok: true, seq, epoch };
   };
 
-  const hasPendingExecuteGrace = () =>
-    unaccountedInterruptedExecutes > 0 || uncertainExecuteDeadlineMs > 0;
-  const recordDiscoveredRunningJob = (id: string) => {
-    const isNewlyDiscovered = !jobs.has(id);
-    setJobActive(id);
-    if (!isNewlyDiscovered) return;
-    if (unaccountedAmbiguousExecutes > 0) {
-      unaccountedAmbiguousExecutes -= 1;
-    } else if (unaccountedInterruptedExecutes > 0) {
-      unaccountedInterruptedExecutes -= 1;
-      if (unaccountedInterruptedExecutes === 0) {
-        uncertainExecuteDeadlineMs = 0;
-      }
-    }
-  };
+  const hasPendingExecuteGrace = () => uncertainExecuteDeadlineMs > 0;
   const hasUnsettledExecutes = () => activeExecutes.size > 0 || inheritedExecutes.size > 0;
   const hasUnsettledMutations = () => activeMutations.size > 0 || inheritedMutations.size > 0;
   const currentInFlightPromises = (): ReadonlyArray<Promise<void>> => [
@@ -3017,15 +2999,9 @@ export function createRemoteJobTracker(input: {
     const isHeaderBearingPlainItem = (item: string): boolean =>
       scanPlainTextHeaderBlocks(item).some((block) => block.leadingSection);
 
-    let sawAmbiguousUncertainty = false;
-    const markAmbiguousExecute = () => {
-      uncertainExecute = true;
-      sawAmbiguousUncertainty = true;
-    };
-
     if (ids.length === 0) {
       if (repr.malformed || hasNonAuthoritativeJsonTextItem) {
-        markAmbiguousExecute();
+        uncertainExecute = true;
       }
       for (const { analysis } of payloadEnvelopes) {
         if (
@@ -3038,13 +3014,13 @@ export function createRemoteJobTracker(input: {
           analysis.hasUncertainNestedWork ||
           analysis.hasActiveOrInvalidNested
         ) {
-          markAmbiguousExecute();
+          uncertainExecute = true;
         } else if (
           (!analysis.hasExitCode && !analysis.hasTerminalState) ||
           ((analysis.hasEnvelopeFailure || isMcpResultFailure(result) || analysis.hasFailedEntry) &&
             !analysis.hasErrorExitProof)
         ) {
-          markAmbiguousExecute();
+          uncertainExecute = true;
         }
       }
       if (plainTextItems.length > 0) {
@@ -3056,7 +3032,7 @@ export function createRemoteJobTracker(input: {
           !isHeaderBearingPlainItem(plainTextItems[0]!) ||
           plainTextItems.some((item) => hasPlainTextControlErrorEnvelope(item, false))
         ) {
-          markAmbiguousExecute();
+          uncertainExecute = true;
         } else {
           const solePlainItem = headerBearingItems[0]!;
           const leadingBlocks = extractLeadingHeaderBlocks(solePlainItem);
@@ -3082,14 +3058,11 @@ export function createRemoteJobTracker(input: {
                     hasHeaderExitCode(block.lines),
                 ))
           ) {
-            markAmbiguousExecute();
+            uncertainExecute = true;
           }
         }
       } else if (payloadEnvelopes.length === 0) {
-        markAmbiguousExecute();
-      }
-      if (sawAmbiguousUncertainty) {
-        unaccountedAmbiguousExecutes += 1;
+        uncertainExecute = true;
       }
       return [];
     }
@@ -3193,7 +3166,7 @@ export function createRemoteJobTracker(input: {
       anyAnalysisUncertain ||
       hasNonAuthoritativeJsonTextItem
     ) {
-      markAmbiguousExecute();
+      uncertainExecute = true;
     }
     for (const id of ids) {
       const evaluatedState = evaluated.get(id);
@@ -3211,7 +3184,7 @@ export function createRemoteJobTracker(input: {
         evaluatedState === "terminal" &&
         !isMcpResultFailure(result);
       if (isContradicted) {
-        markAmbiguousExecute();
+        uncertainExecute = true;
         markJobContradicted(id);
       } else if (isAffirmativeActive) {
         setJobActive(id);
@@ -3224,14 +3197,11 @@ export function createRemoteJobTracker(input: {
           jobs.set(id, "terminal");
         }
       } else {
-        markAmbiguousExecute();
+        uncertainExecute = true;
         if (jobs.get(id) !== "terminal") {
           setJobActive(id);
         }
       }
-    }
-    if (sawAmbiguousUncertainty) {
-      unaccountedAmbiguousExecutes += 1;
     }
     for (const ownedId of idInfo.ownedIds) {
       ownedJobIds.add(ownedId);
@@ -3303,8 +3273,6 @@ export function createRemoteJobTracker(input: {
       uncertainExecute:
         uncertainExecute || unsettledExecutes.length > 0 || hasPendingExecuteGrace(),
       ...(uncertainExecuteDeadlineMs > 0 ? { uncertainExecuteDeadlineMs } : {}),
-      ...(unaccountedInterruptedExecutes > 0 ? { unaccountedInterruptedExecutes } : {}),
-      ...(unaccountedAmbiguousExecutes > 0 ? { unaccountedAmbiguousExecutes } : {}),
       ...(uncertainMutation ? { uncertainMutation: true, uncertainMutationDeadlineMs } : {}),
       ...(unsettledExecutes.length > 0 ? { inFlightExecutes: unsettledExecutes } : {}),
       ...(unsettledMutations.length > 0 ? { inFlightMutations: unsettledMutations } : {}),
@@ -3331,38 +3299,15 @@ export function createRemoteJobTracker(input: {
     if (state.uncertainExecute) {
       uncertainExecute = true;
     }
-    const adoptedInterruptedCount =
-      typeof state.unaccountedInterruptedExecutes === "number" &&
-      state.unaccountedInterruptedExecutes > 0
-        ? Math.floor(state.unaccountedInterruptedExecutes)
-        : 0;
-    const adoptedExecuteDeadlineMs =
-      typeof state.uncertainExecuteDeadlineMs === "number" && state.uncertainExecuteDeadlineMs > 0
-        ? state.uncertainExecuteDeadlineMs
-        : 0;
-    if (adoptedInterruptedCount > 0 || adoptedExecuteDeadlineMs > 0) {
+    if (
+      typeof state.uncertainExecuteDeadlineMs === "number" &&
+      state.uncertainExecuteDeadlineMs > 0
+    ) {
       uncertainExecute = true;
-      unaccountedInterruptedExecutes += Math.max(1, adoptedInterruptedCount);
       uncertainExecuteDeadlineMs = Math.max(
         uncertainExecuteDeadlineMs,
-        adoptedExecuteDeadlineMs > 0
-          ? adoptedExecuteDeadlineMs
-          : performance.now() + executeRecoveryGraceMs,
+        state.uncertainExecuteDeadlineMs,
       );
-    }
-    if (
-      typeof state.unaccountedAmbiguousExecutes === "number" &&
-      state.unaccountedAmbiguousExecutes > 0
-    ) {
-      uncertainExecute = true;
-      unaccountedAmbiguousExecutes += Math.floor(state.unaccountedAmbiguousExecutes);
-    } else if (
-      state.uncertainExecute &&
-      adoptedInterruptedCount === 0 &&
-      adoptedExecuteDeadlineMs === 0 &&
-      (state.inFlightExecutes?.length ?? 0) === 0
-    ) {
-      unaccountedAmbiguousExecutes += 1;
     }
     if (state.uncertainMutation) {
       uncertainMutation = true;
@@ -3377,7 +3322,6 @@ export function createRemoteJobTracker(input: {
       rawPending.then(
         () => {
           uncertainExecute = true;
-          unaccountedAmbiguousExecutes += 1;
           inheritedExecutes.delete(rawPending);
         },
         (reason) => {
@@ -3392,7 +3336,6 @@ export function createRemoteJobTracker(input: {
             uncertainExecuteDeadlineMs,
             inheritedDeadline > 0 ? inheritedDeadline : performance.now() + executeRecoveryGraceMs,
           );
-          unaccountedInterruptedExecutes += 1;
           inheritedExecutes.delete(rawPending);
         },
       );
@@ -3543,8 +3486,8 @@ export function createRemoteJobTracker(input: {
           );
         }
         for (const id of runningList.ids) {
-          recordDiscoveredRunningJob(id);
           targets.add(id);
+          setJobActive(id);
         }
         if (unsettledBeforeInitialDiscovery && !hasUnsettledExecutes()) {
           if (!hasBudget()) {
@@ -3568,8 +3511,8 @@ export function createRemoteJobTracker(input: {
               );
             }
             for (const id of postSettle.ids) {
-              recordDiscoveredRunningJob(id);
               targets.add(id);
+              setJobActive(id);
             }
           }
         }
@@ -3584,21 +3527,17 @@ export function createRemoteJobTracker(input: {
       if (performance.now() < uncertainExecuteDeadlineMs) return false;
       if (!hasBudget()) return false;
       const snapshotDeadlineMs = uncertainExecuteDeadlineMs;
-      const snapshotUnaccounted = unaccountedInterruptedExecutes;
       if (!(await probeRunnerControl(boundedTimeoutMs(3_000)))) {
         return false;
       }
       if (
         hasUnsettledExecutes() ||
         uncertainExecuteDeadlineMs !== snapshotDeadlineMs ||
-        unaccountedInterruptedExecutes !== snapshotUnaccounted ||
         lastCleanDiscoveryStartedAtMs < uncertainExecuteDeadlineMs ||
         performance.now() < uncertainExecuteDeadlineMs
       ) {
         return false;
       }
-      unaccountedInterruptedExecutes = 0;
-      unaccountedAmbiguousExecutes = 0;
       uncertainExecuteDeadlineMs = 0;
       return true;
     };
@@ -3737,7 +3676,7 @@ export function createRemoteJobTracker(input: {
           uncertainExecute = true;
         } else {
           for (const id of recheck.ids) {
-            recordDiscoveredRunningJob(id);
+            setJobActive(id);
             const wasConfirmed = confirmedIds.delete(id);
             unconfirmedIds.add(id);
             if (!actionableIdSet.has(id) && !wasConfirmed && !newlyDiscoveredSet.has(id)) {
@@ -3832,7 +3771,6 @@ export function createRemoteJobTracker(input: {
       }
       if (hadUncertainExecute) {
         uncertainExecute = false;
-        unaccountedAmbiguousExecutes = 0;
         lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
       }
       return {
@@ -3897,7 +3835,7 @@ export function createRemoteJobTracker(input: {
         }
         if (postSettle.available && postSettle.ok && postSettle.ids.length > 0) {
           for (const id of postSettle.ids) {
-            recordDiscoveredRunningJob(id);
+            setJobActive(id);
             confirmedIds.delete(id);
             unconfirmedIds.add(id);
           }
@@ -3934,7 +3872,6 @@ export function createRemoteJobTracker(input: {
       allUncertainResolved
     ) {
       uncertainExecute = false;
-      unaccountedAmbiguousExecutes = 0;
       lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
       return {
         attempted: true,
@@ -4035,7 +3972,6 @@ export function createRemoteJobTracker(input: {
         const deadline = performance.now() + executeRecoveryGraceMs;
         uncertainExecute = true;
         uncertainExecuteDeadlineMs = Math.max(uncertainExecuteDeadlineMs, deadline);
-        unaccountedInterruptedExecutes += 1;
         const err = new Error("Remote command execution was interrupted or timed out.");
         Object.defineProperty(err, EXECUTE_DEADLINE_SYMBOL, { value: deadline });
         entry.reject(err);

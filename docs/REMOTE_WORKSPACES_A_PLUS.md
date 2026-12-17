@@ -40,12 +40,13 @@ The runner must independently enforce project scope and deny access outside its 
    and a runner control probe succeeds, while definitive pre-execution rejections release immediately).
    Interrupted or transport-dropped command executions hold writer exclusion under the same
    runner contract until settled: webcodex v0.5.1 exposes no request-ID query or runner-side
-   lease, so each `run_shell`/`run_process` request is assumed to register at most one `wc_job_*`
-   (or finish synchronously) within the tool-timeout grace window. A complete empty `list_jobs`
-   before that grace window elapses does not release the lock; release requires either
-   discovering and confirming terminal state for a newly registered job per interrupted execute,
-   or a complete `list_jobs` started after the grace window elapses plus a successful runner
-   control probe (while definitive pre-execution rejections release immediately).
+   lease, so `list_jobs` cannot attribute a running `wc_job_*` to a specific interrupted request,
+   and each `run_shell`/`run_process` request is assumed to register any job (or finish
+   synchronously) within the tool-timeout grace window. Stops during the grace window still
+   discover and stop running jobs, but do not release the writer lock early; release requires a
+   complete `list_jobs` started after the grace window elapses, confirmation that all discovered
+   jobs are terminal, and a successful runner control probe (while definitive pre-execution
+   rejections release immediately).
 
 Keep deployment, runner upgrades and credentials outside the integration. Never restore
 the managed Hub, installer or deep integration removed by PR #22. Legacy placeholder

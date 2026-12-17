@@ -243,98 +243,115 @@ it("stops tracked active jobs via stop_job + observe_jobs and holds writer lock 
 it("discovers in-flight run_shell jobs via list_jobs when Stop aborts the synchronous call", async () => {
   let rejectInFlight!: (err: unknown) => void;
   const stoppedJobs: string[] = [];
-
-  const proxy = await connectWorkspace(binding, "tok", async (_url, init) => {
-    const req = JSON.parse(String(init?.body ?? "{}")) as {
-      id?: number;
-      method: string;
-      params?: { name?: string; arguments?: Record<string, unknown> };
-    };
-    if (req.method === "initialize") {
-      return Response.json(
-        {
+  let virtualNow = 10_000;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+  try {
+    const proxy = await connectWorkspace(
+      binding,
+      "tok",
+      async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: number;
+          method: string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        if (req.method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            },
+            { headers: { "mcp-session-id": "s2" } },
+          );
+        }
+        if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (req.method === "tools/list")
+          return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
+        const name = req.params?.name ?? "";
+        const args = req.params?.arguments ?? {};
+        if (name === "run_shell") {
+          return await new Promise<Response>((_resolve, reject) => {
+            rejectInFlight = reject;
+            init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+              once: true,
+            });
+          });
+        }
+        if (name === "call_runtime_tool" && args.tool === "list_jobs") {
+          const text =
+            stoppedJobs.length === 0 ? "wc_job_midflight | running | sleep 25" : "No jobs.\n";
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { content: [{ type: "text", text }] },
+          });
+        }
+        if (name === "stop_job") {
+          stoppedJobs.push(String(args.job_id));
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              content: [
+                { type: "text", text: `job_id: ${String(args.job_id)}\nstop_effect: requested` },
+              ],
+            },
+          });
+        }
+        if (name === "observe_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: "stopped; exit_code: -1\njob_id: wc_job_midflight\ncommand_execution_state: completed\n",
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({
           jsonrpc: "2.0",
           id: req.id,
-          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
-        },
-        { headers: { "mcp-session-id": "s2" } },
-      );
-    }
-    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
-    if (req.method === "tools/list")
-      return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
-    const name = req.params?.name ?? "";
-    const args = req.params?.arguments ?? {};
-    if (name === "run_shell") {
-      return await new Promise<Response>((_resolve, reject) => {
-        rejectInFlight = reject;
-        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-      });
-    }
-    if (name === "call_runtime_tool" && args.tool === "list_jobs") {
-      const text =
-        stoppedJobs.length === 0 ? "wc_job_midflight | running | sleep 25" : "No jobs.\n";
-      return Response.json({
-        jsonrpc: "2.0",
-        id: req.id,
-        result: { content: [{ type: "text", text }] },
-      });
-    }
-    if (name === "stop_job") {
-      stoppedJobs.push(String(args.job_id));
-      return Response.json({
-        jsonrpc: "2.0",
-        id: req.id,
-        result: {
-          content: [
-            { type: "text", text: `job_id: ${String(args.job_id)}\nstop_effect: requested` },
-          ],
-        },
-      });
-    }
-    if (name === "observe_jobs") {
-      return Response.json({
-        jsonrpc: "2.0",
-        id: req.id,
-        result: {
-          content: [
-            {
-              type: "text",
-              text: "stopped; exit_code: -1\njob_id: wc_job_midflight\ncommand_execution_state: completed\n",
-            },
-          ],
-        },
-      });
-    }
-    return Response.json({
-      jsonrpc: "2.0",
-      id: req.id,
-      result: { content: [{ type: "text", text: "==> query 0\n" }] },
+          result: { content: [{ type: "text", text: "==> query 0\n" }] },
+        });
+      },
+      { stopTimeoutMs: 1_000, executeRecoveryGraceMs: 2_000 },
+    );
+
+    const routes = new RemoteRoutes();
+    const threadId = ThreadId.make("thread-midflight");
+    const release = routes.bind(threadId, binding, proxy);
+
+    const pendingRunShell = proxy
+      .handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "sleep 25" } },
+      })
+      .catch((err) => err as Error);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const stopResult = await routes.prepareStop(threadId);
+    release();
+    await pendingRunShell.catch(() => rejectInFlight?.(new Error("done")));
+
+    expect(stopResult.attempted).toBe(true);
+    expect(stopResult.confirmed).toBe(false);
+    expect(stopResult.stoppedJobIds).toEqual(["wc_job_midflight"]);
+
+    virtualNow += 2_500;
+    expect(await routes.prepareStop(threadId)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
     });
-  });
-
-  const routes = new RemoteRoutes();
-  const threadId = ThreadId.make("thread-midflight");
-  const release = routes.bind(threadId, binding, proxy);
-
-  const pendingRunShell = proxy
-    .handle({
-      method: "tools/call",
-      params: { name: "run_shell", arguments: { command: "sleep 25" } },
-    })
-    .catch((err) => err as Error);
-  await Promise.resolve();
-  await Promise.resolve();
-
-  const stopResult = await routes.prepareStop(threadId);
-  release();
-  await pendingRunShell.catch(() => rejectInFlight?.(new Error("done")));
-
-  expect(stopResult).toEqual({
-    attempted: true,
-    confirmed: true,
-    stoppedJobIds: ["wc_job_midflight"],
-  });
+  } finally {
+    nowSpy.mockRestore();
+  }
 });
 
 effectIt.effect(
@@ -950,31 +967,39 @@ it("marks dropped execute transport calls uncertain and treats list_jobs JSON er
         result: { content: [{ type: "text", text: "==> query 0\n" }] },
       });
     },
-    { stopTimeoutMs: 1_000 },
+    { stopTimeoutMs: 1_000, executeRecoveryGraceMs: 2_000 },
   );
-  const routes = new RemoteRoutes();
-  const thread = ThreadId.make("thread-drop");
-  const rel = routes.bind(thread, binding, proxy);
-  await expect(
-    proxy.handle({
-      method: "tools/call",
-      params: { name: "run_shell", arguments: { command: "x" } },
-    }),
-  ).rejects.toThrow();
-  expect(proxy.hasPendingStopWork?.()).toBe(true);
+  let virtualNow = 10_000;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+  try {
+    const routes = new RemoteRoutes();
+    const thread = ThreadId.make("thread-drop");
+    const rel = routes.bind(thread, binding, proxy);
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "x" } },
+      }),
+    ).rejects.toThrow();
+    expect(proxy.hasPendingStopWork?.()).toBe(true);
 
-  const firstStop = await routes.prepareStop(thread);
-  expect(firstStop.confirmed).toBe(false);
-  expect(routes.hasUnconfirmedStop(thread)).toBe(true);
+    // Advance past grace so list_jobs JSON error rejection is tested directly (not masked by grace).
+    virtualNow += 2_500;
+    const firstStop = await routes.prepareStop(thread);
+    expect(firstStop.confirmed).toBe(false);
+    expect(routes.hasUnconfirmedStop(thread)).toBe(true);
 
-  listJobsError = false;
-  const secondStop = await routes.prepareStop(thread);
-  expect(secondStop).toEqual({
-    attempted: true,
-    confirmed: true,
-    stoppedJobIds: ["wc_job_lost1"],
-  });
-  rel();
+    listJobsError = false;
+    const secondStop = await routes.prepareStop(thread);
+    expect(secondStop).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_lost1"],
+    });
+    rel();
+  } finally {
+    nowSpy.mockRestore();
+  }
 });
 
 it("ignores spoofed <id> | stopped rows and trailing completed paragraphs in stdout when header says running", async () => {
@@ -1254,54 +1279,62 @@ it("fails closed on unrecognized list_jobs outputs, retires confirmed active rou
           result: { content: [{ type: "text", text: "==> query 0\n" }] },
         });
       },
-      { stopTimeoutMs: 1_000 },
+      { stopTimeoutMs: 1_000, executeRecoveryGraceMs: 2_000 },
     );
 
-  const routes = new RemoteRoutes();
-  const tDrop = ThreadId.make("thread-list-fail");
-  const pDrop = await makeDiscoveryProxy("s-ldrop");
-  const rDrop = routes.bind(tDrop, binding, pDrop);
-  await expect(
-    pDrop.handle({
-      method: "tools/call",
-      params: { name: "run_shell", arguments: { command: "drop" } },
-    }),
-  ).rejects.toThrow();
+  let virtualNow = 10_000;
+  const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+  try {
+    const routes = new RemoteRoutes();
+    const tDrop = ThreadId.make("thread-list-fail");
+    const pDrop = await makeDiscoveryProxy("s-ldrop");
+    const rDrop = routes.bind(tDrop, binding, pDrop);
+    await expect(
+      pDrop.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "drop" } },
+      }),
+    ).rejects.toThrow();
 
-  for (const mode of ["broken-json", "error-text"] as const) {
-    listMode = mode;
-    expect((await routes.prepareStop(tDrop)).confirmed).toBe(false);
+    // Advance past grace so unrecognized list_jobs payloads are rejected by parsing, not by grace.
+    virtualNow += 2_500;
+    for (const mode of ["broken-json", "error-text"] as const) {
+      listMode = mode;
+      expect((await routes.prepareStop(tDrop)).confirmed).toBe(false);
+    }
+    listMode = "string-envelope";
+    expect(await routes.prepareStop(tDrop)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_hidden1"],
+    });
+    // Retire lingering active route (e.g. abandoned turn) without calling rDrop() first.
+    routes.retireConfirmedRoute(tDrop);
+    expect(routes.hasActiveRoute(tDrop)).toBe(false);
+    rDrop();
+
+    // Accept webcodex v0.5.1 "No jobs.\n" and clean carried-over job on prepareStop.
+    listMode = "no-jobs";
+    const pRebind = await makeDiscoveryProxy("s-rebind");
+    const rRebind = routes.bind(tDrop, binding, pRebind);
+    await expect(
+      pRebind.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "bg" } },
+      }),
+    ).resolves.toBeDefined();
+    rRebind();
+    expect(routes.hasPendingStop(tDrop)).toBe(true);
+    const stopIdle = await routes.prepareStop(tDrop);
+    expect(stopIdle).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_idle1"],
+    });
+    expect(routes.hasPendingStop(tDrop)).toBe(false);
+  } finally {
+    nowSpy.mockRestore();
   }
-  listMode = "string-envelope";
-  expect(await routes.prepareStop(tDrop)).toEqual({
-    attempted: true,
-    confirmed: true,
-    stoppedJobIds: ["wc_job_hidden1"],
-  });
-  // Retire lingering active route (e.g. abandoned turn) without calling rDrop() first.
-  routes.retireConfirmedRoute(tDrop);
-  expect(routes.hasActiveRoute(tDrop)).toBe(false);
-  rDrop();
-
-  // Accept webcodex v0.5.1 "No jobs.\n" and clean carried-over job on prepareStop.
-  listMode = "no-jobs";
-  const pRebind = await makeDiscoveryProxy("s-rebind");
-  const rRebind = routes.bind(tDrop, binding, pRebind);
-  await expect(
-    pRebind.handle({
-      method: "tools/call",
-      params: { name: "run_shell", arguments: { command: "bg" } },
-    }),
-  ).resolves.toBeDefined();
-  rRebind();
-  expect(routes.hasPendingStop(tDrop)).toBe(true);
-  const stopIdle = await routes.prepareStop(tDrop);
-  expect(stopIdle).toEqual({
-    attempted: true,
-    confirmed: true,
-    stoppedJobIds: ["wc_job_idle1"],
-  });
-  expect(routes.hasPendingStop(tDrop)).toBe(false);
 });
 
 effectIt.effect("prepareRemoteStopEffect cleans carried-over jobs on idle thread stop", () =>
@@ -1586,6 +1619,11 @@ it("fails closed on empty/incomplete list_jobs and while an unresolved execute r
       }),
     ).rejects.toThrow();
 
+    listPayload = "No jobs.\n";
+    expect((await routes.prepareStop(threadEmpty)).confirmed).toBe(false);
+
+    // Advance past grace with a healthy probe before checking invalid/incomplete list_jobs payloads.
+    virtualNow += 2_500;
     for (const payload of [
       "",
       "{}",
@@ -1598,8 +1636,6 @@ it("fails closed on empty/incomplete list_jobs and while an unresolved execute r
       expect((await routes.prepareStop(threadEmpty)).confirmed).toBe(false);
     }
     listPayload = "No jobs.\n";
-    expect((await routes.prepareStop(threadEmpty)).confirmed).toBe(false);
-    virtualNow += 2_500;
     expect((await routes.prepareStop(threadEmpty)).confirmed).toBe(true);
     routes.retireConfirmedRoute(threadEmpty);
     relEmpty();
@@ -2002,26 +2038,36 @@ it("requires fresh post-settlement discovery when execute finishes during list_j
         result: { content: [{ type: "text", text: "==> query 0\n" }] },
       });
     },
-    { stopTimeoutMs: 1_000 },
+    { stopTimeoutMs: 1_000, executeRecoveryGraceMs: 2_000 },
   );
 
-  const routesA = new RemoteRoutes();
-  const threadA = ThreadId.make("thread-settle-during-list");
-  const relA = routesA.bind(threadA, binding, proxyA);
-  const execPromiseA = proxyA.handle({
-    method: "tools/call",
-    params: { name: "run_shell", arguments: { command: "hang-past-wait" } },
-  });
-  await execStartedPromise;
-  const stopResA = await routesA.prepareStop(threadA);
-  await expect(execPromiseA).rejects.toThrow();
-  expect(listCount).toBe(2);
-  expect(stopResA).toEqual({
-    attempted: true,
-    confirmed: true,
-    stoppedJobIds: ["wc_job_late_settle"],
-  });
-  relA();
+  let virtualNowA = 10_000;
+  const nowSpyA = vi.spyOn(performance, "now").mockImplementation(() => virtualNowA);
+  try {
+    const routesA = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-settle-during-list");
+    const relA = routesA.bind(threadA, binding, proxyA);
+    const execPromiseA = proxyA.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "hang-past-wait" } },
+    });
+    await execStartedPromise;
+    const stopResA = await routesA.prepareStop(threadA);
+    await expect(execPromiseA).rejects.toThrow();
+    expect(listCount).toBe(2);
+    expect(stopResA.attempted).toBe(true);
+    expect(stopResA.confirmed).toBe(false);
+    expect(stopResA.stoppedJobIds).toEqual(["wc_job_late_settle"]);
+    virtualNowA += 2_500;
+    expect(await routesA.prepareStop(threadA)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
+    });
+    relA();
+  } finally {
+    nowSpyA.mockRestore();
+  }
 
   // Part B: Same-thread handoff preserves unresolved execute promise and blocks other threads until settlement.
   let resolveHandoffExec!: () => void;
@@ -2270,6 +2316,11 @@ it("rejects post-blank-line multi-job stdout spoofing and contradictory list_job
         params: { name: "run_shell", arguments: { command: "drop" } },
       }),
     ).rejects.toThrow();
+    listText = "No jobs.\nmatched_count: 0\nexit_code: 0";
+    expect((await routes.prepareStop(tMeta)).confirmed).toBe(false);
+    // Advance past grace with a healthy probe so contradictory list_jobs payloads are tested directly.
+    virtualNowMeta += 2_500;
+    listCallIdx = 0;
     for (const payload of [
       "No jobs.\nexit_code: 1",
       "No jobs.\nmatched_count: 1",
@@ -2280,8 +2331,6 @@ it("rejects post-blank-line multi-job stdout spoofing and contradictory list_job
     }
     expect(listCallIdx).toBe(3);
     listText = "No jobs.\nmatched_count: 0\nexit_code: 0";
-    expect((await routes.prepareStop(tMeta)).confirmed).toBe(false);
-    virtualNowMeta += 2_500;
     expect((await routes.prepareStop(tMeta)).confirmed).toBe(true);
     relMeta();
   } finally {
@@ -2649,22 +2698,29 @@ it("incorporates newly discovered running jobs during recheck, tracks in-flight 
         result: { content: [{ type: "text", text: "==> query 0\n" }] },
       });
     },
-    { stopTimeoutMs: 1_000 },
+    { stopTimeoutMs: 1_000, executeRecoveryGraceMs: 2_000 },
   );
 
-  const tDisc = ThreadId.make("thread-recheck-disc");
-  const relDisc = routes.bind(tDisc, binding, proxyRecheck);
-  await expect(
-    proxyRecheck.handle({
-      method: "tools/call",
-      params: { name: "run_shell", arguments: { command: "drop" } },
-    }),
-  ).rejects.toThrow();
-  const resDisc = await routes.prepareStop(tDisc);
-  expect(resDisc.confirmed).toBe(true);
-  expect(stopTargetsCalled).toEqual(["wc_job_disc_a", "wc_job_disc_b"]);
-  expect(resDisc.stoppedJobIds).toEqual(["wc_job_disc_a", "wc_job_disc_b"]);
-  relDisc();
+  let virtualNowDisc = 10_000;
+  const nowSpyDisc = vi.spyOn(performance, "now").mockImplementation(() => virtualNowDisc);
+  try {
+    const tDisc = ThreadId.make("thread-recheck-disc");
+    const relDisc = routes.bind(tDisc, binding, proxyRecheck);
+    await expect(
+      proxyRecheck.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "drop" } },
+      }),
+    ).rejects.toThrow();
+    virtualNowDisc += 2_500;
+    const resDisc = await routes.prepareStop(tDisc);
+    expect(resDisc.confirmed).toBe(true);
+    expect(stopTargetsCalled).toEqual(["wc_job_disc_a", "wc_job_disc_b"]);
+    expect(resDisc.stoppedJobIds).toEqual(["wc_job_disc_a", "wc_job_disc_b"]);
+    relDisc();
+  } finally {
+    nowSpyDisc.mockRestore();
+  }
 
   // 2. Active execute output without a recognized wc_job_* ID still marks tracker uncertain.
   const proxyNoId = await connectWorkspace(
@@ -13580,82 +13636,170 @@ it("holds writer exclusion for interrupted remote executes across an empty list_
   const textResult = (id: number | undefined, text: string) =>
     Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });
 
-  // 1. Cancel an in-flight execute, return one empty list_jobs, then the job appears.
-  //    The exclusive writer lock must stay held throughout until the job is stopped and confirmed terminal.
-  let listJobsPhase: "empty" | "appeared" | "stopped" = "empty";
-  let execStarted!: () => void;
-  const execStartedPromise = new Promise<void>((res) => {
-    execStarted = res;
-  });
-  const makeDelayedRegProxy = (sessionId: string) =>
-    makeMockProxy(sessionId, async (name, args, id, signal) => {
-      if (name === "run_shell") {
-        return await new Promise<Response>((_resolve, reject) => {
-          execStarted();
-          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-        });
-      }
-      if (name === "call_runtime_tool" && args.tool === "list_jobs") {
-        return textResult(
-          id,
-          listJobsPhase === "appeared" ? "wc_job_late_reg | running | sleep 30" : "No jobs.\n",
-        );
-      }
-      if (name === "stop_job") {
-        listJobsPhase = "stopped";
-        return textResult(id, "stop_effect: requested");
-      }
-      if (name === "observe_jobs") {
-        return textResult(
-          id,
-          "stopped; exit_code: -1\njob_id: wc_job_late_reg\ncommand_execution_state: completed\n",
-        );
-      }
-      return textResult(id, "==> query 0\n");
-    });
-
-  const thread1 = ThreadId.make("thread-interrupted-late-reg-1");
-  const thread2 = ThreadId.make("thread-interrupted-late-reg-2");
-  const proxy1 = await makeDelayedRegProxy("s-late-reg-1");
-  const proxy2 = await makeDelayedRegProxy("s-late-reg-2");
-  const rel1 = routes.bind(thread1, binding, proxy1);
-
-  const inFlightExec = proxy1
-    .handle({
-      method: "tools/call",
-      params: { name: "run_shell", arguments: { command: "sleep 30" } },
-    })
-    .catch((err) => err as Error);
-  await execStartedPromise;
-
-  const firstStop = await routes.prepareStop(thread1);
-  await inFlightExec;
-  expect(firstStop.confirmed).toBe(false);
-  expect(firstStop.stoppedJobIds).toEqual([]);
-  expect(routes.hasPendingStop(thread1)).toBe(true);
-  expect(routes.hasUnconfirmedStop(thread1)).toBe(true);
-
-  rel1();
-  expect(() => routes.bind(thread2, binding, proxy2)).toThrow(/busy/i);
-  expect(() => routes.bind(thread1, binding, proxy2)).toThrow(/busy/i);
-
-  listJobsPhase = "appeared";
-  expect(await routes.prepareStop(thread1)).toEqual({
-    attempted: true,
-    confirmed: true,
-    stoppedJobIds: ["wc_job_late_reg"],
-  });
-  expect(routes.hasPendingStop(thread1)).toBe(false);
-  const rel2 = routes.bind(thread2, binding, proxy2);
-  rel2();
-  proxy1.close();
-  proxy2.close();
-
-  // 2. No job appears: lock stays held through grace, rejects a list_jobs started before deadline,
-  //    requires a healthy tools/list probe after grace elapses, then releases.
   let virtualNow = 20_000;
   const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
   try {
+    // 1. Cancel an in-flight execute, return one empty list_jobs, then the job appears.
+    //    The exclusive writer lock must stay held throughout until the job is stopped and grace + probe settle.
+    let listJobsPhase: "empty" | "appeared" | "stopped" = "empty";
+    let execStarted!: () => void;
+    const execStartedPromise = new Promise<void>((res) => {
+      execStarted = res;
+    });
+    const makeDelayedRegProxy = (sessionId: string) =>
+      makeMockProxy(
+        sessionId,
+        async (name, args, id, signal) => {
+          if (name === "run_shell") {
+            return await new Promise<Response>((_resolve, reject) => {
+              execStarted();
+              signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            });
+          }
+          if (name === "call_runtime_tool" && args.tool === "list_jobs") {
+            return textResult(
+              id,
+              listJobsPhase === "appeared" ? "wc_job_late_reg | running | sleep 30" : "No jobs.\n",
+            );
+          }
+          if (name === "stop_job") {
+            listJobsPhase = "stopped";
+            return textResult(id, "stop_effect: requested");
+          }
+          if (name === "observe_jobs") {
+            return textResult(
+              id,
+              "stopped; exit_code: -1\njob_id: wc_job_late_reg\ncommand_execution_state: completed\n",
+            );
+          }
+          return textResult(id, "==> query 0\n");
+        },
+        { executeRecoveryGraceMs: 2_000 },
+      );
+
+    const thread1 = ThreadId.make("thread-interrupted-late-reg-1");
+    const thread2 = ThreadId.make("thread-interrupted-late-reg-2");
+    const proxy1 = await makeDelayedRegProxy("s-late-reg-1");
+    const proxy2 = await makeDelayedRegProxy("s-late-reg-2");
+    const rel1 = routes.bind(thread1, binding, proxy1);
+
+    const inFlightExec = proxy1
+      .handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "sleep 30" } },
+      })
+      .catch((err) => err as Error);
+    await execStartedPromise;
+
+    const firstStop = await routes.prepareStop(thread1);
+    await inFlightExec;
+    expect(firstStop.confirmed).toBe(false);
+    expect(firstStop.stoppedJobIds).toEqual([]);
+    expect(routes.hasPendingStop(thread1)).toBe(true);
+    expect(routes.hasUnconfirmedStop(thread1)).toBe(true);
+
+    rel1();
+    expect(() => routes.bind(thread2, binding, proxy2)).toThrow(/busy/i);
+    expect(() => routes.bind(thread1, binding, proxy2)).toThrow(/busy/i);
+
+    listJobsPhase = "appeared";
+    const secondStopDuringGrace = await routes.prepareStop(thread1);
+    expect(secondStopDuringGrace.confirmed).toBe(false);
+    expect(secondStopDuringGrace.stoppedJobIds).toEqual(["wc_job_late_reg"]);
+    expect(() => routes.bind(thread2, binding, proxy2)).toThrow(/busy/i);
+
+    virtualNow += 2_500;
+    expect(await routes.prepareStop(thread1)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
+    });
+    expect(routes.hasPendingStop(thread1)).toBe(false);
+    const rel2 = routes.bind(thread2, binding, proxy2);
+    rel2();
+    proxy1.close();
+    proxy2.close();
+
+    // 1b. Stopping an unseen pre-existing project job during grace must NOT release the lock while the
+    //     interrupted command is still waiting to register its own job.
+    let lateAfterPreexisting = false;
+    const stoppedUnseenSet = new Set<string>();
+    let unseenExecStarted!: () => void;
+    const unseenExecStartedPromise = new Promise<void>((res) => {
+      unseenExecStarted = res;
+    });
+    const makeUnseenPreexistingProxy = (sessionId: string) =>
+      makeMockProxy(
+        sessionId,
+        async (name, args, id, signal) => {
+          if (name === "run_shell") {
+            return await new Promise<Response>((_resolve, reject) => {
+              unseenExecStarted();
+              signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            });
+          }
+          if (name === "call_runtime_tool" && args.tool === "list_jobs") {
+            const rows: string[] = [];
+            if (!stoppedUnseenSet.has("wc_job_preexisting")) {
+              rows.push("wc_job_preexisting | running | sleep 99");
+            }
+            if (lateAfterPreexisting && !stoppedUnseenSet.has("wc_job_late_after_preexisting")) {
+              rows.push("wc_job_late_after_preexisting | running | sleep 30");
+            }
+            return textResult(id, rows.length > 0 ? rows.join("\n") : "No jobs.\n");
+          }
+          if (name === "stop_job") {
+            stoppedUnseenSet.add(String(args.job_id));
+            return textResult(id, "stop_effect: requested");
+          }
+          if (name === "observe_jobs") {
+            const item = (args.items as Array<{ job_id: string }>)[0]!;
+            return textResult(
+              id,
+              `stopped; exit_code: -1\njob_id: ${item.job_id}\ncommand_execution_state: completed\n`,
+            );
+          }
+          return textResult(id, "==> query 0\n");
+        },
+        { executeRecoveryGraceMs: 2_000 },
+      );
+
+    const tUnseen = ThreadId.make("thread-unseen-preexisting-1");
+    const tUnseenOther = ThreadId.make("thread-unseen-preexisting-2");
+    const pUnseen = await makeUnseenPreexistingProxy("s-unseen-preexisting-1");
+    const pUnseenOther = await makeUnseenPreexistingProxy("s-unseen-preexisting-2");
+    const relUnseen = routes.bind(tUnseen, binding, pUnseen);
+    const pendingUnseenExec = pUnseen
+      .handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "late-register" } },
+      })
+      .catch((err) => err as Error);
+    await unseenExecStartedPromise;
+
+    const stopPreexisting = await routes.prepareStop(tUnseen);
+    await pendingUnseenExec;
+    expect(stopPreexisting.confirmed).toBe(false);
+    expect(stopPreexisting.stoppedJobIds).toEqual(["wc_job_preexisting"]);
+    relUnseen();
+    expect(() => routes.bind(tUnseenOther, binding, pUnseenOther)).toThrow(/busy/i);
+
+    // The interrupted command now registers its job; post-grace Stop discovers, stops it, and releases the lock.
+    lateAfterPreexisting = true;
+    virtualNow += 2_500;
+    expect(await routes.prepareStop(tUnseen)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_late_after_preexisting"],
+    });
+    const relUnseenOther = routes.bind(tUnseenOther, binding, pUnseenOther);
+    relUnseenOther();
+    pUnseen.close();
+    pUnseenOther.close();
+
+    // 2. No job appears: lock stays held through grace, rejects a list_jobs started before deadline,
+    //    requires a healthy tools/list probe after grace elapses, then releases.
+    virtualNow = 30_000;
     let probeShouldFail = false;
     let advanceDuringListJobs = 0;
     let graceExecStarted!: () => void;
@@ -13702,8 +13846,8 @@ it("holds writer exclusion for interrupted remote executes across an empty list_
     relGrace();
     expect(() => routes.bind(tOther, binding, pOther)).toThrow(/busy/i);
 
-    // list_jobs started before deadline (21_950 < 22_000) and finishing after (22_050) must not release.
-    virtualNow = 21_950;
+    // list_jobs started before deadline (31_950 < 32_000) and finishing after (32_050) must not release.
+    virtualNow = 31_950;
     advanceDuringListJobs = 100;
     expect((await routes.prepareStop(tGrace)).confirmed).toBe(false);
     expect(() => routes.bind(tOther, binding, pOther)).toThrow(/busy/i);
@@ -13789,6 +13933,7 @@ it("holds writer exclusion for interrupted remote executes across an empty list_
     expect(() => routes.bind(tOther, binding, pKnown)).toThrow(/busy/i);
 
     secondJobAppeared = true;
+    virtualNow += 2_500;
     expect(await routes.prepareStop(tKnown)).toEqual({
       attempted: true,
       confirmed: true,
