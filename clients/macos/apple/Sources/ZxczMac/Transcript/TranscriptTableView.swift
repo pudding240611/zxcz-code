@@ -97,8 +97,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
 final class TranscriptScrollView: NSScrollView {
     var onLiveWidthChange: ((CGFloat) -> Void)?
     var onWidthChange: ((CGFloat) -> Void)?
-    var onWillResizeViewportHeight: (() -> Void)?
-    var onDidResizeViewportHeight: ((CGFloat) -> Void)?
+    var onViewportResizePass: ((_ performResize: () -> Void) -> Void)?
     private var lastWidth: CGFloat = 0
     private var debounceWorkItem: DispatchWorkItem?
     var simulateInLiveResize = false
@@ -107,13 +106,22 @@ final class TranscriptScrollView: NSScrollView {
 
     override func setFrameSize(_ newSize: NSSize) {
         let heightChanged = frame.height > 1 && newSize.height > 1 && abs(newSize.height - frame.height) > 0.5
-        if heightChanged { onWillResizeViewportHeight?() }
-        super.setFrameSize(newSize)
-        if heightChanged { onDidResizeViewportHeight?(contentSize.height) }
+        if heightChanged, let pass = onViewportResizePass {
+            pass {
+                super.setFrameSize(newSize)
+                self.tile()
+            }
+        } else {
+            super.setFrameSize(newSize)
+        }
     }
 
     override func layout() {
-        super.layout()
+        if let pass = onViewportResizePass {
+            pass { super.layout() }
+        } else {
+            super.layout()
+        }
         let width = contentSize.width
         if let col = (documentView as? NSTableView)?.tableColumns.first, width > 1 {
             let target = max(200, width)
@@ -172,14 +180,20 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     private var expandedOverrides: [String: Bool] = [:]
     private var stickyExpandedThinkingIds: Set<String> = []
-    private var pendingRefinementRows = IndexSet()
+    private var pendingRefinementItemIds: Set<String> = []
     private var refinementScheduled = false
+    private(set) var lastRefinedRowCount = 0
+    var pendingRefinementCount: Int { pendingRefinementItemIds.count }
     private var transientLiveHeights: [String: CGFloat] = [:]
     private var isInTransientLiveResize = false
     private var lastLiveReflowWidth: CGFloat = 0
     private var programmaticScrollDepth = 0
-    private var isProgrammaticScroll: Bool { programmaticScrollDepth > 0 }
+    private var activeAnimatedScrolls = 0
+    private var scrollGeneration: UInt64 = 0
+    var isProgrammaticScroll: Bool { programmaticScrollDepth > 0 || activeAnimatedScrolls > 0 }
     private var lastContentWidth = 0
+    private var previousBoundsMinY: CGFloat = 0
+    private var lastScrollMovedUp = false
     private var lastReportedPinned = true
     private var lastScrollToLatestToken = 0
 
@@ -215,12 +229,16 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         if let tsv = scrollView as? TranscriptScrollView {
             tsv.onLiveWidthChange = { [weak self] in self?.handleLiveWidthChange($0) }
             tsv.onWidthChange = { [weak self] in self?.handleWidthChange($0) }
-            tsv.onWillResizeViewportHeight = { [weak self] in self?.programmaticScrollDepth += 1 }
-            tsv.onDidResizeViewportHeight = { [weak self] _ in
-                guard let self else { return }
-                defer { self.programmaticScrollDepth = max(0, self.programmaticScrollDepth - 1) }
-                if self.tailFollow.isPinnedToBottom && !self.entries.isEmpty {
-                    self.scrollToBottomImmediate()
+            tsv.onViewportResizePass = { [weak self] performResize in
+                guard let self else { performResize(); return }
+                let wasPinned = self.tailFollow.isPinnedToBottom
+                let prevContentH = self.scrollView?.contentView.bounds.height ?? 0
+                self.withProgrammaticScroll {
+                    performResize()
+                    let nextContentH = self.scrollView?.contentView.bounds.height ?? 0
+                    if wasPinned, !self.entries.isEmpty, prevContentH > 1, nextContentH > 1, abs(nextContentH - prevContentH) > 0.5 {
+                        self.scrollToBottomImmediate()
+                    }
                 }
             }
         }
@@ -277,6 +295,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 if !prevEntries.isEmpty {
                     let prevIds = Set(prevEntries.map(\.itemId))
                     if !nextEntries.contains(where: { prevIds.contains($0.itemId) }) {
+                        scrollGeneration &+= 1
+                        activeAnimatedScrolls = 0
                         tailFollow.resetForThreadSwitch()
                         expandedOverrides.removeAll(keepingCapacity: true)
                         stickyExpandedThinkingIds.removeAll(keepingCapacity: true)
@@ -286,7 +306,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                         reportPinnedIfNeeded(true)
                     }
                 }
-                pendingRefinementRows.removeAll()
+                pendingRefinementItemIds.removeAll()
                 transientLiveHeights.removeAll(keepingCapacity: true)
                 entries = nextEntries
                 fullReloadCount += 1
@@ -302,6 +322,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     let id = prevEntries[i].itemId
                     heightCache.invalidate(itemId: id)
                     renderCache.invalidate(itemId: id)
+                    pendingRefinementItemIds.remove(id)
                     transientLiveHeights.removeValue(forKey: id)
                     expandedOverrides.removeValue(forKey: id)
                     stickyExpandedThinkingIds.remove(id)
@@ -309,6 +330,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 for i in updated where i < nextEntries.count {
                     let entry = nextEntries[i]
                     heightCache.invalidate(itemId: entry.itemId)
+                    pendingRefinementItemIds.remove(entry.itemId)
                     if isInTransientLiveResize {
                         transientLiveHeights[entry.itemId] = TranscriptRowRenderer.computeExactHeight(
                             entry: entry, contentWidth: lastLiveReflowWidth, style: style, expanded: isExpanded(for: entry.row),
@@ -370,23 +392,40 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         guard let scrollView, let tableView, !entries.isEmpty else { return }
         tableView.tile()
         let targetY = bottomOriginY()
-        if animated {
-            programmaticScrollDepth += 1
+        if animated, scrollView.window != nil {
+            activeAnimatedScrolls += 1
+            let gen = scrollGeneration
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.16; ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
             }, completionHandler: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.programmaticScrollDepth = max(0, self.programmaticScrollDepth - 1)
-                    if let sv = self.scrollView { sv.reflectScrolledClipView(sv.contentView) }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self?.completeAnimatedScroll(generation: gen) }
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { self?.completeAnimatedScroll(generation: gen) }
+                    }
                 }
             })
         } else {
             withProgrammaticScroll {
                 scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
                 scrollView.reflectScrolledClipView(scrollView.contentView)
+                previousBoundsMinY = scrollView.contentView.bounds.minY
+                lastScrollMovedUp = false
             }
+        }
+    }
+
+    private func completeAnimatedScroll(generation gen: UInt64) {
+        guard scrollGeneration == gen else { return }
+        activeAnimatedScrolls = max(0, activeAnimatedScrolls - 1)
+        if tailFollow.isPinnedToBottom, !entries.isEmpty {
+            withProgrammaticScroll { scrollToBottomImmediate() }
+        } else if let sv = scrollView {
+            sv.reflectScrolledClipView(sv.contentView)
+            previousBoundsMinY = sv.contentView.bounds.minY
+            lastScrollMovedUp = false
         }
     }
 
@@ -426,6 +465,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         guard bucket != lastContentWidth || hadLiveResize else { return }
         lastContentWidth = bucket
         widthChangeCount += 1
+        pendingRefinementItemIds.removeAll()
         guard let tableView, !entries.isEmpty else { return }
         let wasPinned = tailFollow.isPinnedToBottom
         let width = CGFloat(bucket)
@@ -464,6 +504,13 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     @objc func clipViewBoundsDidChange(_ notification: Notification) {
         guard let scrollView, let docView = scrollView.documentView else { return }
+        if !isProgrammaticScroll {
+            let curMinY = scrollView.contentView.bounds.minY
+            if abs(curMinY - previousBoundsMinY) > 0.5 {
+                lastScrollMovedUp = curMinY < previousBoundsMinY
+                previousBoundsMinY = curMinY
+            }
+        }
         let changed = tailFollow.observeScroll(
             visibleMaxY: scrollView.contentView.bounds.maxY,
             documentHeight: docView.frame.height,
@@ -510,14 +557,17 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         if !isInTransientLiveResize {
             let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded)
             if heightCache.peek(for: key) == nil {
+                let currentRect = tableView.rect(ofRow: row)
+                let currentRowH = currentRect.height > 0
+                    ? max(0, currentRect.height - tableView.intercellSpacing.height)
+                    : TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded)
                 let exact = TranscriptRowRenderer.computeExactHeight(
                     entry: entry, contentWidth: CGFloat(key.width), style: style, expanded: expanded,
                     renderMarkdown: renderMarkdown, renderCache: renderCache
                 )
                 heightCache.store(exact, for: key)
-                let currentH = tableView.rect(ofRow: row).height
-                if currentH > 0, abs(exact - currentH) > 1.0 {
-                    scheduleHeightRefinement(forRow: row)
+                if abs(exact - currentRowH) > 0.5 {
+                    scheduleHeightRefinement(forItemId: entry.itemId)
                 }
             }
         }
@@ -532,10 +582,10 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             cell.configure(entry: entry, style: style, renderMarkdown: renderMarkdown, renderCache: renderCache); return cell
         case .thinking:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptThinkingCellView) ?? TranscriptThinkingCellView(identifier: id)
-            cell.configure(row: item, style: style, expanded: expanded, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
+            cell.configure(entry: entry, style: style, expanded: expanded, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
         case .tool:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptToolCellView) ?? TranscriptToolCellView(identifier: id)
-            cell.configure(row: item, style: style, expanded: expanded, renderCache: renderCache, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
+            cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
         case .checkpoint:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptCheckpointCellView) ?? TranscriptCheckpointCellView(identifier: id)
             cell.configure(row: item, style: style); return cell
@@ -545,8 +595,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         }
     }
 
-    private func scheduleHeightRefinement(forRow row: Int) {
-        pendingRefinementRows.insert(row)
+    private func scheduleHeightRefinement(forItemId itemId: String) {
+        pendingRefinementItemIds.insert(itemId)
         guard !refinementScheduled else { return }
         refinementScheduled = true
         DispatchQueue.main.async { [weak self] in self?.flushPendingHeightRefinements() }
@@ -554,34 +604,79 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func flushPendingHeightRefinements() {
         refinementScheduled = false
-        guard let tableView, let scrollView, !pendingRefinementRows.isEmpty, !entries.isEmpty else {
-            pendingRefinementRows.removeAll(); return
+        guard let tableView, let scrollView, !pendingRefinementItemIds.isEmpty, !entries.isEmpty else {
+            pendingRefinementItemIds.removeAll()
+            return
         }
-        var batch = pendingRefinementRows
-        pendingRefinementRows.removeAll()
-        batch.formIntersection(IndexSet(integersIn: 0..<entries.count))
+        let pendingIds = pendingRefinementItemIds
+        pendingRefinementItemIds.removeAll()
+        var batch = IndexSet()
+        for (idx, entry) in entries.enumerated() where pendingIds.contains(entry.itemId) {
+            batch.insert(idx)
+        }
         guard !batch.isEmpty else { return }
+        lastRefinedRowCount = batch.count
 
         let wasPinned = tailFollow.isPinnedToBottom
         let prevMinY = scrollView.contentView.bounds.minY
-        var deltaAbove: CGFloat = 0
+        let movedUp = lastScrollMovedUp
+        var anchorRow: Int?
+        var oldAnchorMinY: CGFloat = 0
+        var fallbackDeltaAbove: CGFloat = 0
+
         if !wasPinned {
-            for r in batch {
-                let oldRect = tableView.rect(ofRow: r)
-                if oldRect.maxY <= prevMinY + 1 {
-                    let exact = self.tableView(tableView, heightOfRow: r)
-                    deltaAbove += (exact - oldRect.height)
+            let clipRect = tableView.convert(scrollView.contentView.bounds, from: scrollView.contentView)
+                .intersection(tableView.bounds)
+            if !clipRect.isEmpty {
+                let vis = tableView.rows(in: clipRect)
+                if vis.location >= 0, vis.length > 0 {
+                    let visStart = vis.location
+                    let visEnd = min(entries.count, vis.location + vis.length)
+                    if visStart < visEnd {
+                        let visibleBatch = batch.intersection(IndexSet(integersIn: visStart..<visEnd))
+                        let chosen: Int
+                        if movedUp, let lastRefined = visibleBatch.last, lastRefined + 1 < visEnd {
+                            chosen = lastRefined + 1
+                        } else if let firstRefined = visibleBatch.first, let lastRefined = visibleBatch.last {
+                            let cleanPrefix = firstRefined - visStart
+                            let suffixStart = lastRefined + 1
+                            let cleanSuffix = max(0, visEnd - suffixStart)
+                            chosen = (cleanSuffix > cleanPrefix && suffixStart < visEnd) ? suffixStart : visStart
+                        } else {
+                            chosen = visStart
+                        }
+                        anchorRow = chosen
+                        oldAnchorMinY = tableView.rect(ofRow: chosen).minY
+                    }
+                }
+            }
+            if anchorRow == nil {
+                let spacing = tableView.intercellSpacing.height
+                for r in batch {
+                    let oldRect = tableView.rect(ofRow: r)
+                    if oldRect.maxY <= prevMinY + 1 {
+                        let oldRowH = max(0, oldRect.height - spacing)
+                        let exact = self.tableView(tableView, heightOfRow: r)
+                        fallbackDeltaAbove += (exact - oldRowH)
+                    }
                 }
             }
         }
+
         withProgrammaticScroll {
             withoutAnimation { tableView.noteHeightOfRows(withIndexesChanged: batch) }
             if wasPinned {
-                scrollToBottomImmediate()
-            } else if abs(deltaAbove) > 0.5 {
-                let nextY = max(-scrollView.contentInsets.top, prevMinY + deltaAbove)
-                scrollView.contentView.scroll(to: NSPoint(x: 0, y: nextY))
-                scrollView.reflectScrolledClipView(scrollView.contentView)
+                if activeAnimatedScrolls == 0 {
+                    scrollToBottomImmediate()
+                }
+            } else {
+                let delta = anchorRow.map { tableView.rect(ofRow: $0).minY - oldAnchorMinY } ?? fallbackDeltaAbove
+                if abs(delta) > 0.5 {
+                    let nextY = max(-scrollView.contentInsets.top, prevMinY + delta)
+                    scrollView.contentView.scroll(to: NSPoint(x: 0, y: nextY))
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+                previousBoundsMinY = scrollView.contentView.bounds.minY
             }
         }
     }
@@ -610,7 +705,14 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         tableView.enumerateAvailableRowViews { _, row in
             if row >= 0 && row < self.entries.count { set.insert(row) }
         }
-        let rect = tableView.preparedContentRect.union(tableView.visibleRect)
+        var rect = tableView.preparedContentRect.union(tableView.visibleRect)
+        if let scrollView {
+            let clipRect = tableView.convert(scrollView.contentView.bounds, from: scrollView.contentView)
+                .intersection(tableView.bounds)
+            if !clipRect.isEmpty {
+                rect = rect.isEmpty ? clipRect : rect.union(clipRect)
+            }
+        }
         if !rect.isEmpty {
             let r = tableView.rows(in: rect)
             if r.location >= 0, r.length > 0 {
@@ -635,6 +737,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         tableView.tile()
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: bottomOriginY()))
         scrollView.reflectScrolledClipView(scrollView.contentView)
+        previousBoundsMinY = scrollView.contentView.bounds.minY
+        lastScrollMovedUp = false
     }
 
     private func bottomOriginY() -> CGFloat {

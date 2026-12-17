@@ -79,13 +79,21 @@ class TranscriptBaseCellView: NSTableCellView {
     }
 
     static func makeProseTextView() -> NSTextView {
-        let tv = NSTextView(frame: .zero)
+        let storage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        storage.addLayoutManager(layoutManager)
+        let container = NSTextContainer()
+        container.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        layoutManager.addTextContainer(container)
+
+        let tv = NSTextView(frame: .zero, textContainer: container)
         tv.isEditable = false; tv.isSelectable = true; tv.isRichText = true
         tv.importsGraphics = false; tv.allowsUndo = false; tv.drawsBackground = false
         tv.isVerticallyResizable = false; tv.isHorizontallyResizable = false
         tv.textContainerInset = .zero
-        tv.textContainer?.lineFragmentPadding = 0
-        tv.textContainer?.widthTracksTextView = false
         tv.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         return tv
     }
@@ -231,6 +239,11 @@ final class TranscriptCodeCardView: NSView {
         scrollView.contentView.scroll(to: point)
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
+    func resetForReuse() {
+        copyButton.reset()
+        lastOwnerItemId = nil
+        scrollContent(to: .zero)
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -350,6 +363,14 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        lastKey = nil
+        for view in segmentViews {
+            (view as? TranscriptCodeCardView)?.resetForReuse()
+        }
+    }
 
     func configure(
         entry: TranscriptRowEntry,
@@ -486,9 +507,13 @@ final class TranscriptThinkingCellView: TranscriptBaseCellView {
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
     func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle, expanded: Bool, onToggleExpand: @escaping (String) -> Void) {
+        configure(entry: TranscriptRowEntry(row: row), style: style, expanded: expanded, onToggleExpand: onToggleExpand)
+    }
+
+    func configure(entry: TranscriptRowEntry, style: TranscriptRenderStyle, expanded: Bool, onToggleExpand: @escaping (String) -> Void) {
+        let row = entry.row
         itemId = row.itemId; self.expanded = expanded; self.onToggleExpand = onToggleExpand
-        let body = TranscriptRowRenderer.combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines)
-        hasBody = !body.isEmpty
+        hasBody = entry.metrics.hasNonEmptyBody
 
         if row.streaming {
             Self.setSymbol(chevronView, name: "ellipsis.circle", size: 10.5, weight: .medium, color: style.accentNSColor)
@@ -498,7 +523,7 @@ final class TranscriptThinkingCellView: TranscriptBaseCellView {
             titleLabel.stringValue = "Thought"
         }
 
-        if !expanded, let preview = TranscriptRowRenderer.firstNonEmptyLine(of: body) {
+        if !expanded, hasBody, let preview = TranscriptRowRenderer.previewLine(for: row) {
             previewLabel.stringValue = preview; previewLabel.isHidden = false
         } else {
             previewLabel.stringValue = ""; previewLabel.isHidden = true
@@ -508,6 +533,7 @@ final class TranscriptThinkingCellView: TranscriptBaseCellView {
         let showBody = expanded && hasBody
         leftRail.isHidden = !showBody; bodyTextView.isHidden = !showBody
         if showBody {
+            let body = TranscriptRowRenderer.combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines)
             Self.styleLayer(leftRail, bg: NSColor.separatorColor.withAlphaComponent(0.75), radius: 1, isDark: style.isDark)
             bodyTextView.textStorage?.setAttributedString(TranscriptRowRenderer.styledText(body, font: .systemFont(ofSize: max(CGFloat(style.proseFontSize) - 1, 11)), color: .secondaryLabelColor, lineSpacing: 4))
         }
@@ -596,10 +622,20 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
         renderCache: TranscriptRenderCache,
         onToggleExpand: @escaping (String) -> Void
     ) {
+        configure(entry: TranscriptRowEntry(row: row), style: style, expanded: expanded, renderCache: renderCache, onToggleExpand: onToggleExpand)
+    }
+
+    func configure(
+        entry: TranscriptRowEntry,
+        style: TranscriptRenderStyle,
+        expanded: Bool,
+        renderCache: TranscriptRenderCache,
+        onToggleExpand: @escaping (String) -> Void
+    ) {
+        let row = entry.row
         itemId = row.itemId; self.expanded = expanded; self.onToggleExpand = onToggleExpand
         let app = TranscriptRowRenderer.toolAppearance(for: row)
-        let body = TranscriptRowRenderer.combinedBody(for: row)
-        hasBody = !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        hasBody = entry.metrics.hasNonEmptyBody
 
         let statusLower = (row.status ?? "").lowercased()
         if row.streaming || ["running", "in_progress", "pending"].contains(statusLower) {
@@ -620,7 +656,7 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
             secondaryLabel.stringValue = ""; secondaryLabel.isHidden = true
         }
 
-        if !expanded, let preview = TranscriptRowRenderer.firstNonEmptyLine(of: body), preview != app.label {
+        if !expanded, hasBody, let preview = TranscriptRowRenderer.previewLine(for: row), preview != app.label {
             previewLabel.stringValue = preview; previewLabel.isHidden = false
         } else {
             previewLabel.stringValue = ""; previewLabel.isHidden = true
@@ -634,6 +670,7 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
         let showDrawer = expanded && hasBody
         drawerBox.isHidden = !showDrawer
         if showDrawer {
+            let body = TranscriptRowRenderer.combinedBody(for: row)
             if lastDrawerItemId != row.itemId {
                 lastDrawerItemId = row.itemId
                 scrollDrawer(to: .zero)

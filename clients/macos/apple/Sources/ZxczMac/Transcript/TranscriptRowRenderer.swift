@@ -84,7 +84,7 @@ final class TranscriptLRUCache<Key: Hashable, Value> {
     private final class Node {
         let key: Key
         var value: Value
-        var prev: Node?
+        weak var prev: Node?
         var next: Node?
         init(key: Key, value: Value) { self.key = key; self.value = value }
     }
@@ -95,6 +95,18 @@ final class TranscriptLRUCache<Key: Hashable, Value> {
     private let capacity: Int
 
     init(capacity: Int) { self.capacity = max(16, capacity) }
+
+    deinit {
+        var cur = head
+        head = nil
+        tail = nil
+        while let node = cur {
+            let next = node.next
+            node.next = nil
+            cur = next
+        }
+    }
+
     var count: Int { map.count }
 
     var linkedNodeCount: Int {
@@ -145,8 +157,10 @@ final class TranscriptLRUCache<Key: Hashable, Value> {
     }
 
     private func unlink(_ node: Node) {
-        if let prev = node.prev { prev.next = node.next } else { head = node.next }
-        if let next = node.next { next.prev = node.prev } else { tail = node.prev }
+        let prev = node.prev
+        let next = node.next
+        if let prev { prev.next = next } else { head = next }
+        if let next { next.prev = prev } else { tail = prev }
         node.prev = nil
         node.next = nil
     }
@@ -311,25 +325,59 @@ final class TranscriptRenderCache {
 /// Precomputed byte-level stats stored on `TranscriptRowEntry` so offscreen height estimation is O(1).
 struct TranscriptRowEstimateMetrics {
     let utf8Length: Int
+    let displayColumns: Int
     let newlineCount: Int
+    let codeBlockCount: Int
     let hasNonEmptyBody: Bool
 
     static func compute(for row: FfiTranscriptRow) -> TranscriptRowEstimateMetrics {
-        var bytes = 0, newlines = 0, nonEmpty = false
+        var bytes = 0, cols = 0, newlines = 0, fenceMarkers = 0, nonEmpty = false
         func scan(_ text: String?) {
             guard let text, !text.isEmpty else { return }
+            var atLineStart = true
+            var leadingBackticks = 0
             for b in text.utf8 {
                 bytes += 1
-                if b == 0x0a { newlines += 1 }
-                else if b != 0x20 && b != 0x09 && b != 0x0d { nonEmpty = true }
+                if b == 0x0a {
+                    newlines += 1
+                    atLineStart = true
+                    leadingBackticks = 0
+                    continue
+                }
+                if b == 0x0d { continue }
+                if b != 0x20 && b != 0x09 { nonEmpty = true }
+                if atLineStart {
+                    if b == 0x20 || b == 0x09 {
+                        if leadingBackticks > 0 { atLineStart = false }
+                    } else if b == 0x60 {
+                        leadingBackticks += 1
+                        if leadingBackticks == 3 {
+                            fenceMarkers += 1
+                            atLineStart = false
+                        }
+                    } else {
+                        atLineStart = false
+                    }
+                }
+                if b < 0x80 {
+                    cols += 1
+                } else if (b & 0xc0) != 0x80 {
+                    cols += b >= 0xe0 ? 2 : 1
+                }
             }
         }
         scan(row.text)
         if let detail = row.detail, !detail.isEmpty {
-            if bytes > 0 { bytes += 2; newlines += 2 }
+            if bytes > 0 { bytes += 2; cols += 2; newlines += 2 }
             scan(detail)
         }
-        return TranscriptRowEstimateMetrics(utf8Length: bytes, newlineCount: newlines, hasNonEmptyBody: nonEmpty)
+        return TranscriptRowEstimateMetrics(
+            utf8Length: bytes,
+            displayColumns: cols,
+            newlineCount: newlines,
+            codeBlockCount: fenceMarkers / 2,
+            hasNonEmptyBody: nonEmpty
+        )
     }
 }
 
@@ -492,8 +540,42 @@ enum TranscriptRowRenderer {
         return combined
     }
 
-    static func firstNonEmptyLine(of text: String) -> String? {
-        text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.first(where: { !$0.isEmpty })
+    static func firstNonEmptyLine(of text: String, maxCharacters: Int = 240) -> String? {
+        var idx = text.startIndex
+        let end = text.endIndex
+        while idx < end {
+            while idx < end, text[idx].isWhitespace || text[idx].isNewline {
+                text.formIndex(after: &idx)
+            }
+            guard idx < end else { return nil }
+            let lineStart = idx
+            var lastNonSpace = idx
+            var count = 0
+            while idx < end, !text[idx].isNewline {
+                if !text[idx].isWhitespace {
+                    lastNonSpace = text.index(after: idx)
+                }
+                text.formIndex(after: &idx)
+                count += 1
+                if count >= maxCharacters {
+                    return String(text[lineStart..<idx])
+                }
+            }
+            if lastNonSpace > lineStart {
+                return String(text[lineStart..<lastNonSpace])
+            }
+        }
+        return nil
+    }
+
+    static func previewLine(for row: FfiTranscriptRow, maxCharacters: Int = 240) -> String? {
+        if let text = row.text, let first = firstNonEmptyLine(of: text, maxCharacters: maxCharacters) {
+            return first
+        }
+        if let detail = row.detail, let first = firstNonEmptyLine(of: detail, maxCharacters: maxCharacters) {
+            return first
+        }
+        return nil
     }
 
     static func lineCount(of text: String) -> Int {
@@ -553,18 +635,19 @@ enum TranscriptRowRenderer {
             return M.userBubbleTopPadding + M.userBubblePaddingV * 2 + estimateLinesHeight(m, width: maxW, fontSize: CGFloat(style.proseFontSize), lineSpacing: 3.5)
         case .error:
             let w = max(80, contentWidth - M.errorCardPadding * 2 - M.errorIconColumnWidth)
-            return M.errorCardPadding * 2 + M.errorTitleHeight + (m.utf8Length == 0 ? 0 : M.errorBodyGap + estimateLinesHeight(m, width: w, fontSize: 12, lineSpacing: 3))
+            return M.errorCardPadding * 2 + M.errorTitleHeight + (!m.hasNonEmptyBody ? 0 : M.errorBodyGap + estimateLinesHeight(m, width: w, fontSize: 12, lineSpacing: 3))
         case .assistant:
             let isPlan = entry.row.itemType == "proposed_plan"
             let inset: CGFloat = isPlan ? M.planCardPadding : 2
             let extraHeader: CGFloat = (isPlan || entry.row.streaming) ? (M.assistantHeaderHeight + M.assistantHeaderGap) : 0
-            return max(26, M.assistantPaddingV * 2 + inset * 2 + extraHeader + estimateLinesHeight(m, width: max(80, contentWidth - inset * 2), fontSize: CGFloat(style.proseFontSize), lineSpacing: 4.5))
+            let codeChrome = CGFloat(m.codeBlockCount) * (M.codeHeaderHeight + M.codeSeparatorHeight + M.codePaddingV * 2)
+            return max(26, M.assistantPaddingV * 2 + inset * 2 + extraHeader + codeChrome + estimateLinesHeight(m, width: max(80, contentWidth - inset * 2), fontSize: CGFloat(style.proseFontSize), lineSpacing: 4.5))
         }
     }
 
     private static func estimateLinesHeight(_ m: TranscriptRowEstimateMetrics, width: CGFloat, fontSize: CGFloat, lineSpacing: CGFloat) -> CGFloat {
-        let charsPerLine = max(12.0, Double(width) / max(5.5, Double(fontSize) * 0.56))
-        let wrapped = Int(ceil(Double(max(1, m.utf8Length)) / charsPerLine))
+        let colsPerLine = max(12.0, Double(width) / max(5.5, Double(fontSize) * 0.56))
+        let wrapped = Int(ceil(Double(max(1, m.displayColumns)) / colsPerLine))
         let lines = max(m.newlineCount + 1, wrapped)
         return CGFloat(lines) * (ceil(fontSize * 1.32) + lineSpacing)
     }
@@ -603,14 +686,15 @@ enum TranscriptRowRenderer {
         case .checkpoint:
             return M.checkpointHeight
         case .thinking:
+            guard expanded, entry.metrics.hasNonEmptyBody else { return M.thinkingHeaderHeight }
             let body = combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard expanded, !body.isEmpty else { return M.thinkingHeaderHeight }
+            guard !body.isEmpty else { return M.thinkingHeaderHeight }
             let w = max(80, contentWidth - M.thinkingRailLeading - M.thinkingRailWidth - M.thinkingRailGap)
             let attr = styledText(body, font: .systemFont(ofSize: max(CGFloat(style.proseFontSize) - 1, 11)), color: .secondaryLabelColor, lineSpacing: 4)
             return M.thinkingHeaderHeight + M.thinkingExpandedGap + measureAttributedHeight(attr, width: w) + M.thinkingExpandedBottomPad
         case .tool:
+            guard expanded, entry.metrics.hasNonEmptyBody else { return M.toolHeaderHeight }
             let body = combinedBody(for: row)
-            guard expanded, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return M.toolHeaderHeight }
             return M.toolHeaderHeight + M.toolDrawerGap + M.toolDrawerHeight(lineCount: lineCount(of: body), codeFontSize: CGFloat(style.codeFontSize))
         case .user:
             let body = combinedBody(for: row)
