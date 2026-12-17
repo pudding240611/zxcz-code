@@ -264,6 +264,7 @@ function matchAbbreviatedStatPath(
   field: string,
   knownStatusPaths: ReadonlySet<string>,
   knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
+  excludedPaths: ReadonlySet<string>,
 ): string | null {
   const rawSuffix = field.slice(3);
   if (rawSuffix.length === 0) return null;
@@ -272,19 +273,21 @@ function matchAbbreviatedStatPath(
     : null;
   const matches = new Set<string>();
   for (const statusPath of knownStatusPaths) {
+    if (excludedPaths.has(statusPath)) continue;
     if (
-      (statusPath.length > rawSuffix.length && statusPath.endsWith(rawSuffix)) ||
+      (statusPath.length > field.length && statusPath.endsWith(rawSuffix)) ||
       (unquotedSuffix !== null &&
         unquotedSuffix.length > 0 &&
-        statusPath.length >= unquotedSuffix.length &&
+        statusPath.length > unquotedSuffix.length &&
         statusPath.endsWith(unquotedSuffix))
     ) {
       matches.add(statusPath);
     }
   }
   for (const rename of knownRenames) {
+    if (excludedPaths.has(rename.newPath)) continue;
     const rendered = renderGitRenameStat(rename.oldPath, rename.newPath);
-    if (rendered.length > rawSuffix.length && rendered.endsWith(rawSuffix)) {
+    if (rendered.length > field.length && rendered.endsWith(rawSuffix)) {
       matches.add(rename.newPath);
     }
   }
@@ -838,41 +841,74 @@ export function parseReadWorkspaceChangesOutput(text: string): {
     rawStatCounts.set(entry.rawPath, (rawStatCounts.get(entry.rawPath) ?? 0) + 1);
   }
   const rawStatLabels = new Set(rawStatCounts.keys());
-  const resolvedTargetsByLabel = new Map<string, ReadonlyArray<string | null>>();
-  for (const [rawPath, rowCount] of rawStatCounts) {
-    if (rawPath.startsWith("...")) {
-      const matched = matchAbbreviatedStatPath(rawPath, knownDiffStatPaths, knownRenames);
-      resolvedTargetsByLabel.set(
-        rawPath,
-        Array.from({ length: rowCount }, () => matched),
-      );
-      continue;
-    }
-    const { livePaths, allPaths } = findMatchingTrackedDiffStatPaths(
+  const exactResultsByLabel = new Map<
+    string,
+    { readonly livePaths: ReadonlyArray<string>; readonly allPaths: ReadonlyArray<string> }
+  >();
+  const exactMatchedPaths = new Set<string>();
+  for (const rawPath of rawStatLabels) {
+    const exact = findMatchingTrackedDiffStatPaths(
       rawPath,
       knownDiffStatPaths,
       knownRenames,
       rawStatLabels,
     );
-    if (allPaths.length === 1) {
-      const singleTarget =
-        rowCount > 1 &&
-        (rejectedUnsafeStatusPaths.has(rawPath) || rejectedRightTrimmedRenameLabels.has(rawPath))
-          ? null
-          : allPaths[0]!;
+    exactResultsByLabel.set(rawPath, exact);
+    for (const matchedPath of exact.allPaths) {
+      exactMatchedPaths.add(matchedPath);
+    }
+  }
+
+  const hasKnownStatusContext =
+    knownDiffStatPaths.size > 0 || knownRenames.length > 0 || rejectedUnsafeStatusPaths.size > 0;
+  const resolvedTargetsByLabel = new Map<string, ReadonlyArray<string | null>>();
+  for (const [rawPath, rowCount] of rawStatCounts) {
+    const { livePaths, allPaths } = exactResultsByLabel.get(rawPath)!;
+    if (allPaths.length >= 1) {
+      // Git sorts diffstat rows by destination path in UTF-8 byte order, matching sorted tracked targets.
+      if (rawPath.startsWith("...") && rowCount === livePaths.length + 1) {
+        const abbrev = matchAbbreviatedStatPath(
+          rawPath,
+          knownDiffStatPaths,
+          knownRenames,
+          exactMatchedPaths,
+        );
+        resolvedTargetsByLabel.set(
+          rawPath,
+          abbrev !== null
+            ? [...livePaths, abbrev].sort(compareGitPathsUtf8)
+            : Array.from({ length: rowCount }, () => null),
+        );
+      } else if (allPaths.length === 1 && !rawPath.startsWith("...")) {
+        const singleTarget =
+          rowCount > 1 &&
+          (rejectedUnsafeStatusPaths.has(rawPath) || rejectedRightTrimmedRenameLabels.has(rawPath))
+            ? null
+            : allPaths[0]!;
+        resolvedTargetsByLabel.set(
+          rawPath,
+          Array.from({ length: rowCount }, () => singleTarget),
+        );
+      } else {
+        const aligned =
+          rowCount === livePaths.length
+            ? livePaths
+            : rowCount === allPaths.length
+              ? allPaths
+              : Array.from({ length: rowCount }, () => null);
+        resolvedTargetsByLabel.set(rawPath, aligned);
+      }
+    } else if (rawPath.startsWith("...") && hasKnownStatusContext) {
+      const matched = matchAbbreviatedStatPath(
+        rawPath,
+        knownDiffStatPaths,
+        knownRenames,
+        exactMatchedPaths,
+      );
       resolvedTargetsByLabel.set(
         rawPath,
-        Array.from({ length: rowCount }, () => singleTarget),
+        Array.from({ length: rowCount }, () => matched),
       );
-    } else if (allPaths.length >= 2) {
-      // Git sorts diffstat rows by destination path in UTF-8 byte order, matching sorted tracked targets.
-      const aligned =
-        rowCount === livePaths.length
-          ? livePaths
-          : rowCount === allPaths.length
-            ? allPaths
-            : Array.from({ length: rowCount }, () => null);
-      resolvedTargetsByLabel.set(rawPath, aligned);
     } else {
       const fallback = parseFallbackDiffStatPath(
         rawPath,

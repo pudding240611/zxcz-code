@@ -3418,10 +3418,22 @@ it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbrev
   const ambigTail = `${"z".repeat(80)}.ts`;
   const ambig1 = `src/ambig1/${ambigTail}`;
   const ambig2 = `src/ambig2/${ambigTail}`;
+  const literalEllipsisShared =
+    ".../d/e/very-long-directory-name-one/very-long-directory-name-two/shared.ts";
+  const longTruncatedShared =
+    "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/shared.ts";
 
   const wc = parseReadWorkspaceChangesOutput(
     [
       "## main",
+      " M ...notes",
+      " M mynotes",
+      " M verylongprefix_notes",
+      "RM ...old -> ...new",
+      " M mynew",
+      "RM ...dir/old.ts -> ...dir/new.ts",
+      ` M ${literalEllipsisShared}`,
+      ` M ${longTruncatedShared}`,
       ` M ${longBase}`,
       ` M ${longDirFile}`,
       `RM ${longRenameOld} -> ${longRenameNew}`,
@@ -3430,6 +3442,14 @@ it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbrev
       ` M ${ambig2}`,
       `?? src/untracked/${longBase}`,
       `!! src/ignored/${longBase}`,
+      " ...notes | 1 +",
+      " mynotes | 2 ++",
+      " verylongprefix_notes | 1 +",
+      " ...old => ...new | 1 +",
+      " mynew | 1 +",
+      " ...dir/{old.ts => new.ts} | 1 +",
+      ` ${literalEllipsisShared} | 1 +`,
+      ` ${literalEllipsisShared} | 3 +++`,
       ` ...${longBase.slice(28)} | 2 +-`,
       " .../e/very-long-directory-name-one/very-long-directory-name-two/file.ts | 1 +",
       " .../very-long-directory-name-two/{old.ts => new.ts} | 3 ++-",
@@ -3440,6 +3460,14 @@ it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbrev
   );
 
   expect(wc.files).toEqual([
+    { path: "...notes", insertions: 1, deletions: 0 },
+    { path: "mynotes", insertions: 2, deletions: 0 },
+    { path: "verylongprefix_notes", insertions: 1, deletions: 0 },
+    { path: "...new", insertions: 1, deletions: 0 },
+    { path: "mynew", insertions: 1, deletions: 0 },
+    { path: "...dir/new.ts", insertions: 1, deletions: 0 },
+    { path: literalEllipsisShared, insertions: 1, deletions: 0 },
+    { path: longTruncatedShared, insertions: 3, deletions: 0 },
     { path: longBase, insertions: 1, deletions: 1 },
     { path: longDirFile, insertions: 1, deletions: 0 },
     { path: longRenameNew, insertions: 2, deletions: 1 },
@@ -3449,7 +3477,7 @@ it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbrev
     { path: `src/untracked/${longBase}`, insertions: 0, deletions: 0 },
     { path: `src/ignored/${longBase}`, insertions: 0, deletions: 0 },
   ]);
-  expect(wc.insertions).toBe(5);
+  expect(wc.insertions).toBe(16);
   expect(wc.deletions).toBe(2);
 });
 
