@@ -14430,6 +14430,94 @@ it("allows rebuilding without call_runtime_tool for owned-job stop/observe while
     routes.bind(threadB, binding, otherProxy)();
     proxy.close();
   }
+
+  // 3. Mixed target (owned job + ambiguous execute): Stop #1 stops the owned job without
+  // call_runtime_tool, later retries stay bounded, and restoration recovers discovery and releases the lock.
+  {
+    let omitRuntimeTool = false;
+    let execCount = 0;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_mixed_owned",
+      tools: () =>
+        omitRuntimeTool ? ALL_TOOLS.filter((tool) => tool.name !== "call_runtime_tool") : ALL_TOOLS,
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "run_shell") {
+          execCount += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content:
+                execCount === 1
+                  ? [{ type: "text", text: "running\njob_id: wc_job_mixed_owned" }]
+                  : [
+                      { type: "text", text: "{}" },
+                      { type: "text", text: "running\njob_id: wc_job_mixed_ambig" },
+                    ],
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-mixed-restore-discovery-a");
+    const threadB = ThreadId.make("thread-mixed-restore-discovery-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "owned" } },
+    });
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "ambiguous" } },
+    });
+    releaseA();
+
+    // Stop #1: list_jobs rebuild fails while call_runtime_tool is omitted, stop_job rebuild succeeds
+    // and confirms wc_job_mixed_owned terminal, and lock remains held until discovery succeeds.
+    omitRuntimeTool = true;
+    mock.expire();
+    const firstStop = await routes.prepareStop(threadA);
+    expect(firstStop.confirmed).toBe(false);
+    expect(firstStop.stoppedJobIds).toEqual(["wc_job_mixed_owned"]);
+    expect(
+      mock.requests.some(
+        (entry) =>
+          entry.toolName === "stop_job" && entry.arguments?.job_id === "wc_job_mixed_ambig",
+      ),
+    ).toBe(false);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    // Stop #2 while call_runtime_tool is still omitted: attempts a bounded rebuild and stays unconfirmed.
+    const initCountBeforeRetry = mock.getInitializeCount();
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(mock.getInitializeCount() - initCountBeforeRetry).toBe(1);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    // Runner restores call_runtime_tool and expires the replacement session -> Stop #3 rebuilds
+    // with call_runtime_tool restored, completes list_jobs discovery, and releases the writer lock.
+    omitRuntimeTool = false;
+    mock.expire();
+    expect(await routes.prepareStop(threadA)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
+    });
+    expect(
+      mock.requests.some(
+        (entry) =>
+          entry.toolName === "stop_job" && entry.arguments?.job_id === "wc_job_mixed_ambig",
+      ),
+    ).toBe(false);
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
 });
 
 it("treats session expiry on observe_jobs as missing evidence without contradicting the job and preserves prior contradictions", async () => {

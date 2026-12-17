@@ -843,6 +843,7 @@ export async function connectWorkspace(
   const initialHadStopJob =
     rawToolNames.has("stop_job") && controlToolInjectProject.get("stop_job") === true;
   const initialHadObserveJobs = rawToolNames.has("observe_jobs");
+  const initialHadRuntimeTool = rawToolNames.has("call_runtime_tool");
 
   let tracker!: ReturnType<typeof createRemoteJobTracker>;
 
@@ -1035,12 +1036,29 @@ export async function connectWorkspace(
     const epochBefore = controlSessionEpoch;
     const clientBefore = controlClient;
     let initialParams = params;
+    let rebuildMissingDiscovery = false;
     if (epochBefore > 0) {
       const activeValidated = validateControlRequest(method, params, scope, true);
-      if (!activeValidated) return denyDefinitive();
-      initialParams = prepareControlParams(activeValidated.kind, params);
+      if (!activeValidated) {
+        const fallbackValidated =
+          controlOptions?.allowSessionRebuild === true &&
+          !controlOptions.signal?.aborted &&
+          initialHadRuntimeTool
+            ? validateControlRequest(method, params, scope, false)
+            : undefined;
+        if (fallbackValidated?.kind === "list_jobs") {
+          rebuildMissingDiscovery = true;
+        } else {
+          return denyDefinitive();
+        }
+      } else {
+        initialParams = prepareControlParams(activeValidated.kind, params);
+      }
     }
     try {
+      if (rebuildMissingDiscovery) {
+        return denySessionExpired();
+      }
       return await clientBefore(method, initialParams, false, makeSignal(boundedMs));
     } catch (err) {
       if (
@@ -1106,6 +1124,8 @@ export async function connectWorkspace(
   tracker = createRemoteJobTracker({
     binding,
     rawToolNames,
+    canDiscoverJobs: () =>
+      rawToolNames.has("call_runtime_tool") || (initialHadRuntimeTool && controlSessionEpoch > 0),
     sendControl,
     redactIrreversible: (text) => String(policy.redactMetadata(scrubBranding(text))),
     stopTimeoutMs: options?.stopTimeoutMs,

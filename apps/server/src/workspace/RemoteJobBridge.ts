@@ -2247,6 +2247,7 @@ function isPureTransientControlResult(
 export function createRemoteJobTracker(input: {
   readonly binding: RemoteBinding;
   readonly rawToolNames: ReadonlySet<string>;
+  readonly canDiscoverJobs?: (() => boolean) | undefined;
   readonly sendControl: (
     method: string,
     params: unknown,
@@ -3396,8 +3397,11 @@ export function createRemoteJobTracker(input: {
     }
   };
 
+  const canDiscoverJobs = () =>
+    input.canDiscoverJobs ? input.canDiscoverJobs() : input.rawToolNames.has("call_runtime_tool");
+
   const listRunningJobs = async (timeoutMs: number, controlOptions?: RemoteControlCallOptions) => {
-    if (!input.rawToolNames.has("call_runtime_tool")) {
+    if (!canDiscoverJobs()) {
       return {
         available: false as const,
         ok: false as const,
@@ -3755,7 +3759,7 @@ export function createRemoteJobTracker(input: {
       const needRecheck = actionableStillUnconfirmed.some(
         (id) => !cleanlyObservedActiveIds.has(id),
       );
-      if (needRecheck && input.rawToolNames.has("call_runtime_tool") && hasBudget()) {
+      if (needRecheck && canDiscoverJobs() && hasBudget()) {
         const recheckEpoch = currentExecuteEpoch;
         const unsettledBeforeRecheck = hasUnsettledExecutes();
         const recheckStartedAtMs = performance.now();
