@@ -40,17 +40,36 @@ precondition(privateFiles.repositoryLabel(for: hiddenWest) == "Repository 2")
 precondition(privateFiles.repositoryLabel(for: hiddenEast) == "Repository 1")
 precondition(hiddenWest.diffID == beta.diffID) // renaming or redacting a label does not change identity.
 
-// On a Linux host both the tracked directory and the file name can differ by Unicode normalization.
+// Use the decoded NFC/NFD and trailing-space spellings from the Git patch fixture.
+// Identical hunks force selection and focus to depend on byte-exact file identity.
 let nfc = "caf\u{e9}", nfd = "cafe\u{301}"
-func unicodeFile(_ path: String, _ repositoryID: String, _ hunks: [FfiDiffHunk]) -> FfiDiffFile {
-    FfiDiffFile(path: path, isBinary: false, hunks: hunks,
+func unicodeFile(_ path: String, _ repositoryID: String) -> FfiDiffFile {
+    FfiDiffFile(path: path, isBinary: false, hunks: [start, middle],
                 repository: .init(id: repositoryID, name: "Cafe", relativePath: ""))
 }
-let repoA = unicodeFile("README.md", nfc, [start]), repoB = unicodeFile("README.md", nfd, [middle, end])
-let pathA = unicodeFile(nfc, nfc, [start]), pathB = unicodeFile(nfd, nfc, [middle, end])
-let unicode = DiffFileList([repoA, repoB, pathA, pathB])
-precondition(Set(unicode.files.map(\.diffID)).count == 4, "native identity collapsed byte-distinct Linux paths")
-precondition(unicode.selected(repoB.diffID)?.hunks == [middle, end] && unicode.selected(pathB.diffID)?.hunks == [middle, end])
+let repoA = unicodeFile("note ", nfc), repoB = unicodeFile("note ", nfd)
+let pathA = unicodeFile(nfc, nfc), pathB = unicodeFile(nfd, nfc)
+let plain = unicodeFile("note", nfc)
+let unicode = DiffFileList([repoA, repoB, pathA, pathB, plain])
+precondition(Set(unicode.files.map(\.diffID)).count == 5, "native identity collapsed byte-distinct Linux paths")
+for expected in unicode.files {
+    guard let selected = unicode.selected(expected.diffID), let repository = selected.repository else {
+        preconditionFailure("expected a selected file and repository")
+    }
+    precondition(selected.path.utf8.elementsEqual(expected.path.utf8))
+    precondition(repository.id.utf8.elementsEqual(expected.repository!.id.utf8))
+    precondition(selected.hunks == expected.hunks)
+}
+for (other, current) in [(repoA, repoB), (pathA, pathB), (plain, repoA)] {
+    let wrong = DiffHunkLocation(file: other, index: 1)
+    let right = DiffHunkLocation(file: current, index: 1)
+    precondition(DiffHunkNavigation(file: current, selection: wrong).current?.index == 0)
+    var review = DiffHunkReview(file: current)
+    precondition(!review.show(wrong, revision: review.revision))
+    precondition(review.show(right, revision: review.revision))
+    precondition(!review.takeFocus(for: wrong, revision: review.revision))
+    precondition(review.takeFocus(for: right, revision: review.revision))
+}
 precondition(unicode.repositoryLabel(for: repoA) == "Repository 2: Cafe" && unicode.repositoryLabel(for: repoB) == "Repository 1: Cafe")
 precondition(unicode.repositoryLabel(for: pathA) == nil && unicode.repositoryLabel(for: pathB) == nil)
 
