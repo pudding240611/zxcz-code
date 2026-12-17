@@ -287,11 +287,30 @@ it("keeps an interrupted execute with no job ID uncertain unless unfiltered disc
   });
   expect(postCrashTracker.hasPendingStopWork()).toBe(false);
 
-  // 2. Filtered, truncated, contradictory, or unavailable discovery keeps uncertainExecute unsettled.
+  // 2. Filtered, wrong-project, truncated, contradictory, or unavailable discovery keeps uncertainExecute unsettled.
   const rejectedListings: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
     ["plain-status-running", textResult("status: running\nNo jobs.\n")],
+    ["plain-wrong-project", textResult("project: agent:seattle:other-repo\nNo jobs.\n")],
     ["json-status-filter", textResult(JSON.stringify({ status_filter: "running", jobs: [] }))],
     ["json-filter-object", textResult(JSON.stringify({ filter: { status: "running" }, jobs: [] }))],
+    [
+      "json-wrong-filter-project",
+      textResult(JSON.stringify({ filters: { project: "agent:seattle:other-repo" }, jobs: [] })),
+    ],
+    [
+      "json-wrong-top-project",
+      textResult(JSON.stringify({ project: "agent:seattle:other-repo", jobs: [] })),
+    ],
+    [
+      "json-wrong-row-project",
+      textResult(
+        JSON.stringify({
+          jobs: [
+            { job_id: "wc_job_other", status: "completed", project: "agent:seattle:other-repo" },
+          ],
+        }),
+      ),
+    ],
     ["truncated", textResult("truncated: true\nNo jobs.\n")],
     [
       "contradictory-duplicate",
@@ -315,9 +334,18 @@ it("keeps an interrupted execute with no job ID uncertain unless unfiltered disc
   expect((await noListTracker.reconcilePendingWork()).confirmed).toBe(false);
   expect(noListTracker.exportPendingState().uncertainExecute).toBe(true);
 
-  // 3. Complete unfiltered listing with zero nonterminal jobs settles uncertainExecute when no grace window is pending.
+  // 3. Complete unfiltered listing with matching project metadata and zero nonterminal jobs settles uncertainExecute.
   const cleanTracker = makeTracker(async (method, rec) => {
-    if (isListJobsCall(method, rec)) return textResult("wc_job_old | completed | echo ok\n");
+    if (isListJobsCall(method, rec)) {
+      return textResult(
+        JSON.stringify({
+          filters: { project: WRITE_BINDING.remoteProject },
+          jobs: [
+            { job_id: "wc_job_old", status: "completed", project: WRITE_BINDING.remoteProject },
+          ],
+        }),
+      );
+    }
     throw new Error(`Unexpected call: ${method}`);
   });
   cleanTracker.adoptPendingState(persistedAfterCrash);
@@ -327,6 +355,56 @@ it("keeps an interrupted execute with no job ID uncertain unless unfiltered disc
     stoppedJobIds: [],
   });
   expect(cleanTracker.hasPendingStopWork()).toBe(false);
+});
+
+it("reconcilePendingWork stays unsettled when new active jobs or uncertainty are adopted while observe_jobs is pending", async () => {
+  let observeEntered!: () => void;
+  let releaseObserve!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    observeEntered = resolve;
+  });
+  const tracker = makeTracker(async (method, rec) => {
+    if (method === "tools/call" && rec.name === "observe_jobs") {
+      const items = ((rec.arguments as { items?: Array<{ job_id: string }> })?.items ?? []).map(
+        (i) => i.job_id,
+      );
+      if (items.includes("wc_job_first")) {
+        observeEntered();
+        await new Promise<void>((resolve) => {
+          releaseObserve = resolve;
+        });
+      }
+      return textResult(
+        items
+          .map((id) => `completed; exit_code: 0\njob_id: ${id}\ncommand_execution_state: completed`)
+          .join("\n\n"),
+      );
+    }
+    if (isListJobsCall(method, rec)) return textResult("No jobs.\n");
+    throw new Error(`Unexpected call: ${method}`);
+  });
+
+  tracker.adoptPendingState({ activeJobIds: ["wc_job_first"], uncertainExecute: false });
+  const reconcilePromise = tracker.reconcilePendingWork();
+  await entered;
+  // Adopt a second active job and new execute uncertainty while observe_jobs for wc_job_first is in flight.
+  tracker.adoptPendingState({ activeJobIds: ["wc_job_second"], uncertainExecute: true });
+  releaseObserve();
+
+  const firstResult = await reconcilePromise;
+  expect(firstResult.confirmed).toBe(false);
+  expect(firstResult.stoppedJobIds).toEqual(["wc_job_first"]);
+  expect(tracker.hasPendingStopWork()).toBe(true);
+  expect(tracker.exportPendingState().activeJobIds).toEqual(["wc_job_second"]);
+  expect(tracker.exportPendingState().uncertainExecute).toBe(true);
+
+  // Follow-up reconciliation observes wc_job_second and clears uncertainty cleanly.
+  expect(await tracker.reconcilePendingWork()).toEqual({
+    attempted: true,
+    confirmed: true,
+    stoppedJobIds: ["wc_job_second"],
+  });
+  expect(tracker.hasPendingStopWork()).toBe(false);
 });
 
 it("reconcilePendingWork enforces execute and mutation grace windows and in-flight settlement", async () => {
