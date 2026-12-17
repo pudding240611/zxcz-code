@@ -1,5 +1,10 @@
 import CoreFoundation
 import Foundation
+import Observation
+
+private final class ObservationFlag: @unchecked Sendable {
+    var tripped = false
+}
 
 extension FfiArchivedThread: Identifiable {}
 
@@ -830,6 +835,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             removedItemIds: [], upserts: [], textAppends: [append]
         )
     }
+    let realCore = try T3ClientCore.newInMemory()
+    let firstBox = store.activeThreadRows.rows[0]
     let tailBox = store.activeThreadRows.rows[rowCount - 1]
     var durationsMs: [Double] = []
     durationsMs.reserveCapacity(tickCount)
@@ -838,17 +845,28 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         let retainedRows = store.activeThreadRows.rows
         let retainedTailRow = tailBox.row
         let retainedThread = store.activeThread
+        let rowsListChanged = ObservationFlag(), firstRowChanged = ObservationFlag(), tailRowChanged = ObservationFlag()
+        withObservationTracking { _ = store.activeThreadRows.rows } onChange: { rowsListChanged.tripped = true }
+        withObservationTracking { _ = firstBox.row } onChange: { firstRowChanged.tripped = true }
+        withObservationTracking { _ = tailBox.row } onChange: { tailRowChanged.tripped = true }
+
         let start = CFAbsoluteTimeGetCurrent()
         obs.onThreadDelta(delta: delta)
         await drainObserver()
+        let rendered = realCore.renderMarkdown(itemId: tailBox.itemId, markdown: tailBox.row.text ?? "")
         durationsMs.append((CFAbsoluteTimeGetCurrent() - start) * 1_000.0)
+
+        precondition(!rendered.isEmpty)
+        precondition(!rowsListChanged.tripped && !firstRowChanged.tripped && tailRowChanged.tripped,
+                     "Streaming delta with metadata must invalidate only the streaming row, not the 2,000-row list")
         precondition(store.activeThreadRows.rows[rowCount - 1] === tailBox)
         precondition(retainedRows.count == rowCount && retainedTailRow.itemId == "row-1999" && retainedThread != nil)
     }
     let sorted = durationsMs.sorted()
     let avgMs = durationsMs.reduce(0.0, +) / Double(tickCount)
     let p95Ms = sorted[Int(Double(tickCount - 1) * 0.95)]
-    print(String(format: "ClientStore 2,000-row retained-view delta ticks (%d ticks): avg=%.4f ms, p95=%.4f ms", tickCount, avgMs, p95Ms))
+    let maxMs = sorted.last ?? 0.0
+    print(String(format: "ClientStore 2,000-row retained-view + markdown delta ticks (%d ticks): avg=%.4f ms, p95=%.4f ms, max=%.4f ms", tickCount, avgMs, p95Ms, maxMs))
     precondition(avgMs < 2.0 && p95Ms < 2.0, "Expected ClientStore main-thread delta tick < 2.0 ms on 2,000 rows, got avg=\(avgMs) p95=\(p95Ms)")
     precondition(tailBox.row.text?.hasSuffix(" tok199") == true && store.activeThread?.sequence == UInt64(10 + tickCount))
 

@@ -1,6 +1,13 @@
 import Foundation
 import Observation
 
+/// Byte-exact UTF-8 key matching Rust `String` equality and hashing so Swift Unicode canonical
+/// equivalence cannot merge distinct item IDs (for example U+00E9 vs U+0065 U+0301).
+struct ExactItemID: Hashable, Sendable {
+    let utf8: [UInt8]
+    init(_ string: String) { self.utf8 = Array(string.utf8) }
+}
+
 protocol TranscriptRowPatchable {
     var position: UInt64 { get set }
     var itemId: String { get }
@@ -25,11 +32,13 @@ protocol TranscriptRowTextAppendable {
 /// mutate only this row without triggering copy-on-write on the surrounding row array.
 @Observable
 final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
+    let exactId: ExactItemID
     let itemId: String
     var row: Row
-    var id: String { itemId }
+    var id: ExactItemID { exactId }
 
     init(_ row: Row) {
+        self.exactId = ExactItemID(row.itemId)
         self.itemId = row.itemId
         self.row = row
     }
@@ -58,20 +67,21 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
 }
 
 /// Reference-backed transcript row collection holding stable `ObservableTranscriptRow` objects
-/// and an `itemId` -> array index map so incremental `FfiThreadDelta` updates stay O(1) on
-/// streaming ticks even while views retain displayed row references.
+/// and a byte-exact `itemId` -> array index map so incremental `FfiThreadDelta` updates stay
+/// O(1) on streaming ticks even while views retain displayed row references.
 @Observable
 final class ThreadRowStore<Row: TranscriptRowPatchable> {
     private(set) var rows: [ObservableTranscriptRow<Row>] = []
-    @ObservationIgnored private var indexByItemId: [String: Int] = [:]
+    @ObservationIgnored private var indexByItemId: [ExactItemID: Int] = [:]
 
     var count: Int { rows.count }
     var indexCount: Int { indexByItemId.count }
 
-    func index(for itemId: String) -> Int? { indexByItemId[itemId] }
+    func index(for itemId: String) -> Int? { indexByItemId[ExactItemID(itemId)] }
 
     func row(for itemId: String) -> Row? {
-        guard let idx = indexByItemId[itemId], idx < rows.count, rows[idx].itemId == itemId else { return nil }
+        let key = ExactItemID(itemId)
+        guard let idx = indexByItemId[key], idx < rows.count, rows[idx].exactId == key else { return nil }
         return rows[idx].row
     }
 
@@ -88,7 +98,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
         for i in newRows.indices {
             let model = ObservableTranscriptRow(newRows[i])
             next.append(model)
-            indexByItemId[model.itemId] = i
+            indexByItemId[model.exactId] = i
         }
         rows = next
     }
@@ -103,10 +113,10 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
         if !textAppends.isEmpty { applyTextAppends(textAppends) }
     }
 
-    private func earliestExistingIndex(for ids: Set<String>) -> Int? {
+    private func earliestExistingIndex(for ids: Set<ExactItemID>) -> Int? {
         var earliest: Int?
         for id in ids {
-            if let idx = indexByItemId[id], idx < rows.count, rows[idx].itemId == id {
+            if let idx = indexByItemId[id], idx < rows.count, rows[idx].exactId == id {
                 earliest = earliest.map { min($0, idx) } ?? idx
             }
         }
@@ -115,21 +125,21 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
 
     private func compact(
         from start: Int,
-        removing ids: Set<String>,
+        removing ids: Set<ExactItemID>,
         updatePositions: Bool,
         onRemove: (ObservableTranscriptRow<Row>) -> Void = { _ in }
     ) {
         var write = start
         for read in start..<rows.count {
             let model = rows[read]
-            if ids.contains(model.itemId) {
-                indexByItemId.removeValue(forKey: model.itemId)
+            if ids.contains(model.exactId) {
+                indexByItemId.removeValue(forKey: model.exactId)
                 onRemove(model)
             } else {
                 if write != read { rows[write] = model }
                 if updatePositions {
                     model.setPosition(UInt64(write))
-                    indexByItemId[model.itemId] = write
+                    indexByItemId[model.exactId] = write
                 }
                 write += 1
             }
@@ -139,9 +149,9 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
 
     private func applyRemovals(_ removedItemIds: [String]) {
         if removedItemIds.count == 1 {
-            let id = removedItemIds[0]
-            guard let idx = indexByItemId[id], idx < rows.count, rows[idx].itemId == id else { return }
-            indexByItemId.removeValue(forKey: id)
+            let key = ExactItemID(removedItemIds[0])
+            guard let idx = indexByItemId[key], idx < rows.count, rows[idx].exactId == key else { return }
+            indexByItemId.removeValue(forKey: key)
             if idx == rows.count - 1 {
                 rows.removeLast()
                 return
@@ -150,7 +160,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
             reindex(from: idx)
             return
         }
-        let removed = Set(removedItemIds)
+        let removed = Set(removedItemIds.map(ExactItemID.init))
         guard let start = earliestExistingIndex(for: removed) else { return }
         compact(from: start, removing: removed, updatePositions: true)
     }
@@ -158,8 +168,9 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
     private func applyUpserts(_ upserts: [Row]) {
         if upserts.count == 1 {
             let row = upserts[0]
+            let key = ExactItemID(row.itemId)
             let pos = Int(clamping: row.position)
-            if let existing = indexByItemId[row.itemId], existing < rows.count, rows[existing].itemId == row.itemId {
+            if let existing = indexByItemId[key], existing < rows.count, rows[existing].exactId == key {
                 if existing == pos {
                     // Mutate the existing row box without touching `rows` (zero array CoW).
                     rows[pos].replace(with: row)
@@ -167,7 +178,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
                 }
             } else if pos == rows.count {
                 rows.append(ObservableTranscriptRow(row))
-                indexByItemId[row.itemId] = pos
+                indexByItemId[key] = pos
                 return
             }
             applyGeneralUpserts(upserts)
@@ -176,12 +187,13 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
 
         let initialCount = rows.count
         var simulatedCount = initialCount
-        var seenIds = Set<String>(minimumCapacity: upserts.count)
+        var seenIds = Set<ExactItemID>(minimumCapacity: upserts.count)
         var canApplyInPlace = true
         for row in upserts {
-            guard seenIds.insert(row.itemId).inserted else { canApplyInPlace = false; break }
+            let key = ExactItemID(row.itemId)
+            guard seenIds.insert(key).inserted else { canApplyInPlace = false; break }
             let pos = Int(clamping: row.position)
-            if let existing = indexByItemId[row.itemId], existing < initialCount, rows[existing].itemId == row.itemId {
+            if let existing = indexByItemId[key], existing < initialCount, rows[existing].exactId == key {
                 if existing != pos { canApplyInPlace = false; break }
             } else if pos == simulatedCount {
                 simulatedCount += 1
@@ -198,8 +210,9 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
                     rows[pos].replace(with: row)
                 } else {
                     let appendedIndex = rows.count
-                    rows.append(ObservableTranscriptRow(row))
-                    indexByItemId[row.itemId] = appendedIndex
+                    let model = ObservableTranscriptRow(row)
+                    rows.append(model)
+                    indexByItemId[model.exactId] = appendedIndex
                 }
             }
             return
@@ -208,19 +221,20 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
     }
 
     private func applyGeneralUpserts(_ upserts: [Row]) {
-        let upsertIds = Set(upserts.map(\.itemId))
+        let upsertIds = Set(upserts.map { ExactItemID($0.itemId) })
         var earliestShifted = earliestExistingIndex(for: upsertIds)
-        var reused: [String: ObservableTranscriptRow<Row>] = [:]
+        var reused: [ExactItemID: ObservableTranscriptRow<Row>] = [:]
         if let start = earliestShifted {
-            compact(from: start, removing: upsertIds, updatePositions: false) { reused[$0.itemId] = $0 }
+            compact(from: start, removing: upsertIds, updatePositions: false) { reused[$0.exactId] = $0 }
         }
         let sorted = upserts.enumerated().sorted {
             $0.element.position != $1.element.position ? $0.element.position < $1.element.position : $0.offset < $1.offset
         }
         for (_, row) in sorted {
             let pos = min(Int(clamping: row.position), rows.count)
+            let key = ExactItemID(row.itemId)
             let model: ObservableTranscriptRow<Row>
-            if let existing = reused.removeValue(forKey: row.itemId) {
+            if let existing = reused.removeValue(forKey: key) {
                 existing.replace(with: row)
                 model = existing
             } else {
@@ -234,11 +248,12 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
 
     private func applyTextAppends<Append: TranscriptRowTextAppendable>(_ textAppends: [Append]) {
         for append in textAppends {
+            let key = ExactItemID(append.itemId)
             let hint = Int(clamping: append.position)
             let model: ObservableTranscriptRow<Row>?
-            if hint < rows.count && rows[hint].itemId == append.itemId {
+            if hint < rows.count && rows[hint].exactId == key {
                 model = rows[hint]
-            } else if let mapped = indexByItemId[append.itemId], mapped < rows.count, rows[mapped].itemId == append.itemId {
+            } else if let mapped = indexByItemId[key], mapped < rows.count, rows[mapped].exactId == key {
                 model = rows[mapped]
             } else {
                 model = nil
@@ -250,7 +265,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
     private func reindex(from start: Int) {
         for i in start..<rows.count {
             rows[i].setPosition(UInt64(i))
-            indexByItemId[rows[i].itemId] = i
+            indexByItemId[rows[i].exactId] = i
         }
     }
 }

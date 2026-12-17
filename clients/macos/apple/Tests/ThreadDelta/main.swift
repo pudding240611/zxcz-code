@@ -1,5 +1,10 @@
 import CoreFoundation
 import Foundation
+import Observation
+
+private final class Flag: @unchecked Sendable {
+    var tripped = false
+}
 
 private struct FixtureRow: Equatable, TranscriptRowPatchable {
     var position: UInt64
@@ -28,9 +33,13 @@ private func makeRow(_ pos: UInt64, _ id: String, title: String? = nil, text: St
 }
 
 private func referenceApply(rows: inout [FixtureRow], removed: [String], upserts: [FixtureRow], appends: [FixtureTextAppend]) {
-    if !removed.isEmpty { let s = Set(removed); rows.removeAll { s.contains($0.itemId) } }
+    if !removed.isEmpty {
+        let s = Set(removed.map(ExactItemID.init))
+        rows.removeAll { s.contains(ExactItemID($0.itemId)) }
+    }
     if !upserts.isEmpty {
-        let s = Set(upserts.map(\.itemId)); rows.removeAll { s.contains($0.itemId) }
+        let s = Set(upserts.map { ExactItemID($0.itemId) })
+        rows.removeAll { s.contains(ExactItemID($0.itemId)) }
         let sorted = upserts.enumerated().sorted {
             $0.element.position != $1.element.position ? $0.element.position < $1.element.position : $0.offset < $1.offset
         }
@@ -38,8 +47,10 @@ private func referenceApply(rows: inout [FixtureRow], removed: [String], upserts
     }
     for i in rows.indices { rows[i].position = UInt64(i) }
     for append in appends {
+        let key = ExactItemID(append.itemId)
         let hint = Int(clamping: append.position)
-        let idx = (hint < rows.count && rows[hint].itemId == append.itemId) ? hint : rows.lastIndex { $0.itemId == append.itemId }
+        let idx = (hint < rows.count && ExactItemID(rows[hint].itemId) == key)
+            ? hint : rows.lastIndex { ExactItemID($0.itemId) == key }
         guard let i = idx else { continue }
         if let s = append.textAppend { rows[i].text = (rows[i].text ?? "") + s }
         if let s = append.detailAppend { rows[i].detail = (rows[i].detail ?? "") + s }
@@ -51,7 +62,7 @@ private func assertInvariant(_ store: ThreadRowStore<FixtureRow>, _ label: Strin
     precondition(store.indexCount == store.count, "\(label): count mismatch")
     for i in store.rows.indices {
         let model = store.rows[i]
-        precondition(model.row.position == UInt64(i) && model.itemId == model.row.itemId && store.index(for: model.itemId) == i,
+        precondition(model.row.position == UInt64(i) && model.exactId == ExactItemID(model.row.itemId) && store.index(for: model.itemId) == i,
                      "\(label): index mismatch at \(i)")
     }
 }
@@ -113,6 +124,45 @@ private func checkParityAndEdgeCases() {
     precondition(store.count == 0 && store.indexCount == 0 && store.index(for: "s0") == nil)
 }
 
+private func checkCanonicallyEquivalentItemIds() {
+    let composed = "\u{00E9}" // U+00E9
+    let decomposed = "e\u{0301}" // U+0065 U+0301
+    precondition(composed == decomposed && ExactItemID(composed) != ExactItemID(decomposed))
+
+    let store = ThreadRowStore<FixtureRow>()
+    let initial = [makeRow(0, composed, text: "c"), makeRow(1, decomposed, text: "d")]
+    var expected = initial
+    store.replaceAll(with: initial)
+    assertInvariant(store, "unicode-replaceAll")
+    precondition(store.index(for: composed) == 0 && store.index(for: decomposed) == 1)
+    precondition(store.rows[0].id != store.rows[1].id)
+
+    // Append with stale position hint 0 targeting decomposed must patch row 1, not row 0.
+    let appends = [
+        FixtureTextAppend(position: 0, itemId: composed, textAppend: "1", detailAppend: nil, status: "completed", streaming: false, updatedAt: "t1"),
+        FixtureTextAppend(position: 0, itemId: decomposed, textAppend: "1", detailAppend: nil, status: "completed", streaming: false, updatedAt: "t1"),
+    ]
+    store.apply(removedItemIds: [], upserts: [], textAppends: appends)
+    referenceApply(rows: &expected, removed: [], upserts: [], appends: appends)
+    precondition(store.rows.map(\.row) == expected && store.rows[0].row.text == "c1" && store.rows[1].row.text == "d1")
+    assertInvariant(store, "unicode-append")
+
+    // Upsert replacing decomposed must not touch composed.
+    let upserts = [makeRow(1, decomposed, text: "d2")]
+    store.apply(removedItemIds: [], upserts: upserts, textAppends: [])
+    referenceApply(rows: &expected, removed: [], upserts: upserts, appends: [])
+    precondition(store.rows.map(\.row) == expected && store.rows[0].row.text == "c1" && store.rows[1].row.text == "d2")
+    assertInvariant(store, "unicode-upsert")
+
+    // Removing composed must delete row 0 and keep decomposed indexed at 0.
+    store.apply(removedItemIds: [composed], upserts: [], textAppends: [])
+    referenceApply(rows: &expected, removed: [composed], upserts: [], appends: [])
+    precondition(store.rows.map(\.row) == expected && store.count == 1)
+    precondition(store.index(for: composed) == nil && store.index(for: decomposed) == 0)
+    precondition(store.rows[0].exactId == ExactItemID(decomposed) && store.rows[0].row.text == "d2")
+    assertInvariant(store, "unicode-remove")
+}
+
 private func check2000RowTickBudget() {
     let initialCount = 2_000
     let seedRows: [FixtureRow] = (0..<initialCount).map { (i: Int) -> FixtureRow in
@@ -128,9 +178,9 @@ private func check2000RowTickBudget() {
     var streamId = "item-\(initialCount - 1)", streamPos = UInt64(initialCount - 1)
     var retainedDisplayedRows: [ObservableTranscriptRow<FixtureRow>] = store.rows
     var retainedDisplayedTailRow: FixtureRow? = store.rows.last?.row
+    let firstBox = store.rows[0]
 
     for tick in 0..<tickCount {
-        // Hold the previous displayed array and tail row alive across each tick, mirroring SwiftUI.
         retainedDisplayedRows = store.rows
         retainedDisplayedTailRow = store.rows.last?.row
         let previousBox = store.rows[Int(streamPos)]
@@ -150,12 +200,21 @@ private func check2000RowTickBudget() {
             appends = [.init(position: streamPos, itemId: streamId, textAppend: "tok\(tick) ", detailAppend: nil, status: "streaming", streaming: true, updatedAt: "tick-\(tick)")]
         }
 
+        let rowsInvalidated = Flag(), firstInvalidated = Flag(), tailInvalidated = Flag()
+        if !isAppendNewRow {
+            withObservationTracking { _ = store.rows } onChange: { rowsInvalidated.tripped = true }
+            withObservationTracking { _ = firstBox.row } onChange: { firstInvalidated.tripped = true }
+            withObservationTracking { _ = previousBox.row } onChange: { tailInvalidated.tripped = true }
+        }
+
         let start = CFAbsoluteTimeGetCurrent()
         store.apply(removedItemIds: [], upserts: upserts, textAppends: appends)
         durationsMs.append((CFAbsoluteTimeGetCurrent() - start) * 1_000.0)
 
         if !isAppendNewRow {
-            precondition(store.rows[Int(streamPos)] === previousBox, "Streaming tick must patch existing observable row in place")
+            precondition(store.rows[Int(streamPos)] === previousBox)
+            precondition(!rowsInvalidated.tripped && !firstInvalidated.tripped && tailInvalidated.tripped,
+                         "Streaming tick must invalidate only the streaming row")
         }
         precondition(retainedDisplayedRows.count >= initialCount && retainedDisplayedTailRow != nil)
     }
@@ -168,5 +227,6 @@ private func check2000RowTickBudget() {
 }
 
 checkParityAndEdgeCases()
+checkCanonicallyEquivalentItemIds()
 check2000RowTickBudget()
-print("ThreadDelta parity and 2,000-row performance tests passed.")
+print("ThreadDelta parity, byte-exact Unicode ID, observation isolation, and 2,000-row performance tests passed.")

@@ -6,12 +6,16 @@ import SwiftUI
 /// - Quiet borderless inline disclosure with left rail & full word-wrapping for Thinking
 /// - Compact timeline rows for Shell / File / Subagent tool calls (expanding cleanly on demand)
 /// - Crisp right-aligned bubbles for User messages
-struct TranscriptTableView: View {
+struct TranscriptTableView: View, Equatable {
     let rowStore: ThreadRowStore<FfiTranscriptRow>
-    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
+    let core: T3ClientCore
 
     @State private var pinnedToBottom = true
-    @State private var lastScrolledRowId: String?
+    @State private var lastScrolledRowId: ExactItemID?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rowStore === rhs.rowStore && lhs.core === rhs.core
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -19,8 +23,9 @@ struct TranscriptTableView: View {
                 ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(rowStore.rows) { model in
-                            TranscriptRowView(model: model, renderMarkdown: renderMarkdown)
-                                .id(model.itemId)
+                            TranscriptRowView(model: model, core: core)
+                                .equatable()
+                                .id(model.exactId)
                         }
                         TailScrollObserver(lastRow: rowStore.rows.last) {
                             if pinnedToBottom {
@@ -42,7 +47,7 @@ struct TranscriptTableView: View {
                 .onAppear {
                     scrollToBottom(proxy: proxy, animated: false)
                 }
-                .onChange(of: rowStore.rows.last?.itemId) { _, newLastId in
+                .onChange(of: rowStore.rows.last?.exactId) { _, newLastId in
                     guard let newLastId, newLastId != lastScrolledRowId else { return }
                     lastScrolledRowId = newLastId
                     if pinnedToBottom {
@@ -96,9 +101,13 @@ private struct TailScrollObserver: View {
     }
 }
 
-private struct TranscriptRowView: View {
+private struct TranscriptRowView: View, Equatable {
     let model: ObservableTranscriptRow<FfiTranscriptRow>
-    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
+    let core: T3ClientCore
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.core === rhs.core
+    }
 
     var body: some View {
         let row = model.row
@@ -107,7 +116,8 @@ private struct TranscriptRowView: View {
             UserMessageBubble(row: row)
                 .padding(.top, 6)
         case "assistant_message", "proposed_plan":
-            AssistantMessageView(row: row, renderMarkdown: renderMarkdown)
+            AssistantMessageView(row: row, core: core)
+                .equatable()
         case "reasoning":
             ThinkingDisclosureView(row: row)
         case "command_execution":
@@ -203,11 +213,15 @@ private struct UserMessageBubble: View {
 
 // MARK: - Assistant Message (Clean Editorial Prose)
 
-private struct AssistantMessageView: View {
+private struct AssistantMessageView: View, Equatable {
     let row: FfiTranscriptRow
-    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
+    let core: T3ClientCore
     @State private var hovered = false
     @State private var copied = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row && lhs.core === rhs.core
+    }
 
     private var content: String { combinedBody(for: row) }
     private var prefs: MacPreferences { MacPreferences.shared }
@@ -234,7 +248,7 @@ private struct AssistantMessageView: View {
                 }
 
                 if !content.isEmpty {
-                    let blocks = renderMarkdown(row.itemId, content)
+                    let blocks = core.renderMarkdown(itemId: row.itemId, markdown: content)
                     if blocks.isEmpty {
                         Text(content)
                             .font(.system(size: prefs.proseFontSize))

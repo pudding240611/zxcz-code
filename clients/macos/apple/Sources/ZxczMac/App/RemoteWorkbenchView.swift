@@ -539,10 +539,9 @@ private struct WorkspaceSessionPane: View {
             case .conversation:
                 TranscriptTableView(
                     rowStore: isPrimary ? store.activeThreadRows : store.secondaryThreadRows,
-                    renderMarkdown: { id, text in
-                        store.renderMarkdown(itemId: id, text: text)
-                    }
+                    core: store.core
                 )
+                .equatable()
                 .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .changes:
