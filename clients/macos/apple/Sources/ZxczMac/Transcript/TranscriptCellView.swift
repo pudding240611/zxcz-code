@@ -567,7 +567,7 @@ final class TranscriptThinkingCellView: TranscriptBaseCellView {
     func configure(entry: TranscriptRowEntry, style: TranscriptRenderStyle, expanded: Bool, onToggleExpand: @escaping (String) -> Void) {
         let row = entry.row
         itemId = row.itemId; self.expanded = expanded; self.onToggleExpand = onToggleExpand
-        hasBody = entry.metrics.hasNonEmptyBody
+        hasBody = entry.hasNonEmptyBody
 
         if row.streaming {
             Self.setSymbol(chevronView, name: "ellipsis.circle", size: 10.5, weight: .medium, color: style.accentNSColor)
@@ -694,7 +694,7 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
         let row = entry.row
         itemId = row.itemId; self.expanded = expanded; self.onToggleExpand = onToggleExpand
         let app = TranscriptRowRenderer.toolAppearance(for: row)
-        hasBody = entry.metrics.hasNonEmptyBody
+        hasBody = entry.hasNonEmptyBody
 
         let statusLower = (row.status ?? "").lowercased()
         if row.streaming || ["running", "in_progress", "pending"].contains(statusLower) {

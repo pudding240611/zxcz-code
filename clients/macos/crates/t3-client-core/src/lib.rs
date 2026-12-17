@@ -23,7 +23,7 @@ use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, PendingQuestion, PendingQuestionOption,
     PendingRequestCard, SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel,
     SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDetailViewModel, ThreadVisit,
-    TranscriptRow, spawn_supervisor,
+    TranscriptRow, spawn_supervisor, transcript_row_content_digest,
 };
 use t3_wire::methods;
 use t3_wire::{
@@ -287,54 +287,6 @@ pub struct FfiTranscriptRow {
     pub content_digest: u64,
 }
 
-pub fn transcript_row_content_digest(
-    item_type: &str,
-    status: Option<&str>,
-    streaming: bool,
-    title: Option<&str>,
-    text: Option<&str>,
-    detail: Option<&str>,
-) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET;
-    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
-        for &b in &(bytes.len() as u64).to_le_bytes() {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(PRIME);
-        }
-        for &b in bytes {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(PRIME);
-        }
-        *h ^= 0xff;
-        *h = h.wrapping_mul(PRIME);
-    };
-    let mix_opt = |h: &mut u64, v: Option<&str>| {
-        if let Some(s) = v {
-            *h ^= 1;
-            *h = h.wrapping_mul(PRIME);
-            mix_bytes(h, s.as_bytes());
-        } else {
-            *h ^= 0;
-            *h = h.wrapping_mul(PRIME);
-        }
-    };
-    mix_bytes(&mut h, item_type.as_bytes());
-    mix_opt(&mut h, status);
-    h ^= if streaming { 0x55 } else { 0xaa };
-    h = h.wrapping_mul(PRIME);
-    mix_opt(&mut h, title);
-    mix_opt(&mut h, text);
-    mix_opt(&mut h, detail);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^= h >> 31;
-    if h == 0 { 1 } else { h }
-}
-
 #[uniffi::export]
 pub fn compute_transcript_row_digest(
     item_type: String,
@@ -356,14 +308,18 @@ pub fn compute_transcript_row_digest(
 
 impl From<TranscriptRow> for FfiTranscriptRow {
     fn from(r: TranscriptRow) -> Self {
-        let content_digest = transcript_row_content_digest(
-            &r.item_type,
-            r.status.as_deref(),
-            r.streaming,
-            r.title.as_deref(),
-            r.text.as_deref(),
-            r.detail.as_deref(),
-        );
+        let content_digest = if r.content_digest != 0 {
+            r.content_digest
+        } else {
+            transcript_row_content_digest(
+                &r.item_type,
+                r.status.as_deref(),
+                r.streaming,
+                r.title.as_deref(),
+                r.text.as_deref(),
+                r.detail.as_deref(),
+            )
+        };
         Self {
             position: r.position as u64,
             item_id: r.item_id,
@@ -1831,6 +1787,7 @@ mod tests {
             detail: Some("test result: ok".to_string()),
             created_at: Some("2026-12-17T00:00:00Z".to_string()),
             updated_at: Some("2026-12-17T00:00:01Z".to_string()),
+            content_digest: 0,
         };
         let ffi_base = FfiTranscriptRow::from(base.clone());
         assert_ne!(ffi_base.content_digest, 0);

@@ -19,5 +19,5 @@ pub use thread::{
     CachedThreadSeed, PendingQuestion, PendingQuestionOption, PendingRequestCard,
     ThreadApplyOutcome, ThreadDetailViewModel, ThreadStore, ThreadVisit, TranscriptRow,
     apply_domain_event, apply_domain_event_with_options, is_turn_item_visible,
-    restore_snapshot_bodies,
+    restore_snapshot_bodies, transcript_row_content_digest,
 };

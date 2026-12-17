@@ -21,6 +21,56 @@ pub struct TranscriptRow {
     pub detail: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub content_digest: u64,
+}
+
+pub fn transcript_row_content_digest(
+    item_type: &str,
+    status: Option<&str>,
+    streaming: bool,
+    title: Option<&str>,
+    text: Option<&str>,
+    detail: Option<&str>,
+) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET;
+    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+        for &b in &(bytes.len() as u64).to_le_bytes() {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(PRIME);
+        }
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(PRIME);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(PRIME);
+    };
+    let mix_opt = |h: &mut u64, v: Option<&str>| {
+        if let Some(s) = v {
+            *h ^= 1;
+            *h = h.wrapping_mul(PRIME);
+            mix_bytes(h, s.as_bytes());
+        } else {
+            *h ^= 0;
+            *h = h.wrapping_mul(PRIME);
+        }
+    };
+    mix_bytes(&mut h, item_type.as_bytes());
+    mix_opt(&mut h, status);
+    h ^= if streaming { 0x55 } else { 0xaa };
+    h = h.wrapping_mul(PRIME);
+    mix_opt(&mut h, title);
+    mix_opt(&mut h, text);
+    mix_opt(&mut h, detail);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    if h == 0 { 1 } else { h }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +180,34 @@ impl ThreadVisit {
     }
 }
 
+#[derive(Debug, Default)]
+struct ProjectedRowCache {
+    entries: Mutex<HashMap<String, (TranscriptRow, u64)>>,
+    misses: std::sync::atomic::AtomicU64,
+}
+
+impl Clone for ProjectedRowCache {
+    fn clone(&self) -> Self {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Self {
+            entries: Mutex::new(map),
+            misses: std::sync::atomic::AtomicU64::new(
+                self.misses.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    }
+}
+
+impl ProjectedRowCache {
+    fn clear(&self) {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn invalidate(&self, item_id: &str) {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(item_id);
+    }
+}
+
 /// Exact Rust port of `packages/client-runtime/src/state/orchestrationV2Projection.ts`
 /// + `orchestrationV2Timeline.ts` + `orchestrationV2DedupedBodies.ts`.
 #[derive(Debug, Clone)]
@@ -143,6 +221,7 @@ pub struct ThreadStore {
     has_more_history: bool,
     history_cursor: Option<String>,
     latest_local_turn_ordinal: Option<i64>,
+    cached_rows: ProjectedRowCache,
 }
 
 impl ThreadStore {
@@ -157,6 +236,7 @@ impl ThreadStore {
             has_more_history: false,
             history_cursor: None,
             latest_local_turn_ordinal: None,
+            cached_rows: ProjectedRowCache::default(),
         }
     }
 
@@ -172,6 +252,7 @@ impl ThreadStore {
             has_more_history: seed.has_more_history,
             history_cursor: seed.history_cursor,
             latest_local_turn_ordinal: seed.latest_local_turn_ordinal,
+            cached_rows: ProjectedRowCache::default(),
         }
     }
 
@@ -277,6 +358,7 @@ impl ThreadStore {
             } => {
                 let mut decoded: ThreadProjection = serde_json::from_str(projection.get())?;
                 restore_snapshot_bodies(&mut decoded);
+                self.cached_rows.clear();
                 self.projection = Some(decoded);
                 self.last_sequence = Some(snapshot_sequence);
                 self.history_cursor = history_cursor;
@@ -305,6 +387,13 @@ impl ThreadStore {
                     });
                 }
                 let domain_event: DomainEvent = serde_json::from_str(event.get())?;
+                if domain_event.event_type == "turn-item.updated" {
+                    if let Some(id) = str_field(&domain_event.payload, "id") {
+                        self.cached_rows.invalidate(id);
+                    } else {
+                        self.cached_rows.clear();
+                    }
+                }
                 let partial_timeline = self.has_more_history;
                 let latest_local = self.latest_local_turn_ordinal;
                 let unknown = if let Some(proj) = self.projection.as_mut() {
@@ -393,19 +482,42 @@ impl ThreadStore {
             .or_else(|| proj.runs.last().and_then(|r| str_field(r, "id")));
         let mut latest_run_output_chars: u64 = 0;
         let mut rows: Vec<TranscriptRow> = Vec::with_capacity(proj.visible_turn_items.len());
-        for raw_row in &proj.visible_turn_items {
-            let row = project_transcript_row(raw_row);
-            if target_run_id.is_some()
-                && row.run_id.as_deref() == target_run_id
-                && matches!(
-                    row.item_type.as_str(),
-                    "assistant_message" | "reasoning" | "proposed_plan"
-                )
-            {
-                latest_run_output_chars += row.text.as_deref().map_or(0, |s| s.chars().count()) as u64;
-                latest_run_output_chars += row.detail.as_deref().map_or(0, |s| s.chars().count()) as u64;
+        {
+            let mut row_cache = self.cached_rows.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for raw_row in &proj.visible_turn_items {
+                let (mut row, char_count) = if let Some(cached) = row_cache.get(&raw_row.source_item_id) {
+                    cached.clone()
+                } else {
+                    self.cached_rows
+                        .misses
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let projected = project_transcript_row(raw_row);
+                    let chars = if matches!(
+                        projected.item_type.as_str(),
+                        "assistant_message" | "reasoning" | "proposed_plan"
+                    ) {
+                        projected.text.as_deref().map_or(0, |s| s.chars().count()) as u64
+                            + projected.detail.as_deref().map_or(0, |s| s.chars().count()) as u64
+                    } else {
+                        0
+                    };
+                    row_cache.insert(raw_row.source_item_id.clone(), (projected.clone(), chars));
+                    (projected, chars)
+                };
+                row.position = raw_row.position;
+                if target_run_id.is_some() && row.run_id.as_deref() == target_run_id {
+                    latest_run_output_chars += char_count;
+                }
+                rows.push(row);
             }
-            rows.push(row);
+            if row_cache.len() > proj.visible_turn_items.len() + 64 {
+                let live_ids: HashSet<&str> = proj
+                    .visible_turn_items
+                    .iter()
+                    .map(|r| r.source_item_id.as_str())
+                    .collect();
+                row_cache.retain(|k, _| live_ids.contains(k.as_str()));
+            }
         }
 
         // Build lookup of approval_request / user_input_request items to enrich pending runtimeRequests.
@@ -568,24 +680,36 @@ fn project_transcript_row(row: &ProjectedTurnItem) -> TranscriptRow {
             .map(ToString::to_string),
         _ => str_field(item, "detail").map(ToString::to_string),
     };
+    let status = str_field(item, "status").map(ToString::to_string);
+    let streaming = item
+        .get("streaming")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let title = str_field(item, "title")
+        .or_else(|| str_field(item, "fileName"))
+        .map(ToString::to_string);
+    let content_digest = transcript_row_content_digest(
+        &item_type,
+        status.as_deref(),
+        streaming,
+        title.as_deref(),
+        text.as_deref(),
+        detail.as_deref(),
+    );
     TranscriptRow {
         position: row.position,
         item_id: row.source_item_id.clone(),
         item_type,
         ordinal: item.get("ordinal").and_then(Value::as_i64).unwrap_or(0),
         run_id: str_field(item, "runId").map(ToString::to_string),
-        status: str_field(item, "status").map(ToString::to_string),
-        streaming: item
-            .get("streaming")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        title: str_field(item, "title")
-            .or_else(|| str_field(item, "fileName"))
-            .map(ToString::to_string),
+        status,
+        streaming,
+        title,
         text,
         detail,
         created_at: str_field(item, "createdAt").map(ToString::to_string),
         updated_at: str_field(item, "updatedAt").map(ToString::to_string),
+        content_digest,
     }
 }
 
@@ -1625,5 +1749,44 @@ mod tests {
         assert_eq!(req.questions[1].id, "extras");
         assert!(req.questions[1].multi_select);
         assert!(!req.questions[1].required);
+        assert_eq!(
+            store.cached_rows.misses.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+
+        // Streaming update on cur-msg must recompute ONLY cur-msg's digest, keeping prev-msg cached.
+        let prev_digest = vm.rows[0].content_digest;
+        let cur_digest = vm.rows[1].content_digest;
+        assert_ne!(prev_digest, 0);
+        assert_ne!(cur_digest, 0);
+        let stream_ev = serde_json::json!({
+            "type": "turn-item.updated",
+            "threadId": "t-detail",
+            "occurredAt": "2026-12-09T00:00:02Z",
+            "payload": {
+                "id": "cur-msg",
+                "type": "assistant_message",
+                "runId": "r-active",
+                "ordinal": 2,
+                "streaming": true,
+                "text": "Hello! More tokens."
+            }
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 2,
+                event_type: "turn-item.updated".to_string(),
+                event: serde_json::value::RawValue::from_string(stream_ev.to_string()).unwrap(),
+            })
+            .unwrap();
+        let vm2 = store.view_model();
+        assert_eq!(
+            store.cached_rows.misses.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "Expected only 1 row projection/digest miss on single-row streaming update"
+        );
+        assert_eq!(vm2.rows[0].content_digest, prev_digest);
+        assert_ne!(vm2.rows[1].content_digest, cur_digest);
+        assert_eq!(vm2.latest_run_output_chars, 19);
     }
 }

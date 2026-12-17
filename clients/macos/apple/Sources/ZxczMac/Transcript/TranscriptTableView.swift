@@ -70,8 +70,9 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: TranscriptLayoutMetrics.topContentInset, left: 0, bottom: TranscriptLayoutMetrics.bottomContentInset, right: 0)
 
-        let tableView = NSTableView()
+        let tableView = TranscriptContentTableView()
         tableView.headerView = nil; tableView.backgroundColor = .clear; tableView.selectionHighlightStyle = .none
+        tableView.refusesFirstResponder = true; tableView.focusRingType = .none; tableView.allowsEmptySelection = true
         tableView.intercellSpacing = NSSize(width: 0, height: TranscriptLayoutMetrics.intercellSpacing)
         tableView.usesAutomaticRowHeights = false; tableView.rowSizeStyle = .custom
         tableView.floatsGroupRows = false; tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
@@ -92,6 +93,10 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         context.coordinator.apply(rows: rows, style: style)
         context.coordinator.handleScrollToLatestRequest(scrollToLatestToken)
     }
+}
+
+final class TranscriptContentTableView: NSTableView {
+    override var acceptsFirstResponder: Bool { false }
 }
 
 final class TranscriptScrollView: NSScrollView {
@@ -244,6 +249,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     func attach(tableView: NSTableView, scrollView: NSScrollView) {
         NotificationCenter.default.removeObserver(self)
         self.tableView = tableView; self.scrollView = scrollView
+        tableView.refusesFirstResponder = true; tableView.focusRingType = .none; tableView.allowsEmptySelection = true
         tableView.delegate = self; tableView.dataSource = self
         scrollView.appearance = NSAppearance(named: style.isDark ? .darkAqua : .aqua)
         scrollView.contentView.postsBoundsChangedNotifications = true
@@ -455,8 +461,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     if thinkingChanged { reloadSet.formUnion(defaultThinkingRowIndexes()) }
                     if nextEntries.isEmpty { reloadSet.removeAll() } else { reloadSet.formIntersection(IndexSet(integersIn: 0..<nextEntries.count)) }
                     if !reloadSet.isEmpty && tableView.numberOfColumns > 0 {
-                        tableView.reloadData(forRowIndexes: reloadSet, columnIndexes: IndexSet(integer: 0))
-                        tableView.noteHeightOfRows(withIndexesChanged: reloadSet)
+                        reconfigureMountedCellsAndNoteHeights(reloadSet, in: tableView)
                     }
                     if fontChanged && !nextEntries.isEmpty {
                         tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<nextEntries.count))
@@ -620,8 +625,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         withProgrammaticScroll {
             let set = IndexSet(integer: idx)
             withoutAnimation {
-                tableView.reloadData(forRowIndexes: set, columnIndexes: IndexSet(integer: 0))
-                tableView.noteHeightOfRows(withIndexesChanged: set)
+                reconfigureMountedCellsAndNoteHeights(set, in: tableView)
             }
             if wasPinned {
                 scrollToBottomImmediate()
@@ -635,8 +639,10 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     @objc func clipViewBoundsDidChange(_ notification: Notification) {
         guard let scrollView, let docView = scrollView.documentView else { return }
         let curMinY = scrollView.contentView.bounds.minY
+        let effectiveBottom = docView.frame.height + scrollView.contentInsets.bottom
+        let distanceFromBottom = effectiveBottom - scrollView.contentView.bounds.maxY
         if activeAnimatedScrolls > 0 && programmaticScrollDepth == 0 {
-            if curMinY < previousBoundsMinY - 1.0 {
+            if curMinY < previousBoundsMinY - 1.0 && distanceFromBottom > 1.5 {
                 scrollGeneration &+= 1
                 activeAnimatedScrolls = 0
                 scrollView.contentView.layer?.removeAllAnimations()
@@ -650,7 +656,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             if abs(curMinY - previousBoundsMinY) > 0.5 {
                 movedUp = curMinY < previousBoundsMinY
                 movedDown = curMinY > previousBoundsMinY
-                lastScrollMovedUp = movedUp
+                lastScrollMovedUp = movedUp && distanceFromBottom > 1.5
                 previousBoundsMinY = curMinY
             }
         }
@@ -667,6 +673,10 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+    func selectionShouldChange(in tableView: NSTableView) -> Bool { false }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard row >= 0, row < entries.count else { return 24 }
@@ -871,20 +881,102 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         }
     }
 
+    private func reconfigureMountedCells(in indexes: IndexSet, tableView: NSTableView) {
+        guard !indexes.isEmpty, tableView.numberOfColumns > 0 else { return }
+        let width = currentContentWidth()
+        var fallbackReload = IndexSet()
+        for row in indexes where row >= 0 && row < entries.count {
+            let entry = entries[row]
+            let expanded = isExpanded(for: entry.row)
+            guard let mounted = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) else {
+                if tableView.rowView(atRow: row, makeIfNecessary: false) != nil {
+                    fallbackReload.insert(row)
+                }
+                continue
+            }
+            if !isInTransientLiveResize {
+                _ = TranscriptRowRenderer.measureHeight(
+                    for: entry, contentWidth: width, style: style, expanded: expanded,
+                    renderMarkdown: renderMarkdown, heightCache: heightCache, renderCache: renderCache
+                )
+            }
+            if !configureCellInPlace(mounted, for: entry, expanded: expanded) {
+                fallbackReload.insert(row)
+            }
+        }
+        if !fallbackReload.isEmpty {
+            tableView.reloadData(forRowIndexes: fallbackReload, columnIndexes: IndexSet(integer: 0))
+        }
+    }
+
+    private func reconfigureMountedCellsAndNoteHeights(_ indexes: IndexSet, in tableView: NSTableView) {
+        guard !indexes.isEmpty, tableView.numberOfColumns > 0 else { return }
+        reconfigureMountedCells(in: indexes, tableView: tableView)
+        tableView.noteHeightOfRows(withIndexesChanged: indexes)
+        for row in indexes where row >= 0 && row < entries.count {
+            if let rowView = tableView.rowView(atRow: row, makeIfNecessary: false),
+               let mounted = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) {
+                let cellFrame = rowView.convert(tableView.frameOfCell(atColumn: 0, row: row), from: tableView)
+                if cellFrame.width > 1, cellFrame.height > 1, mounted.frame != cellFrame {
+                    mounted.frame = cellFrame
+                }
+            }
+        }
+    }
+
+    private func configureCellInPlace(_ view: NSView, for entry: TranscriptRowEntry, expanded: Bool) -> Bool {
+        let item = entry.row
+        switch TranscriptRowKind.classify(item) {
+        case .user:
+            guard let cell = view as? TranscriptUserCellView else { return false }
+            cell.configure(row: item, style: style)
+            return true
+        case .assistant:
+            guard let cell = view as? TranscriptAssistantCellView else { return false }
+            cell.configure(entry: entry, style: style, renderMarkdown: renderMarkdown, renderCache: renderCache)
+            return true
+        case .thinking:
+            guard let cell = view as? TranscriptThinkingCellView else { return false }
+            cell.configure(entry: entry, style: style, expanded: expanded, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) })
+            return true
+        case .tool:
+            guard let cell = view as? TranscriptToolCellView else { return false }
+            cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) })
+            return true
+        case .checkpoint:
+            guard let cell = view as? TranscriptCheckpointCellView else { return false }
+            cell.configure(row: item, style: style)
+            return true
+        case .error:
+            guard let cell = view as? TranscriptErrorCellView else { return false }
+            cell.configure(row: item, style: style)
+            return true
+        }
+    }
+
     private func applyStyleOnlyChanges(in tableView: NSTableView, fontChanged: Bool, lookChanged: Bool, thinkingChanged: Bool) {
         guard !entries.isEmpty, tableView.numberOfColumns > 0 else { return }
         withoutAnimation {
             if fontChanged || lookChanged {
                 let live = availableAndPreparedRowIndexes(in: tableView)
-                if !live.isEmpty { tableView.reloadData(forRowIndexes: live, columnIndexes: IndexSet(integer: 0)) }
+                if !live.isEmpty { reconfigureMountedCells(in: live, tableView: tableView) }
             }
             if fontChanged {
-                tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
+                let all = IndexSet(integersIn: 0..<entries.count)
+                tableView.noteHeightOfRows(withIndexesChanged: all)
+                for row in availableAndPreparedRowIndexes(in: tableView) {
+                    if let rowView = tableView.rowView(atRow: row, makeIfNecessary: false),
+                       let mounted = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) {
+                        let cellFrame = rowView.convert(tableView.frameOfCell(atColumn: 0, row: row), from: tableView)
+                        if cellFrame.width > 1, cellFrame.height > 1, mounted.frame != cellFrame {
+                            mounted.frame = cellFrame
+                        }
+                    }
+                }
             } else if thinkingChanged {
                 let affected = defaultThinkingRowIndexes()
                 if !affected.isEmpty {
-                    tableView.reloadData(forRowIndexes: affected, columnIndexes: IndexSet(integer: 0))
-                    tableView.noteHeightOfRows(withIndexesChanged: affected)
+                    reconfigureMountedCellsAndNoteHeights(affected, in: tableView)
                 }
             }
         }
