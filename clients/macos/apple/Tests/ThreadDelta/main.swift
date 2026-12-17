@@ -149,13 +149,13 @@ private func checkCanonicallyEquivalentItemIds() {
 
     // Upsert replacing decomposed must not touch composed.
     let upserts = [makeRow(1, decomposed, text: "d2")]
-    store.apply(removedItemIds: [], upserts: upserts, textAppends: [])
+    store.apply(removedItemIds: [], upserts: upserts, textAppends: [FixtureTextAppend]())
     referenceApply(rows: &expected, removed: [], upserts: upserts, appends: [])
     precondition(store.rows.map(\.row) == expected && store.rows[0].row.text == "c1" && store.rows[1].row.text == "d2")
     assertInvariant(store, "unicode-upsert")
 
     // Removing composed must delete row 0 and keep decomposed indexed at 0.
-    store.apply(removedItemIds: [composed], upserts: [], textAppends: [])
+    store.apply(removedItemIds: [composed], upserts: [], textAppends: [FixtureTextAppend]())
     referenceApply(rows: &expected, removed: [composed], upserts: [], appends: [])
     precondition(store.rows.map(\.row) == expected && store.count == 1)
     precondition(store.index(for: composed) == nil && store.index(for: decomposed) == 0)
