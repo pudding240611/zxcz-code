@@ -18047,7 +18047,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause: "Conflicting command receipt already exists.",
             });
           }
-          if (existing.value.status === "succeeded" || existing.value.status === "cancelled") {
+          if (existing.value.status === "succeeded") {
             return;
           }
           if (existing.value.status === "running") {

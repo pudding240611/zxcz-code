@@ -42,6 +42,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecoveryService from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderSwitchService from "../orchestration-v2/ProviderSwitchService.ts";
 import * as ProviderTurnControlService from "../orchestration-v2/ProviderTurnControlService.ts";
@@ -264,10 +265,14 @@ function makeOrchestratorTestLayer(
       ),
     ),
   );
+  const recoveryLayer = ProviderRuntimeRecoveryService.layer.pipe(
+    Layer.provide(Layer.mergeAll(storesLayer, eventSinkLayer, IdAllocator.layer, settingsLayer)),
+  );
   return Layer.mergeAll(
     orchestratorLayer,
     threadManagementLayer,
     workerLayer,
+    recoveryLayer,
     storesLayer,
     eventSinkLayer,
     sessionsLayer,
@@ -777,54 +782,64 @@ effectIt.effect(
 );
 
 effectIt.effect(
-  "preserves remote_state_unknown and needsAttention on replay and forceStopThread with fresh RemoteRoutes after restart",
+  "reconciles stop_accepted and unconfirmed remote stops to needsAttention across startup recovery, replay, and forceStopThread",
   () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const sharedDbLayer = Layer.succeed(SqlClient.SqlClient, sql);
       const projectId = ProjectId.make("project:remote-stop-restart");
       const threadId = ThreadId.make("thread:remote-stop-restart");
+      const acceptedThreadId = ThreadId.make("thread:remote-stop-accepted-restart");
+      const cancelledThreadId = ThreadId.make("thread:remote-stop-cancelled-replay");
       const instanceId = ProviderInstanceId.make("codex");
       const modelSelection = { instanceId, model: "gpt-5.1-codex" };
       const stopCommandId = CommandId.make("cmd:stop:restart");
       const effectId = `effect:${stopCommandId}:remote-workspace.stop`;
+      const acceptedStopCommandId = CommandId.make("cmd:stop:accepted-restart");
+      const acceptedEffectId = `effect:${acceptedStopCommandId}:remote-workspace.stop`;
+      const cancelledStopCommandId = CommandId.make("cmd:stop:cancelled-replay");
+      const cancelledEffectId = `effect:${cancelledStopCommandId}:remote-workspace.stop`;
 
-      // Process 1: stop times out, persisting remote_state_unknown and a pending outbox row.
+      // Process 1:
+      // - threadId: first stop attempt times out (remote_state_unknown, needsAttention=false, pending backoff outbox row).
+      // - acceptedThreadId: crashes right after enqueue while stop_accepted (needsAttention=false) and outbox row is running.
+      // - cancelledThreadId: simulates an already-cancelled outbox row whose replay must still reconcile.
       const routesBeforeRestart = new RemoteRoutes();
-      const runId = yield* Effect.gen(function* () {
+      const { runId, acceptedRunId } = yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("cmd:create:restart"),
-          threadId,
-          projectId,
-          title: "Restart stop",
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdBy: "user",
-          creationSource: "web",
-        });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("cmd:send:restart"),
-          threadId,
-          messageId: MessageId.make("msg:send:restart"),
-          text: "run remote job",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
+        for (const id of [threadId, acceptedThreadId, cancelledThreadId]) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`cmd:create:${id}`),
+            threadId: id,
+            projectId,
+            title: `Restart stop ${id}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:send:${id}`),
+            threadId: id,
+            messageId: MessageId.make(`msg:send:${id}`),
+            text: "run remote job",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
         const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
-        const proxyState = { confirmed: false, pending: true };
         const release = routesBeforeRestart.bind(
           threadId,
           binding,
-          makeStubProxy(proxyState),
+          makeStubProxy({ confirmed: false, pending: true }),
           run.id,
         );
         release();
@@ -837,16 +852,139 @@ effectIt.effect(
         expect(Option.getOrUndefined(yield* outbox.get(effectId))?.status).toBe("pending");
         const proj = yield* orchestrator.getThreadProjection(threadId);
         expect(proj.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(proj.thread.remoteStopStatus?.needsAttention).toBe(false);
         expect(proj.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
-        return run.id;
+
+        const acceptedBinding: RemoteBinding = {
+          ...binding,
+          remoteProject: "agent:seattle:stop-accepted-restart",
+        };
+        const acceptedRun = (yield* orchestrator.getThreadProjection(acceptedThreadId)).runs.at(
+          -1,
+        )!;
+        const enteredAcceptedStop = yield* Deferred.make<void>();
+        const releaseAccepted = routesBeforeRestart.bind(
+          acceptedThreadId,
+          acceptedBinding,
+          {
+            handle: async () => ({ content: [] }),
+            close: () => {},
+            hasPendingStopWork: () => true,
+            stopJobs: async () => {
+              Deferred.doneUnsafe(enteredAcceptedStop, Exit.void);
+              return await new Promise<never>(() => {});
+            },
+          },
+          acceptedRun.id,
+        );
+        releaseAccepted();
+        const acceptedStopFiber = yield* orchestrator
+          .dispatch({
+            type: "thread.stop",
+            commandId: acceptedStopCommandId,
+            threadId: acceptedThreadId,
+          })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(enteredAcceptedStop);
+        // Simulate abrupt process crash while inline settlement holds the running lease:
+        // leave the SQLite row in status='running' and projection in state='stop_accepted'.
+        yield* sql`
+          UPDATE orchestration_v2_effect_outbox
+          SET status = 'running', lease_owner = 'crashed-inline'
+          WHERE effect_id = ${acceptedEffectId}
+        `;
+        const acceptedProjBeforeCrash = yield* orchestrator.getThreadProjection(acceptedThreadId);
+        expect(acceptedProjBeforeCrash.thread.remoteStopStatus?.state).toBe("stop_accepted");
+        expect(acceptedProjBeforeCrash.thread.remoteStopStatus?.needsAttention).toBe(false);
+        yield* Fiber.interrupt(acceptedStopFiber);
+        // Restore running status after Fiber.interrupt's inline lease release so startup sees a crashed running row.
+        yield* sql`
+          UPDATE orchestration_v2_effect_outbox
+          SET status = 'running', lease_owner = 'crashed-inline'
+          WHERE effect_id = ${acceptedEffectId}
+        `;
+
+        const cancelledBinding: RemoteBinding = {
+          ...binding,
+          remoteProject: "agent:seattle:stop-cancelled-replay",
+        };
+        const cancelledRun = (yield* orchestrator.getThreadProjection(cancelledThreadId)).runs.at(
+          -1,
+        )!;
+        const releaseCancelled = routesBeforeRestart.bind(
+          cancelledThreadId,
+          cancelledBinding,
+          makeStubProxy({ confirmed: false, pending: true }),
+          cancelledRun.id,
+        );
+        releaseCancelled();
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: cancelledStopCommandId,
+          threadId: cancelledThreadId,
+        });
+        yield* sql`
+          UPDATE orchestration_v2_effect_outbox
+          SET status = 'cancelled', lease_owner = NULL
+          WHERE effect_id = ${cancelledEffectId}
+        `;
+
+        return { runId: run.id, acceptedRunId: acceptedRun.id };
       }).pipe(Effect.provide(makeOrchestratorTestLayer(routesBeforeRestart, sharedDbLayer)));
 
-      // Process 2: fresh in-memory RemoteRoutes against the same persisted SQLite database.
+      // Process 2: run real startup reconciliation (ProviderRuntimeRecoveryService.recover, including
+      // reconcileAfterProcessLoss) against fresh in-memory RemoteRoutes and the same SQLite database.
       const routesAfterRestart = new RemoteRoutes();
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const threads = yield* ThreadManagementService.ThreadManagementService;
+
+        // Even before startup recovery runs, replaying an already-cancelled row must reconcile instead of skipping.
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: cancelledStopCommandId,
+          threadId: cancelledThreadId,
+        });
+        expect(Option.getOrUndefined(yield* outbox.get(cancelledEffectId))?.status).toBe("failed");
+        const cancelledProj = yield* orchestrator.getThreadProjection(cancelledThreadId);
+        expect(cancelledProj.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(cancelledProj.thread.remoteStopStatus?.needsAttention).toBe(true);
+
+        const summary = yield* recovery.recover;
+        expect(summary.requeuedEffects).toBeGreaterThanOrEqual(1);
+
+        // Startup reconciliation must NOT cancel remote-workspace.stop rows, and must immediately
+        // transition both stop_accepted and needsAttention=false stops to durable needsAttention=true.
+        expect(Option.getOrUndefined(yield* outbox.get(effectId))?.status).toBe("pending");
+        expect(Option.getOrUndefined(yield* outbox.get(acceptedEffectId))?.status).toBe("pending");
+
+        const projAfterRecover = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterRecover.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterRecover.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterRecover.thread.remoteStopStatus?.runId).toBe(runId);
+        expect(projAfterRecover.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
+        expect(
+          (yield* projections.getThreadShell(threadId))?.remoteStopStatus?.needsAttention,
+        ).toBe(true);
+
+        const acceptedAfterRecover = yield* orchestrator.getThreadProjection(acceptedThreadId);
+        expect(acceptedAfterRecover.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(acceptedAfterRecover.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(acceptedAfterRecover.thread.remoteStopStatus?.runId).toBe(acceptedRunId);
+        expect(acceptedAfterRecover.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(
+          acceptedThreadId,
+        );
+
+        // Draining recovery effects immediately transitions both outbox rows to failed without waiting on pre-crash backoff.
+        while (yield* worker.runRecoveryOnce) {
+          // drain all claimable recovery effects
+        }
+        expect(Option.getOrUndefined(yield* outbox.get(effectId))?.status).toBe("failed");
+        expect(Option.getOrUndefined(yield* outbox.get(acceptedEffectId))?.status).toBe("failed");
 
         // Replaying the surviving outbox row must NOT mark it succeeded or remote_terminal_confirmed.
         yield* orchestrator.dispatch({

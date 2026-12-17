@@ -1073,7 +1073,6 @@ export const layerWithOptions = (
         cause: Cause.Cause<unknown>,
         updatedRequest?: EffectOutbox.OrchestrationEffectRequestV2,
       ) =>
-        effect.request.type === "remote-workspace.stop" ||
         EffectOutbox.REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS.some(
           (effectType) => effectType === effect.request.type,
         )

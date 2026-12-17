@@ -390,15 +390,26 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
     const writerLockHolderThreadId =
       input.remoteRoutes.getWriterLockHolder(input.threadId) ??
       (statusMatchesThisStop ? (existingStatus?.writerLockHolderThreadId ?? null) : null);
-    const unrecoverableStatus: OrchestrationV2RemoteStopStatus = {
-      state: "remote_state_unknown",
-      needsAttention: true,
-      runId: resolvedRunId,
-      writerLockHolderThreadId,
-      detail,
-      updatedAt: DateTime.formatIso(now),
-    };
-    yield* persistStatus(unrecoverableStatus, [], resolvedRunId ?? undefined);
+    const alreadyDurableUnrecoverable =
+      statusMatchesThisStop &&
+      existingStatus?.state === "remote_state_unknown" &&
+      existingStatus.needsAttention === true &&
+      (existingStatus.runId ?? null) === resolvedRunId &&
+      (existingStatus.writerLockHolderThreadId ?? null) === writerLockHolderThreadId &&
+      existingStatus.detail === detail;
+    const unrecoverableStatus: OrchestrationV2RemoteStopStatus = alreadyDurableUnrecoverable
+      ? existingStatus
+      : {
+          state: "remote_state_unknown",
+          needsAttention: true,
+          runId: resolvedRunId,
+          writerLockHolderThreadId,
+          detail,
+          updatedAt: DateTime.formatIso(now),
+        };
+    if (!alreadyDurableUnrecoverable) {
+      yield* persistStatus(unrecoverableStatus, [], resolvedRunId ?? undefined);
+    }
     yield* Effect.logWarning("Remote job stop confirmation unrecoverable without active route", {
       threadId: input.threadId,
       runId: unrecoverableStatus.runId,

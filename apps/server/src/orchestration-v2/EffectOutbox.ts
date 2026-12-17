@@ -187,6 +187,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "thread-content.purge",
   "thread-title.generate",
   "delegated-tasks.stop",
+  "remote-workspace.stop",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
 export const PROCESS_BOUND_EFFECT_TYPES = [
@@ -197,7 +198,6 @@ export const PROCESS_BOUND_EFFECT_TYPES = [
   "provider-turn.steer",
   "provider-turn.restart",
   "runtime-request.respond",
-  "remote-workspace.stop",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
 export const OrchestrationEffectStatusV2 = Schema.Literals([
@@ -685,7 +685,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             AND effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)}
           RETURNING effect_id
         `;
-        if (requeuedRows.length > 0) yield* notifyAvailable(requeuedRows.length);
+        const expeditedStopRows = yield* sql<{ readonly effect_id: string }>`
+          UPDATE orchestration_v2_effect_outbox
+          SET
+            available_at = ${now},
+            updated_at = ${now}
+          WHERE status = 'pending'
+            AND effect_type = 'remote-workspace.stop'
+            AND available_at > ${now}
+          RETURNING effect_id
+        `;
+        const readyCount = requeuedRows.length + expeditedStopRows.length;
+        if (readyCount > 0) yield* notifyAvailable(readyCount);
         return { requeued: requeuedRows.length, cancelled: cancelledRows.length };
       }).pipe(
         Effect.mapError(
@@ -757,7 +768,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               lease_owner = ${workerId},
               updated_at = ${nowIso}
             WHERE effect_id = ${effectId}
-              AND status IN ('pending', 'failed')
+              AND (
+                status IN ('pending', 'failed')
+                OR (status = 'cancelled' AND effect_type = 'remote-workspace.stop')
+              )
             RETURNING *
           `;
           const row = rows[0];

@@ -5544,6 +5544,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 UNION
                 SELECT thread_id FROM orchestration_v2_effect_outbox
                 WHERE status IN ('pending', 'running')
+                UNION
+                SELECT thread_id FROM orchestration_v2_projection_threads
+                WHERE deleted_at IS NULL
+                  AND CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json, '$.remoteStopStatus.state') IN ('stop_accepted', 'remote_state_unknown')
+                      AND COALESCE(json_extract(payload_json, '$.remoteStopStatus.needsAttention'), 0) != 1
+                    ELSE 0 END
               `;
           }
         })();

@@ -987,6 +987,32 @@ export const make = Effect.gen(function* () {
           },
         });
       }
+      const existingRemoteStop = projection.thread.remoteStopStatus;
+      if (
+        existingRemoteStop !== undefined &&
+        existingRemoteStop !== null &&
+        (existingRemoteStop.state === "stop_accepted" ||
+          existingRemoteStop.state === "remote_state_unknown") &&
+        existingRemoteStop.needsAttention !== true
+      ) {
+        events.push({
+          id: yield* allocateEventId(),
+          type: "thread.remote-stop-updated",
+          threadId: projection.thread.id,
+          ...(existingRemoteStop.runId == null ? {} : { runId: existingRemoteStop.runId }),
+          occurredAt: now,
+          payload: {
+            state: "remote_state_unknown",
+            needsAttention: true,
+            runId: existingRemoteStop.runId ?? null,
+            writerLockHolderThreadId: existingRemoteStop.writerLockHolderThreadId ?? null,
+            detail:
+              existingRemoteStop.detail ??
+              "Remote stop confirmation could not be recovered because the remote route is no longer active.",
+            updatedAt: DateTime.formatIso(now),
+          },
+        });
+      }
       const continuationRun =
         continueAfterRestart && trigger === "startup"
           ? restartContinuationRun(
