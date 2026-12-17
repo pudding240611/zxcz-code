@@ -47,7 +47,8 @@ struct SettingsView: View {
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     private var parsedServer: [String: Any] {
-        guard let raw = store.serverSettingsJson,
+        guard store.hasLoadedServerSettingsForActiveProfile,
+              let raw = store.serverSettingsJson,
               let data = raw.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
@@ -66,10 +67,22 @@ struct SettingsView: View {
         .tint(theme.accent)
         .preferredColorScheme(prefs.appearanceMode.colorScheme)
         .onAppear {
-            if store.activeProfile != nil, store.serverSettingsJson == nil {
-                store.loadServerSettings()
-            }
+            loadServerSettingsIfNeeded()
         }
+        .onChange(of: store.connectionGeneration) { _, _ in
+            loadServerSettingsIfNeeded()
+        }
+        .onChange(of: store.isLiveConnection) { _, _ in
+            loadServerSettingsIfNeeded()
+        }
+    }
+
+    private func loadServerSettingsIfNeeded() {
+        guard store.activeProfile != nil,
+              store.isLiveConnection,
+              !store.hasLoadedServerSettingsForActiveProfile,
+              !store.isLoadingServerSettings else { return }
+        store.loadServerSettings()
     }
 
     private var sidebar: some View {
@@ -133,8 +146,8 @@ struct SettingsView: View {
         let active = selection == item
         return Button {
             selection = item
-            if SettingsSection.serverSections.contains(item), store.serverSettingsJson == nil {
-                store.loadServerSettings()
+            if SettingsSection.serverSections.contains(item) {
+                loadServerSettingsIfNeeded()
             }
         } label: {
             HStack(spacing: 8) {
@@ -172,6 +185,25 @@ struct SettingsView: View {
                     }
                     .padding(10)
                     .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                if SettingsSection.serverSections.contains(selection),
+                   store.activeProfile != nil,
+                   let disabledReason = store.serverSettingsWriteDisabledReason {
+                    HStack(spacing: 8) {
+                        if store.isLoadingServerSettings || !store.hasLoadedServerSettingsForActiveProfile || store.sessionPermissions == nil {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                        }
+                        Text(disabledReason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                 }
 
                 switch selection {
@@ -340,6 +372,8 @@ struct SettingsView: View {
 
             if store.activeProfile == nil {
                 serverOfflineNotice
+            } else if !store.hasLoadedServerSettingsForActiveProfile {
+                serverLoadingNotice
             } else {
                 settingsCard {
                     settingsRow("Response Streaming", subtitle: "How assistant text streams to clients.") {
@@ -373,6 +407,7 @@ struct SettingsView: View {
                             .toggleStyle(.switch)
                     }
                 }
+                .disabled(!store.canEditServerSettings)
 
                 settingsCard {
                     settingsRow("Keep Server Awake While Agents Work") {
@@ -405,6 +440,7 @@ struct SettingsView: View {
                             .toggleStyle(.switch)
                     }
                 }
+                .disabled(!store.canEditServerSettings)
             }
         }
     }
@@ -451,20 +487,23 @@ struct SettingsView: View {
                     }
                 }
 
-                settingsCard {
-                    settingsRow("Multi-Model Orchestration", subtitle: "Enable server-side role-based model orchestration.") {
-                        Toggle("", isOn: serverNestedBoolBinding("modelOrchestration", key: "enabled", fallback: false))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                    }
+                if store.hasLoadedServerSettingsForActiveProfile {
+                    settingsCard {
+                        settingsRow("Multi-Model Orchestration", subtitle: "Enable server-side role-based model orchestration.") {
+                            Toggle("", isOn: serverNestedBoolBinding("modelOrchestration", key: "enabled", fallback: false))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                        }
 
-                    Divider().opacity(0.5)
+                        Divider().opacity(0.5)
 
-                    settingsRow("Auto-Adapt Reasoning Effort") {
-                        Toggle("", isOn: serverNestedBoolBinding("modelOrchestration", key: "autoAdaptEffort", fallback: true))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
+                        settingsRow("Auto-Adapt Reasoning Effort") {
+                            Toggle("", isOn: serverNestedBoolBinding("modelOrchestration", key: "autoAdaptEffort", fallback: true))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                        }
                     }
+                    .disabled(!store.canEditServerSettings)
                 }
             }
         }
@@ -488,36 +527,41 @@ struct SettingsView: View {
             }
 
             if store.activeProfile != nil {
-                settingsCard {
-                    settingsRow("Require Connect Device Approval", subtitle: "New devices wait for approval before accessing this server.") {
-                        Toggle("", isOn: serverBoolBinding("requireConnectDeviceApproval", fallback: false))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
+                if !store.hasLoadedServerSettingsForActiveProfile {
+                    serverLoadingNotice
+                } else {
+                    settingsCard {
+                        settingsRow("Require Connect Device Approval", subtitle: "New devices wait for approval before accessing this server.") {
+                            Toggle("", isOn: serverBoolBinding("requireConnectDeviceApproval", fallback: false))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                        }
+
+                        Divider().opacity(0.5)
+
+                        settingsRow("Enable Preview Tunnel", subtitle: "Allow clients to reach loopback preview ports over /api/preview/tunnel.") {
+                            Toggle("", isOn: serverBoolBinding("enablePreviewTunnel", fallback: true))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                        }
+
+                        Divider().opacity(0.5)
+
+                        settingsRow("Enable Agent Browser Access") {
+                            Toggle("", isOn: serverBoolBinding("enableAgentBrowserAccess", fallback: true))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                        }
+
+                        Divider().opacity(0.5)
+
+                        settingsRow("Guest Sharing Links (Beta)") {
+                            Toggle("", isOn: serverBoolBinding("guestSharingEnabled", fallback: false))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                        }
                     }
-
-                    Divider().opacity(0.5)
-
-                    settingsRow("Enable Preview Tunnel", subtitle: "Allow clients to reach loopback preview ports over /api/preview/tunnel.") {
-                        Toggle("", isOn: serverBoolBinding("enablePreviewTunnel", fallback: true))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                    }
-
-                    Divider().opacity(0.5)
-
-                    settingsRow("Enable Agent Browser Access") {
-                        Toggle("", isOn: serverBoolBinding("enableAgentBrowserAccess", fallback: true))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                    }
-
-                    Divider().opacity(0.5)
-
-                    settingsRow("Guest Sharing Links (Beta)") {
-                        Toggle("", isOn: serverBoolBinding("guestSharingEnabled", fallback: false))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                    }
+                    .disabled(!store.canEditServerSettings)
                 }
             }
         }
@@ -531,6 +575,8 @@ struct SettingsView: View {
 
             if store.activeProfile == nil {
                 serverOfflineNotice
+            } else if !store.hasLoadedServerSettingsForActiveProfile {
+                serverLoadingNotice
             } else {
                 settingsCard {
                     settingsRow("Linked Environments / Peer Links (Beta)", subtitle: "Allow cross-hub delegation between independent zxcz servers.") {
@@ -563,6 +609,7 @@ struct SettingsView: View {
                             .toggleStyle(.switch)
                     }
                 }
+                .disabled(!store.canEditServerSettings)
 
                 if let wtDir = parsedServer["worktreesDirectory"] as? String, !wtDir.isEmpty {
                     settingsCard {
@@ -588,6 +635,19 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+    }
+
+    private var serverLoadingNotice: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text("Loading settings for \(store.activeProfile?.label ?? "paired server")…")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
     }
 
     private func sectionHeader(_ title: String, subtitle: String) -> some View {
@@ -636,21 +696,30 @@ struct SettingsView: View {
     private func serverBoolBinding(_ key: String, fallback: Bool) -> Binding<Bool> {
         Binding(
             get: { (parsedServer[key] as? Bool) ?? fallback },
-            set: { store.updateServerSettings(patch: [key: $0]) }
+            set: { value in
+                guard store.canEditServerSettings else { return }
+                store.updateServerSettings(patch: [key: value])
+            }
         )
     }
 
     private func serverStringBinding(_ key: String, fallback: String) -> Binding<String> {
         Binding(
             get: { (parsedServer[key] as? String) ?? fallback },
-            set: { store.updateServerSettings(patch: [key: $0]) }
+            set: { value in
+                guard store.canEditServerSettings else { return }
+                store.updateServerSettings(patch: [key: value])
+            }
         )
     }
 
     private func serverNestedBoolBinding(_ parent: String, key: String, fallback: Bool) -> Binding<Bool> {
         Binding(
             get: { ((parsedServer[parent] as? [String: Any])?[key] as? Bool) ?? fallback },
-            set: { store.updateServerSettings(patch: [parent: [key: $0]]) }
+            set: { value in
+                guard store.canEditServerSettings else { return }
+                store.updateServerSettings(patch: [parent: [key: value]])
+            }
         )
     }
 }

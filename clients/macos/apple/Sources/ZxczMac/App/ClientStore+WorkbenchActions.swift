@@ -2,56 +2,6 @@ import AppKit
 import Foundation
 import SwiftUI
 
-struct PendingImageAttachment: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let mimeType: String
-    let data: Data
-
-    var sizeBytes: Int { data.count }
-
-    var dataUrl: String {
-        "data:\(mimeType);base64,\(data.base64EncodedString())"
-    }
-
-    var formattedSize: String {
-        ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file)
-    }
-
-    static func fromFileURL(_ url: URL) -> PendingImageAttachment? {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 10 * 1024 * 1024 else {
-            return nil
-        }
-        let ext = url.pathExtension.lowercased()
-        let mime: String
-        switch ext {
-        case "png": mime = "image/png"
-        case "jpg", "jpeg": mime = "image/jpeg"
-        case "webp": mime = "image/webp"
-        case "gif": mime = "image/gif"
-        default: return nil
-        }
-        let cleanId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        return PendingImageAttachment(id: "img_\(cleanId)", name: url.lastPathComponent, mimeType: mime, data: data)
-    }
-
-    static func fromPasteboardImage(_ image: NSImage) -> PendingImageAttachment? {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]),
-              png.count <= 10 * 1024 * 1024 else {
-            return nil
-        }
-        let cleanId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        return PendingImageAttachment(
-            id: "img_\(cleanId)",
-            name: "pasted-\(cleanId.prefix(6)).png",
-            mimeType: "image/png",
-            data: png
-        )
-    }
-}
-
 struct GitRefItem: Identifiable, Hashable, Sendable {
     var id: String { name }
     let name: String
@@ -295,23 +245,6 @@ extension ClientStore {
 
     // MARK: - Workspace Files & Live Git Diff / Branches
 
-    func workspaceRoot(for threadId: String?) -> String? {
-        guard let threadId,
-              let row = sidebar.threads.first(where: { $0.id == threadId }),
-              let project = sidebar.projects.first(where: { $0.id == row.projectId }) else {
-            return nil
-        }
-        return project.workspaceRoot.isEmpty ? nil : project.workspaceRoot
-    }
-
-    func threadBranch(for threadId: String?) -> String? {
-        guard let threadId,
-              let row = sidebar.threads.first(where: { $0.id == threadId }) else {
-            return nil
-        }
-        return row.branch
-    }
-
     func searchProjectFiles(cwd: String, query: String) async -> [String] {
         do {
             let res = try await callRpc("projects.searchEntries", payload: [
@@ -380,11 +313,13 @@ extension ClientStore {
         _ = try await callRpc("vcs.pull", payload: ["cwd": cwd])
     }
 
-    func respondUserInput(threadId: String, requestId: String, answer: String) async throws {
+    func respondUserInput(
+        threadId: String,
+        requestId: String,
+        answers: [String: UserInputAnswerValue]
+    ) async throws {
         guard let env = activeProfile?.environmentId else { return }
-        let payload: [String: Any] = ["answer": answer]
-        let data = try JSONSerialization.data(withJSONObject: payload, options: [])
-        let answersJson = String(data: data, encoding: .utf8) ?? "{}"
+        let answersJson = try UserInputAnswerBuilder.encodeAnswersJson(answers)
         let core = self.core
         try await Task.detached(priority: .userInitiated) {
             try core.respondUserInputJson(

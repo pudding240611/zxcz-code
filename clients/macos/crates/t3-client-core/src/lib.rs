@@ -20,9 +20,10 @@ use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::RenderCache;
 use t3_sync::{
-    CachedThreadSeed, ConnectionState, HudSummary, PendingRequestCard, SessionCredentials,
-    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SupervisorEvent, SupervisorHandle,
-    SyncError, SyncStatus, ThreadDetailViewModel, ThreadVisit, TranscriptRow, spawn_supervisor,
+    CachedThreadSeed, ConnectionState, HudSummary, PendingQuestion, PendingQuestionOption,
+    PendingRequestCard, SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel,
+    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDetailViewModel, ThreadVisit,
+    TranscriptRow, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
@@ -216,6 +217,7 @@ pub struct FfiThreadRow {
     pub pending_request_kind: Option<String>,
     pub latest_message_preview: Option<String>,
     pub branch: Option<String>,
+    pub worktree_path: Option<String>,
     pub visible_item_count: u64,
     pub updated_at: Option<String>,
 }
@@ -237,6 +239,7 @@ impl From<SidebarThreadRow> for FfiThreadRow {
             pending_request_kind: t.pending_request_kind,
             latest_message_preview: t.latest_message_preview,
             branch: t.branch,
+            worktree_path: t.worktree_path,
             visible_item_count: t.visible_item_count,
             updated_at: t.updated_at,
         }
@@ -302,6 +305,50 @@ impl From<TranscriptRow> for FfiTranscriptRow {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPendingQuestionOption {
+    pub label: String,
+    pub description: String,
+    pub value: Option<String>,
+}
+
+impl From<PendingQuestionOption> for FfiPendingQuestionOption {
+    fn from(o: PendingQuestionOption) -> Self {
+        Self {
+            label: o.label,
+            description: o.description,
+            value: o.value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPendingQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<FfiPendingQuestionOption>,
+    pub multi_select: bool,
+    pub allow_custom_answer: bool,
+    pub initial_answer: Option<String>,
+    pub required: bool,
+}
+
+impl From<PendingQuestion> for FfiPendingQuestion {
+    fn from(q: PendingQuestion) -> Self {
+        Self {
+            id: q.id,
+            header: q.header,
+            question: q.question,
+            options: q.options.into_iter().map(Into::into).collect(),
+            multi_select: q.multi_select,
+            allow_custom_answer: q.allow_custom_answer,
+            initial_answer: q.initial_answer,
+            required: q.required,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiPendingRequestCard {
     pub request_id: String,
     pub thread_id: String,
@@ -311,6 +358,7 @@ pub struct FfiPendingRequestCard {
     pub response_capability: String,
     pub created_at: String,
     pub options: Vec<String>,
+    pub questions: Vec<FfiPendingQuestion>,
 }
 
 impl From<PendingRequestCard> for FfiPendingRequestCard {
@@ -324,6 +372,7 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
             response_capability: c.response_capability,
             created_at: c.created_at,
             options: c.options,
+            questions: c.questions.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -340,6 +389,9 @@ pub struct FfiThreadDetailViewModel {
     pub model_label: Option<String>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub latest_run_output_chars: u64,
     pub rows: Vec<FfiTranscriptRow>,
     pub pending_requests: Vec<FfiPendingRequestCard>,
     pub has_more_history: bool,
@@ -359,6 +411,9 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             model_label: vm.model_label,
             runtime_mode: vm.runtime_mode,
             interaction_mode: vm.interaction_mode,
+            branch: vm.branch,
+            worktree_path: vm.worktree_path,
+            latest_run_output_chars: vm.latest_run_output_chars,
             rows: vm.rows.into_iter().map(Into::into).collect(),
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
             has_more_history: vm.has_more_history,
@@ -419,6 +474,7 @@ pub trait ClientObserver: Send + Sync {
         providers: Vec<FfiProviderEntry>,
         quota_accounts: Vec<FfiQuotaAccount>,
     );
+    fn on_session_permissions_updated(&self, permissions: Vec<String>);
     fn on_telemetry_updated(&self, telemetry: FfiHostTelemetry);
 }
 
@@ -676,6 +732,9 @@ impl T3ClientCore {
                                 quota_accounts.into_iter().map(Into::into).collect(),
                             );
                         }
+                        SupervisorEvent::SessionPermissionsUpdated(permissions) => {
+                            observer.on_session_permissions_updated(permissions);
+                        }
                         SupervisorEvent::TelemetryUpdated(telemetry) => {
                             observer.on_telemetry_updated(telemetry.into());
                         }
@@ -697,6 +756,11 @@ impl T3ClientCore {
     }
 
     pub fn disconnect(&self) {
+        if let Ok(mut streams) = self.streams.lock() {
+            for (_, cancel_tx) in streams.drain() {
+                let _ = cancel_tx.send(());
+            }
+        }
         if let Ok(mut session) = self.session.lock()
             && let Some(active) = session.take()
         {
@@ -1150,6 +1214,7 @@ impl T3ClientCore {
         let answers: std::collections::BTreeMap<String, serde_json::Value> =
             serde_json::from_str(&answers_json)
                 .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        validate_user_input_answers(&answers)?;
         let cmd = t3_wire::RespondRuntimeRequestCommand::user_input(thread_id, request_id, answers);
         let payload = serde_json::to_value(cmd)
             .map_err(|e| CoreError::Internal { message: e.to_string() })?;
@@ -1428,6 +1493,36 @@ mod pairing_tests;
 #[cfg(test)]
 mod scope_tests;
 
+fn validate_user_input_answers(
+    answers: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<(), CoreError> {
+    if answers.is_empty() {
+        return Err(CoreError::InvalidArgument {
+            message: "At least one question answer is required.".to_string(),
+        });
+    }
+    for (question_id, value) in answers {
+        if question_id.trim().is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "Question ID cannot be empty.".to_string(),
+            });
+        }
+        let valid = match value {
+            serde_json::Value::String(_) => true,
+            serde_json::Value::Array(items) => items.iter().all(serde_json::Value::is_string),
+            _ => false,
+        };
+        if !valid {
+            return Err(CoreError::InvalidArgument {
+                message: format!(
+                    "Answer for question '{question_id}' must be a string or an array of strings."
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1516,6 +1611,7 @@ mod tests {
             fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
         }
 
@@ -1567,6 +1663,7 @@ mod tests {
             fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
         }
 
@@ -1600,5 +1697,44 @@ mod tests {
             Some("from-observer".to_string())
         );
         core.disconnect();
+    }
+
+    #[test]
+    fn user_input_answer_validation_accepts_typed_question_ids_and_rejects_bad_values() {
+        let mut valid = std::collections::BTreeMap::new();
+        valid.insert("region".to_string(), serde_json::json!("us-east-1"));
+        valid.insert("features".to_string(), serde_json::json!(["a", "b"]));
+        valid.insert("optional_multi".to_string(), serde_json::json!([]));
+        assert!(validate_user_input_answers(&valid).is_ok());
+
+        let empty = std::collections::BTreeMap::new();
+        assert!(matches!(
+            validate_user_input_answers(&empty),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+
+        let mut numeric = std::collections::BTreeMap::new();
+        numeric.insert("region".to_string(), serde_json::json!(42));
+        assert!(matches!(
+            validate_user_input_answers(&numeric),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+
+        let mut mixed_array = std::collections::BTreeMap::new();
+        mixed_array.insert("features".to_string(), serde_json::json!(["a", 1]));
+        assert!(matches!(
+            validate_user_input_answers(&mixed_array),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn disconnect_cancels_active_stream_handles() {
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        core.streams.lock().unwrap().insert(99, tx);
+        core.disconnect();
+        assert!(core.streams.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_ok());
     }
 }

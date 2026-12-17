@@ -77,9 +77,11 @@ final class ClientStore {
     var selectedThreadId: String?
     var activeThread: FfiThreadDetailViewModel?
     private(set) var composer = ComposerDraftState()
+    private(set) var primaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryThreadId: String?
     private(set) var secondaryThread: FfiThreadDetailViewModel?
     private(set) var secondaryComposer = ComposerDraftState()
+    private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryError: String?
     private var secondaryVisitId: UInt64?
     private var secondaryDiffState = ThreadDiffState<FfiParsedDiff>()
@@ -121,9 +123,51 @@ final class ClientStore {
     var diffError: String?
     var secondaryDiffError: String?
     var serverSettingsJson: String?
+    private(set) var serverSettingsEnvironmentId: String?
+    private var serverSettingsRequestId: UUID?
     var isLoadingServerSettings: Bool = false
     var serverSettingsError: String?
     var isRefreshingProviders: Bool = false
+    private(set) var sessionPermissions: Set<String>?
+
+    var isLiveConnection: Bool {
+        if case .live(let environment, _) = connectionState {
+            return activeProfile?.environmentId == environment
+        }
+        return false
+    }
+
+    var hasLoadedServerSettingsForActiveProfile: Bool {
+        guard let environmentId = activeProfile?.environmentId else { return false }
+        return serverSettingsEnvironmentId == environmentId && serverSettingsJson != nil
+    }
+
+    var canWriteServerSettings: Bool {
+        sessionPermissions?.contains("settings:write") == true
+    }
+
+    var canEditServerSettings: Bool {
+        isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && canWriteServerSettings
+    }
+
+    var serverSettingsWriteDisabledReason: String? {
+        if activeProfile == nil {
+            return "Connect to a paired server to view and edit server settings."
+        }
+        if !isLiveConnection {
+            return "Waiting for a live connection before editing server settings."
+        }
+        if isLoadingServerSettings || !hasLoadedServerSettingsForActiveProfile {
+            return "Loading server settings…"
+        }
+        if sessionPermissions == nil {
+            return "Checking session permissions…"
+        }
+        if !canWriteServerSettings {
+            return "Read-only session: editing server settings requires the settings:write permission."
+        }
+        return nil
+    }
 
     nonisolated static func openLocalCore() throws -> T3ClientCore {
         let manager = FileManager.default
@@ -260,10 +304,12 @@ final class ClientStore {
         selectedThreadId = nil
         activeThread = nil
         composer.open(nil)
+        primaryAttachments.reset()
         secondaryVisitId = nil
         secondaryThreadId = nil
         secondaryThread = nil
         secondaryComposer.open(nil)
+        secondaryAttachments.reset()
         secondaryDiffState.reset()
         secondaryError = nil
         diff.reset()
@@ -282,6 +328,13 @@ final class ClientStore {
         errorBanner = nil
         diffError = nil
         secondaryDiffError = nil
+        serverSettingsJson = nil
+        serverSettingsEnvironmentId = nil
+        serverSettingsRequestId = nil
+        isLoadingServerSettings = false
+        serverSettingsError = nil
+        isRefreshingProviders = false
+        sessionPermissions = nil
         core.disconnect()
     }
 
@@ -339,6 +392,7 @@ final class ClientStore {
             let visit = open.visitId()
             selectedVisitId = visit
             composer.open(origin, draft: draft)
+            primaryAttachments.open(composer.visit)
             selectedThreadId = threadId
             activeThread = nil
             diff.reset()
@@ -372,6 +426,7 @@ final class ClientStore {
             secondaryThreadId = threadId
             secondaryThread = nil
             secondaryComposer.open(origin, draft: draft)
+            secondaryAttachments.open(secondaryComposer.visit)
             secondaryDiffState.reset()
             secondaryError = nil
             return perform(on: connectionGeneration, { [core] in try core.openPreparedThread(open: open) }) { result in
@@ -459,34 +514,51 @@ final class ClientStore {
         }
     }
 
-    func loadServerSettings() {
-        guard let environmentId = activeProfile?.environmentId else { return }
+    @discardableResult
+    func loadServerSettings() -> Task<Void, Never>? {
+        guard let environmentId = activeProfile?.environmentId else { return nil }
+        let requestId = UUID()
+        serverSettingsRequestId = requestId
         isLoadingServerSettings = true
         serverSettingsError = nil
-        perform(on: connectionGeneration, { [core] in
+        return perform(on: connectionGeneration, { [core] in
             try core.getServerSettingsJson(environmentId: environmentId)
         }) { result in
+            guard self.serverSettingsRequestId == requestId,
+                  self.activeProfile?.environmentId == environmentId else { return }
             self.isLoadingServerSettings = false
             switch result {
             case .success(let json):
                 self.serverSettingsJson = json
+                self.serverSettingsEnvironmentId = environmentId
             case .failure(let err):
                 self.serverSettingsError = err.localizedDescription
             }
         }
     }
 
-    func updateServerSettings(patch: [String: Any]) {
+    @discardableResult
+    func updateServerSettings(patch: [String: Any]) -> Task<Void, Never>? {
         guard let environmentId = activeProfile?.environmentId,
-              let data = try? JSONSerialization.data(withJSONObject: patch),
-              let patchJson = String(data: data, encoding: .utf8) else { return }
+              isLiveConnection,
+              serverSettingsEnvironmentId == environmentId,
+              serverSettingsJson != nil,
+              !isLoadingServerSettings else { return nil }
+        guard canWriteServerSettings else {
+            serverSettingsError = "Read-only session: editing server settings requires the settings:write permission."
+            return nil
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: patch),
+              let patchJson = String(data: data, encoding: .utf8) else { return nil }
         serverSettingsError = nil
-        perform(on: connectionGeneration, { [core] in
+        return perform(on: connectionGeneration, { [core] in
             try core.updateServerSettingsJson(environmentId: environmentId, patchJson: patchJson)
         }) { result in
+            guard self.activeProfile?.environmentId == environmentId else { return }
             switch result {
             case .success(let json):
                 self.serverSettingsJson = json
+                self.serverSettingsEnvironmentId = environmentId
             case .failure(let err):
                 self.serverSettingsError = err.localizedDescription
             }
@@ -512,6 +584,53 @@ final class ClientStore {
               let base = URL(string: rawUrl) else { return }
         let target = base.appendingPathComponent("settings")
         NSWorkspace.shared.open(target)
+    }
+
+    func checkoutTarget(for threadId: String?) -> ThreadCheckoutTarget? {
+        guard let threadId else { return nil }
+        let detail: FfiThreadDetailViewModel?
+        if activeThread?.threadId == threadId {
+            detail = activeThread
+        } else if secondaryThread?.threadId == threadId {
+            detail = secondaryThread
+        } else {
+            detail = nil
+        }
+        let row = sidebar.threads.first(where: { $0.id == threadId })
+        let project = row.flatMap { r in sidebar.projects.first(where: { $0.id == r.projectId }) }
+        let hasDetailMetadata: Bool
+        if let detail {
+            switch detail.status {
+            case .empty: hasDetailMetadata = false
+            default: hasDetailMetadata = true
+            }
+        } else {
+            hasDetailMetadata = false
+        }
+        return ThreadCheckoutResolver.resolve(
+            hasThreadMetadata: row != nil || hasDetailMetadata,
+            detailWorktreePath: detail?.worktreePath,
+            sidebarWorktreePath: row?.worktreePath,
+            projectWorkspaceRoot: project?.workspaceRoot
+        )
+    }
+
+    func workspaceRoot(for threadId: String?) -> String? {
+        checkoutTarget(for: threadId)?.path
+    }
+
+    func threadBranch(for threadId: String?) -> String? {
+        guard let threadId else { return nil }
+        if activeThread?.threadId == threadId, let branch = ThreadCheckoutResolver.normalizedPath(activeThread?.branch) {
+            return branch
+        }
+        if secondaryThread?.threadId == threadId, let branch = ThreadCheckoutResolver.normalizedPath(secondaryThread?.branch) {
+            return branch
+        }
+        guard let row = sidebar.threads.first(where: { $0.id == threadId }) else {
+            return nil
+        }
+        return ThreadCheckoutResolver.normalizedPath(row.branch)
     }
 
     private static func friendlyDiffError(_ raw: String) -> String {
@@ -576,6 +695,73 @@ final class ClientStore {
     func editSecondaryDraft(_ text: String, on visit: ComposerDraftState.Visit?) {
         guard let visit, secondaryComposer.edit(text, on: visit) else { return }
         _ = saveEditedDraft(secondary: true)
+    }
+
+    func pendingAttachments(for visit: ComposerDraftState.Visit?, secondary: Bool = false) -> [PendingImageAttachment] {
+        secondary ? secondaryAttachments.items(for: visit) : primaryAttachments.items(for: visit)
+    }
+
+    func isRichSending(secondary: Bool = false) -> Bool {
+        secondary ? secondaryAttachments.isSending : primaryAttachments.isSending
+    }
+
+    @discardableResult
+    func appendAttachments(
+        _ images: [PendingImageAttachment],
+        on visit: ComposerDraftState.Visit,
+        secondary: Bool = false
+    ) -> Bool {
+        if secondary {
+            return secondaryAttachments.append(images, on: visit)
+        }
+        return primaryAttachments.append(images, on: visit)
+    }
+
+    @discardableResult
+    func removeAttachment(
+        id: String,
+        on visit: ComposerDraftState.Visit,
+        secondary: Bool = false
+    ) -> Bool {
+        if secondary {
+            return secondaryAttachments.remove(id: id, on: visit)
+        }
+        return primaryAttachments.remove(id: id, on: visit)
+    }
+
+    func beginRichSend(
+        on visit: ComposerDraftState.Visit,
+        secondary: Bool = false
+    ) -> (submission: ComposerAttachmentStore<PendingImageAttachment>.Submission, images: [PendingImageAttachment])? {
+        if secondary {
+            return secondaryAttachments.beginSend(on: visit)
+        }
+        return primaryAttachments.beginSend(on: visit)
+    }
+
+    func finishRichSend(
+        _ submission: ComposerAttachmentStore<PendingImageAttachment>.Submission,
+        cleared: Bool,
+        sentText: String,
+        secondary: Bool = false
+    ) {
+        let stillViewingOrigin = secondary
+            ? secondaryAttachments.finishSend(submission, cleared: cleared)
+            : primaryAttachments.finishSend(submission, cleared: cleared)
+        guard cleared else { return }
+        let origin = submission.visit.origin
+        if stillViewingOrigin {
+            let currentVisit = secondary ? secondaryComposer.visit : composer.visit
+            if currentVisit == submission.visit {
+                if secondary { editSecondaryDraft("", on: submission.visit) }
+                else { editDraft("", on: submission.visit) }
+                return
+            }
+        }
+        if let saved = (try? core.loadDraft(environmentId: origin.environment, threadId: origin.thread)) ?? nil,
+           saved == sentText {
+            try? core.saveDraft(environmentId: origin.environment, threadId: origin.thread, text: "")
+        }
     }
 
     private func saveEditedDraft(secondary: Bool = false) -> Bool {
@@ -797,6 +983,10 @@ final class ClientStore {
         self.quotaAccounts = quotaAccounts
     }
 
+    fileprivate func handleSessionPermissionsUpdated(_ permissions: [String]) {
+        self.sessionPermissions = Set(permissions)
+    }
+
     fileprivate func handleTelemetryUpdated(_ telemetry: FfiHostTelemetry) {
         self.hostTelemetry = telemetry
     }
@@ -843,6 +1033,9 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     }
     func onConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
         deliver { $0.handleConfigUpdated(providers: providers, quotaAccounts: quotaAccounts) }
+    }
+    func onSessionPermissionsUpdated(permissions: [String]) {
+        deliver { $0.handleSessionPermissionsUpdated(permissions) }
     }
     func onTelemetryUpdated(telemetry: FfiHostTelemetry) { deliver { $0.handleTelemetryUpdated(telemetry) } }
 }

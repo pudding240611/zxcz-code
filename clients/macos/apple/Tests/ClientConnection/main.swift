@@ -27,6 +27,9 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var observers: [ClientObserver] = []
     let proposal = Gate(), slowOpen = Gate()
     var pairing: Gate?
+    var settingsGate: Gate?
+    var settingsByEnv: [String: String] = [:]
+    var settingsWrites: [(String, String)] = []
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
@@ -116,6 +119,17 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         return [.init(id: "old", projectId: "same", title: "old", disposition: "new", priority: nil,
                       revision: 1, updatedAt: "", latestSourceKind: nil)]
     }
+    override func getServerSettingsJson(environmentId: String) throws -> String {
+        settingsGate?.hold()
+        return recordsLock.withLock { settingsByEnv[environmentId] ?? "{}" }
+    }
+    override func updateServerSettingsJson(environmentId: String, patchJson: String) throws -> String {
+        recordsLock.withLock {
+            settingsWrites.append((environmentId, patchJson))
+            settingsByEnv[environmentId] = patchJson
+        }
+        return patchJson
+    }
 }
 
 private func profile(_ id: String, url: String = "https://fixture.invalid", slot: String? = nil) -> FfiServerProfile {
@@ -150,12 +164,13 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     shell.hud.unreadThreadCount = 7
     shell.threads = [.init(id: "same", projectId: "same", title: "A row", status: "", isLiveRun: false,
         isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
-        pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, visibleItemCount: 0, updatedAt: nil)]
+        pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)]
     let request = FfiPendingRequestCard(requestId: "request", threadId: "same", kind: "approval", prompt: nil,
-        reason: nil, responseCapability: "", createdAt: "", options: [])
+        reason: nil, responseCapability: "", createdAt: "", options: [], questions: [])
     await store.selectThread("same")?.value
     var detail = FfiThreadDetailViewModel(visitId: store.selectedVisitId!, threadId: "same", title: "A only", status: .empty, sequence: nil,
         activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+        branch: nil, worktreePath: nil, latestRunOutputChars: 0,
         rows: [], pendingRequests: [request], hasMoreHistory: false, historyCursor: nil)
     let config = FfiProviderEntry(instanceId: "p", driver: "test", displayName: "A provider", enabled: true,
                                   status: "", supportsPlanMode: false, models: [])
@@ -366,7 +381,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
               isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
               pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
-              branch: nil, visibleItemCount: 0, updatedAt: nil)
+              branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     var shell = store.sidebar
     shell.status = .live
@@ -389,9 +404,10 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     func detail(_ id: String, visit: UInt64) -> FfiThreadDetailViewModel {
         let request = FfiPendingRequestCard(requestId: "same-request-id", threadId: id,
-            kind: "approval", prompt: nil, reason: nil, responseCapability: "", createdAt: "", options: [])
+            kind: "approval", prompt: nil, reason: nil, responseCapability: "", createdAt: "", options: [], questions: [])
         return .init(visitId: visit, threadId: id, title: id, status: .live, sequence: nil,
             activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+            branch: nil, worktreePath: nil, latestRunOutputChars: 0,
             rows: [], pendingRequests: [request], hasMoreHistory: false, historyCursor: nil)
     }
     let leftDetail = detail("left", visit: store.selectedVisitId!)
@@ -453,7 +469,118 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.composer.visit == nil && store.secondaryComposer.visit == nil)
 }
 
+@MainActor private func checkSettingsPermissionsAndWorktree() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault), b = try seed("B", in: vault)
+    core.settingsByEnv = [
+        "A": #"{"defaultAutoPull":true}"#,
+        "B": #"{"defaultAutoPull":false}"#,
+    ]
+    let store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let obsA = core.observers[0]
+    obsA.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obsA.onSessionPermissionsUpdated(permissions: ["orchestration:read"])
+    await drainObserver()
+
+    await store.loadServerSettings()?.value
+    precondition(store.hasLoadedServerSettingsForActiveProfile)
+    precondition(store.serverSettingsJson == #"{"defaultAutoPull":true}"#)
+    // Read-only session must disable and block settings writes.
+    precondition(!store.canWriteServerSettings && !store.canEditServerSettings)
+    precondition(store.serverSettingsWriteDisabledReason?.contains("settings:write") == true)
+    precondition(store.updateServerSettings(patch: ["defaultAutoPull": false]) == nil)
+    precondition(core.settingsWrites.isEmpty)
+
+    // Granting settings:write enables writes to A.
+    obsA.onSessionPermissionsUpdated(permissions: ["orchestration:read", "settings:write"])
+    await drainObserver()
+    precondition(store.canWriteServerSettings && store.canEditServerSettings)
+    await store.updateServerSettings(patch: ["defaultAutoPull": false])?.value
+    precondition(core.settingsWrites.count == 1 && core.settingsWrites[0].0 == "A")
+
+    // Start a slow settings load on A, then switch to B before it finishes.
+    let slowA = Gate()
+    core.settingsGate = slowA
+    let staleLoad = store.loadServerSettings()!
+    await slowA.waitUntilStarted()
+
+    store.connectProfile(b)
+    let obsB = core.observers[1]
+    // Cache, loading state, and permissions must all clear on server switch.
+    precondition(store.serverSettingsJson == nil)
+    precondition(!store.hasLoadedServerSettingsForActiveProfile)
+    precondition(!store.isLoadingServerSettings)
+    precondition(store.sessionPermissions == nil)
+    precondition(!store.canEditServerSettings)
+
+    // Releasing A's delayed settings load must not populate B's cache.
+    core.settingsGate = nil
+    slowA.finish()
+    await staleLoad.value
+    precondition(store.serverSettingsJson == nil && !store.hasLoadedServerSettingsForActiveProfile)
+
+    // Writes to B are blocked until B is live, permitted, and has loaded its own settings.
+    obsB.onConnectionChanged(state: .live(environmentId: "B", serverVersion: "1.0"))
+    obsB.onSessionPermissionsUpdated(permissions: ["orchestration:read", "settings:write"])
+    await drainObserver()
+    precondition(store.updateServerSettings(patch: ["defaultAutoPull": true]) == nil)
+    await store.loadServerSettings()?.value
+    precondition(store.hasLoadedServerSettingsForActiveProfile)
+    precondition(store.serverSettingsJson == #"{"defaultAutoPull":false}"#)
+    await store.updateServerSettings(patch: ["defaultAutoPull": true])?.value
+    precondition(core.settingsWrites.count == 2 && core.settingsWrites[1].0 == "B")
+
+    // Verify worktree path takes precedence over project workspace root for Git/terminal/@search.
+    var shell = store.sidebar
+    shell.status = .live
+    shell.projects = [.init(id: "p1", title: "App", workspaceRoot: "/repos/main", pinned: false, archived: false, activeThreadCount: 2)]
+    shell.threads = [
+        .init(id: "t-wt", projectId: "p1", title: "WT", status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, latestMessagePreview: nil, branch: "feat/wt",
+              worktreePath: "/repos/worktrees/feat-wt", visibleItemCount: 0, updatedAt: nil),
+        .init(id: "t-root", projectId: "p1", title: "Root", status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, latestMessagePreview: nil, branch: "main",
+              worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+    ]
+    obsB.onSidebarUpdated(view: shell)
+    await drainObserver()
+    precondition(store.workspaceRoot(for: "t-wt") == "/repos/worktrees/feat-wt")
+    precondition(store.checkoutTarget(for: "t-wt")?.isWorktree == true)
+    precondition(store.workspaceRoot(for: "t-root") == "/repos/main")
+    precondition(store.checkoutTarget(for: "t-root")?.isWorktree == false)
+    precondition(store.workspaceRoot(for: "unknown-thread") == nil)
+
+    // Detail worktreePath overrides sidebar worktreePath.
+    await store.selectThread("t-wt")?.value
+    let wtDetail = FfiThreadDetailViewModel(
+        visitId: store.selectedVisitId!, threadId: "t-wt", title: "WT", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+        branch: "feat/wt-updated", worktreePath: "/repos/worktrees/feat-wt-2", latestRunOutputChars: 0,
+        rows: [], pendingRequests: [], hasMoreHistory: false, historyCursor: nil
+    )
+    obsB.onThreadUpdated(view: wtDetail)
+    await drainObserver()
+    precondition(store.workspaceRoot(for: "t-wt") == "/repos/worktrees/feat-wt-2")
+    precondition(store.threadBranch(for: "t-wt") == "feat/wt-updated")
+
+    // Pending attachments stay scoped to t-wt and do not leak to t-root.
+    let visitWt = store.composer.visit!
+    let shot = PendingImageAttachment(id: "img_1", name: "secret.png", mimeType: "image/png", data: Data([1, 2, 3]))
+    precondition(store.appendAttachments([shot], on: visitWt))
+    precondition(store.pendingAttachments(for: visitWt) == [shot])
+    await store.selectThread("t-root")?.value
+    let visitRoot = store.composer.visit!
+    precondition(store.pendingAttachments(for: visitRoot).isEmpty)
+    precondition(!store.appendAttachments([shot], on: visitWt))
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
-print("Native connection, selection and durable pairing ownership checks passed.")
+try await checkSettingsPermissionsAndWorktree()
+print("Native connection, selection, settings, worktree and durable pairing ownership checks passed.")

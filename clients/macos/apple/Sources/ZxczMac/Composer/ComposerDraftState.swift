@@ -63,3 +63,93 @@ struct ComposerDraftState {
         needsSave = false
     }
 }
+
+/// Visit- and origin-scoped pending attachments and rich-send state.
+/// Prevents attachments pasted/dropped in thread A from leaking into thread B in the same pane,
+/// and rejects late async drop/picker callbacks after navigating away from a visit.
+struct ComposerAttachmentStore<Item: Identifiable & Equatable> {
+    struct Submission: Equatable {
+        let visit: ComposerDraftState.Visit
+        let id = UUID()
+        let itemIDs: [Item.ID]
+    }
+
+    private var activeVisit: ComposerDraftState.Visit?
+    private var byOrigin: [ComposerDraftState.Origin: [Item]] = [:]
+    private var sending: [ComposerDraftState.Origin: Submission] = [:]
+
+    var currentVisit: ComposerDraftState.Visit? { activeVisit }
+
+    var isSending: Bool {
+        activeVisit.map { sending[$0.origin] != nil } ?? false
+    }
+
+    func isSending(for origin: ComposerDraftState.Origin) -> Bool {
+        sending[origin] != nil
+    }
+
+    func items(for visit: ComposerDraftState.Visit?) -> [Item] {
+        guard let visit, activeVisit == visit else { return [] }
+        return byOrigin[visit.origin] ?? []
+    }
+
+    mutating func open(_ visit: ComposerDraftState.Visit?) {
+        activeVisit = visit
+    }
+
+    mutating func reset() {
+        activeVisit = nil
+        byOrigin.removeAll()
+        sending.removeAll()
+    }
+
+    @discardableResult
+    mutating func append(_ newItems: [Item], on expected: ComposerDraftState.Visit) -> Bool {
+        guard !newItems.isEmpty, activeVisit == expected, sending[expected.origin] == nil else {
+            return false
+        }
+        byOrigin[expected.origin, default: []].append(contentsOf: newItems)
+        return true
+    }
+
+    @discardableResult
+    mutating func remove(id: Item.ID, on expected: ComposerDraftState.Visit) -> Bool {
+        guard activeVisit == expected, sending[expected.origin] == nil else { return false }
+        guard var list = byOrigin[expected.origin] else { return false }
+        let before = list.count
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            byOrigin.removeValue(forKey: expected.origin)
+        } else {
+            byOrigin[expected.origin] = list
+        }
+        return list.count != before
+    }
+
+    mutating func beginSend(on expected: ComposerDraftState.Visit) -> (submission: Submission, items: [Item])? {
+        guard activeVisit == expected, sending[expected.origin] == nil else { return nil }
+        let items = byOrigin[expected.origin] ?? []
+        let submission = Submission(visit: expected, itemIDs: items.map(\.id))
+        sending[expected.origin] = submission
+        return (submission, items)
+    }
+
+    @discardableResult
+    mutating func finishSend(_ submission: Submission, cleared: Bool) -> Bool {
+        let origin = submission.visit.origin
+        guard sending[origin]?.id == submission.id else { return false }
+        sending.removeValue(forKey: origin)
+        if cleared {
+            let submitted = Set(submission.itemIDs)
+            if var remaining = byOrigin[origin] {
+                remaining.removeAll { submitted.contains($0.id) }
+                if remaining.isEmpty {
+                    byOrigin.removeValue(forKey: origin)
+                } else {
+                    byOrigin[origin] = remaining
+                }
+            }
+        }
+        return activeVisit?.origin == origin
+    }
+}

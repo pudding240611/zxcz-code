@@ -239,6 +239,89 @@ pub struct WebSocketTicketResponse {
     pub expires_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAuthInfo {
+    #[serde(default)]
+    pub server_update_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStateResponse {
+    pub authenticated: bool,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub permissions: Option<Vec<String>>,
+    #[serde(default)]
+    pub auth: Option<SessionAuthInfo>,
+}
+
+const LEGACY_SCOPE_PARENTS: &[(&str, &str)] = &[
+    ("proposals:submit", "orchestration:operate"),
+    ("filesystem:read", "orchestration:read"),
+    ("diagnostics:read", "orchestration:read"),
+    ("settings:write", "orchestration:operate"),
+    ("providers:manage", "orchestration:operate"),
+    ("environment:maintain", "orchestration:operate"),
+    ("preview:operate", "orchestration:operate"),
+    ("source_control:write", "orchestration:operate"),
+    ("filesystem:write", "orchestration:operate"),
+    ("terminal:read", "terminal:operate"),
+];
+
+impl SessionStateResponse {
+    /// Mirrors `sessionGrantsScope` in `packages/contracts/src/auth.ts`.
+    pub fn grants_scope(&self, scope: &str) -> bool {
+        if !self.authenticated {
+            return false;
+        }
+        if let Some(permissions) = self.permissions.as_deref() {
+            return permissions.iter().any(|s| s == scope);
+        }
+        let scopes = self.scopes.as_deref().unwrap_or(&[]);
+        if scopes.iter().any(|s| s == scope) {
+            return true;
+        }
+        if self
+            .auth
+            .as_ref()
+            .and_then(|a| a.server_update_scope.as_deref())
+            .is_some()
+        {
+            return false;
+        }
+        LEGACY_SCOPE_PARENTS
+            .iter()
+            .find(|(child, _)| *child == scope)
+            .is_some_and(|(_, parent)| scopes.iter().any(|s| s == parent))
+    }
+
+    pub fn effective_permissions(&self) -> Vec<String> {
+        if !self.authenticated {
+            return Vec::new();
+        }
+        if let Some(permissions) = self.permissions.as_ref() {
+            return permissions.clone();
+        }
+        let mut granted = self.scopes.clone().unwrap_or_default();
+        if self
+            .auth
+            .as_ref()
+            .and_then(|a| a.server_update_scope.as_deref())
+            .is_none()
+        {
+            for (child, parent) in LEGACY_SCOPE_PARENTS {
+                if granted.iter().any(|s| s == parent) && !granted.iter().any(|s| s == child) {
+                    granted.push((*child).to_string());
+                }
+            }
+        }
+        granted
+    }
+}
+
 pub struct AuthClient {
     http: reqwest::Client,
     base_url: Url,
@@ -438,6 +521,32 @@ impl AuthClient {
         Self::check_json_response(resp).await
     }
 
+    /// Fetches `GET /api/auth/session` to inspect the authenticated session's granted permissions.
+    pub async fn fetch_session_state(
+        &self,
+        access_token: &str,
+        dpop_signer: Option<&dyn DpopSigner>,
+    ) -> Result<SessionStateResponse, AuthError> {
+        let url = self.endpoint("/api/auth/session")?;
+        let mut req = self.apply_gateway_headers(self.http.get(url.clone()), &url);
+        if let Some(signer) = dpop_signer {
+            let proof = create_dpop_proof(
+                signer,
+                "GET",
+                &url,
+                Some(access_token),
+                self.clock_offset_secs,
+            )?;
+            req = req
+                .header("Authorization", format!("DPoP {access_token}"))
+                .header("DPoP", proof);
+        } else {
+            req = req.header("Authorization", format!("Bearer {access_token}"));
+        }
+        let resp = req.send().await?;
+        Self::check_json_response(resp).await
+    }
+
     /// Requests a short-lived RPC WebSocket ticket and constructs the signed `/ws` URL.
     pub async fn resolve_ws_url(
         &self,
@@ -633,5 +742,72 @@ mod tests {
         let pem = signer.to_pkcs8_pem().unwrap();
         let restored = P256DpopSigner::from_pkcs8_pem(&pem).unwrap();
         assert_eq!(signer.public_jwk(), restored.public_jwk());
+    }
+
+    #[test]
+    fn session_state_grants_scope_matches_contract_rules() {
+        let read_only = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:read".into()]),
+            permissions: Some(vec!["orchestration:read".into()]),
+            auth: None,
+        };
+        assert!(!read_only.grants_scope("settings:write"));
+        assert!(!read_only.effective_permissions().iter().any(|s| s == "settings:write"));
+
+        let empty_permissions = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:operate".into()]),
+            permissions: Some(Vec::new()),
+            auth: None,
+        };
+        assert!(!empty_permissions.grants_scope("settings:write"));
+        assert!(empty_permissions.effective_permissions().is_empty());
+
+        let writable = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:read".into(), "orchestration:operate".into()]),
+            permissions: Some(vec![
+                "orchestration:read".into(),
+                "settings:write".into(),
+            ]),
+            auth: None,
+        };
+        assert!(writable.grants_scope("settings:write"));
+        assert!(writable.effective_permissions().iter().any(|s| s == "settings:write"));
+
+        let legacy = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:operate".into()]),
+            permissions: None,
+            auth: None,
+        };
+        assert!(legacy.grants_scope("settings:write"));
+        assert!(legacy.effective_permissions().iter().any(|s| s == "settings:write"));
+
+        let split_without_permissions = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:operate".into()]),
+            permissions: None,
+            auth: Some(SessionAuthInfo {
+                server_update_scope: Some("environment:maintain".into()),
+            }),
+        };
+        assert!(!split_without_permissions.grants_scope("settings:write"));
+        assert!(
+            !split_without_permissions
+                .effective_permissions()
+                .iter()
+                .any(|s| s == "settings:write")
+        );
+
+        let unauthenticated = SessionStateResponse {
+            authenticated: false,
+            scopes: Some(vec!["settings:write".into()]),
+            permissions: Some(vec!["settings:write".into()]),
+            auth: None,
+        };
+        assert!(!unauthenticated.grants_scope("settings:write"));
+        assert!(unauthenticated.effective_permissions().is_empty());
     }
 }

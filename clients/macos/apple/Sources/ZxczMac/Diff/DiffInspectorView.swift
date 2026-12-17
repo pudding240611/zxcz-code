@@ -244,6 +244,18 @@ struct InlineThreadChanges: View {
             selectedFileID = nil
             triggerRefresh()
         }
+        .onChange(of: workspaceRoot) { _, updatedRoot in
+            liveDiff = nil
+            liveError = nil
+            gitRefs = []
+            gitStatusNote = nil
+            selectedFileID = nil
+            if updatedRoot == nil {
+                sourceMode = .checkpoint
+            }
+            triggerRefresh()
+            loadRefsIfNeeded(force: true)
+        }
     }
 
     private var header: some View {
@@ -305,6 +317,11 @@ struct InlineThreadChanges: View {
                 .buttonStyle(.borderless)
                 .disabled(!canRefresh || isGitBusy)
                 .help("Git Pull")
+            } else {
+                Text("Checkout unavailable")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .help("Live Git actions are disabled because this thread's checkout path is unavailable.")
             }
 
             if let diff = activeDiff {
@@ -353,50 +370,70 @@ struct InlineThreadChanges: View {
         let kind = sourceMode.rawValue
         Task {
             do {
-                liveDiff = try await store.fetchLiveGitDiff(cwd: cwd, sourceKind: kind)
+                let fetched = try await store.fetchLiveGitDiff(cwd: cwd, sourceKind: kind)
+                guard workspaceRoot == cwd else { return }
+                liveDiff = fetched
             } catch {
+                guard workspaceRoot == cwd else { return }
                 liveDiff = nil
                 liveError = "Live git diff unavailable: \(error.localizedDescription)"
             }
-            isLoadingLive = false
+            if workspaceRoot == cwd {
+                isLoadingLive = false
+            }
         }
     }
 
     private func loadRefsIfNeeded(force: Bool = false) {
         guard let cwd = workspaceRoot, force || gitRefs.isEmpty else { return }
         Task {
-            gitRefs = await store.fetchGitRefs(cwd: cwd)
+            let fetched = await store.fetchGitRefs(cwd: cwd)
+            guard workspaceRoot == cwd else { return }
+            gitRefs = fetched
         }
     }
 
     private func switchBranch(cwd: String, refName: String) {
+        guard workspaceRoot == cwd else { return }
         isGitBusy = true
         gitStatusNote = "Switching…"
         Task {
             do {
                 try await store.switchGitRef(cwd: cwd, refName: refName)
+                guard workspaceRoot == cwd else { return }
                 gitRefs = await store.fetchGitRefs(cwd: cwd)
+                guard workspaceRoot == cwd else { return }
                 gitStatusNote = "Switched to \(refName)"
                 triggerRefresh()
             } catch {
-                gitStatusNote = "Switch failed"
+                if workspaceRoot == cwd {
+                    gitStatusNote = "Switch failed"
+                }
             }
-            isGitBusy = false
+            if workspaceRoot == cwd {
+                isGitBusy = false
+            }
         }
     }
 
     private func pullBranch(cwd: String) {
+        guard workspaceRoot == cwd else { return }
         isGitBusy = true
         gitStatusNote = "Pulling…"
         Task {
             do {
                 try await store.pullGit(cwd: cwd)
+                guard workspaceRoot == cwd else { return }
                 gitStatusNote = "Pulled"
                 triggerRefresh()
             } catch {
-                gitStatusNote = "Pull failed"
+                if workspaceRoot == cwd {
+                    gitStatusNote = "Pull failed"
+                }
             }
-            isGitBusy = false
+            if workspaceRoot == cwd {
+                isGitBusy = false
+            }
         }
     }
 }

@@ -79,6 +79,8 @@ impl ClientObserver for RecordingObserver {
         cv.notify_all();
     }
 
+    fn on_session_permissions_updated(&self, _permissions: Vec<String>) {}
+
     fn on_telemetry_updated(&self, telemetry: FfiHostTelemetry) {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap();

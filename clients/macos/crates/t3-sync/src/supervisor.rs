@@ -93,6 +93,7 @@ pub enum SupervisorEvent {
         providers: Vec<ProviderCatalogEntry>,
         quota_accounts: Vec<QuotaAccountView>,
     },
+    SessionPermissionsUpdated(Vec<String>),
     TelemetryUpdated(HostResourceTelemetryView),
 }
 
@@ -352,11 +353,20 @@ async fn maybe_renew_token(
     Ok(())
 }
 
+struct EstablishedConnection {
+    conn: RpcConnection,
+    cfg_stream: RpcStream,
+    config_store: ServerConfigStore,
+    env_id: String,
+    server_version: String,
+    session_permissions: Vec<String>,
+}
+
 async fn establish_connection(
     creds: &mut SessionCredentials,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
     state: &Arc<RwLock<ConnectionState>>,
-) -> Result<(RpcConnection, RpcStream, ServerConfigStore, String, String), SyncError> {
+) -> Result<EstablishedConnection, SyncError> {
     set_conn_state(state, ev_tx, ConnectionState::Connecting).await;
     let auth = AuthClient::new(&creds.url, creds.cf_access.clone())?;
 
@@ -379,6 +389,14 @@ async fn establish_connection(
             auth.resolve_ws_url(&creds.access_token, signer_ref).await?
         }
         Err(err) => return Err(SyncError::Auth(err)),
+    };
+
+    let session_permissions = match auth.fetch_session_state(&creds.access_token, signer_ref).await {
+        Ok(session) => session.effective_permissions(),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read /api/auth/session; defaulting to read-only permissions");
+            Vec::new()
+        }
     };
 
     let gateway_headers = auth.ws_gateway_headers(&ws_url);
@@ -421,7 +439,14 @@ async fn establish_connection(
         }
     };
 
-    Ok((conn, cfg_stream, config_store, env_id, server_version))
+    Ok(EstablishedConnection {
+        conn,
+        cfg_stream,
+        config_store,
+        env_id,
+        server_version,
+        session_permissions,
+    })
 }
 
 async fn run_supervisor(
@@ -461,7 +486,14 @@ async fn run_supervisor(
             res = establish_connection(&mut creds, &ev_tx, &state) => res,
         };
         match connect_result {
-            Ok((conn, mut cfg_stream, mut config_store, env_id, server_version)) => {
+            Ok(EstablishedConnection {
+                conn,
+                mut cfg_stream,
+                mut config_store,
+                env_id,
+                server_version,
+                session_permissions,
+            }) => {
                 set_conn_state(
                     &state,
                     &ev_tx,
@@ -471,6 +503,10 @@ async fn run_supervisor(
                     },
                 )
                 .await;
+
+                let _ = ev_tx
+                    .send(SupervisorEvent::SessionPermissionsUpdated(session_permissions))
+                    .await;
 
                 let _ = ev_tx
                     .send(SupervisorEvent::ConfigUpdated {

@@ -24,6 +24,25 @@ pub struct TranscriptRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuestionOption {
+    pub label: String,
+    pub description: String,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<PendingQuestionOption>,
+    pub multi_select: bool,
+    pub allow_custom_answer: bool,
+    pub initial_answer: Option<String>,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRequestCard {
     pub request_id: String,
     pub thread_id: String,
@@ -33,6 +52,7 @@ pub struct PendingRequestCard {
     pub response_capability: String,
     pub created_at: String,
     pub options: Vec<String>,
+    pub questions: Vec<PendingQuestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +67,9 @@ pub struct ThreadDetailViewModel {
     pub model_label: Option<String>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub latest_run_output_chars: u64,
     pub rows: Vec<TranscriptRow>,
     pub pending_requests: Vec<PendingRequestCard>,
     pub has_more_history: bool,
@@ -331,6 +354,9 @@ impl ThreadStore {
                 model_label: None,
                 runtime_mode: None,
                 interaction_mode: None,
+                branch: None,
+                worktree_path: None,
+                latest_run_output_chars: 0,
                 rows: Vec::new(),
                 pending_requests: Vec::new(),
                 has_more_history: self.has_more_history,
@@ -341,6 +367,8 @@ impl ThreadStore {
         let title = str_field(&proj.thread, "title").unwrap_or("").to_string();
         let runtime_mode = str_field(&proj.thread, "runtimeMode").map(ToString::to_string);
         let interaction_mode = str_field(&proj.thread, "interactionMode").map(ToString::to_string);
+        let branch = str_field(&proj.thread, "branch").map(ToString::to_string);
+        let worktree_path = str_field(&proj.thread, "worktreePath").map(ToString::to_string);
         let model_label = proj
             .thread
             .get("modelSelection")
@@ -360,11 +388,25 @@ impl ThreadStore {
             .and_then(|r| str_field(r, "status"))
             .map(ToString::to_string);
 
-        let rows: Vec<TranscriptRow> = proj
-            .visible_turn_items
-            .iter()
-            .map(|row| project_transcript_row(row))
-            .collect();
+        let target_run_id = active_run_id
+            .as_deref()
+            .or_else(|| proj.runs.last().and_then(|r| str_field(r, "id")));
+        let mut latest_run_output_chars: u64 = 0;
+        let mut rows: Vec<TranscriptRow> = Vec::with_capacity(proj.visible_turn_items.len());
+        for raw_row in &proj.visible_turn_items {
+            let row = project_transcript_row(raw_row);
+            if target_run_id.is_some()
+                && row.run_id.as_deref() == target_run_id
+                && matches!(
+                    row.item_type.as_str(),
+                    "assistant_message" | "reasoning" | "proposed_plan"
+                )
+            {
+                latest_run_output_chars += row.text.as_deref().map_or(0, |s| s.chars().count()) as u64;
+                latest_run_output_chars += row.detail.as_deref().map_or(0, |s| s.chars().count()) as u64;
+            }
+            rows.push(row);
+        }
 
         // Build lookup of approval_request / user_input_request items to enrich pending runtimeRequests.
         let mut item_by_req_id: HashMap<&str, &Value> = HashMap::new();
@@ -406,6 +448,12 @@ impl ThreadStore {
                         .collect()
                 })
                 .unwrap_or_default();
+            let questions = item
+                .and_then(|i| i.get("questions"))
+                .or_else(|| req.get("questions"))
+                .and_then(Value::as_array)
+                .map(|arr| parse_pending_questions(arr))
+                .unwrap_or_default();
             pending_requests.push(PendingRequestCard {
                 request_id: req_id.to_string(),
                 thread_id: self.thread_id.clone(),
@@ -415,6 +463,7 @@ impl ThreadStore {
                 response_capability: cap,
                 created_at,
                 options,
+                questions,
             });
         }
 
@@ -429,12 +478,65 @@ impl ThreadStore {
             model_label,
             runtime_mode,
             interaction_mode,
+            branch,
+            worktree_path,
+            latest_run_output_chars,
             rows,
             pending_requests,
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
     }
+}
+
+fn parse_pending_questions(raw_questions: &[Value]) -> Vec<PendingQuestion> {
+    raw_questions
+        .iter()
+        .filter_map(|q| {
+            let id = str_field(q, "id")?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let header = str_field(q, "header").unwrap_or("").to_string();
+            let question = str_field(q, "question").unwrap_or("").to_string();
+            let options = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|opt| {
+                            let label = str_field(opt, "label")?.to_string();
+                            let description =
+                                str_field(opt, "description").unwrap_or("").to_string();
+                            let value = str_field(opt, "value").map(ToString::to_string);
+                            Some(PendingQuestionOption {
+                                label,
+                                description,
+                                value,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let multi_select = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+            let allow_custom_answer = q
+                .get("allowCustomAnswer")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let initial_answer = str_field(q, "initialAnswer").map(ToString::to_string);
+            let required = q.get("required").and_then(Value::as_bool).unwrap_or(true);
+            Some(PendingQuestion {
+                id: id.to_string(),
+                header,
+                question,
+                options,
+                multi_select,
+                allow_custom_answer,
+                initial_answer,
+                required,
+            })
+        })
+        .collect()
 }
 
 fn project_transcript_row(row: &ProjectedTurnItem) -> TranscriptRow {
@@ -1414,5 +1516,114 @@ mod tests {
         );
         assert_eq!(proj.updated_at, "2026-12-09T00:00:00Z");
         assert_eq!(proj.thread["lastVisitedAt"], "2026-12-09T01:00:00Z");
+    }
+
+    #[test]
+    fn view_model_exposes_worktree_questions_and_current_run_char_count() {
+        let mut store = ThreadStore::new("t-detail");
+        let projection = json!({
+            "thread": {
+                "id": "t-detail",
+                "title": "Detail",
+                "branch": "feat/wt",
+                "worktreePath": "/repo/.worktrees/feat-wt"
+            },
+            "runs": [
+                { "id": "r-old", "status": "completed" },
+                { "id": "r-active", "status": "running" }
+            ],
+            "runtimeRequests": [
+                {
+                    "id": "req-q1",
+                    "status": "pending",
+                    "kind": "user_input",
+                    "createdAt": "2026-12-09T00:00:01Z",
+                    "responseCapability": { "type": "live" }
+                }
+            ],
+            "turnItems": [
+                {
+                    "id": "item-q1",
+                    "type": "user_input_request",
+                    "requestId": "req-q1",
+                    "questions": [
+                        {
+                            "id": "region",
+                            "header": "Region",
+                            "question": "Pick deployment region",
+                            "options": [
+                                { "label": "US East", "description": "Virginia", "value": "us-east-1" },
+                                { "label": "EU West", "description": "Ireland", "value": "eu-west-1" }
+                            ],
+                            "multiSelect": false,
+                            "allowCustomAnswer": false,
+                            "required": true
+                        },
+                        {
+                            "id": "extras",
+                            "header": "Extras",
+                            "question": "Optional add-ons",
+                            "options": [
+                                { "label": "Metrics", "description": "Prometheus" }
+                            ],
+                            "multiSelect": true,
+                            "required": false
+                        }
+                    ]
+                }
+            ],
+            "visibleTurnItems": [
+                {
+                    "position": 0,
+                    "visibility": "visible",
+                    "sourceThreadId": "t-detail",
+                    "sourceItemId": "old-msg",
+                    "item": {
+                        "id": "old-msg",
+                        "type": "assistant_message",
+                        "runId": "r-old",
+                        "ordinal": 1,
+                        "text": "Historical output that must not be counted in active run"
+                    }
+                },
+                {
+                    "position": 1,
+                    "visibility": "visible",
+                    "sourceThreadId": "t-detail",
+                    "sourceItemId": "cur-msg",
+                    "item": {
+                        "id": "cur-msg",
+                        "type": "assistant_message",
+                        "runId": "r-active",
+                        "ordinal": 2,
+                        "text": "Hello!"
+                    }
+                }
+            ],
+            "updatedAt": "2026-12-09T00:00:01Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(projection.to_string()).unwrap(),
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        let vm = store.view_model();
+        assert_eq!(vm.worktree_path.as_deref(), Some("/repo/.worktrees/feat-wt"));
+        assert_eq!(vm.branch.as_deref(), Some("feat/wt"));
+        assert_eq!(vm.latest_run_output_chars, 6);
+        assert_eq!(vm.pending_requests.len(), 1);
+        let req = &vm.pending_requests[0];
+        assert_eq!(req.questions.len(), 2);
+        assert_eq!(req.questions[0].id, "region");
+        assert!(!req.questions[0].allow_custom_answer);
+        assert!(req.questions[0].required);
+        assert_eq!(req.questions[0].options[0].value.as_deref(), Some("us-east-1"));
+        assert_eq!(req.questions[1].id, "extras");
+        assert!(req.questions[1].multi_select);
+        assert!(!req.questions[1].required);
     }
 }

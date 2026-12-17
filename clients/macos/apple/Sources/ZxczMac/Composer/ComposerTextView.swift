@@ -12,7 +12,8 @@ struct ComposerTextView: NSViewRepresentable {
     var maxHeight: CGFloat = 160
     var hasActivePopup: Bool = false
     var onSubmit: () -> Void
-    var onPasteImages: ([PendingImageAttachment]) -> Void = { _ in }
+    var onPasteImageURLs: ([URL]) -> Void = { _ in }
+    var onPasteImageTiff: (Data) -> Void = { _ in }
     var onPopupMove: (Int) -> Void = { _ in }
     var onPopupAccept: () -> Void = {}
     var onPopupDismiss: () -> Void = {}
@@ -38,8 +39,11 @@ struct ComposerTextView: NSViewRepresentable {
         textView.onSubmit = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onSubmit()
         }
-        textView.onPasteImages = { [weak coordinator = context.coordinator] images in
-            coordinator?.parent.onPasteImages(images)
+        textView.onPasteImageURLs = { [weak coordinator = context.coordinator] urls in
+            coordinator?.parent.onPasteImageURLs(urls)
+        }
+        textView.onPasteImageTiff = { [weak coordinator = context.coordinator] tiff in
+            coordinator?.parent.onPasteImageTiff(tiff)
         }
         textView.onPopupMove = { [weak coordinator = context.coordinator] delta in
             coordinator?.parent.onPopupMove(delta)
@@ -168,7 +172,8 @@ private final class IMEAwareTextView: NSTextView {
     var sendWithCommandEnter: Bool = false
     var hasActivePopup: Bool = false
     var onSubmit: (() -> Void)?
-    var onPasteImages: (([PendingImageAttachment]) -> Void)?
+    var onPasteImageURLs: (([URL]) -> Void)?
+    var onPasteImageTiff: ((Data) -> Void)?
     var onPopupMove: ((Int) -> Void)?
     var onPopupAccept: (() -> Void)?
     var onPopupDismiss: (() -> Void)?
@@ -177,11 +182,11 @@ private final class IMEAwareTextView: NSTextView {
 
     override func paste(_ sender: Any?) {
         let pb = NSPasteboard.general
-        // 1. Check for image file URLs on pasteboard
+        // 1. Check for image file URLs on pasteboard without reading file contents on the main thread
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-            let imageAttachments = urls.compactMap { PendingImageAttachment.fromFileURL($0) }
-            if !imageAttachments.isEmpty {
-                onPasteImages?(imageAttachments)
+            let imageUrls = urls.filter { PendingImageAttachment.isSupportedImageURL($0) }
+            if !imageUrls.isEmpty {
+                onPasteImageURLs?(imageUrls)
                 return
             }
         }
@@ -189,8 +194,8 @@ private final class IMEAwareTextView: NSTextView {
         if pb.string(forType: .string) == nil,
            let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
            let first = images.first,
-           let attachment = PendingImageAttachment.fromPasteboardImage(first) {
-            onPasteImages?([attachment])
+           let tiff = first.tiffRepresentation {
+            onPasteImageTiff?(tiff)
             return
         }
         super.paste(sender)

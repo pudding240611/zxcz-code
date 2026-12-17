@@ -1081,4 +1081,53 @@ mod tests {
         assert_eq!(steer_val["dispatchMode"]["type"], "steer_active");
         assert_eq!(steer_val["dispatchMode"]["targetRunId"], "run-9");
     }
+
+    #[test]
+    fn thread_shell_and_commands_preserve_worktree_question_ids_and_attachments() {
+        let shell: ThreadShell = serde_json::from_value(serde_json::json!({
+            "id": "t-wt",
+            "projectId": "p-1",
+            "title": "Feature worktree",
+            "branch": "feat/worktree",
+            "worktreePath": "/repos/app/.worktrees/feat-worktree",
+            "status": "idle"
+        }))
+        .unwrap();
+        assert_eq!(
+            shell.worktree_path.as_deref(),
+            Some("/repos/app/.worktrees/feat-worktree")
+        );
+        assert_eq!(shell.branch.as_deref(), Some("feat/worktree"));
+
+        let mut answers = BTreeMap::new();
+        answers.insert("region".to_string(), serde_json::json!("eu-west-1"));
+        answers.insert("checks".to_string(), serde_json::json!(["lint", "test"]));
+        let reply = RespondRuntimeRequestCommand::user_input("t-wt", "req-1", answers);
+        let reply_val = serde_json::to_value(&reply).unwrap();
+        assert_eq!(reply_val["type"], "runtime-request.respond");
+        assert_eq!(reply_val["requestId"], "req-1");
+        assert_eq!(reply_val["answers"]["region"], "eu-west-1");
+        assert_eq!(reply_val["answers"]["checks"], serde_json::json!(["lint", "test"]));
+        assert!(reply_val["answers"].get("answer").is_none());
+
+        let attachment = serde_json::json!({
+            "id": "img_1",
+            "type": "image",
+            "name": "shot.png",
+            "mimeType": "image/png",
+            "sizeBytes": 128
+        });
+        let msg = DispatchMessageCommand::with_details(
+            "t-wt",
+            "msg:1",
+            "inspect this",
+            vec![attachment.clone()],
+            DispatchMode::QueueAfterActive,
+        );
+        let msg_val = serde_json::to_value(&msg).unwrap();
+        assert_eq!(msg_val["threadId"], "t-wt");
+        assert_eq!(msg_val["messageId"], "msg:1");
+        assert_eq!(msg_val["dispatchMode"]["type"], "queue_after_active");
+        assert_eq!(msg_val["attachments"], serde_json::json!([attachment]));
+    }
 }

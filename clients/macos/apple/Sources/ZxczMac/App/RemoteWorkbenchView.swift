@@ -89,9 +89,7 @@ private struct WorkspaceSessionPane: View {
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
     @State private var composerHeight: CGFloat = 28
-    @State private var pendingImages: [PendingImageAttachment] = []
     @State private var reasoningEffort: ReasoningEffortLevel = .auto
-    @State private var isRichSending: Bool = false
     @State private var isDropTargeted: Bool = false
     @State private var mentionResults: [String] = []
     @State private var mentionQuery: String? = nil
@@ -102,10 +100,7 @@ private struct WorkspaceSessionPane: View {
     @State private var popupSelectedIndex: Int = 0
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
-    @State private var runStartDate: Date? = nil
-    @State private var runStartChars: Int = 0
-    @State private var liveTps: Double? = nil
-    @State private var lastTurnDurationSec: Double? = nil
+    @State private var runSpeed = RunSpeedTracker()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var isPrimary: Bool { lane == .primary }
@@ -181,36 +176,26 @@ private struct WorkspaceSessionPane: View {
                 Task { providerSlashCommands = await store.fetchProviderSlashCommands() }
             }
         }
-        .onChange(of: thread?.activeRunId) { oldRun, newRun in
-            let chars = streamingOutputCharCount(for: thread)
-            if newRun != nil && oldRun == nil {
-                runStartDate = Date()
-                runStartChars = chars
-                liveTps = nil
-                lastTurnDurationSec = nil
-            } else if newRun == nil && oldRun != nil, let start = runStartDate {
-                let elapsed = max(Date().timeIntervalSince(start), 0.2)
-                lastTurnDurationSec = elapsed
-                let deltaChars = max(chars - runStartChars, 0)
-                if deltaChars > 0 {
-                    liveTps = (Double(deltaChars) / 3.8) / elapsed
-                }
-                runStartDate = nil
-            }
+        .onChange(of: threadId) { _, newThreadId in
+            runSpeed.reset(for: newThreadId)
+            mentionTask?.cancel()
+            mentionQuery = nil
+            mentionResults = []
+            slashQuery = nil
         }
-        .onChange(of: streamingOutputCharCount(for: thread)) { _, newChars in
-            guard thread?.activeRunId != nil else { return }
-            if runStartDate == nil {
-                runStartDate = Date()
-                runStartChars = max(newChars - 1, 0)
-            }
-            if let start = runStartDate {
-                let elapsed = Date().timeIntervalSince(start)
-                let deltaChars = max(newChars - runStartChars, 0)
-                if elapsed >= 0.35 && deltaChars > 0 {
-                    liveTps = (Double(deltaChars) / 3.8) / elapsed
-                }
-            }
+        .onChange(of: thread?.activeRunId) { _, newRun in
+            runSpeed.observe(
+                threadId: threadId,
+                activeRunId: newRun,
+                latestRunOutputChars: thread?.latestRunOutputChars ?? 0
+            )
+        }
+        .onChange(of: thread?.latestRunOutputChars ?? 0) { _, newChars in
+            runSpeed.observe(
+                threadId: threadId,
+                activeRunId: thread?.activeRunId,
+                latestRunOutputChars: newChars
+            )
         }
     }
 
@@ -333,7 +318,7 @@ private struct WorkspaceSessionPane: View {
 
     @ViewBuilder
     private var telemetryHudPills: some View {
-        if let tps = liveTps, tps >= 0.5 {
+        if let tps = runSpeed.liveTps, tps >= 0.5 {
             HStack(spacing: 4) {
                 Image(systemName: "gauge.with.dots.needle.67percent")
                     .font(.system(size: 9.5))
@@ -341,7 +326,7 @@ private struct WorkspaceSessionPane: View {
                 Text(String(format: "%.0f tok/s", tps))
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
-                if let dur = lastTurnDurationSec, thread?.activeRunId == nil {
+                if let dur = runSpeed.lastTurnDurationSec, thread?.activeRunId == nil {
                     Text(String(format: "· %.1fs", dur))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.tertiary)
@@ -379,16 +364,6 @@ private struct WorkspaceSessionPane: View {
             }
             .buttonStyle(.plain)
             .help("Host CPU & Memory RSS (click to open Usage & Monitor)")
-        }
-    }
-
-    private func streamingOutputCharCount(for thread: FfiThreadDetailViewModel?) -> Int {
-        guard let rows = thread?.rows else { return 0 }
-        return rows.reduce(0) { acc, row in
-            if row.itemType == "assistant_message" || row.itemType == "reasoning" || row.itemType == "proposed_plan" {
-                return acc + (row.text?.count ?? 0) + (row.detail?.count ?? 0)
-            }
-            return acc
         }
     }
 
@@ -630,11 +605,11 @@ private struct WorkspaceSessionPane: View {
                                                    decision: decision, feedback: feedback, on: generation)
                 }
             },
-            respondUserInput: { answer in
+            respondUserInput: { answers in
                 guard owns(visit), canAct, store.connectionGeneration == generation else { return }
                 Task {
                     do {
-                        try await store.respondUserInput(threadId: request.threadId, requestId: request.requestId, answer: answer)
+                        try await store.respondUserInput(threadId: request.threadId, requestId: request.requestId, answers: answers)
                     } catch {
                         store.errorBanner = error.localizedDescription
                     }
@@ -647,7 +622,8 @@ private struct WorkspaceSessionPane: View {
     private func composer(_ visit: ComposerDraftState.Visit, runId: String?) -> some View {
         let prefs = MacPreferences.shared
         let currentText = owns(visit) ? draft.text : ""
-        let sending = draft.isSending || isRichSending
+        let pendingImages = store.pendingAttachments(for: visit, secondary: !isPrimary)
+        let sending = draft.isSending || store.isRichSending(secondary: !isPrimary)
         let canSend = canAct && !sending && (!currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
         let hint = prefs.sendWithCommandEnter ? "Message…  (/ commands · @ files · ⌘V image · ⌘↩ Send)" : "Message…  (/ commands · @ files · ⌘V image · ↩ Send)"
         let filteredSlash = filteredSlashCommands
@@ -743,7 +719,7 @@ private struct WorkspaceSessionPane: View {
                                 }
                                 .frame(maxWidth: 120, alignment: .leading)
                                 Button {
-                                    pendingImages.removeAll { $0.id == img.id }
+                                    store.removeAttachment(id: img.id, on: visit, secondary: !isPrimary)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.system(size: 12))
@@ -786,8 +762,11 @@ private struct WorkspaceSessionPane: View {
                     maxHeight: 160,
                     hasActivePopup: activePopupCount > 0,
                     onSubmit: { send(visit, runId: runId, queueIfActive: false) },
-                    onPasteImages: { images in
-                        pendingImages.append(contentsOf: images)
+                    onPasteImageURLs: { urls in
+                        loadImageURLs(urls, on: visit)
+                    },
+                    onPasteImageTiff: { tiff in
+                        loadPasteboardTiff(tiff, on: visit)
                     },
                     onPopupMove: { delta in
                         guard activePopupCount > 0 else { return }
@@ -815,7 +794,7 @@ private struct WorkspaceSessionPane: View {
 
             HStack(spacing: 6) {
                 Button {
-                    pickImages()
+                    pickImages(for: visit)
                 } label: {
                     Image(systemName: "photo.badge.plus")
                         .font(.system(size: 12.5))
@@ -893,11 +872,18 @@ private struct WorkspaceSessionPane: View {
                 .strokeBorder(isDropTargeted ? theme.accent : theme.borderDefault, lineWidth: isDropTargeted ? 1.5 : 0.8)
         )
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            let dropVisit = visit
+            let secondaryPane = !isPrimary
+            let targetStore = store
             for provider in providers {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url, let img = PendingImageAttachment.fromFileURL(url) else { return }
-                    DispatchQueue.main.async {
-                        pendingImages.append(img)
+                    guard let url else { return }
+                    Task {
+                        let loaded = await PendingImageAttachment.loadFromFileURLs([url])
+                        guard !loaded.isEmpty else { return }
+                        await MainActor.run {
+                            targetStore.appendAttachments(loaded, on: dropVisit, secondary: secondaryPane)
+                        }
                     }
                 }
             }
@@ -911,14 +897,32 @@ private struct WorkspaceSessionPane: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func pickImages() {
+    private func pickImages(for visit: ComposerDraftState.Visit) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.png, .jpeg, .webP, .gif]
         if panel.runModal() == .OK {
-            let added = panel.urls.compactMap { PendingImageAttachment.fromFileURL($0) }
-            pendingImages.append(contentsOf: added)
+            loadImageURLs(panel.urls, on: visit)
+        }
+    }
+
+    private func loadImageURLs(_ urls: [URL], on visit: ComposerDraftState.Visit) {
+        guard !urls.isEmpty else { return }
+        let secondaryPane = !isPrimary
+        Task {
+            let loaded = await PendingImageAttachment.loadFromFileURLs(urls)
+            guard !loaded.isEmpty, owns(visit) else { return }
+            store.appendAttachments(loaded, on: visit, secondary: secondaryPane)
+        }
+    }
+
+    private func loadPasteboardTiff(_ tiff: Data, on visit: ComposerDraftState.Visit) {
+        let secondaryPane = !isPrimary
+        Task {
+            guard let img = await PendingImageAttachment.loadFromPasteboardTiff(tiff),
+                  owns(visit) else { return }
+            store.appendAttachments([img], on: visit, secondary: secondaryPane)
         }
     }
 
@@ -1042,29 +1046,35 @@ private struct WorkspaceSessionPane: View {
         guard owns(visit), canAct else { return }
         mentionQuery = nil
         mentionResults = []
+        let secondaryPane = !isPrimary
         let text = draft.text
-        let images = pendingImages
+        let pendingImages = store.pendingAttachments(for: visit, secondary: secondaryPane)
         // Use the rich path whenever images are attached or user explicitly chose Queue.
-        if !images.isEmpty || (queueIfActive && runId != nil) {
-            guard let tid = threadId else { return }
-            isRichSending = true
+        if !pendingImages.isEmpty || (queueIfActive && runId != nil) {
+            guard let started = store.beginRichSend(on: visit, secondary: secondaryPane) else { return }
+            let submission = started.submission
+            let sendImages = started.images
+            let tid = visit.origin.thread
+            let generation = store.connectionGeneration
             let mode = runId == nil ? "start_immediately" : (queueIfActive ? "queue_after_active" : "steer_active")
             Task {
                 do {
                     try await store.sendRichMessage(
                         threadId: tid,
                         text: text,
-                        images: images,
+                        images: sendImages,
                         dispatchMode: mode,
                         targetRunId: runId
                     )
-                    if isPrimary { store.editDraft("", on: visit) }
-                    else { store.editSecondaryDraft("", on: visit) }
-                    pendingImages = []
+                    if store.connectionGeneration == generation {
+                        store.finishRichSend(submission, cleared: true, sentText: text, secondary: secondaryPane)
+                    }
                 } catch {
-                    store.errorBanner = error.localizedDescription
+                    if store.connectionGeneration == generation {
+                        store.finishRichSend(submission, cleared: false, sentText: text, secondary: secondaryPane)
+                        store.errorBanner = error.localizedDescription
+                    }
                 }
-                isRichSending = false
             }
             return
         }
