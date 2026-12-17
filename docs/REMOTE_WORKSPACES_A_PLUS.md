@@ -38,6 +38,14 @@ The runner must independently enforce project scope and deny access outside its 
    after a disconnect or workbench restart. Synchronous file mutations hold writer exclusion
    until settled (or, if transport drops mid-edit, until the tool-timeout grace window elapses
    and a runner control probe succeeds, while definitive pre-execution rejections release immediately).
+   Interrupted or transport-dropped command executions hold writer exclusion under the same
+   runner contract until settled: webcodex v0.5.1 exposes no request-ID query or runner-side
+   lease, so each `run_shell`/`run_process` request is assumed to register at most one `wc_job_*`
+   (or finish synchronously) within the tool-timeout grace window. A complete empty `list_jobs`
+   before that grace window elapses does not release the lock; release requires either
+   discovering and confirming terminal state for a newly registered job per interrupted execute,
+   or a complete `list_jobs` started after the grace window elapses plus a successful runner
+   control probe (while definitive pre-execution rejections release immediately).
 
 Keep deployment, runner upgrades and credentials outside the integration. Never restore
 the managed Hub, installer or deep integration removed by PR #22. Legacy placeholder
