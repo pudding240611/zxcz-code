@@ -1122,6 +1122,87 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
+    async fn rejected_stop_preserves_both_live_lane_projections() {
+        use crate::shell::SyncStatus;
+        use t3_wire::InterruptRunCommand;
+
+        let (tx, mut queue) = mpsc::channel(4);
+        let (shutdown_tx, _) = watch::channel(false);
+        let handle = SupervisorHandle {
+            tx,
+            visits: Default::default(),
+            shutdown_tx,
+            state: Arc::new(RwLock::new(ConnectionState::Live {
+                environment_id: "fixture".into(),
+                server_version: "0.0.0".into(),
+            })),
+            shell: Arc::new(RwLock::new(ShellStore::new())),
+            threads: Default::default(),
+        };
+        let (events, mut views) = mpsc::channel(4);
+        let fixtures = [
+            (PRIMARY, handle.reserve_thread_visit(), "left", "left-run", "left-approval"),
+            (SECONDARY, handle.reserve_secondary_visit(), "right", "right-run", "right-approval"),
+        ];
+        let mut before = Vec::new();
+        for (slot, visit, thread, run, approval) in &fixtures {
+            apply_selection(&handle.threads[*slot], &events, visit, Some(((*thread).into(), None)), || ())
+                .await
+                .unwrap();
+            assert!(matches!(views.recv().await, Some(SupervisorEvent::ThreadUpdated { .. })));
+            let projection = serde_json::json!({
+                "thread": { "id": thread, "title": thread },
+                "runs": [{ "id": run, "status": "waiting" }],
+                "runtimeRequests": [{
+                    "id": approval, "status": "pending", "kind": "approval",
+                    "responseCapability": { "type": "live" }
+                }],
+                "updatedAt": "2026-01-01T00:00:00.000Z"
+            });
+            let mut lane = handle.threads[*slot].write().await;
+            let store = lane.as_mut().unwrap();
+            store.apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 7,
+                projection: RawValue::from_string(projection.to_string()).unwrap(),
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            }).unwrap();
+            store.apply_stream_item(ThreadStreamItem::Synchronized).unwrap();
+            let view = store.view_model();
+            assert_eq!(view.status, SyncStatus::Live);
+            assert_eq!(view.active_run_id.as_deref(), Some(*run));
+            assert_eq!(view.pending_requests.len(), 1);
+            assert_eq!(view.pending_requests[0].request_id, *approval);
+            before.push(view);
+        }
+
+        for (_, _, thread, run, _) in &fixtures {
+            let stop = serde_json::to_value(InterruptRunCommand::new(*thread, *run)).unwrap();
+            let respond = async {
+                let Some(ControlMsg::CallRpc { method, payload, reply, .. }) = queue.recv().await else {
+                    panic!("expected a queued call");
+                };
+                assert_eq!(method, methods::DISPATCH_COMMAND);
+                assert_eq!(payload["type"], "run.interrupt");
+                assert_eq!(payload["threadId"], *thread);
+                assert_eq!(payload["runId"], *run);
+                complete_rpc(&mut handle.shutdown_signal(), reply, async {
+                    Err(ProtoError::RpcFailure("fixture stop rejected".into()).into())
+                }).await;
+            };
+            let (result, ()) = tokio::join!(handle.dispatch_command(stop), respond);
+            assert!(matches!(result, Err(SyncError::Proto(ProtoError::RpcFailure(message)))
+                if message == "fixture stop rejected"));
+            for (slot, original) in before.iter().enumerate() {
+                let view = handle.threads[slot].read().await.as_ref().unwrap().view_model();
+                assert_eq!(&view, original);
+            }
+            assert!(matches!(views.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+    }
+
+    #[tokio::test]
     async fn shutdown_preempts_inflight_work_and_a_full_control_queue() {
         let (tx, mut control) = mpsc::channel(1);
         let (shutdown_tx, mut signal) = watch::channel(false);
