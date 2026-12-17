@@ -1,6 +1,8 @@
 import {
   createRemoteJobTracker,
+  isSessionExpiredControlError,
   isTransientControlTransportError,
+  markSessionExpiredControlError,
   markTransientControlTransportError,
   type RemoteControlCallOptions,
   type RemotePendingWorkState,
@@ -168,7 +170,7 @@ function denyDefinitive(message = "Remote workspace request denied or unavailabl
 }
 
 function denySessionExpired(message = "Remote workspace request denied or unavailable."): never {
-  const error = new Error(message);
+  const error = markSessionExpiredControlError(new Error(message));
   Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
   Object.defineProperty(error, SESSION_EXPIRED, { value: true });
   throw error;
@@ -841,7 +843,6 @@ export async function connectWorkspace(
   const initialHadStopJob =
     rawToolNames.has("stop_job") && controlToolInjectProject.get("stop_job") === true;
   const initialHadObserveJobs = rawToolNames.has("observe_jobs");
-  const initialHadRuntimeTool = rawToolNames.has("call_runtime_tool");
 
   let tracker!: ReturnType<typeof createRemoteJobTracker>;
 
@@ -960,7 +961,6 @@ export async function connectWorkspace(
     if (
       (initialHadStopJob && !candidateHasStopJob) ||
       (initialHadObserveJobs && !candidateHasObserveJobs) ||
-      (initialHadRuntimeTool && !candidateHasRuntimeTool) ||
       (requiredKind === "stop_job" && !candidateHasStopJob) ||
       (requiredKind === "observe_jobs" && !candidateHasObserveJobs) ||
       (requiredKind === "list_jobs" && !candidateHasRuntimeTool)
@@ -1067,11 +1067,15 @@ export async function connectWorkspace(
           const started = performControlSessionRebuild(
             Math.min(requestTimeoutMs, remainingBeforeRebuild),
             validated.kind,
-          ).finally(() => {
-            if (inFlightControlRebuild?.promise === started) {
-              inFlightControlRebuild = undefined;
-            }
-          });
+          )
+            .catch((rebuildErr) => {
+              throw markSessionExpiredControlError(rebuildErr);
+            })
+            .finally(() => {
+              if (inFlightControlRebuild?.promise === started) {
+                inFlightControlRebuild = undefined;
+              }
+            });
           // Avoid unhandled rejections if an agent caller aborts while the shared rebuild settles.
           started.catch(() => undefined);
           inFlightControlRebuild = { fromEpoch: epochBefore, promise: started };
@@ -1173,7 +1177,12 @@ export async function connectWorkspace(
       receivedResponse = true;
     } catch (err) {
       definitiveRejection = isDefinitiveRejectionError(err);
-      if (jobControl.has(name) && !isTransientControlTransportError(err) && !abort.signal.aborted) {
+      if (
+        jobControl.has(name) &&
+        !isTransientControlTransportError(err) &&
+        !isSessionExpiredControlError(err) &&
+        !abort.signal.aborted
+      ) {
         tracker.noteCorruptedJobControlCall(requestedJobControlIds, name);
       }
       throw err;

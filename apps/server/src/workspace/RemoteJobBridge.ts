@@ -62,11 +62,14 @@ interface RemoteJobTracker {
 const MUTATION_DEADLINE_SYMBOL = Symbol("RemoteMutationDeadlineMs");
 const EXECUTE_DEADLINE_SYMBOL = Symbol("RemoteExecuteDeadlineMs");
 const TRANSIENT_CONTROL_TRANSPORT_SYMBOL = Symbol("RemoteTransientControlTransportError");
+const SESSION_EXPIRED_CONTROL_SYMBOL = Symbol("RemoteSessionExpiredControlError");
 
 export function markTransientControlTransportError(error: unknown): Error {
   const wrapped =
     error instanceof Error ? error : new Error("Remote workspace request denied or unavailable.");
-  Object.defineProperty(wrapped, TRANSIENT_CONTROL_TRANSPORT_SYMBOL, { value: true });
+  if (!isTransientControlTransportError(wrapped)) {
+    Object.defineProperty(wrapped, TRANSIENT_CONTROL_TRANSPORT_SYMBOL, { value: true });
+  }
   return wrapped;
 }
 
@@ -75,6 +78,23 @@ export function isTransientControlTransportError(error: unknown): boolean {
     error &&
     typeof error === "object" &&
     (error as Record<symbol, unknown>)[TRANSIENT_CONTROL_TRANSPORT_SYMBOL] === true,
+  );
+}
+
+export function markSessionExpiredControlError(error: unknown): Error {
+  const wrapped =
+    error instanceof Error ? error : new Error("Remote workspace request denied or unavailable.");
+  if (!isSessionExpiredControlError(wrapped)) {
+    Object.defineProperty(wrapped, SESSION_EXPIRED_CONTROL_SYMBOL, { value: true });
+  }
+  return wrapped;
+}
+
+export function isSessionExpiredControlError(error: unknown): boolean {
+  return Boolean(
+    error &&
+    typeof error === "object" &&
+    (error as Record<symbol, unknown>)[SESSION_EXPIRED_CONTROL_SYMBOL] === true,
   );
 }
 
@@ -3715,7 +3735,9 @@ export function createRemoteJobTracker(input: {
               }
             }
           } catch (err) {
-            if (isTransientControlTransportError(err)) {
+            if (isSessionExpiredControlError(err)) {
+              // Session expiry/rebuild failure yields no observation evidence; preserve prior contradiction state.
+            } else if (isTransientControlTransportError(err)) {
               for (const jobId of batch) absenceEligibleIds.add(jobId);
             } else {
               for (const jobId of batch) markJobContradicted(jobId);
