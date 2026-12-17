@@ -1,7 +1,7 @@
 use t3_render::{DiffFile, DiffHunk, DiffLine, DiffLineKind, ParsedDiff, RenderedBlock, StyledSpan};
 use t3_sync::{
-    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelView, QuotaAccountView,
-    QuotaWindowView,
+    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelOptionChoice, ProviderModelView,
+    QuotaAccountView, QuotaWindowView,
 };
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -76,10 +76,27 @@ impl From<RenderedBlock> for FfiRenderedBlock {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiProviderModelOptionChoice {
+    pub id: String,
+    pub label: String,
+}
+
+impl From<ProviderModelOptionChoice> for FfiProviderModelOptionChoice {
+    fn from(c: ProviderModelOptionChoice) -> Self {
+        Self {
+            id: c.id,
+            label: c.label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiProviderModel {
     pub slug: String,
     pub name: String,
+    pub reasoning_option_id: Option<String>,
+    pub reasoning_options: Vec<FfiProviderModelOptionChoice>,
 }
 
 impl From<ProviderModelView> for FfiProviderModel {
@@ -87,6 +104,8 @@ impl From<ProviderModelView> for FfiProviderModel {
         Self {
             slug: m.slug,
             name: m.name,
+            reasoning_option_id: m.reasoning_option_id,
+            reasoning_options: m.reasoning_options.into_iter().map(Into::into).collect(),
         }
     }
 }

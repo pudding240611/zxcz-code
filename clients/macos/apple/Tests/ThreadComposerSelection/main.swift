@@ -97,6 +97,41 @@ private func checkModelSelectionAndEffort() {
 
     let noEffort = ThreadModelSelectionDescriptor(instanceId: "codex-work", provider: "codex", model: "gpt-6.3-astra", options: [])
     precondition(ThreadModelSelectionResolver.effort(from: noEffort).level == .auto)
+
+    // Antigravity thread starting at Auto (no options yet) uses the catalog's advertised descriptor ID & choices.
+    let agyProviders = providers + [
+        ProviderCatalogDescriptor(
+            instanceId: "agy-1", driver: "antigravity", displayName: "Antigravity", enabled: true,
+            models: [
+                ProviderModelDescriptor(
+                    slug: "gemini-4-neon", name: "Gemini 4 Neon",
+                    reasoningOptionId: "thought_level",
+                    reasoningOptions: [
+                        .init(id: "minimal", label: "Minimal"),
+                        .init(id: "high", label: "High"),
+                    ]
+                ),
+            ]
+        ),
+    ]
+    let agyAutoSel = ThreadModelSelectionDescriptor(
+        instanceId: "agy-1", provider: "antigravity", model: "gemini-4-neon", options: []
+    )
+    let agyAutoTarget = ThreadModelSelectionResolver.resolveTarget(selection: agyAutoSel, providers: agyProviders)!
+    precondition(agyAutoTarget.effortOptionId == "thought_level")
+    precondition(ThreadModelSelectionResolver.effortMenuChoices(for: agyAutoTarget) == [
+        .init(id: "", label: "Auto"),
+        .init(id: "minimal", label: "Minimal"),
+        .init(id: "high", label: "High"),
+    ])
+    let agyMinimalSel = ThreadModelSelectionDescriptor(
+        instanceId: "agy-1", provider: "antigravity", model: "gemini-4-neon",
+        options: [.init(id: "thought_level", value: .text("minimal"))]
+    )
+    let agyMinimalEffort = ThreadModelSelectionResolver.effort(
+        from: agyMinimalSel, preferredOptionId: agyAutoTarget.effortOptionId, knownChoices: agyAutoTarget.reasoningOptions
+    )
+    precondition(agyMinimalEffort.rawValue == "minimal" && agyMinimalEffort.label == "Minimal" && agyMinimalEffort.optionId == "thought_level")
 }
 
 private func checkPerVisitPopupsAndTpsReset() {

@@ -4,8 +4,8 @@ pub mod supervisor;
 pub mod thread;
 
 pub use config::{
-    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelView, QuotaAccountView,
-    QuotaWindowView, ServerConfigStore, parse_resource_telemetry,
+    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelOptionChoice, ProviderModelView,
+    QuotaAccountView, QuotaWindowView, ServerConfigStore, parse_resource_telemetry,
 };
 pub use shell::{
     HudSummary, ShellApplyOutcome, ShellStore, SidebarProjectRow, SidebarThreadRow,

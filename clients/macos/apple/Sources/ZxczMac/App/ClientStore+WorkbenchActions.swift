@@ -85,7 +85,16 @@ extension FfiProviderEntry {
             driver: driver,
             displayName: displayName,
             enabled: enabled,
-            models: models.map { ProviderModelDescriptor(slug: $0.slug, name: $0.name) }
+            models: models.map { model in
+                ProviderModelDescriptor(
+                    slug: model.slug,
+                    name: model.name,
+                    reasoningOptionId: model.reasoningOptionId,
+                    reasoningOptions: model.reasoningOptions.map {
+                        ThreadEffortChoice(id: $0.id, label: $0.label)
+                    }
+                )
+            }
         )
     }
 }
@@ -215,11 +224,30 @@ extension ClientStore {
         effortOptionId: String? = nil,
         preservedOptions: [ThreadModelOptionDescriptor] = []
     ) -> Task<Void, Never>? {
+        setActiveThreadModelWithEffort(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            effortValue: reasoningEffort.wireValue,
+            effortOptionId: effortOptionId,
+            preservedOptions: preservedOptions
+        )
+    }
+
+    @discardableResult
+    func setActiveThreadModelWithEffort(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        effortValue: String?,
+        effortOptionId: String? = nil,
+        preservedOptions: [ThreadModelOptionDescriptor] = []
+    ) -> Task<Void, Never>? {
         setActiveThreadModel(
             providerInstanceId: providerInstanceId,
             driver: driver,
             model: model,
-            reasoningEffort: reasoningEffort.wireValue,
+            reasoningEffort: effortValue,
             effortOptionId: effortOptionId,
             preservedOptions: preservedOptions.map(\.ffi)
         )
@@ -239,8 +267,8 @@ extension ClientStore {
         guard let session = beginRichSend(on: visit, secondary: secondary) else { return nil }
         let origin = session.draft.visit.origin
         let threadId = origin.thread
+        let text = session.draft.text
         let sendImages = session.images
-        let prepared = session.prepared
         let generation = connectionGeneration
         return Task {
             guard self.connectionGeneration == generation,
@@ -253,7 +281,7 @@ extension ClientStore {
                     environmentId: environmentId,
                     on: generation,
                     threadId: threadId,
-                    prepared: prepared,
+                    text: text,
                     images: sendImages,
                     dispatchMode: dispatchMode,
                     targetRunId: targetRunId
@@ -279,11 +307,23 @@ extension ClientStore {
         environmentId: String,
         on generation: UUID,
         threadId: String,
-        prepared: PreparedRichMessage,
+        text: String,
         images: [PendingImageAttachment],
         dispatchMode: String,
         targetRunId: String?
     ) async throws -> Bool {
+        guard connectionGeneration == generation,
+              activeProfile?.environmentId == environmentId else {
+            throw CancellationError()
+        }
+        let core = self.core
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            try core.prepareRichMessage(
+                environmentId: environmentId,
+                threadId: threadId,
+                text: text
+            )
+        }.value
         guard connectionGeneration == generation,
               activeProfile?.environmentId == environmentId else {
             throw CancellationError()
@@ -324,7 +364,6 @@ extension ClientStore {
 
         let attachData = try JSONSerialization.data(withJSONObject: persistedAttachments, options: [])
         let attachJson = String(data: attachData, encoding: .utf8) ?? "[]"
-        let core = self.core
         return try await Task.detached(priority: .userInitiated) {
             try core.dispatchPreparedRichMessage(
                 prepared: prepared,

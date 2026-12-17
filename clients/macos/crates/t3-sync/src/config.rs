@@ -5,9 +5,17 @@ use serde_json::Value;
 use t3_wire::ServerConfigStreamEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelOptionChoice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModelView {
     pub slug: String,
     pub name: String,
+    pub reasoning_option_id: Option<String>,
+    pub reasoning_options: Vec<ProviderModelOptionChoice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,7 +179,14 @@ impl ServerConfigStore {
                                     .and_then(Value::as_str)
                                     .unwrap_or(&slug)
                                     .to_string();
-                                Some(ProviderModelView { slug, name })
+                                let (reasoning_option_id, reasoning_options) =
+                                    extract_reasoning_descriptor(m);
+                                Some(ProviderModelView {
+                                    slug,
+                                    name,
+                                    reasoning_option_id,
+                                    reasoning_options,
+                                })
                             })
                             .collect()
                     })
@@ -265,6 +280,78 @@ impl ServerConfigStore {
         }
         out
     }
+}
+
+const REASONING_OPTION_IDS: &[&str] = &[
+    "reasoningEffort",
+    "effort",
+    "reasoning",
+    "variant",
+    "reasoning_effort",
+    "thinking_level",
+    "thought_level",
+];
+
+fn extract_reasoning_descriptor(model: &Value) -> (Option<String>, Vec<ProviderModelOptionChoice>) {
+    let Some(descriptors) = model
+        .get("capabilities")
+        .and_then(|c| c.get("optionDescriptors"))
+        .and_then(Value::as_array)
+    else {
+        return (None, Vec::new());
+    };
+    let select_descriptors: Vec<&Value> = descriptors
+        .iter()
+        .filter(|d| d.get("type").and_then(Value::as_str) == Some("select"))
+        .collect();
+    let chosen = select_descriptors
+        .iter()
+        .copied()
+        .find(|d| d.get("role").and_then(Value::as_str) == Some("reasoning"))
+        .or_else(|| {
+            REASONING_OPTION_IDS.iter().find_map(|candidate_id| {
+                select_descriptors
+                    .iter()
+                    .copied()
+                    .find(|d| d.get("id").and_then(Value::as_str) == Some(*candidate_id))
+            })
+        });
+    let Some(descriptor) = chosen else {
+        return (None, Vec::new());
+    };
+    let Some(option_id) = descriptor
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (None, Vec::new());
+    };
+    let choices = descriptor
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let id = opt.get("id").and_then(Value::as_str)?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let label = opt
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id);
+                    Some(ProviderModelOptionChoice {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (Some(option_id.to_string()), choices)
 }
 
 fn extract_windows(val: &Value) -> Vec<QuotaWindowView> {
@@ -387,6 +474,95 @@ mod tests {
         let ev2 = ServerConfigStreamEvent::from_raw(delta_raw).unwrap();
         assert!(store.apply_event(&ev2));
         assert_eq!(store.providers()[0].models.len(), 1);
+    }
+
+    #[test]
+    fn extracts_reasoning_descriptor_id_and_choices_including_acp_role() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "agy-1",
+                            "driver": "antigravity",
+                            "displayName": "Antigravity",
+                            "enabled": true,
+                            "status": "ready",
+                            "models": [{
+                                "slug": "gemini-4-neon",
+                                "name": "Gemini 4 Neon",
+                                "capabilities": {
+                                    "optionDescriptors": [{
+                                        "id": "thought_level",
+                                        "label": "Thinking",
+                                        "type": "select",
+                                        "role": "reasoning",
+                                        "options": [
+                                            {"id": "low", "label": "Low"},
+                                            {"id": "high", "label": "High"}
+                                        ]
+                                    }]
+                                }
+                            }]
+                        },
+                        {
+                            "instanceId": "codex-1",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "status": "ready",
+                            "models": [{
+                                "slug": "gpt-6.3-astra",
+                                "name": "GPT-6.3 Astra",
+                                "capabilities": {
+                                    "optionDescriptors": [{
+                                        "id": "reasoningEffort",
+                                        "label": "Reasoning",
+                                        "type": "select",
+                                        "options": [
+                                            {"id": "low", "label": "Low"},
+                                            {"id": "xhigh", "label": "Extra High"}
+                                        ]
+                                    }]
+                                }
+                            }]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev = ServerConfigStreamEvent::from_raw(snap_raw).unwrap();
+        assert!(store.apply_event(&ev));
+        let providers = store.providers();
+        assert_eq!(providers.len(), 2);
+        let agy_model = &providers[0].models[0];
+        assert_eq!(agy_model.reasoning_option_id.as_deref(), Some("thought_level"));
+        assert_eq!(
+            agy_model.reasoning_options,
+            vec![
+                ProviderModelOptionChoice { id: "low".into(), label: "Low".into() },
+                ProviderModelOptionChoice { id: "high".into(), label: "High".into() },
+            ]
+        );
+        let codex_model = &providers[1].models[0];
+        assert_eq!(codex_model.reasoning_option_id.as_deref(), Some("reasoningEffort"));
+        assert_eq!(
+            codex_model.reasoning_options,
+            vec![
+                ProviderModelOptionChoice { id: "low".into(), label: "Low".into() },
+                ProviderModelOptionChoice { id: "xhigh".into(), label: "Extra High".into() },
+            ]
+        );
     }
 
     #[test]

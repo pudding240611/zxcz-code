@@ -12,8 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use phase2::{
     FfiDiffFile, FfiDiffHunk, FfiDiffLine, FfiDiffLineKind, FfiDiffRepository, FfiHostTelemetry,
-    FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel, FfiQuotaAccount,
-    FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan,
+    FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel,
+    FfiProviderModelOptionChoice, FfiQuotaAccount, FfiQuotaWindow, FfiRenderedBlock,
+    FfiStyledSpan,
 };
 use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};

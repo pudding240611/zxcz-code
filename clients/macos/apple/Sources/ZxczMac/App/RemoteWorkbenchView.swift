@@ -463,11 +463,16 @@ private struct WorkspaceSessionPane: View {
             let isPlan = thread.interactionMode == "plan"
             let selection = thread.modelSelection?.descriptor
             let providerDescriptors = store.providers.map(\.descriptor)
-            let currentEffort = ThreadModelSelectionResolver.effort(from: selection)
             let modelTarget = ThreadModelSelectionResolver.resolveTarget(
                 selection: selection,
                 providers: providerDescriptors
             )
+            let currentEffort = ThreadModelSelectionResolver.effort(
+                from: selection,
+                preferredOptionId: modelTarget?.effortOptionId,
+                knownChoices: modelTarget?.reasoningOptions ?? []
+            )
+            let effortChoices = ThreadModelSelectionResolver.effortMenuChoices(for: modelTarget)
             Button {
                 guard owns(visit), canAct else { return }
                 store.setActiveThreadInteractionMode(isPlan ? "default" : "plan")
@@ -489,22 +494,26 @@ private struct WorkspaceSessionPane: View {
             .help(isPlan ? "Switch to Build (Default) mode" : "Switch to Plan mode")
 
             Menu {
-                ForEach(ThreadModelSelectionResolver.availableEfforts(for: modelTarget)) { level in
+                ForEach(effortChoices) { choice in
+                    let isChecked = choice.id.isEmpty
+                        ? !currentEffort.isExplicit
+                        : (currentEffort.rawValue?.caseInsensitiveCompare(choice.id) == .orderedSame
+                            || currentEffort.level?.rawValue == choice.id)
                     Button {
                         guard owns(visit), canAct, let target = modelTarget else { return }
                         store.setActiveThreadModelWithEffort(
                             providerInstanceId: target.providerInstanceId,
                             driver: target.driver,
                             model: target.model,
-                            reasoningEffort: level,
+                            effortValue: choice.wireValue,
                             effortOptionId: target.effortOptionId,
                             preservedOptions: target.preservedOptions
                         )
                     } label: {
-                        if currentEffort.level == level {
-                            Label("Effort: \(level.label)", systemImage: "checkmark")
+                        if isChecked {
+                            Label("Effort: \(choice.label)", systemImage: "checkmark")
                         } else {
-                            Text("Effort: \(level.label)")
+                            Text("Effort: \(choice.label)")
                         }
                     }
                 }

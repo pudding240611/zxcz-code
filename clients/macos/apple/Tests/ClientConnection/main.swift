@@ -41,6 +41,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var pairing: Gate?
     var settingsGate: Gate?
     private var rpcGate: Gate?
+    private var actionGate: Gate?
     var settingsByEnv: [String: String] = [:]
     var settingsWrites: [(String, String)] = []
     private var recordedRpcCalls: [(env: String, method: String, payloadJson: String)] = []
@@ -50,6 +51,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         recordsLock.withLock { recordedDispatchedMessages }
     }
     func setRpcGate(_ gate: Gate?) { recordsLock.withLock { rpcGate = gate } }
+    func setActionGate(_ gate: Gate?) { recordsLock.withLock { actionGate = gate } }
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
@@ -166,10 +168,15 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         return PreparedThreadAction(noPointer: .init())
     }
     override func dispatchPreparedThreadAction(action: PreparedThreadAction) throws {
+        if let seen = action as? Seen {
+            recordsLock.withLock { dispatchedVisits.append(seen.thread) }
+            return
+        }
+        let gate = recordsLock.withLock { actionGate }
+        gate?.hold()
         if let err = recordsLock.withLock({ actionDispatchError }) {
             throw err
         }
-        if let seen = action as? Seen { recordsLock.withLock { dispatchedVisits.append(seen.thread) } }
     }
     override func inspectServer(url: String, cfClientId: String?, cfClientSecret: String?) throws -> FfiServerDescriptor {
         recordsLock.withLock { startedExchanges += 1 }
@@ -225,6 +232,8 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         return "{}"
     }
     override func prepareRichMessage(environmentId: String, threadId: String, text: String) throws -> PreparedRichMessage {
+        // Must never run synchronously on MainActor (SQLite IMMEDIATE transaction can stall the UI).
+        precondition(!Thread.isMainThread, "prepareRichMessage must execute off MainActor")
         let revision: UInt64 = try recordsLock.withLock {
             if text.isEmpty { return 0 }
             let key = "\(environmentId):\(threadId)"
@@ -1219,6 +1228,70 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await store.selectSecondaryThread("t2")?.value
     precondition(store.secondaryComposer.text == "sec unsent")
     precondition(store.secondaryError?.contains("secondary failed offscreen") == true)
+
+    // Antigravity thread starting at Auto (no options) picks up catalog reasoningOptionId ("thought_level").
+    let agyProvider = FfiProviderEntry(
+        instanceId: "agy-1", driver: "antigravity", displayName: "Antigravity", enabled: true, status: "ready",
+        supportsPlanMode: true,
+        models: [
+            .init(
+                slug: "gemini-4-neon", name: "Gemini 4 Neon",
+                reasoningOptionId: "thought_level",
+                reasoningOptions: [.init(id: "low", label: "Low"), .init(id: "high", label: "High")]
+            ),
+        ]
+    )
+    obs.onConfigUpdated(providers: [agyProvider], quotaAccounts: [])
+    await drainObserver()
+    let agyAutoSel = FfiThreadModelSelection(instanceId: "agy-1", provider: "antigravity", model: "gemini-4-neon", options: [])
+    let agyTarget = ThreadModelSelectionResolver.resolveTarget(selection: agyAutoSel.descriptor, providers: store.providers.map(\.descriptor))!
+    precondition(agyTarget.effortOptionId == "thought_level")
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: agyTarget.providerInstanceId, driver: agyTarget.driver, model: agyTarget.model,
+        effortValue: "high", effortOptionId: agyTarget.effortOptionId, preservedOptions: agyTarget.preservedOptions
+    )?.value
+    precondition(core.modelEdits.last?.effort == "high" && core.modelEdits.last?.effortOptionId == "thought_level")
+
+    // Delayed edit rejection in the secondary pane (/plan) retains the error for the original thread.
+    let secLive = FfiThreadDetailViewModel(
+        visitId: UInt64(core.reserved.count), threadId: "t2", title: "T2", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, modelLabel: nil, modelSelection: nil, runtimeMode: "auto",
+        interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+        rows: [], pendingRequests: [], hasMoreHistory: false, historyCursor: nil
+    )
+    obs.onThreadUpdated(view: secLive)
+    await drainObserver()
+    store.clearSecondaryError()
+    let secVisitPlan = store.secondaryComposer.visit!
+    let secPlanGate = Gate()
+    core.setActionGate(secPlanGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "plan rejected by server"])
+    let secPlanTask = store.setSecondaryThreadInteractionMode("plan", on: secVisitPlan)!
+    await secPlanGate.waitUntilStarted()
+    await store.selectSecondaryThread("t3")?.value
+    core.setActionGate(nil)
+    secPlanGate.finish()
+    await secPlanTask.value
+    core.actionDispatchError = nil
+    precondition(store.secondaryError == nil)
+    await store.selectSecondaryThread("t2")?.value
+    precondition(store.secondaryError?.contains("plan rejected by server") == true)
+
+    // Delayed primary edit rejection does not pollute the newly selected thread and appears on revisit.
+    store.errorBanner = nil
+    let priGate = Gate()
+    core.setActionGate(priGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "primary runtime rejected"])
+    let priTask = store.setActiveThreadRuntimeMode("auto")!
+    await priGate.waitUntilStarted()
+    await store.selectThread("t3")?.value
+    core.setActionGate(nil)
+    priGate.finish()
+    await priTask.value
+    core.actionDispatchError = nil
+    precondition(store.errorBanner == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.errorBanner?.contains("primary runtime rejected") == true)
 }
 
 try await check()

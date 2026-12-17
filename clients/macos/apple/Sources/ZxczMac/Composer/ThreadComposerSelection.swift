@@ -84,20 +84,55 @@ struct ThreadModelOptionDescriptor: Equatable, Hashable, Sendable {
 struct ThreadModelSelectionDescriptor: Equatable, Hashable, Sendable {
     let instanceId: String; let provider: String?; let model: String; let options: [ThreadModelOptionDescriptor]
 }
-struct ProviderModelDescriptor: Equatable, Hashable, Sendable { let slug, name: String }
+struct ThreadEffortChoice: Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    let label: String
+    var wireValue: String? { id.isEmpty ? nil : id }
+}
+
+struct ProviderModelDescriptor: Equatable, Hashable, Sendable {
+    let slug: String
+    let name: String
+    let reasoningOptionId: String?
+    let reasoningOptions: [ThreadEffortChoice]
+
+    init(
+        slug: String,
+        name: String,
+        reasoningOptionId: String? = nil,
+        reasoningOptions: [ThreadEffortChoice] = []
+    ) {
+        self.slug = slug
+        self.name = name
+        self.reasoningOptionId = reasoningOptionId
+        self.reasoningOptions = reasoningOptions
+    }
+}
 struct ProviderCatalogDescriptor: Equatable, Hashable, Sendable {
     let instanceId, driver, displayName: String; let enabled: Bool; let models: [ProviderModelDescriptor]
 }
 
 struct ResolvedThreadEffort: Equatable, Sendable {
-    let level: ReasoningEffortLevel?; let rawValue: String?; let optionId: String?
+    let level: ReasoningEffortLevel?
+    let rawValue: String?
+    let optionId: String?
+    let displayLabel: String?
+
+    init(level: ReasoningEffortLevel?, rawValue: String?, optionId: String?, displayLabel: String? = nil) {
+        self.level = level
+        self.rawValue = rawValue
+        self.optionId = optionId
+        self.displayLabel = displayLabel
+    }
+
     var isExplicit: Bool { level != .auto }
-    var label: String { level?.label ?? rawValue ?? ReasoningEffortLevel.auto.label }
+    var label: String { displayLabel ?? level?.label ?? rawValue ?? ReasoningEffortLevel.auto.label }
 }
 
 struct ResolvedThreadModelTarget: Equatable, Sendable {
     let providerInstanceId, driver, model: String
     let effortOptionId: String?
+    let reasoningOptions: [ThreadEffortChoice]
     let preservedOptions: [ThreadModelOptionDescriptor]
     let displayModelName: String
 }
@@ -107,14 +142,31 @@ enum ThreadModelSelectionResolver {
         "reasoningEffort", "effort", "reasoning", "variant", "reasoning_effort", "thinking_level", "thought_level",
     ]
 
-    static func effort(from selection: ThreadModelSelectionDescriptor?) -> ResolvedThreadEffort {
+    static func effort(
+        from selection: ThreadModelSelectionDescriptor?,
+        preferredOptionId: String? = nil,
+        knownChoices: [ThreadEffortChoice] = []
+    ) -> ResolvedThreadEffort {
         guard let selection else { return ResolvedThreadEffort(level: .auto, rawValue: nil, optionId: nil) }
-        for id in reasoningEffortOptionIds {
+        var candidateIds: [String] = []
+        if let preferred = preferredOptionId?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+            candidateIds.append(preferred)
+        }
+        for id in reasoningEffortOptionIds where !candidateIds.contains(id) {
+            candidateIds.append(id)
+        }
+        for id in candidateIds {
             if let opt = selection.options.first(where: { $0.id == id }),
                let rawText = opt.value.textValue {
                 let value = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !value.isEmpty {
-                    return ResolvedThreadEffort(level: ReasoningEffortLevel.parse(value), rawValue: value, optionId: opt.id)
+                    let choiceLabel = knownChoices.first(where: { $0.id.caseInsensitiveCompare(value) == .orderedSame })?.label
+                    return ResolvedThreadEffort(
+                        level: ReasoningEffortLevel.parse(value),
+                        rawValue: value,
+                        optionId: opt.id,
+                        displayLabel: choiceLabel
+                    )
                 }
             }
         }
@@ -134,10 +186,17 @@ enum ThreadModelSelectionResolver {
         let resolvedInstance = matched?.instanceId ?? (!instanceId.isEmpty ? instanceId : (providerHint ?? ""))
         let resolvedDriver = matched?.driver ?? ((providerHint?.isEmpty == false ? providerHint : nil) ?? resolvedInstance)
         guard !resolvedInstance.isEmpty, !resolvedDriver.isEmpty else { return nil }
-        let displayName = matched?.models.first(where: { $0.slug == model })?.name ?? model
+        let matchedModel = matched?.models.first(where: { $0.slug == model })
+        let displayName = matchedModel?.name ?? model
+        let currentEffort = effort(
+            from: selection,
+            preferredOptionId: matchedModel?.reasoningOptionId,
+            knownChoices: matchedModel?.reasoningOptions ?? []
+        )
         return ResolvedThreadModelTarget(
             providerInstanceId: resolvedInstance, driver: resolvedDriver, model: model,
-            effortOptionId: effort(from: selection).optionId,
+            effortOptionId: currentEffort.optionId ?? matchedModel?.reasoningOptionId,
+            reasoningOptions: matchedModel?.reasoningOptions ?? [],
             preservedOptions: selection.options,
             displayModelName: displayName
         )
@@ -156,6 +215,13 @@ enum ThreadModelSelectionResolver {
 
     static func availableEfforts(for target: ResolvedThreadModelTarget?) -> [ReasoningEffortLevel] {
         ReasoningEffortLevel.availableCases(forDriver: target?.driver)
+    }
+
+    static func effortMenuChoices(for target: ResolvedThreadModelTarget?) -> [ThreadEffortChoice] {
+        if let opts = target?.reasoningOptions, !opts.isEmpty {
+            return [ThreadEffortChoice(id: "", label: ReasoningEffortLevel.auto.label)] + opts
+        }
+        return availableEfforts(for: target).map { ThreadEffortChoice(id: $0.rawValue, label: $0.label) }
     }
 
     static func shouldDispatchModelChange(

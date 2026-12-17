@@ -510,7 +510,7 @@ final class ClientStore {
 
     @discardableResult
     private func edit(_ threadId: String, _ change: FfiThreadEdit, secondary: Bool = false) -> Task<Void, Never>? {
-        dispatch(on: connectionGeneration, secondary: secondary) { environment in
+        dispatch(on: connectionGeneration, threadId: threadId, secondary: secondary) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: threadId, edit: change)
         }
     }
@@ -564,10 +564,11 @@ final class ClientStore {
         edit(thread, .setInteractionMode(mode: mode))
     }
 
-    func setSecondaryThreadInteractionMode(_ mode: String, on visit: ComposerDraftState.Visit?) {
+    @discardableResult
+    func setSecondaryThreadInteractionMode(_ mode: String, on visit: ComposerDraftState.Visit?) -> Task<Void, Never>? {
         guard let visit, secondaryComposer.visit == visit, canActInSecondary,
-              secondaryThreadId == visit.origin.thread, secondaryThread?.status == .live else { return }
-        edit(visit.origin.thread, .setInteractionMode(mode: mode), secondary: true)
+              secondaryThreadId == visit.origin.thread, secondaryThread?.status == .live else { return nil }
+        return edit(visit.origin.thread, .setInteractionMode(mode: mode), secondary: true)
     }
 
     @discardableResult
@@ -807,7 +808,6 @@ final class ClientStore {
         let draft: ComposerDraftState.Submission
         let attachments: ComposerAttachmentStore<PendingImageAttachment>.Submission
         let images: [PendingImageAttachment]
-        let prepared: PreparedRichMessage
     }
 
     func pendingAttachments(for visit: ComposerDraftState.Visit?, secondary: Bool = false) -> [PendingImageAttachment] {
@@ -872,26 +872,10 @@ final class ClientStore {
             _ = finishSubmission(draftSubmission, cleared: false, secondary: secondary)
             return nil
         }
-        let prepared: PreparedRichMessage
-        do {
-            prepared = try core.prepareRichMessage(
-                environmentId: visit.origin.environment,
-                threadId: visit.origin.thread,
-                text: draftSubmission.text
-            )
-        } catch {
-            _ = secondary
-                ? secondaryAttachments.finishSend(started.submission, cleared: false)
-                : primaryAttachments.finishSend(started.submission, cleared: false)
-            _ = finishSubmission(draftSubmission, cleared: false, secondary: secondary)
-            reportThreadError(error.localizedDescription, for: visit.origin, secondary: secondary)
-            return nil
-        }
         return RichSendSession(
             draft: draftSubmission,
             attachments: started.submission,
-            images: started.items,
-            prepared: prepared
+            images: started.items
         )
     }
 
@@ -1032,7 +1016,7 @@ final class ClientStore {
         guard let visit, secondaryComposer.visit == visit, canActInSecondary,
               let thread = secondaryThread, thread.status == .live,
               thread.threadId == visit.origin.thread, thread.activeRunId == runId else { return }
-        dispatch(on: connectionGeneration, secondary: true) { environment in
+        dispatch(on: connectionGeneration, threadId: visit.origin.thread, secondary: true) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: visit.origin.thread, edit: .interrupt(runId: runId))
         }
     }
@@ -1040,6 +1024,7 @@ final class ClientStore {
     @discardableResult
     private func dispatch(
         on generation: UUID,
+        threadId: String? = nil,
         completed: (() -> Void)? = nil,
         finished: (() -> Void)? = nil,
         secondary: Bool = false,
@@ -1050,6 +1035,7 @@ final class ClientStore {
             return nil
         }
         let capturedSecondaryVisit = secondaryVisitId
+        let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
         do {
             let action = try prepare(environment)
             return perform(
@@ -1058,15 +1044,26 @@ final class ClientStore {
                 ifStale: { finished?() }
             ) { result in
                 finished?()
-                guard !secondary || self.secondaryVisitId == capturedSecondaryVisit else { return }
                 switch result {
-                case .success: completed?()
-                case .failure(let error): self.showPaneError(error.localizedDescription, secondary: secondary)
+                case .success:
+                    if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
+                        completed?()
+                    }
+                case .failure(let error):
+                    if let origin {
+                        self.reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
+                    } else if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
+                        self.showPaneError(error.localizedDescription, secondary: secondary)
+                    }
                 }
             }
         } catch {
             finished?()
-            showPaneError(error.localizedDescription, secondary: secondary)
+            if let origin {
+                reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
+            } else {
+                showPaneError(error.localizedDescription, secondary: secondary)
+            }
             return nil
         }
     }
@@ -1075,7 +1072,7 @@ final class ClientStore {
         guard selectedThreadId == threadId, activeThread?.pendingRequests.contains(where: {
             $0.threadId == threadId && $0.requestId == requestId
         }) == true else { return }
-        dispatch(on: generation) { environment in
+        dispatch(on: generation, threadId: threadId) { environment in
             try core.prepareApproval(environmentId: environment, threadId: threadId, requestId: requestId,
                                      decision: decision, feedback: feedback)
         }
@@ -1084,7 +1081,7 @@ final class ClientStore {
     func respondSecondaryApproval(threadId: String, requestId: String, decision: String, feedback: String? = nil, on generation: UUID) {
         guard canActInSecondary, secondaryThreadId == threadId, let thread = secondaryThread, thread.status == .live,
               thread.pendingRequests.contains(where: { $0.threadId == threadId && $0.requestId == requestId }) else { return }
-        dispatch(on: generation, secondary: true) { environment in
+        dispatch(on: generation, threadId: threadId, secondary: true) { environment in
             try core.prepareApproval(environmentId: environment, threadId: threadId, requestId: requestId,
                                      decision: decision, feedback: feedback)
         }
@@ -1127,7 +1124,7 @@ final class ClientStore {
             finished?()
             return
         }
-        dispatch(on: generation, finished: finished, secondary: secondary) { environment in
+        dispatch(on: generation, threadId: threadId, finished: finished, secondary: secondary) { environment in
             let answersJson = try UserInputAnswerBuilder.encodeAnswersJson(answers)
             return try core.prepareUserInputResponse(environmentId: environment, threadId: threadId,
                                                      requestId: requestId, answersJson: answersJson)
@@ -1141,7 +1138,7 @@ final class ClientStore {
             finished?()
             return
         }
-        dispatch(on: generation, finished: finished, secondary: secondary) { environment in
+        dispatch(on: generation, threadId: threadId, finished: finished, secondary: secondary) { environment in
             try core.prepareUserInputDismiss(environmentId: environment, threadId: threadId, requestId: requestId)
         }
     }
@@ -1170,7 +1167,7 @@ final class ClientStore {
 
     func setThreadArchived(_ threadId: String, archived: Bool, on generation: UUID) {
         guard sidebar.threads.contains(where: { $0.id == threadId }) else { return }
-        dispatch(on: generation) { environment in
+        dispatch(on: generation, threadId: threadId) { environment in
             try core.prepareThreadArchive(environmentId: environment, threadId: threadId, archived: archived)
         }
     }
