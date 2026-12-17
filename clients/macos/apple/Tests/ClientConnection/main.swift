@@ -725,7 +725,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 }
 
 @MainActor private func checkThreadDeltas() async throws {
-    let core = Core(noPointer: .init()), vault = MemoryKeychain().store
+    let core = Core(noPointer: .init()), memory = MemoryKeychain(), vault = memory.store
     let a = try seed("A", in: vault), store = try ClientStore(core: core, credentials: vault)
     store.connectProfile(a)
     let obs = core.observers[0]
@@ -838,6 +838,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 1)
     store.disconnect()
     precondition(store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 0)
+    precondition(!memory.reads.isEmpty)
 }
 
 try await check()
