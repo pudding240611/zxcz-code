@@ -428,6 +428,7 @@ export interface ConnectWorkspaceOptions {
   readonly executeTimeoutMs?: number | undefined;
   readonly stopTimeoutMs?: number | undefined;
   readonly mutationRecoveryGraceMs?: number | undefined;
+  readonly executeRecoveryGraceMs?: number | undefined;
 }
 
 export interface RemoteWorkspaceProxy {
@@ -1105,6 +1106,8 @@ export async function connectWorkspace(
     redactIrreversible: (text) => String(policy.redactMetadata(scrubBranding(text))),
     stopTimeoutMs: options?.stopTimeoutMs,
     mutationRecoveryGraceMs: options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
+    executeRecoveryGraceMs:
+      options?.executeRecoveryGraceMs ?? options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
   });
   const call = async (name: string, args: unknown, failOnToolError = false) => {
     const injectProject = jobControl.has(name)

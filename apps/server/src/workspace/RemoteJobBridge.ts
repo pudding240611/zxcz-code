@@ -17,6 +17,7 @@ export interface RemotePendingWorkState {
   readonly ownedJobIds?: ReadonlyArray<string> | undefined;
   readonly contradictedJobIds?: ReadonlyArray<string> | undefined;
   readonly uncertainExecute: boolean;
+  readonly uncertainExecuteDeadlineMs?: number | undefined;
   readonly uncertainMutation?: boolean | undefined;
   readonly uncertainMutationDeadlineMs?: number | undefined;
   readonly inFlightExecutes?: ReadonlyArray<Promise<void>> | undefined;
@@ -59,6 +60,7 @@ interface RemoteJobTracker {
 }
 
 const MUTATION_DEADLINE_SYMBOL = Symbol("RemoteMutationDeadlineMs");
+const EXECUTE_DEADLINE_SYMBOL = Symbol("RemoteExecuteDeadlineMs");
 const TRANSIENT_CONTROL_TRANSPORT_SYMBOL = Symbol("RemoteTransientControlTransportError");
 
 export function markTransientControlTransportError(error: unknown): Error {
@@ -2234,6 +2236,7 @@ export function createRemoteJobTracker(input: {
   readonly redactIrreversible: (text: string) => string;
   readonly stopTimeoutMs?: number | undefined;
   readonly mutationRecoveryGraceMs?: number | undefined;
+  readonly executeRecoveryGraceMs?: number | undefined;
 }): RemoteJobTracker {
   const jobs = new Map<string, "active" | "terminal">();
   const ownedJobIds = new Set<string>();
@@ -2253,7 +2256,11 @@ export function createRemoteJobTracker(input: {
   let lastConfirmedCleanSeq = 0;
   const activeExecutes = new Map<
     number,
-    { readonly promise: Promise<void>; readonly resolve: () => void }
+    {
+      readonly promise: Promise<void>;
+      readonly resolve: () => void;
+      readonly reject: (reason?: unknown) => void;
+    }
   >();
   const inheritedExecutes = new Set<Promise<void>>();
   let nextMutationSeq = 0;
@@ -2271,6 +2278,7 @@ export function createRemoteJobTracker(input: {
   let writeSlotQueue: Promise<void> = Promise.resolve();
   let fenced = false;
   let uncertainExecute = false;
+  let uncertainExecuteDeadlineMs = 0;
   let uncertainMutation = false;
   let uncertainMutationDeadlineMs = 0;
   let inFlightStop: Promise<RemoteStopResult> | undefined;
@@ -2279,6 +2287,12 @@ export function createRemoteJobTracker(input: {
   const mutationRecoveryGraceMs = Math.max(
     1,
     Math.floor(input.mutationRecoveryGraceMs ?? DEFAULT_STOP_TIMEOUT_MS),
+  );
+  const executeRecoveryGraceMs = Math.max(
+    1,
+    Math.floor(
+      input.executeRecoveryGraceMs ?? input.mutationRecoveryGraceMs ?? DEFAULT_STOP_TIMEOUT_MS,
+    ),
   );
 
   const withWriteSlotLock = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -2316,13 +2330,17 @@ export function createRemoteJobTracker(input: {
     const epoch = ++currentExecuteEpoch;
     const seq = ++nextExecuteSeq;
     let resolve!: () => void;
-    const promise = new Promise<void>((res) => {
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
       resolve = res;
+      reject = rej;
     });
-    activeExecutes.set(seq, { promise, resolve });
+    promise.catch(() => undefined);
+    activeExecutes.set(seq, { promise, resolve, reject });
     return { ok: true, seq, epoch };
   };
 
+  const hasPendingExecuteGrace = () => uncertainExecuteDeadlineMs > 0;
   const hasUnsettledExecutes = () => activeExecutes.size > 0 || inheritedExecutes.size > 0;
   const hasUnsettledMutations = () => activeMutations.size > 0 || inheritedMutations.size > 0;
   const currentInFlightPromises = (): ReadonlyArray<Promise<void>> => [
@@ -2346,6 +2364,7 @@ export function createRemoteJobTracker(input: {
     if (input.binding.access !== "write") return false;
     if (
       uncertainExecute ||
+      hasPendingExecuteGrace() ||
       uncertainMutation ||
       contradictedJobIds.size > 0 ||
       hasUnsettledExecutes() ||
@@ -3259,7 +3278,9 @@ export function createRemoteJobTracker(input: {
       ...(contradictedJobIds.size > 0
         ? { contradictedJobIds: Array.from(contradictedJobIds) }
         : {}),
-      uncertainExecute: uncertainExecute || unsettledExecutes.length > 0,
+      uncertainExecute:
+        uncertainExecute || unsettledExecutes.length > 0 || hasPendingExecuteGrace(),
+      ...(uncertainExecuteDeadlineMs > 0 ? { uncertainExecuteDeadlineMs } : {}),
       ...(uncertainMutation ? { uncertainMutation: true, uncertainMutationDeadlineMs } : {}),
       ...(unsettledExecutes.length > 0 ? { inFlightExecutes: unsettledExecutes } : {}),
       ...(unsettledMutations.length > 0 ? { inFlightMutations: unsettledMutations } : {}),
@@ -3286,6 +3307,16 @@ export function createRemoteJobTracker(input: {
     if (state.uncertainExecute) {
       uncertainExecute = true;
     }
+    if (
+      typeof state.uncertainExecuteDeadlineMs === "number" &&
+      state.uncertainExecuteDeadlineMs > 0
+    ) {
+      uncertainExecute = true;
+      uncertainExecuteDeadlineMs = Math.max(
+        uncertainExecuteDeadlineMs,
+        state.uncertainExecuteDeadlineMs,
+      );
+    }
     if (state.uncertainMutation) {
       uncertainMutation = true;
       uncertainMutationDeadlineMs = Math.max(
@@ -3293,15 +3324,29 @@ export function createRemoteJobTracker(input: {
         state.uncertainMutationDeadlineMs ?? performance.now() + mutationRecoveryGraceMs,
       );
     }
-    for (const pending of state.inFlightExecutes ?? []) {
-      let tracked!: Promise<void>;
-      tracked = Promise.resolve(pending)
-        .catch(() => undefined)
-        .finally(() => {
-          inheritedExecutes.delete(tracked);
+    for (const rawPending of state.inFlightExecutes ?? []) {
+      if (inheritedExecutes.has(rawPending)) continue;
+      inheritedExecutes.add(rawPending);
+      rawPending.then(
+        () => {
           uncertainExecute = true;
-        });
-      inheritedExecutes.add(tracked);
+          inheritedExecutes.delete(rawPending);
+        },
+        (reason) => {
+          const inheritedDeadline =
+            reason &&
+            typeof reason === "object" &&
+            typeof (reason as Record<symbol, unknown>)[EXECUTE_DEADLINE_SYMBOL] === "number"
+              ? ((reason as Record<symbol, number>)[EXECUTE_DEADLINE_SYMBOL] ?? 0)
+              : 0;
+          uncertainExecute = true;
+          uncertainExecuteDeadlineMs = Math.max(
+            uncertainExecuteDeadlineMs,
+            inheritedDeadline > 0 ? inheritedDeadline : performance.now() + executeRecoveryGraceMs,
+          );
+          inheritedExecutes.delete(rawPending);
+        },
+      );
     }
     for (const rawPending of state.inFlightMutations ?? []) {
       if (inheritedMutations.has(rawPending)) continue;
@@ -3364,13 +3409,10 @@ export function createRemoteJobTracker(input: {
     }
   };
 
-  const probeAndRecoverUncertainMutation = async (
+  const probeRunnerControl = async (
     maxProbeMs: number,
     controlOptions?: RemoteControlCallOptions,
   ): Promise<boolean> => {
-    if (!uncertainMutation) return true;
-    if (hasUnsettledMutations()) return false;
-    if (performance.now() < uncertainMutationDeadlineMs) return false;
     if (maxProbeMs <= 0) return false;
     try {
       const probe = await input.sendControl(
@@ -3379,19 +3421,28 @@ export function createRemoteJobTracker(input: {
         Math.max(1, Math.floor(maxProbeMs)),
         controlOptions,
       );
-      if (
+      return (
         !hasExplicitFailureFlag(probe) &&
         !hasNonEmptyErrorField(probe) &&
-        Array.isArray(probe.tools) &&
-        !hasUnsettledMutations() &&
-        performance.now() >= uncertainMutationDeadlineMs
-      ) {
-        uncertainMutation = false;
-        uncertainMutationDeadlineMs = 0;
-        return true;
-      }
+        Array.isArray(probe.tools)
+      );
     } catch {
-      // Keep uncertainMutation true when the runner cannot confirm liveness.
+      return false;
+    }
+  };
+
+  const probeAndRecoverUncertainMutation = async (
+    maxProbeMs: number,
+    controlOptions?: RemoteControlCallOptions,
+  ): Promise<boolean> => {
+    if (!uncertainMutation) return true;
+    if (hasUnsettledMutations()) return false;
+    if (performance.now() < uncertainMutationDeadlineMs) return false;
+    if (!(await probeRunnerControl(maxProbeMs, controlOptions))) return false;
+    if (!hasUnsettledMutations() && performance.now() >= uncertainMutationDeadlineMs) {
+      uncertainMutation = false;
+      uncertainMutationDeadlineMs = 0;
+      return true;
     }
     return false;
   };
@@ -3428,7 +3479,8 @@ export function createRemoteJobTracker(input: {
     }
 
     const stopSnapshotSeq = nextExecuteSeq;
-    const hadUncertainExecute = uncertainExecute || hasUnsettledExecutes();
+    const hadUncertainExecute =
+      uncertainExecute || hasUnsettledExecutes() || hasPendingExecuteGrace();
     const targets = new Set<string>();
     for (const [id, state] of jobs.entries()) {
       if (state === "active") targets.add(id);
@@ -3436,12 +3488,14 @@ export function createRemoteJobTracker(input: {
 
     let discoveryFailed = false;
     let discoveryConfirmedAfterSettle = !hadUncertainExecute;
+    let lastCleanDiscoveryStartedAtMs = 0;
     if (hadUncertainExecute) {
       if (!hasBudget()) {
         discoveryFailed = true;
         discoveryConfirmedAfterSettle = false;
       } else {
         const unsettledBeforeInitialDiscovery = hasUnsettledExecutes();
+        const initialScanStartedAtMs = performance.now();
         const runningList = await listRunningJobs(boundedTimeoutMs(4_000), stopControlOptions);
         discoveryFailed = !runningList.available || !runningList.ok || runningList.truncated;
         if (discoveryFailed) {
@@ -3449,6 +3503,12 @@ export function createRemoteJobTracker(input: {
         }
         discoveryConfirmedAfterSettle =
           !discoveryFailed && !unsettledBeforeInitialDiscovery && !hasUnsettledExecutes();
+        if (discoveryConfirmedAfterSettle) {
+          lastCleanDiscoveryStartedAtMs = Math.max(
+            lastCleanDiscoveryStartedAtMs,
+            initialScanStartedAtMs,
+          );
+        }
         for (const id of runningList.ids) {
           targets.add(id);
           setJobActive(id);
@@ -3460,6 +3520,7 @@ export function createRemoteJobTracker(input: {
           } else {
             // An in-flight execute settled during initial discovery; require a fresh scan afterward.
             const settledBeforeRescan = !hasUnsettledExecutes();
+            const rescanStartedAtMs = performance.now();
             const postSettle = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
             discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
             if (discoveryFailed) {
@@ -3467,6 +3528,12 @@ export function createRemoteJobTracker(input: {
             }
             discoveryConfirmedAfterSettle =
               !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
+            if (discoveryConfirmedAfterSettle) {
+              lastCleanDiscoveryStartedAtMs = Math.max(
+                lastCleanDiscoveryStartedAtMs,
+                rescanStartedAtMs,
+              );
+            }
             for (const id of postSettle.ids) {
               targets.add(id);
               setJobActive(id);
@@ -3475,6 +3542,29 @@ export function createRemoteJobTracker(input: {
         }
       }
     }
+
+    const tryRecoverInterruptedExecuteGrace = async (): Promise<boolean> => {
+      if (!hasPendingExecuteGrace()) return true;
+      if (hasUnsettledExecutes()) return false;
+      if (discoveryFailed || !discoveryConfirmedAfterSettle) return false;
+      if (lastCleanDiscoveryStartedAtMs < uncertainExecuteDeadlineMs) return false;
+      if (performance.now() < uncertainExecuteDeadlineMs) return false;
+      if (!hasBudget()) return false;
+      const snapshotDeadlineMs = uncertainExecuteDeadlineMs;
+      if (!(await probeRunnerControl(boundedTimeoutMs(3_000), stopControlOptions))) {
+        return false;
+      }
+      if (
+        hasUnsettledExecutes() ||
+        uncertainExecuteDeadlineMs !== snapshotDeadlineMs ||
+        lastCleanDiscoveryStartedAtMs < uncertainExecuteDeadlineMs ||
+        performance.now() < uncertainExecuteDeadlineMs
+      ) {
+        return false;
+      }
+      uncertainExecuteDeadlineMs = 0;
+      return true;
+    };
 
     const confirmedIds = new Set<string>();
     const unconfirmedIds = new Set<string>();
@@ -3604,6 +3694,8 @@ export function createRemoteJobTracker(input: {
       );
       if (needRecheck && input.rawToolNames.has("call_runtime_tool") && hasBudget()) {
         const recheckEpoch = currentExecuteEpoch;
+        const unsettledBeforeRecheck = hasUnsettledExecutes();
+        const recheckStartedAtMs = performance.now();
         const recheck = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
         if (!recheck.available || !recheck.ok) {
           discoveryFailed = true;
@@ -3622,6 +3714,12 @@ export function createRemoteJobTracker(input: {
             discoveryFailed = true;
             uncertainExecute = true;
           } else {
+            if (!unsettledBeforeRecheck && !hasUnsettledExecutes()) {
+              lastCleanDiscoveryStartedAtMs = Math.max(
+                lastCleanDiscoveryStartedAtMs,
+                recheckStartedAtMs,
+              );
+            }
             const stillRunning = new Set(recheck.ids);
             for (const jobId of actionableStillUnconfirmed) {
               if (
@@ -3684,6 +3782,19 @@ export function createRemoteJobTracker(input: {
           ),
         };
       }
+      if (hasPendingExecuteGrace()) {
+        await tryRecoverInterruptedExecuteGrace();
+      }
+      if (hasPendingExecuteGrace()) {
+        return {
+          attempted: true,
+          confirmed: false,
+          stoppedJobIds: [],
+          detail: safeDetail(
+            "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace.",
+          ),
+        };
+      }
       if (hadUncertainExecute) {
         uncertainExecute = false;
         lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
@@ -3732,7 +3843,9 @@ export function createRemoteJobTracker(input: {
         discoveryFailed = true;
         discoveryConfirmedAfterSettle = false;
       } else {
+        // An in-flight execute settled while stopping known targets; require a fresh scan.
         const settledBeforeRescan = !hasUnsettledExecutes();
+        const rescanStartedAtMs = performance.now();
         const postSettle = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
         discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
         if (discoveryFailed) {
@@ -3740,6 +3853,12 @@ export function createRemoteJobTracker(input: {
         }
         discoveryConfirmedAfterSettle =
           !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
+        if (discoveryConfirmedAfterSettle) {
+          lastCleanDiscoveryStartedAtMs = Math.max(
+            lastCleanDiscoveryStartedAtMs,
+            rescanStartedAtMs,
+          );
+        }
         if (postSettle.available && postSettle.ok && postSettle.ids.length > 0) {
           for (const id of postSettle.ids) {
             setJobActive(id);
@@ -3757,6 +3876,15 @@ export function createRemoteJobTracker(input: {
     if (uncertainMutation && !hasUnsettledMutations()) {
       await tryRecoverUncertainMutation();
     }
+    if (
+      hasPendingExecuteGrace() &&
+      unconfirmedIds.size === 0 &&
+      !discoveryFailed &&
+      !hasUnsettledExecutes() &&
+      discoveryConfirmedAfterSettle
+    ) {
+      await tryRecoverInterruptedExecuteGrace();
+    }
 
     const stoppedJobIds = Array.from(confirmedIds);
     const allUncertainResolved = !hadUncertainExecute || discoveryConfirmedAfterSettle;
@@ -3766,6 +3894,7 @@ export function createRemoteJobTracker(input: {
       !hasUnsettledExecutes() &&
       !hasUnsettledMutations() &&
       !uncertainMutation &&
+      !hasPendingExecuteGrace() &&
       allUncertainResolved
     ) {
       uncertainExecute = false;
@@ -3783,9 +3912,11 @@ export function createRemoteJobTracker(input: {
         ? "Remote file mutation is still in flight; could not confirm workspace is idle."
         : uncertainMutation
           ? "Remote file mutation did not confirm completion; could not confirm workspace is idle."
-          : discoveryFailed || !allUncertainResolved
-            ? "Remote runner could not confirm whether the interrupted command left a running job."
-            : `Remote runner did not confirm stop for ${unconfirmedIds.size} job(s): ${Array.from(unconfirmedIds).join(", ")}.`;
+          : hasPendingExecuteGrace()
+            ? "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace."
+            : discoveryFailed || !allUncertainResolved
+              ? "Remote runner could not confirm whether the interrupted command left a running job."
+              : `Remote runner did not confirm stop for ${unconfirmedIds.size} job(s): ${Array.from(unconfirmedIds).join(", ")}.`;
     return {
       attempted: true,
       confirmed: false,
@@ -3861,14 +3992,22 @@ export function createRemoteJobTracker(input: {
     },
     endExecute: (tokenSeq, transportFailed) => {
       const entry = activeExecutes.get(tokenSeq);
+      if (!entry) return;
       activeExecutes.delete(tokenSeq);
       if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
+        const deadline = performance.now() + executeRecoveryGraceMs;
         uncertainExecute = true;
+        uncertainExecuteDeadlineMs = Math.max(uncertainExecuteDeadlineMs, deadline);
+        const err = new Error("Remote command execution was interrupted or timed out.");
+        Object.defineProperty(err, EXECUTE_DEADLINE_SYMBOL, { value: deadline });
+        entry.reject(err);
+      } else {
+        entry.resolve();
       }
-      entry?.resolve();
     },
     endMutation: (tokenSeq, transportFailed) => {
       const entry = activeMutations.get(tokenSeq);
+      if (!entry) return;
       activeMutations.delete(tokenSeq);
       if (transportFailed) {
         const deadline = performance.now() + mutationRecoveryGraceMs;
@@ -3876,9 +4015,9 @@ export function createRemoteJobTracker(input: {
         uncertainMutationDeadlineMs = Math.max(uncertainMutationDeadlineMs, deadline);
         const err = new Error("Remote file mutation failed or timed out.");
         Object.defineProperty(err, MUTATION_DEADLINE_SYMBOL, { value: deadline });
-        entry?.reject(err);
+        entry.reject(err);
       } else {
-        entry?.resolve();
+        entry.resolve();
       }
     },
     isFenced: () => fenced,
