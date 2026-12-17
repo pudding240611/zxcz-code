@@ -114,7 +114,6 @@ enum ControlMsg {
         reply: oneshot::Sender<Result<Value, SyncError>>,
     },
     OpenStream {
-        deadline: Instant,
         method: String,
         payload: Value,
         reply: oneshot::Sender<Result<RpcStream, SyncError>>,
@@ -221,7 +220,6 @@ impl SupervisorHandle {
             let (reply, received) = oneshot::channel();
             self.tx
                 .send(ControlMsg::OpenStream {
-                    deadline,
                     method: method.to_string(),
                     payload,
                     reply,
@@ -1038,7 +1036,7 @@ async fn run_connected_session(
                             Ok(serde_json::from_str(raw.get())?)
                         }).await;
                     }
-                    Some(ControlMsg::OpenStream { deadline: _, method, payload, reply }) => {
+                    Some(ControlMsg::OpenStream { method, payload, reply }) => {
                         let res = conn.subscribe_raw(&method, payload).await.map_err(SyncError::from);
                         let _ = reply.send(res);
                     }

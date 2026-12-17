@@ -8,6 +8,28 @@ enum ControlCenterTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum MainDestination: String, CaseIterable, Identifiable {
+    case chat = "Chat"
+    case usage = "Usage"
+    case pullRequests = "PRs"
+    case issues = "Issues"
+    case workflows = "Workflows"
+    case scheduledTasks = "Tasks"
+
+    var id: Self { self }
+
+    var symbol: String {
+        switch self {
+        case .chat: return "bubble.left.and.bubble.right"
+        case .usage: return "chart.bar.xaxis"
+        case .pullRequests: return "arrow.triangle.pull"
+        case .issues: return "exclamationmark.circle"
+        case .workflows: return "flowchart"
+        case .scheduledTasks: return "clock.arrow.2.circlepath"
+        }
+    }
+}
+
 final class PairingAttempt: @unchecked Sendable {
     fileprivate let presentation, generation: UUID
     private let lock = NSLock()
@@ -78,6 +100,7 @@ final class ClientStore {
     var showDiffInspector: Bool = false
     var showControlCenter: Bool = false
     var controlCenterTab: ControlCenterTab = .quota
+    var mainDestination: MainDestination = .chat
 
     private var diff = ThreadDiffState<FfiParsedDiff>()
     var activeDiff: FfiParsedDiff? { diff.value }

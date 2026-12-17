@@ -84,6 +84,15 @@ struct ZxczMacApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(store?.selectedThreadId == nil)
+
+                Divider()
+
+                Button("Chat") { store?.mainDestination = .chat }.keyboardShortcut("1", modifiers: .command)
+                Button("Usage & Quotas") { store?.mainDestination = .usage }.keyboardShortcut("2", modifiers: .command)
+                Button("Pull Requests") { store?.mainDestination = .pullRequests }.keyboardShortcut("3", modifiers: .command)
+                Button("Issues") { store?.mainDestination = .issues }.keyboardShortcut("4", modifiers: .command)
+                Button("Workflows") { store?.mainDestination = .workflows }.keyboardShortcut("5", modifiers: .command)
+                Button("Scheduled Tasks") { store?.mainDestination = .scheduledTasks }.keyboardShortcut("6", modifiers: .command)
             }
         }
 
@@ -140,7 +149,20 @@ private struct MainContentView: View {
             SidebarView(onSelectSecondSession: { compactSession = .secondary })
                 .navigationSplitViewColumnWidth(min: 210, ideal: 248, max: 330)
         } detail: {
-            RemoteWorkbenchView(compactSession: $compactSession)
+            switch store.mainDestination {
+            case .chat:
+                RemoteWorkbenchView(compactSession: $compactSession)
+            case .usage:
+                UsageDashboardView()
+            case .pullRequests:
+                PullRequestsView()
+            case .issues:
+                IssuesView()
+            case .workflows:
+                WorkflowsView()
+            case .scheduledTasks:
+                ScheduledTasksView()
+            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
