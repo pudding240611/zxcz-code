@@ -78,6 +78,85 @@ struct TranscriptRenderStyle: Equatable {
     }
 }
 
+/// O(1) doubly-linked LRU store with zero leaked bookkeeping on removal or overwrite.
+final class TranscriptLRUCache<Key: Hashable, Value> {
+    private final class Node {
+        let key: Key
+        var value: Value
+        var prev: Node?
+        var next: Node?
+        init(key: Key, value: Value) { self.key = key; self.value = value }
+    }
+
+    private var map: [Key: Node] = [:]
+    private var head: Node?
+    private var tail: Node?
+    private let capacity: Int
+
+    init(capacity: Int) { self.capacity = max(16, capacity) }
+    var count: Int { map.count }
+
+    var linkedNodeCount: Int {
+        var n = 0, cur = head
+        while let node = cur { n += 1; cur = node.next }
+        return n
+    }
+
+    func peek(_ key: Key) -> Value? { map[key]?.value }
+
+    func get(_ key: Key) -> Value? {
+        guard let node = map[key] else { return nil }
+        moveToHead(node)
+        return node.value
+    }
+
+    @discardableResult
+    func set(_ value: Value, for key: Key) -> Key? {
+        if let existing = map[key] {
+            existing.value = value
+            moveToHead(existing)
+            return nil
+        }
+        let node = Node(key: key, value: value)
+        map[key] = node
+        insertAtHead(node)
+        if map.count > capacity, let victim = tail {
+            unlink(victim)
+            map.removeValue(forKey: victim.key)
+            return victim.key
+        }
+        return nil
+    }
+
+    @discardableResult
+    func remove(_ key: Key) -> Value? {
+        guard let node = map.removeValue(forKey: key) else { return nil }
+        unlink(node)
+        return node.value
+    }
+
+    private func insertAtHead(_ node: Node) {
+        node.prev = nil
+        node.next = head
+        head?.prev = node
+        head = node
+        if tail == nil { tail = node }
+    }
+
+    private func unlink(_ node: Node) {
+        if let prev = node.prev { prev.next = node.next } else { head = node.next }
+        if let next = node.next { next.prev = node.prev } else { tail = node.prev }
+        node.prev = nil
+        node.next = nil
+    }
+
+    private func moveToHead(_ node: Node) {
+        guard head !== node else { return }
+        unlink(node)
+        insertAtHead(node)
+    }
+}
+
 struct TranscriptHeightCacheKey: Hashable {
     let itemId: String
     let contentHash: UInt64
@@ -86,60 +165,44 @@ struct TranscriptHeightCacheKey: Hashable {
     let expanded: Bool
 }
 
-/// Bounded O(1) height cache indexed by `(itemId, contentHash, width, fontScale, expanded)`.
-/// Persists across thread visits and evicts oldest entries incrementally instead of wiping on cap.
+/// Bounded O(1) LRU height cache indexed by `(itemId, contentHash, width, fontScale, expanded)`.
 final class TranscriptHeightCache {
     @MainActor static let shared = TranscriptHeightCache(maxEntries: 16_384)
 
-    private var storage: [TranscriptHeightCacheKey: CGFloat] = [:]
+    private let lru: TranscriptLRUCache<TranscriptHeightCacheKey, CGFloat>
     private var keysByItemId: [String: Set<TranscriptHeightCacheKey>] = [:]
-    private var order: [TranscriptHeightCacheKey] = []
-    private var orderHead = 0
-    private let maxEntries: Int
     private(set) var hits = 0
     private(set) var misses = 0
 
-    init(maxEntries: Int = 16_384) { self.maxEntries = max(64, maxEntries) }
-    var count: Int { storage.count }
+    init(maxEntries: Int = 16_384) { self.lru = TranscriptLRUCache(capacity: max(64, maxEntries)) }
+    var count: Int { lru.count }
+    var linkedNodeCount: Int { lru.linkedNodeCount }
 
-    func peek(for key: TranscriptHeightCacheKey) -> CGFloat? { storage[key] }
+    func peek(for key: TranscriptHeightCacheKey) -> CGFloat? { lru.peek(key) }
 
     func height(for key: TranscriptHeightCacheKey) -> CGFloat? {
-        if let cached = storage[key] { hits += 1; return cached }
+        if let cached = lru.get(key) { hits += 1; return cached }
         misses += 1
         return nil
     }
 
     func store(_ height: CGFloat, for key: TranscriptHeightCacheKey) {
-        if storage[key] == nil {
-            evictIfNeeded()
-            order.append(key)
-            keysByItemId[key.itemId, default: []].insert(key)
+        keysByItemId[key.itemId, default: []].insert(key)
+        if let evicted = lru.set(height, for: key) {
+            removeIndex(evicted)
         }
-        storage[key] = height
     }
 
     func invalidate(itemId: String) {
         guard let keys = keysByItemId.removeValue(forKey: itemId) else { return }
-        for key in keys { storage.removeValue(forKey: key) }
+        for key in keys { _ = lru.remove(key) }
     }
 
-    private func evictIfNeeded() {
-        while storage.count >= maxEntries && orderHead < order.count {
-            let oldest = order[orderHead]
-            orderHead += 1
-            if storage.removeValue(forKey: oldest) != nil {
-                if var set = keysByItemId[oldest.itemId] {
-                    set.remove(oldest)
-                    if set.isEmpty { keysByItemId.removeValue(forKey: oldest.itemId) }
-                    else { keysByItemId[oldest.itemId] = set }
-                }
-            }
-        }
-        if orderHead > 1024 && orderHead * 2 >= order.count {
-            order.removeFirst(orderHead)
-            orderHead = 0
-        }
+    private func removeIndex(_ key: TranscriptHeightCacheKey) {
+        guard var set = keysByItemId[key.itemId] else { return }
+        set.remove(key)
+        if set.isEmpty { keysByItemId.removeValue(forKey: key.itemId) }
+        else { keysByItemId[key.itemId] = set }
     }
 }
 
@@ -158,8 +221,8 @@ enum TranscriptAssistantSegment {
     case thematicBreak
 }
 
-/// Bounded O(1) cache for built assistant segments and highlighted code blocks so `heightOfRow`,
-/// `viewFor`, and streaming updates share rendered output without re-parsing or re-highlighting.
+/// Bounded O(1) LRU cache for built assistant segments and highlighted code blocks.
+/// Streaming updates replace the previous revision for the same `itemId` rather than filling slots with dead snapshots.
 final class TranscriptRenderCache {
     @MainActor static let shared = TranscriptRenderCache()
 
@@ -170,19 +233,18 @@ final class TranscriptRenderCache {
         let language: String?, codeHash: UInt64, fontTenths: Int, isDark: Bool
     }
 
-    private var rowCache: [RowKey: [TranscriptAssistantSegment]] = [:]
-    private var rowOrder: [RowKey] = []
-    private var rowHead = 0
-    private var codeCache: [CodeKey: (NSAttributedString, CGFloat)] = [:]
-    private var codeOrder: [CodeKey] = []
-    private var codeHead = 0
-    private let maxRows: Int
-    private let maxCodeBlocks: Int
+    private let rowLRU: TranscriptLRUCache<RowKey, [TranscriptAssistantSegment]>
+    private var activeRowKeyByItemId: [String: RowKey] = [:]
+    private let codeLRU: TranscriptLRUCache<CodeKey, (NSAttributedString, CGFloat)>
+    private var streamingCodeKeysByItemId: [String: Set<CodeKey>] = [:]
 
     init(maxRows: Int = 256, maxCodeBlocks: Int = 256) {
-        self.maxRows = max(32, maxRows)
-        self.maxCodeBlocks = max(32, maxCodeBlocks)
+        self.rowLRU = TranscriptLRUCache(capacity: max(32, maxRows))
+        self.codeLRU = TranscriptLRUCache(capacity: max(32, maxCodeBlocks))
     }
+
+    var rowCount: Int { rowLRU.count }
+    var codeCount: Int { codeLRU.count }
 
     func segments(
         for entry: TranscriptRowEntry,
@@ -190,15 +252,45 @@ final class TranscriptRenderCache {
         build: () -> [TranscriptAssistantSegment]
     ) -> [TranscriptAssistantSegment] {
         let key = RowKey(itemId: entry.itemId, contentHash: entry.contentHash, fontScale: style.fontScale, isDark: style.isDark, accent: style.accentPreset)
-        if let cached = rowCache[key] { return cached }
-        let built = build()
-        while rowCache.count >= maxRows && rowHead < rowOrder.count {
-            rowCache.removeValue(forKey: rowOrder[rowHead]); rowHead += 1
+        if let cached = rowLRU.get(key) { return cached }
+
+        // Drop prior snapshot for this itemId so streaming never fills the cache with dead revisions.
+        if let prevKey = activeRowKeyByItemId[entry.itemId], prevKey != key {
+            _ = rowLRU.remove(prevKey)
         }
-        if rowHead > 128 && rowHead * 2 >= rowOrder.count { rowOrder.removeFirst(rowHead); rowHead = 0 }
-        rowOrder.append(key)
-        rowCache[key] = built
+        let prevStreamingCodeKeys = streamingCodeKeysByItemId.removeValue(forKey: entry.itemId)
+
+        let built = build()
+        if let evicted = rowLRU.set(built, for: key), activeRowKeyByItemId[evicted.itemId] == evicted {
+            activeRowKeyByItemId.removeValue(forKey: evicted.itemId)
+        }
+        activeRowKeyByItemId[entry.itemId] = key
+
+        var currentCodeKeys = Set<CodeKey>()
+        let fontTenths = Int((CGFloat(style.codeFontSize) * 10).rounded())
+        for seg in built {
+            if case .codeBlock(let cb) = seg {
+                currentCodeKeys.insert(CodeKey(language: cb.language, codeHash: TranscriptRowDiff.hashString(cb.code), fontTenths: fontTenths, isDark: style.isDark))
+            }
+        }
+        if let prevStreamingCodeKeys {
+            for dead in prevStreamingCodeKeys where !currentCodeKeys.contains(dead) {
+                _ = codeLRU.remove(dead)
+            }
+        }
+        if entry.row.streaming && !currentCodeKeys.isEmpty {
+            streamingCodeKeysByItemId[entry.itemId] = currentCodeKeys
+        }
         return built
+    }
+
+    func invalidate(itemId: String) {
+        if let key = activeRowKeyByItemId.removeValue(forKey: itemId) {
+            _ = rowLRU.remove(key)
+        }
+        if let codeKeys = streamingCodeKeysByItemId.removeValue(forKey: itemId) {
+            for k in codeKeys { _ = codeLRU.remove(k) }
+        }
     }
 
     func highlightedCode(
@@ -213,23 +305,50 @@ final class TranscriptRenderCache {
             fontTenths: Int((fontSize * 10).rounded()),
             isDark: style.isDark
         )
-        if let cached = codeCache[key] { return cached }
+        if let cached = codeLRU.get(key) { return cached }
         let attr = TranscriptRowRenderer.buildHighlightedCode(code, language: language, fontSize: fontSize, style: style)
         let width = TranscriptRowRenderer.measureSingleLineMaxWidth(attr)
-        while codeCache.count >= maxCodeBlocks && codeHead < codeOrder.count {
-            codeCache.removeValue(forKey: codeOrder[codeHead]); codeHead += 1
-        }
-        if codeHead > 128 && codeHead * 2 >= codeOrder.count { codeOrder.removeFirst(codeHead); codeHead = 0 }
-        codeOrder.append(key)
-        codeCache[key] = (attr, width)
+        _ = codeLRU.set((attr, width), for: key)
         return (attr, width)
+    }
+}
+
+/// Precomputed byte-level stats stored on `TranscriptRowEntry` so offscreen height estimation is O(1).
+struct TranscriptRowEstimateMetrics {
+    let utf8Length: Int
+    let newlineCount: Int
+    let hasNonEmptyBody: Bool
+
+    static func compute(for row: FfiTranscriptRow) -> TranscriptRowEstimateMetrics {
+        var bytes = 0, newlines = 0, nonEmpty = false
+        func scan(_ text: String?) {
+            guard let text, !text.isEmpty else { return }
+            for b in text.utf8 {
+                bytes += 1
+                if b == 0x0a { newlines += 1 }
+                else if b != 0x20 && b != 0x09 && b != 0x0d { nonEmpty = true }
+            }
+        }
+        scan(row.text)
+        if let detail = row.detail, !detail.isEmpty {
+            if bytes > 0 { bytes += 2; newlines += 2 }
+            scan(detail)
+        }
+        return TranscriptRowEstimateMetrics(utf8Length: bytes, newlineCount: newlines, hasNonEmptyBody: nonEmpty)
     }
 }
 
 struct TranscriptRowEntry {
     let row: FfiTranscriptRow
     let contentHash: UInt64
+    let metrics: TranscriptRowEstimateMetrics
     var itemId: String { row.itemId }
+
+    init(row: FfiTranscriptRow, contentHash: UInt64? = nil, metrics: TranscriptRowEstimateMetrics? = nil) {
+        self.row = row
+        self.contentHash = contentHash ?? TranscriptRowDiff.contentHash(for: row)
+        self.metrics = metrics ?? TranscriptRowEstimateMetrics.compute(for: row)
+    }
 }
 
 enum TranscriptRowChangeSet: Equatable {
@@ -272,7 +391,7 @@ enum TranscriptRowDiff {
     ) -> (entries: [TranscriptRowEntry], changes: TranscriptRowChangeSet) {
         if old.isEmpty && new.isEmpty { return ([], .noChange) }
         if old.isEmpty || new.isEmpty {
-            return (new.map { TranscriptRowEntry(row: $0, contentHash: contentHash(for: $0)) }, .reloadAll)
+            return (new.map { TranscriptRowEntry(row: $0) }, .reloadAll)
         }
 
         if new.count >= old.count, (0..<old.count).allSatisfy({ old[$0].itemId == new[$0].itemId }) {
@@ -280,16 +399,16 @@ enum TranscriptRowDiff {
             next.reserveCapacity(new.count)
             for i in 0..<old.count {
                 if visuallyEqual(old[i].row, new[i]) { next.append(old[i]) }
-                else { updated.insert(i); next.append(TranscriptRowEntry(row: new[i], contentHash: contentHash(for: new[i]))) }
+                else { updated.insert(i); next.append(TranscriptRowEntry(row: new[i])) }
             }
-            for i in old.count..<new.count { next.append(TranscriptRowEntry(row: new[i], contentHash: contentHash(for: new[i]))) }
+            for i in old.count..<new.count { next.append(TranscriptRowEntry(row: new[i])) }
             let inserted = new.count > old.count ? IndexSet(integersIn: old.count..<new.count) : IndexSet()
             return (next, inserted.isEmpty && updated.isEmpty ? .noChange : .incremental(removed: IndexSet(), inserted: inserted, updated: updated))
         }
 
         let oldIds = old.map(\.itemId), newIds = new.map(\.itemId)
         if Set(oldIds).count != oldIds.count || Set(newIds).count != newIds.count {
-            return (new.map { TranscriptRowEntry(row: $0, contentHash: contentHash(for: $0)) }, .reloadAll)
+            return (new.map { TranscriptRowEntry(row: $0) }, .reloadAll)
         }
 
         var removed = IndexSet(), inserted = IndexSet()
@@ -303,7 +422,7 @@ enum TranscriptRowDiff {
             let oldById = Dictionary(uniqueKeysWithValues: old.map { ($0.itemId, $0) })
             let next = new.map { row -> TranscriptRowEntry in
                 if let prev = oldById[row.itemId], visuallyEqual(prev.row, row) { return prev }
-                return TranscriptRowEntry(row: row, contentHash: contentHash(for: row))
+                return TranscriptRowEntry(row: row)
             }
             return (next, .reloadAll)
         }
@@ -311,13 +430,10 @@ enum TranscriptRowDiff {
         var next: [TranscriptRowEntry] = [], updated = IndexSet(), oldIdx = 0
         next.reserveCapacity(new.count)
         for newIdx in 0..<new.count {
-            if inserted.contains(newIdx) {
-                next.append(TranscriptRowEntry(row: new[newIdx], contentHash: contentHash(for: new[newIdx])))
-                continue
-            }
+            if inserted.contains(newIdx) { next.append(TranscriptRowEntry(row: new[newIdx])); continue }
             while oldIdx < old.count && removed.contains(oldIdx) { oldIdx += 1 }
             if oldIdx < old.count, visuallyEqual(old[oldIdx].row, new[newIdx]) { next.append(old[oldIdx]) }
-            else { updated.insert(newIdx); next.append(TranscriptRowEntry(row: new[newIdx], contentHash: contentHash(for: new[newIdx]))) }
+            else { updated.insert(newIdx); next.append(TranscriptRowEntry(row: new[newIdx])) }
             oldIdx += 1
         }
         return (next, removed.isEmpty && inserted.isEmpty && updated.isEmpty ? .noChange : .incremental(removed: removed, inserted: inserted, updated: updated))
@@ -417,51 +533,45 @@ enum TranscriptRowRenderer {
 
     static func measureAttributedHeight(_ attr: NSAttributedString, width: CGFloat) -> CGFloat {
         guard attr.length > 0 else { return 0 }
-        return ceil(attr.boundingRect(with: NSSize(width: max(40, width), height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 2
+        return ceil(attr.boundingRect(with: NSSize(width: max(40, width), height: CGFloat.greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 2
     }
 
     static func measureSingleLineMaxWidth(_ attr: NSAttributedString) -> CGFloat {
         guard attr.length > 0 else { return 0 }
-        return ceil(attr.boundingRect(with: NSSize(width: .greatestFiniteMagnitude, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).width)
+        return ceil(attr.boundingRect(with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).width)
     }
 
-    /// O(1) main-thread height estimate for far-offscreen rows without FFI markdown parsing or CoreText.
-    static func estimateHeight(row: FfiTranscriptRow, contentWidth: CGFloat, style: TranscriptRenderStyle, expanded: Bool) -> CGFloat {
+    /// True O(1) zero-allocation height estimate using precomputed byte/newline metrics.
+    static func estimateHeight(entry: TranscriptRowEntry, contentWidth: CGFloat, style: TranscriptRenderStyle, expanded: Bool) -> CGFloat {
         let M = TranscriptLayoutMetrics.self
-        switch TranscriptRowKind.classify(row) {
+        let m = entry.metrics
+        switch TranscriptRowKind.classify(entry.row) {
         case .checkpoint: return M.checkpointHeight
         case .thinking:
-            let body = combinedBody(for: row)
-            guard expanded, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return M.thinkingHeaderHeight }
-            return M.thinkingHeaderHeight + M.thinkingExpandedGap + estimateProseHeight(body, width: max(80, contentWidth - 16), fontSize: max(CGFloat(style.proseFontSize) - 1, 11), lineSpacing: 4) + M.thinkingExpandedBottomPad
+            guard expanded, m.hasNonEmptyBody else { return M.thinkingHeaderHeight }
+            return M.thinkingHeaderHeight + M.thinkingExpandedGap + estimateLinesHeight(m, width: max(80, contentWidth - 16), fontSize: max(CGFloat(style.proseFontSize) - 1, 11), lineSpacing: 4) + M.thinkingExpandedBottomPad
         case .tool:
-            let body = combinedBody(for: row)
-            guard expanded, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return M.toolHeaderHeight }
-            return M.toolHeaderHeight + M.toolDrawerGap + M.toolDrawerHeight(lineCount: lineCount(of: body), codeFontSize: CGFloat(style.codeFontSize))
+            guard expanded, m.hasNonEmptyBody else { return M.toolHeaderHeight }
+            return M.toolHeaderHeight + M.toolDrawerGap + M.toolDrawerHeight(lineCount: m.newlineCount + 1, codeFontSize: CGFloat(style.codeFontSize))
         case .user:
-            let body = combinedBody(for: row)
             let maxW = max(80, min(M.userBubbleMaxWidth, max(140, contentWidth - M.userBubbleMinLeadingGap)) - M.userBubblePaddingH * 2)
-            return M.userBubbleTopPadding + M.userBubblePaddingV * 2 + estimateProseHeight(body, width: maxW, fontSize: CGFloat(style.proseFontSize), lineSpacing: 3.5)
+            return M.userBubbleTopPadding + M.userBubblePaddingV * 2 + estimateLinesHeight(m, width: maxW, fontSize: CGFloat(style.proseFontSize), lineSpacing: 3.5)
         case .error:
-            let body = combinedBody(for: row)
             let w = max(80, contentWidth - M.errorCardPadding * 2 - M.errorIconColumnWidth)
-            return M.errorCardPadding * 2 + M.errorTitleHeight + (body.isEmpty ? 0 : M.errorBodyGap + estimateProseHeight(body, width: w, fontSize: 12, lineSpacing: 3))
+            return M.errorCardPadding * 2 + M.errorTitleHeight + (m.utf8Length == 0 ? 0 : M.errorBodyGap + estimateLinesHeight(m, width: w, fontSize: 12, lineSpacing: 3))
         case .assistant:
-            let body = combinedBody(for: row)
-            let isPlan = row.itemType == "proposed_plan"
+            let isPlan = entry.row.itemType == "proposed_plan"
             let inset: CGFloat = isPlan ? M.planCardPadding : 2
-            let extraHeader: CGFloat = (isPlan || row.streaming) ? (M.assistantHeaderHeight + M.assistantHeaderGap) : 0
-            return max(26, M.assistantPaddingV * 2 + inset * 2 + extraHeader + estimateProseHeight(body, width: max(80, contentWidth - inset * 2), fontSize: CGFloat(style.proseFontSize), lineSpacing: 4.5))
+            let extraHeader: CGFloat = (isPlan || entry.row.streaming) ? (M.assistantHeaderHeight + M.assistantHeaderGap) : 0
+            return max(26, M.assistantPaddingV * 2 + inset * 2 + extraHeader + estimateLinesHeight(m, width: max(80, contentWidth - inset * 2), fontSize: CGFloat(style.proseFontSize), lineSpacing: 4.5))
         }
     }
 
-    private static func estimateProseHeight(_ text: String, width: CGFloat, fontSize: CGFloat, lineSpacing: CGFloat) -> CGFloat {
+    private static func estimateLinesHeight(_ m: TranscriptRowEstimateMetrics, width: CGFloat, fontSize: CGFloat, lineSpacing: CGFloat) -> CGFloat {
         let charsPerLine = max(12.0, Double(width) / max(5.5, Double(fontSize) * 0.56))
-        var lines = 0
-        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            lines += max(1, Int(ceil(Double(raw.count) / charsPerLine)))
-        }
-        return CGFloat(max(1, lines)) * (ceil(fontSize * 1.32) + lineSpacing)
+        let wrapped = Int(ceil(Double(max(1, m.utf8Length)) / charsPerLine))
+        let lines = max(m.newlineCount + 1, wrapped)
+        return CGFloat(lines) * (ceil(fontSize * 1.32) + lineSpacing)
     }
 
     static func cacheKey(for entry: TranscriptRowEntry, contentWidth: CGFloat, style: TranscriptRenderStyle, expanded: Bool) -> TranscriptHeightCacheKey {
@@ -599,11 +709,8 @@ enum TranscriptRowRenderer {
                     flushProse()
                     let prepared = renderCache.highlightedCode(codeText, language: language, fontSize: code, style: style)
                     segments.append(.codeBlock(TranscriptPreparedCodeBlock(
-                        language: language,
-                        code: codeText,
-                        lineCount: lineCount(of: codeText),
-                        attributed: prepared.attributed,
-                        measuredWidth: prepared.measuredWidth
+                        language: language, code: codeText, lineCount: lineCount(of: codeText),
+                        attributed: prepared.attributed, measuredWidth: prepared.measuredWidth
                     )))
                 case .thematicBreak:
                     flushProse()

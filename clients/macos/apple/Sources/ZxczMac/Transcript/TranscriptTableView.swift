@@ -82,6 +82,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
 
         scrollView.documentView = tableView
         context.coordinator.attach(tableView: tableView, scrollView: scrollView)
+        scrollView.onLiveWidthChange = { [weak coordinator = context.coordinator] in coordinator?.handleLiveWidthChange($0) }
         scrollView.onWidthChange = { [weak coordinator = context.coordinator] in coordinator?.handleWidthChange($0) }
         context.coordinator.apply(rows: rows, style: style)
         return scrollView
@@ -96,6 +97,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
 }
 
 final class TranscriptScrollView: NSScrollView {
+    var onLiveWidthChange: ((CGFloat) -> Void)?
     var onWidthChange: ((CGFloat) -> Void)?
     private var lastWidth: CGFloat = 0
     private var debounceWorkItem: DispatchWorkItem?
@@ -112,6 +114,7 @@ final class TranscriptScrollView: NSScrollView {
         }
         guard width > 1, abs(width - lastWidth) > 0.5 else { return }
         lastWidth = width
+        onLiveWidthChange?(width)
         guard !isLiveResizing else { return }
         scheduleWidthChange(width)
     }
@@ -154,6 +157,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     private(set) var tailFollow = TranscriptTailFollowState()
     private(set) var fullReloadCount = 0
     private(set) var incrementalUpdateCount = 0
+    private(set) var liveReflowCount = 0
     private(set) var widthChangeCount = 0
     private(set) var lastReloadedIndexes = IndexSet()
     private(set) var lastInsertedIndexes = IndexSet()
@@ -163,6 +167,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     private var stickyExpandedThinkingIds: Set<String> = []
     private var pendingRefinementRows = IndexSet()
     private var refinementScheduled = false
+    private var transientLiveHeights: [Int: CGFloat] = [:]
+    private var isInTransientLiveResize = false
+    private var lastLiveReflowWidth: CGFloat = 0
     private var programmaticScrollDepth = 0
     private var isProgrammaticScroll: Bool { programmaticScrollDepth > 0 }
     private var lastContentWidth = 0
@@ -199,6 +206,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             object: scrollView.contentView
         )
         lastContentWidth = Int(currentContentWidth().rounded())
+        lastLiveReflowWidth = currentContentWidth()
     }
 
     func isExpanded(for row: FfiTranscriptRow) -> Bool {
@@ -273,6 +281,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 for i in removed where i < prevEntries.count {
                     let id = prevEntries[i].itemId
                     heightCache.invalidate(itemId: id)
+                    renderCache.invalidate(itemId: id)
                     expandedOverrides.removeValue(forKey: id)
                     stickyExpandedThinkingIds.remove(id)
                 }
@@ -342,9 +351,39 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         }
     }
 
+    /// Reflows only currently visible/prepared rows during live drag without polluting the persistent height cache.
+    func handleLiveWidthChange(_ tableWidth: CGFloat) {
+        let liveWidth = TranscriptLayoutMetrics.contentWidth(forTableWidth: tableWidth)
+        guard abs(liveWidth - lastLiveReflowWidth) >= 12 else { return }
+        lastLiveReflowWidth = liveWidth
+        guard let tableView, !entries.isEmpty else { return }
+        isInTransientLiveResize = true
+        liveReflowCount += 1
+
+        let liveRows = availableAndPreparedRowIndexes(in: tableView)
+        guard !liveRows.isEmpty else { return }
+        transientLiveHeights.removeAll(keepingCapacity: true)
+        for row in liveRows where row < entries.count {
+            transientLiveHeights[row] = TranscriptRowRenderer.computeExactHeight(
+                entry: entries[row], contentWidth: liveWidth, style: style, expanded: isExpanded(for: entries[row].row),
+                renderMarkdown: renderMarkdown, renderCache: renderCache
+            )
+        }
+        let wasPinned = tailFollow.isPinnedToBottom
+        withProgrammaticScroll {
+            withoutAnimation { tableView.noteHeightOfRows(withIndexesChanged: liveRows) }
+            if wasPinned { scrollToBottomImmediate() }
+        }
+    }
+
     func handleWidthChange(_ tableWidth: CGFloat) {
+        let hadLiveResize = isInTransientLiveResize
+        isInTransientLiveResize = false
+        transientLiveHeights.removeAll(keepingCapacity: false)
+
         let bucket = Int(TranscriptLayoutMetrics.contentWidth(forTableWidth: tableWidth).rounded())
-        guard bucket != lastContentWidth else { return }
+        lastLiveReflowWidth = CGFloat(bucket)
+        guard bucket != lastContentWidth || hadLiveResize else { return }
         lastContentWidth = bucket
         widthChangeCount += 1
         guard let tableView, !entries.isEmpty else { return }
@@ -399,9 +438,13 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard row >= 0, row < entries.count else { return 24 }
+        if let liveH = transientLiveHeights[row] { return liveH }
         let entry = entries[row]
         let expanded = isExpanded(for: entry.row)
         let width = currentContentWidth()
+        if isInTransientLiveResize {
+            return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded)
+        }
         let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded)
         if let cached = heightCache.height(for: key) { return cached }
 
@@ -416,7 +459,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             heightCache.store(exact, for: key)
             return exact
         }
-        return TranscriptRowRenderer.estimateHeight(row: entry.row, contentWidth: width, style: style, expanded: expanded)
+        return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded)
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -424,17 +467,18 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         let entry = entries[row], item = entry.row
         let expanded = isExpanded(for: item)
         let width = currentContentWidth()
-        let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded)
-
-        if heightCache.peek(for: key) == nil {
-            let exact = TranscriptRowRenderer.computeExactHeight(
-                entry: entry, contentWidth: CGFloat(key.width), style: style, expanded: expanded,
-                renderMarkdown: renderMarkdown, renderCache: renderCache
-            )
-            heightCache.store(exact, for: key)
-            let currentH = tableView.rect(ofRow: row).height
-            if currentH > 0, abs(exact - currentH) > 1.0 {
-                scheduleHeightRefinement(forRow: row)
+        if !isInTransientLiveResize {
+            let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded)
+            if heightCache.peek(for: key) == nil {
+                let exact = TranscriptRowRenderer.computeExactHeight(
+                    entry: entry, contentWidth: CGFloat(key.width), style: style, expanded: expanded,
+                    renderMarkdown: renderMarkdown, renderCache: renderCache
+                )
+                heightCache.store(exact, for: key)
+                let currentH = tableView.rect(ofRow: row).height
+                if currentH > 0, abs(exact - currentH) > 1.0 {
+                    scheduleHeightRefinement(forRow: row)
+                }
             }
         }
 
@@ -485,7 +529,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             for r in batch {
                 let oldRect = tableView.rect(ofRow: r)
                 if oldRect.maxY <= prevMinY + 1 {
-                    let exact = tableView(tableView, heightOfRow: r)
+                    let exact = self.tableView(tableView, heightOfRow: r)
                     deltaAbove += (exact - oldRect.height)
                 }
             }
