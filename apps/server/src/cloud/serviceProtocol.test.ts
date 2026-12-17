@@ -1,0 +1,40 @@
+import { expect, it } from "vite-plus/test";
+import { serviceUnitBaseDirOf } from "./serviceProtocol.ts";
+
+it.each([
+  {
+    name: "systemd",
+    unit: (primary: string | undefined, legacy: string | undefined) =>
+      [
+        "[Service]",
+        ...(primary === undefined ? [] : ['Environment=ZXCZ_HOME="' + primary + '"']),
+        ...(legacy === undefined ? [] : ['Environment=T3CODE_HOME="' + legacy + '"']),
+      ].join("\n"),
+  },
+  {
+    name: "launchd",
+    unit: (primary: string | undefined, legacy: string | undefined) =>
+      [
+        "<dict>",
+        ...(primary === undefined ? [] : ["<key>ZXCZ_HOME</key><string>" + primary + "</string>"]),
+        ...(legacy === undefined ? [] : ["<key>T3CODE_HOME</key><string>" + legacy + "</string>"]),
+        "</dict>",
+      ].join("\n"),
+  },
+])("$name prefers a nonblank zxcz home and still reads legacy installs", ({ unit }) => {
+  expect(serviceUnitBaseDirOf(unit(undefined, "/example/legacy home"))).toBe(
+    "/example/legacy home",
+  );
+  expect(serviceUnitBaseDirOf(unit("", "/example/legacy home"))).toBe("/example/legacy home");
+  expect(serviceUnitBaseDirOf(unit(" \t ", "/example/legacy home"))).toBe("/example/legacy home");
+  expect(serviceUnitBaseDirOf(unit("/example/new home ", "/example/legacy home"))).toBe(
+    "/example/new home ",
+  );
+  expect(serviceUnitBaseDirOf(unit("  ", " \t "))).toBeUndefined();
+});
+
+it("keeps reading a Windows task's explicit base directory", () => {
+  expect(
+    serviceUnitBaseDirOf('<Arguments>__service-launcher "--base-dir" "C:\\example"</Arguments>'),
+  ).toBe("C:\\example");
+});

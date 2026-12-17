@@ -6,6 +6,7 @@ import {
   type SignalExport,
 } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
+import { preferredZxczEnvValue } from "@t3tools/shared/zxczEnv";
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import { DesktopBackendBootstrap, PortSchema } from "@t3tools/contracts";
 import * as Config from "effect/Config";
@@ -55,13 +56,11 @@ export const envHomeConfig = Config.all({
   zxczHome: Config.String("ZXCZ_HOME").pipe(Config.option),
   legacyHome: Config.String("T3CODE_HOME").pipe(Config.option),
 }).pipe(
-  Config.map(({ zxczHome, legacyHome }) => {
-    const primary = Option.getOrUndefined(zxczHome);
-    if (primary !== undefined && primary.trim() !== "") return Option.some(primary);
-    const legacy = Option.getOrUndefined(legacyHome);
-    if (legacy !== undefined && legacy.trim() !== "") return Option.some(legacy);
-    return Option.none<string>();
-  }),
+  Config.map(({ zxczHome, legacyHome }) =>
+    Option.fromUndefinedOr(
+      preferredZxczEnvValue(Option.getOrUndefined(zxczHome), Option.getOrUndefined(legacyHome)),
+    ),
+  ),
 );
 const devUrlFlag = Flag.String("dev-url").pipe(
   Flag.withSchema(Schema.URLFromString),

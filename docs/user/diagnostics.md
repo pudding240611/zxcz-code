@@ -35,4 +35,4 @@ zxcz trace summary --since 30m        # Spans ended in the last 30 minutes
 zxcz trace summary --since 2h --limit 50
 ```
 
-Pass `--base-dir <path>` (or set `T3CODE_HOME`) for a non-default data directory.
+Pass `--base-dir <path>` or set `ZXCZ_HOME` for a non-default data directory. The former `T3CODE_HOME` still works when `ZXCZ_HOME` is unset or blank.
