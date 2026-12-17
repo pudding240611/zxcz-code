@@ -5,9 +5,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect, it } from "vite-plus/test";
 
-import { vitePlusCommand } from "./check-changed-command.ts";
+import { vitePlusCacheFlag } from "./check-changed-command.ts";
 
-function fixture() {
+function fixture(exposeBin = true) {
   const root = NodeFS.realpathSync(
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3 check & (vp) % ! ")),
   );
@@ -23,7 +23,7 @@ function fixture() {
   write("package.json", JSON.stringify({ type: "module" }));
   write(
     "node_modules/vite-plus/package.json",
-    JSON.stringify({ type: "module", exports: { "./bin": "./cli.js" } }),
+    JSON.stringify({ type: "module", exports: exposeBin ? { "./bin": "./cli.js" } : {} }),
   );
   write(
     "node_modules/vite-plus/cli.js",
@@ -39,9 +39,11 @@ function fixture() {
     "run.mjs",
     `import { spawn, spawnSync } from 'node:child_process';
      import { vitePlusCommand } from './command.ts';
-     const [command, args] = vitePlusCommand(process.argv.slice(3), 'win32');
+     const [command, args] = vitePlusCommand(process.argv.slice(3));
      const options = { cwd: process.env.CHILD_CWD, env: process.env };
-     if (process.argv[2] === 'sync') {
+     if (process.argv[2] === 'resolve') {
+       process.stdout.write(JSON.stringify([command, args]));
+     } else if (process.argv[2] === 'sync') {
        const result = spawnSync(command, args, { ...options, encoding: 'utf8' });
        process.stdout.write(result.stdout ?? '');
        process.stderr.write(result.stderr ?? '');
@@ -86,12 +88,24 @@ function fixture() {
   };
 }
 
-it.each(["linux", "darwin"] as const)("keeps the existing %s launcher", (platform) => {
+it.each([
+  ["0", "--no-cache"],
+  ["1", "--cache"],
+  [undefined, "--cache"],
+] as const)("sets the nested cache flag for %s", (value, flag) =>
+  expect(vitePlusCacheFlag(value)).toBe(flag),
+);
+
+it("keeps the fallback argv when the local bin export is unavailable", () => {
+  using project = fixture(false);
   const args = ["fmt", "--check", "a file.ts"];
-  expect(vitePlusCommand(args, platform)).toEqual(["vp", args]);
+  const result = project.run("resolve", args, 0);
+  expect(result.status).toBe(0);
+  expect(result.stderr).toBe("");
+  expect(result.stdout).toBe(JSON.stringify(["vp", args]));
 });
 
-it.each(["sync", "async"])("launches the Windows CLI without a shim (%s)", (mode) => {
+it.each(["sync", "async"])("launches the workspace CLI without a PATH shim (%s)", (mode) => {
   using project = fixture();
   const args = [
     "fmt",

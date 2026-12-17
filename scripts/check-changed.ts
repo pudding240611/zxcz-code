@@ -42,7 +42,7 @@ import { Argument, Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
-import { vitePlusCommand } from "./check-changed-command.ts";
+import { vitePlusCacheFlag, vitePlusCommand } from "./check-changed-command.ts";
 import { detectHostResourceBudget } from "./lib/host-resource-budget.ts";
 
 const GiB = 1024 ** 3;
@@ -299,13 +299,16 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     yield* Config.option(Config.String("T3CODE_PRECOMMIT_KNIP")),
     () => "",
   );
+  const typecheckCacheFlag = vitePlusCacheFlag(
+    Option.getOrUndefined(yield* Config.option(Config.String("T3CODE_VP_CACHE"))),
+  );
   const fullMode = input.full || ci === "true" || fullTestsEnv === "1";
   const coreMode = !fullMode;
   const inputKey = Effect.gen(function* () {
     const hash = NodeCrypto.createHash("sha256");
     // CI and core/full toggles change test and knip coverage.
     hash.update(
-      `${process.version}\0${base}\0${ci}\0${fullMode ? "full" : "core"}\0${precommitKnipEnv}\0`,
+      `${process.version}\0${base}\0${ci}\0${fullMode ? "full" : "core"}\0${precommitKnipEnv}\0${typecheckCacheFlag}\0`,
     );
     hash.update(
       yield* git(root, [
@@ -463,7 +466,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const vp = (args: ReadonlyArray<string>, cwd = root) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const [command, commandArgs] = vitePlusCommand(args, platform);
+        const [command, commandArgs] = vitePlusCommand(args);
         const handle = yield* spawner.spawn(
           ChildProcess.make(command, commandArgs, {
             cwd,
@@ -552,7 +555,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
             // only made dependents wait: --parallel cut a contracts change from 13 s to 9 s.
             ...command(`typecheck (${affected.length} packages)`, [
               "run",
-              "--cache",
+              typecheckCacheFlag,
               "--parallel",
               "--concurrency-limit",
               String(typecheckWorkers),
