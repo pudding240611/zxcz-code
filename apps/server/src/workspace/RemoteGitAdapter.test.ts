@@ -3289,6 +3289,16 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
       ' M "src/a -> b.ts"',
       ' M "src/a => b.ts"',
       'R  "a -> b.ts" -> "c -> d.ts"',
+      "R  a -> b",
+      '?? "a => b"',
+      "R  c -> d",
+      '!! "c => d"',
+      ' M " report.txt"',
+      ' M " diagram.png"',
+      ' M " lead => target.txt"',
+      ' M "trailing.txt "',
+      'R  old-report.txt -> " next-report.txt"',
+      'R  "caf\\303\\251-report.txt" -> " quoted-next.txt"',
       '?? "untracked \\"q\\" caf\\303\\251.ts"',
       '?? "\\056\\056/escape.ts"',
       " src/{old.ts => new.ts} | 3 ++-",
@@ -3307,7 +3317,15 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
       ' "quo\\"te.ts" | 1 +',
       " src/a -> b.ts | 1 +",
       " src/a => b.ts | 1 +",
-      " 12 files changed, 8 insertions(+), 2 deletions(-)",
+      " a => b | 1 +",
+      " c => d | 2 --",
+      "  report.txt   | 1 +",
+      "  diagram.png  | Bin 0 -> 8 bytes",
+      "  lead => target.txt | 1 +",
+      " trailing.txt  | 1 +",
+      " old-report.txt =>  next-report.txt | 1 +",
+      ' "caf\\303\\251-report.txt" =>  quoted-next.txt | 1 +',
+      " 18 files changed, 15 insertions(+), 4 deletions(-)",
     ].join("\n"),
   );
 
@@ -3329,11 +3347,15 @@ it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wron
     { path: 'quo"te.ts', insertions: 1, deletions: 0 },
     { path: "src/a -> b.ts", insertions: 1, deletions: 0 },
     { path: "src/a => b.ts", insertions: 1, deletions: 0 },
+    { path: "b", insertions: 1, deletions: 0 },
+    { path: "d", insertions: 0, deletions: 2 },
     { path: "c -> d.ts", insertions: 0, deletions: 0 },
+    { path: "a => b", insertions: 0, deletions: 0 },
+    { path: "c => d", insertions: 0, deletions: 0 },
     { path: 'untracked "q" café.ts', insertions: 0, deletions: 0 },
   ]);
-  expect(wc.insertions).toBe(9);
-  expect(wc.deletions).toBe(2);
+  expect(wc.insertions).toBe(10);
+  expect(wc.deletions).toBe(4);
 });
 
 it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbreviations without inventing phantom files", () => {
@@ -3358,6 +3380,8 @@ it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbrev
       ` M "src/caf\\303\\251/${longQuotedTail}"`,
       ` M ${ambig1}`,
       ` M ${ambig2}`,
+      `?? src/untracked/${longBase}`,
+      `!! src/ignored/${longBase}`,
       ` ...${longBase.slice(28)} | 2 +-`,
       " .../e/very-long-directory-name-one/very-long-directory-name-two/file.ts | 1 +",
       " .../very-long-directory-name-two/{old.ts => new.ts} | 3 ++-",
@@ -3374,6 +3398,8 @@ it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbrev
     { path: longQuotedPath, insertions: 1, deletions: 0 },
     { path: ambig1, insertions: 0, deletions: 0 },
     { path: ambig2, insertions: 0, deletions: 0 },
+    { path: `src/untracked/${longBase}`, insertions: 0, deletions: 0 },
+    { path: `src/ignored/${longBase}`, insertions: 0, deletions: 0 },
   ]);
   expect(wc.insertions).toBe(5);
   expect(wc.deletions).toBe(2);
@@ -3402,6 +3428,11 @@ effectIt.effect(
                 status: "renamed",
                 hunks: [{ diff: "@@ -1,1 +1,1 @@\n-old\n+new", header: "@@ -1,1 +1,1 @@" }],
               },
+              {
+                path: " report.ts",
+                status: "modified",
+                hunks: [{ diff: "@@ -1,1 +1,1 @@\n-a\n+b", header: "@@ -1,1 +1,1 @@" }],
+              },
             ],
           },
           files: [
@@ -3420,6 +3451,13 @@ effectIt.effect(
               additions: 1,
               deletions: 1,
             },
+            {
+              path: " report.ts",
+              status: "modified",
+              kind: "tracked",
+              additions: 1,
+              deletions: 0,
+            },
           ],
           summary: { branch: "main", non_git_project: false },
         }),
@@ -3427,10 +3465,12 @@ effectIt.effect(
       expect(jsonReview.files.map((f) => ({ path: f.path, oldPath: f.oldPath }))).toEqual([
         { path: "café/résumé.ts", oldPath: null },
         { path: 'new "q".ts', oldPath: 'old "q".ts' },
+        { path: " report.ts", oldPath: null },
       ]);
       expect(jsonReview.diffFiles.map((f) => ({ path: f.path, oldPath: f.oldPath }))).toEqual([
         { path: "café/résumé.ts", oldPath: "café/résumé.ts" },
         { path: 'new "q".ts', oldPath: 'old "q".ts' },
+        { path: " report.ts", oldPath: null },
       ]);
 
       const fixture = yield* makeRemoteFixture();
@@ -3466,6 +3506,16 @@ effectIt.effect(
           '      old_path: "dir one/old file.ts"',
           '      path: "dir two/new file.ts"',
           "      status: renamed",
+          "    [3]",
+          "      hunks:",
+          "        [0]",
+          "        diff: @@ -1,1 +1,1 @@",
+          "-before",
+          "+after",
+          "        header: @@ -1,1 +1,1 @@",
+          "        truncated: false",
+          "      path:  report.ts",
+          "      status: modified",
           "  has_more: false",
           "  truncated: false",
           "files:",
@@ -3489,6 +3539,12 @@ effectIt.effect(
           '    old_path: "dir one/old file.ts"',
           '    path: "dir two/new file.ts"',
           "    status: renamed",
+          "  [3]",
+          "    additions: 1",
+          "    deletions: 0",
+          "    kind: tracked",
+          "    path:  report.ts",
+          "    status: modified",
           "summary:",
           "  branch: main",
           "  non_git_project: false",
@@ -3547,6 +3603,15 @@ effectIt.effect(
             "+++ b/dir two/new file.ts",
           ].join("\n"),
         );
+        expect(wt?.diff).not.toContain("report.ts");
+        const localStatus = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+        });
+        expect(localStatus?.workingTree.files.map((f) => f.path)).toEqual([
+          "café/résumé.ts",
+          'new "q".ts',
+          "dir two/new file.ts",
+        ]);
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

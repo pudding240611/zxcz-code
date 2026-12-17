@@ -163,13 +163,14 @@ function unquoteIfGitQuoted(token: string): string {
 }
 
 function normalizeRemoteGitPath(raw: string): string {
-  return unquoteIfGitQuoted(raw.trim());
+  if (raw.trim() === "") return "";
+  return unquoteIfGitQuoted(raw);
 }
 
 function normalizeOptionalRemoteGitPath(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed === "null") return null;
-  return unquoteIfGitQuoted(trimmed);
+  return unquoteIfGitQuoted(raw);
 }
 
 function joinBraceRenameParts(prefix: string, middle: string, suffix: string): string {
@@ -188,28 +189,27 @@ function parsePorcelainShortStatusPath(
   statusCode: string,
   rawPathField: string,
 ): { readonly path: string; readonly oldPath: string | null } {
-  const field = rawPathField.trim();
   const isRenameOrCopy = statusCode.includes("R") || statusCode.includes("C");
   if (!isRenameOrCopy) {
-    return { path: unquoteIfGitQuoted(field), oldPath: null };
+    return { path: unquoteIfGitQuoted(rawPathField), oldPath: null };
   }
-  if (field.startsWith('"')) {
-    const end = findQuotedTokenEnd(field);
-    if (end !== -1 && field.slice(end + 1).startsWith(" -> ")) {
+  if (rawPathField.startsWith('"')) {
+    const end = findQuotedTokenEnd(rawPathField);
+    if (end !== -1 && rawPathField.slice(end + 1).startsWith(" -> ")) {
       return {
-        oldPath: unquoteGitPatchPath(field.slice(0, end + 1)),
-        path: unquoteIfGitQuoted(field.slice(end + 5).trim()),
+        oldPath: unquoteGitPatchPath(rawPathField.slice(0, end + 1)),
+        path: unquoteIfGitQuoted(rawPathField.slice(end + 5)),
       };
     }
   }
-  const arrowIndex = field.indexOf(" -> ");
+  const arrowIndex = rawPathField.indexOf(" -> ");
   if (arrowIndex !== -1) {
     return {
-      oldPath: unquoteIfGitQuoted(field.slice(0, arrowIndex).trim()),
-      path: unquoteIfGitQuoted(field.slice(arrowIndex + 4).trim()),
+      oldPath: unquoteIfGitQuoted(rawPathField.slice(0, arrowIndex)),
+      path: unquoteIfGitQuoted(rawPathField.slice(arrowIndex + 4)),
     };
   }
-  return { path: unquoteIfGitQuoted(field), oldPath: null };
+  return { path: unquoteIfGitQuoted(rawPathField), oldPath: null };
 }
 
 function findAllArrowPositions(text: string, arrow: string): number[] {
@@ -306,10 +306,12 @@ function findBraceRenameSpans(
 
 function parseDiffStatPath(
   rawField: string,
-  knownStatusPaths: ReadonlySet<string>,
+  knownDiffStatPaths: ReadonlySet<string>,
   knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
+  rejectedUnsafeStatusPaths: ReadonlySet<string>,
 ): string | null {
-  const field = rawField.trim();
+  // Leading spaces after the single diffstat indent belong to the filename and must survive validation.
+  const field = rawField;
   if (
     field.length >= 2 &&
     field.startsWith('"') &&
@@ -318,11 +320,11 @@ function parseDiffStatPath(
   ) {
     return unquoteGitPatchPath(field);
   }
-  if (knownStatusPaths.has(field)) {
+  if (knownDiffStatPaths.has(field)) {
     return field;
   }
   if (field.startsWith("...")) {
-    return matchAbbreviatedStatPath(field, knownStatusPaths, knownRenames);
+    return matchAbbreviatedStatPath(field, knownDiffStatPaths, knownRenames);
   }
   if (knownRenames.length > 0) {
     const exactRenames = knownRenames.filter(
@@ -334,10 +336,13 @@ function parseDiffStatPath(
       return exactRenames[0]!.newPath;
     }
   }
+  if (rejectedUnsafeStatusPaths.has(field)) {
+    return null;
+  }
   if (field.startsWith('"')) {
     const end = findQuotedTokenEnd(field);
     if (end !== -1 && field.slice(end + 1).startsWith(" => ")) {
-      return unquoteIfGitQuoted(field.slice(end + 5).trim());
+      return unquoteIfGitQuoted(field.slice(end + 5));
     }
   }
   const braceCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
@@ -359,8 +364,8 @@ function parseDiffStatPath(
   const topCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
   for (const pos of findAllArrowPositions(field, " => ")) {
     topCandidates.push({
-      oldPath: unquoteIfGitQuoted(field.slice(0, pos).trim()),
-      newPath: unquoteIfGitQuoted(field.slice(pos + 4).trim()),
+      oldPath: unquoteIfGitQuoted(field.slice(0, pos)),
+      newPath: unquoteIfGitQuoted(field.slice(pos + 4)),
     });
   }
   const allCandidates = [...braceCandidates, ...topCandidates];
@@ -375,9 +380,9 @@ function parseDiffStatPath(
     );
     if (matchedRename) return matchedRename.newPath;
   }
-  if (knownStatusPaths.size > 0) {
+  if (knownDiffStatPaths.size > 0) {
     const matchedStatus = allCandidates.find((candidate) =>
-      knownStatusPaths.has(candidate.newPath),
+      knownDiffStatPaths.has(candidate.newPath),
     );
     if (matchedStatus) return matchedStatus.newPath;
   }
@@ -663,7 +668,10 @@ export function parseReadWorkspaceChangesOutput(text: string): {
     readonly deletions: number;
   }> = [];
   const statusPaths: string[] = [];
-  const knownStatusPaths = new Set<string>();
+  const seenStatusPaths = new Set<string>();
+  const knownDiffStatPaths = new Set<string>();
+  const rejectedUnsafeStatusPaths = new Set<string>();
+  const rejectedRightTrimmedPaths = new Set<string>();
   const knownRenames: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
 
   for (const line of lines) {
@@ -710,14 +718,26 @@ export function parseReadWorkspaceChangesOutput(text: string): {
       line,
     );
     if (statusMatch) {
-      const parsedStatus = parsePorcelainShortStatusPath(statusMatch[1]!, statusMatch[2]!);
+      const statusCode = statusMatch[1]!;
+      const parsedStatus = parsePorcelainShortStatusPath(statusCode, statusMatch[2]!);
       if (parsedStatus.path && isSafeRelativePath(parsedStatus.path)) {
-        if (!knownStatusPaths.has(parsedStatus.path)) {
-          knownStatusPaths.add(parsedStatus.path);
+        if (!seenStatusPaths.has(parsedStatus.path)) {
+          seenStatusPaths.add(parsedStatus.path);
           statusPaths.push(parsedStatus.path);
         }
-        if (parsedStatus.oldPath && isSafeRelativePath(parsedStatus.oldPath)) {
-          knownRenames.push({ oldPath: parsedStatus.oldPath, newPath: parsedStatus.path });
+        // Git diffstat covers tracked entries only; untracked/ignored filenames like `a => b` must not steal rename stats.
+        if (statusCode !== "??" && statusCode !== "!!") {
+          knownDiffStatPaths.add(parsedStatus.path);
+          if (parsedStatus.oldPath) {
+            knownRenames.push({ oldPath: parsedStatus.oldPath, newPath: parsedStatus.path });
+          }
+        }
+      } else if (parsedStatus.path && statusCode !== "??" && statusCode !== "!!") {
+        rejectedUnsafeStatusPaths.add(parsedStatus.path);
+        const rightTrimmed = parsedStatus.path.trimEnd();
+        if (rightTrimmed !== parsedStatus.path) {
+          rejectedUnsafeStatusPaths.add(rightTrimmed);
+          rejectedRightTrimmedPaths.add(rightTrimmed);
         }
       }
       continue;
@@ -733,8 +753,17 @@ export function parseReadWorkspaceChangesOutput(text: string): {
 
   const stats = new Map<string, { insertions: number; deletions: number }>();
   for (const entry of rawStats) {
-    const filePath = parseDiffStatPath(entry.rawPath, knownStatusPaths, knownRenames);
-    if (filePath !== null && isSafeRelativePath(filePath)) {
+    const filePath = parseDiffStatPath(
+      entry.rawPath,
+      knownDiffStatPaths,
+      knownRenames,
+      rejectedUnsafeStatusPaths,
+    );
+    if (
+      filePath !== null &&
+      isSafeRelativePath(filePath) &&
+      (!rejectedRightTrimmedPaths.has(filePath) || knownDiffStatPaths.has(filePath))
+    ) {
       stats.set(filePath, { insertions: entry.insertions, deletions: entry.deletions });
     }
   }
