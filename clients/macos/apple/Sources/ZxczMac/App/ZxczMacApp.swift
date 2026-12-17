@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct ZxczMacApp: App {
     @State private var startup = CacheStartup<ClientStore>()
+    @State private var prefs = MacPreferences.shared
 
     private var store: ClientStore? { startup.value }
 
@@ -24,6 +25,7 @@ struct ZxczMacApp: App {
                 }
             }
             .frame(minWidth: 920, minHeight: 600)
+            .preferredColorScheme(prefs.appearanceMode.colorScheme)
             .task {
                 if case .idle = startup.phase { await openLocalCache() }
             }
@@ -82,6 +84,15 @@ struct ZxczMacApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(store?.selectedThreadId == nil)
+
+                Divider()
+
+                Button("Chat") { store?.mainDestination = .chat }.keyboardShortcut("1", modifiers: .command)
+                Button("Usage & Quotas") { store?.mainDestination = .usage }.keyboardShortcut("2", modifiers: .command)
+                Button("Pull Requests") { store?.mainDestination = .pullRequests }.keyboardShortcut("3", modifiers: .command)
+                Button("Issues") { store?.mainDestination = .issues }.keyboardShortcut("4", modifiers: .command)
+                Button("Workflows") { store?.mainDestination = .workflows }.keyboardShortcut("5", modifiers: .command)
+                Button("Scheduled Tasks") { store?.mainDestination = .scheduledTasks }.keyboardShortcut("6", modifiers: .command)
             }
         }
 
@@ -104,6 +115,15 @@ struct ZxczMacApp: App {
             }
         }
         .menuBarExtraStyle(.menu)
+
+        Settings {
+            if let store {
+                SettingsView().environment(store)
+            } else {
+                ProgressView("Loading settings…")
+                    .frame(width: 480, height: 320)
+            }
+        }
     }
 
     @MainActor private func openLocalCache() async {
@@ -129,9 +149,34 @@ private struct MainContentView: View {
             SidebarView(onSelectSecondSession: { compactSession = .secondary })
                 .navigationSplitViewColumnWidth(min: 210, ideal: 248, max: 330)
         } detail: {
-            RemoteWorkbenchView(compactSession: $compactSession)
+            switch store.mainDestination {
+            case .chat:
+                RemoteWorkbenchView(compactSession: $compactSession)
+            case .usage:
+                UsageDashboardView()
+            case .pullRequests:
+                PullRequestsView()
+            case .issues:
+                IssuesView()
+            case .workflows:
+                WorkflowsView()
+            case .scheduledTasks:
+                ScheduledTasksView()
+            }
         }
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Section", selection: $bindable.mainDestination) {
+                    ForEach(MainDestination.allCases) { dest in
+                        Text(dest.rawValue).tag(dest)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: 420)
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     store.showNewThreadSheet = true
@@ -183,6 +228,9 @@ private struct MainContentView: View {
         }
         .sheet(isPresented: $bindable.showNewThreadSheet) {
             NewThreadSheet().environment(store)
+        }
+        .sheet(isPresented: $bindable.showNewProjectSheet) {
+            NewProjectSheet().environment(store)
         }
         .sheet(isPresented: $bindable.showCommandPalette) {
             CommandPaletteView().environment(store)

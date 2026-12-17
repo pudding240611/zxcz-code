@@ -46,6 +46,7 @@ pub struct SidebarThreadRow {
     pub pending_request_kind: Option<String>,
     pub latest_message_preview: Option<String>,
     pub branch: Option<String>,
+    pub worktree_path: Option<String>,
     pub visible_item_count: u64,
     pub updated_at: Option<String>,
 }
@@ -400,6 +401,7 @@ impl ShellStore {
                     }
                 }),
                 branch: t.branch.clone(),
+                worktree_path: t.worktree_path.clone(),
                 visible_item_count: t.visible_item_count,
                 updated_at: t.updated_at.clone(),
             });
@@ -651,5 +653,28 @@ mod tests {
         });
         assert!(store.snapshot().unwrap().threads.is_empty());
         assert_eq!(store.snapshot_sequence(), Some(6));
+    }
+
+    #[test]
+    fn sidebar_view_model_propagates_thread_worktree_path() {
+        let mut wt_thread = sample_thread("t-wt", "p1", "idle");
+        wt_thread.branch = Some("feat/worktree".to_string());
+        wt_thread.worktree_path = Some("/repo/.worktrees/feat".to_string());
+        let root_thread = sample_thread("t-root", "p1", "idle");
+
+        let store = ShellStore::from_cached(ShellSnapshot {
+            schema_version: 1,
+            snapshot_sequence: 1,
+            projects: vec![sample_project("p1", "/repo", None)],
+            threads: vec![wt_thread, root_thread],
+            archived_threads: Vec::new(),
+            older_settled: None,
+        });
+        let vm = store.view_model();
+        let wt_row = vm.threads.iter().find(|t| t.id == "t-wt").unwrap();
+        let root_row = vm.threads.iter().find(|t| t.id == "t-root").unwrap();
+        assert_eq!(wt_row.worktree_path.as_deref(), Some("/repo/.worktrees/feat"));
+        assert_eq!(wt_row.branch.as_deref(), Some("feat/worktree"));
+        assert_eq!(root_row.worktree_path, None);
     }
 }

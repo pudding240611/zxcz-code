@@ -93,6 +93,7 @@ pub enum SupervisorEvent {
         providers: Vec<ProviderCatalogEntry>,
         quota_accounts: Vec<QuotaAccountView>,
     },
+    SessionPermissionsUpdated(Vec<String>),
     TelemetryUpdated(HostResourceTelemetryView),
 }
 
@@ -112,6 +113,11 @@ enum ControlMsg {
         method: String,
         payload: Value,
         reply: oneshot::Sender<Result<Value, SyncError>>,
+    },
+    OpenStream {
+        method: String,
+        payload: Value,
+        reply: oneshot::Sender<Result<RpcStream, SyncError>>,
     },
     ReconnectNow,
     Shutdown,
@@ -193,6 +199,28 @@ impl SupervisorHandle {
             self.tx
                 .send(ControlMsg::CallRpc {
                     deadline,
+                    method: method.to_string(),
+                    payload,
+                    reply,
+                })
+                .await
+                .map_err(|_| SyncError::Shutdown)?;
+            received.await.map_err(|_| SyncError::Shutdown)?
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|done| *done) => Err(SyncError::Shutdown),
+            res = tokio::time::timeout_at(deadline, response) => res.map_err(|_| ProtoError::RpcTimeout)?,
+        }
+    }
+
+    pub async fn open_stream(&self, method: &str, payload: Value) -> Result<RpcStream, SyncError> {
+        let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+        let mut shutdown = self.shutdown_signal();
+        let response = async {
+            let (reply, received) = oneshot::channel();
+            self.tx
+                .send(ControlMsg::OpenStream {
                     method: method.to_string(),
                     payload,
                     reply,
@@ -325,11 +353,20 @@ async fn maybe_renew_token(
     Ok(())
 }
 
+struct EstablishedConnection {
+    conn: RpcConnection,
+    cfg_stream: RpcStream,
+    config_store: ServerConfigStore,
+    env_id: String,
+    server_version: String,
+    session_permissions: Vec<String>,
+}
+
 async fn establish_connection(
     creds: &mut SessionCredentials,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
     state: &Arc<RwLock<ConnectionState>>,
-) -> Result<(RpcConnection, RpcStream, ServerConfigStore, String, String), SyncError> {
+) -> Result<EstablishedConnection, SyncError> {
     set_conn_state(state, ev_tx, ConnectionState::Connecting).await;
     let auth = AuthClient::new(&creds.url, creds.cf_access.clone())?;
 
@@ -352,6 +389,14 @@ async fn establish_connection(
             auth.resolve_ws_url(&creds.access_token, signer_ref).await?
         }
         Err(err) => return Err(SyncError::Auth(err)),
+    };
+
+    let session_permissions = match auth.fetch_session_state(&creds.access_token, signer_ref).await {
+        Ok(session) => session.effective_permissions(),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read /api/auth/session; defaulting to read-only permissions");
+            Vec::new()
+        }
     };
 
     let gateway_headers = auth.ws_gateway_headers(&ws_url);
@@ -394,7 +439,14 @@ async fn establish_connection(
         }
     };
 
-    Ok((conn, cfg_stream, config_store, env_id, server_version))
+    Ok(EstablishedConnection {
+        conn,
+        cfg_stream,
+        config_store,
+        env_id,
+        server_version,
+        session_permissions,
+    })
 }
 
 async fn run_supervisor(
@@ -434,7 +486,14 @@ async fn run_supervisor(
             res = establish_connection(&mut creds, &ev_tx, &state) => res,
         };
         match connect_result {
-            Ok((conn, mut cfg_stream, mut config_store, env_id, server_version)) => {
+            Ok(EstablishedConnection {
+                conn,
+                mut cfg_stream,
+                mut config_store,
+                env_id,
+                server_version,
+                session_permissions,
+            }) => {
                 set_conn_state(
                     &state,
                     &ev_tx,
@@ -444,6 +503,10 @@ async fn run_supervisor(
                     },
                 )
                 .await;
+
+                let _ = ev_tx
+                    .send(SupervisorEvent::SessionPermissionsUpdated(session_permissions))
+                    .await;
 
                 let _ = ev_tx
                     .send(SupervisorEvent::ConfigUpdated {
@@ -596,6 +659,9 @@ async fn run_supervisor(
                                 Some(ControlMsg::CallRpc { reply, .. }) => {
                                     let _ = reply.send(Err(SyncError::NotConnected));
                                 }
+                                Some(ControlMsg::OpenStream { reply, .. }) => {
+                                    let _ = reply.send(Err(SyncError::NotConnected));
+                                }
                             }
                         }
                     }
@@ -619,6 +685,9 @@ async fn wait_for_manual_retry_or_shutdown(
                 apply_selection(&threads[slot], ev_tx, &visit, target, || ()).await;
             }
             ControlMsg::CallRpc { reply, .. } => {
+                let _ = reply.send(Err(SyncError::NotConnected));
+            }
+            ControlMsg::OpenStream { reply, .. } => {
                 let _ = reply.send(Err(SyncError::NotConnected));
             }
         }
@@ -1002,6 +1071,10 @@ async fn run_connected_session(
                             let raw = conn.call_raw_until(&method, payload, deadline).await?;
                             Ok(serde_json::from_str(raw.get())?)
                         }).await;
+                    }
+                    Some(ControlMsg::OpenStream { method, payload, reply }) => {
+                        let res = conn.subscribe_raw(&method, payload).await.map_err(SyncError::from);
+                        let _ = reply.send(res);
                     }
                 }
             }
