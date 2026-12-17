@@ -214,6 +214,7 @@ export function prepareIdleRemoteStopEffect(
 export class RemoteRoutes {
   private readonly routes = new Map<ThreadId, RouteEntry | null>();
   private readonly pendingStopEntries = new Map<ThreadId, RouteEntry>();
+  private readonly confirmedStops = new Map<ThreadId, { readonly ownerRunId: RunId | undefined }>();
   private readonly writers = new Map<
     string,
     { readonly lease: symbol; readonly threadId: ThreadId }
@@ -272,6 +273,14 @@ export class RemoteRoutes {
       this.pendingStopEntries.get(thread);
     if (!entry) return null;
     return this.writers.get(entry.binding.remoteProject)?.threadId ?? null;
+  }
+  hasConfirmedStop(
+    thread: ThreadId,
+    predicate?: (ownerRunId: RunId | undefined) => boolean,
+  ): boolean {
+    const confirmed = this.confirmedStops.get(thread);
+    if (confirmed === undefined) return false;
+    return predicate === undefined ? true : predicate(confirmed.ownerRunId);
   }
   hasUnconfirmedStop(thread: ThreadId): boolean {
     this.pruneSettledPendingEntries();
@@ -339,6 +348,7 @@ export class RemoteRoutes {
           const confirmedClean = result.confirmed && !stillPending;
           entry.unconfirmedStop = !confirmedClean;
           if (confirmedClean) {
+            this.confirmedStops.set(thread, { ownerRunId: entry.ownerRunId });
             if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
               this.pendingStopEntries.delete(thread);
             }
@@ -351,6 +361,7 @@ export class RemoteRoutes {
             }
             return result;
           }
+          this.confirmedStops.delete(thread);
           return {
             ...result,
             confirmed: false,
@@ -470,6 +481,7 @@ export class RemoteRoutes {
       stopping: undefined,
       unconfirmedStop: false,
     };
+    this.confirmedStops.delete(thread);
     this.routes.set(thread, entry);
     return () => {
       if (entry.released) return;

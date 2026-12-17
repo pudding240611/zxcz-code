@@ -2666,15 +2666,34 @@ const make = Effect.gen(function* () {
           return { records, target, killed, remoteStopPromise };
         }),
       );
+      const remoteRoutes =
+        sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+          ? sessions.remoteRoutes
+          : undefined;
       const remoteStop =
         remoteStopPromise !== undefined
           ? yield* RemoteBinding.awaitRemoteStopEffect(remoteStopPromise)
           : undefined;
-      const remoteStopUnconfirmed = remoteStop !== undefined && !remoteStop.confirmed;
+      const priorRemoteStop = records.thread.remoteStopStatus;
+      const priorRemoteStopBelongsToTarget =
+        priorRemoteStop !== undefined &&
+        priorRemoteStop !== null &&
+        (priorRemoteStop.state === "remote_state_unknown" ||
+          priorRemoteStop.state === "stop_accepted") &&
+        (priorRemoteStop.runId == null || target == null || priorRemoteStop.runId === target.id);
+      const remoteStopConfirmedInProcess =
+        (remoteStop !== undefined && remoteStop.confirmed && remoteStop.attempted) ||
+        remoteRoutes?.hasConfirmedStop(input.threadId) === true;
+      const unrecoverableRemoteStop =
+        priorRemoteStopBelongsToTarget && !remoteStopConfirmedInProcess;
+      const remoteStopUnconfirmed =
+        (remoteStop !== undefined && !remoteStop.confirmed) || unrecoverableRemoteStop;
       if (remoteStopUnconfirmed) {
         yield* Effect.logWarning("Remote job stop unconfirmed during force stop", {
           threadId: input.threadId,
-          detail: remoteStop.detail,
+          detail:
+            (remoteStop !== undefined && !remoteStop.confirmed ? remoteStop.detail : undefined) ??
+            priorRemoteStop?.detail,
         });
       }
       const stopReason = remoteStopUnconfirmed
@@ -2801,33 +2820,32 @@ const make = Effect.gen(function* () {
           yield* detach(release.providerSessionId);
         }
       }
-      const remoteRoutes =
-        sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
-          ? sessions.remoteRoutes
-          : undefined;
       const stillRemoteUnconfirmed =
-        remoteStopUnconfirmed &&
-        (remoteRoutes === undefined || remoteRoutes.hasUnconfirmedStop(input.threadId));
-      const priorRemoteStopState = records.thread.remoteStopStatus?.state;
+        unrecoverableRemoteStop ||
+        (remoteStopUnconfirmed &&
+          (remoteRoutes === undefined || remoteRoutes.hasUnconfirmedStop(input.threadId)));
       const shouldReportRemoteStop =
         stillRemoteUnconfirmed ||
         (remoteStop !== undefined &&
-          (remoteStop.attempted ||
-            remoteStopUnconfirmed ||
-            priorRemoteStopState === "stop_accepted" ||
-            priorRemoteStopState === "remote_state_unknown"));
+          (remoteStop.attempted || remoteStopUnconfirmed || priorRemoteStopBelongsToTarget));
       let remoteStopStatus: OrchestrationV2RemoteStopStatus | undefined;
       if (shouldReportRemoteStop) {
         const now = yield* DateTime.now;
-        const writerLockHolderThreadId = remoteRoutes?.getWriterLockHolder(input.threadId) ?? null;
+        const writerLockHolderThreadId =
+          remoteRoutes?.getWriterLockHolder(input.threadId) ??
+          (stillRemoteUnconfirmed ? (priorRemoteStop?.writerLockHolderThreadId ?? null) : null);
         remoteStopStatus = stillRemoteUnconfirmed
           ? {
               state: "remote_state_unknown",
               needsAttention: true,
-              runId: target?.id ?? null,
+              runId: priorRemoteStop?.runId ?? target?.id ?? null,
               writerLockHolderThreadId,
               detail:
-                remoteStop?.detail ?? "Remote runner did not confirm that running jobs stopped.",
+                (remoteStop !== undefined && !remoteStop.confirmed
+                  ? remoteStop.detail
+                  : undefined) ??
+                priorRemoteStop?.detail ??
+                "Remote stop confirmation could not be recovered because the remote route is no longer active.",
               updatedAt: DateTime.formatIso(now),
             }
           : {
@@ -2844,7 +2862,7 @@ const make = Effect.gen(function* () {
         ) {
           yield* orchestrator.recordRemoteStopStatus({
             threadId: input.threadId,
-            runId: target?.id,
+            runId: remoteStopStatus.runId ?? target?.id,
             status: remoteStopStatus,
           });
         }

@@ -1602,6 +1602,7 @@ export const layer: Layer.Layer<
         }
         routes.retireConfirmedRoute(threadId);
         if (
+          (remoteStop.attempted || routes.hasConfirmedStop(threadId)) &&
           projection.thread.remoteStopStatus !== undefined &&
           projection.thread.remoteStopStatus !== null &&
           projection.thread.remoteStopStatus.state !== "remote_terminal_confirmed"

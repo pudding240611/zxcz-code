@@ -289,6 +289,10 @@ export const layerExecutor: Layer.Layer<
                     effectId: effect.id,
                     effectType: effect.request.type,
                     cause,
+                    ...(ProviderTurnControlService.isRemoteWorkspaceStopError(cause) &&
+                    cause.unrecoverable === true
+                      ? { terminalFailure: true }
+                      : {}),
                   }),
               ),
             );

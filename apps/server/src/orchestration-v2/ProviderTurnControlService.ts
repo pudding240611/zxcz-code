@@ -69,6 +69,7 @@ export class RemoteWorkspaceStopError extends Schema.TaggedError<RemoteWorkspace
     threadId: ThreadId,
     reason: Schema.Literals(["unconfirmed", "persistence"]),
     needsAttention: Schema.optional(Schema.Boolean),
+    unrecoverable: Schema.optional(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -78,6 +79,8 @@ export class RemoteWorkspaceStopError extends Schema.TaggedError<RemoteWorkspace
       : "Failed to persist remote workspace stop state.";
   }
 }
+
+export const isRemoteWorkspaceStopError = Schema.is(RemoteWorkspaceStopError);
 
 export type CommittedRemoteWorkspaceStopOutcome =
   | {
@@ -90,6 +93,7 @@ export type CommittedRemoteWorkspaceStopOutcome =
       readonly matchedOwner: true;
       readonly detail: string;
       readonly needsAttention: boolean;
+      readonly unrecoverable?: boolean;
       readonly status: OrchestrationV2RemoteStopStatus;
     };
 
@@ -310,39 +314,15 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
           }),
         ).pipe(Effect.mapError(mapPersistenceError), Effect.asVoid);
 
-  const shouldConfirmExistingStatus = (
+  const statusBelongsToThisStop = (
     existing: OrchestrationV2RemoteStopStatus | null | undefined,
   ) => {
     if (existing === null || existing === undefined) return false;
     if (existing.state === "remote_terminal_confirmed") return false;
     if (allowedRunIds.size === 0) return true;
-    if (existing.runId != null && allowedRunIds.has(existing.runId)) return true;
+    if (existing.runId != null) return allowedRunIds.has(existing.runId);
     return Option.isSome(recordsOpt) && !hasNewerRunAfterAllowed(recordsOpt.value.runs);
   };
-
-  if (!input.remoteRoutes.hasPendingStop(input.threadId)) {
-    const existingStatus = Option.isSome(recordsOpt)
-      ? recordsOpt.value.thread.remoteStopStatus
-      : undefined;
-    if (shouldConfirmExistingStatus(existingStatus)) {
-      const now = yield* DateTime.now;
-      const confirmedStatus: OrchestrationV2RemoteStopStatus = {
-        state: "remote_terminal_confirmed",
-        needsAttention: false,
-        runId: existingStatus?.runId ?? input.targetRunId ?? input.routeOwnerRunId ?? null,
-        writerLockHolderThreadId: input.remoteRoutes.getWriterLockHolder(input.threadId),
-        detail: null,
-        updatedAt: DateTime.formatIso(now),
-      };
-      yield* persistStatus(confirmedStatus, [], confirmedStatus.runId ?? undefined);
-      return {
-        state: "remote_terminal_confirmed",
-        matchedOwner: false,
-        status: confirmedStatus,
-      };
-    }
-    return { state: "remote_terminal_confirmed", matchedOwner: false };
-  }
 
   const unownedRouteAllowed =
     allowedRunIds.size === 0
@@ -350,16 +330,74 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
       : Option.isSome(recordsOpt)
         ? !hasNewerRunAfterAllowed(recordsOpt.value.runs)
         : false;
+  const ownerMatches = (actualOwner: RunId | undefined) =>
+    allowedRunIds.size === 0
+      ? true
+      : actualOwner !== undefined
+        ? allowedRunIds.has(actualOwner)
+        : unownedRouteAllowed;
+
+  if (!input.remoteRoutes.hasPendingStop(input.threadId)) {
+    const existingStatus = Option.isSome(recordsOpt)
+      ? recordsOpt.value.thread.remoteStopStatus
+      : undefined;
+    if (statusBelongsToThisStop(existingStatus)) {
+      const now = yield* DateTime.now;
+      if (input.remoteRoutes.hasConfirmedStop(input.threadId, ownerMatches)) {
+        const confirmedStatus: OrchestrationV2RemoteStopStatus = {
+          state: "remote_terminal_confirmed",
+          needsAttention: false,
+          runId: existingStatus?.runId ?? input.targetRunId ?? input.routeOwnerRunId ?? null,
+          writerLockHolderThreadId: input.remoteRoutes.getWriterLockHolder(input.threadId),
+          detail: null,
+          updatedAt: DateTime.formatIso(now),
+        };
+        yield* persistStatus(confirmedStatus, [], confirmedStatus.runId ?? undefined);
+        return {
+          state: "remote_terminal_confirmed",
+          matchedOwner: true,
+          status: confirmedStatus,
+        };
+      }
+      // Fresh routes after a restart cannot contact the lost route; preserve unknown and require attention.
+      const detail =
+        existingStatus?.detail ??
+        "Remote stop confirmation could not be recovered because the remote route is no longer active.";
+      const writerLockHolderThreadId =
+        input.remoteRoutes.getWriterLockHolder(input.threadId) ??
+        existingStatus?.writerLockHolderThreadId ??
+        null;
+      const unrecoverableStatus: OrchestrationV2RemoteStopStatus = {
+        state: "remote_state_unknown",
+        needsAttention: true,
+        runId: existingStatus?.runId ?? input.targetRunId ?? input.routeOwnerRunId ?? null,
+        writerLockHolderThreadId,
+        detail,
+        updatedAt: DateTime.formatIso(now),
+      };
+      yield* persistStatus(unrecoverableStatus, [], unrecoverableStatus.runId ?? undefined);
+      yield* Effect.logWarning("Remote job stop confirmation unrecoverable without active route", {
+        threadId: input.threadId,
+        runId: unrecoverableStatus.runId,
+        writerLockHolderThreadId,
+        detail,
+      });
+      return {
+        state: "remote_state_unknown",
+        matchedOwner: true,
+        detail,
+        needsAttention: true,
+        unrecoverable: true,
+        status: unrecoverableStatus,
+      };
+    }
+    return { state: "remote_terminal_confirmed", matchedOwner: false };
+  }
 
   const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
     input.remoteRoutes,
     input.threadId,
-    (actualOwner) =>
-      allowedRunIds.size === 0
-        ? true
-        : actualOwner !== undefined
-          ? allowedRunIds.has(actualOwner)
-          : unownedRouteAllowed,
+    ownerMatches,
   );
   if (!remoteStop.matchedOwner) {
     return { state: "remote_terminal_confirmed", matchedOwner: false };
@@ -1052,6 +1090,7 @@ export const layer: Layer.Layer<
               threadId: input.threadId,
               reason: "unconfirmed",
               needsAttention: outcome.needsAttention,
+              ...(outcome.unrecoverable === true ? { unrecoverable: true } : {}),
             });
           }
         },

@@ -14555,8 +14555,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (recovery && !recovery.cancelled) {
+      const pendingEvents = yield* Ref.get(input.events);
+      const latestRemoteStop = pendingEvents.findLast(
+        (
+          event,
+        ): event is Extract<
+          OrchestrationV2DomainEvent,
+          { readonly type: "thread.remote-stop-updated" }
+        > => event.type === "thread.remote-stop-updated" && event.threadId === thread.id,
+      );
       thread = {
         ...thread,
+        ...(latestRemoteStop === undefined ? {} : { remoteStopStatus: latestRemoteStop.payload }),
         limitRecovery: {
           ...recovery,
           autoResume: false,
@@ -15435,6 +15445,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
       }
+      yield* stopRemainingWork();
       if (
         otherProviderInterrupts.length === 0 &&
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
@@ -15472,7 +15483,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           warnRunId,
         });
       }
-      yield* stopRemainingWork();
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
       return {
         effectTypes: ["provider-turn.start", "provider-turn.restart"],
@@ -15513,6 +15523,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: interruptRequestItem,
       });
+      yield* stopRemainingWork();
       if (
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
         providerSessions.remoteRoutes.hasPendingStop(command.threadId)
@@ -15549,7 +15560,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           warnRunId,
         });
       }
-      yield* stopRemainingWork();
       yield* settleInterruptedRun({ command, projection, providerTurn, events, effects, now });
       yield* settleBackgroundWork({
         command,
@@ -15988,25 +15998,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         candidate.rootNodeId !== null &&
         candidate.providerThreadId !== null,
     );
-    if (
-      providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-      providerSessions.remoteRoutes.hasPendingStop(command.threadId)
-    ) {
-      const rawRouteOwner =
-        providerSessions.remoteRoutes.getStopTargetOwnerRunId(command.threadId) ?? undefined;
-      const stopOwnerRunId =
-        rawRouteOwner ?? target?.id ?? executed?.id ?? latestRun?.id ?? undefined;
-      yield* enqueueRemoteWorkspaceStopEffect({
-        command,
-        threadId: command.threadId,
-        events,
-        effects,
-        now,
-        targetRunId: stopOwnerRunId,
-        routeOwnerRunId: rawRouteOwner,
-        warnRunId: warnRun?.id,
-      });
-    }
     // Record that Stop reached the turn it could not interrupt and the thread's last executed
     // run, so a late tool call from their agent starts nothing.
     const reached = new Map<RunId, OrchestrationV2Run>();
@@ -16046,6 +16037,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
+    if (
+      providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+      providerSessions.remoteRoutes.hasPendingStop(command.threadId)
+    ) {
+      const rawRouteOwner =
+        providerSessions.remoteRoutes.getStopTargetOwnerRunId(command.threadId) ?? undefined;
+      const stopOwnerRunId =
+        rawRouteOwner ?? target?.id ?? executed?.id ?? latestRun?.id ?? undefined;
+      yield* enqueueRemoteWorkspaceStopEffect({
+        command,
+        threadId: command.threadId,
+        events,
+        effects,
+        now,
+        targetRunId: stopOwnerRunId,
+        routeOwnerRunId: rawRouteOwner,
+        warnRunId: warnRun?.id,
+      });
+    }
     yield* cancelIdleOrphans({ command, events, projection });
     yield* stopDelegatedTasks;
     return undefined;
@@ -18111,7 +18121,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
 
         if (stopExit.value.state === "remote_state_unknown") {
-          const unknownWrite = willRetry
+          const shouldRetry = willRetry && stopExit.value.unrecoverable !== true;
+          const unknownWrite = shouldRetry
             ? effectOutbox.retry({
                 effectId,
                 workerId,
