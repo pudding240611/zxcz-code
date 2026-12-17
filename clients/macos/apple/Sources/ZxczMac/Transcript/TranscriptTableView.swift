@@ -1,745 +1,445 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
-/// Kettu-inspired native macOS conversation transcript view.
-/// - Clean borderless editorial prose for Assistant responses
-/// - Quiet borderless inline disclosure with left rail & full word-wrapping for Thinking
-/// - Compact timeline rows for Shell / File / Subagent tool calls (expanding cleanly on demand)
-/// - Crisp right-aligned bubbles for User messages
+/// Native AppKit `NSTableView` transcript view with incremental diffable row updates,
+/// per-row height caching, tail-follow pinning, and a floating jump-to-latest control.
 struct TranscriptTableView: View {
     let rows: [FfiTranscriptRow]
     let renderMarkdown: (String, String) -> [FfiRenderedBlock]
 
-    @State private var pinnedToBottom = true
-    @State private var lastScrolledRowId: String?
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                ScrollView(.vertical) {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(rows, id: \.itemId) { row in
-                            TranscriptRowView(row: row, renderMarkdown: renderMarkdown)
-                                .id(row.itemId)
-                        }
-                        Color.clear
-                            .frame(height: 1)
-                            .id("__transcript_bottom__")
-                            .onAppear { pinnedToBottom = true }
-                            .onDisappear { pinnedToBottom = false }
-                    }
-                    .frame(maxWidth: 780, alignment: .leading)
-                    .padding(.horizontal, 28)
-                    .padding(.top, 18)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity)
-                }
-                .onAppear {
-                    scrollToBottom(proxy: proxy, animated: false)
-                }
-                .onChange(of: rows.last?.itemId) { _, newLastId in
-                    guard let newLastId, newLastId != lastScrolledRowId else { return }
-                    lastScrolledRowId = newLastId
-                    if pinnedToBottom {
-                        scrollToBottom(proxy: proxy, animated: true)
-                    }
-                }
-                .onChange(of: rows.last?.text?.count) { _, _ in
-                    if pinnedToBottom {
-                        scrollToBottom(proxy: proxy, animated: false)
-                    }
-                }
-
-                if !pinnedToBottom && !rows.isEmpty {
-                    Button {
-                        pinnedToBottom = true
-                        scrollToBottom(proxy: proxy, animated: true)
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .background(.regularMaterial, in: Circle())
-                            .overlay(Circle().strokeBorder(Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.7))
-                            .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Scroll to latest message")
-                    .padding(.trailing, 22)
-                    .padding(.bottom, 12)
-                }
-            }
-        }
-    }
-
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        if animated {
-            withAnimation(.easeOut(duration: 0.16)) {
-                proxy.scrollTo("__transcript_bottom__", anchor: .bottom)
-            }
-        } else {
-            proxy.scrollTo("__transcript_bottom__", anchor: .bottom)
-        }
-    }
-}
-
-private struct TranscriptRowView: View {
-    let row: FfiTranscriptRow
-    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
-
-    var body: some View {
-        switch row.itemType {
-        case "user_message":
-            UserMessageBubble(row: row)
-                .padding(.top, 6)
-        case "assistant_message", "proposed_plan":
-            AssistantMessageView(row: row, renderMarkdown: renderMarkdown)
-        case "reasoning":
-            ThinkingDisclosureView(row: row)
-        case "command_execution":
-            ToolTimelineRow(
-                row: row,
-                icon: "terminal",
-                iconColor: Color(red: 0.54, green: 0.84, blue: 0.48),
-                label: row.title?.isEmpty == false ? row.title! : "Shell",
-                fileStyle: nil,
-                highlightLanguage: "bash"
-            )
-        case "file_change":
-            let path = row.title?.isEmpty == false ? row.title! : "File edit"
-            let fStyle = FileTypeStyle.forPath(path)
-            ToolTimelineRow(
-                row: row,
-                icon: fStyle.symbol,
-                iconColor: fStyle.color,
-                label: path,
-                fileStyle: fStyle,
-                highlightLanguage: "diff"
-            )
-        case "subagent":
-            ToolTimelineRow(
-                row: row,
-                icon: "person.2",
-                iconColor: Color(red: 0.75, green: 0.58, blue: 0.97),
-                label: row.title?.isEmpty == false ? row.title! : "Subagent",
-                fileStyle: nil,
-                highlightLanguage: nil
-            )
-        case "checkpoint":
-            CheckpointDividerView(title: row.title)
-        case "error":
-            ErrorCalloutView(row: row)
-        default:
-            if combinedBody(for: row).isEmpty {
-                CheckpointDividerView(title: row.title ?? row.itemType)
-            } else {
-                ToolTimelineRow(
-                    row: row,
-                    icon: "wrench.and.screwdriver",
-                    iconColor: .secondary,
-                    label: row.title?.isEmpty == false ? row.title! : row.itemType,
-                    fileStyle: nil,
-                    highlightLanguage: nil
-                )
-            }
-        }
-    }
-}
-
-// MARK: - User Message
-
-private struct UserMessageBubble: View {
-    let row: FfiTranscriptRow
     @Environment(\.colorScheme) private var colorScheme
-    @State private var hovered = false
-    @State private var copied = false
-
-    private var content: String { combinedBody(for: row) }
-    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
-    private var prefs: MacPreferences { MacPreferences.shared }
+    @State private var prefs = MacPreferences.shared
+    @State private var isPinnedToBottom = true
+    @State private var scrollToLatestToken = 0
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            Spacer(minLength: 72)
-            if hovered || copied {
-                CopyIconButton(text: content, copied: $copied)
-                    .padding(.bottom, 4)
-            }
-            Text(content.isEmpty ? " " : content)
-                .font(.system(size: prefs.proseFontSize))
-                .lineSpacing(3.5)
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(theme.userBubbleBg)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(theme.userBubbleBorder, lineWidth: 0.8)
-                )
-                .frame(maxWidth: 580, alignment: .trailing)
-        }
-        .onHover { hovered = $0 }
-    }
-}
+        ZStack(alignment: .bottomTrailing) {
+            TranscriptTableRepresentable(
+                rows: rows,
+                style: TranscriptRenderStyle.current(colorScheme: colorScheme, prefs: prefs),
+                renderMarkdown: renderMarkdown,
+                scrollToLatestToken: scrollToLatestToken,
+                onPinnedChange: { isPinnedToBottom = $0 }
+            )
 
-// MARK: - Assistant Message (Clean Editorial Prose)
-
-private struct AssistantMessageView: View {
-    let row: FfiTranscriptRow
-    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
-    @State private var hovered = false
-    @State private var copied = false
-
-    private var content: String { combinedBody(for: row) }
-    private var prefs: MacPreferences { MacPreferences.shared }
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            VStack(alignment: .leading, spacing: 8) {
-                if row.itemType == "proposed_plan" {
-                    HStack(spacing: 6) {
-                        Image(systemName: "list.bullet.clipboard")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                        Text("Proposed Plan")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                } else if row.streaming {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("Responding…")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                if !content.isEmpty {
-                    let blocks = renderMarkdown(row.itemId, content)
-                    if blocks.isEmpty {
-                        Text(content)
-                            .font(.system(size: prefs.proseFontSize))
-                            .lineSpacing(4.5)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        MarkdownBlocksView(blocks: blocks)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(row.itemType == "proposed_plan" ? 14 : 2)
-            .background {
-                if row.itemType == "proposed_plan" {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.06))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.8)
-                        )
-                }
-            }
-
-            if (hovered || copied) && !content.isEmpty {
-                CopyIconButton(text: content, copied: $copied)
-                    .padding(.top, 2)
-                    .padding(.trailing, 2)
-            }
-        }
-        .padding(.vertical, 2)
-        .onHover { hovered = $0 }
-    }
-}
-
-// MARK: - Thinking (Quiet Borderless Disclosure with Word-Wrapped Left Rail)
-
-private struct ThinkingDisclosureView: View {
-    let row: FfiTranscriptRow
-    @State private var expanded: Bool
-
-    init(row: FfiTranscriptRow) {
-        self.row = row
-        self._expanded = State(initialValue: row.streaming || MacPreferences.shared.expandThinkingByDefault)
-    }
-
-    private var content: String { combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var prefs: MacPreferences { MacPreferences.shared }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.14)) {
-                    expanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if row.streaming {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 10)
-                    }
-                    Text(row.streaming ? "Thinking…" : "Thought")
-                        .font(.system(size: 12, weight: .medium))
+            if !isPinnedToBottom && !rows.isEmpty {
+                Button {
+                    isPinnedToBottom = true
+                    scrollToLatestToken &+= 1
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    if !expanded, let firstLine = firstNonEmptyLine(of: content) {
-                        Text(firstLine)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    Spacer(minLength: 0)
+                        .frame(width: 28, height: 28)
+                        .background(.regularMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.7))
+                        .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
                 }
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if expanded && !content.isEmpty {
-                HStack(alignment: .top, spacing: 10) {
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(Color(nsColor: .separatorColor).opacity(0.75))
-                        .frame(width: 2)
-                        .padding(.leading, 4)
-
-                    Text(content)
-                        .font(.system(size: max(prefs.proseFontSize - 1, 11)))
-                        .lineSpacing(4)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.bottom, 4)
+                .buttonStyle(.plain)
+                .help("Scroll to latest message")
+                .padding(.trailing, 22)
+                .padding(.bottom, 12)
             }
         }
     }
 }
 
-// MARK: - Tool / Shell / File Timeline Row (Compact by default, clean drawer on expand)
+private struct TranscriptTableRepresentable: NSViewRepresentable {
+    let rows: [FfiTranscriptRow]
+    let style: TranscriptRenderStyle
+    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
+    let scrollToLatestToken: Int
+    let onPinnedChange: (Bool) -> Void
 
-private struct ToolTimelineRow: View {
-    let row: FfiTranscriptRow
-    let icon: String
-    let iconColor: Color
-    let label: String
-    let fileStyle: FileTypeStyle?
-    let highlightLanguage: String?
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var expanded: Bool
-    @State private var copied = false
-
-    init(
-        row: FfiTranscriptRow,
-        icon: String,
-        iconColor: Color,
-        label: String,
-        fileStyle: FileTypeStyle?,
-        highlightLanguage: String?
-    ) {
-        self.row = row
-        self.icon = icon
-        self.iconColor = iconColor
-        self.label = label
-        self.fileStyle = fileStyle
-        self.highlightLanguage = highlightLanguage
-        self._expanded = State(initialValue: false)
+    func makeCoordinator() -> TranscriptTableCoordinator {
+        TranscriptTableCoordinator(style: style, renderMarkdown: renderMarkdown, onPinnedChange: onPinnedChange)
     }
 
-    private var content: String { combinedBody(for: row) }
-    private var hasBody: Bool { !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    private var prefs: MacPreferences { MacPreferences.shared }
+    func makeNSView(context: Context) -> TranscriptScrollView {
+        let scrollView = TranscriptScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets(top: TranscriptLayoutMetrics.topContentInset, left: 0, bottom: TranscriptLayoutMetrics.bottomContentInset, right: 0)
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                guard hasBody else { return }
-                withAnimation(.easeInOut(duration: 0.14)) {
-                    expanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    statusGlyph
-                        .frame(width: 12)
+        let tableView = NSTableView()
+        tableView.headerView = nil
+        tableView.backgroundColor = .clear
+        tableView.selectionHighlightStyle = .none
+        tableView.intercellSpacing = NSSize(width: 0, height: TranscriptLayoutMetrics.intercellSpacing)
+        tableView.usesAutomaticRowHeights = false
+        tableView.rowSizeStyle = .custom
+        tableView.floatsGroupRows = false
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
 
-                    Image(systemName: icon)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(iconColor)
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("TranscriptColumn"))
+        column.resizingMask = .autoresizingMask
+        tableView.addTableColumn(column)
 
-                    if fileStyle != nil {
-                        let split = FileTypeStyle.splitPath(label)
-                        Text(split.name)
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.primary.opacity(0.9))
-                            .lineLimit(1)
-                        if let dir = split.directory {
-                            Text(dir)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                        }
-                    } else {
-                        Text(label)
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.primary.opacity(0.85))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+        scrollView.documentView = tableView
+        context.coordinator.attach(tableView: tableView, scrollView: scrollView)
+        scrollView.onWidthChange = { [weak coordinator = context.coordinator] in coordinator?.handleWidthChange($0) }
+        context.coordinator.apply(rows: rows, style: style)
+        return scrollView
+    }
 
-                    if !expanded, let preview = firstNonEmptyLine(of: content), preview != label {
-                        Text(preview)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
+    func updateNSView(_ scrollView: TranscriptScrollView, context: Context) {
+        context.coordinator.renderMarkdown = renderMarkdown
+        context.coordinator.onPinnedChange = onPinnedChange
+        context.coordinator.apply(rows: rows, style: style)
+        context.coordinator.handleScrollToLatestRequest(scrollToLatestToken)
+    }
+}
 
-                    Spacer(minLength: 4)
+final class TranscriptScrollView: NSScrollView {
+    var onWidthChange: ((CGFloat) -> Void)?
+    private var lastWidth: CGFloat = 0
 
-                    if hasBody {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(expanded ? Color(nsColor: .controlBackgroundColor).opacity(0.45) : Color.clear)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if expanded && hasBody {
-                ZStack(alignment: .topTrailing) {
-                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                        Text(CodeSyntaxHighlighter.highlight(content, language: highlightLanguage, colorScheme: colorScheme))
-                            .font(.system(size: max(prefs.codeFontSize - 0.5, 10), design: .monospaced))
-                            .lineSpacing(3.5)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                    }
-                    .frame(maxHeight: 280)
-                    .background(ideEditorBackground(colorScheme))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.7)
-                    )
-
-                    CopyIconButton(text: content, copied: $copied)
-                        .padding(6)
-                }
-                .padding(.leading, 18)
-            }
+    override func layout() {
+        super.layout()
+        let width = contentSize.width
+        if let col = (documentView as? NSTableView)?.tableColumns.first, width > 1 {
+            let target = max(200, width)
+            if abs(col.width - target) > 0.5 { col.width = target }
+        }
+        if width > 1, abs(width - lastWidth) > 0.5 {
+            lastWidth = width
+            onWidthChange?(width)
         }
     }
-
-    @ViewBuilder
-    private var statusGlyph: some View {
-        if row.streaming {
-            ProgressView().controlSize(.mini)
-        } else {
-            switch (row.status ?? "").lowercased() {
-            case "failed", "error", "denied":
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red)
-            case "running", "in_progress", "pending":
-                ProgressView().controlSize(.mini)
-            default:
-                Image(systemName: "checkmark.circle")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary.opacity(0.75))
-            }
-        }
-    }
-}
-
-// MARK: - Checkpoint & Error
-
-private struct CheckpointDividerView: View {
-    let title: String?
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor).opacity(0.32))
-                .frame(height: 0.6)
-            if let title, !title.isEmpty, title.lowercased() != "checkpoint" {
-                Text(title)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.quaternary)
-                    .lineLimit(1)
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.32))
-                    .frame(height: 0.6)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-}
-
-private struct ErrorCalloutView: View {
-    let row: FfiTranscriptRow
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 12.5))
-                .foregroundStyle(.red)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(row.title?.isEmpty == false ? row.title! : "Error")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.red)
-                let bodyText = combinedBody(for: row)
-                if !bodyText.isEmpty {
-                    Text(bodyText)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(11)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.red.opacity(0.09))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.red.opacity(0.25), lineWidth: 0.7)
-        )
-    }
-}
-
-// MARK: - Markdown Rendering
-
-private struct MarkdownBlocksView: View {
-    let blocks: [FfiRenderedBlock]
-    @Environment(\.colorScheme) private var colorScheme
-    private var prefs: MacPreferences { MacPreferences.shared }
-
-    var body: some View {
-        let base = prefs.proseFontSize
-        let code = prefs.codeFontSize
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .heading(let level, let spans):
-                    let size: CGFloat = level <= 1 ? base + 4 : (level == 2 ? base + 1.5 : base + 0.3)
-                    Text(attributedSpans(spans, baseSize: size, codeSize: code, forceBold: true, colorScheme: colorScheme))
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, level <= 2 ? 5 : 2)
-                case .paragraph(let spans):
-                    Text(attributedSpans(spans, baseSize: base, codeSize: code, forceBold: false, colorScheme: colorScheme))
-                        .lineSpacing(4.5)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                case .quote(let spans):
-                    HStack(alignment: .top, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(Color.secondary.opacity(0.45))
-                            .frame(width: 2.5)
-                        Text(attributedSpans(spans, baseSize: max(base - 0.5, 11.5), codeSize: code, forceBold: false, muted: true, colorScheme: colorScheme))
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.vertical, 2)
-                case .listItem(let orderedIndex, let spans):
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(orderedIndex.map { "\($0)." } ?? "•")
-                            .font(.system(size: max(base - 0.5, 11.5), weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 14, alignment: .trailing)
-                        Text(attributedSpans(spans, baseSize: base, codeSize: code, forceBold: false, colorScheme: colorScheme))
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                case .codeBlock(let language, let code):
-                    CodeBlockCard(language: language, code: code)
-                case .thematicBreak:
-                    Divider().opacity(0.5).padding(.vertical, 4)
-                }
-            }
-        }
-    }
-}
-
-private struct CodeBlockCard: View {
-    let language: String?
-    let code: String
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var copied = false
-
-    private var prefs: MacPreferences { MacPreferences.shared }
-    private var langStyle: FileTypeStyle { FileTypeStyle.forLanguage(language) }
-    private var lineCount: Int { max(1, code.split(separator: "\n", omittingEmptySubsequences: false).count) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: langStyle.symbol)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(langStyle.color)
-                Text(langStyle.badge)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                if lineCount > 1 {
-                    Text("· \(lineCount) lines")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                }
-                Spacer()
-                CopyIconButton(text: code, copied: $copied)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(ideHeaderBackground(colorScheme))
-
-            Divider().opacity(0.45)
-
-            ScrollView(.horizontal, showsIndicators: true) {
-                HStack(alignment: .top, spacing: 0) {
-                    if prefs.showCodeLineNumbers && lineCount > 1 {
-                        let gutter = (1...lineCount).map(String.init).joined(separator: "\n")
-                        Text(gutter)
-                            .font(.system(size: max(prefs.codeFontSize - 0.5, 10), design: .monospaced))
-                            .lineSpacing(3.5)
-                            .foregroundStyle(.quaternary)
-                            .multilineTextAlignment(.trailing)
-                            .padding(.leading, 10)
-                            .padding(.trailing, 10)
-                            .padding(.vertical, 10)
-                            .accessibilityHidden(true)
-                        Rectangle()
-                            .fill(Color(nsColor: .separatorColor).opacity(0.28))
-                            .frame(width: 0.7)
-                    }
-                    Text(CodeSyntaxHighlighter.highlight(code, language: language, colorScheme: colorScheme))
-                        .font(.system(size: prefs.codeFontSize, design: .monospaced))
-                        .lineSpacing(3.5)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                }
-            }
-        }
-        .background(ideEditorBackground(colorScheme))
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.7)
-        )
-    }
-}
-
-private struct CopyIconButton: View {
-    let text: String
-    @Binding var copied: Bool
-
-    var body: some View {
-        Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            copied = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                copied = false
-            }
-        } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(copied ? Color.green : Color.secondary)
-                .padding(4)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help(copied ? "Copied" : "Copy")
-    }
-}
-
-private func combinedBody(for row: FfiTranscriptRow) -> String {
-    var combined = row.text ?? ""
-    if let detail = row.detail, !detail.isEmpty {
-        if !combined.isEmpty { combined += "\n\n" }
-        combined += detail
-    }
-    return combined
-}
-
-private func firstNonEmptyLine(of text: String) -> String? {
-    text.split(whereSeparator: \.isNewline)
-        .map { $0.trimmingCharacters(in: .whitespaces) }
-        .first(where: { !$0.isEmpty })
-}
-
-private func ideEditorBackground(_ scheme: ColorScheme) -> Color {
-    AppTheme(scheme: scheme).bgCodeBlock
-}
-
-private func ideHeaderBackground(_ scheme: ColorScheme) -> Color {
-    AppTheme(scheme: scheme).bgCodeHeader
 }
 
 @MainActor
-private func attributedSpans(
-    _ spans: [FfiStyledSpan],
-    baseSize: CGFloat,
-    codeSize: CGFloat = 12,
-    forceBold: Bool,
-    muted: Bool = false,
-    colorScheme: ColorScheme = .dark
-) -> AttributedString {
-    let theme = AppTheme(scheme: colorScheme)
-    var result = AttributedString()
-    for span in spans {
-        var piece = AttributedString(span.text)
-        let isBold = forceBold || span.bold
-        if span.code {
-            piece.font = .system(size: max(codeSize, 10.5), design: .monospaced)
-            if FileTypeStyle.looksLikeFilePath(span.text) {
-                let style = FileTypeStyle.forPath(span.text)
-                piece.foregroundColor = style.color
-                piece.backgroundColor = style.color.opacity(colorScheme == .dark ? 0.14 : 0.10)
-            } else {
-                piece.foregroundColor = theme.codeInlineFg
-                piece.backgroundColor = theme.codeInlineBg
-            }
-        } else {
-            var font = Font.system(size: baseSize, weight: isBold ? .semibold : .regular)
-            if span.italic { font = font.italic() }
-            piece.font = font
-        }
-        if span.strikethrough {
-            piece.strikethroughStyle = .single
-        }
-        if let link = span.linkUrl, let url = URL(string: link) {
-            piece.link = url
-            piece.foregroundColor = theme.accent
-        } else if muted && !span.code {
-            piece.foregroundColor = .secondary
-        }
-        result.append(piece)
+final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    weak var tableView: NSTableView?
+    weak var scrollView: NSScrollView?
+    var renderMarkdown: (String, String) -> [FfiRenderedBlock]
+    var onPinnedChange: ((Bool) -> Void)?
+
+    let heightCache: TranscriptHeightCache
+    private(set) var entries: [TranscriptRowEntry] = []
+    private(set) var style: TranscriptRenderStyle
+    private(set) var tailFollow = TranscriptTailFollowState()
+    private(set) var fullReloadCount = 0
+    private(set) var incrementalUpdateCount = 0
+    private(set) var lastReloadedIndexes = IndexSet()
+    private(set) var lastInsertedIndexes = IndexSet()
+    private(set) var lastRemovedIndexes = IndexSet()
+
+    private var expandedOverrides: [String: Bool] = [:]
+    private var programmaticScrollDepth = 0
+    private var isProgrammaticScroll: Bool { programmaticScrollDepth > 0 }
+    private var lastContentWidth = 0
+    private var lastReportedPinned = true
+    private var lastScrollToLatestToken = 0
+
+    init(
+        style: TranscriptRenderStyle,
+        renderMarkdown: @escaping (String, String) -> [FfiRenderedBlock],
+        heightCache: TranscriptHeightCache = TranscriptHeightCache(),
+        onPinnedChange: ((Bool) -> Void)? = nil
+    ) {
+        self.style = style
+        self.renderMarkdown = renderMarkdown
+        self.heightCache = heightCache
+        self.onPinnedChange = onPinnedChange
+        super.init()
     }
-    return result
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    func attach(tableView: NSTableView, scrollView: NSScrollView) {
+        NotificationCenter.default.removeObserver(self)
+        self.tableView = tableView
+        self.scrollView = scrollView
+        tableView.delegate = self
+        tableView.dataSource = self
+        scrollView.appearance = NSAppearance(named: style.isDark ? .darkAqua : .aqua)
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(clipViewBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+        lastContentWidth = Int(currentContentWidth().rounded())
+    }
+
+    func isExpanded(for row: FfiTranscriptRow) -> Bool {
+        expandedOverrides[row.itemId] ?? TranscriptRowRenderer.defaultExpanded(for: row, style: style)
+    }
+
+    func currentContentWidth() -> CGFloat {
+        let tw = tableView?.bounds.width ?? 0
+        let sw = scrollView?.contentSize.width ?? 0
+        return TranscriptLayoutMetrics.contentWidth(forTableWidth: tw > 1 ? tw : sw)
+    }
+
+    func apply(rows next: [FfiTranscriptRow], style nextStyle: TranscriptRenderStyle) {
+        let prevStyle = style
+        let fontChanged = prevStyle.fontScale != nextStyle.fontScale
+        let lookChanged = prevStyle.isDark != nextStyle.isDark || prevStyle.accentPreset != nextStyle.accentPreset
+        let thinkingChanged = prevStyle.expandThinkingByDefault != nextStyle.expandThinkingByDefault
+        let styleChanged = fontChanged || lookChanged || thinkingChanged
+
+        style = nextStyle
+        if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
+
+        let prevEntries = entries
+        let (nextEntries, changes) = TranscriptRowDiff.diff(from: prevEntries, to: next)
+        guard let tableView else { entries = nextEntries; return }
+
+        if changes == .noChange && !styleChanged {
+            if !tailFollow.hasInitializedScroll && !entries.isEmpty {
+                withProgrammaticScroll { scrollToBottomImmediate(); tailFollow.markInitialScrollDone() }
+            }
+            return
+        }
+
+        let wasPinned = tailFollow.isPinnedToBottom
+        withProgrammaticScroll {
+            switch changes {
+            case .noChange:
+                applyStyleOnlyChanges(in: tableView, fontChanged: fontChanged, lookChanged: lookChanged, thinkingChanged: thinkingChanged)
+                if wasPinned && (fontChanged || thinkingChanged) { scrollToBottomImmediate() }
+
+            case .reloadAll:
+                if !prevEntries.isEmpty {
+                    let prevIds = Set(prevEntries.map(\.itemId))
+                    if !nextEntries.contains(where: { prevIds.contains($0.itemId) }) {
+                        tailFollow.resetForThreadSwitch()
+                        expandedOverrides.removeAll(keepingCapacity: true)
+                        reportPinnedIfNeeded(true)
+                    }
+                }
+                entries = nextEntries
+                heightCache.prune(keeping: Set(nextEntries.map(\.itemId)))
+                fullReloadCount += 1
+                lastRemovedIndexes = IndexSet(); lastInsertedIndexes = IndexSet(); lastReloadedIndexes = IndexSet()
+                tableView.reloadData()
+                if (wasPinned || !tailFollow.hasInitializedScroll) && !nextEntries.isEmpty {
+                    scrollToBottomImmediate()
+                    tailFollow.markInitialScrollDone()
+                }
+
+            case .incremental(let removed, let inserted, let updated):
+                for i in removed where i < prevEntries.count {
+                    let id = prevEntries[i].itemId
+                    heightCache.invalidate(itemId: id)
+                    expandedOverrides.removeValue(forKey: id)
+                }
+                for i in updated where i < nextEntries.count { heightCache.invalidate(itemId: nextEntries[i].itemId) }
+
+                entries = nextEntries
+                incrementalUpdateCount += 1
+                lastRemovedIndexes = removed; lastInsertedIndexes = inserted; lastReloadedIndexes = updated
+
+                withoutAnimation {
+                    if !removed.isEmpty || !inserted.isEmpty {
+                        tableView.beginUpdates()
+                        if !removed.isEmpty { tableView.removeRows(at: removed, withAnimation: []) }
+                        if !inserted.isEmpty { tableView.insertRows(at: inserted, withAnimation: []) }
+                        tableView.endUpdates()
+                    }
+                    var reloadSet = updated
+                    if lookChanged || fontChanged { reloadSet.formUnion(visibleRowIndexes(in: tableView)) }
+                    if thinkingChanged { reloadSet.formUnion(defaultThinkingRowIndexes()) }
+                    if nextEntries.isEmpty { reloadSet.removeAll() } else { reloadSet.formIntersection(IndexSet(integersIn: 0..<nextEntries.count)) }
+                    if !reloadSet.isEmpty && tableView.numberOfColumns > 0 {
+                        tableView.reloadData(forRowIndexes: reloadSet, columnIndexes: IndexSet(integer: 0))
+                        tableView.noteHeightOfRows(withIndexesChanged: reloadSet)
+                    }
+                    if fontChanged && !nextEntries.isEmpty {
+                        tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<nextEntries.count))
+                    }
+                }
+                if wasPinned && !nextEntries.isEmpty {
+                    scrollToBottomImmediate()
+                    tailFollow.markInitialScrollDone()
+                }
+            }
+        }
+    }
+
+    func handleScrollToLatestRequest(_ token: Int) {
+        guard token != lastScrollToLatestToken else { return }
+        lastScrollToLatestToken = token
+        scrollToBottom(animated: true)
+    }
+
+    func scrollToBottom(animated: Bool) {
+        if tailFollow.pinToBottom() { reportPinnedIfNeeded(true) }
+        guard let scrollView, let tableView, !entries.isEmpty else { return }
+        tableView.tile()
+        let targetY = bottomOriginY()
+        if animated {
+            programmaticScrollDepth += 1
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.programmaticScrollDepth = max(0, self.programmaticScrollDepth - 1)
+                    if let sv = self.scrollView { sv.reflectScrolledClipView(sv.contentView) }
+                }
+            })
+        } else {
+            withProgrammaticScroll {
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        }
+    }
+
+    func handleWidthChange(_ tableWidth: CGFloat) {
+        let bucket = Int(TranscriptLayoutMetrics.contentWidth(forTableWidth: tableWidth).rounded())
+        guard bucket != lastContentWidth else { return }
+        lastContentWidth = bucket
+        guard let tableView, !entries.isEmpty else { return }
+        let wasPinned = tailFollow.isPinnedToBottom
+        withProgrammaticScroll {
+            withoutAnimation { tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count)) }
+            if wasPinned { scrollToBottomImmediate() }
+        }
+    }
+
+    func toggleExpanded(itemId: String) {
+        guard let idx = entries.firstIndex(where: { $0.itemId == itemId }) else { return }
+        expandedOverrides[itemId] = !isExpanded(for: entries[idx].row)
+        guard let tableView, tableView.numberOfColumns > 0 else { return }
+        let wasPinned = tailFollow.isPinnedToBottom
+        withProgrammaticScroll {
+            let set = IndexSet(integer: idx)
+            withoutAnimation {
+                tableView.reloadData(forRowIndexes: set, columnIndexes: IndexSet(integer: 0))
+                tableView.noteHeightOfRows(withIndexesChanged: set)
+            }
+            if wasPinned { scrollToBottomImmediate() }
+        }
+    }
+
+    @objc func clipViewBoundsDidChange(_ notification: Notification) {
+        guard let scrollView, let docView = scrollView.documentView else { return }
+        let changed = tailFollow.observeScroll(
+            visibleMaxY: scrollView.contentView.bounds.maxY,
+            documentHeight: docView.frame.height,
+            viewportHeight: scrollView.contentView.bounds.height,
+            bottomInset: scrollView.contentInsets.bottom,
+            isProgrammaticScroll: isProgrammaticScroll
+        )
+        if changed { reportPinnedIfNeeded(tailFollow.isPinnedToBottom) }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        guard row >= 0, row < entries.count else { return 24 }
+        return TranscriptRowRenderer.measureHeight(
+            for: entries[row],
+            contentWidth: currentContentWidth(),
+            style: style,
+            expanded: isExpanded(for: entries[row].row),
+            renderMarkdown: renderMarkdown,
+            heightCache: heightCache
+        )
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row >= 0, row < entries.count else { return nil }
+        let entry = entries[row], item = entry.row
+        let kind = TranscriptRowKind.classify(item)
+        let id = kind.identifier
+        switch kind {
+        case .user:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptUserCellView) ?? TranscriptUserCellView(identifier: id)
+            cell.configure(row: item, style: style); return cell
+        case .assistant:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptAssistantCellView) ?? TranscriptAssistantCellView(identifier: id)
+            cell.configure(entry: entry, style: style, renderMarkdown: renderMarkdown); return cell
+        case .thinking:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptThinkingCellView) ?? TranscriptThinkingCellView(identifier: id)
+            cell.configure(row: item, style: style, expanded: isExpanded(for: item), onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
+        case .tool:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptToolCellView) ?? TranscriptToolCellView(identifier: id)
+            cell.configure(row: item, style: style, expanded: isExpanded(for: item), onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
+        case .checkpoint:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptCheckpointCellView) ?? TranscriptCheckpointCellView(identifier: id)
+            cell.configure(row: item, style: style); return cell
+        case .error:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptErrorCellView) ?? TranscriptErrorCellView(identifier: id)
+            cell.configure(row: item, style: style); return cell
+        }
+    }
+
+    private func applyStyleOnlyChanges(in tableView: NSTableView, fontChanged: Bool, lookChanged: Bool, thinkingChanged: Bool) {
+        guard !entries.isEmpty, tableView.numberOfColumns > 0 else { return }
+        withoutAnimation {
+            if fontChanged || lookChanged {
+                let visible = visibleRowIndexes(in: tableView)
+                if !visible.isEmpty { tableView.reloadData(forRowIndexes: visible, columnIndexes: IndexSet(integer: 0)) }
+            }
+            if fontChanged {
+                tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
+            } else if thinkingChanged {
+                let affected = defaultThinkingRowIndexes()
+                if !affected.isEmpty {
+                    tableView.reloadData(forRowIndexes: affected, columnIndexes: IndexSet(integer: 0))
+                    tableView.noteHeightOfRows(withIndexesChanged: affected)
+                }
+            }
+        }
+    }
+
+    private func visibleRowIndexes(in tableView: NSTableView) -> IndexSet {
+        let r = tableView.rows(in: tableView.visibleRect)
+        guard r.location >= 0, r.length > 0 else { return IndexSet() }
+        let upper = min(entries.count, r.location + r.length)
+        return r.location < upper ? IndexSet(integersIn: r.location..<upper) : IndexSet()
+    }
+
+    private func defaultThinkingRowIndexes() -> IndexSet {
+        var set = IndexSet()
+        for (i, e) in entries.enumerated() where e.row.itemType == "reasoning" && !e.row.streaming && expandedOverrides[e.itemId] == nil {
+            set.insert(i)
+        }
+        return set
+    }
+
+    private func scrollToBottomImmediate() {
+        guard let scrollView, let tableView, !entries.isEmpty else { return }
+        tableView.tile()
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: bottomOriginY()))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func bottomOriginY() -> CGFloat {
+        guard let scrollView, let docView = scrollView.documentView else { return 0 }
+        return max(-scrollView.contentInsets.top, docView.frame.height + scrollView.contentInsets.bottom - scrollView.contentView.bounds.height)
+    }
+
+    private func withProgrammaticScroll(_ body: () -> Void) {
+        programmaticScrollDepth += 1
+        defer { programmaticScrollDepth = max(0, programmaticScrollDepth - 1) }
+        body()
+    }
+
+    private func withoutAnimation(_ body: () -> Void) {
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0
+        body()
+        NSAnimationContext.endGrouping()
+    }
+
+    private func reportPinnedIfNeeded(_ pinned: Bool) {
+        guard pinned != lastReportedPinned else { return }
+        lastReportedPinned = pinned
+        let cb = onPinnedChange
+        DispatchQueue.main.async { cb?(pinned) }
+    }
 }

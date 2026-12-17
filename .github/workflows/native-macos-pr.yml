@@ -130,6 +130,25 @@ jobs:
             -o "$RUNNER_TEMP/native-connection-check"
           "$RUNNER_TEMP/native-connection-check"
 
+      - name: Test NSTableView transcript diffing, height cache, and tail-follow
+        working-directory: clients/macos/apple
+        run: |
+          s=Sources/ZxczMac
+          swiftc -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
+            -framework Security -framework SystemConfiguration -framework CoreFoundation \
+            -framework AppKit -framework QuartzCore -framework SwiftUI -liconv -lz \
+            "$s/Generated/t3_client_core.swift" \
+            "$s/Theme/AppTheme.swift" \
+            "$s/Theme/CodeSyntaxHighlighter.swift" \
+            "$s/Theme/FileTypeStyle.swift" \
+            "$s/Theme/MacPreferences.swift" \
+            "$s/Transcript/TranscriptRowRenderer.swift" \
+            "$s/Transcript/TranscriptCellView.swift" \
+            "$s/Transcript/TranscriptTableView.swift" \
+            Tests/TranscriptTable/main.swift \
+            -o "$RUNNER_TEMP/transcript-table-check"
+          "$RUNNER_TEMP/transcript-table-check"
+
       - name: Capture compact session picker with synthetic titles
         id: session_evidence
         if: >-

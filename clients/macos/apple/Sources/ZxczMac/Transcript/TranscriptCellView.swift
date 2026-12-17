@@ -1,0 +1,805 @@
+import AppKit
+import SwiftUI
+
+final class TranscriptFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+final class TranscriptPassthroughScrollView: NSScrollView {
+    var allowVerticalScroll = false
+
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
+            if !allowVerticalScroll || (documentView?.frame.height ?? 0) <= contentView.bounds.height + 1 {
+                nextResponder?.scrollWheel(with: event)
+                return
+            }
+        }
+        super.scrollWheel(with: event)
+    }
+}
+
+final class TranscriptCopyButton: NSButton {
+    private var textToCopy = ""
+    private var copied = false
+    private var resetWorkItem: DispatchWorkItem?
+    var onCopiedStateChange: ((Bool) -> Void)?
+    var isShowingCopied: Bool { copied }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        isBordered = false
+        setButtonType(.momentaryChange)
+        imagePosition = .imageOnly
+        layer?.cornerRadius = 5
+        target = self
+        action = #selector(handleCopy)
+        configure(text: "", isDark: true)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(text: String, isDark: Bool) {
+        textToCopy = text
+        layer?.backgroundColor = TranscriptRowRenderer.resolvedCGColor(
+            NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.85 : 0.92),
+            isDark: isDark
+        )
+        updateIcon()
+    }
+
+    func reset() {
+        resetWorkItem?.cancel(); resetWorkItem = nil
+        copied = false
+        updateIcon()
+    }
+
+    private func updateIcon() {
+        let symbol = copied ? "checkmark" : "doc.on.doc"
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: copied ? "Copied" : "Copy")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
+        contentTintColor = copied ? .systemGreen : .secondaryLabelColor
+        toolTip = copied ? "Copied" : "Copy"
+    }
+
+    @objc private func handleCopy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(textToCopy, forType: .string)
+        copied = true
+        updateIcon()
+        onCopiedStateChange?(true)
+        resetWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.copied = false
+            self.updateIcon()
+            self.onCopiedStateChange?(false)
+        }
+        resetWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: item)
+    }
+}
+
+class TranscriptBaseCellView: NSTableCellView {
+    override var isFlipped: Bool { true }
+
+    func contentRect() -> NSRect {
+        let w = TranscriptLayoutMetrics.contentWidth(forTableWidth: bounds.width)
+        return NSRect(x: TranscriptLayoutMetrics.contentX(forCellWidth: bounds.width, contentWidth: w), y: 0, width: w, height: bounds.height)
+    }
+
+    static func styleLayer(_ view: NSView, bg: NSColor?, border: NSColor? = nil, borderWidth: CGFloat = 0, radius: CGFloat = 0, isDark: Bool) {
+        view.wantsLayer = true
+        view.layer?.cornerRadius = radius
+        view.layer?.borderWidth = borderWidth
+        view.layer?.backgroundColor = bg.map { TranscriptRowRenderer.resolvedCGColor($0, isDark: isDark) }
+        view.layer?.borderColor = border.map { TranscriptRowRenderer.resolvedCGColor($0, isDark: isDark) }
+    }
+
+    static func makeProseTextView() -> NSTextView {
+        let tv = NSTextView(frame: .zero)
+        tv.isEditable = false; tv.isSelectable = true; tv.isRichText = true
+        tv.importsGraphics = false; tv.allowsUndo = false; tv.drawsBackground = false
+        tv.isVerticallyResizable = false; tv.isHorizontallyResizable = false
+        tv.textContainerInset = .zero
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.widthTracksTextView = false
+        tv.linkTextAttributes = [.cursor: NSCursor.pointingHand]
+        return tv
+    }
+
+    static func makeLabel(font: NSFont, color: NSColor, lineBreakMode: NSLineBreakMode = .byTruncatingTail) -> NSTextField {
+        let l = NSTextField(labelWithString: "")
+        l.font = font; l.textColor = color; l.lineBreakMode = lineBreakMode
+        l.maximumNumberOfLines = 1; l.usesSingleLineMode = true
+        return l
+    }
+
+    static func makeSymbolView() -> NSImageView {
+        let iv = NSImageView(); iv.imageScaling = .scaleProportionallyDown; return iv
+    }
+
+    static func setSymbol(_ iv: NSImageView, name: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor) {
+        iv.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size, weight: weight))
+        iv.contentTintColor = color
+    }
+}
+
+class TranscriptHoverCopyCellView: TranscriptBaseCellView {
+    let copyButton = TranscriptCopyButton(frame: .zero)
+    private var hoverArea: NSTrackingArea?
+    private var isHovered = false
+    var copyableText = ""
+
+    func installCopyButton() {
+        copyButton.isHidden = true
+        copyButton.onCopiedStateChange = { [weak self] _ in self?.syncCopyVisibility() }
+        addSubview(copyButton)
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isHovered = false
+        copyButton.reset()
+        copyButton.isHidden = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; syncCopyVisibility() }
+    override func mouseExited(with event: NSEvent) { isHovered = false; syncCopyVisibility() }
+
+    func syncCopyVisibility() {
+        copyButton.isHidden = copyableText.isEmpty || (!isHovered && !copyButton.isShowingCopied)
+    }
+}
+
+// MARK: - User Message Bubble
+
+final class TranscriptUserCellView: TranscriptHoverCopyCellView {
+    private let bubbleView = TranscriptFlippedView()
+    private let textView = TranscriptBaseCellView.makeProseTextView()
+    private var attributed = NSAttributedString()
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        addSubview(bubbleView)
+        bubbleView.addSubview(textView)
+        installCopyButton()
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle) {
+        let content = TranscriptRowRenderer.combinedBody(for: row)
+        copyableText = content
+        attributed = TranscriptRowRenderer.styledText(
+            content.isEmpty ? " " : content,
+            font: .systemFont(ofSize: CGFloat(style.proseFontSize)),
+            color: .labelColor,
+            lineSpacing: 3.5
+        )
+        textView.textStorage?.setAttributedString(attributed)
+        Self.styleLayer(bubbleView, bg: NSColor(style.theme.userBubbleBg), border: NSColor(style.theme.userBubbleBorder), borderWidth: 0.8, radius: 16, isDark: style.isDark)
+        copyButton.configure(text: content, isDark: style.isDark)
+        syncCopyVisibility()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect()
+        let M = TranscriptLayoutMetrics.self
+        let maxBubbleW = min(M.userBubbleMaxWidth, max(140, content.width - M.userBubbleMinLeadingGap))
+        let maxTextW = max(80, maxBubbleW - M.userBubblePaddingH * 2)
+        let natural = attributed.boundingRect(with: NSSize(width: maxTextW, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let textW = min(maxTextW, max(24, ceil(natural.width) + 8))
+        let textH = max(18, TranscriptRowRenderer.measureAttributedHeight(attributed, width: textW))
+        let bubbleW = min(maxBubbleW, textW + M.userBubblePaddingH * 2)
+        let bubbleH = textH + M.userBubblePaddingV * 2
+        let bubbleX = content.maxX - bubbleW
+
+        bubbleView.frame = NSRect(x: bubbleX, y: M.userBubbleTopPadding, width: bubbleW, height: bubbleH)
+        textView.frame = NSRect(x: M.userBubblePaddingH, y: M.userBubblePaddingV, width: bubbleW - M.userBubblePaddingH * 2, height: textH)
+        textView.textContainer?.containerSize = NSSize(width: textView.frame.width, height: .greatestFiniteMagnitude)
+        copyButton.frame = NSRect(x: max(content.minX, bubbleX - 28), y: M.userBubbleTopPadding + bubbleH - 26, width: 22, height: 22)
+    }
+}
+
+// MARK: - Assistant / Proposed Plan
+
+private final class TranscriptQuoteView: NSView {
+    override var isFlipped: Bool { true }
+    private let rail = NSView()
+    private let textView = TranscriptBaseCellView.makeProseTextView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        addSubview(rail)
+        addSubview(textView)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(_ attr: NSAttributedString, isDark: Bool) {
+        textView.textStorage?.setAttributedString(attr)
+        TranscriptBaseCellView.styleLayer(rail, bg: NSColor.secondaryLabelColor.withAlphaComponent(0.45), radius: 1.25, isDark: isDark)
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let M = TranscriptLayoutMetrics.self
+        let textX = M.quoteRailWidth + M.quoteRailGap
+        let textW = max(40, bounds.width - textX)
+        let textH = max(0, bounds.height - M.quotePaddingV * 2)
+        rail.frame = NSRect(x: 0, y: M.quotePaddingV, width: M.quoteRailWidth, height: textH)
+        textView.frame = NSRect(x: textX, y: M.quotePaddingV, width: textW, height: textH)
+        textView.textContainer?.containerSize = NSSize(width: textW, height: .greatestFiniteMagnitude)
+    }
+}
+
+private final class TranscriptCodeCardView: NSView {
+    override var isFlipped: Bool { true }
+    private let headerBar = TranscriptFlippedView()
+    private let langIcon = TranscriptBaseCellView.makeSymbolView()
+    private let langBadge = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 11, weight: .semibold), color: .secondaryLabelColor)
+    private let lineCountLabel = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 10, weight: .regular), color: .tertiaryLabelColor)
+    private let copyButton = TranscriptCopyButton(frame: .zero)
+    private let headerDivider = NSView()
+    private let scrollView = TranscriptPassthroughScrollView()
+    private let docView = TranscriptFlippedView()
+    private let gutterView = TranscriptBaseCellView.makeProseTextView()
+    private let gutterDivider = NSView()
+    private let codeView = TranscriptBaseCellView.makeProseTextView()
+
+    private var lineCount = 1, showLineNumbers = true, maxLineChars = 1
+    private var codeFontSize: CGFloat = 12
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true; layer?.masksToBounds = true
+        addSubview(headerBar); addSubview(headerDivider); addSubview(scrollView)
+        ([langIcon, langBadge, lineCountLabel, copyButton] as [NSView]).forEach { headerBar.addSubview($0) }
+        scrollView.hasHorizontalScroller = true; scrollView.hasVerticalScroller = false
+        scrollView.autohidesScrollers = true; scrollView.drawsBackground = false; scrollView.borderType = .noBorder
+        scrollView.documentView = docView
+        gutterView.isSelectable = false
+        ([gutterView, gutterDivider, codeView] as [NSView]).forEach { docView.addSubview($0) }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(language: String?, code: String, lineCount: Int, style: TranscriptRenderStyle) {
+        self.lineCount = max(1, lineCount)
+        self.showLineNumbers = style.showCodeLineNumbers && self.lineCount > 1
+        self.codeFontSize = CGFloat(style.codeFontSize)
+
+        let langStyle = FileTypeStyle.forLanguage(language)
+        TranscriptBaseCellView.setSymbol(langIcon, name: langStyle.symbol, size: 10.5, color: NSColor(langStyle.color))
+        langBadge.stringValue = langStyle.badge
+        lineCountLabel.stringValue = self.lineCount > 1 ? "· \(self.lineCount) lines" : ""
+        lineCountLabel.isHidden = self.lineCount <= 1
+        copyButton.configure(text: code, isDark: style.isDark)
+
+        TranscriptBaseCellView.styleLayer(self, bg: NSColor(style.theme.bgCodeBlock), border: NSColor.separatorColor.withAlphaComponent(0.55), borderWidth: 0.7, radius: 9, isDark: style.isDark)
+        TranscriptBaseCellView.styleLayer(headerBar, bg: NSColor(style.theme.bgCodeHeader), isDark: style.isDark)
+        TranscriptBaseCellView.styleLayer(headerDivider, bg: NSColor.separatorColor.withAlphaComponent(0.45), isDark: style.isDark)
+        TranscriptBaseCellView.styleLayer(gutterDivider, bg: NSColor.separatorColor.withAlphaComponent(0.28), isDark: style.isDark)
+
+        maxLineChars = code.split(separator: "\n", omittingEmptySubsequences: false).map(\.count).max() ?? 1
+        codeView.textStorage?.setAttributedString(TranscriptRowRenderer.buildHighlightedCode(code, language: language, fontSize: codeFontSize, style: style))
+
+        gutterView.isHidden = !showLineNumbers
+        gutterDivider.isHidden = !showLineNumbers
+        if showLineNumbers {
+            let lineH = TranscriptLayoutMetrics.codeLineHeight(fontSize: codeFontSize)
+            let para = NSMutableParagraphStyle(); para.alignment = .right; para.minimumLineHeight = lineH; para.maximumLineHeight = lineH
+            gutterView.textStorage?.setAttributedString(NSAttributedString(
+                string: (1...self.lineCount).map(String.init).joined(separator: "\n"),
+                attributes: [.font: NSFont.monospacedSystemFont(ofSize: max(codeFontSize - 0.5, 10), weight: .regular), .foregroundColor: NSColor.quaternaryLabelColor, .paragraphStyle: para]
+            ))
+        }
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let M = TranscriptLayoutMetrics.self
+        let w = bounds.width, headerH = M.codeHeaderHeight
+        headerBar.frame = NSRect(x: 0, y: 0, width: w, height: headerH)
+        langIcon.frame = NSRect(x: 11, y: (headerH - 14) / 2, width: 14, height: 14)
+        langBadge.sizeToFit()
+        langBadge.frame = NSRect(x: 31, y: (headerH - langBadge.frame.height) / 2, width: langBadge.frame.width, height: langBadge.frame.height)
+        if !lineCountLabel.isHidden {
+            lineCountLabel.sizeToFit()
+            lineCountLabel.frame = NSRect(x: langBadge.frame.maxX + 6, y: (headerH - lineCountLabel.frame.height) / 2, width: lineCountLabel.frame.width, height: lineCountLabel.frame.height)
+        }
+        copyButton.frame = NSRect(x: max(11, w - 33), y: (headerH - 22) / 2, width: 22, height: 22)
+        headerDivider.frame = NSRect(x: 0, y: headerH, width: w, height: M.codeSeparatorHeight)
+
+        let bodyY = headerH + M.codeSeparatorHeight
+        let bodyH = max(20, bounds.height - bodyY)
+        scrollView.frame = NSRect(x: 0, y: bodyY, width: w, height: bodyH)
+
+        let charW = ("M" as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .regular)]).width
+        let gutterW: CGFloat = showLineNumbers ? (ceil(CGFloat(max(2, String(lineCount).count)) * charW) + M.codeGutterPaddingH * 2) : 0
+        let codeX = showLineNumbers ? (gutterW + 1) : 0
+        let docW = max(w, codeX + ceil(CGFloat(maxLineChars) * charW) + M.codePaddingH * 2 + 12)
+        let textH = CGFloat(lineCount) * M.codeLineHeight(fontSize: codeFontSize)
+
+        docView.frame = NSRect(x: 0, y: 0, width: docW, height: bodyH)
+        if showLineNumbers {
+            gutterView.frame = NSRect(x: M.codeGutterPaddingH, y: M.codePaddingV, width: gutterW - M.codeGutterPaddingH * 2, height: textH)
+            gutterView.textContainer?.containerSize = NSSize(width: gutterView.frame.width, height: .greatestFiniteMagnitude)
+            gutterDivider.frame = NSRect(x: gutterW, y: 0, width: 0.7, height: bodyH)
+        }
+        let codeW = max(80, docW - codeX - M.codePaddingH * 2)
+        codeView.frame = NSRect(x: codeX + M.codePaddingH, y: M.codePaddingV, width: codeW, height: textH)
+        codeView.textContainer?.containerSize = NSSize(width: codeW, height: .greatestFiniteMagnitude)
+    }
+}
+
+final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
+    private let cardView = TranscriptFlippedView()
+    private let headerIcon = TranscriptBaseCellView.makeSymbolView()
+    private let headerLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 11.5, weight: .semibold), color: .secondaryLabelColor)
+
+    private var segmentViews: [NSView] = []
+    private var segments: [TranscriptAssistantSegment] = []
+    private var isPlan = false, showHeader = false
+    private var currentStyle: TranscriptRenderStyle?
+    private var lastKey: (itemId: String, contentHash: UInt64, style: TranscriptRenderStyle)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        addSubview(cardView)
+        cardView.addSubview(headerIcon)
+        cardView.addSubview(headerLabel)
+        installCopyButton()
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(entry: TranscriptRowEntry, style: TranscriptRenderStyle, renderMarkdown: (String, String) -> [FfiRenderedBlock]) {
+        if let lastKey, lastKey.itemId == entry.itemId, lastKey.contentHash == entry.contentHash, lastKey.style == style { return }
+        lastKey = (entry.itemId, entry.contentHash, style)
+        currentStyle = style
+
+        let row = entry.row
+        isPlan = row.itemType == "proposed_plan"
+        showHeader = isPlan || row.streaming
+        copyableText = TranscriptRowRenderer.combinedBody(for: row)
+        copyButton.configure(text: copyableText, isDark: style.isDark)
+        syncCopyVisibility()
+
+        if isPlan {
+            Self.styleLayer(cardView, bg: style.accentNSColor.withAlphaComponent(0.06), border: style.accentNSColor.withAlphaComponent(0.22), borderWidth: 0.8, radius: 12, isDark: style.isDark)
+            Self.setSymbol(headerIcon, name: "list.bullet.clipboard", size: 11, weight: .semibold, color: style.accentNSColor)
+            headerLabel.stringValue = "Proposed Plan"
+            headerLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+            headerLabel.textColor = style.accentNSColor
+        } else {
+            Self.styleLayer(cardView, bg: nil, isDark: style.isDark)
+            if row.streaming {
+                Self.setSymbol(headerIcon, name: "waveform", size: 10.5, weight: .medium, color: style.accentNSColor)
+                headerLabel.stringValue = "Responding…"
+                headerLabel.font = .systemFont(ofSize: 11, weight: .medium)
+                headerLabel.textColor = .tertiaryLabelColor
+            }
+        }
+        headerIcon.isHidden = !showHeader
+        headerLabel.isHidden = !showHeader
+
+        segments = TranscriptRowRenderer.buildAssistantSegments(row: row, style: style, renderMarkdown: renderMarkdown)
+        rebuildSegmentViews(style: style)
+        needsLayout = true
+    }
+
+    private func rebuildSegmentViews(style: TranscriptRenderStyle) {
+        var next: [NSView] = []
+        next.reserveCapacity(segments.count)
+        for (i, seg) in segments.enumerated() {
+            let cur = i < segmentViews.count ? segmentViews[i] : nil
+            switch seg {
+            case .prose(let attr):
+                let tv = (cur as? NSTextView) ?? Self.makeProseTextView()
+                tv.textStorage?.setAttributedString(attr)
+                if tv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(tv) }
+                next.append(tv)
+            case .quote(let attr):
+                let qv = (cur as? TranscriptQuoteView) ?? TranscriptQuoteView(frame: .zero)
+                qv.configure(attr, isDark: style.isDark)
+                if qv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(qv) }
+                next.append(qv)
+            case .codeBlock(let lang, let code, let lines):
+                let cv = (cur as? TranscriptCodeCardView) ?? TranscriptCodeCardView(frame: .zero)
+                cv.configure(language: lang, code: code, lineCount: lines, style: style)
+                if cv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(cv) }
+                next.append(cv)
+            case .thematicBreak:
+                let line: NSView
+                if let cur, type(of: cur) == NSView.self {
+                    line = cur
+                } else {
+                    cur?.removeFromSuperview()
+                    let v = NSView()
+                    cardView.addSubview(v)
+                    line = v
+                }
+                Self.styleLayer(line, bg: NSColor.separatorColor.withAlphaComponent(0.5), isDark: style.isDark)
+                next.append(line)
+            }
+        }
+        if segmentViews.count > segments.count {
+            for idx in segments.count..<segmentViews.count { segmentViews[idx].removeFromSuperview() }
+        }
+        segmentViews = next
+    }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect()
+        let M = TranscriptLayoutMetrics.self
+        let inset: CGFloat = isPlan ? M.planCardPadding : 2
+        cardView.frame = NSRect(x: content.minX, y: M.assistantPaddingV, width: content.width, height: max(20, bounds.height - M.assistantPaddingV * 2))
+        let innerW = max(80, cardView.frame.width - inset * 2)
+        var y = inset
+
+        if showHeader {
+            headerIcon.frame = NSRect(x: inset, y: y + 2, width: 14, height: 14)
+            headerLabel.sizeToFit()
+            headerLabel.frame = NSRect(x: inset + 20, y: y + (M.assistantHeaderHeight - headerLabel.frame.height) / 2, width: min(innerW - 20, headerLabel.frame.width), height: headerLabel.frame.height)
+            y += M.assistantHeaderHeight + (segments.isEmpty ? 0 : M.assistantHeaderGap)
+        }
+
+        let codeFont = CGFloat(currentStyle?.codeFontSize ?? 12)
+        for (i, seg) in segments.enumerated() where i < segmentViews.count {
+            if i > 0 { y += M.assistantSegmentSpacing }
+            let view = segmentViews[i]
+            switch seg {
+            case .prose(let attr):
+                let h = TranscriptRowRenderer.measureAttributedHeight(attr, width: innerW)
+                view.frame = NSRect(x: inset, y: y, width: innerW, height: h)
+                (view as? NSTextView)?.textContainer?.containerSize = NSSize(width: innerW, height: .greatestFiniteMagnitude)
+                y += h
+            case .quote(let attr):
+                let h = TranscriptRowRenderer.measureAttributedHeight(attr, width: max(60, innerW - M.quoteRailWidth - M.quoteRailGap)) + M.quotePaddingV * 2
+                view.frame = NSRect(x: inset, y: y, width: innerW, height: h)
+                y += h
+            case .codeBlock(_, _, let lines):
+                let h = M.codeCardHeight(lineCount: lines, codeFontSize: codeFont)
+                view.frame = NSRect(x: inset, y: y, width: innerW, height: h)
+                y += h
+            case .thematicBreak:
+                view.frame = NSRect(x: inset, y: y + 4, width: innerW, height: 0.7)
+                y += M.thematicBreakHeight
+            }
+        }
+        copyButton.frame = NSRect(x: content.maxX - 24, y: M.assistantPaddingV + 2, width: 22, height: 22)
+    }
+}
+
+// MARK: - Thinking Disclosure
+
+final class TranscriptThinkingCellView: TranscriptBaseCellView {
+    private let chevronView = TranscriptBaseCellView.makeSymbolView()
+    private let titleLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 12, weight: .medium), color: .secondaryLabelColor)
+    private let previewLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 12, weight: .regular), color: .tertiaryLabelColor)
+    private let headerButton = NSButton()
+    private let leftRail = NSView()
+    private let bodyTextView = TranscriptBaseCellView.makeProseTextView()
+
+    private var itemId = "", expanded = false, hasBody = false
+    private var onToggleExpand: ((String) -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        ([chevronView, titleLabel, previewLabel, leftRail, bodyTextView] as [NSView]).forEach { addSubview($0) }
+        headerButton.isBordered = false; headerButton.title = ""
+        headerButton.target = self; headerButton.action = #selector(handleToggle)
+        addSubview(headerButton)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle, expanded: Bool, onToggleExpand: @escaping (String) -> Void) {
+        self.itemId = row.itemId; self.expanded = expanded; self.onToggleExpand = onToggleExpand
+        let body = TranscriptRowRenderer.combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines)
+        hasBody = !body.isEmpty
+
+        if row.streaming {
+            Self.setSymbol(chevronView, name: "ellipsis.circle", size: 10.5, weight: .medium, color: style.accentNSColor)
+            titleLabel.stringValue = "Thinking…"
+        } else {
+            Self.setSymbol(chevronView, name: expanded ? "chevron.down" : "chevron.right", size: 9.5, weight: .semibold, color: .tertiaryLabelColor)
+            titleLabel.stringValue = "Thought"
+        }
+
+        if !expanded, let preview = TranscriptRowRenderer.firstNonEmptyLine(of: body) {
+            previewLabel.stringValue = preview; previewLabel.isHidden = false
+        } else {
+            previewLabel.stringValue = ""; previewLabel.isHidden = true
+        }
+        headerButton.setAccessibilityLabel(expanded ? "Collapse thought" : "Expand thought")
+
+        let showBody = expanded && hasBody
+        leftRail.isHidden = !showBody; bodyTextView.isHidden = !showBody
+        if showBody {
+            Self.styleLayer(leftRail, bg: NSColor.separatorColor.withAlphaComponent(0.75), radius: 1, isDark: style.isDark)
+            bodyTextView.textStorage?.setAttributedString(TranscriptRowRenderer.styledText(
+                body,
+                font: .systemFont(ofSize: max(CGFloat(style.proseFontSize) - 1, 11)),
+                color: .secondaryLabelColor,
+                lineSpacing: 4
+            ))
+        }
+        needsLayout = true
+    }
+
+    @objc private func handleToggle() { onToggleExpand?(itemId) }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect()
+        let M = TranscriptLayoutMetrics.self
+        let h = M.thinkingHeaderHeight
+        headerButton.frame = NSRect(x: content.minX, y: 0, width: content.width, height: h)
+        chevronView.frame = NSRect(x: content.minX, y: (h - 12) / 2, width: 12, height: 12)
+        titleLabel.sizeToFit()
+        titleLabel.frame = NSRect(x: chevronView.frame.maxX + 6, y: (h - titleLabel.frame.height) / 2, width: titleLabel.frame.width, height: titleLabel.frame.height)
+        if !previewLabel.isHidden {
+            let x = titleLabel.frame.maxX + 6
+            previewLabel.frame = NSRect(x: x, y: (h - 16) / 2, width: max(0, content.maxX - x), height: 16)
+        }
+        if expanded && hasBody {
+            let y = h + M.thinkingExpandedGap
+            let textX = content.minX + M.thinkingRailLeading + M.thinkingRailWidth + M.thinkingRailGap
+            let textW = max(60, content.maxX - textX)
+            let textH = max(16, bounds.height - y - M.thinkingExpandedBottomPad)
+            leftRail.frame = NSRect(x: content.minX + M.thinkingRailLeading, y: y, width: M.thinkingRailWidth, height: textH)
+            bodyTextView.frame = NSRect(x: textX, y: y, width: textW, height: textH)
+            bodyTextView.textContainer?.containerSize = NSSize(width: textW, height: .greatestFiniteMagnitude)
+        }
+    }
+}
+
+// MARK: - Tool Timeline Row
+
+final class TranscriptToolCellView: TranscriptBaseCellView {
+    private let headerBg = TranscriptFlippedView()
+    private let headerButton = NSButton()
+    private let statusIcon = TranscriptBaseCellView.makeSymbolView()
+    private let toolIcon = TranscriptBaseCellView.makeSymbolView()
+    private let primaryLabel = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 12, weight: .medium), color: .labelColor, lineBreakMode: .byTruncatingMiddle)
+    private let secondaryLabel = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 11, weight: .regular), color: .tertiaryLabelColor, lineBreakMode: .byTruncatingHead)
+    private let previewLabel = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 11.5, weight: .regular), color: .tertiaryLabelColor)
+    private let chevronView = TranscriptBaseCellView.makeSymbolView()
+    private let drawerBox = TranscriptFlippedView()
+    private let drawerScroll = TranscriptPassthroughScrollView()
+    private let drawerTextView = TranscriptBaseCellView.makeProseTextView()
+    private let copyButton = TranscriptCopyButton(frame: .zero)
+
+    private var itemId = "", expanded = false, hasBody = false
+    private var drawerLines = 1, drawerMaxChars = 1
+    private var drawerFontSize: CGFloat = 11.5
+    private var onToggleExpand: ((String) -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        addSubview(headerBg); addSubview(drawerBox)
+        ([statusIcon, toolIcon, primaryLabel, secondaryLabel, previewLabel, chevronView] as [NSView]).forEach { headerBg.addSubview($0) }
+        headerButton.isBordered = false; headerButton.title = ""
+        headerButton.target = self; headerButton.action = #selector(handleToggle)
+        headerBg.addSubview(headerButton)
+
+        drawerBox.wantsLayer = true; drawerBox.layer?.masksToBounds = true
+        drawerScroll.hasVerticalScroller = true; drawerScroll.hasHorizontalScroller = true
+        drawerScroll.autohidesScrollers = true; drawerScroll.drawsBackground = false; drawerScroll.borderType = .noBorder
+        drawerScroll.documentView = drawerTextView
+        drawerBox.addSubview(drawerScroll)
+        drawerBox.addSubview(copyButton)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+    override func prepareForReuse() { super.prepareForReuse(); copyButton.reset() }
+
+    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle, expanded: Bool, onToggleExpand: @escaping (String) -> Void) {
+        self.itemId = row.itemId; self.expanded = expanded; self.onToggleExpand = onToggleExpand
+        let app = TranscriptRowRenderer.toolAppearance(for: row)
+        let body = TranscriptRowRenderer.combinedBody(for: row)
+        hasBody = !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let statusLower = (row.status ?? "").lowercased()
+        if row.streaming || ["running", "in_progress", "pending"].contains(statusLower) {
+            Self.setSymbol(statusIcon, name: "circle.inset.filled", size: 10.5, weight: .semibold, color: style.accentNSColor)
+        } else if ["failed", "error", "denied"].contains(statusLower) {
+            Self.setSymbol(statusIcon, name: "xmark.circle.fill", size: 11, color: .systemRed)
+        } else {
+            Self.setSymbol(statusIcon, name: "checkmark.circle", size: 11, color: NSColor.secondaryLabelColor.withAlphaComponent(0.75))
+        }
+        Self.setSymbol(toolIcon, name: app.symbol, size: 11.5, color: app.iconColor)
+
+        if app.fileStyle != nil {
+            let split = FileTypeStyle.splitPath(app.label)
+            primaryLabel.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+            primaryLabel.stringValue = split.name
+            primaryLabel.lineBreakMode = .byTruncatingTail
+            secondaryLabel.stringValue = split.directory ?? ""
+            secondaryLabel.isHidden = split.directory == nil
+        } else {
+            primaryLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+            primaryLabel.stringValue = app.label
+            primaryLabel.lineBreakMode = .byTruncatingMiddle
+            secondaryLabel.stringValue = ""; secondaryLabel.isHidden = true
+        }
+
+        if !expanded, let preview = TranscriptRowRenderer.firstNonEmptyLine(of: body), preview != app.label {
+            previewLabel.stringValue = preview; previewLabel.isHidden = false
+        } else {
+            previewLabel.stringValue = ""; previewLabel.isHidden = true
+        }
+
+        chevronView.isHidden = !hasBody
+        if hasBody { Self.setSymbol(chevronView, name: expanded ? "chevron.down" : "chevron.right", size: 9, weight: .semibold, color: .tertiaryLabelColor) }
+        Self.styleLayer(headerBg, bg: expanded ? NSColor.controlBackgroundColor.withAlphaComponent(0.45) : nil, radius: 7, isDark: style.isDark)
+        headerButton.isEnabled = hasBody
+        headerButton.setAccessibilityLabel(app.label)
+
+        let showDrawer = expanded && hasBody
+        drawerBox.isHidden = !showDrawer
+        if showDrawer {
+            drawerFontSize = max(CGFloat(style.codeFontSize) - 0.5, 10)
+            drawerLines = TranscriptRowRenderer.lineCount(of: body)
+            drawerMaxChars = body.split(separator: "\n", omittingEmptySubsequences: false).map(\.count).max() ?? 1
+            Self.styleLayer(drawerBox, bg: NSColor(style.theme.bgCodeBlock), border: NSColor.separatorColor.withAlphaComponent(0.55), borderWidth: 0.7, radius: 8, isDark: style.isDark)
+            drawerTextView.textContainerInset = NSSize(width: TranscriptLayoutMetrics.codePaddingH, height: TranscriptLayoutMetrics.codePaddingV)
+            drawerTextView.textStorage?.setAttributedString(TranscriptRowRenderer.buildHighlightedCode(body, language: app.highlightLanguage, fontSize: drawerFontSize, style: style))
+            copyButton.configure(text: body, isDark: style.isDark)
+        }
+        needsLayout = true
+    }
+
+    @objc private func handleToggle() { if hasBody { onToggleExpand?(itemId) } }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect()
+        let M = TranscriptLayoutMetrics.self
+        let h = M.toolHeaderHeight
+        headerBg.frame = NSRect(x: content.minX, y: 0, width: content.width, height: h)
+        headerButton.frame = headerBg.bounds
+
+        var x: CGFloat = 8
+        statusIcon.frame = NSRect(x: x, y: (h - 12) / 2, width: 12, height: 12); x += 19
+        toolIcon.frame = NSRect(x: x, y: (h - 13) / 2, width: 14, height: 13); x += 20
+        let limit = hasBody ? (headerBg.bounds.width - 24) : (headerBg.bounds.width - 8)
+        if hasBody { chevronView.frame = NSRect(x: headerBg.bounds.width - 18, y: (h - 11) / 2, width: 10, height: 11) }
+
+        primaryLabel.sizeToFit()
+        primaryLabel.frame = NSRect(x: x, y: (h - primaryLabel.frame.height) / 2, width: max(40, min(primaryLabel.frame.width, limit - x)), height: primaryLabel.frame.height)
+        x = primaryLabel.frame.maxX + 7
+        if !secondaryLabel.isHidden && x < limit - 20 {
+            secondaryLabel.sizeToFit()
+            secondaryLabel.frame = NSRect(x: x, y: (h - secondaryLabel.frame.height) / 2, width: min(secondaryLabel.frame.width, max(0, limit - x)), height: secondaryLabel.frame.height)
+            x = secondaryLabel.frame.maxX + 7
+        }
+        if !previewLabel.isHidden && x < limit - 20 {
+            previewLabel.frame = NSRect(x: x, y: (h - 15) / 2, width: max(0, limit - x), height: 15)
+        }
+
+        if expanded && hasBody {
+            let y = h + M.toolDrawerGap
+            let w = max(80, content.width - M.toolDrawerLeading)
+            let dh = max(36, bounds.height - y)
+            drawerBox.frame = NSRect(x: content.minX + M.toolDrawerLeading, y: y, width: w, height: dh)
+            drawerScroll.frame = drawerBox.bounds
+            let charW = ("M" as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: drawerFontSize, weight: .regular)]).width
+            let docW = max(w, ceil(CGFloat(drawerMaxChars) * charW) + M.codePaddingH * 2 + 24)
+            let docH = max(dh, CGFloat(drawerLines) * M.codeLineHeight(fontSize: drawerFontSize) + M.codePaddingV * 2)
+            drawerScroll.allowVerticalScroll = docH > dh + 1
+            drawerTextView.frame = NSRect(x: 0, y: 0, width: docW, height: docH)
+            drawerTextView.textContainer?.containerSize = NSSize(width: docW - M.codePaddingH * 2, height: .greatestFiniteMagnitude)
+            copyButton.frame = NSRect(x: max(6, w - 28), y: 6, width: 22, height: 22)
+        }
+    }
+}
+
+// MARK: - Checkpoint Divider & Error Callout
+
+final class TranscriptCheckpointCellView: TranscriptBaseCellView {
+    private let leftLine = NSView(), rightLine = NSView()
+    private let titleLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 10, weight: .medium), color: .quaternaryLabelColor)
+    private var hasLabel = false
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        ([leftLine, rightLine, titleLabel] as [NSView]).forEach { addSubview($0) }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle) {
+        let raw = row.title ?? (row.itemType == "checkpoint" ? nil : row.itemType)
+        hasLabel = raw.map { !$0.isEmpty && $0.lowercased() != "checkpoint" } ?? false
+        titleLabel.stringValue = hasLabel ? (raw ?? "") : ""
+        titleLabel.isHidden = !hasLabel; rightLine.isHidden = !hasLabel
+        let lineColor = NSColor.separatorColor.withAlphaComponent(0.32)
+        Self.styleLayer(leftLine, bg: lineColor, isDark: style.isDark)
+        Self.styleLayer(rightLine, bg: lineColor, isDark: style.isDark)
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect(), midY = floor(bounds.height / 2)
+        if hasLabel {
+            titleLabel.sizeToFit()
+            let lw = min(content.width - 40, titleLabel.frame.width)
+            let lx = content.minX + floor((content.width - lw) / 2)
+            titleLabel.frame = NSRect(x: lx, y: floor((bounds.height - titleLabel.frame.height) / 2), width: lw, height: titleLabel.frame.height)
+            leftLine.frame = NSRect(x: content.minX, y: midY, width: max(0, lx - content.minX - 10), height: 0.6)
+            rightLine.frame = NSRect(x: titleLabel.frame.maxX + 10, y: midY, width: max(0, content.maxX - titleLabel.frame.maxX - 10), height: 0.6)
+        } else {
+            leftLine.frame = NSRect(x: content.minX, y: midY, width: content.width, height: 0.6)
+        }
+    }
+}
+
+final class TranscriptErrorCellView: TranscriptBaseCellView {
+    private let cardView = TranscriptFlippedView()
+    private let iconView = TranscriptBaseCellView.makeSymbolView()
+    private let titleLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 12, weight: .semibold), color: .systemRed)
+    private let bodyTextView = TranscriptBaseCellView.makeProseTextView()
+    private var hasBody = false
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        addSubview(cardView)
+        ([iconView, titleLabel, bodyTextView] as [NSView]).forEach { cardView.addSubview($0) }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle) {
+        Self.styleLayer(cardView, bg: NSColor.systemRed.withAlphaComponent(0.09), border: NSColor.systemRed.withAlphaComponent(0.25), borderWidth: 0.7, radius: 10, isDark: style.isDark)
+        Self.setSymbol(iconView, name: "exclamationmark.triangle.fill", size: 12.5, color: .systemRed)
+        titleLabel.stringValue = row.title?.isEmpty == false ? row.title! : "Error"
+        let body = TranscriptRowRenderer.combinedBody(for: row)
+        hasBody = !body.isEmpty; bodyTextView.isHidden = !hasBody
+        if hasBody {
+            bodyTextView.textStorage?.setAttributedString(TranscriptRowRenderer.styledText(body, font: .monospacedSystemFont(ofSize: 12, weight: .regular), color: .labelColor, lineSpacing: 3))
+        }
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect()
+        let M = TranscriptLayoutMetrics.self
+        cardView.frame = NSRect(x: content.minX, y: 0, width: content.width, height: bounds.height)
+        iconView.frame = NSRect(x: M.errorCardPadding, y: M.errorCardPadding + 1, width: 15, height: 15)
+        let textX = M.errorCardPadding + M.errorIconColumnWidth
+        let textW = max(60, cardView.frame.width - textX - M.errorCardPadding)
+        titleLabel.frame = NSRect(x: textX, y: M.errorCardPadding, width: textW, height: M.errorTitleHeight)
+        if hasBody {
+            let y = M.errorCardPadding + M.errorTitleHeight + M.errorBodyGap
+            bodyTextView.frame = NSRect(x: textX, y: y, width: textW, height: max(16, cardView.frame.height - y - M.errorCardPadding))
+            bodyTextView.textContainer?.containerSize = NSSize(width: textW, height: .greatestFiniteMagnitude)
+        }
+    }
+}
