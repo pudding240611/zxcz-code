@@ -52,6 +52,15 @@ struct SidebarView: View {
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
+    private var visibleProjectSections: [SidebarProjectSection<FfiProjectRow, FfiThreadRow>] {
+        store.sidebarSections.filter { section in
+            let isScratch = section.project.title.lowercased() == "no project"
+                || section.project.workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            // Hide empty "No project" scratch container to keep the sidebar clean.
+            return !isScratch || !section.threads.isEmpty
+        }
+    }
+
     private var pinnedThreads: [FfiThreadRow] {
         store.sidebarSections.flatMap(\.threads).filter(\.pinned)
     }
@@ -104,7 +113,7 @@ struct SidebarView: View {
                     isActive: false,
                     trailingText: "⌘N"
                 ) {
-                    store.showNewThreadSheet = true
+                    store.quickCreateThread()
                 }
 
                 navRow(
@@ -231,11 +240,12 @@ struct SidebarView: View {
                         .padding(.horizontal, 10)
                         .padding(.bottom, 2)
 
-                        ForEach(store.sidebarSections) { section in
+                        ForEach(visibleProjectSections) { section in
                             let project = section.project
                             let isCollapsed = collapsedProjectIds.contains(project.id)
+                            let isScratch = project.title.lowercased() == "no project" || project.workspaceRoot.isEmpty
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 7) {
+                                HStack(spacing: 6) {
                                     Button {
                                         withAnimation(.easeInOut(duration: 0.14)) {
                                             if isCollapsed {
@@ -245,39 +255,52 @@ struct SidebarView: View {
                                             }
                                         }
                                     } label: {
-                                        HStack(spacing: 7) {
-                                            Image(systemName: "folder.fill")
-                                                .font(.system(size: 12))
-                                                .foregroundStyle(theme.folderBlue)
-                                            Text(project.title)
+                                        HStack(spacing: 6) {
+                                            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundStyle(.quaternary)
+                                                .frame(width: 9)
+                                            Image(systemName: isScratch ? "tray" : (isCollapsed ? "folder.fill" : "folder.fill"))
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(isScratch ? Color.secondary : theme.folderBlue)
+                                            Text(isScratch ? "Scratch" : project.title)
                                                 .font(.system(size: 12.5, weight: .medium))
                                                 .foregroundStyle(.primary.opacity(0.92))
                                                 .lineLimit(1)
                                             Spacer(minLength: 4)
+                                            if !section.threads.isEmpty {
+                                                Text("\(section.threads.count)")
+                                                    .font(.system(size: 10).monospacedDigit())
+                                                    .foregroundStyle(.quaternary)
+                                            }
                                         }
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
 
                                     Button {
-                                        store.newThreadDefaultProjectId = project.id
-                                        store.showNewThreadSheet = true
+                                        store.quickCreateThread(projectId: project.id)
                                     } label: {
                                         Image(systemName: "plus")
                                             .font(.system(size: 10.5, weight: .semibold))
                                             .foregroundStyle(.tertiary)
-                                            .frame(width: 18, height: 18)
+                                            .frame(width: 20, height: 20)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    .help("New thread in \(project.title)")
+                                    .help("New thread in \(project.title) (instant)")
                                 }
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                                 .contextMenu {
-                                    Button("New Thread in Project") {
+                                    Button("New Thread (Instant)") {
+                                        store.quickCreateThread(projectId: project.id)
+                                    }
+                                    Button("New Worktree / Custom Thread…") {
                                         store.newThreadDefaultProjectId = project.id
                                         store.showNewThreadSheet = true
                                     }
+                                    Divider()
                                     Button("Rename Project…") {
                                         renameTarget = .project(id: project.id, title: project.title)
                                     }
@@ -304,14 +327,6 @@ struct SidebarView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 12)
-            }
-
-            // 3b. Web-parity Live Telemetry Card (Live speed, First token, Cache hit, Turn cost, Context window)
-            if let activeTelemetry = store.activeThread?.telemetry, activeTelemetry.hasData {
-                ThreadTelemetryCard(telemetry: activeTelemetry, compact: true)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 6)
-                    .padding(.bottom, 4)
             }
 
             // 4. Bottom Docked Profile / Server Utility Bar
@@ -520,12 +535,13 @@ struct SidebarView: View {
                 thread: thread,
                 isSelected: isSelected,
                 isInSecondSession: store.secondaryThreadId == thread.id,
+                activeModelLabel: isSelected ? (store.activeThread?.telemetry.measuredModel ?? store.activeThread?.modelLabel) : nil,
                 accent: theme.accent,
                 doneGreen: theme.doneGreen
             )
             .padding(.leading, indented ? 20 : 10)
-            .padding(.trailing, 10)
-            .padding(.vertical, 5.5)
+            .padding(.trailing, 8)
+            .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(isSelected ? theme.bgSubtle : Color.clear)
@@ -629,39 +645,86 @@ private struct ThreadSidebarRowView: View {
     let thread: FfiThreadRow
     let isSelected: Bool
     let isInSecondSession: Bool
+    let activeModelLabel: String?
     let accent: Color
     let doneGreen: Color
 
+    private var relativeTime: String? {
+        guard let raw = thread.updatedAt, !raw.isEmpty else { return nil }
+        return Self.formatRelativeTime(raw)
+    }
+
+    private var hasMetadataRow: Bool {
+        thread.isLiveRun
+            || thread.pendingRequestId != nil
+            || (thread.branch?.isEmpty == false)
+            || (activeModelLabel?.isEmpty == false)
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             leadingBadge
                 .frame(width: 14, height: 14)
+                .padding(.top, 2)
 
-            Text(thread.title)
-                .font(.system(size: 12.5, weight: (isSelected || thread.isUnread) ? .medium : .regular))
-                .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(thread.isUnread ? 0.92 : 0.72))
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(thread.title)
+                        .font(.system(size: 12.5, weight: (isSelected || thread.isUnread || thread.isLiveRun) ? .medium : .regular))
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(thread.isUnread || thread.isLiveRun ? 0.94 : 0.76))
+                        .lineLimit(1)
 
-            Spacer(minLength: 4)
+                    Spacer(minLength: 4)
 
-            if isInSecondSession {
-                Image(systemName: "rectangle.split.2x1")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            }
-            if thread.pendingRequestId != nil {
-                Circle()
-                    .fill(AppTheme.foxAccent)
-                    .frame(width: 7, height: 7)
-                    .shadow(color: AppTheme.foxAccent.opacity(0.6), radius: 3)
-            } else if thread.isLiveRun {
-                Circle()
-                    .fill(doneGreen)
-                    .frame(width: 6, height: 6)
-            } else if thread.isUnread {
-                Circle()
-                    .fill(Color.blue)
-                    .frame(width: 6, height: 6)
+                    if isInSecondSession {
+                        Image(systemName: "rectangle.split.2x1")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    if let rel = relativeTime {
+                        Text(rel)
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(thread.isLiveRun ? doneGreen : Color.secondary.opacity(0.65))
+                            .fixedSize()
+                    }
+                }
+
+                if hasMetadataRow {
+                    HStack(spacing: 5) {
+                        if thread.pendingRequestId != nil {
+                            Text(thread.pendingRequestKind == "user-input" ? "Input" : "Approval")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(AppTheme.foxAccent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 0.5)
+                                .background(AppTheme.foxAccent.opacity(0.15), in: Capsule())
+                        } else if thread.isLiveRun {
+                            Text("Running")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(doneGreen)
+                        }
+
+                        if let branch = thread.branch, !branch.isEmpty {
+                            HStack(spacing: 2) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 8.5))
+                                Text(branch)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.tertiary)
+                        }
+
+                        if let model = activeModelLabel, !model.isEmpty {
+                            Text("· \(Self.shortModelName(model))")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.quaternary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
             }
         }
     }
@@ -669,21 +732,71 @@ private struct ThreadSidebarRowView: View {
     @ViewBuilder
     private var leadingBadge: some View {
         if thread.isLiveRun {
-            ProgressView()
-                .controlSize(.mini)
-                .scaleEffect(0.72)
+            LiveRunningPulseDot(color: doneGreen)
+        } else if thread.pendingRequestId != nil {
+            LiveRunningPulseDot(color: AppTheme.foxAccent)
         } else if thread.snoozedUntil != nil {
             Image(systemName: "moon.zzz.fill")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
-        } else if thread.pendingRequestId != nil {
-            Image(systemName: "sparkle")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(AppTheme.foxAccent)
+        } else if thread.isUnread {
+            Circle()
+                .fill(Color(hex: 0x38BDF8))
+                .frame(width: 6.5, height: 6.5)
         } else {
-            Image(systemName: "asterisk")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(isSelected ? accent : Color.secondary.opacity(0.65))
+            Image(systemName: "bubble.left")
+                .font(.system(size: 9.5))
+                .foregroundStyle(isSelected ? accent.opacity(0.85) : Color.secondary.opacity(0.45))
+        }
+    }
+
+    private static func shortModelName(_ raw: String) -> String {
+        let base = raw.split(separator: "/").last.map(String.init) ?? raw
+        return base.replacingOccurrences(of: "-orchestrator", with: "")
+    }
+
+    private static let isoWithFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoNoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static func formatRelativeTime(_ raw: String) -> String? {
+        guard let date = isoWithFrac.date(from: raw) ?? isoNoFrac.date(from: raw) else { return nil }
+        let secs = max(0, Int(Date().timeIntervalSince(date)))
+        if secs < 60 { return "now" }
+        if secs < 3600 { return "\(secs / 60)m" }
+        if secs < 86400 { return "\(secs / 3600)h" }
+        if secs < 86400 * 30 { return "\(secs / 86400)d" }
+        return "\(secs / (86400 * 30))mo"
+    }
+}
+
+/// Smooth breathing pulse ring animation for running / pending-attention threads.
+private struct LiveRunningPulseDot: View {
+    let color: Color
+    @State private var pulsing = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(color.opacity(pulsing ? 0.0 : 0.42))
+                .frame(width: 13, height: 13)
+                .scaleEffect(pulsing ? 1.35 : 0.65)
+            Circle()
+                .fill(color)
+                .frame(width: 6.5, height: 6.5)
+        }
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: false)) {
+                pulsing = true
+            }
         }
     }
 }

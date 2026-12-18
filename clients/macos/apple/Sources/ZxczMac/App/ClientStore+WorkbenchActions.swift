@@ -210,6 +210,66 @@ extension ClientStore {
         ])
     }
 
+    /// Instantly creates a new thread using server defaults (no modal dialog).
+    /// Users can adjust model, mode, or effort right inside the chat composer.
+    func quickCreateThread(projectId explicitProjectId: String? = nil) {
+        let activeProjectId = selectedThreadId.flatMap { tid in
+            sidebar.threads.first(where: { $0.id == tid })?.projectId
+        }
+        let targetProjectId = explicitProjectId
+            ?? activeProjectId
+            ?? sidebar.projects.first(where: { !$0.archived && !$0.workspaceRoot.isEmpty && $0.title.lowercased() != "no project" })?.id
+            ?? sidebar.projects.first(where: { !$0.archived })?.id
+
+        guard let projectId = targetProjectId else {
+            showNewThreadSheet = true
+            return
+        }
+
+        let enabledProviders = providers.filter { $0.enabled && !$0.models.isEmpty }
+        var chosenProvider = enabledProviders.first
+        var chosenModel = chosenProvider?.models.first
+
+        if hasLoadedServerSettingsForActiveProfile,
+           let defInst = decodedServerSettings.nestedString("defaultModelSelection", key: "instanceId"),
+           let defModel = decodedServerSettings.nestedString("defaultModelSelection", key: "model"),
+           let matchedProvider = enabledProviders.first(where: { $0.instanceId == defInst }),
+           let matchedModel = matchedProvider.models.first(where: { $0.slug == defModel }) {
+            chosenProvider = matchedProvider
+            chosenModel = matchedModel
+        }
+
+        guard let provider = chosenProvider, let model = chosenModel else {
+            showNewThreadSheet = true
+            return
+        }
+
+        let defaultRuntime = hasLoadedServerSettingsForActiveProfile
+            ? decodedServerSettings.string("defaultRuntimeMode", fallback: "full-access")
+            : "full-access"
+        let generation = connectionGeneration
+
+        Task {
+            do {
+                try await launchNewThread(
+                    on: generation,
+                    projectId: projectId,
+                    title: "New thread",
+                    providerInstanceId: provider.instanceId,
+                    driver: provider.driver,
+                    model: model.slug,
+                    runtimeMode: defaultRuntime,
+                    interactionMode: "default",
+                    initialMessage: nil
+                )
+                showGridMonitor = false
+                mainDestination = .chat
+            } catch {
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+
     func reusePromptInActiveComposer(_ text: String) {
         guard let visit = composer.visit else { return }
         editDraft(text, on: visit)

@@ -39,10 +39,16 @@ struct ZxczMacApp: App {
         .defaultSize(width: 1360, height: 840)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("New Thread...") {
-                    store?.showNewThreadSheet = true
+                Button("New Thread") {
+                    store?.quickCreateThread()
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(store == nil)
+
+                Button("New Worktree / Custom Thread...") {
+                    store?.showNewThreadSheet = true
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(store == nil)
 
                 Button("Multi-Model Broadcast...") {
