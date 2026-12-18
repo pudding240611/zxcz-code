@@ -86,6 +86,25 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    func sendTestNotification() {
+        guard canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "zxcz Code"
+            content.body = "Notifications are active."
+            content.sound = .default
+            let req = UNNotificationRequest(
+                identifier: "test-\(Int(Date().timeIntervalSince1970))",
+                content: content,
+                trigger: nil
+            )
+            UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+        }
+    }
+
     private func postNotification(
         identifier: String,
         title: String,

@@ -589,9 +589,16 @@ struct SettingsView: View {
 
             settingsCard {
                 settingsRow("Desktop Notifications", subtitle: "Alert on approvals, input requests, and finished background runs.") {
-                    Toggle("", isOn: $prefs.enableDesktopNotifications)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
+                    HStack(spacing: 10) {
+                        Button("Send Test") {
+                            AttentionNotifier.shared.sendTestNotification()
+                        }
+                        .controlSize(.small)
+                        .disabled(!prefs.enableDesktopNotifications)
+                        Toggle("", isOn: $prefs.enableDesktopNotifications)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
                 }
 
                 Divider().opacity(0.5)
