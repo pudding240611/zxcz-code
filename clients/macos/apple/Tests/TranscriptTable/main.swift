@@ -125,29 +125,66 @@ private enum FixtureMarkdown {
 }
 
 @MainActor
+@inline(never)
+private func makeDetachedProseTextView() -> NSTextView {
+    autoreleasepool {
+        let tv = TranscriptBaseCellView.makeProseTextView()
+        tv.frame = NSRect(x: 0, y: 0, width: 240, height: 120)
+        return tv
+    }
+}
+
+@MainActor
 private func runCacheAndEstimationChecks(
     baseStyle: TranscriptRenderStyle,
     renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
     strictBenchmark: Bool
 ) {
-    // 0. TextKit 1 storage & layoutManager ownership under -O (must remain valid after factory return and dealloc cleanly).
-    weak var weakProseTextView: NSTextView?
-    weak var weakProseStorage: NSTextStorage?
-    weak var weakProseLayoutManager: NSLayoutManager?
-    autoreleasepool {
-        autoreleasepool {
-            let tv = TranscriptBaseCellView.makeProseTextView()
-            weakProseTextView = tv
-            weakProseStorage = tv.textStorage
-            weakProseLayoutManager = tv.layoutManager
-            check(tv.textStorage != nil && tv.layoutManager != nil && tv.textContainer != nil,
-                  "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
-            tv.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
-            check(tv.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
-        }
+    // 0. TextKit 1 storage & layoutManager ownership under -O + assistant cell segment-view pooling.
+    let detachedTextView = autoreleasepool {
+        makeDetachedProseTextView()
     }
-    check(weakProseTextView == nil && weakProseStorage == nil && weakProseLayoutManager == nil,
-          "Releasing makeProseTextView() must deallocate view, storage, and layoutManager without retain cycles")
+    check(detachedTextView.textStorage != nil && detachedTextView.layoutManager != nil && detachedTextView.textContainer != nil,
+          "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
+    check(detachedTextView.layoutManager?.backgroundLayoutEnabled == false,
+          "makeProseTextView() must disable idle RunLoop backgroundLayoutEnabled")
+    detachedTextView.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
+    check(detachedTextView.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
+    if let container = detachedTextView.textContainer, let layoutManager = detachedTextView.layoutManager {
+        container.containerSize = NSSize(width: 240, height: CGFloat.greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: container)
+        let used = layoutManager.usedRect(for: container)
+        check(used.width > 10 && used.height > 8, "TextKit 1 layout must compute valid bounds on detached cell text view")
+    }
+
+    let poolRenderCache = TranscriptRenderCache()
+    let poolCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
+    let multiSegRowA = makeRow(
+        position: 0,
+        id: "pool-a",
+        type: "assistant_message",
+        text: "Para 1\n\nPara 2\n\nPara 3\n\n```swift\nlet x = 1\n```\n\nPara 4"
+    )
+    poolCell.configure(entry: TranscriptRowEntry(row: multiSegRowA), style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
+    check(poolCell.segmentViews.count == 5, "Expected 5 segments (4 prose + 1 code card), got \(poolCell.segmentViews.count)")
+    let proseAllocsAfterFirst = TranscriptBaseCellView.makeProseTextViewCallCount
+
+    let shortRow = makeRow(position: 1, id: "pool-short", type: "assistant_message", text: "Single short paragraph.")
+    poolCell.prepareForReuse()
+    poolCell.configure(entry: TranscriptRowEntry(row: shortRow), style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
+    check(poolCell.segmentViews.count == 1, "Short row must display 1 segment view")
+
+    let multiSegRowB = makeRow(
+        position: 2,
+        id: "pool-b",
+        type: "assistant_message",
+        text: "Second 1\n\nSecond 2\n\nSecond 3\n\n```swift\nlet y = 2\n```\n\nSecond 4"
+    )
+    poolCell.prepareForReuse()
+    poolCell.configure(entry: TranscriptRowEntry(row: multiSegRowB), style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
+    check(poolCell.segmentViews.count == 5, "Expanded recycled cell must rebind 5 segments")
+    check(TranscriptBaseCellView.makeProseTextViewCallCount == proseAllocsAfterFirst,
+          "Recycling an assistant cell across 5 -> 1 -> 5 segments must pool spare prose NSTextViews with 0 new allocations")
     // 1. TranscriptLRUCache weak-prev deallocation + O(1) incremental eviction & invalidation.
     weak var weakFirst: DeallocProbe?
     weak var weakMiddle: DeallocProbe?
@@ -364,6 +401,7 @@ private func runCoreTableLifecycleChecks(
     TranscriptRowEstimateMetrics.totalSampledBytes = 0
     TranscriptRowEstimateMetrics.maxBytesScannedSingleRow = 0
     TranscriptRowRenderer.mainThreadSyntaxHighlightCount = 0
+    TranscriptRowRenderer.mainThreadSegmentBuildCount = 0
     coordinator.apply(rows: rows, style: baseStyle)
     tableView.tile(); scrollView.layoutSubtreeIfNeeded(); tableView.layoutSubtreeIfNeeded()
     coordinator.drainPreparations()
@@ -377,8 +415,8 @@ private func runCoreTableLifecycleChecks(
           "Collapsed tool/thinking/checkpoint rows must never sample body text on initial load: sampleCalls=\(initialSampleCalls) nonFixed=\(nonFixedRowCount)")
     check(TranscriptRowEstimateMetrics.maxBytesScannedSingleRow <= TranscriptRowEstimateMetrics.maxTextSampleBytes + TranscriptRowEstimateMetrics.maxDetailSampleBytes,
           "Cold estimate sampling must stay bounded per row, got \(TranscriptRowEstimateMetrics.maxBytesScannedSingleRow) bytes")
-    check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == 0,
-          "Coordinator must parse Markdown and highlight code off the main thread")
+    check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == 0 && TranscriptRowRenderer.mainThreadSegmentBuildCount == 0,
+          "Coordinator must parse Markdown, build NSAttributedString segments, and highlight code off the main thread")
 
     // Growing a collapsed 400-line command_execution log across streaming ticks must perform 0 estimate samples.
     let samplesBeforeCollapsedToolStream = TranscriptRowEstimateMetrics.sampleCallCount
@@ -508,10 +546,16 @@ private func runCoreTableLifecycleChecks(
     check(sharedHeightCache.count == cacheCountBeforeDrag,
           "Live resize must not pollute persistent heightCache (before=\(cacheCountBeforeDrag), after=\(sharedHeightCache.count))")
 
-    let streamIdxDuringDrag = rows.firstIndex(where: { $0.itemId == "item-1999" })!
+    guard let streamIdxDuringDrag = rows.firstIndex(where: { $0.itemId == "item-1999" }) else {
+        check(false, "Expected item-1999 before live resize drag")
+        return
+    }
     let dragHeightBefore = coordinator.tableView(tableView, heightOfRow: streamIdxDuringDrag)
     rows.remove(at: 10)
-    let shiftedStreamIdx = rows.firstIndex(where: { $0.itemId == "item-1999" })!
+    guard let shiftedStreamIdx = rows.firstIndex(where: { $0.itemId == "item-1999" }) else {
+        check(false, "Expected item-1999 after row removal during live resize")
+        return
+    }
     rows[shiftedStreamIdx] = makeRow(position: 1_999, id: "item-1999", type: "assistant_message", streaming: true, text: String(repeating: "Much longer streaming reply during drag. ", count: 25))
     coordinator.apply(rows: rows, style: baseStyle)
     let dragHeightAfter = coordinator.tableView(tableView, heightOfRow: shiftedStreamIdx)
@@ -527,9 +571,20 @@ private func runCoreTableLifecycleChecks(
     coordinator.handleWidthChange(960)
 
     // 8. Font scale cache invalidation.
-    let wrapIdx = rows.firstIndex(where: { $0.itemId == "item-1999" })!
+    guard let wrapIdx = rows.firstIndex(where: { $0.itemId == "item-1999" }) else {
+        check(false, "Expected item-1999 before font scale check")
+        return
+    }
     let normalFontH = coordinator.tableView(tableView, heightOfRow: wrapIdx)
-    let largerStyle = TranscriptRenderStyle(isDark: true, accentPreset: .fox, proseFontSize: 18.0, codeFontSize: 15.0, expandThinkingByDefault: false, showCodeLineNumbers: true)
+    let largerStyle = TranscriptRenderStyle(
+        isDark: true,
+        accentPreset: .fox,
+        proseFontSize: 18.0,
+        codeFontSize: 15.0,
+        expandThinkingByDefault: false,
+        showCodeLineNumbers: true,
+        legacyScrollers: baseStyle.legacyScrollers
+    )
     coordinator.apply(rows: rows, style: largerStyle)
     coordinator.drainPreparations()
     check(coordinator.tableView(tableView, heightOfRow: wrapIdx) > normalFontH, "Larger font scale must increase wrapped row height")
@@ -558,18 +613,23 @@ private func runCoreTableLifecycleChecks(
           "User scroll after animated jump-to-latest finishes must unpin tail-follow")
 
     // 9b. Interleaved incremental removal above a pending height-refinement row before flushPendingHeightRefinements().
-    coordinator.flushPendingHeightRefinements()
+    coordinator.drainPreparations()
     let currentWidth = coordinator.currentContentWidth()
-    let targetInterleaveIdx = (100..<1_800).first { idx in
+    let activeStyle = coordinator.style
+    guard let targetInterleaveIdx = (100..<1_800).first(where: { idx in
         guard rows[idx].itemType == "assistant_message", rows[idx].text?.contains("```swift") == true else { return false }
-        let k = TranscriptRowRenderer.cacheKey(for: coordinator.entries[idx], contentWidth: currentWidth, style: baseStyle, expanded: false)
-        return sharedHeightCache.peek(for: k) == nil
-    }!
+        let entry = coordinator.entries[idx]
+        let k = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: currentWidth, style: activeStyle, expanded: false)
+        return sharedHeightCache.peek(for: k) == nil && !sharedRenderCache.hasPreparedContent(for: entry, style: activeStyle, expanded: false)
+    }) else {
+        check(false, "Expected an uncached code-heavy assistant row in 100..<1800")
+        return
+    }
     let targetInterleaveId = rows[targetInterleaveIdx].itemId
     let targetKey = TranscriptRowRenderer.cacheKey(
         for: coordinator.entries[targetInterleaveIdx],
         contentWidth: currentWidth,
-        style: baseStyle,
+        style: activeStyle,
         expanded: false
     )
     let hlBeforeColdViewFor = TranscriptRowRenderer.mainThreadSyntaxHighlightCount
@@ -578,13 +638,19 @@ private func runCoreTableLifecycleChecks(
           "viewFor on an uncached code-heavy row must return immediately without main-thread parsing or syntax highlighting")
     coordinator.waitForOffMainQueueForTesting()
     coordinator.flushCompletedPreparations()
-    let exactInterleaveH = sharedHeightCache.peek(for: targetKey)!
+    guard let exactInterleaveH = sharedHeightCache.peek(for: targetKey) else {
+        check(false, "Expected exact height cached for \(targetInterleaveId) after off-main preparation flush")
+        return
+    }
     check(coordinator.pendingRefinementCount > 0, "Completed off-main preparation must queue deferred height refinement")
 
     // Remove 3 rows above targetInterleaveIdx BEFORE the deferred main-queue flush runs.
     rows.removeSubrange(0..<3)
-    coordinator.apply(rows: rows, style: baseStyle)
-    let shiftedTargetIdx = rows.firstIndex(where: { $0.itemId == targetInterleaveId })!
+    coordinator.apply(rows: rows, style: activeStyle)
+    guard let shiftedTargetIdx = rows.firstIndex(where: { $0.itemId == targetInterleaveId }) else {
+        check(false, "Expected shifted target row \(targetInterleaveId) after removing 3 preceding rows")
+        return
+    }
     check(shiftedTargetIdx == targetInterleaveIdx - 3, "Target row index must shift by -3 after removing 3 preceding rows")
     coordinator.flushPendingHeightRefinements()
     tableView.tile()
@@ -594,7 +660,10 @@ private func runCoreTableLifecycleChecks(
 
     // Also verify intercellSpacing is subtracted in viewFor so exact-matching rows schedule 0 redundant refinements.
     coordinator.flushPendingHeightRefinements()
-    let checkpointIdx = rows.firstIndex(where: { $0.itemType == "checkpoint" })!
+    guard let checkpointIdx = rows.firstIndex(where: { $0.itemType == "checkpoint" }) else {
+        check(false, "Expected a checkpoint row in fixture")
+        return
+    }
     sharedHeightCache.invalidate(itemId: rows[checkpointIdx].itemId)
     _ = coordinator.tableView(tableView, viewFor: column, row: checkpointIdx)
     check(coordinator.pendingRefinementCount == 0,
@@ -653,6 +722,7 @@ private func runCoreTableLifecycleChecks(
     }
     let reloadsBeforeScroll = coordinator.fullReloadCount
     let hlBeforeScrollBench = TranscriptRowRenderer.mainThreadSyntaxHighlightCount
+    let segBeforeScrollBench = TranscriptRowRenderer.mainThreadSegmentBuildCount
     let scrollFrames = 60
     let stepY: CGFloat = 220
     let scrollRegions: [CGFloat] = [2_000, 22_000]
@@ -701,8 +771,8 @@ private func runCoreTableLifecycleChecks(
             }
         }
         check(coordinator.fullReloadCount == reloadsBeforeScroll, "Scrolling must never trigger reloadData()")
-        check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == hlBeforeScrollBench,
-              "Cold scrolling must perform 0 Markdown parses and 0 syntax highlights on the main thread")
+        check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == hlBeforeScrollBench && TranscriptRowRenderer.mainThreadSegmentBuildCount == segBeforeScrollBench,
+              "Cold scrolling must perform 0 Markdown parses, 0 segment attribute builds, and 0 syntax highlights on the main thread")
         check(regionColdParses > 0 && regionColdParses < 120,
               "Cold 60-frame scroll at y=\(Int(regionStart)) must parse only newly revealed assistant rows off-main, got \(regionColdParses)")
         if strictBenchmark {
@@ -1610,6 +1680,12 @@ private func runWorkGroupSubagentAndHighlightCheck(
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    let probeScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 120, height: 120))
+    probeScroll.hasVerticalScroller = true
+    probeScroll.hasHorizontalScroller = true
+    _ = probeScroll.scrollerStyle
+    _ = NSScroller.preferredScrollerStyle
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.15))
 
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("transcript-table-check-\(UUID().uuidString)")
     try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1618,8 +1694,13 @@ MainActor.assumeIsolated {
 
     let strictBenchmark = ProcessInfo.processInfo.environment["STRICT_BENCHMARK"] == "1"
     let baseStyle = TranscriptRenderStyle(
-        isDark: true, accentPreset: .fox, proseFontSize: 13.5, codeFontSize: 12.0,
-        expandThinkingByDefault: false, showCodeLineNumbers: true
+        isDark: true,
+        accentPreset: .fox,
+        proseFontSize: 13.5,
+        codeFontSize: 12.0,
+        expandThinkingByDefault: false,
+        showCodeLineNumbers: true,
+        legacyScrollers: NSScroller.preferredScrollerStyle == .legacy
     )
     let renderMd = FixtureMarkdown.makeRenderer(core: core)
 

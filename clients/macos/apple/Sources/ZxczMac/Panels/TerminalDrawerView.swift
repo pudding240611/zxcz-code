@@ -49,7 +49,7 @@ struct TerminalDrawerView: View {
     }
 
     private var detectedPorts: [Int] {
-        Self.extractListeningPorts(from: controller.outputBuffer)
+        controller.detectedListeningPorts
     }
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
@@ -150,22 +150,12 @@ struct TerminalDrawerView: View {
                 Divider().opacity(0.45)
             }
 
-            ScrollViewReader { proxy in
-                ScrollView([.vertical, .horizontal]) {
-                    Text(controller.outputBuffer.isEmpty ? " " : controller.outputBuffer)
-                        .font(.system(size: max(MacPreferences.shared.codeFontSize - 0.5, 10.5), design: .monospaced))
-                        .foregroundStyle(Color(red: 0.88, green: 0.90, blue: 0.93))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .id("__term_bottom__")
-                }
-                .background(Color(red: 0.055, green: 0.058, blue: 0.068))
-                .onChange(of: controller.outputBuffer.count) { _, _ in
-                    proxy.scrollTo("__term_bottom__", anchor: .bottom)
-                }
-            }
+            TerminalOutputTextView(
+                text: controller.outputBuffer,
+                fontSize: max(MacPreferences.shared.codeFontSize - 0.5, 10.5)
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(red: 0.055, green: 0.058, blue: 0.068))
 
             Divider().opacity(0.45)
 
@@ -503,30 +493,109 @@ struct TerminalDrawerView: View {
         portNotice = "Copied \(localUrlString) — forward port \(port) from this remote server to open it locally."
     }
 
-    private static func extractListeningPorts(from output: String) -> [Int] {
-        guard !output.isEmpty else { return [] }
-        let tail = String(output.suffix(4000))
-        let pattern = #"(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]):(\d{4,5})\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
-        let range = NSRange(tail.startIndex..<tail.endIndex, in: tail)
-        var seen: [Int] = []
-        for match in regex.matches(in: tail, options: [], range: range) {
-            guard match.numberOfRanges >= 2,
-                  let portRange = Range(match.range(at: 1), in: tail),
-                  let port = Int(tail[portRange]),
-                  (1024...65535).contains(port),
-                  !seen.contains(port) else { continue }
-            seen.append(port)
-        }
-        return seen
-    }
-
     private func sendCommandLine() {
         let cmd = commandInput
         if controller.canWrite {
             commandInput = ""
         }
         controller.sendInput(cmd + "\n")
+    }
+}
+
+@MainActor
+private struct TerminalOutputTextView: NSViewRepresentable {
+    let text: String
+    let fontSize: Double
+
+    final class Coordinator {
+        var lastText: String = ""
+        var lastUtf8Count: Int = 0
+        var lastFontSize: Double = 0
+        weak var textView: NSTextView?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = NSColor(red: 0.055, green: 0.058, blue: 0.068, alpha: 1)
+
+        let textView = NSTextView(usingTextLayoutManager: false)
+        textView.frame = .zero
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.usesFindBar = true
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.drawsBackground = true
+        textView.backgroundColor = NSColor(red: 0.055, green: 0.058, blue: 0.068, alpha: 1)
+        textView.textContainerInset = NSSize(width: 12, height: 8)
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.layoutManager?.allowsNonContiguousLayout = true
+
+        scrollView.documentView = textView
+        context.coordinator.textView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = context.coordinator.textView ?? (scrollView.documentView as? NSTextView) else { return }
+        let coord = context.coordinator
+        let fontChanged = abs(coord.lastFontSize - fontSize) > 0.05
+        guard fontChanged || coord.lastText != text else { return }
+
+        let visibleMaxY = scrollView.contentView.bounds.maxY
+        let docHeight = textView.bounds.height
+        let wasNearBottom = docHeight <= 1 || (docHeight - visibleMaxY) <= 28
+
+        let font = NSFont.monospacedSystemFont(ofSize: CGFloat(fontSize), weight: .regular)
+        let fg = NSColor(red: 0.88, green: 0.90, blue: 0.93, alpha: 1)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
+        textView.font = font
+        textView.textColor = fg
+
+        let nextUtf8 = text.utf8.count
+        if !fontChanged,
+           !coord.lastText.isEmpty,
+           nextUtf8 > coord.lastUtf8Count,
+           text.hasPrefix(coord.lastText),
+           let storage = textView.textStorage {
+            let startIdx = text.utf8.index(text.utf8.startIndex, offsetBy: coord.lastUtf8Count)
+            let suffix = String(decoding: text.utf8[startIdx...], as: UTF8.self)
+            storage.beginEditing()
+            storage.append(NSAttributedString(string: suffix, attributes: attrs))
+            storage.endEditing()
+        } else if let storage = textView.textStorage {
+            storage.beginEditing()
+            storage.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+            storage.endEditing()
+        }
+
+        coord.lastText = text
+        coord.lastUtf8Count = nextUtf8
+        coord.lastFontSize = fontSize
+
+        if wasNearBottom, let storage = textView.textStorage, storage.length > 0 {
+            textView.scrollRangeToVisible(NSRange(location: storage.length, length: 0))
+        }
     }
 }
 

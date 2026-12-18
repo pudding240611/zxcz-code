@@ -217,9 +217,9 @@ struct SidebarView: View {
 
             // 3. Pinned + Projects Scroll Area
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     if !pinnedThreads.isEmpty {
-                        VStack(alignment: .leading, spacing: 2) {
+                        LazyVStack(alignment: .leading, spacing: 2) {
                             Text("Pinned")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.tertiary)
@@ -231,14 +231,14 @@ struct SidebarView: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    LazyVStack(alignment: .leading, spacing: 4) {
                         projectsHeaderRow
 
                         ForEach(visibleProjectSections) { section in
                             let project = section.project
                             let isCollapsed = collapsedProjectIds.contains(project.id)
                             let isScratch = project.title.lowercased() == "no project" || project.workspaceRoot.isEmpty
-                            VStack(alignment: .leading, spacing: 2) {
+                            LazyVStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Button {
                                         withAnimation(.easeInOut(duration: 0.14)) {
@@ -524,7 +524,7 @@ struct SidebarView: View {
     // MARK: - Subcomponents
 
     private var projectsHeaderRow: some View {
-        let settledCount = store.sidebar.threads.filter { !$0.archived && $0.settled }.count
+        let settledCount = store.settledActiveThreadCount
         let settledLabel = settledCount > 0 ? "Settled \(settledCount)" : "Settled"
         let settledForeground: Color = store.showSettledThreads ? theme.accent : Color.secondary
         return HStack(spacing: 8) {
@@ -635,7 +635,7 @@ struct SidebarView: View {
                 thread: thread,
                 isSelected: isSelected,
                 isInSecondSession: store.secondaryThreadId == thread.id,
-                activeModelLabel: isSelected ? (store.activeThread?.telemetry.measuredModel ?? store.activeThread?.modelLabel) : nil,
+                activeModelLabel: isSelected ? store.liveTelemetry.activeDisplayModelLabel : nil,
                 accent: theme.accent,
                 doneGreen: theme.doneGreen
             )

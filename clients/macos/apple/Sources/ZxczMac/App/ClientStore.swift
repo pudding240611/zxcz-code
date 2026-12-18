@@ -94,6 +94,42 @@ private final class PersistedDraftVersions: @unchecked Sendable {
 
 @Observable
 @MainActor
+final class ThreadLiveTelemetryStore {
+    private(set) var activeSequence: UInt64?
+    private(set) var activeLatestRunOutputChars: UInt64 = 0
+    private(set) var activeTelemetry: FfiTurnTelemetry?
+    private(set) var activeDisplayModelLabel: String?
+
+    private(set) var secondarySequence: UInt64?
+    private(set) var secondaryLatestRunOutputChars: UInt64 = 0
+    private(set) var secondaryTelemetry: FfiTurnTelemetry?
+    private(set) var secondaryDisplayModelLabel: String?
+
+    func update(primary: FfiThreadDetailViewModel?) {
+        let nextSeq = primary?.sequence
+        let nextChars = primary?.latestRunOutputChars ?? 0
+        let nextTel = primary?.telemetry
+        let nextModel = primary.flatMap { $0.telemetry.measuredModel ?? $0.modelLabel }
+        if activeSequence != nextSeq { activeSequence = nextSeq }
+        if activeLatestRunOutputChars != nextChars { activeLatestRunOutputChars = nextChars }
+        if activeTelemetry != nextTel { activeTelemetry = nextTel }
+        if activeDisplayModelLabel != nextModel { activeDisplayModelLabel = nextModel }
+    }
+
+    func update(secondary: FfiThreadDetailViewModel?) {
+        let nextSeq = secondary?.sequence
+        let nextChars = secondary?.latestRunOutputChars ?? 0
+        let nextTel = secondary?.telemetry
+        let nextModel = secondary.flatMap { $0.telemetry.measuredModel ?? $0.modelLabel }
+        if secondarySequence != nextSeq { secondarySequence = nextSeq }
+        if secondaryLatestRunOutputChars != nextChars { secondaryLatestRunOutputChars = nextChars }
+        if secondaryTelemetry != nextTel { secondaryTelemetry = nextTel }
+        if secondaryDisplayModelLabel != nextModel { secondaryDisplayModelLabel = nextModel }
+    }
+}
+
+@Observable
+@MainActor
 final class ClientStore {
     let core: T3ClientCore
     private let credentials: LoginKeychainStore
@@ -126,6 +162,9 @@ final class ClientStore {
         projects: [], threads: [], hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0,
         pendingInputCount: 0, unreadThreadCount: 0))
     var sidebar = ClientStore.emptySidebar
+    private(set) var projectsById: [String: FfiProjectRow] = [:]
+    private(set) var threadsById: [String: FfiThreadRow] = [:]
+    private(set) var settledActiveThreadCount: Int = 0
     @ObservationIgnored private var sidebarSnapshotVersion: UInt64 = 0
     @ObservationIgnored private var sidebarGroupCache = SidebarGroupCache<FfiProjectRow, FfiThreadRow>()
     private(set) var sidebarSections: [SidebarProjectSection<FfiProjectRow, FfiThreadRow>] = []
@@ -133,6 +172,7 @@ final class ClientStore {
     var providers: [FfiProviderEntry] = []
     var quotaAccounts: [FfiQuotaAccount] = []
     var hostTelemetry: FfiHostTelemetry?
+    let liveTelemetry = ThreadLiveTelemetryStore()
 
     var persistedDraftVersionCount: Int { persistedDraftVersions.count }
 
@@ -147,7 +187,19 @@ final class ClientStore {
         if let pending = pendingSelectedThreadId { return pending }
         return selectedThreadId
     }
-    var activeThread: FfiThreadDetailViewModel?
+    @ObservationIgnored private var latestActiveThread: FfiThreadDetailViewModel?
+    private var structuralActiveThread: FfiThreadDetailViewModel?
+    var activeThread: FfiThreadDetailViewModel? {
+        get {
+            _ = structuralActiveThread
+            return latestActiveThread
+        }
+        set {
+            latestActiveThread = newValue
+            structuralActiveThread = newValue
+            liveTelemetry.update(primary: newValue)
+        }
+    }
     let activeThreadRows = ThreadRowStore<FfiTranscriptRow>()
     var activeThreadRowIndexCount: Int { activeThreadRows.indexCount }
     private(set) var composer = ComposerDraftState()
@@ -159,7 +211,19 @@ final class ClientStore {
         if let pending = pendingSecondaryThreadId { return pending }
         return secondaryThreadId
     }
-    private(set) var secondaryThread: FfiThreadDetailViewModel?
+    @ObservationIgnored private var latestSecondaryThread: FfiThreadDetailViewModel?
+    private var structuralSecondaryThread: FfiThreadDetailViewModel?
+    private(set) var secondaryThread: FfiThreadDetailViewModel? {
+        get {
+            _ = structuralSecondaryThread
+            return latestSecondaryThread
+        }
+        set {
+            latestSecondaryThread = newValue
+            structuralSecondaryThread = newValue
+            liveTelemetry.update(secondary: newValue)
+        }
+    }
     let secondaryThreadRows = ThreadRowStore<FfiTranscriptRow>()
     var secondaryThreadRowIndexCount: Int { secondaryThreadRows.indexCount }
     private(set) var secondaryComposer = ComposerDraftState()
@@ -491,6 +555,9 @@ final class ClientStore {
         activeProfile = nil
         connectionState = .disconnected
         sidebar = Self.emptySidebar
+        if !projectsById.isEmpty { projectsById = [:] }
+        if !threadsById.isEmpty { threadsById = [:] }
+        if settledActiveThreadCount != 0 { settledActiveThreadCount = 0 }
         sidebarSnapshotVersion &+= 1
         sidebarGroupCache.reset()
         if !sidebarSections.isEmpty {
@@ -818,7 +885,7 @@ final class ClientStore {
                   selectedThreadId != origin.thread,
                   displayedSelectedThreadId != origin.thread,
                   !composer.hasPendingSubmission(for: origin),
-                  (allowUnlisted || sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived })) else { return nil }
+                  (allowUnlisted || threadsById[origin.thread]?.archived == false) else { return nil }
         }
         let generation = connectionGeneration
         secondarySelectionToken &+= 1
@@ -840,7 +907,7 @@ final class ClientStore {
                           self.selectedThreadId != origin.thread,
                           self.displayedSelectedThreadId != origin.thread,
                           !self.composer.hasPendingSubmission(for: origin),
-                          (allowUnlisted || self.sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived })) else { return false }
+                          (allowUnlisted || self.threadsById[origin.thread]?.archived == false) else { return false }
                 }
                 return true
             }
@@ -1202,8 +1269,8 @@ final class ClientStore {
         } else {
             detail = nil
         }
-        let row = sidebar.threads.first(where: { $0.id == threadId })
-        let project = row.flatMap { r in sidebar.projects.first(where: { $0.id == r.projectId }) }
+        let row = threadsById[threadId]
+        let project = row.flatMap { projectsById[$0.projectId] }
         let hasDetailMetadata: Bool
         if let detail {
             switch detail.status {
@@ -1233,7 +1300,7 @@ final class ClientStore {
         if secondaryThread?.threadId == threadId, let branch = ThreadCheckoutResolver.normalizedPath(secondaryThread?.branch) {
             return branch
         }
-        guard let row = sidebar.threads.first(where: { $0.id == threadId }) else {
+        guard let row = threadsById[threadId] else {
             return nil
         }
         return ThreadCheckoutResolver.normalizedPath(row.branch)
@@ -1314,7 +1381,7 @@ final class ClientStore {
     func refreshProposals(projectId: String? = nil, disposition: String? = nil, on generation: UUID? = nil) -> Task<Void, Never>? {
         guard generation == nil || generation == connectionGeneration, let environment = activeProfile?.environmentId,
               let project = projectId ?? proposalsProjectId ?? sidebar.projects.first?.id,
-              sidebar.projects.contains(where: { $0.id == project }) else { return nil }
+              projectsById[project] != nil else { return nil }
         proposalsProjectId = project
         proposalDisposition = disposition
         let request = UUID()
@@ -1710,7 +1777,7 @@ final class ClientStore {
     }
 
     private func threadDisplayLabel(for threadId: String) -> String {
-        if let title = sidebar.threads.first(where: { $0.id == threadId })?.title
+        if let title = threadsById[threadId]?.title
             .trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             return title
         }
@@ -2108,6 +2175,26 @@ final class ClientStore {
         }
     }
 
+    private func rebuildSidebarIndexes() {
+        var nextProjects: [String: FfiProjectRow] = [:]
+        nextProjects.reserveCapacity(sidebar.projects.count)
+        for project in sidebar.projects {
+            nextProjects[project.id] = project
+        }
+        var nextThreads: [String: FfiThreadRow] = [:]
+        nextThreads.reserveCapacity(sidebar.threads.count)
+        var nextSettled = 0
+        for thread in sidebar.threads {
+            nextThreads[thread.id] = thread
+            if !thread.archived && thread.settled {
+                nextSettled += 1
+            }
+        }
+        if projectsById != nextProjects { projectsById = nextProjects }
+        if threadsById != nextThreads { threadsById = nextThreads }
+        if settledActiveThreadCount != nextSettled { settledActiveThreadCount = nextSettled }
+    }
+
     fileprivate func handleSidebarUpdated(_ view: FfiSidebarViewModel) {
         let contentChanged =
             sidebar.generation != view.generation
@@ -2119,6 +2206,7 @@ final class ClientStore {
         sidebar = view
         if contentChanged {
             sidebarSnapshotVersion &+= 1
+            rebuildSidebarIndexes()
             refreshSidebarSections()
         }
         onSidebarUpdated?(view)
@@ -2182,12 +2270,20 @@ final class ClientStore {
     fileprivate func handleThreadDelta(_ delta: FfiThreadDelta, environmentId: String) {
         guard activeProfile?.environmentId == environmentId, !delta.isEmpty else { return }
         if delta.threadId == selectedThreadId, delta.visitId == selectedVisitId {
-            guard activeThread?.visitId == delta.visitId,
-                  activeThread?.threadId == delta.threadId else { return }
+            guard var current = latestActiveThread,
+                  current.visitId == delta.visitId,
+                  current.threadId == delta.threadId else { return }
             if let meta = delta.metadata {
                 let origin = ComposerDraftState.Origin(environment: environmentId, thread: delta.threadId)
                 reconcilePendingModelSwitch(for: origin, selection: meta.modelSelection?.descriptor)
-                Self.applyMetadata(meta, to: &activeThread!)
+                Self.applyMetadata(meta, to: &current)
+                latestActiveThread = current
+                liveTelemetry.update(primary: current)
+                // Only invalidate structural activeThread observers when structural metadata changed;
+                // high-frequency sequence/telemetry ticks stay isolated inside liveTelemetry.
+                if Self.structuralMetadataChanged(from: structuralActiveThread, to: current) {
+                    structuralActiveThread = current
+                }
             }
             activeThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
@@ -2195,12 +2291,18 @@ final class ClientStore {
                 textAppends: delta.textAppends
             )
         } else if delta.threadId == secondaryThreadId, delta.visitId == secondaryVisitId {
-            guard secondaryThread?.visitId == delta.visitId,
-                  secondaryThread?.threadId == delta.threadId else { return }
+            guard var current = latestSecondaryThread,
+                  current.visitId == delta.visitId,
+                  current.threadId == delta.threadId else { return }
             if let meta = delta.metadata {
                 let origin = ComposerDraftState.Origin(environment: environmentId, thread: delta.threadId)
                 reconcilePendingModelSwitch(for: origin, selection: meta.modelSelection?.descriptor)
-                Self.applyMetadata(meta, to: &secondaryThread!)
+                Self.applyMetadata(meta, to: &current)
+                latestSecondaryThread = current
+                liveTelemetry.update(secondary: current)
+                if Self.structuralMetadataChanged(from: structuralSecondaryThread, to: current) {
+                    structuralSecondaryThread = current
+                }
             }
             secondaryThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
@@ -2208,6 +2310,30 @@ final class ClientStore {
                 textAppends: delta.textAppends
             )
         }
+    }
+
+    private static func structuralMetadataChanged(
+        from previous: FfiThreadDetailViewModel?,
+        to next: FfiThreadDetailViewModel
+    ) -> Bool {
+        guard let previous else { return true }
+        return previous.visitId != next.visitId
+            || previous.threadId != next.threadId
+            || previous.title != next.title
+            || previous.status != next.status
+            || previous.activeRunId != next.activeRunId
+            || previous.activeRunStatus != next.activeRunStatus
+            || previous.providerInstanceId != next.providerInstanceId
+            || previous.modelLabel != next.modelLabel
+            || previous.modelSelection != next.modelSelection
+            || previous.runtimeMode != next.runtimeMode
+            || previous.interactionMode != next.interactionMode
+            || previous.branch != next.branch
+            || previous.worktreePath != next.worktreePath
+            || previous.pendingRequests != next.pendingRequests
+            || previous.subagents != next.subagents
+            || previous.hasMoreHistory != next.hasMoreHistory
+            || previous.historyCursor != next.historyCursor
     }
 
     private static func applyMetadata(_ meta: FfiThreadMetadata, to thread: inout FfiThreadDetailViewModel) {

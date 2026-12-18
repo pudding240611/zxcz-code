@@ -26,15 +26,11 @@ struct QuickSwitcherView: View {
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
-    private var projectTitles: [String: String] {
-        Dictionary(uniqueKeysWithValues: store.sidebar.projects.map { ($0.id, $0.title) })
-    }
-
     private var combinedItems: [ThreadSearchMatchItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let activeThreads = store.sidebar.threads.filter { !$0.archived }
         let localMatches: [ThreadSearchMatchItem] = activeThreads.compactMap { t in
-            let pTitle = projectTitles[t.projectId] ?? ""
+            let pTitle = store.projectsById[t.projectId]?.title ?? ""
             if !q.isEmpty {
                 let hit = t.title.lowercased().contains(q)
                     || pTitle.lowercased().contains(q)
@@ -55,13 +51,19 @@ struct QuickSwitcherView: View {
         if q.count < 2 {
             return Array(localMatches.prefix(30))
         }
-        var seen = Set(localMatches.map(\.threadId))
+        var indexByThreadId = Dictionary(
+            localMatches.enumerated().map { ($0.element.threadId, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var merged = localMatches
         for m in serverMatches {
-            if seen.insert(m.threadId).inserted {
+            if let existingIndex = indexByThreadId[m.threadId] {
+                if m.snippet != nil {
+                    merged[existingIndex] = m
+                }
+            } else {
+                indexByThreadId[m.threadId] = merged.count
                 merged.append(m)
-            } else if let idx = merged.firstIndex(where: { $0.threadId == m.threadId }), m.snippet != nil {
-                merged[idx] = m
             }
         }
         return Array(merged.prefix(35))
@@ -227,15 +229,6 @@ struct QuickSwitcherView: View {
                 ])
                 guard !Task.isCancelled else { return }
                 let matches = res["matches"] as? [[String: Any]] ?? []
-                let titlesByThread: [String: String] = Dictionary(
-                    uniqueKeysWithValues: store.sidebar.threads.map { ($0.id, $0.title) }
-                )
-                let branchesByThread: [String: String] = Dictionary(
-                    uniqueKeysWithValues: store.sidebar.threads.compactMap { t in
-                        t.branch.map { (t.id, $0) }
-                    }
-                )
-                let liveSet = Set(store.sidebar.threads.filter(\.isLiveRun).map(\.id))
                 let extraThreads = res["threads"] as? [[String: Any]] ?? []
                 var extraTitles: [String: String] = [:]
                 for t in extraThreads {
@@ -246,18 +239,19 @@ struct QuickSwitcherView: View {
                 serverMatches = matches.compactMap { m in
                     guard let tid = m["threadId"] as? String,
                           let pid = m["projectId"] as? String else { return nil }
-                    let title = titlesByThread[tid] ?? extraTitles[tid] ?? "Thread"
+                    let localRow = store.threadsById[tid]
+                    let title = localRow?.title ?? extraTitles[tid] ?? "Thread"
                     let snippet = m["snippet"] as? String
                     let source = m["source"] as? String
                     return ThreadSearchMatchItem(
                         threadId: tid,
                         projectId: pid,
                         title: title,
-                        projectTitle: projectTitles[pid] ?? "",
-                        branch: branchesByThread[tid],
+                        projectTitle: store.projectsById[pid]?.title ?? "",
+                        branch: localRow?.branch,
                         snippet: snippet,
                         source: source,
-                        isLiveRun: liveSet.contains(tid)
+                        isLiveRun: localRow?.isLiveRun ?? false
                     )
                 }
             } catch {

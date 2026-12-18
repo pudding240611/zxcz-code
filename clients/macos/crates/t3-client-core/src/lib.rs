@@ -1374,10 +1374,14 @@ impl T3ClientCore {
         if active_env != environment_id {
             return Err(CoreError::NotConnected);
         }
-        let payload: serde_json::Value = serde_json::from_str(&payload_json)
-            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
-        let res = self.runtime.block_on(handle.call_rpc(&method, payload))?;
-        serde_json::to_string(&res).map_err(|e| CoreError::Internal { message: e.to_string() })
+        self.runtime
+            .block_on(handle.call_rpc_json(&method, &payload_json))
+            .map_err(|err| match err {
+                SyncError::Json(e) => CoreError::InvalidArgument {
+                    message: e.to_string(),
+                },
+                other => other.into(),
+            })
     }
 
     pub fn parse_unified_diff(&self, raw_diff: String) -> FfiParsedDiff {

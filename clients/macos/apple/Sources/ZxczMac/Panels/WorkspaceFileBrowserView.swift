@@ -42,9 +42,13 @@ struct WorkspaceFileBrowserView: View {
 
     @State private var selectedFilePath: String?
     @State private var fileContents: String?
+    @State private var filePreviewText: String?
+    @State private var filePreviewHighlighted: NSAttributedString?
+    @State private var fileLineStartOffsets: [Int] = [0]
     @State private var fileByteLength: Int = 0
     @State private var fileLineCount: Int = 1
-    @State private var fileGutterText: String = ""
+    @State private var fileRevision: UInt64 = 0
+    @State private var highlightedStyleKey: String = ""
     @State private var isLoadingFile = false
     @State private var fileError: String?
     @State private var copied = false
@@ -77,8 +81,11 @@ struct WorkspaceFileBrowserView: View {
             currentDir = ""
             selectedFilePath = nil
             fileContents = nil
+            filePreviewText = nil
+            filePreviewHighlighted = nil
+            fileLineStartOffsets = [0]
             fileLineCount = 1
-            fileGutterText = ""
+            highlightedStyleKey = ""
             fileError = nil
             isLoadingFile = false
             searchHits = []
@@ -323,32 +330,21 @@ struct WorkspaceFileBrowserView: View {
                 } else if let fileError {
                     ContentUnavailableView("Cannot Preview File", systemImage: "doc.questionmark", description: Text(fileError))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let contents = fileContents {
-                    let ext = (path as NSString).pathExtension
-                    let previewSlice = contents.count > 120_000 ? String(contents.prefix(120_000)) + "\n\n… (truncated preview)" : contents
-                    ScrollView([.vertical, .horizontal]) {
-                        HStack(alignment: .top, spacing: 0) {
-                            if prefs.showCodeLineNumbers && fileLineCount > 1 {
-                                Text(fileGutterText)
-                                    .font(.system(size: max(prefs.codeFontSize - 0.5, 10), design: .monospaced))
-                                    .lineSpacing(3.5)
-                                    .foregroundStyle(.quaternary)
-                                    .multilineTextAlignment(.trailing)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 10)
-                                    .accessibilityHidden(true)
-                                Rectangle()
-                                    .fill(Color(nsColor: .separatorColor).opacity(0.28))
-                                    .frame(width: 0.7)
-                            }
-                            Text(CodeSyntaxHighlighter.highlight(previewSlice, language: ext.isEmpty ? nil : ext, colorScheme: colorScheme))
-                                .font(.system(size: prefs.codeFontSize, design: .monospaced))
-                                .lineSpacing(3.5)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                        }
-                    }
+                } else if let preview = filePreviewText {
+                    let attributed = filePreviewHighlighted ?? NSAttributedString(
+                        string: preview,
+                        attributes: [
+                            .font: NSFont.monospacedSystemFont(ofSize: prefs.codeFontSize, weight: .regular),
+                            .foregroundColor: NSColor.labelColor,
+                        ]
+                    )
+                    WorkspaceCodeTextView(
+                        attributedText: attributed,
+                        revision: fileRevision,
+                        lineStarts: fileLineStartOffsets,
+                        showLineNumbers: prefs.showCodeLineNumbers && fileLineCount > 1,
+                        fontSize: prefs.codeFontSize
+                    )
                     .borderlessOverlayScrollbars()
                     .background(theme.bgCodeBlock)
                 }
@@ -356,6 +352,31 @@ struct WorkspaceFileBrowserView: View {
                 ContentUnavailableView("Select a File", systemImage: "doc.text", description: Text("Browse workspace files on the left or search code to preview."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .task(id: "\(fileRevision):\(colorScheme == .dark ? "d" : "l"):\(prefs.codeFontSize)") {
+            let styleKey = "\(fileRevision):\(colorScheme == .dark ? "d" : "l"):\(prefs.codeFontSize)"
+            guard let preview = filePreviewText,
+                  let path = selectedFilePath,
+                  styleKey != highlightedStyleKey else { return }
+            let ext = (path as NSString).pathExtension
+            let lang = ext.isEmpty ? nil : ext
+            let scheme = colorScheme
+            let fontSize = CGFloat(prefs.codeFontSize)
+            let highlighted = await Task.detached(priority: .userInitiated) {
+                UncheckedAttributedBox(
+                    value: CodeSyntaxHighlighter.highlightNSAttributed(
+                        preview,
+                        language: lang,
+                        colorScheme: scheme,
+                        fontSize: fontSize,
+                        lineHeight: ceil(fontSize * 1.4),
+                        cacheable: true
+                    )
+                )
+            }.value.value
+            guard !Task.isCancelled else { return }
+            filePreviewHighlighted = highlighted
+            highlightedStyleKey = styleKey
         }
     }
 
@@ -417,10 +438,17 @@ struct WorkspaceFileBrowserView: View {
         isLoadingFile = true
         fileError = nil
         fileContents = nil
+        filePreviewText = nil
+        filePreviewHighlighted = nil
+        fileLineStartOffsets = [0]
         fileLineCount = 1
-        fileGutterText = ""
+        highlightedStyleKey = ""
         let envId = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
+        let ext = (relativePath as NSString).pathExtension
+        let language = ext.isEmpty ? nil : ext
+        let scheme = colorScheme
+        let fontSize = CGFloat(prefs.codeFontSize)
         openFileTask = Task {
             do {
                 let res = try await store.callRpc(
@@ -434,15 +462,37 @@ struct WorkspaceFileBrowserView: View {
                 )
                 guard !Task.isCancelled else { return }
                 let text = (res["contents"] as? String) ?? ""
+                let byteLen = (res["byteLength"] as? NSNumber)?.intValue ?? text.utf8.count
+                let prepared = await Task.detached(priority: .userInitiated) { () -> (preview: String, lineStarts: [Int], highlighted: UncheckedAttributedBox) in
+                    let preview = Self.truncateUTF8Preview(text, maxBytes: 120_000)
+                    var lineStarts: [Int] = [0]
+                    lineStarts.reserveCapacity(512)
+                    var utf16Offset = 0
+                    for unit in preview.utf16 {
+                        utf16Offset += 1
+                        if unit == 0x0A {
+                            lineStarts.append(utf16Offset)
+                        }
+                    }
+                    let highlighted = CodeSyntaxHighlighter.highlightNSAttributed(
+                        preview,
+                        language: language,
+                        colorScheme: scheme,
+                        fontSize: fontSize,
+                        lineHeight: ceil(fontSize * 1.4),
+                        cacheable: true
+                    )
+                    return (preview, lineStarts, UncheckedAttributedBox(value: highlighted))
+                }.value
+                guard !Task.isCancelled else { return }
                 fileContents = text
-                fileByteLength = (res["byteLength"] as? NSNumber)?.intValue ?? text.utf8.count
-                let previewSlice = text.count > 120_000 ? String(text.prefix(120_000)) : text
-                var lines = 1
-                for byte in previewSlice.utf8 where byte == 0x0A {
-                    lines += 1
-                }
-                fileLineCount = lines
-                fileGutterText = lines > 1 ? (1...min(lines, 4000)).map(String.init).joined(separator: "\n") : ""
+                fileByteLength = byteLen
+                filePreviewText = prepared.preview
+                filePreviewHighlighted = prepared.highlighted.value
+                fileLineStartOffsets = prepared.lineStarts
+                fileLineCount = prepared.lineStarts.count
+                fileRevision &+= 1
+                highlightedStyleKey = "\(fileRevision):\(scheme == .dark ? "d" : "l"):\(Double(fontSize))"
             } catch is CancellationError {
                 return
             } catch {
@@ -528,5 +578,224 @@ struct WorkspaceFileBrowserView: View {
             }
         }
         return raw.count > 200 ? String(raw.prefix(200)) + "…" : raw
+    }
+
+    private nonisolated static func truncateUTF8Preview(_ text: String, maxBytes: Int) -> String {
+        let utf8 = text.utf8
+        guard utf8.count > maxBytes else { return text }
+        var end = utf8.index(utf8.startIndex, offsetBy: maxBytes)
+        while end > utf8.startIndex && (utf8[end] & 0xC0) == 0x80 {
+            end = utf8.index(before: end)
+        }
+        return String(decoding: utf8[..<end], as: UTF8.self) + "\n\n… (truncated preview)"
+    }
+}
+
+private struct UncheckedAttributedBox: @unchecked Sendable {
+    let value: NSAttributedString
+}
+
+private struct WorkspaceCodeTextView: NSViewRepresentable {
+    let attributedText: NSAttributedString
+    let revision: UInt64
+    let lineStarts: [Int]
+    let showLineNumbers: Bool
+    let fontSize: Double
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+
+        let textView = NSTextView(usingTextLayoutManager: false)
+        textView.frame = .zero
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.usesFindBar = true
+        textView.isRichText = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.textContainerInset = NSSize(width: 12, height: 10)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = true
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = false
+        textView.layoutManager?.allowsNonContiguousLayout = true
+
+        scrollView.documentView = textView
+        scrollView.contentView.postsBoundsChangedNotifications = true
+
+        let ruler = WorkspaceLineNumberRulerView(scrollView: scrollView, textView: textView)
+        scrollView.verticalRulerView = ruler
+        scrollView.hasVerticalRuler = true
+        scrollView.rulersVisible = showLineNumbers
+
+        context.coordinator.bind(scrollView: scrollView, textView: textView, ruler: ruler)
+        applyContent(to: textView, ruler: ruler, scrollView: scrollView, coordinator: context.coordinator)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = context.coordinator.textView,
+              let ruler = context.coordinator.rulerView else { return }
+        if scrollView.rulersVisible != showLineNumbers {
+            scrollView.rulersVisible = showLineNumbers
+        }
+        applyContent(to: textView, ruler: ruler, scrollView: scrollView, coordinator: context.coordinator)
+    }
+
+    private func applyContent(
+        to textView: NSTextView,
+        ruler: WorkspaceLineNumberRulerView,
+        scrollView: NSScrollView,
+        coordinator: Coordinator
+    ) {
+        let attributedIdentity = ObjectIdentifier(attributedText)
+        let revisionChanged = coordinator.lastRevision != revision
+        let textChanged = coordinator.lastAttributedIdentity != attributedIdentity || revisionChanged
+        if textChanged {
+            coordinator.lastRevision = revision
+            coordinator.lastAttributedIdentity = attributedIdentity
+            textView.textStorage?.setAttributedString(attributedText)
+        }
+        ruler.update(lineStarts: lineStarts, fontSize: CGFloat(fontSize))
+        if revisionChanged {
+            textView.scroll(.zero)
+            ruler.needsDisplay = true
+        }
+        ModernScrollbarsManager.shared.patch(scrollView: scrollView)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        weak var textView: NSTextView?
+        weak var rulerView: WorkspaceLineNumberRulerView?
+        var lastRevision: UInt64 = .max
+        var lastAttributedIdentity: ObjectIdentifier?
+
+        func bind(scrollView: NSScrollView, textView: NSTextView, ruler: WorkspaceLineNumberRulerView) {
+            self.textView = textView
+            self.rulerView = ruler
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(clipBoundsDidChange(_:)),
+                name: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView
+            )
+        }
+
+        @objc private func clipBoundsDidChange(_ note: Notification) {
+            rulerView?.needsDisplay = true
+        }
+    }
+}
+
+@MainActor
+private final class WorkspaceLineNumberRulerView: NSRulerView {
+    private weak var textView: NSTextView?
+    private var lineStartUTF16Offsets: [Int] = [0]
+    private var rulerFont: NSFont = .monospacedSystemFont(ofSize: 11, weight: .regular)
+    private var lastLineCount: Int = 1
+    private var lastFontSize: CGFloat = 11
+
+    override var isOpaque: Bool { false }
+
+    init(scrollView: NSScrollView, textView: NSTextView) {
+        self.textView = textView
+        super.init(scrollView: scrollView, orientation: .verticalRuler)
+        self.clientView = textView
+        self.ruleThickness = 40
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(lineStarts: [Int], fontSize: CGFloat) {
+        let clampedFontSize = max(fontSize - 0.5, 10)
+        var changed = false
+        if lineStarts.count != lineStartUTF16Offsets.count || lineStarts != lineStartUTF16Offsets {
+            lineStartUTF16Offsets = lineStarts.isEmpty ? [0] : lineStarts
+            changed = true
+        }
+        if abs(lastFontSize - clampedFontSize) > 0.1 {
+            lastFontSize = clampedFontSize
+            rulerFont = .monospacedSystemFont(ofSize: clampedFontSize, weight: .regular)
+            changed = true
+        }
+        let lineCount = max(lineStartUTF16Offsets.count, 1)
+        if changed || lineCount != lastLineCount {
+            lastLineCount = lineCount
+            let digits = max(String(lineCount).count, 2)
+            ruleThickness = max(36, ceil(CGFloat(digits) * (clampedFontSize * 0.64)) + 20)
+            needsDisplay = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        renderLineNumbers(in: dirtyRect)
+    }
+
+    private func renderLineNumbers(in rect: NSRect) {
+        guard let textView,
+              let scrollView,
+              let layoutManager = textView.layoutManager,
+              let textContainer = textView.textContainer else { return }
+
+        NSColor.separatorColor.withAlphaComponent(0.28).setFill()
+        NSRect(x: bounds.maxX - 0.7, y: rect.minY, width: 0.7, height: rect.height).fill()
+
+        let visibleRect = scrollView.contentView.bounds
+        let origin = textView.textContainerOrigin
+        let textVisibleRect = visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let glyphRange = layoutManager.glyphRange(forBoundingRect: textVisibleRect, in: textContainer)
+        guard glyphRange.length > 0 else { return }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: rulerFont,
+            .foregroundColor: NSColor.quaternaryLabelColor,
+        ]
+
+        let offsets = lineStartUTF16Offsets
+        let boundsWidth = bounds.width
+        let originY = origin.y
+        let visibleMinY = visibleRect.minY
+        layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { _, usedRect, _, lineGlyphRange, _ in
+            let charRange = layoutManager.characterRange(forGlyphRange: lineGlyphRange, actualGlyphRange: nil)
+            let (lineNumber, isStart) = Self.lineStartInfo(forUTF16Location: charRange.location, in: offsets)
+            guard isStart else { return }
+            let label = "\(lineNumber)" as NSString
+            let size = label.size(withAttributes: attrs)
+            let y = usedRect.minY + originY - visibleMinY + (usedRect.height - size.height) * 0.5
+            let x = boundsWidth - size.width - 10
+            label.draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
+        }
+    }
+
+    private static func lineStartInfo(forUTF16Location loc: Int, in offsets: [Int]) -> (lineNumber: Int, isLineStart: Bool) {
+        var lo = 0
+        var hi = offsets.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1
+            if offsets[mid] <= loc {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return (lo + 1, offsets[lo] == loc)
     }
 }

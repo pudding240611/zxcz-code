@@ -8,10 +8,6 @@ struct ApprovalsInboxSheet: View {
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
-    private var projectTitles: [String: String] {
-        Dictionary(uniqueKeysWithValues: store.sidebar.projects.map { ($0.id, $0.title) })
-    }
-
     private var pendingThreads: [FfiThreadRow] {
         store.sidebar.threads.filter { !$0.archived && $0.pendingRequestId != nil }
     }
@@ -78,7 +74,7 @@ struct ApprovalsInboxSheet: View {
                                             .background(Color.orange.opacity(0.14), in: Capsule())
                                     }
                                     HStack(spacing: 6) {
-                                        if let proj = projectTitles[thread.projectId], !proj.isEmpty {
+                                        if let proj = store.projectsById[thread.projectId]?.title, !proj.isEmpty {
                                             Text(proj)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)

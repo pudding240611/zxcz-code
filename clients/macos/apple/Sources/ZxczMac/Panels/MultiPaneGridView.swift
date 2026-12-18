@@ -23,24 +23,33 @@ struct MultiPaneGridView: View {
         }
     }
 
-    private func resolvedThread(for slot: Int) -> FfiThreadRow? {
+    private func resolvedThread(
+        for slot: Int,
+        autoPool: [FfiThreadRow]
+    ) -> FfiThreadRow? {
         if let pinnedId = pinnedSlotIds[slot],
-           let found = store.sidebar.threads.first(where: { $0.id == pinnedId && !$0.archived }) {
+           let found = store.threadsById[pinnedId],
+           !found.archived {
             return found
         }
-        let used = Set(pinnedSlotIds.values)
-        let pool = candidateThreads.filter { !used.contains($0.id) }
         let autoIndex = (0..<slot).filter { pinnedSlotIds[$0] == nil }.count
-        return autoIndex < pool.count ? pool[autoIndex] : nil
+        return autoIndex < autoPool.count ? autoPool[autoIndex] : nil
     }
 
     var body: some View {
+        let candidates = candidateThreads
+        let usedPinnedIds = Set(pinnedSlotIds.values)
+        let autoPool = candidates.filter { !usedPinnedIds.contains($0.id) }
+        let counts = candidates.reduce(into: (live: 0, pending: 0)) { acc, t in
+            if t.isLiveRun { acc.live += 1 }
+            if t.pendingRequestId != nil { acc.pending += 1 }
+        }
+        let liveCount = counts.live
+        let pendingCount = counts.pending
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Label("Multi-Pane Monitor", systemImage: "square.grid.2x2")
                     .font(.system(size: 14, weight: .semibold))
-                let liveCount = store.sidebar.threads.filter { !$0.archived && $0.isLiveRun }.count
-                let pendingCount = store.sidebar.threads.filter { !$0.archived && $0.pendingRequestId != nil }.count
                 if liveCount > 0 {
                     Label("\(liveCount) running", systemImage: "bolt.fill")
                         .font(.caption.weight(.medium))
@@ -94,12 +103,13 @@ struct MultiPaneGridView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(0..<slotCount, id: \.self) { slot in
+                        let slotThread = resolvedThread(for: slot, autoPool: autoPool)
                         GridThreadCard(
                             slot: slot,
-                            thread: resolvedThread(for: slot),
-                            allThreads: candidateThreads,
+                            thread: slotThread,
+                            allThreads: candidates,
                             projectTitle: { pid in
-                                store.sidebar.projects.first(where: { $0.id == pid })?.title ?? "Project"
+                                store.projectsById[pid]?.title ?? "Project"
                             },
                             onPickThread: { tid in
                                 pinnedSlotIds[slot] = tid
@@ -120,7 +130,7 @@ struct MultiPaneGridView: View {
                                 )
                             }
                         )
-                        .id(resolvedThread(for: slot)?.id ?? "empty-\(slot)")
+                        .id(slotThread?.id ?? "empty-\(slot)")
                     }
                 }
                 .padding(14)
@@ -261,7 +271,9 @@ private struct GridThreadCard: View {
                             .foregroundStyle(.tertiary)
                         Spacer()
                         if thread.isLiveRun {
-                            ProgressView().controlSize(.mini)
+                            Circle()
+                                .fill(theme.doneGreen)
+                                .frame(width: 6.5, height: 6.5)
                         }
                     }
 

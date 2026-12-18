@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -529,8 +530,7 @@ pub enum ThreadStreamItem {
     },
     Event {
         sequence: u64,
-        event_type: String,
-        event: Box<RawValue>,
+        event: DomainEvent,
     },
     UnknownEvent {
         sequence: u64,
@@ -546,8 +546,9 @@ impl ThreadStreamItem {
     pub fn from_raw(raw: Box<RawValue>) -> Result<Self, serde_json::Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Peek {
-            kind: String,
+        struct Peek<'a> {
+            #[serde(borrow)]
+            kind: Cow<'a, str>,
             #[serde(default)]
             snapshot_sequence: Option<u64>,
             #[serde(default)]
@@ -561,17 +562,12 @@ impl ThreadStreamItem {
             #[serde(default)]
             latest_local_turn_ordinal: Option<i64>,
             #[serde(default)]
-            event: Option<Box<RawValue>>,
+            event: Option<DomainEvent>,
             #[serde(default)]
             event_type: Option<String>,
         }
-        #[derive(Deserialize)]
-        struct EventTypePeek {
-            #[serde(rename = "type")]
-            event_type: String,
-        }
-        let p: Peek = serde_json::from_str(raw.get())?;
-        Ok(match p.kind.as_str() {
+        let p: Peek<'_> = serde_json::from_str(raw.get())?;
+        Ok(match p.kind.as_ref() {
             "synchronized" => Self::Synchronized,
             "snapshot" => Self::Snapshot {
                 snapshot_sequence: p
@@ -588,12 +584,10 @@ impl ThreadStreamItem {
                 let event = p
                     .event
                     .ok_or_else(|| serde::de::Error::missing_field("event"))?;
-                let et: EventTypePeek = serde_json::from_str(event.get())?;
                 Self::Event {
                     sequence: p
                         .sequence
                         .ok_or_else(|| serde::de::Error::missing_field("sequence"))?,
-                    event_type: et.event_type,
                     event,
                 }
             }

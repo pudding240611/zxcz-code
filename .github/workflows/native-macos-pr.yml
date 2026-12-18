@@ -74,6 +74,10 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Panels/TerminalSessionController.swift \
             Tests/TerminalSession/main.swift -o "$RUNNER_TEMP/terminal-session-check"
           "$RUNNER_TEMP/terminal-session-check"
+          swiftc -O -g -swift-version 5 Sources/ZxczMac/Theme/CodeSyntaxHighlighter.swift \
+            Tests/CodeSyntaxHighlighter/main.swift \
+            -framework AppKit -framework SwiftUI -o "$RUNNER_TEMP/syntax-highlighter-check"
+          "$RUNNER_TEMP/syntax-highlighter-check"
           swiftc -swift-version 5 Sources/ZxczMac/Panels/ManagedStreamController.swift \
             Tests/ManagedStream/main.swift -o "$RUNNER_TEMP/managed-stream-check"
           "$RUNNER_TEMP/managed-stream-check"
@@ -174,11 +178,13 @@ jobs:
             "$s/Transcript/TranscriptTableView.swift" \
             Tests/TranscriptTable/main.swift \
             -o "$RUNNER_TEMP/transcript-table-check"
-          if ! "$RUNNER_TEMP/transcript-table-check"; then
-            status=$?
-            for report in "$HOME"/Library/Logs/DiagnosticReports/transcript-table-check*; do
+          status=0
+          "$RUNNER_TEMP/transcript-table-check" || status=$?
+          if [[ "$status" -ne 0 ]]; then
+            sleep 2
+            for report in "$HOME"/Library/Logs/DiagnosticReports/transcript-table-check* /Library/Logs/DiagnosticReports/transcript-table-check*; do
               if [[ -f "$report" ]]; then
-                head -n 160 "$report" >&2
+                head -n 220 "$report" >&2
               fi
             done
             exit "$status"

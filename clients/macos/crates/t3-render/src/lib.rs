@@ -77,18 +77,37 @@ pub struct ParsedDiff {
     pub truncated: bool,
 }
 
-/// Parses CommonMark + GFM Markdown into flat UniFFI-friendly styled blocks.
-pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
-    if input.trim().is_empty() {
-        return Vec::new();
-    }
+#[derive(Debug, Clone, Copy)]
+struct TopBlockBoundary {
+    start: usize,
+    end: usize,
+    is_list: bool,
+    blocks_len: usize,
+}
+
+fn markdown_options() -> Options {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_TABLES);
+    opts
+}
 
-    let parser = Parser::new_ext(input, opts);
+/// Parses CommonMark + GFM Markdown into flat UniFFI-friendly styled blocks.
+pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
+    parse_markdown_internal(input).0
+}
+
+fn parse_markdown_internal(input: &str) -> (Vec<RenderedBlock>, Option<(usize, usize)>) {
+    if input.trim().is_empty() {
+        return (Vec::new(), None);
+    }
+    let parser = Parser::new_ext(input, markdown_options()).into_offset_iter();
     let mut blocks: Vec<RenderedBlock> = Vec::new();
+    let mut boundaries: Vec<TopBlockBoundary> = Vec::new();
+    let mut top_depth: usize = 0;
+    let mut current_top_start: usize = 0;
+    let mut current_top_is_list = false;
 
     let mut spans: Vec<StyledSpan> = Vec::new();
     let mut bold_depth: usize = 0;
@@ -129,166 +148,184 @@ pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
         }
     };
 
-    for event in parser {
+    for (event, range) in parser {
         match event {
-            Event::Start(tag) => match tag {
-                Tag::Heading { level, .. } => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                    heading_level = Some(level as u8);
+            Event::Start(tag) => {
+                if top_depth == 0 {
+                    current_top_start = range.start;
+                    current_top_is_list = matches!(tag, Tag::List(_));
                 }
-                Tag::Paragraph => {}
-                Tag::BlockQuote(_) => {
-                    in_quote += 1;
-                }
-                Tag::CodeBlock(kind) => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                    let lang = match kind {
-                        CodeBlockKind::Fenced(info) => {
-                            let first = info.split_whitespace().next().unwrap_or("").trim();
-                            if first.is_empty() {
-                                None
-                            } else {
-                                Some(first.to_string())
+                top_depth += 1;
+                match tag {
+                    Tag::Heading { level, .. } => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                        heading_level = Some(level as u8);
+                    }
+                    Tag::Paragraph => {}
+                    Tag::BlockQuote(_) => {
+                        in_quote += 1;
+                    }
+                    Tag::CodeBlock(kind) => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                        let lang = match kind {
+                            CodeBlockKind::Fenced(info) => {
+                                let first = info.split_whitespace().next().unwrap_or("").trim();
+                                if first.is_empty() {
+                                    None
+                                } else {
+                                    Some(first.to_string())
+                                }
                             }
+                            CodeBlockKind::Indented => None,
+                        };
+                        code_block = Some((lang, String::new()));
+                    }
+                    Tag::List(start) => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                        list_stack.push(start);
+                    }
+                    Tag::Item => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                        in_list_item = true;
+                        active_list_index = list_stack.last_mut().and_then(|opt| {
+                            opt.as_mut().map(|n| {
+                                let cur = *n;
+                                *n += 1;
+                                cur as u32
+                            })
+                        });
+                    }
+                    Tag::Strong => bold_depth += 1,
+                    Tag::Emphasis => italic_depth += 1,
+                    Tag::Strikethrough => strike_depth += 1,
+                    Tag::Link { dest_url, .. } => link_stack.push(dest_url.to_string()),
+                    _ => {}
+                }
+            }
+            Event::End(tag_end) => {
+                top_depth = top_depth.saturating_sub(1);
+                match tag_end {
+                    TagEnd::Heading(_) => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                        heading_level = None;
+                    }
+                    TagEnd::Paragraph => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                    }
+                    TagEnd::BlockQuote(_) => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                        in_quote = in_quote.saturating_sub(1);
+                    }
+                    TagEnd::CodeBlock => {
+                        if let Some((language, mut code)) = code_block.take() {
+                            if code.ends_with('\n') {
+                                code.pop();
+                            }
+                            blocks.push(RenderedBlock::CodeBlock { language, code });
                         }
-                        CodeBlockKind::Indented => None,
-                    };
-                    code_block = Some((lang, String::new()));
+                    }
+                    TagEnd::List(_) => {
+                        list_stack.pop();
+                    }
+                    TagEnd::Item => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                        in_list_item = false;
+                        active_list_index = None;
+                    }
+                    TagEnd::Strong => bold_depth = bold_depth.saturating_sub(1),
+                    TagEnd::Emphasis => italic_depth = italic_depth.saturating_sub(1),
+                    TagEnd::Strikethrough => strike_depth = strike_depth.saturating_sub(1),
+                    TagEnd::Link => {
+                        link_stack.pop();
+                    }
+                    TagEnd::TableHead | TagEnd::TableRow => {
+                        flush_spans(
+                            &mut blocks,
+                            &mut spans,
+                            heading_level,
+                            in_quote,
+                            in_list_item,
+                            active_list_index,
+                        );
+                    }
+                    TagEnd::TableCell => {
+                        push_span(
+                            &mut spans,
+                            " | ",
+                            false,
+                            false,
+                            false,
+                            false,
+                            None,
+                        );
+                    }
+                    _ => {}
                 }
-                Tag::List(start) => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                    list_stack.push(start);
-                }
-                Tag::Item => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                    in_list_item = true;
-                    active_list_index = list_stack.last_mut().and_then(|opt| {
-                        opt.as_mut().map(|n| {
-                            let cur = *n;
-                            *n += 1;
-                            cur as u32
-                        })
+                if top_depth == 0 {
+                    boundaries.push(TopBlockBoundary {
+                        start: current_top_start,
+                        end: range.end,
+                        is_list: current_top_is_list,
+                        blocks_len: blocks.len(),
                     });
                 }
-                Tag::Strong => bold_depth += 1,
-                Tag::Emphasis => italic_depth += 1,
-                Tag::Strikethrough => strike_depth += 1,
-                Tag::Link { dest_url, .. } => link_stack.push(dest_url.to_string()),
-                _ => {}
-            },
-            Event::End(tag_end) => match tag_end {
-                TagEnd::Heading(_) => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                    heading_level = None;
-                }
-                TagEnd::Paragraph => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                }
-                TagEnd::BlockQuote(_) => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                    in_quote = in_quote.saturating_sub(1);
-                }
-                TagEnd::CodeBlock => {
-                    if let Some((language, mut code)) = code_block.take() {
-                        if code.ends_with('\n') {
-                            code.pop();
-                        }
-                        blocks.push(RenderedBlock::CodeBlock { language, code });
-                    }
-                }
-                TagEnd::List(_) => {
-                    list_stack.pop();
-                }
-                TagEnd::Item => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                    in_list_item = false;
-                    active_list_index = None;
-                }
-                TagEnd::Strong => bold_depth = bold_depth.saturating_sub(1),
-                TagEnd::Emphasis => italic_depth = italic_depth.saturating_sub(1),
-                TagEnd::Strikethrough => strike_depth = strike_depth.saturating_sub(1),
-                TagEnd::Link => {
-                    link_stack.pop();
-                }
-                TagEnd::TableHead | TagEnd::TableRow => {
-                    flush_spans(
-                        &mut blocks,
-                        &mut spans,
-                        heading_level,
-                        in_quote,
-                        in_list_item,
-                        active_list_index,
-                    );
-                }
-                TagEnd::TableCell => {
-                    push_span(
-                        &mut spans,
-                        " | ",
-                        false,
-                        false,
-                        false,
-                        false,
-                        None,
-                    );
-                }
-                _ => {}
-            },
+            }
             Event::Text(text) => {
                 if let Some((_, ref mut buf)) = code_block {
                     buf.push_str(&text);
@@ -300,7 +337,7 @@ pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
                         italic_depth > 0,
                         false,
                         strike_depth > 0,
-                        link_stack.last().cloned(),
+                        link_stack.last().map(String::as_str),
                     );
                 }
             }
@@ -312,7 +349,7 @@ pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
                     italic_depth > 0,
                     true,
                     strike_depth > 0,
-                    link_stack.last().cloned(),
+                    link_stack.last().map(String::as_str),
                 );
             }
             Event::SoftBreak => {
@@ -326,7 +363,7 @@ pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
                         italic_depth > 0,
                         false,
                         strike_depth > 0,
-                        link_stack.last().cloned(),
+                        link_stack.last().map(String::as_str),
                     );
                 }
             }
@@ -341,7 +378,7 @@ pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
                         italic_depth > 0,
                         false,
                         strike_depth > 0,
-                        link_stack.last().cloned(),
+                        link_stack.last().map(String::as_str),
                     );
                 }
             }
@@ -366,6 +403,14 @@ pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
                     active_list_index,
                 );
                 blocks.push(RenderedBlock::ThematicBreak);
+                if top_depth == 0 {
+                    boundaries.push(TopBlockBoundary {
+                        start: range.start,
+                        end: range.end,
+                        is_list: false,
+                        blocks_len: blocks.len(),
+                    });
+                }
             }
             _ => {}
         }
@@ -379,7 +424,51 @@ pub fn parse_markdown(input: &str) -> Vec<RenderedBlock> {
         in_list_item,
         active_list_index,
     );
-    blocks
+    let checkpoint = select_safe_checkpoint(input, &boundaries);
+    (blocks, checkpoint)
+}
+
+fn select_safe_checkpoint(input: &str, boundaries: &[TopBlockBoundary]) -> Option<(usize, usize)> {
+    if boundaries.len() < 2 {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    for i in (0..=(boundaries.len() - 2)).rev() {
+        if boundaries[i].is_list {
+            continue;
+        }
+        let next_start = line_start_before(bytes, boundaries[i + 1].start);
+        if next_start > boundaries[i].start
+            && next_start >= boundaries[i].end
+            && input.is_char_boundary(next_start)
+            && ends_with_blank_line(&bytes[..next_start])
+        {
+            return Some((next_start, boundaries[i].blocks_len));
+        }
+    }
+    None
+}
+
+fn line_start_before(bytes: &[u8], mut offset: usize) -> usize {
+    while offset > 0 && matches!(bytes[offset - 1], b' ' | b'\t') {
+        offset -= 1;
+    }
+    offset
+}
+
+fn ends_with_blank_line(prefix: &[u8]) -> bool {
+    let mut i = prefix.len();
+    if i == 0 || prefix[i - 1] != b'\n' {
+        return false;
+    }
+    i -= 1;
+    if i > 0 && prefix[i - 1] == b'\r' {
+        i -= 1;
+    }
+    while i > 0 && matches!(prefix[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    i > 0 && prefix[i - 1] == b'\n'
 }
 
 fn push_span(
@@ -389,7 +478,7 @@ fn push_span(
     italic: bool,
     code: bool,
     strikethrough: bool,
-    link_url: Option<String>,
+    link_url: Option<&str>,
 ) {
     if text.is_empty() {
         return;
@@ -399,7 +488,7 @@ fn push_span(
         && last.italic == italic
         && last.code == code
         && last.strikethrough == strikethrough
-        && last.link_url == link_url
+        && last.link_url.as_deref() == link_url
     {
         last.text.push_str(text);
         return;
@@ -410,7 +499,7 @@ fn push_span(
         italic,
         code,
         strikethrough,
-        link_url,
+        link_url: link_url.map(str::to_owned),
     });
 }
 
@@ -505,11 +594,12 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
                 && let Some((old, new)) = hunk_ranges(line)
             {
                 if let Some(file) = slot {
+                    let estimated_lines = old.left.max(new.left).min(1_024) as usize;
                     file.hunks.push(DiffHunk {
                         header: line.to_owned(),
                         old_start: old.next,
                         new_start: new.next,
-                        lines: Vec::new(),
+                        lines: Vec::with_capacity(estimated_lines),
                     });
                 }
                 state = State::Hunk(old, new);
@@ -686,32 +776,232 @@ fn hunk_line(line: &str, old: &mut HunkRange, new: &mut HunkRange) -> Option<Dif
     })
 }
 
-/// Content-hashed cache for rendered Markdown blocks so 30Hz streaming only re-parses active rows.
-#[derive(Default)]
-pub struct RenderCache {
-    entries: HashMap<String, (u64, Vec<RenderedBlock>)>,
+const DEFAULT_RENDER_CACHE_CAPACITY: usize = 1_024;
+const NONE_LRU_IDX: usize = usize::MAX;
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+struct CachedRenderEntry {
+    full_hash: u64,
+    full_len: usize,
+    reparse_offset: usize,
+    reparse_prefix_hash: u64,
+    has_link_ref_marker: bool,
+    frozen_blocks: Vec<RenderedBlock>,
+    blocks: Vec<RenderedBlock>,
+    #[cfg(test)]
+    last_reparse_offset: usize,
 }
 
-impl RenderCache {
-    pub fn get_or_parse(&mut self, item_id: &str, markdown: &str) -> Vec<RenderedBlock> {
-        let hash = fnv1a_64(markdown.as_bytes());
-        if let Some((cached_hash, blocks)) = self.entries.get(item_id)
-            && *cached_hash == hash
-        {
-            return blocks.clone();
-        }
-        let parsed = parse_markdown(markdown);
-        if self.entries.len() > 2_048 {
-            self.entries.clear();
-        }
-        self.entries
-            .insert(item_id.to_string(), (hash, parsed.clone()));
-        parsed
+struct LruSlot {
+    key: String,
+    prev: usize,
+    next: usize,
+    entry: CachedRenderEntry,
+}
+
+/// Content-hashed incremental Markdown cache with O(1) LRU eviction so streaming only re-parses active tail blocks.
+pub struct RenderCache {
+    index: HashMap<String, usize>,
+    slots: Vec<LruSlot>,
+    head: usize,
+    tail: usize,
+    max_entries: usize,
+}
+
+impl Default for RenderCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_RENDER_CACHE_CAPACITY)
     }
 }
 
+impl RenderCache {
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            head: NONE_LRU_IDX,
+            tail: NONE_LRU_IDX,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn get_or_parse(&mut self, item_id: &str, markdown: &str) -> Vec<RenderedBlock> {
+        let bytes = markdown.as_bytes();
+
+        if let Some(&idx) = self.index.get(item_id) {
+            let entry = &self.slots[idx].entry;
+            let can_append = bytes.len() >= entry.full_len
+                && !entry.has_link_ref_marker
+                && entry.reparse_offset > 0
+                && entry.reparse_offset <= bytes.len()
+                && markdown.is_char_boundary(entry.reparse_offset);
+
+            if can_append {
+                let prefix_hash = fnv1a_64(&bytes[..entry.reparse_offset]);
+                if prefix_hash == entry.reparse_prefix_hash {
+                    let full_hash = fnv1a_64_continue(prefix_hash, &bytes[entry.reparse_offset..]);
+                    if bytes.len() == entry.full_len && full_hash == entry.full_hash {
+                        let cached = entry.blocks.clone();
+                        self.move_to_front(idx);
+                        return cached;
+                    }
+                    let scan_from = entry.full_len.saturating_sub(1);
+                    if !contains_bracket_colon(&bytes[scan_from..]) {
+                        let reparse_from = entry.reparse_offset;
+                        let tail = &markdown[reparse_from..];
+                        let (tail_blocks, checkpoint) = parse_markdown_internal(tail);
+                        let mut blocks =
+                            Vec::with_capacity(entry.frozen_blocks.len() + tail_blocks.len());
+                        blocks.extend(entry.frozen_blocks.iter().cloned());
+                        blocks.extend(tail_blocks);
+
+                        let entry_mut = &mut self.slots[idx].entry;
+                        entry_mut.full_hash = full_hash;
+                        entry_mut.full_len = bytes.len();
+                        #[cfg(test)]
+                        {
+                            entry_mut.last_reparse_offset = reparse_from;
+                        }
+                        if let Some((rel_next, tail_frozen_len)) = checkpoint {
+                            let new_reparse = reparse_from + rel_next;
+                            let total_frozen = entry_mut.frozen_blocks.len() + tail_frozen_len;
+                            entry_mut.frozen_blocks.clear();
+                            entry_mut
+                                .frozen_blocks
+                                .extend(blocks[..total_frozen].iter().cloned());
+                            entry_mut.reparse_offset = new_reparse;
+                            entry_mut.reparse_prefix_hash = fnv1a_64_continue(
+                                prefix_hash,
+                                &bytes[reparse_from..new_reparse],
+                            );
+                        }
+                        entry_mut.blocks = blocks.clone();
+                        self.move_to_front(idx);
+                        return blocks;
+                    }
+                }
+            }
+
+            let hash = fnv1a_64(bytes);
+            let entry = &self.slots[idx].entry;
+            if bytes.len() == entry.full_len && hash == entry.full_hash {
+                let cached = entry.blocks.clone();
+                self.move_to_front(idx);
+                return cached;
+            }
+
+            let next_entry = build_entry(markdown, bytes, hash);
+            let blocks = next_entry.blocks.clone();
+            self.slots[idx].entry = next_entry;
+            self.move_to_front(idx);
+            return blocks;
+        }
+
+        let hash = fnv1a_64(bytes);
+        let entry = build_entry(markdown, bytes, hash);
+        let blocks = entry.blocks.clone();
+        self.insert_new(item_id.to_string(), entry);
+        blocks
+    }
+
+    #[cfg(test)]
+    pub fn last_reparse_offset(&self, item_id: &str) -> Option<usize> {
+        self.index
+            .get(item_id)
+            .map(|&idx| self.slots[idx].entry.last_reparse_offset)
+    }
+
+    fn insert_new(&mut self, key: String, entry: CachedRenderEntry) {
+        if self.slots.len() >= self.max_entries {
+            let lru_idx = self.tail;
+            debug_assert_ne!(lru_idx, NONE_LRU_IDX);
+            let old_key = std::mem::replace(&mut self.slots[lru_idx].key, key.clone());
+            self.index.remove(&old_key);
+            self.slots[lru_idx].entry = entry;
+            self.index.insert(key, lru_idx);
+            self.move_to_front(lru_idx);
+            return;
+        }
+
+        let idx = self.slots.len();
+        self.slots.push(LruSlot {
+            key: key.clone(),
+            prev: NONE_LRU_IDX,
+            next: self.head,
+            entry,
+        });
+        if self.head != NONE_LRU_IDX {
+            self.slots[self.head].prev = idx;
+        }
+        self.head = idx;
+        if self.tail == NONE_LRU_IDX {
+            self.tail = idx;
+        }
+        self.index.insert(key, idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == idx {
+            return;
+        }
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        if prev != NONE_LRU_IDX {
+            self.slots[prev].next = next;
+        }
+        if next != NONE_LRU_IDX {
+            self.slots[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.slots[idx].prev = NONE_LRU_IDX;
+        self.slots[idx].next = self.head;
+        if self.head != NONE_LRU_IDX {
+            self.slots[self.head].prev = idx;
+        }
+        self.head = idx;
+        if self.tail == NONE_LRU_IDX {
+            self.tail = idx;
+        }
+    }
+}
+
+fn build_entry(markdown: &str, bytes: &[u8], full_hash: u64) -> CachedRenderEntry {
+    let has_link_ref_marker = contains_bracket_colon(bytes);
+    let (blocks, checkpoint) = parse_markdown_internal(markdown);
+    let (reparse_offset, frozen_blocks, reparse_prefix_hash) = if has_link_ref_marker {
+        (0, Vec::new(), FNV1A_OFFSET_BASIS)
+    } else if let Some((offset, frozen_len)) = checkpoint {
+        (
+            offset,
+            blocks[..frozen_len].to_vec(),
+            fnv1a_64(&bytes[..offset]),
+        )
+    } else {
+        (0, Vec::new(), FNV1A_OFFSET_BASIS)
+    };
+    CachedRenderEntry {
+        full_hash,
+        full_len: bytes.len(),
+        reparse_offset,
+        reparse_prefix_hash,
+        has_link_ref_marker,
+        frozen_blocks,
+        blocks,
+        #[cfg(test)]
+        last_reparse_offset: 0,
+    }
+}
+
+fn contains_bracket_colon(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|w| w == b"]:")
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_64_continue(FNV1A_OFFSET_BASIS, bytes)
+}
+
+fn fnv1a_64_continue(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
@@ -988,5 +1278,64 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(a, b);
         let c = cache.get_or_parse("item-1", "Hello world");
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn incremental_streaming_matches_full_parse_across_tricky_markdown() {
+        let doc = concat!(
+            "# Architecture Notes\n\n",
+            "Intro paragraph with **bold**, *italic*, and `code`.\n\n",
+            "> Quote line 1\n> quote continuation\n\n",
+            "```rust\nfn hello() -> &'static str { \"world\" }\n```\n\n",
+            "1. First ordered item\n\n",
+            "2. Second loose ordered item\n\n",
+            "1. Third auto-numbered item\n\n",
+            "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n\n",
+            "Setext heading\n===\n\n",
+            "中文 🚀 multi-byte paragraph with [inline link](https://example.com) and trailing tokens."
+        );
+
+        let mut cache = RenderCache::default();
+        let mut prefix = String::new();
+        for ch in doc.chars() {
+            prefix.push(ch);
+            let incremental = cache.get_or_parse("stream-tricky", &prefix);
+            let full = parse_markdown(&prefix);
+            assert_eq!(
+                incremental, full,
+                "mismatch at prefix len {}:\n{:?}",
+                prefix.len(),
+                prefix
+            );
+        }
+        assert!(
+            cache.last_reparse_offset("stream-tricky").unwrap_or(0) > 0,
+            "expected multi-block stream to advance reparse offset"
+        );
+    }
+
+    #[test]
+    fn incremental_cache_invalidates_on_reference_link_definitions() {
+        let part1 = "Paragraph referencing [ref].\n\nSecond paragraph.\n\nThird paragraph.";
+        let part2 = "\n\n[ref]: https://example.com";
+        let full = format!("{part1}{part2}");
+
+        let mut cache = RenderCache::default();
+        assert_eq!(cache.get_or_parse("ref-doc", part1), parse_markdown(part1));
+        assert_eq!(cache.get_or_parse("ref-doc", &full), parse_markdown(&full));
+    }
+
+    #[test]
+    fn render_cache_lru_evicts_least_recently_used_entry() {
+        let mut cache = RenderCache::with_capacity(2);
+        let _ = cache.get_or_parse("a", "# Alpha");
+        let _ = cache.get_or_parse("b", "# Beta");
+        // Touch "a" so "b" becomes LRU.
+        let _ = cache.get_or_parse("a", "# Alpha");
+        // Inserting "c" must evict "b", while "a" keeps its entry.
+        let _ = cache.get_or_parse("c", "# Gamma");
+        assert!(cache.index.contains_key("a"));
+        assert!(!cache.index.contains_key("b"));
+        assert!(cache.index.contains_key("c"));
     }
 }
