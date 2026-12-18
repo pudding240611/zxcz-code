@@ -183,6 +183,33 @@ extension ClientStore {
         }
     }
 
+    func snoozeThread(_ threadId: String, until date: Date) async throws {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.snooze",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+            "until": iso.string(from: date),
+        ])
+    }
+
+    func unsnoozeThread(_ threadId: String) async throws {
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.unsnooze",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+        ])
+    }
+
+    func markThreadUnread(_ threadId: String) async throws {
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.mark-unread",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+        ])
+    }
+
     func setActiveThreadRuntimeMode(_ mode: String) {
         guard let tid = selectedThreadId else { return }
         let core = self.core

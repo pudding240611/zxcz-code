@@ -7,9 +7,15 @@ private extension WorkbenchSession {
 }
 
 private enum SessionSurface: String, CaseIterable, Identifiable {
-    case conversation, changes
+    case conversation, changes, files
     var id: Self { self }
-    var label: LocalizedStringKey { self == .conversation ? "Conversation" : "Changes" }
+    var label: LocalizedStringKey {
+        switch self {
+        case .conversation: return "Conversation"
+        case .changes: return "Changes"
+        case .files: return "Files"
+        }
+    }
 }
 
 struct RemoteWorkbenchView: View {
@@ -581,6 +587,24 @@ private struct WorkspaceSessionPane: View {
                 )
                 .id("\(visit.id.uuidString):\(resolvedWorkspaceRoot ?? "")")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .files:
+                if let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId) {
+                    let row = store.sidebar.threads.first(where: { $0.id == threadId })
+                    let effectiveCwd = row?.worktreePath.flatMap { $0.isEmpty ? nil : $0 } ?? resolvedWorkspaceRoot
+                    WorkspaceFileBrowserView(cwd: effectiveCwd) { path in
+                        let current = owns(visit) ? draft.text : ""
+                        let sep = current.isEmpty || current.hasSuffix(" ") || current.hasSuffix("\n") ? "" : " "
+                        let updated = "\(current)\(sep)@\(path) "
+                        if isPrimary { store.editDraft(updated, on: visit) }
+                        else { store.editSecondaryDraft(updated, on: visit) }
+                        surface = .conversation
+                    }
+                    .id("\(visit.id.uuidString):files:\(effectiveCwd)")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView("Files Unavailable", systemImage: "folder", description: Text("This thread's project has no local workspace root."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
 
             if thread.pendingRequests.count > 1 {

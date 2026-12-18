@@ -1,0 +1,410 @@
+import AppKit
+import SwiftUI
+
+/// Native project file browser, code search, and syntax-highlighted file preview (`#293`).
+struct WorkspaceFileBrowserView: View {
+    @Environment(ClientStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
+
+    let cwd: String
+    let onMentionInChat: (String) -> Void
+
+    enum LeftMode: String, CaseIterable, Identifiable {
+        case browse = "Files"
+        case search = "Search"
+        var id: Self { self }
+    }
+
+    struct EntryItem: Identifiable, Hashable {
+        var id: String { path }
+        let path: String
+        let name: String
+        let isDirectory: Bool
+    }
+
+    struct SearchHit: Identifiable, Hashable {
+        var id: String { "\(path):\(line):\(preview.prefix(24))" }
+        let path: String
+        let line: Int
+        let preview: String
+    }
+
+    @State private var leftMode: LeftMode = .browse
+    @State private var currentDir: String = ""
+    @State private var entries: [EntryItem] = []
+    @State private var isLoadingEntries = false
+    @State private var entriesError: String?
+
+    @State private var searchQuery: String = ""
+    @State private var searchHits: [SearchHit] = []
+    @State private var isSearching = false
+
+    @State private var selectedFilePath: String?
+    @State private var fileContents: String?
+    @State private var fileByteLength: Int = 0
+    @State private var isLoadingFile = false
+    @State private var fileError: String?
+    @State private var copied = false
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+    private var prefs: MacPreferences { MacPreferences.shared }
+
+    var body: some View {
+        HSplitView {
+            leftPane
+                .frame(minWidth: 230, idealWidth: 270, maxWidth: 380)
+            rightPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(theme.bgApp)
+        .onAppear { loadDirectory("") }
+        .onChange(of: cwd) { _, _ in
+            currentDir = ""
+            selectedFilePath = nil
+            fileContents = nil
+            loadDirectory("")
+        }
+    }
+
+    private var leftPane: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Picker("Mode", selection: $leftMode) {
+                    ForEach(LeftMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+
+                if leftMode == .browse {
+                    Button {
+                        loadDirectory(currentDir)
+                    } label: {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Refresh folder")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(theme.bgHeader)
+
+            Divider().opacity(0.6)
+
+            if leftMode == .browse {
+                breadcrumbBar
+                Divider().opacity(0.4)
+                if isLoadingEntries && entries.isEmpty {
+                    ProgressView("Loading files…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let entriesError {
+                    ContentUnavailableView("Cannot Browse", systemImage: "folder.badge.questionmark", description: Text(entriesError))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if entries.isEmpty {
+                    ContentUnavailableView("Empty Folder", systemImage: "folder", description: Text("No files in this directory."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(entries) { entry in
+                        Button {
+                            if entry.isDirectory {
+                                loadDirectory(entry.path)
+                            } else {
+                                openFile(entry.path)
+                            }
+                        } label: {
+                            HStack(spacing: 7) {
+                                if entry.isDirectory {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(theme.accent.opacity(0.85))
+                                        .frame(width: 15)
+                                } else {
+                                    let style = FileTypeStyle.forPath(entry.path)
+                                    Image(systemName: style.symbol)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(style.color)
+                                        .frame(width: 15)
+                                }
+                                Text(entry.name)
+                                    .font(.system(size: 12, weight: selectedFilePath == entry.path ? .semibold : .regular, design: .monospaced))
+                                    .foregroundStyle(selectedFilePath == entry.path ? theme.accent : .primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if entry.isDirectory {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .listStyle(.sidebar)
+                    .scrollContentBackground(.hidden)
+                    .background(theme.bgSidebar)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    TextField("Search code in project…", text: $searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                        .onSubmit { runContentSearch() }
+                    Button {
+                        runContentSearch()
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .controlSize(.small)
+                    .disabled(isSearching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(8)
+
+                Divider().opacity(0.4)
+
+                if isSearching {
+                    ProgressView("Searching…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if searchHits.isEmpty {
+                    ContentUnavailableView("Project Search", systemImage: "doc.text.magnifyingglass", description: Text("Press Return to search file contents across the workspace."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(searchHits) { hit in
+                        Button {
+                            openFile(hit.path)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 4) {
+                                    Text(hit.path)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.head)
+                                    Text(":\(hit.line)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(theme.accent)
+                                }
+                                Text(hit.preview)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .listStyle(.sidebar)
+                    .scrollContentBackground(.hidden)
+                    .background(theme.bgSidebar)
+                }
+            }
+        }
+        .background(theme.bgSidebar)
+    }
+
+    private var breadcrumbBar: some View {
+        HStack(spacing: 4) {
+            Button {
+                loadDirectory("")
+            } label: {
+                Image(systemName: "house")
+                    .font(.system(size: 10.5))
+            }
+            .buttonStyle(.borderless)
+            .help("Project Root")
+
+            if !currentDir.isEmpty {
+                Button {
+                    let parent = (currentDir as NSString).deletingLastPathComponent
+                    loadDirectory(parent == "." ? "" : parent)
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 10.5))
+                }
+                .buttonStyle(.borderless)
+                .help("Up one directory")
+
+                Text(currentDir)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            } else {
+                Text((cwd as NSString).lastPathComponent)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+    }
+
+    private var rightPane: some View {
+        VStack(spacing: 0) {
+            if let path = selectedFilePath {
+                let style = FileTypeStyle.forPath(path)
+                HStack(spacing: 8) {
+                    Image(systemName: style.symbol)
+                        .font(.system(size: 12))
+                        .foregroundStyle(style.color)
+                    Text(path)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if fileByteLength > 0 {
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(fileByteLength), countStyle: .file))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                    Button {
+                        onMentionInChat(path)
+                    } label: {
+                        Label("Mention @", systemImage: "at")
+                    }
+                    .controlSize(.small)
+                    .help("Insert @\(path) into chat composer")
+
+                    if let contents = fileContents {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(contents, forType: .string)
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+                        } label: {
+                            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(theme.bgHeader)
+
+                Divider().opacity(0.6)
+
+                if isLoadingFile {
+                    ProgressView("Reading file…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let fileError {
+                    ContentUnavailableView("Cannot Preview File", systemImage: "doc.questionmark", description: Text(fileError))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let contents = fileContents {
+                    let ext = (path as NSString).pathExtension
+                    let lineCount = max(1, contents.split(separator: "\n", omittingEmptySubsequences: false).count)
+                    ScrollView([.vertical, .horizontal]) {
+                        HStack(alignment: .top, spacing: 0) {
+                            if prefs.showCodeLineNumbers && lineCount > 1 {
+                                let gutter = (1...min(lineCount, 4000)).map(String.init).joined(separator: "\n")
+                                Text(gutter)
+                                    .font(.system(size: max(prefs.codeFontSize - 0.5, 10), design: .monospaced))
+                                    .lineSpacing(3.5)
+                                    .foregroundStyle(.quaternary)
+                                    .multilineTextAlignment(.trailing)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 10)
+                                    .accessibilityHidden(true)
+                                Rectangle()
+                                    .fill(Color(nsColor: .separatorColor).opacity(0.28))
+                                    .frame(width: 0.7)
+                            }
+                            let previewSlice = contents.count > 120_000 ? String(contents.prefix(120_000)) + "\n\n… (truncated preview)" : contents
+                            Text(CodeSyntaxHighlighter.highlight(previewSlice, language: ext.isEmpty ? nil : ext, colorScheme: colorScheme))
+                                .font(.system(size: prefs.codeFontSize, design: .monospaced))
+                                .lineSpacing(3.5)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                        }
+                    }
+                    .background(theme.bgCodeBlock)
+                }
+            } else {
+                ContentUnavailableView("Select a File", systemImage: "doc.text", description: Text("Browse workspace files on the left or search code to preview."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func loadDirectory(_ dir: String) {
+        currentDir = dir
+        isLoadingEntries = true
+        entriesError = nil
+        var payload: [String: Any] = ["cwd": cwd]
+        if !dir.isEmpty { payload["directoryPath"] = dir }
+        Task {
+            do {
+                let res = try await store.callRpc("projects.listEntries", payload: payload)
+                let raw = res["entries"] as? [[String: Any]] ?? []
+                let mapped: [EntryItem] = raw.compactMap { item in
+                    guard let path = item["path"] as? String else { return nil }
+                    let kind = (item["kind"] as? String) ?? "file"
+                    let name = (path as NSString).lastPathComponent
+                    return EntryItem(path: path, name: name, isDirectory: kind == "directory")
+                }
+                entries = mapped.sorted { a, b in
+                    if a.isDirectory != b.isDirectory { return a.isDirectory }
+                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                }
+            } catch {
+                entries = []
+                entriesError = error.localizedDescription
+            }
+            isLoadingEntries = false
+        }
+    }
+
+    private func openFile(_ relativePath: String) {
+        selectedFilePath = relativePath
+        isLoadingFile = true
+        fileError = nil
+        fileContents = nil
+        Task {
+            do {
+                let res = try await store.callRpc("projects.readFile", payload: [
+                    "cwd": cwd,
+                    "relativePath": relativePath,
+                ])
+                fileContents = (res["contents"] as? String) ?? ""
+                fileByteLength = (res["byteLength"] as? NSNumber)?.intValue ?? (fileContents?.utf8.count ?? 0)
+            } catch {
+                fileError = error.localizedDescription
+            }
+            isLoadingFile = false
+        }
+    }
+
+    private func runContentSearch() {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        isSearching = true
+        Task {
+            do {
+                let res = try await store.callRpc("projects.searchContents", payload: [
+                    "cwd": cwd,
+                    "query": q,
+                    "limit": 60,
+                    "caseSensitive": false,
+                    "wholeWord": false,
+                    "useRegex": false,
+                ])
+                let raw = (res["matches"] as? [[String: Any]]) ?? (res["results"] as? [[String: Any]]) ?? []
+                searchHits = raw.compactMap { item in
+                    guard let path = (item["path"] as? String) ?? (item["relativePath"] as? String) else { return nil }
+                    let line = (item["line"] as? NSNumber)?.intValue ?? (item["lineNumber"] as? NSNumber)?.intValue ?? 1
+                    let preview = (item["text"] as? String) ?? (item["preview"] as? String) ?? (item["lineText"] as? String) ?? ""
+                    return SearchHit(path: path, line: line, preview: preview.trimmingCharacters(in: .whitespaces))
+                }
+            } catch {
+                searchHits = []
+            }
+            isSearching = false
+        }
+    }
+}

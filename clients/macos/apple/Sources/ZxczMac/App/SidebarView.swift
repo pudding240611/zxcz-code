@@ -133,6 +133,29 @@ struct SidebarView: View {
                                             guard store.connectionGeneration == generation else { return }
                                             store.setThreadSettled(thread.id, settled: !thread.settled)
                                         }
+                                        Button("Mark as Unread") {
+                                            Task { try? await store.markThreadUnread(thread.id) }
+                                        }
+                                        if thread.snoozedUntil != nil {
+                                            Button("Wake Up (Unsnooze)") {
+                                                Task { try? await store.unsnoozeThread(thread.id) }
+                                            }
+                                        } else {
+                                            Menu("Snooze") {
+                                                Button("For 1 Hour") {
+                                                    Task { try? await store.snoozeThread(thread.id, until: Date().addingTimeInterval(3600)) }
+                                                }
+                                                Button("For 3 Hours") {
+                                                    Task { try? await store.snoozeThread(thread.id, until: Date().addingTimeInterval(3 * 3600)) }
+                                                }
+                                                Button("Until Tomorrow Morning") {
+                                                    let cal = Calendar.current
+                                                    let nextDay = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
+                                                    let morning = cal.date(bySettingHour: 9, minute: 0, second: 0, of: nextDay) ?? nextDay
+                                                    Task { try? await store.snoozeThread(thread.id, until: morning) }
+                                                }
+                                            }
+                                        }
                                         Divider()
                                         Button("Archive") {
                                             store.setThreadArchived(thread.id, archived: true, on: generation)
@@ -320,6 +343,10 @@ private struct ThreadSidebarRowView: View {
                 Circle()
                     .fill(.blue)
                     .frame(width: 6, height: 6)
+            } else if thread.snoozedUntil != nil {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             } else if thread.pinned {
                 Image(systemName: "pin.fill")
                     .font(.caption2)
