@@ -34,6 +34,7 @@ struct WorkspaceFileBrowserView: View {
     @State private var entries: [EntryItem] = []
     @State private var isLoadingEntries = false
     @State private var entriesError: String?
+    @State private var isRemoteWorkspaceBlocked = false
 
     @State private var searchQuery: String = ""
     @State private var searchHits: [SearchHit] = []
@@ -112,6 +113,13 @@ struct WorkspaceFileBrowserView: View {
                 if isLoadingEntries && entries.isEmpty {
                     ProgressView("Loading files…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if isRemoteWorkspaceBlocked {
+                    ContentUnavailableView(
+                        "Remote Workspace",
+                        systemImage: "externaldrive.connected.to.line.below",
+                        description: Text("Direct file browsing is disabled for remote workspaces because files live on the remote runner. Use Chat or Changes to inspect remote files.")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let entriesError {
                     ContentUnavailableView("Cannot Browse", systemImage: "folder.badge.questionmark", description: Text(entriesError))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -348,6 +356,7 @@ struct WorkspaceFileBrowserView: View {
         currentDir = dir
         isLoadingEntries = true
         entriesError = nil
+        isRemoteWorkspaceBlocked = false
         // Always include `directoryPath` (even "" for root!): on the server, omitting
         // `directoryPath` triggers a full recursive index dump of the entire repository,
         // which causes severe lag and duplicate folder names at root level.
@@ -380,7 +389,13 @@ struct WorkspaceFileBrowserView: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 entries = []
-                entriesError = ClientStore.friendlyError(error)
+                let friendly = ClientStore.friendlyError(error)
+                if Self.isRemoteWorkspaceIndexingDisabled(friendly) {
+                    isRemoteWorkspaceBlocked = true
+                    entriesError = nil
+                } else {
+                    entriesError = Self.extractReadableRpcMessage(friendly)
+                }
             }
             if !Task.isCancelled {
                 isLoadingEntries = false
@@ -424,7 +439,10 @@ struct WorkspaceFileBrowserView: View {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                fileError = ClientStore.friendlyError(error)
+                let friendly = ClientStore.friendlyError(error)
+                fileError = Self.isRemoteWorkspaceIndexingDisabled(friendly)
+                    ? "Direct file reading is disabled for remote workspaces."
+                    : Self.extractReadableRpcMessage(friendly)
             }
             if !Task.isCancelled {
                 isLoadingFile = false
@@ -472,5 +490,35 @@ struct WorkspaceFileBrowserView: View {
                 isSearching = false
             }
         }
+    }
+
+    private static func isRemoteWorkspaceIndexingDisabled(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("local workspace indexing is disabled for remote workspaces")
+            || lower.contains("local directory browsing is disabled for remote workspaces")
+            || lower.contains("disabled for remote workspaces")
+    }
+
+    private static func extractReadableRpcMessage(_ raw: String) -> String {
+        if let start = raw.firstIndex(of: "["),
+           let end = raw.lastIndex(of: "]"),
+           start < end,
+           let data = String(raw[start...end]).data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+           let first = arr.first,
+           let err = first["error"] as? [String: Any]
+        {
+            if let cause = err["cause"] as? [String: Any],
+               let causeMsg = cause["message"] as? String, !causeMsg.isEmpty {
+                return causeMsg
+            }
+            if let detail = err["detail"] as? String, !detail.isEmpty {
+                return detail
+            }
+            if let msg = err["message"] as? String, !msg.isEmpty {
+                return msg
+            }
+        }
+        return raw.count > 200 ? String(raw.prefix(200)) + "…" : raw
     }
 }
