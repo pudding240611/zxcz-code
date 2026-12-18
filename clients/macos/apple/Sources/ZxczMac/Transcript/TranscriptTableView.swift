@@ -11,8 +11,10 @@ struct TranscriptTableView: View, Equatable {
     let core: T3ClientCore
     var highlightedRowId: ExactItemID? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var pinnedToBottom = true
     @State private var lastScrolledRowId: ExactItemID?
+    @State private var activeTurnId: ExactItemID?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.rowStore === rhs.rowStore
@@ -20,83 +22,151 @@ struct TranscriptTableView: View, Equatable {
             && lhs.highlightedRowId == rhs.highlightedRowId
     }
 
-    var body: some View {
-        ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                ScrollView(.vertical) {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(rowStore.rows) { model in
-                            let isHighlighted = highlightedRowId == model.exactId
-                            TranscriptRowView(model: model, core: core)
-                                .equatable()
-                                .padding(isHighlighted ? 4 : 0)
-                                .background(
-                                    isHighlighted
-                                        ? RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color.accentColor.opacity(0.10))
-                                        : nil
-                                )
-                                .overlay(
-                                    isHighlighted
-                                        ? RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.2)
-                                        : nil
-                                )
-                                .id(model.exactId)
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    private var turnSummaries: [TurnMinimapEntry] {
+        var entries: [TurnMinimapEntry] = []
+        let rows = rowStore.rows
+        var idx = 0
+        while idx < rows.count {
+            let model = rows[idx]
+            if model.row.itemType == "user_message" {
+                let promptText = combinedBody(for: model.row)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                var replyPreview = ""
+                var scan = idx + 1
+                while scan < rows.count && rows[scan].row.itemType != "user_message" {
+                    if rows[scan].row.itemType == "assistant_message" || rows[scan].row.itemType == "proposed_plan" {
+                        let body = combinedBody(for: rows[scan].row).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !body.isEmpty {
+                            replyPreview = body
                         }
-                        TailScrollObserver(lastRow: rowStore.rows.last) {
-                            if pinnedToBottom {
-                                scrollToBottom(proxy: proxy, animated: false)
+                    }
+                    scan += 1
+                }
+                entries.append(
+                    TurnMinimapEntry(
+                        id: model.exactId,
+                        index: entries.count + 1,
+                        promptTitle: firstNonEmptyLine(of: promptText) ?? "Message",
+                        replySnippet: replyPreview.replacingOccurrences(of: "\n", with: " ")
+                    )
+                )
+            }
+            idx += 1
+        }
+        return entries
+    }
+
+    var body: some View {
+        let turns = turnSummaries
+        ScrollViewReader { proxy in
+            ZStack(alignment: .leading) {
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView(.vertical) {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(rowStore.rows) { model in
+                                let isHighlighted = highlightedRowId == model.exactId
+                                TranscriptRowView(model: model, core: core)
+                                    .equatable()
+                                    .padding(isHighlighted ? 4 : 0)
+                                    .background(
+                                        isHighlighted
+                                            ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(Color.accentColor.opacity(0.10))
+                                            : nil
+                                    )
+                                    .overlay(
+                                        isHighlighted
+                                            ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.2)
+                                            : nil
+                                    )
+                                    .id(model.exactId)
+                                    .onAppear {
+                                        if model.row.itemType == "user_message" {
+                                            activeTurnId = model.exactId
+                                        }
+                                    }
+                            }
+                            TailScrollObserver(lastRow: rowStore.rows.last) {
+                                if pinnedToBottom {
+                                    scrollToBottom(proxy: proxy, animated: false)
+                                }
+                            }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("__transcript_bottom__")
+                                .onAppear {
+                                    pinnedToBottom = true
+                                    if let lastTurn = turns.last {
+                                        activeTurnId = lastTurn.id
+                                    }
+                                }
+                                .onDisappear { pinnedToBottom = false }
+                        }
+                        .frame(maxWidth: 780, alignment: .leading)
+                        .padding(.leading, turns.count > 1 ? 42 : 28)
+                        .padding(.trailing, 28)
+                        .padding(.top, 20)
+                        .padding(.bottom, 18)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .scrollIndicators(.hidden)
+                    .onAppear {
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                    .onChange(of: rowStore.rows.last?.exactId) { _, newLastId in
+                        guard let newLastId, newLastId != lastScrolledRowId else { return }
+                        lastScrolledRowId = newLastId
+                        if pinnedToBottom {
+                            scrollToBottom(proxy: proxy, animated: true)
+                        }
+                    }
+                    .onChange(of: highlightedRowId) { _, targetId in
+                        if let targetId {
+                            pinnedToBottom = false
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                proxy.scrollTo(targetId, anchor: .center)
                             }
                         }
-                        Color.clear
-                            .frame(height: 1)
-                            .id("__transcript_bottom__")
-                            .onAppear { pinnedToBottom = true }
-                            .onDisappear { pinnedToBottom = false }
                     }
-                    .frame(maxWidth: 780, alignment: .leading)
-                    .padding(.horizontal, 28)
-                    .padding(.top, 18)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity)
-                }
-                .onAppear {
-                    scrollToBottom(proxy: proxy, animated: false)
-                }
-                .onChange(of: rowStore.rows.last?.exactId) { _, newLastId in
-                    guard let newLastId, newLastId != lastScrolledRowId else { return }
-                    lastScrolledRowId = newLastId
-                    if pinnedToBottom {
-                        scrollToBottom(proxy: proxy, animated: true)
-                    }
-                }
-                .onChange(of: highlightedRowId) { _, targetId in
-                    if let targetId {
-                        pinnedToBottom = false
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            proxy.scrollTo(targetId, anchor: .center)
+
+                    if !pinnedToBottom && !rowStore.rows.isEmpty {
+                        Button {
+                            pinnedToBottom = true
+                            scrollToBottom(proxy: proxy, animated: true)
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .background(theme.bgSurface, in: Circle())
+                                .overlay(Circle().strokeBorder(theme.borderDefault, lineWidth: 0.8))
+                                .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
                         }
+                        .buttonStyle(.plain)
+                        .help("Scroll to latest message")
+                        .padding(.trailing, 22)
+                        .padding(.bottom, 14)
                     }
                 }
 
-                if !pinnedToBottom && !rowStore.rows.isEmpty {
-                    Button {
-                        pinnedToBottom = true
-                        scrollToBottom(proxy: proxy, animated: true)
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .background(.regularMaterial, in: Circle())
-                            .overlay(Circle().strokeBorder(Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.7))
-                            .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Scroll to latest message")
-                    .padding(.trailing, 22)
-                    .padding(.bottom, 12)
+                // Left Turn Minimap Rail with floating hover preview card (Antigravity style)
+                if turns.count > 1 {
+                    TurnMinimapRail(
+                        turns: turns,
+                        activeTurnId: activeTurnId ?? turns.last?.id,
+                        onJumpToTurn: { targetId in
+                            pinnedToBottom = false
+                            activeTurnId = targetId
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(targetId, anchor: .top)
+                            }
+                        }
+                    )
+                    .padding(.leading, 8)
+                    .padding(.vertical, 16)
                 }
             }
         }
@@ -110,6 +180,129 @@ struct TranscriptTableView: View, Equatable {
         } else {
             proxy.scrollTo("__transcript_bottom__", anchor: .bottom)
         }
+    }
+}
+
+private struct TurnMinimapEntry: Identifiable, Equatable {
+    let id: ExactItemID
+    let index: Int
+    let promptTitle: String
+    let replySnippet: String
+}
+
+private struct TurnMinimapRail: View {
+    let turns: [TurnMinimapEntry]
+    let activeTurnId: ExactItemID?
+    let onJumpToTurn: (ExactItemID) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredTurnId: ExactItemID?
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    /// Show up to 28 recent/even-sampled turns so the rail stays crisp even in 200+ turn threads.
+    private var displayedTurns: [TurnMinimapEntry] {
+        guard turns.count > 28 else { return turns }
+        var result: [TurnMinimapEntry] = []
+        let headCount = 8
+        let tailCount = 20
+        let step = max(1, (turns.count - tailCount) / headCount)
+        var i = 0
+        while i < turns.count - tailCount && result.count < headCount {
+            result.append(turns[i])
+            i += step
+        }
+        result.append(contentsOf: turns.suffix(tailCount))
+        return result
+    }
+
+    var body: some View {
+        let items = displayedTurns
+        let totalCount = turns.count
+        let hoveredEntry = items.first(where: { $0.id == hoveredTurnId })
+
+        HStack(alignment: .center, spacing: 10) {
+            VStack(spacing: 5) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, entry in
+                    let isActive = entry.id == activeTurnId
+                    let isHovered = entry.id == hoveredTurnId
+                    let isCompressedOlder = turns.count > 28 && idx < 8
+                    Button {
+                        onJumpToTurn(entry.id)
+                    } label: {
+                        Group {
+                            if isCompressedOlder {
+                                Capsule()
+                                    .fill(dotColor(active: isActive, hovered: isHovered))
+                                    .frame(width: isHovered ? 5 : 4, height: 11)
+                            } else {
+                                Circle()
+                                    .fill(dotColor(active: isActive, hovered: isHovered))
+                                    .frame(width: (isActive || isHovered) ? 6.5 : 5, height: (isActive || isHovered) ? 6.5 : 5)
+                            }
+                        }
+                        .frame(width: 16, height: isCompressedOlder ? 13 : 9)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside {
+                            hoveredTurnId = entry.id
+                        } else if hoveredTurnId == entry.id {
+                            hoveredTurnId = nil
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 2)
+
+            if let entry = hoveredEntry {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(entry.promptTitle)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+
+                    if !entry.replySnippet.isEmpty {
+                        Text(entry.replySnippet)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(3)
+                            .lineLimit(3)
+                    }
+
+                    HStack {
+                        Text("\(entry.index) of \(totalCount)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Text("Click to jump")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(width: 296, alignment: .leading)
+                .background(theme.bgSurface.opacity(0.97), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(theme.borderDefault, lineWidth: 0.9)
+                )
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.12), radius: 16, y: 6)
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .leading)))
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: hoveredTurnId)
+    }
+
+    private func dotColor(active: Bool, hovered: Bool) -> Color {
+        if hovered { return colorScheme == .dark ? Color.white : Color.primary }
+        if active { return colorScheme == .dark ? Color.white.opacity(0.88) : Color.primary.opacity(0.85) }
+        return colorScheme == .dark ? Color.white.opacity(0.20) : Color.black.opacity(0.18)
     }
 }
 
@@ -146,34 +339,40 @@ private struct TranscriptRowView: View, Equatable {
         case "reasoning":
             ThinkingDisclosureView(row: row)
         case "command_execution":
-            ToolTimelineRow(
-                row: row,
-                icon: "terminal",
-                iconColor: Color(red: 0.54, green: 0.84, blue: 0.48),
-                label: row.title?.isEmpty == false ? row.title! : "Shell",
-                fileStyle: nil,
-                highlightLanguage: "bash"
-            )
+            if MacPreferences.shared.toolCallVisibility != .hidden {
+                ToolTimelineRow(
+                    row: row,
+                    icon: "terminal",
+                    iconColor: Color(red: 0.54, green: 0.84, blue: 0.48),
+                    label: row.title?.isEmpty == false ? row.title! : "Shell",
+                    fileStyle: nil,
+                    highlightLanguage: "bash"
+                )
+            }
         case "file_change":
-            let path = row.title?.isEmpty == false ? row.title! : "File edit"
-            let fStyle = FileTypeStyle.forPath(path)
-            ToolTimelineRow(
-                row: row,
-                icon: fStyle.symbol,
-                iconColor: fStyle.color,
-                label: path,
-                fileStyle: fStyle,
-                highlightLanguage: "diff"
-            )
+            if MacPreferences.shared.toolCallVisibility != .hidden {
+                let path = row.title?.isEmpty == false ? row.title! : "File edit"
+                let fStyle = FileTypeStyle.forPath(path)
+                ToolTimelineRow(
+                    row: row,
+                    icon: fStyle.symbol,
+                    iconColor: fStyle.color,
+                    label: path,
+                    fileStyle: fStyle,
+                    highlightLanguage: "diff"
+                )
+            }
         case "subagent":
-            ToolTimelineRow(
-                row: row,
-                icon: "person.2",
-                iconColor: Color(red: 0.75, green: 0.58, blue: 0.97),
-                label: row.title?.isEmpty == false ? row.title! : "Subagent",
-                fileStyle: nil,
-                highlightLanguage: nil
-            )
+            if MacPreferences.shared.toolCallVisibility != .hidden {
+                ToolTimelineRow(
+                    row: row,
+                    icon: "person.2",
+                    iconColor: Color(red: 0.75, green: 0.58, blue: 0.97),
+                    label: row.title?.isEmpty == false ? row.title! : "Subagent",
+                    fileStyle: nil,
+                    highlightLanguage: nil
+                )
+            }
         case "checkpoint":
             CheckpointDividerView(title: row.title)
         case "error":
@@ -267,72 +466,84 @@ private struct AssistantMessageView: View, Equatable {
     private var prefs: MacPreferences { MacPreferences.shared }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            VStack(alignment: .leading, spacing: 8) {
-                if row.itemType == "proposed_plan" {
-                    HStack(spacing: 6) {
-                        Image(systemName: "list.bullet.clipboard")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                        Text("Proposed Plan")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                } else if row.streaming {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("Responding…")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.tertiary)
-                    }
+        VStack(alignment: .leading, spacing: 10) {
+            if row.itemType == "proposed_plan" {
+                HStack(spacing: 6) {
+                    Image(systemName: "list.bullet.clipboard")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("Proposed Plan")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
                 }
-
-                if !content.isEmpty {
-                    let blocks = core.renderMarkdown(itemId: row.itemId, markdown: content)
-                    if blocks.isEmpty {
-                        Text(content)
-                            .font(.system(size: prefs.proseFontSize))
-                            .lineSpacing(4.5)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        MarkdownBlocksView(blocks: blocks)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(row.itemType == "proposed_plan" ? 14 : 2)
-            .background {
-                if row.itemType == "proposed_plan" {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.06))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.8)
-                        )
+            } else if row.streaming {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Responding…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.tertiary)
                 }
             }
 
-            if (hovered || copied) && !content.isEmpty {
-                HStack(spacing: 4) {
+            if !content.isEmpty {
+                let blocks = core.renderMarkdown(itemId: row.itemId, markdown: content)
+                if blocks.isEmpty {
+                    Text(content)
+                        .font(.system(size: prefs.proseFontSize))
+                        .lineSpacing(5)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    MarkdownBlocksView(blocks: blocks)
+                }
+            }
+
+            // Quiet Antigravity-style bottom action bar (Copy & Fork) directly beneath completed response
+            if !content.isEmpty && !row.streaming {
+                HStack(spacing: 10) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(content, forType: .string)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                            copied = false
+                        }
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(copied ? Color.green : Color.secondary.opacity(hovered ? 0.95 : 0.55))
+                    }
+                    .buttonStyle(.plain)
+                    .help(copied ? "Copied" : "Copy response")
+
                     Button {
                         store.forkThreadFromResponse(content)
                     } label: {
-                        Image(systemName: "tuningfork")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(4)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(Color.secondary.opacity(hovered ? 0.95 : 0.55))
                     }
                     .buttonStyle(.plain)
                     .help("Fork new thread from this response")
-                    CopyIconButton(text: content, copied: $copied)
+
+                    Spacer()
                 }
                 .padding(.top, 2)
-                .padding(.trailing, 2)
             }
         }
-        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(row.itemType == "proposed_plan" ? 14 : 2)
+        .background {
+            if row.itemType == "proposed_plan" {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.06))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.8)
+                    )
+            }
+        }
+        .padding(.vertical, 4)
         .onHover { hovered = $0 }
     }
 }
@@ -505,7 +716,7 @@ private struct ToolTimelineRow: View {
 
             if expanded && hasBody {
                 ZStack(alignment: .topTrailing) {
-                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                    ScrollView([.vertical, .horizontal], showsIndicators: false) {
                         Text(CodeSyntaxHighlighter.highlight(content, language: highlightLanguage, colorScheme: colorScheme))
                             .font(.system(size: max(prefs.codeFontSize - 0.5, 10), design: .monospaced))
                             .lineSpacing(3.5)
@@ -621,18 +832,18 @@ private struct MarkdownBlocksView: View {
     var body: some View {
         let base = prefs.proseFontSize
         let code = prefs.codeFontSize
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 11) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .heading(let level, let spans):
-                    let size: CGFloat = level <= 1 ? base + 4 : (level == 2 ? base + 1.5 : base + 0.3)
+                    let size: CGFloat = level <= 1 ? base + 4 : (level == 2 ? base + 1.8 : base + 0.5)
                     Text(attributedSpans(spans, baseSize: size, codeSize: code, forceBold: true, colorScheme: colorScheme))
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, level <= 2 ? 5 : 2)
+                        .padding(.top, level <= 2 ? 7 : 3)
                 case .paragraph(let spans):
                     Text(attributedSpans(spans, baseSize: base, codeSize: code, forceBold: false, colorScheme: colorScheme))
-                        .lineSpacing(4.5)
+                        .lineSpacing(5.2)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 case .quote(let spans):
@@ -641,19 +852,19 @@ private struct MarkdownBlocksView: View {
                             .fill(Color.secondary.opacity(0.45))
                             .frame(width: 2.5)
                         Text(attributedSpans(spans, baseSize: max(base - 0.5, 11.5), codeSize: code, forceBold: false, muted: true, colorScheme: colorScheme))
-                            .lineSpacing(4)
+                            .lineSpacing(4.5)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.vertical, 2)
                 case .listItem(let orderedIndex, let spans):
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(orderedIndex.map { "\($0)." } ?? "•")
-                            .font(.system(size: max(base - 0.5, 11.5), weight: .medium))
+                            .font(.system(size: max(base - 0.5, 11.5), weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 14, alignment: .trailing)
+                            .frame(minWidth: 16, alignment: .trailing)
                         Text(attributedSpans(spans, baseSize: base, codeSize: code, forceBold: false, colorScheme: colorScheme))
-                            .lineSpacing(4)
+                            .lineSpacing(4.8)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -700,7 +911,7 @@ private struct CodeBlockCard: View {
 
             Divider().opacity(0.45)
 
-            ScrollView(.horizontal, showsIndicators: true) {
+            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 0) {
                     if prefs.showCodeLineNumbers && lineCount > 1 {
                         let gutter = (1...lineCount).map(String.init).joined(separator: "\n")
@@ -797,6 +1008,7 @@ private func attributedSpans(
         var piece = AttributedString(span.text)
         let isBold = forceBold || span.bold
         if span.code {
+            piece = AttributedString("\u{200A}\(span.text)\u{200A}")
             piece.font = .system(size: max(codeSize, 10.5), design: .monospaced)
             if FileTypeStyle.looksLikeFilePath(span.text) {
                 let style = FileTypeStyle.forPath(span.text)
