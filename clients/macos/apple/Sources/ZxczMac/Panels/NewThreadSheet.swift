@@ -264,7 +264,7 @@ struct NewThreadSheet: View {
                     }
                     var payload: [String: Any] = [
                         "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "creationSource": "desktop",
+                        "creationSource": "web",
                         "projectId": projectId,
                         "title": "New thread",
                         "generateTitle": true,

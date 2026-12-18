@@ -228,7 +228,7 @@ struct MultiModelSendSheet: View {
                     : ["type": "root"]
                 let payload: [String: Any] = [
                     "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                    "creationSource": "desktop",
+                    "creationSource": "web",
                     "projectId": selectedProjectId,
                     "title": "[\(target.modelName)] \(String(trimmed.prefix(48)))",
                     "generateTitle": true,

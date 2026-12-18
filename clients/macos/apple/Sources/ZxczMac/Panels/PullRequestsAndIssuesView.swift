@@ -403,7 +403,7 @@ struct PullRequestsView: View {
                 }
                 let launched = try await store.callRpc("orchestration.launchThread", payload: [
                     "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                    "creationSource": "desktop",
+                    "creationSource": "web",
                     "projectId": pr.projectId,
                     "title": "PR #\(pr.number): \(pr.title)",
                     "generateTitle": false,

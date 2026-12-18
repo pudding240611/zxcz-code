@@ -714,7 +714,7 @@ impl DispatchMessageCommand {
             attachments,
             dispatch_mode,
             created_by: Some("user"),
-            creation_source: Some("desktop"),
+            creation_source: Some("web"),
         }
     }
 }
@@ -960,7 +960,7 @@ pub fn launch_thread_payload(
 ) -> Value {
     let mut obj = serde_json::json!({
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
-        "creationSource": "desktop",
+        "creationSource": "web",
         "projectId": project_id,
         "title": title,
         "generateTitle": title == "New thread",

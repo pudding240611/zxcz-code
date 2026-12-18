@@ -192,7 +192,7 @@ private struct QuickPromptPanelView: View {
             do {
                 let res = try await store.callRpc("orchestration.launchThread", payload: [
                     "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                    "creationSource": "desktop",
+                    "creationSource": "web",
                     "projectId": selectedProjectId,
                     "title": String(trimmed.prefix(52)),
                     "generateTitle": true,
