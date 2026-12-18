@@ -386,6 +386,32 @@ final class TranscriptRenderCache {
     private struct BlocksKey: Hashable {
         let itemId: String, contentHash: UInt64
     }
+    private struct SegmentHeightKey: Hashable {
+        let digest: UInt64, widthHalfPt: Int, fontScale: TranscriptFontScale
+    }
+    private struct ThinkingLayoutKey: Hashable {
+        let itemId: String, widthHalfPt: Int, fontTenths: Int
+    }
+    private final class IncrementalThinkingMeasurer {
+        var text: String
+        var lastHeight: CGFloat
+        let storage: NSTextStorage
+        let layoutManager: NSLayoutManager
+        let container: NSTextContainer
+
+        init(width: CGFloat) {
+            self.text = ""
+            self.lastHeight = 0
+            self.storage = NSTextStorage()
+            self.layoutManager = NSLayoutManager()
+            self.container = NSTextContainer(size: NSSize(width: max(40, width), height: CGFloat.greatestFiniteMagnitude))
+            self.container.lineFragmentPadding = 0
+            self.container.widthTracksTextView = false
+            self.container.heightTracksTextView = false
+            self.layoutManager.addTextContainer(self.container)
+            self.storage.addLayoutManager(self.layoutManager)
+        }
+    }
     private let rowLRU: TranscriptLRUCache<RowKey, [TranscriptAssistantSegment]>
     private var activeRowKeyByItemId: [String: RowKey] = [:]
     private let parsedBlocksLRU: TranscriptLRUCache<BlocksKey, [FfiRenderedBlock]>

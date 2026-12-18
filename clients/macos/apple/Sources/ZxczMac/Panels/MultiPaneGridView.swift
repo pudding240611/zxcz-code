@@ -103,9 +103,10 @@ struct MultiPaneGridView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(0..<slotCount, id: \.self) { slot in
+                        let slotThread = resolvedThread(for: slot, autoPool: autoPool)
                         GridThreadCard(
                             slot: slot,
-                            thread: resolvedThread(for: slot, autoPool: autoPool),
+                            thread: slotThread,
                             allThreads: candidates,
                             projectTitle: { pid in
                                 store.projectsById[pid]?.title ?? "Project"
@@ -129,7 +130,7 @@ struct MultiPaneGridView: View {
                                 )
                             }
                         )
-                        .id(resolvedThread(for: slot)?.id ?? "empty-\(slot)")
+                        .id(slotThread?.id ?? "empty-\(slot)")
                     }
                 }
                 .padding(14)

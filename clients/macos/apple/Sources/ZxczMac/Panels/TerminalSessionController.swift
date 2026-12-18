@@ -150,10 +150,10 @@ final class TerminalSessionController {
     static let trimmedOutputChars = 96_000
 
     // ICU syntax (\x{..}); the \u{..} form is not valid ICU and made this regex nil.
-    private nonisolated(unsafe) static let ansiRegex = try! NSRegularExpression(
+    private nonisolated static let ansiRegex = try! NSRegularExpression(
         pattern: #"\x{1B}\][^\x{07}\x{1B}]*(?:\x{07}|\x{1B}\\)|\x{1B}\[[0-9;?]*[ -/]*[@-~]|\x{1B}[()][AB012]"#
     )
-    private nonisolated(unsafe) static let listeningPortRegex = try! NSRegularExpression(
+    private nonisolated static let listeningPortRegex = try! NSRegularExpression(
         pattern: #"(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]):(\d{4,5})\b"#,
         options: [.caseInsensitive]
     )

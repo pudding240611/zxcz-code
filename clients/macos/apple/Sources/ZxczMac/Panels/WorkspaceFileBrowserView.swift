@@ -363,15 +363,17 @@ struct WorkspaceFileBrowserView: View {
             let scheme = colorScheme
             let fontSize = CGFloat(prefs.codeFontSize)
             let highlighted = await Task.detached(priority: .userInitiated) {
-                CodeSyntaxHighlighter.highlightNSAttributed(
-                    preview,
-                    language: lang,
-                    colorScheme: scheme,
-                    fontSize: fontSize,
-                    lineHeight: ceil(fontSize * 1.4),
-                    cacheable: true
+                UncheckedAttributedBox(
+                    value: CodeSyntaxHighlighter.highlightNSAttributed(
+                        preview,
+                        language: lang,
+                        colorScheme: scheme,
+                        fontSize: fontSize,
+                        lineHeight: ceil(fontSize * 1.4),
+                        cacheable: true
+                    )
                 )
-            }.value
+            }.value.value
             guard !Task.isCancelled else { return }
             filePreviewHighlighted = highlighted
             highlightedStyleKey = styleKey
@@ -461,7 +463,7 @@ struct WorkspaceFileBrowserView: View {
                 guard !Task.isCancelled else { return }
                 let text = (res["contents"] as? String) ?? ""
                 let byteLen = (res["byteLength"] as? NSNumber)?.intValue ?? text.utf8.count
-                let prepared = await Task.detached(priority: .userInitiated) { () -> (preview: String, lineStarts: [Int], highlighted: NSAttributedString) in
+                let prepared = await Task.detached(priority: .userInitiated) { () -> (preview: String, lineStarts: [Int], highlighted: UncheckedAttributedBox) in
                     let preview = Self.truncateUTF8Preview(text, maxBytes: 120_000)
                     var lineStarts: [Int] = [0]
                     lineStarts.reserveCapacity(512)
@@ -480,13 +482,13 @@ struct WorkspaceFileBrowserView: View {
                         lineHeight: ceil(fontSize * 1.4),
                         cacheable: true
                     )
-                    return (preview, lineStarts, highlighted)
+                    return (preview, lineStarts, UncheckedAttributedBox(value: highlighted))
                 }.value
                 guard !Task.isCancelled else { return }
                 fileContents = text
                 fileByteLength = byteLen
                 filePreviewText = prepared.preview
-                filePreviewHighlighted = prepared.highlighted
+                filePreviewHighlighted = prepared.highlighted.value
                 fileLineStartOffsets = prepared.lineStarts
                 fileLineCount = prepared.lineStarts.count
                 fileRevision &+= 1
@@ -587,6 +589,10 @@ struct WorkspaceFileBrowserView: View {
         }
         return String(decoding: utf8[..<end], as: UTF8.self) + "\n\n… (truncated preview)"
     }
+}
+
+private struct UncheckedAttributedBox: @unchecked Sendable {
+    let value: NSAttributedString
 }
 
 private struct WorkspaceCodeTextView: NSViewRepresentable {
@@ -739,10 +745,10 @@ private final class WorkspaceLineNumberRulerView: NSRulerView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        drawHashMarksAndRect(dirtyRect)
+        renderLineNumbers(in: dirtyRect)
     }
 
-    override func drawHashMarksAndRect(_ rect: NSRect) {
+    private func renderLineNumbers(in rect: NSRect) {
         guard let textView,
               let scrollView,
               let layoutManager = textView.layoutManager,
