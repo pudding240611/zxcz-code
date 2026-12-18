@@ -18,9 +18,13 @@ export interface RemotePendingWorkState {
   readonly confirmedProjectJobIds?: ReadonlyArray<string> | undefined;
   readonly contradictedJobIds?: ReadonlyArray<string> | undefined;
   readonly uncertainExecute: boolean;
+  readonly hasInFlightExecute?: boolean | undefined;
   readonly uncertainExecuteDeadlineMs?: number | undefined;
+  readonly uncertainExecuteGraceRemainingMs?: number | undefined;
   readonly uncertainMutation?: boolean | undefined;
+  readonly hasInFlightMutation?: boolean | undefined;
   readonly uncertainMutationDeadlineMs?: number | undefined;
+  readonly uncertainMutationGraceRemainingMs?: number | undefined;
   readonly inFlightExecutes?: ReadonlyArray<Promise<void>> | undefined;
   readonly inFlightMutations?: ReadonlyArray<Promise<void>> | undefined;
 }
@@ -58,12 +62,17 @@ interface RemoteJobTracker {
   readonly hasVerifiedControlJob: (jobId: string) => boolean;
   readonly fence: () => void;
   readonly stopJobs: () => Promise<RemoteStopResult>;
+  readonly reconcilePendingWork: () => Promise<RemoteStopResult>;
 }
 
 const MUTATION_DEADLINE_SYMBOL = Symbol("RemoteMutationDeadlineMs");
 const EXECUTE_DEADLINE_SYMBOL = Symbol("RemoteExecuteDeadlineMs");
 const TRANSIENT_CONTROL_TRANSPORT_SYMBOL = Symbol("RemoteTransientControlTransportError");
 const SESSION_EXPIRED_CONTROL_SYMBOL = Symbol("RemoteSessionExpiredControlError");
+const LIVE_DEADLINES = new WeakMap<
+  RemotePendingWorkState,
+  readonly [execGrace: boolean, execDl: number, mut: boolean, mutDl: number]
+>();
 
 export function markTransientControlTransportError(error: unknown): Error {
   const wrapped =
@@ -1671,14 +1680,35 @@ function evaluateMcpResultObservedJobStatesDetailed(
 const LIST_JOBS_ROW_PATTERN =
   /^(wc_job_[A-Za-z0-9_-]+)\s*\|\s*(running|pending|queued|starting|in_progress|stopping|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|exited)(?:\s*\||\s*$)/i;
 const LIST_JOBS_METADATA_PATTERN =
-  /^(elapsed_secs|kind|project|matched_count|truncated|continuation|has_more|status|exit_code|is_error|isError|ok|success):\s*(.*)$/i;
+  /^(elapsed_secs|kind|project|matched_count|matchedCount|truncated|continuation|cursor|next_cursor|nextCursor|next_page_token|nextPageToken|has_more|hasMore|status|exit_code|is_error|isError|ok|success):\s*(.*)$/i;
+const LIST_CURSOR_KEYS = [
+  "continuation",
+  "cursor",
+  "next_cursor",
+  "nextCursor",
+  "next_page_token",
+  "nextPageToken",
+] as const;
+const matchedOf = (r: Readonly<Record<string, unknown>>) => r.matched_count ?? r.matchedCount;
+const allowedStatusFilter = (v: string, runOnly: boolean) =>
+  /^all$/i.test(v.trim()) || (runOnly && /^running$/i.test(v.trim()));
 
-function isFailedListEnvelope(record: Readonly<Record<string, unknown>>): boolean {
+function isFailedListEnvelope(
+  record: Readonly<Record<string, unknown>>,
+  proj: string,
+  runOnly = false,
+): boolean {
   if (
     hasExplicitFailureFlag(record) ||
     (record.exit_code !== undefined && record.exit_code !== null && record.exit_code !== 0) ||
     (record.exitCode !== undefined && record.exitCode !== null && record.exitCode !== 0) ||
     hasNonEmptyErrorField(record)
+  ) {
+    return true;
+  }
+  if (
+    record.project != null &&
+    (typeof record.project !== "string" || record.project.trim() !== proj)
   ) {
     return true;
   }
@@ -1689,15 +1719,48 @@ function isFailedListEnvelope(record: Readonly<Record<string, unknown>>): boolea
       return true;
     }
   }
+  if (
+    record.matched_count != null &&
+    record.matchedCount != null &&
+    String(record.matched_count).trim() !== String(record.matchedCount).trim()
+  ) {
+    return true;
+  }
   for (const key of ["truncated", "has_more", "hasMore"] as const) {
     const val = record[key];
     if (val !== undefined && val !== null && typeof val !== "boolean") {
       return true;
     }
   }
-  for (const key of ["continuation", "next_cursor"] as const) {
+  for (const key of LIST_CURSOR_KEYS) {
     const val = record[key];
     if (val !== undefined && val !== null && typeof val !== "string") {
+      return true;
+    }
+  }
+  for (const key of ["status_filter", "statusFilter"] as const) {
+    const val = record[key];
+    if (val != null && (typeof val !== "string" || !allowedStatusFilter(val, runOnly))) return true;
+  }
+  for (const key of ["filter", "filters"] as const) {
+    const val = record[key];
+    if (val == null) continue;
+    if (typeof val === "string") {
+      if (!allowedStatusFilter(val, runOnly)) return true;
+      continue;
+    }
+    const filterRec = asJsonRecord(val);
+    if (!filterRec) return true;
+    for (const [fKey, fVal] of Object.entries(filterRec)) {
+      if (fVal == null) continue;
+      if (fKey === "project" && typeof fVal === "string" && fVal.trim() === proj) continue;
+      if (
+        (fKey === "status" || fKey === "state") &&
+        typeof fVal === "string" &&
+        allowedStatusFilter(fVal, runOnly)
+      ) {
+        continue;
+      }
       return true;
     }
   }
@@ -1729,14 +1792,15 @@ function isTruncatedListEnvelope(record: Readonly<Record<string, unknown>>): boo
     record.truncated === true ||
     record.has_more === true ||
     record.hasMore === true ||
-    (record.continuation !== undefined &&
-      record.continuation !== null &&
-      record.continuation !== "") ||
-    (record.next_cursor !== undefined && record.next_cursor !== null && record.next_cursor !== "")
+    LIST_CURSOR_KEYS.some((k) => record[k] != null && record[k] !== "")
   );
 }
 
-function parsePlainListJobsText(sourceText: string): {
+function parsePlainListJobsText(
+  sourceText: string,
+  proj: string,
+  runOnly = false,
+): {
   readonly available: true;
   readonly ok: boolean;
   readonly truncated: boolean;
@@ -1745,6 +1809,7 @@ function parsePlainListJobsText(sourceText: string): {
 } {
   const ids: string[] = [];
   const seenIds = new Set<string>();
+  const seenTerminalIds = new Set<string>();
   let truncated = false;
   let sawRow = false;
   let totalRowCount = 0;
@@ -1762,10 +1827,20 @@ function parsePlainListJobsText(sourceText: string): {
       sawRow = true;
       totalRowCount += 1;
       const state = rowMatch[2].toLowerCase();
-      if (ACTIVE_STATES.has(state) && !seenIds.has(id)) {
-        seenIds.add(id);
-        ids.push(id);
-      } else if (!ACTIVE_STATES.has(state) && !TERMINAL_STATES.has(state)) {
+      if (ACTIVE_STATES.has(state)) {
+        if (seenTerminalIds.has(id)) {
+          return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+        }
+        if (!seenIds.has(id)) {
+          seenIds.add(id);
+          ids.push(id);
+        }
+      } else if (TERMINAL_STATES.has(state)) {
+        if (seenIds.has(id)) {
+          return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+        }
+        seenTerminalIds.add(id);
+      } else {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
       continue;
@@ -1778,15 +1853,23 @@ function parsePlainListJobsText(sourceText: string): {
     if (metaMatch?.[1]) {
       const key = metaMatch[1].toLowerCase();
       const val = metaMatch[2]?.trim() ?? "";
-      if (key === "truncated" || key === "has_more") {
+      if (key === "truncated" || key === "has_more" || key === "hasmore") {
         if (/^true$/i.test(val)) {
           truncated = true;
         } else if (!/^false$/i.test(val)) {
           return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
-      } else if (key === "continuation" && val !== "" && !/^(?:null|none)$/i.test(val)) {
+      } else if (
+        LIST_CURSOR_KEYS.some((k) => k.toLowerCase() === key) &&
+        val !== "" &&
+        !/^(?:null|none)$/i.test(val)
+      ) {
         truncated = true;
-      } else if (key === "status" && !/^(?:ok|success|succeeded|completed)$/i.test(val)) {
+      } else if (
+        key === "status" &&
+        !/^(?:ok|success|succeeded|completed)$/i.test(val) &&
+        !(runOnly && /^running$/i.test(val))
+      ) {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       } else if (key === "exit_code" && !/^0$/.test(val)) {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
@@ -1794,7 +1877,9 @@ function parsePlainListJobsText(sourceText: string): {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       } else if ((key === "ok" || key === "success") && !/^true$/i.test(val)) {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
-      } else if (key === "matched_count") {
+      } else if (key === "project" && val !== proj) {
+        return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+      } else if (key === "matched_count" || key === "matchedcount") {
         if (matchedCountRaw !== undefined && matchedCountRaw !== val) {
           return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
@@ -1818,9 +1903,11 @@ function parsePlainListJobsText(sourceText: string): {
 
 function parseJsonJobsArray(
   rawJobs: ReadonlyArray<unknown>,
+  expectedProject: string,
 ): { readonly ok: true; readonly ids: ReadonlyArray<string> } | { readonly ok: false } {
   const ids: string[] = [];
   const seenIds = new Set<string>();
+  const seenTerminalIds = new Set<string>();
   for (const rawJob of rawJobs) {
     const record = asJsonRecord(rawJob);
     const invalidId = hasInvalidRecordIdField(record, false);
@@ -1830,21 +1917,34 @@ function parseJsonJobsArray(
       !record ||
       invalidId ||
       !id ||
+      (record.project !== undefined &&
+        record.project !== null &&
+        (typeof record.project !== "string" || record.project.trim() !== expectedProject)) ||
       hasExplicitFailureFlag(record) ||
       (hasNonEmptyErrorField(record) && !hasFiniteExitCode(record)) ||
       (jobState !== "active" && jobState !== "terminal")
     ) {
       return { ok: false };
     }
-    if (jobState === "active" && !seenIds.has(id)) {
-      seenIds.add(id);
-      ids.push(id);
+    if (jobState === "active") {
+      if (seenTerminalIds.has(id)) return { ok: false };
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        ids.push(id);
+      }
+    } else {
+      if (seenIds.has(id)) return { ok: false };
+      seenTerminalIds.add(id);
     }
   }
   return { ok: true, ids };
 }
 
-function parseSingleListJobsPayload(text: string): {
+function parseSingleListJobsPayload(
+  text: string,
+  proj: string,
+  runOnly = false,
+): {
   readonly ok: boolean;
   readonly truncated: boolean;
   readonly ids: ReadonlyArray<string>;
@@ -1859,16 +1959,16 @@ function parseSingleListJobsPayload(text: string): {
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const root = asJsonRecord(parsedJson);
-    if (!root || isFailedListEnvelope(root) || root.job !== undefined) {
+    if (!root || isFailedListEnvelope(root, proj, runOnly) || root.job !== undefined) {
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const outerTruncated = isTruncatedListEnvelope(root);
     if (typeof root.output === "string") {
-      const inner = parsePlainListJobsText(root.output);
+      const inner = parsePlainListJobsText(root.output, proj, runOnly);
       const combinedTruncated = outerTruncated || inner.truncated;
       if (
         !inner.ok ||
-        hasContradictoryMatchedCount(root.matched_count, inner.totalRowCount, combinedTruncated)
+        hasContradictoryMatchedCount(matchedOf(root), inner.totalRowCount, combinedTruncated)
       ) {
         return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
@@ -1876,7 +1976,7 @@ function parseSingleListJobsPayload(text: string): {
         if (!Array.isArray(root.jobs)) {
           return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
-        const parsedRootJobs = parseJsonJobsArray(root.jobs);
+        const parsedRootJobs = parseJsonJobsArray(root.jobs, proj);
         const innerIdSet = new Set(inner.ids);
         if (
           !parsedRootJobs.ok ||
@@ -1904,20 +2004,22 @@ function parseSingleListJobsPayload(text: string): {
     const data = asJsonRecord(root.output) ?? root;
     if (
       (data !== root &&
-        (isFailedListEnvelope(data) || data.job !== undefined || root.jobs !== undefined)) ||
+        (isFailedListEnvelope(data, proj, runOnly) ||
+          data.job !== undefined ||
+          root.jobs !== undefined)) ||
       !Array.isArray(data.jobs)
     ) {
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const finalTruncated = outerTruncated || isTruncatedListEnvelope(data);
     if (
-      hasContradictoryMatchedCount(data.matched_count, data.jobs.length, finalTruncated) ||
+      hasContradictoryMatchedCount(matchedOf(data), data.jobs.length, finalTruncated) ||
       (data !== root &&
-        hasContradictoryMatchedCount(root.matched_count, data.jobs.length, finalTruncated))
+        hasContradictoryMatchedCount(matchedOf(root), data.jobs.length, finalTruncated))
     ) {
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
-    const parsedJobs = parseJsonJobsArray(data.jobs);
+    const parsedJobs = parseJsonJobsArray(data.jobs, proj);
     if (!parsedJobs.ok) {
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
@@ -1925,13 +2027,13 @@ function parseSingleListJobsPayload(text: string): {
       if (typeof data.output !== "string") {
         return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
-      const nestedText = parsePlainListJobsText(data.output);
+      const nestedText = parsePlainListJobsText(data.output, proj, runOnly);
       const nestedIdSet = new Set(nestedText.ids);
       const combinedTruncated = finalTruncated || nestedText.truncated;
       if (
         !nestedText.ok ||
-        hasContradictoryMatchedCount(data.matched_count, data.jobs.length, combinedTruncated) ||
-        hasContradictoryMatchedCount(root.matched_count, data.jobs.length, combinedTruncated) ||
+        hasContradictoryMatchedCount(matchedOf(data), data.jobs.length, combinedTruncated) ||
+        hasContradictoryMatchedCount(matchedOf(root), data.jobs.length, combinedTruncated) ||
         nestedText.totalRowCount !== data.jobs.length ||
         parsedJobs.ids.length !== nestedText.ids.length ||
         !parsedJobs.ids.every((id) => nestedIdSet.has(id))
@@ -1953,7 +2055,7 @@ function parseSingleListJobsPayload(text: string): {
     };
   }
 
-  const plain = parsePlainListJobsText(text);
+  const plain = parsePlainListJobsText(text, proj, runOnly);
   return {
     ok: plain.ok,
     truncated: plain.truncated,
@@ -1962,7 +2064,11 @@ function parseSingleListJobsPayload(text: string): {
   };
 }
 
-function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
+function parseListJobs(
+  result: Readonly<Record<string, unknown>>,
+  proj: string,
+  runOnly = false,
+): {
   readonly available: true;
   readonly ok: boolean;
   readonly truncated: boolean;
@@ -1970,7 +2076,7 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
 } {
   if (
     isControlMcpResultFailure(result, { rejectNonZeroExit: true }) ||
-    isFailedListEnvelope(result) ||
+    isFailedListEnvelope(result, proj, runOnly) ||
     result.job !== undefined ||
     (result.output !== undefined && result.output !== null) ||
     !Array.isArray(result.content) ||
@@ -2009,14 +2115,14 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
       return tr.startsWith("{") || tr.startsWith("[");
     })
   ) {
-    const parsed = parseSingleListJobsPayload(nonEmptyTexts.join("\n"));
+    const parsed = parseSingleListJobsPayload(nonEmptyTexts.join("\n"), proj, runOnly);
     if (!parsed.ok) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
     sources.push(parsed);
   } else {
     for (const itemText of nonEmptyTexts) {
-      const parsed = parseSingleListJobsPayload(itemText);
+      const parsed = parseSingleListJobsPayload(itemText, proj, runOnly);
       if (!parsed.ok) {
         return { available: true, ok: false, truncated: false, ids: [] };
       }
@@ -2028,7 +2134,7 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
     if (!Array.isArray(result.jobs)) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
-    const parsedOuterJobs = parseJsonJobsArray(result.jobs);
+    const parsedOuterJobs = parseJsonJobsArray(result.jobs, proj);
     if (!parsedOuterJobs.ok) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
@@ -2044,7 +2150,7 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
     if (!sc) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
-    const scParsed = parseSingleListJobsPayload(JSON.stringify(sc));
+    const scParsed = parseSingleListJobsPayload(JSON.stringify(sc), proj, runOnly);
     if (!scParsed.ok) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
@@ -2065,7 +2171,7 @@ function parseListJobsRunning(result: Readonly<Record<string, unknown>>): {
   }
 
   const finalTruncated = isTruncatedListEnvelope(result) || sources.some((s) => s.truncated);
-  if (hasContradictoryMatchedCount(result.matched_count, primary.totalRowCount, finalTruncated)) {
+  if (hasContradictoryMatchedCount(matchedOf(result), primary.totalRowCount, finalTruncated)) {
     return { available: true, ok: false, truncated: false, ids: [] };
   }
   return {
@@ -2267,22 +2373,31 @@ export function createRemoteJobTracker(input: {
   const isVerifiedControlJob = (jobId: string) =>
     ownedJobIds.has(jobId) || confirmedProjectJobIds.has(jobId);
   let currentExecuteEpoch = 0;
+  let nextReconcileId = 0;
+  let inFlightReconcile: { readonly id: number; promise?: Promise<RemoteStopResult> } | undefined;
+  const invalidateInFlightReconcile = (exceptId?: number) => {
+    if (inFlightReconcile && (exceptId === undefined || inFlightReconcile.id !== exceptId)) {
+      inFlightReconcile = undefined;
+    }
+  };
   const jobActiveEpoch = new Map<string, number>();
-  const setJobActive = (id: string) => {
+  const setJobActive = (id: string, ownerReconcileId?: number) => {
+    invalidateInFlightReconcile(ownerReconcileId);
     const epoch = ++currentExecuteEpoch;
     jobs.set(id, "active");
     jobActiveEpoch.set(id, epoch);
   };
-  const markJobContradicted = (id: string) => {
+  const markJobContradicted = (id: string, ownerReconcileId?: number) => {
+    invalidateInFlightReconcile(ownerReconcileId);
     if (!isVerifiedControlJob(id)) {
-      uncertainExecute = true;
+      markUncertainExecute(ownerReconcileId);
       if (jobs.get(id) !== "terminal") {
-        setJobActive(id);
+        setJobActive(id, ownerReconcileId);
       }
       return;
     }
     contradictedJobIds.add(id);
-    setJobActive(id);
+    setJobActive(id, ownerReconcileId);
   };
   let nextExecuteSeq = 0;
   let lastConfirmedCleanSeq = 0;
@@ -2310,9 +2425,30 @@ export function createRemoteJobTracker(input: {
   let writeSlotQueue: Promise<void> = Promise.resolve();
   let fenced = false;
   let uncertainExecute = false;
+  let uncertainExecuteGeneration = 0;
+  let uncertainExecuteGracePending = false;
   let uncertainExecuteDeadlineMs = 0;
+  const markUncertainExecute = (ownerReconcileId?: number) => {
+    invalidateInFlightReconcile(ownerReconcileId);
+    uncertainExecute = true;
+    uncertainExecuteGeneration += 1;
+  };
+  const armExecuteGrace = (d: number) => {
+    invalidateInFlightReconcile();
+    uncertainExecuteDeadlineMs = uncertainExecuteGracePending
+      ? Math.max(uncertainExecuteDeadlineMs, d)
+      : d;
+    uncertainExecuteGracePending = true;
+  };
   let uncertainMutation = false;
+  let uncertainMutationGeneration = 0;
   let uncertainMutationDeadlineMs = 0;
+  const armMutationGrace = (d: number) => {
+    invalidateInFlightReconcile();
+    uncertainMutationDeadlineMs = uncertainMutation ? Math.max(uncertainMutationDeadlineMs, d) : d;
+    uncertainMutation = true;
+    uncertainMutationGeneration += 1;
+  };
   let inFlightStop: Promise<RemoteStopResult> | undefined;
 
   const stopTimeoutMs = Math.max(1_000, input.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS);
@@ -2347,6 +2483,7 @@ export function createRemoteJobTracker(input: {
   const allocateWriteSlot = (
     kind: "mutation" | "execute",
   ): { readonly ok: true; readonly seq: number; readonly epoch: number } => {
+    invalidateInFlightReconcile();
     if (kind === "mutation") {
       const seq = ++nextMutationSeq;
       let resolve!: () => void;
@@ -2372,7 +2509,7 @@ export function createRemoteJobTracker(input: {
     return { ok: true, seq, epoch };
   };
 
-  const hasPendingExecuteGrace = () => uncertainExecuteDeadlineMs > 0;
+  const hasPendingExecuteGrace = () => uncertainExecuteGracePending;
   const hasUnsettledExecutes = () => activeExecutes.size > 0 || inheritedExecutes.size > 0;
   const hasUnsettledMutations = () => activeMutations.size > 0 || inheritedMutations.size > 0;
   const currentInFlightPromises = (): ReadonlyArray<Promise<void>> => [
@@ -3041,7 +3178,7 @@ export function createRemoteJobTracker(input: {
 
     if (ids.length === 0) {
       if (repr.malformed || hasNonAuthoritativeJsonTextItem) {
-        uncertainExecute = true;
+        markUncertainExecute();
       }
       for (const { analysis } of payloadEnvelopes) {
         if (
@@ -3054,13 +3191,13 @@ export function createRemoteJobTracker(input: {
           analysis.hasUncertainNestedWork ||
           analysis.hasActiveOrInvalidNested
         ) {
-          uncertainExecute = true;
+          markUncertainExecute();
         } else if (
           (!analysis.hasExitCode && !analysis.hasTerminalState) ||
           ((analysis.hasEnvelopeFailure || isMcpResultFailure(result) || analysis.hasFailedEntry) &&
             !analysis.hasErrorExitProof)
         ) {
-          uncertainExecute = true;
+          markUncertainExecute();
         }
       }
       if (plainTextItems.length > 0) {
@@ -3072,7 +3209,7 @@ export function createRemoteJobTracker(input: {
           !isHeaderBearingPlainItem(plainTextItems[0]!) ||
           plainTextItems.some((item) => hasPlainTextControlErrorEnvelope(item, false))
         ) {
-          uncertainExecute = true;
+          markUncertainExecute();
         } else {
           const solePlainItem = headerBearingItems[0]!;
           const leadingBlocks = extractLeadingHeaderBlocks(solePlainItem);
@@ -3098,11 +3235,11 @@ export function createRemoteJobTracker(input: {
                     hasHeaderExitCode(block.lines),
                 ))
           ) {
-            uncertainExecute = true;
+            markUncertainExecute();
           }
         }
       } else if (payloadEnvelopes.length === 0) {
-        uncertainExecute = true;
+        markUncertainExecute();
       }
       return [];
     }
@@ -3206,7 +3343,7 @@ export function createRemoteJobTracker(input: {
       anyAnalysisUncertain ||
       hasNonAuthoritativeJsonTextItem
     ) {
-      uncertainExecute = true;
+      markUncertainExecute();
     }
     for (const ownedId of idInfo.ownedIds) {
       ownedJobIds.add(ownedId);
@@ -3228,7 +3365,7 @@ export function createRemoteJobTracker(input: {
         evaluatedState === "terminal" &&
         !isMcpResultFailure(result);
       if (isContradicted) {
-        uncertainExecute = true;
+        markUncertainExecute();
         if (isVerifiedControlJob(id) && isAuthoritativeForId) {
           markJobContradicted(id);
         } else if (jobs.get(id) !== "terminal") {
@@ -3245,7 +3382,7 @@ export function createRemoteJobTracker(input: {
           jobs.set(id, "terminal");
         }
       } else {
-        uncertainExecute = true;
+        markUncertainExecute();
         if (jobs.get(id) !== "terminal") {
           setJobActive(id);
         }
@@ -3286,8 +3423,10 @@ export function createRemoteJobTracker(input: {
         isErrorResult ||
         (requireStateForAllTargets && state === undefined)
       ) {
+        invalidateInFlightReconcile();
         markJobContradicted(id);
       } else if (state === "active") {
+        invalidateInFlightReconcile();
         setJobActive(id);
       } else if (state === "terminal") {
         if (
@@ -3309,7 +3448,8 @@ export function createRemoteJobTracker(input: {
     }
     const unsettledExecutes = currentInFlightPromises();
     const unsettledMutations = currentInFlightMutations();
-    return {
+    const now = performance.now();
+    const exported: RemotePendingWorkState = {
       activeJobIds,
       ...(ownedJobIds.size > 0 ? { ownedJobIds: Array.from(ownedJobIds) } : {}),
       ...(confirmedProjectJobIds.size > 0
@@ -3320,14 +3460,37 @@ export function createRemoteJobTracker(input: {
         : {}),
       uncertainExecute:
         uncertainExecute || unsettledExecutes.length > 0 || hasPendingExecuteGrace(),
-      ...(uncertainExecuteDeadlineMs > 0 ? { uncertainExecuteDeadlineMs } : {}),
-      ...(uncertainMutation ? { uncertainMutation: true, uncertainMutationDeadlineMs } : {}),
+      ...(unsettledExecutes.length > 0 ? { hasInFlightExecute: true } : {}),
+      ...(hasPendingExecuteGrace()
+        ? {
+            uncertainExecuteDeadlineMs,
+            uncertainExecuteGraceRemainingMs: Math.max(0, uncertainExecuteDeadlineMs - now),
+          }
+        : uncertainExecute && unsettledExecutes.length === 0
+          ? { uncertainExecuteDeadlineMs: 0 }
+          : {}),
+      ...(uncertainMutation
+        ? {
+            uncertainMutation: true,
+            uncertainMutationDeadlineMs,
+            uncertainMutationGraceRemainingMs: Math.max(0, uncertainMutationDeadlineMs - now),
+          }
+        : {}),
+      ...(unsettledMutations.length > 0 ? { hasInFlightMutation: true } : {}),
       ...(unsettledExecutes.length > 0 ? { inFlightExecutes: unsettledExecutes } : {}),
       ...(unsettledMutations.length > 0 ? { inFlightMutations: unsettledMutations } : {}),
     };
+    LIVE_DEADLINES.set(exported, [
+      uncertainExecuteGracePending,
+      uncertainExecuteDeadlineMs,
+      uncertainMutation,
+      uncertainMutationDeadlineMs,
+    ]);
+    return exported;
   };
 
   const adoptPendingState = (state: RemotePendingWorkState): void => {
+    invalidateInFlightReconcile();
     currentExecuteEpoch += 1;
     for (const id of state.activeJobIds) {
       if (isValidRemoteJobId(id) && jobs.get(id) !== "terminal") {
@@ -3349,32 +3512,53 @@ export function createRemoteJobTracker(input: {
         markJobContradicted(contradictedId);
       }
     }
-    if (state.uncertainExecute) {
-      uncertainExecute = true;
-    }
-    if (
-      typeof state.uncertainExecuteDeadlineMs === "number" &&
-      state.uncertainExecuteDeadlineMs > 0
+    const isLivePromise = (p: unknown): p is Promise<void> =>
+      typeof (p as { then?: unknown } | null)?.then === "function";
+    const liveInFlightExecutes = (state.inFlightExecutes ?? []).filter(isLivePromise);
+    const liveInFlightMutations = (state.inFlightMutations ?? []).filter(isLivePromise);
+    const live = LIVE_DEADLINES.get(state);
+    const now = performance.now();
+    const rebase = (rem: number | undefined, max: number) =>
+      now +
+      (typeof rem === "number" && Number.isFinite(rem) ? Math.min(Math.max(0, rem), max) : max);
+
+    if (live) {
+      if (live[0]) {
+        markUncertainExecute();
+        armExecuteGrace(live[1]);
+      } else if (state.uncertainExecute) {
+        markUncertainExecute();
+      }
+    } else if (
+      typeof state.uncertainExecuteGraceRemainingMs === "number" ||
+      (typeof state.uncertainExecuteDeadlineMs === "number" && state.uncertainExecuteDeadlineMs > 0)
     ) {
-      uncertainExecute = true;
-      uncertainExecuteDeadlineMs = Math.max(
-        uncertainExecuteDeadlineMs,
-        state.uncertainExecuteDeadlineMs,
-      );
+      // Persisted performance.now() deadlines belong to a previous process clock; rebase on restart.
+      markUncertainExecute();
+      armExecuteGrace(rebase(state.uncertainExecuteGraceRemainingMs, executeRecoveryGraceMs));
+    } else if (state.uncertainExecute) {
+      markUncertainExecute();
+      if (state.uncertainExecuteDeadlineMs === undefined && liveInFlightExecutes.length === 0) {
+        armExecuteGrace(now + executeRecoveryGraceMs);
+      }
     }
-    if (state.uncertainMutation) {
-      uncertainMutation = true;
-      uncertainMutationDeadlineMs = Math.max(
-        uncertainMutationDeadlineMs,
-        state.uncertainMutationDeadlineMs ?? performance.now() + mutationRecoveryGraceMs,
-      );
+    if (state.hasInFlightExecute && liveInFlightExecutes.length === 0) {
+      markUncertainExecute();
+      armExecuteGrace(now + executeRecoveryGraceMs);
     }
-    for (const rawPending of state.inFlightExecutes ?? []) {
+    if (live?.[2]) armMutationGrace(live[3]);
+    else if (state.uncertainMutation) {
+      armMutationGrace(rebase(state.uncertainMutationGraceRemainingMs, mutationRecoveryGraceMs));
+    }
+    if (state.hasInFlightMutation && liveInFlightMutations.length === 0) {
+      armMutationGrace(now + mutationRecoveryGraceMs);
+    }
+    for (const rawPending of liveInFlightExecutes) {
       if (inheritedExecutes.has(rawPending)) continue;
       inheritedExecutes.add(rawPending);
       rawPending.then(
         () => {
-          uncertainExecute = true;
+          markUncertainExecute();
           inheritedExecutes.delete(rawPending);
         },
         (reason) => {
@@ -3384,16 +3568,15 @@ export function createRemoteJobTracker(input: {
             typeof (reason as Record<symbol, unknown>)[EXECUTE_DEADLINE_SYMBOL] === "number"
               ? ((reason as Record<symbol, number>)[EXECUTE_DEADLINE_SYMBOL] ?? 0)
               : 0;
-          uncertainExecute = true;
-          uncertainExecuteDeadlineMs = Math.max(
-            uncertainExecuteDeadlineMs,
+          markUncertainExecute();
+          armExecuteGrace(
             inheritedDeadline > 0 ? inheritedDeadline : performance.now() + executeRecoveryGraceMs,
           );
           inheritedExecutes.delete(rawPending);
         },
       );
     }
-    for (const rawPending of state.inFlightMutations ?? []) {
+    for (const rawPending of liveInFlightMutations) {
       if (inheritedMutations.has(rawPending)) continue;
       inheritedMutations.add(rawPending);
       rawPending.then(
@@ -3407,9 +3590,7 @@ export function createRemoteJobTracker(input: {
             typeof (reason as Record<symbol, unknown>)[MUTATION_DEADLINE_SYMBOL] === "number"
               ? ((reason as Record<symbol, number>)[MUTATION_DEADLINE_SYMBOL] ?? 0)
               : 0;
-          uncertainMutation = true;
-          uncertainMutationDeadlineMs = Math.max(
-            uncertainMutationDeadlineMs,
+          armMutationGrace(
             inheritedDeadline > 0 ? inheritedDeadline : performance.now() + mutationRecoveryGraceMs,
           );
           inheritedMutations.delete(rawPending);
@@ -3421,7 +3602,11 @@ export function createRemoteJobTracker(input: {
   const canDiscoverJobs = () =>
     input.canDiscoverJobs ? input.canDiscoverJobs() : input.rawToolNames.has("call_runtime_tool");
 
-  const listRunningJobs = async (timeoutMs: number, controlOptions?: RemoteControlCallOptions) => {
+  const listProjectJobs = async (
+    timeoutMs: number,
+    controlOptions?: RemoteControlCallOptions,
+    runningOnly = false,
+  ) => {
     if (!canDiscoverJobs()) {
       return {
         available: false as const,
@@ -3439,14 +3624,14 @@ export function createRemoteJobTracker(input: {
             tool: "list_jobs",
             arguments: {
               project: input.binding.remoteProject,
-              status: "running",
+              ...(runningOnly ? { status: "running" } : {}),
             },
           },
         },
         timeoutMs,
         controlOptions,
       );
-      return parseListJobsRunning(result);
+      return parseListJobs(result, input.binding.remoteProject, runningOnly);
     } catch {
       return {
         available: true as const,
@@ -3486,8 +3671,15 @@ export function createRemoteJobTracker(input: {
     if (!uncertainMutation) return true;
     if (hasUnsettledMutations()) return false;
     if (performance.now() < uncertainMutationDeadlineMs) return false;
+    const snapshotGeneration = uncertainMutationGeneration;
+    const snapshotDeadlineMs = uncertainMutationDeadlineMs;
     if (!(await probeRunnerControl(maxProbeMs, controlOptions))) return false;
-    if (!hasUnsettledMutations() && performance.now() >= uncertainMutationDeadlineMs) {
+    if (
+      uncertainMutationGeneration === snapshotGeneration &&
+      uncertainMutationDeadlineMs === snapshotDeadlineMs &&
+      !hasUnsettledMutations() &&
+      performance.now() >= uncertainMutationDeadlineMs
+    ) {
       uncertainMutation = false;
       uncertainMutationDeadlineMs = 0;
       return true;
@@ -3495,548 +3687,724 @@ export function createRemoteJobTracker(input: {
     return false;
   };
 
-  const executeStop = async (): Promise<RemoteStopResult> => {
-    if (!hasPendingStopWork()) {
-      return { attempted: false, confirmed: true, stoppedJobIds: [] };
-    }
-
-    const hadPendingMutation = hasUnsettledMutations() || uncertainMutation;
-    const stopControlOptions: RemoteControlCallOptions = {
-      allowSessionRebuild: true,
-      rebuildBudget: { remaining: MAX_STOP_CONTROL_SESSION_REBUILDS },
-    };
-    const deadlineMs = performance.now() + stopTimeoutMs;
-    const rawRemainingMs = () => Math.floor(deadlineMs - performance.now());
-    const hasBudget = () => rawRemainingMs() > 0;
-    const boundedTimeoutMs = (capMs: number) => Math.max(1, Math.min(capMs, rawRemainingMs()));
-
-    const tryRecoverUncertainMutation = () =>
-      hasBudget()
-        ? probeAndRecoverUncertainMutation(boundedTimeoutMs(3_000), stopControlOptions)
-        : Promise.resolve(false);
-
-    // Wait briefly for fenced executes and mutations to settle before discovery.
-    if ((hasUnsettledExecutes() || hasUnsettledMutations()) && hasBudget()) {
-      const waitMs = Math.min(1_500, Math.max(100, Math.floor(rawRemainingMs() / 3)));
-      await Promise.race([
-        Promise.allSettled([...currentInFlightPromises(), ...currentInFlightMutations()]),
-        new Promise<void>((resolve) => {
-          AbortSignal.timeout(waitMs).addEventListener("abort", () => resolve(), { once: true });
-        }),
-      ]);
-    }
-
-    const stopSnapshotSeq = nextExecuteSeq;
-    const hadUncertainExecute =
-      uncertainExecute || hasUnsettledExecutes() || hasPendingExecuteGrace();
-    const targets = new Set<string>();
-    const unverifiedActiveIds = new Set<string>();
-    for (const [id, state] of jobs.entries()) {
-      if (state !== "active") continue;
-      if (isVerifiedControlJob(id)) {
-        targets.add(id);
-      } else {
-        unverifiedActiveIds.add(id);
+  const executeStop = async (
+    observeOnly = false,
+    reconcileId?: number,
+  ): Promise<RemoteStopResult> => {
+    try {
+      if (!hasPendingStopWork()) {
+        return { attempted: false, confirmed: true, stoppedJobIds: [] };
       }
-    }
 
-    const clearDisprovenUnverifiedIds = (cleanDiscoveryEpoch: number) => {
-      if (unverifiedActiveIds.size === 0) return;
-      for (const id of Array.from(unverifiedActiveIds)) {
+      const hadPendingMutation = hasUnsettledMutations() || uncertainMutation;
+      const stopControlOptions: RemoteControlCallOptions = {
+        allowSessionRebuild: true,
+        rebuildBudget: { remaining: MAX_STOP_CONTROL_SESSION_REBUILDS },
+      };
+      const deadlineMs = performance.now() + stopTimeoutMs;
+      const rawRemainingMs = () => Math.floor(deadlineMs - performance.now());
+      const hasBudget = () => rawRemainingMs() > 0;
+      const boundedTimeoutMs = (capMs: number) => Math.max(1, Math.min(capMs, rawRemainingMs()));
+
+      const tryRecoverUncertainMutation = () =>
+        hasBudget()
+          ? probeAndRecoverUncertainMutation(boundedTimeoutMs(3_000), stopControlOptions)
+          : Promise.resolve(false);
+
+      // Wait briefly for fenced executes and mutations to settle before discovery.
+      if (!observeOnly && (hasUnsettledExecutes() || hasUnsettledMutations()) && hasBudget()) {
+        const waitMs = Math.min(1_500, Math.max(100, Math.floor(rawRemainingMs() / 3)));
+        await Promise.race([
+          Promise.allSettled([...currentInFlightPromises(), ...currentInFlightMutations()]),
+          new Promise<void>((resolve) => {
+            AbortSignal.timeout(waitMs).addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+      }
+
+      const stopSnapshotSeq = nextExecuteSeq;
+      const hadUncertainExecute =
+        uncertainExecute || hasUnsettledExecutes() || hasPendingExecuteGrace();
+      const targets = new Set<string>();
+      const unverifiedActiveIds = new Set<string>();
+      for (const [id, state] of jobs.entries()) {
+        if (state !== "active") continue;
         if (isVerifiedControlJob(id)) {
-          unverifiedActiveIds.delete(id);
-          continue;
-        }
-        if ((jobActiveEpoch.get(id) ?? 0) <= cleanDiscoveryEpoch) {
-          contradictedJobIds.delete(id);
-          jobs.delete(id);
-          jobActiveEpoch.delete(id);
-          unverifiedActiveIds.delete(id);
+          targets.add(id);
+        } else {
+          unverifiedActiveIds.add(id);
         }
       }
-    };
+      for (const id of contradictedJobIds) {
+        targets.add(id);
+      }
 
-    const needDiscovery = hadUncertainExecute || unverifiedActiveIds.size > 0;
-    let discoveryFailed = false;
-    let discoveryConfirmedAfterSettle = !needDiscovery;
-    let lastCleanDiscoveryStartedAtMs = 0;
-    let lastCleanDiscoveryEpoch = 0;
-    if (needDiscovery) {
-      if (!hasBudget()) {
-        discoveryFailed = true;
-        discoveryConfirmedAfterSettle = false;
-      } else {
-        const unsettledBeforeInitialDiscovery = hasUnsettledExecutes();
-        const initialScanEpoch = currentExecuteEpoch;
-        const initialScanStartedAtMs = performance.now();
-        const runningList = await listRunningJobs(boundedTimeoutMs(4_000), stopControlOptions);
-        discoveryFailed = !runningList.available || !runningList.ok || runningList.truncated;
-        if (discoveryFailed) {
-          uncertainExecute = true;
-        }
-        discoveryConfirmedAfterSettle =
-          !discoveryFailed && !unsettledBeforeInitialDiscovery && !hasUnsettledExecutes();
-        if (discoveryConfirmedAfterSettle) {
-          lastCleanDiscoveryStartedAtMs = Math.max(
-            lastCleanDiscoveryStartedAtMs,
-            initialScanStartedAtMs,
-          );
-          lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, initialScanEpoch);
-        }
-        if (runningList.available && runningList.ok) {
-          for (const id of runningList.ids) {
-            confirmedProjectJobIds.add(id);
+      const clearDisprovenUnverifiedIds = (cleanDiscoveryEpoch: number) => {
+        if (unverifiedActiveIds.size === 0) return;
+        for (const id of Array.from(unverifiedActiveIds)) {
+          if (isVerifiedControlJob(id)) {
             unverifiedActiveIds.delete(id);
-            targets.add(id);
-            setJobActive(id);
+            continue;
+          }
+          if ((jobActiveEpoch.get(id) ?? 0) <= cleanDiscoveryEpoch) {
+            contradictedJobIds.delete(id);
+            jobs.delete(id);
+            jobActiveEpoch.delete(id);
+            unverifiedActiveIds.delete(id);
           }
         }
-        if (unsettledBeforeInitialDiscovery && !hasUnsettledExecutes()) {
-          if (!hasBudget()) {
-            discoveryFailed = true;
-            discoveryConfirmedAfterSettle = false;
-          } else {
-            // An in-flight execute settled during initial discovery; require a fresh scan afterward.
-            const settledBeforeRescan = !hasUnsettledExecutes();
-            const rescanEpoch = currentExecuteEpoch;
-            const rescanStartedAtMs = performance.now();
-            const postSettle = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
-            discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
-            if (discoveryFailed) {
-              uncertainExecute = true;
-            }
-            discoveryConfirmedAfterSettle =
-              !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
-            if (discoveryConfirmedAfterSettle) {
-              lastCleanDiscoveryStartedAtMs = Math.max(
-                lastCleanDiscoveryStartedAtMs,
-                rescanStartedAtMs,
-              );
-              lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, rescanEpoch);
-            }
-            if (postSettle.available && postSettle.ok) {
-              for (const id of postSettle.ids) {
-                confirmedProjectJobIds.add(id);
-                unverifiedActiveIds.delete(id);
-                targets.add(id);
-                setJobActive(id);
-              }
-            }
+      };
+
+      const listProjectJobsForStop = async (capMs: number) => {
+        const primary = await listProjectJobs(boundedTimeoutMs(capMs), stopControlOptions);
+        if (
+          observeOnly ||
+          !primary.available ||
+          !primary.ok ||
+          !primary.truncated ||
+          !hasBudget()
+        ) {
+          return primary;
+        }
+        // Supplement truncated history pages in stop mode with a running-only query so Force Stop reaches hidden running jobs while keeping truncation unconfirmed.
+        const running = await listProjectJobs(boundedTimeoutMs(3_000), stopControlOptions, true);
+        if (!running.available || !running.ok || running.ids.length === 0) {
+          return primary;
+        }
+        return { ...primary, ids: Array.from(new Set([...primary.ids, ...running.ids])) };
+      };
+
+      const needDiscovery = hadUncertainExecute || unverifiedActiveIds.size > 0;
+      let discoveryFailed = false;
+      let discoveryConfirmedAfterSettle = !needDiscovery;
+      let lastCleanDiscoveryStartedAtMs = -Infinity;
+      let lastCleanDiscoveryEpoch = 0;
+      let scanUncertainGeneration = -1;
+      if (needDiscovery) {
+        if (!hasBudget() || (observeOnly && hasUnsettledExecutes())) {
+          discoveryFailed = true;
+          discoveryConfirmedAfterSettle = false;
+        } else {
+          const unsettledBeforeInitialDiscovery = hasUnsettledExecutes();
+          const initialScanEpoch = currentExecuteEpoch;
+          const initialScanStartedAtMs = performance.now();
+          const initialScanGeneration = uncertainExecuteGeneration;
+          const runningList = await listProjectJobsForStop(4_000);
+          discoveryFailed = !runningList.available || !runningList.ok || runningList.truncated;
+          if (discoveryFailed) {
+            markUncertainExecute(reconcileId);
           }
-        }
-      }
-    }
-
-    const tryRecoverInterruptedExecuteGrace = async (): Promise<boolean> => {
-      if (!hasPendingExecuteGrace()) return true;
-      if (hasUnsettledExecutes()) return false;
-      if (discoveryFailed || !discoveryConfirmedAfterSettle) return false;
-      if (lastCleanDiscoveryStartedAtMs < uncertainExecuteDeadlineMs) return false;
-      if (performance.now() < uncertainExecuteDeadlineMs) return false;
-      if (!hasBudget()) return false;
-      const snapshotDeadlineMs = uncertainExecuteDeadlineMs;
-      if (!(await probeRunnerControl(boundedTimeoutMs(3_000), stopControlOptions))) {
-        return false;
-      }
-      if (
-        hasUnsettledExecutes() ||
-        uncertainExecuteDeadlineMs !== snapshotDeadlineMs ||
-        lastCleanDiscoveryStartedAtMs < uncertainExecuteDeadlineMs ||
-        performance.now() < uncertainExecuteDeadlineMs
-      ) {
-        return false;
-      }
-      uncertainExecuteDeadlineMs = 0;
-      return true;
-    };
-
-    const confirmedIds = new Set<string>();
-    const unconfirmedIds = new Set<string>();
-    let totalStopCalls = 0;
-
-    const stopAndVerifyTargets = async (
-      batchIds: ReadonlyArray<string>,
-    ): Promise<{
-      readonly hasStopTool: boolean;
-      readonly newlyDiscoveredIds: ReadonlyArray<string>;
-    }> => {
-      if (batchIds.length === 0) return { hasStopTool: true, newlyDiscoveredIds: [] };
-      for (const id of batchIds) unconfirmedIds.add(id);
-      if (!input.rawToolNames.has("stop_job")) {
-        return { hasStopTool: false, newlyDiscoveredIds: [] };
-      }
-
-      const allowance = Math.max(0, MAX_STOP_TARGETS - totalStopCalls);
-      const actionableIds = batchIds.slice(0, allowance);
-      totalStopCalls += actionableIds.length;
-      if (actionableIds.length === 0) {
-        return { hasStopTool: true, newlyDiscoveredIds: [] };
-      }
-      for (const jobId of actionableIds) {
-        if (!hasBudget()) break;
-        try {
-          await input.sendControl(
-            "tools/call",
-            {
-              name: "stop_job",
-              arguments: {
-                project: input.binding.remoteProject,
-                job_id: jobId,
-              },
-            },
-            boundedTimeoutMs(4_000),
-            stopControlOptions,
-          );
-        } catch {
-          // Observe below decides which jobs are actually terminal.
-        }
-      }
-
-      const absenceEligibleIds = new Set<string>();
-      const cleanlyObservedActiveIds = new Set<string>();
-      if (!input.rawToolNames.has("observe_jobs")) {
-        for (const jobId of actionableIds) absenceEligibleIds.add(jobId);
-      } else {
-        for (let offset = 0; offset < actionableIds.length; offset += OBSERVE_BATCH_SIZE) {
-          const budget = rawRemainingMs();
-          if (budget <= 0) break;
-          const batch = actionableIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
-          const waitSecs = Math.max(1, Math.min(5, Math.ceil(budget / 1_000)));
-          const observeEpoch = currentExecuteEpoch;
-          try {
-            const observed = await input.sendControl(
-              "tools/call",
-              {
-                name: "observe_jobs",
-                arguments: {
-                  items: batch.map((jobId) => ({ job_id: jobId })),
-                  wait_secs: waitSecs,
-                  wake_on: "all_terminal",
-                },
-              },
-              Math.min(5_000, budget),
-              stopControlOptions,
+          discoveryConfirmedAfterSettle =
+            !discoveryFailed && !unsettledBeforeInitialDiscovery && !hasUnsettledExecutes();
+          if (discoveryConfirmedAfterSettle) {
+            lastCleanDiscoveryStartedAtMs = Math.max(
+              lastCleanDiscoveryStartedAtMs,
+              initialScanStartedAtMs,
             );
-            const batchSet = new Set(batch);
-            const evalRes = evaluateMcpResultObservedJobStatesDetailed(observed, batch, {
-              requireExplicitJobIdForTerminal: true,
-            });
-            const obsFailed =
-              evalRes.malformed ||
-              isControlMcpResultFailure(observed) ||
-              evalRes.hasEnvelopeFailure;
-            const obsPureTransientError =
-              obsFailed && isPureTransientControlResult(observed, evalRes.repr, batchSet);
-            if (obsPureTransientError) {
-              for (const jobId of batch) absenceEligibleIds.add(jobId);
+            lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, initialScanEpoch);
+            scanUncertainGeneration = Math.max(scanUncertainGeneration, initialScanGeneration);
+          }
+          if (runningList.available && runningList.ok) {
+            for (const id of runningList.ids) {
+              confirmedProjectJobIds.add(id);
+              unverifiedActiveIds.delete(id);
+              targets.add(id);
+              setJobActive(id, reconcileId);
+            }
+          }
+          if (!observeOnly && unsettledBeforeInitialDiscovery && !hasUnsettledExecutes()) {
+            if (!hasBudget()) {
+              discoveryFailed = true;
+              discoveryConfirmedAfterSettle = false;
             } else {
-              for (const jobId of batch) {
-                const evaluatedState = evalRes.states.get(jobId);
-                if (
-                  !evalRes.malformed &&
-                  !obsFailed &&
-                  !evalRes.contradictedIds.has(jobId) &&
-                  evaluatedState === "terminal"
-                ) {
-                  if ((jobActiveEpoch.get(jobId) ?? 0) <= observeEpoch) {
-                    contradictedJobIds.delete(jobId);
-                    jobs.set(jobId, "terminal");
-                    confirmedIds.add(jobId);
-                    unconfirmedIds.delete(jobId);
-                  }
-                } else if (
-                  !evalRes.malformed &&
-                  !obsFailed &&
-                  !evalRes.contradictedIds.has(jobId) &&
-                  evaluatedState === "active"
-                ) {
-                  setJobActive(jobId);
-                  cleanlyObservedActiveIds.add(jobId);
-                } else {
-                  markJobContradicted(jobId);
+              // An in-flight execute settled during initial discovery; require a fresh scan afterward.
+              const settledBeforeRescan = !hasUnsettledExecutes();
+              const rescanEpoch = currentExecuteEpoch;
+              const rescanStartedAtMs = performance.now();
+              const rescanGeneration = uncertainExecuteGeneration;
+              const postSettle = await listProjectJobsForStop(3_000);
+              discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
+              if (discoveryFailed) {
+                markUncertainExecute(reconcileId);
+              }
+              discoveryConfirmedAfterSettle =
+                !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
+              if (discoveryConfirmedAfterSettle) {
+                lastCleanDiscoveryStartedAtMs = Math.max(
+                  lastCleanDiscoveryStartedAtMs,
+                  rescanStartedAtMs,
+                );
+                lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, rescanEpoch);
+                scanUncertainGeneration = Math.max(scanUncertainGeneration, rescanGeneration);
+              }
+              if (postSettle.available && postSettle.ok) {
+                for (const id of postSettle.ids) {
+                  confirmedProjectJobIds.add(id);
+                  unverifiedActiveIds.delete(id);
+                  targets.add(id);
+                  setJobActive(id, reconcileId);
                 }
               }
             }
-          } catch (err) {
-            if (isSessionExpiredControlError(err)) {
-              // Session expiry/rebuild failure yields no observation evidence; preserve prior contradiction state.
-            } else if (isTransientControlTransportError(err)) {
-              for (const jobId of batch) absenceEligibleIds.add(jobId);
-            } else {
-              for (const jobId of batch) markJobContradicted(jobId);
-            }
           }
         }
       }
 
-      const canConfirmByAbsence = (id: string): boolean =>
-        absenceEligibleIds.has(id) && !contradictedJobIds.has(id);
-      const newlyDiscoveredIds: string[] = [];
-      const newlyDiscoveredSet = new Set<string>();
-      const actionableIdSet = new Set(actionableIds);
-      const actionableStillUnconfirmed = actionableIds.filter((id) => unconfirmedIds.has(id));
-      const needRecheck = actionableStillUnconfirmed.some(
-        (id) => !cleanlyObservedActiveIds.has(id),
-      );
-      if (needRecheck && canDiscoverJobs() && hasBudget()) {
-        const recheckEpoch = currentExecuteEpoch;
-        const unsettledBeforeRecheck = hasUnsettledExecutes();
-        const recheckStartedAtMs = performance.now();
-        const recheck = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
-        if (!recheck.available || !recheck.ok) {
-          discoveryFailed = true;
-          uncertainExecute = true;
-        } else {
-          for (const id of recheck.ids) {
-            confirmedProjectJobIds.add(id);
-            unverifiedActiveIds.delete(id);
-            setJobActive(id);
-            const wasConfirmed = confirmedIds.delete(id);
-            unconfirmedIds.add(id);
-            if (!actionableIdSet.has(id) && !wasConfirmed && !newlyDiscoveredSet.has(id)) {
-              newlyDiscoveredSet.add(id);
-              newlyDiscoveredIds.push(id);
-            }
+      const tryRecoverInterruptedExecuteGrace = async (): Promise<boolean> => {
+        if (!hasPendingExecuteGrace()) return true;
+        if (hasUnsettledExecutes()) return false;
+        if (discoveryFailed || !discoveryConfirmedAfterSettle) return false;
+        if (lastCleanDiscoveryStartedAtMs < uncertainExecuteDeadlineMs) return false;
+        if (performance.now() < uncertainExecuteDeadlineMs) return false;
+        if (!hasBudget()) return false;
+        const snapshotDeadlineMs = uncertainExecuteDeadlineMs;
+        const snapshotGeneration = uncertainExecuteGeneration;
+        if (!(await probeRunnerControl(boundedTimeoutMs(3_000), stopControlOptions))) {
+          return false;
+        }
+        if (
+          hasUnsettledExecutes() ||
+          uncertainExecuteDeadlineMs !== snapshotDeadlineMs ||
+          uncertainExecuteGeneration !== snapshotGeneration ||
+          lastCleanDiscoveryStartedAtMs < uncertainExecuteDeadlineMs ||
+          performance.now() < uncertainExecuteDeadlineMs
+        ) {
+          return false;
+        }
+        uncertainExecuteGracePending = false;
+        uncertainExecuteDeadlineMs = 0;
+        return true;
+      };
+
+      const confirmedIds = new Set<string>();
+      const unconfirmedIds = new Set<string>();
+      const observedActiveIds = new Set<string>();
+      let observeUnavailable = false;
+      let totalStopCalls = 0;
+
+      const stopAndVerifyTargets = async (
+        batchIds: ReadonlyArray<string>,
+      ): Promise<{
+        readonly hasStopTool: boolean;
+        readonly newlyDiscoveredIds: ReadonlyArray<string>;
+      }> => {
+        if (batchIds.length === 0) return { hasStopTool: true, newlyDiscoveredIds: [] };
+        for (const id of batchIds) unconfirmedIds.add(id);
+        if (!observeOnly && !input.rawToolNames.has("stop_job")) {
+          return { hasStopTool: false, newlyDiscoveredIds: [] };
+        }
+
+        const allowance = observeOnly
+          ? batchIds.length
+          : Math.max(0, MAX_STOP_TARGETS - totalStopCalls);
+        const actionableIds = batchIds.slice(0, allowance);
+        if (!observeOnly) totalStopCalls += actionableIds.length;
+        if (actionableIds.length === 0) {
+          return { hasStopTool: true, newlyDiscoveredIds: [] };
+        }
+        for (const jobId of observeOnly ? [] : actionableIds) {
+          if (!hasBudget()) break;
+          try {
+            await input.sendControl(
+              "tools/call",
+              {
+                name: "stop_job",
+                arguments: {
+                  project: input.binding.remoteProject,
+                  job_id: jobId,
+                },
+              },
+              boundedTimeoutMs(4_000),
+              stopControlOptions,
+            );
+          } catch {
+            // Observe below decides which jobs are actually terminal.
           }
-          if (recheck.truncated) {
-            discoveryFailed = true;
-            uncertainExecute = true;
-          } else {
-            if (!unsettledBeforeRecheck && !hasUnsettledExecutes()) {
-              lastCleanDiscoveryStartedAtMs = Math.max(
-                lastCleanDiscoveryStartedAtMs,
-                recheckStartedAtMs,
+        }
+
+        const absenceEligibleIds = new Set<string>();
+        const cleanlyObservedActiveIds = new Set<string>();
+        if (!input.rawToolNames.has("observe_jobs")) {
+          observeUnavailable = true;
+        } else {
+          for (let offset = 0; offset < actionableIds.length; offset += OBSERVE_BATCH_SIZE) {
+            const budget = rawRemainingMs();
+            if (budget <= 0) break;
+            const batch = actionableIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
+            const waitSecs = Math.max(1, Math.min(observeOnly ? 2 : 5, Math.ceil(budget / 1_000)));
+            const observeEpoch = currentExecuteEpoch;
+            try {
+              const observed = await input.sendControl(
+                "tools/call",
+                {
+                  name: "observe_jobs",
+                  arguments: {
+                    items: batch.map((jobId) => ({ job_id: jobId })),
+                    wait_secs: waitSecs,
+                    wake_on: "all_terminal",
+                  },
+                },
+                Math.min(5_000, budget),
+                stopControlOptions,
               );
-              lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, recheckEpoch);
-            }
-            const stillRunning = new Set(recheck.ids);
-            for (const jobId of actionableStillUnconfirmed) {
-              if (
-                canConfirmByAbsence(jobId) &&
-                !stillRunning.has(jobId) &&
-                (jobActiveEpoch.get(jobId) ?? 0) <= recheckEpoch
-              ) {
-                jobs.set(jobId, "terminal");
-                confirmedIds.add(jobId);
-                unconfirmedIds.delete(jobId);
+              const batchSet = new Set(batch);
+              const evalRes = evaluateMcpResultObservedJobStatesDetailed(observed, batch, {
+                requireExplicitJobIdForTerminal: true,
+              });
+              const obsFailed =
+                evalRes.malformed ||
+                isControlMcpResultFailure(observed) ||
+                evalRes.hasEnvelopeFailure;
+              const obsPureTransientError =
+                obsFailed && isPureTransientControlResult(observed, evalRes.repr, batchSet);
+              if (obsPureTransientError) {
+                if (!observeOnly) {
+                  for (const jobId of batch) absenceEligibleIds.add(jobId);
+                }
+              } else {
+                for (const jobId of batch) {
+                  const evaluatedState = evalRes.states.get(jobId);
+                  if (
+                    !evalRes.malformed &&
+                    !obsFailed &&
+                    !evalRes.contradictedIds.has(jobId) &&
+                    evaluatedState === "terminal"
+                  ) {
+                    if ((jobActiveEpoch.get(jobId) ?? 0) <= observeEpoch) {
+                      contradictedJobIds.delete(jobId);
+                      jobs.set(jobId, "terminal");
+                      confirmedIds.add(jobId);
+                      unconfirmedIds.delete(jobId);
+                    }
+                  } else if (
+                    !evalRes.malformed &&
+                    !obsFailed &&
+                    !evalRes.contradictedIds.has(jobId) &&
+                    evaluatedState === "active"
+                  ) {
+                    setJobActive(jobId, reconcileId);
+                    cleanlyObservedActiveIds.add(jobId);
+                    observedActiveIds.add(jobId);
+                  } else {
+                    markJobContradicted(jobId, reconcileId);
+                  }
+                }
+              }
+            } catch (err) {
+              if (isSessionExpiredControlError(err)) {
+                // Session expiry/rebuild failure yields no observation evidence; preserve prior contradiction state.
+              } else if (isTransientControlTransportError(err)) {
+                if (!observeOnly) {
+                  for (const jobId of batch) absenceEligibleIds.add(jobId);
+                }
+              } else {
+                for (const jobId of batch) markJobContradicted(jobId, reconcileId);
               }
             }
           }
         }
-      }
-      return { hasStopTool: true, newlyDiscoveredIds };
-    };
 
-    if (targets.size === 0) {
-      if (hasUnsettledExecutes()) {
-        return {
-          attempted: true,
-          confirmed: false,
-          stoppedJobIds: [],
-          detail: safeDetail(
-            "Remote command execution is still in flight; could not confirm workspace is idle.",
-          ),
-        };
-      }
-      if (hasUnsettledMutations()) {
-        return {
-          attempted: true,
-          confirmed: false,
-          stoppedJobIds: [],
-          detail: safeDetail(
-            "Remote file mutation is still in flight; could not confirm workspace is idle.",
-          ),
-        };
-      }
-      if (uncertainMutation) {
-        await tryRecoverUncertainMutation();
-      }
-      if (uncertainMutation) {
-        return {
-          attempted: true,
-          confirmed: false,
-          stoppedJobIds: [],
-          detail: safeDetail(
-            "Remote file mutation did not confirm completion; could not confirm workspace is idle.",
-          ),
-        };
-      }
-      if (needDiscovery && (discoveryFailed || !discoveryConfirmedAfterSettle)) {
-        return {
-          attempted: true,
-          confirmed: false,
-          stoppedJobIds: [],
-          detail: safeDetail(
-            "Remote runner could not confirm whether the interrupted command left a running job.",
-          ),
-        };
-      }
-      if (hasPendingExecuteGrace()) {
-        await tryRecoverInterruptedExecuteGrace();
-      }
-      if (hasPendingExecuteGrace()) {
-        return {
-          attempted: true,
-          confirmed: false,
-          stoppedJobIds: [],
-          detail: safeDetail(
-            "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace.",
-          ),
-        };
-      }
-      if (!needDiscovery || (discoveryConfirmedAfterSettle && !discoveryFailed)) {
-        clearDisprovenUnverifiedIds(lastCleanDiscoveryEpoch);
-      }
-      if (unverifiedActiveIds.size > 0) {
-        return {
-          attempted: true,
-          confirmed: false,
-          stoppedJobIds: [],
-          detail: safeDetail(
-            `Remote runner did not confirm stop for ${unverifiedActiveIds.size} job(s): ${Array.from(unverifiedActiveIds).join(", ")}.`,
-          ),
-        };
-      }
-      if (hadUncertainExecute) {
-        uncertainExecute = false;
-        lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
-      }
-      return {
-        attempted: needDiscovery || hadPendingMutation,
-        confirmed: true,
-        stoppedJobIds: [],
+        const canConfirmByAbsence = (id: string): boolean =>
+          absenceEligibleIds.has(id) && !contradictedJobIds.has(id);
+        const newlyDiscoveredIds: string[] = [];
+        const newlyDiscoveredSet = new Set<string>();
+        const actionableIdSet = new Set(actionableIds);
+        const actionableStillUnconfirmed = actionableIds.filter((id) => unconfirmedIds.has(id));
+        const needRecheck = actionableStillUnconfirmed.some(
+          (id) => !cleanlyObservedActiveIds.has(id),
+        );
+        if (!observeOnly && needRecheck && canDiscoverJobs() && hasBudget()) {
+          const recheckEpoch = currentExecuteEpoch;
+          const unsettledBeforeRecheck = hasUnsettledExecutes();
+          const recheckStartedAtMs = performance.now();
+          const recheckGeneration = uncertainExecuteGeneration;
+          const recheck = await listProjectJobsForStop(3_000);
+          if (!recheck.available || !recheck.ok) {
+            discoveryFailed = true;
+            markUncertainExecute(reconcileId);
+          } else {
+            for (const id of recheck.ids) {
+              confirmedProjectJobIds.add(id);
+              unverifiedActiveIds.delete(id);
+              setJobActive(id, reconcileId);
+              const wasConfirmed = confirmedIds.delete(id);
+              unconfirmedIds.add(id);
+              if (!actionableIdSet.has(id) && !wasConfirmed && !newlyDiscoveredSet.has(id)) {
+                newlyDiscoveredSet.add(id);
+                newlyDiscoveredIds.push(id);
+              }
+            }
+            if (recheck.truncated) {
+              discoveryFailed = true;
+              markUncertainExecute(reconcileId);
+            } else {
+              if (!unsettledBeforeRecheck && !hasUnsettledExecutes()) {
+                lastCleanDiscoveryStartedAtMs = Math.max(
+                  lastCleanDiscoveryStartedAtMs,
+                  recheckStartedAtMs,
+                );
+                lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, recheckEpoch);
+                if (needDiscovery && discoveryConfirmedAfterSettle && !discoveryFailed) {
+                  scanUncertainGeneration = Math.max(scanUncertainGeneration, recheckGeneration);
+                }
+              }
+              const stillRunning = new Set(recheck.ids);
+              for (const jobId of actionableStillUnconfirmed) {
+                if (
+                  canConfirmByAbsence(jobId) &&
+                  !stillRunning.has(jobId) &&
+                  (jobActiveEpoch.get(jobId) ?? 0) <= recheckEpoch
+                ) {
+                  jobs.set(jobId, "terminal");
+                  confirmedIds.add(jobId);
+                  unconfirmedIds.delete(jobId);
+                }
+              }
+            }
+          }
+        }
+        return { hasStopTool: true, newlyDiscoveredIds };
       };
-    }
 
-    const runStopPasses = async (
-      initialBatch: ReadonlyArray<string>,
-    ): Promise<RemoteStopResult | undefined> => {
-      let nextBatch = initialBatch;
-      for (let pass = 0; pass < 3 && nextBatch.length > 0; pass += 1) {
-        if (pass > 0 && !hasBudget()) break;
-        const result = await stopAndVerifyTargets(nextBatch);
-        if (!result.hasStopTool) {
+      const isUncertaintyCoveredByCleanScan = () =>
+        !uncertainExecute ||
+        (needDiscovery &&
+          discoveryConfirmedAfterSettle &&
+          !discoveryFailed &&
+          uncertainExecuteGeneration === scanUncertainGeneration);
+
+      if (!observeOnly && targets.size === 0) {
+        if (hasUnsettledExecutes()) {
           return {
             attempted: true,
             confirmed: false,
-            stoppedJobIds: Array.from(confirmedIds),
+            stoppedJobIds: [],
             detail: safeDetail(
-              `Remote runner cannot stop ${nextBatch.length} job(s): stop_job is unavailable.`,
+              "Remote command execution is still in flight; could not confirm workspace is idle.",
             ),
           };
         }
-        nextBatch = result.newlyDiscoveredIds;
+        if (hasUnsettledMutations()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote file mutation is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (uncertainMutation) {
+          await tryRecoverUncertainMutation();
+        }
+        if (hasUnsettledExecutes()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote command execution is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (hasUnsettledMutations()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote file mutation is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (uncertainMutation) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote file mutation did not confirm completion; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (
+          (needDiscovery && (discoveryFailed || !discoveryConfirmedAfterSettle)) ||
+          !isUncertaintyCoveredByCleanScan()
+        ) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote runner could not confirm whether the interrupted command left a running job.",
+            ),
+          };
+        }
+        if (hasPendingExecuteGrace()) {
+          await tryRecoverInterruptedExecuteGrace();
+        }
+        if (hasUnsettledExecutes()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote command execution is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (hasUnsettledMutations()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote file mutation is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (uncertainMutation) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote file mutation did not confirm completion; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (hasPendingExecuteGrace()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace.",
+            ),
+          };
+        }
+        if (
+          (needDiscovery && (discoveryFailed || !discoveryConfirmedAfterSettle)) ||
+          !isUncertaintyCoveredByCleanScan()
+        ) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote runner could not confirm whether the interrupted command left a running job.",
+            ),
+          };
+        }
+        if (!needDiscovery || isUncertaintyCoveredByCleanScan()) {
+          clearDisprovenUnverifiedIds(lastCleanDiscoveryEpoch);
+        }
+        if (unverifiedActiveIds.size > 0) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              `Remote runner did not confirm stop for ${unverifiedActiveIds.size} job(s): ${Array.from(unverifiedActiveIds).join(", ")}.`,
+            ),
+          };
+        }
+        const lateActiveIds = new Set<string>(contradictedJobIds);
+        for (const [id, st] of jobs.entries()) {
+          if (st === "active") lateActiveIds.add(id);
+        }
+        if (lateActiveIds.size > 0) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              `Remote runner did not confirm stop for ${lateActiveIds.size} job(s): ${Array.from(lateActiveIds).join(", ")}.`,
+            ),
+          };
+        }
+        if (hadUncertainExecute && isUncertaintyCoveredByCleanScan()) {
+          uncertainExecute = false;
+          lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
+        }
+        if (hasPendingStopWork()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote runner could not confirm whether the interrupted command left a running job.",
+            ),
+          };
+        }
+        return {
+          attempted: needDiscovery || hadPendingMutation,
+          confirmed: true,
+          stoppedJobIds: [],
+        };
       }
-      return undefined;
-    };
 
-    const initialAbort = await runStopPasses(Array.from(targets));
-    if (initialAbort) return initialAbort;
+      const runStopPasses = async (
+        initialBatch: ReadonlyArray<string>,
+      ): Promise<RemoteStopResult | undefined> => {
+        let nextBatch = initialBatch;
+        const maxPasses = observeOnly ? 1 : 3;
+        for (let pass = 0; pass < maxPasses && nextBatch.length > 0; pass += 1) {
+          if (pass > 0 && !hasBudget()) break;
+          const result = await stopAndVerifyTargets(nextBatch);
+          if (!result.hasStopTool) {
+            return {
+              attempted: true,
+              confirmed: false,
+              stoppedJobIds: Array.from(confirmedIds),
+              detail: safeDetail(
+                `Remote runner cannot stop ${nextBatch.length} job(s): stop_job is unavailable.`,
+              ),
+            };
+          }
+          nextBatch = result.newlyDiscoveredIds;
+        }
+        return undefined;
+      };
 
-    // If an uncertain execute settled while stopping known targets, scan once more post-settlement.
-    if (
-      unconfirmedIds.size === 0 &&
-      !discoveryFailed &&
-      !hasUnsettledExecutes() &&
-      needDiscovery &&
-      !discoveryConfirmedAfterSettle
-    ) {
-      if (!hasBudget()) {
-        discoveryFailed = true;
-        discoveryConfirmedAfterSettle = false;
-      } else {
-        // An in-flight execute settled while stopping known targets; require a fresh scan.
-        const settledBeforeRescan = !hasUnsettledExecutes();
-        const rescanEpoch = currentExecuteEpoch;
-        const rescanStartedAtMs = performance.now();
-        const postSettle = await listRunningJobs(boundedTimeoutMs(3_000), stopControlOptions);
-        discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
-        if (discoveryFailed) {
-          uncertainExecute = true;
+      const initialAbort = await runStopPasses(Array.from(targets));
+      if (initialAbort) return initialAbort;
+
+      // If an uncertain execute settled while stopping known targets, scan once more post-settlement.
+      if (
+        !observeOnly &&
+        unconfirmedIds.size === 0 &&
+        !discoveryFailed &&
+        !hasUnsettledExecutes() &&
+        needDiscovery &&
+        !discoveryConfirmedAfterSettle
+      ) {
+        if (!hasBudget()) {
+          discoveryFailed = true;
+          discoveryConfirmedAfterSettle = false;
+        } else {
+          // An in-flight execute settled while stopping known targets; require a fresh scan.
+          const settledBeforeRescan = !hasUnsettledExecutes();
+          const rescanEpoch = currentExecuteEpoch;
+          const rescanStartedAtMs = performance.now();
+          const rescanGeneration = uncertainExecuteGeneration;
+          const postSettle = await listProjectJobsForStop(3_000);
+          discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
+          if (discoveryFailed) {
+            markUncertainExecute(reconcileId);
+          }
+          discoveryConfirmedAfterSettle =
+            !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
+          if (discoveryConfirmedAfterSettle) {
+            lastCleanDiscoveryStartedAtMs = Math.max(
+              lastCleanDiscoveryStartedAtMs,
+              rescanStartedAtMs,
+            );
+            lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, rescanEpoch);
+            scanUncertainGeneration = Math.max(scanUncertainGeneration, rescanGeneration);
+          }
+          if (postSettle.available && postSettle.ok && postSettle.ids.length > 0) {
+            for (const id of postSettle.ids) {
+              confirmedProjectJobIds.add(id);
+              unverifiedActiveIds.delete(id);
+              setJobActive(id, reconcileId);
+              confirmedIds.delete(id);
+              unconfirmedIds.add(id);
+            }
+            if (hasBudget()) {
+              const extraAbort = await runStopPasses(postSettle.ids);
+              if (extraAbort) return extraAbort;
+            }
+          }
         }
-        discoveryConfirmedAfterSettle =
-          !discoveryFailed && settledBeforeRescan && !hasUnsettledExecutes();
-        if (discoveryConfirmedAfterSettle) {
-          lastCleanDiscoveryStartedAtMs = Math.max(
-            lastCleanDiscoveryStartedAtMs,
-            rescanStartedAtMs,
-          );
-          lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, rescanEpoch);
-        }
-        if (postSettle.available && postSettle.ok && postSettle.ids.length > 0) {
-          for (const id of postSettle.ids) {
-            confirmedProjectJobIds.add(id);
-            unverifiedActiveIds.delete(id);
-            setJobActive(id);
-            confirmedIds.delete(id);
+      }
+
+      if (uncertainMutation && !hasUnsettledMutations()) {
+        await tryRecoverUncertainMutation();
+      }
+      if (
+        hasPendingExecuteGrace() &&
+        unconfirmedIds.size === 0 &&
+        !discoveryFailed &&
+        !hasUnsettledExecutes() &&
+        discoveryConfirmedAfterSettle
+      ) {
+        await tryRecoverInterruptedExecuteGrace();
+      }
+      if (!hasPendingExecuteGrace() && (!needDiscovery || isUncertaintyCoveredByCleanScan())) {
+        clearDisprovenUnverifiedIds(lastCleanDiscoveryEpoch);
+      }
+
+      for (const [id, state] of jobs.entries()) {
+        if (state === "active" && !unconfirmedIds.has(id) && !unverifiedActiveIds.has(id)) {
+          confirmedIds.delete(id);
+          if (isVerifiedControlJob(id)) {
             unconfirmedIds.add(id);
-          }
-          if (hasBudget()) {
-            const extraAbort = await runStopPasses(postSettle.ids);
-            if (extraAbort) return extraAbort;
+            if (observeOnly) observedActiveIds.add(id);
+          } else {
+            unverifiedActiveIds.add(id);
           }
         }
       }
-    }
+      for (const id of contradictedJobIds) {
+        confirmedIds.delete(id);
+        unconfirmedIds.add(id);
+      }
 
-    if (uncertainMutation && !hasUnsettledMutations()) {
-      await tryRecoverUncertainMutation();
-    }
-    if (
-      hasPendingExecuteGrace() &&
-      unconfirmedIds.size === 0 &&
-      !discoveryFailed &&
-      !hasUnsettledExecutes() &&
-      discoveryConfirmedAfterSettle
-    ) {
-      await tryRecoverInterruptedExecuteGrace();
-    }
-    if (
-      !hasPendingExecuteGrace() &&
-      (!needDiscovery || (discoveryConfirmedAfterSettle && !discoveryFailed))
-    ) {
-      clearDisprovenUnverifiedIds(lastCleanDiscoveryEpoch);
-    }
+      const stoppedJobIds = Array.from(confirmedIds);
+      const allUncertainResolved = isUncertaintyCoveredByCleanScan();
+      if (
+        unconfirmedIds.size === 0 &&
+        unverifiedActiveIds.size === 0 &&
+        !discoveryFailed &&
+        !hasUnsettledExecutes() &&
+        !hasUnsettledMutations() &&
+        !uncertainMutation &&
+        !hasPendingExecuteGrace() &&
+        allUncertainResolved
+      ) {
+        if (!observeOnly || hadUncertainExecute) {
+          uncertainExecute = false;
+          lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
+        }
+        if (!hasPendingStopWork()) {
+          return {
+            attempted: !observeOnly || targets.size > 0 || needDiscovery || hadPendingMutation,
+            confirmed: true,
+            stoppedJobIds,
+          };
+        }
+      }
 
-    const stoppedJobIds = Array.from(confirmedIds);
-    const allUncertainResolved = !needDiscovery || discoveryConfirmedAfterSettle;
-    if (
-      unconfirmedIds.size === 0 &&
-      unverifiedActiveIds.size === 0 &&
-      !discoveryFailed &&
-      !hasUnsettledExecutes() &&
-      !hasUnsettledMutations() &&
-      !uncertainMutation &&
-      !hasPendingExecuteGrace() &&
-      allUncertainResolved
-    ) {
-      uncertainExecute = false;
-      lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
+      const unresolvedIds = Array.from(new Set([...unconfirmedIds, ...unverifiedActiveIds]));
+      const reason = hasUnsettledExecutes()
+        ? "Remote command execution is still in flight; could not confirm workspace is idle."
+        : hasUnsettledMutations()
+          ? "Remote file mutation is still in flight; could not confirm workspace is idle."
+          : uncertainMutation
+            ? "Remote file mutation did not confirm completion; could not confirm workspace is idle."
+            : observeOnly && observedActiveIds.size > 0
+              ? `Remote workspace still has active remote job(s): ${Array.from(observedActiveIds).join(", ")}.`
+              : hasPendingExecuteGrace()
+                ? "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace."
+                : discoveryFailed ||
+                    !allUncertainResolved ||
+                    (observeOnly && unverifiedActiveIds.size > 0)
+                  ? "Remote runner could not confirm whether the interrupted command left a running job."
+                  : observeUnavailable
+                    ? `Remote runner cannot confirm terminal state for ${unresolvedIds.length} job(s): observe_jobs is unavailable.`
+                    : `Remote runner did not confirm ${observeOnly ? "terminal state" : "stop"} for ${unresolvedIds.length} job(s): ${unresolvedIds.join(", ")}.`;
       return {
         attempted: true,
-        confirmed: true,
+        confirmed: false,
         stoppedJobIds,
+        detail: safeDetail(reason),
       };
+    } finally {
+      if (reconcileId !== undefined && inFlightReconcile?.id === reconcileId) {
+        inFlightReconcile = undefined;
+      }
     }
-
-    const unresolvedIds = Array.from(new Set([...unconfirmedIds, ...unverifiedActiveIds]));
-    const reason = hasUnsettledExecutes()
-      ? "Remote command execution is still in flight; could not confirm workspace is idle."
-      : hasUnsettledMutations()
-        ? "Remote file mutation is still in flight; could not confirm workspace is idle."
-        : uncertainMutation
-          ? "Remote file mutation did not confirm completion; could not confirm workspace is idle."
-          : hasPendingExecuteGrace()
-            ? "Remote command execution was interrupted before confirmation; waiting for settlement grace window before releasing workspace."
-            : discoveryFailed || !allUncertainResolved
-              ? "Remote runner could not confirm whether the interrupted command left a running job."
-              : `Remote runner did not confirm stop for ${unresolvedIds.length} job(s): ${unresolvedIds.join(", ")}.`;
-    return {
-      attempted: true,
-      confirmed: false,
-      stoppedJobIds,
-      detail: safeDetail(reason),
-    };
   };
 
   return {
@@ -4050,6 +4418,7 @@ export function createRemoteJobTracker(input: {
         if (fenced || signal?.aborted) {
           return Promise.resolve({ ok: false as const, reason: "fenced_or_timeout" as const });
         }
+        invalidateInFlightReconcile();
         return Promise.resolve(allocateWriteSlot(kind));
       }
       const waitDeadline = performance.now() + Math.max(1, Math.floor(timeoutMs));
@@ -4101,17 +4470,19 @@ export function createRemoteJobTracker(input: {
             return { ok: false as const, reason: "fenced_or_timeout" as const };
           }
         }
+        invalidateInFlightReconcile();
         return allocateWriteSlot(kind);
       });
     },
     endExecute: (tokenSeq, transportFailed) => {
       const entry = activeExecutes.get(tokenSeq);
       if (!entry) return;
+      invalidateInFlightReconcile();
       activeExecutes.delete(tokenSeq);
       if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
         const deadline = performance.now() + executeRecoveryGraceMs;
-        uncertainExecute = true;
-        uncertainExecuteDeadlineMs = Math.max(uncertainExecuteDeadlineMs, deadline);
+        markUncertainExecute();
+        armExecuteGrace(deadline);
         const err = new Error("Remote command execution was interrupted or timed out.");
         Object.defineProperty(err, EXECUTE_DEADLINE_SYMBOL, { value: deadline });
         entry.reject(err);
@@ -4122,11 +4493,11 @@ export function createRemoteJobTracker(input: {
     endMutation: (tokenSeq, transportFailed) => {
       const entry = activeMutations.get(tokenSeq);
       if (!entry) return;
+      invalidateInFlightReconcile();
       activeMutations.delete(tokenSeq);
       if (transportFailed) {
         const deadline = performance.now() + mutationRecoveryGraceMs;
-        uncertainMutation = true;
-        uncertainMutationDeadlineMs = Math.max(uncertainMutationDeadlineMs, deadline);
+        armMutationGrace(deadline);
         const err = new Error("Remote file mutation failed or timed out.");
         Object.defineProperty(err, MUTATION_DEADLINE_SYMBOL, { value: deadline });
         entry.reject(err);
@@ -4135,13 +4506,17 @@ export function createRemoteJobTracker(input: {
       }
     },
     isFenced: () => fenced,
-    ingestExecuteOutput,
+    ingestExecuteOutput: (result, startedAtEpoch) => {
+      invalidateInFlightReconcile();
+      return ingestExecuteOutput(result, startedAtEpoch);
+    },
     snapshotExecuteEpoch: () => currentExecuteEpoch,
     noteCorruptedJobControlCall: (
       requestedJobIds: ReadonlyArray<string>,
       toolName?: string,
     ): void => {
       if (toolName !== "observe_jobs") return;
+      invalidateInFlightReconcile();
       for (const id of requestedJobIds) {
         if (jobs.has(id)) {
           markJobContradicted(id);
@@ -4154,9 +4529,10 @@ export function createRemoteJobTracker(input: {
     hasPendingStopWork,
     hasVerifiedControlJob: isVerifiedControlJob,
     fence: () => {
+      invalidateInFlightReconcile();
       fenced = true;
       if (hasUnsettledExecutes()) {
-        uncertainExecute = true;
+        markUncertainExecute();
       }
     },
     stopJobs: () => {
@@ -4166,6 +4542,22 @@ export function createRemoteJobTracker(input: {
         });
       }
       return inFlightStop;
+    },
+    reconcilePendingWork: () => {
+      if (!hasPendingStopWork()) {
+        return Promise.resolve({ attempted: false, confirmed: true, stoppedJobIds: [] });
+      }
+      if (inFlightReconcile?.promise) {
+        return inFlightReconcile.promise;
+      }
+      const id = ++nextReconcileId;
+      const slot: { readonly id: number; promise?: Promise<RemoteStopResult> } = { id };
+      inFlightReconcile = slot;
+      const promise = executeStop(true, id);
+      if (inFlightReconcile === slot) {
+        slot.promise = promise;
+      }
+      return promise;
     },
   };
 }
