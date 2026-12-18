@@ -126,14 +126,15 @@ private struct WorkspaceSessionPane: View {
                 header
                 Divider().opacity(0.6)
             }
-            if !isPrimary, let error = store.secondaryError {
+            let paneError = isPrimary ? store.primaryError : store.secondaryError
+            if let error = paneError {
                 HStack(spacing: 8) {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                     Spacer()
                     Button {
-                        store.clearSecondaryError()
+                        if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -145,6 +146,7 @@ private struct WorkspaceSessionPane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
+                .background(.orange.opacity(0.08))
             }
             if let thread, let visit = draft.visit {
                 sessionBody(thread, visit: visit)

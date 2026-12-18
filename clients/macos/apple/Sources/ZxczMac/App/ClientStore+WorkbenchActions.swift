@@ -286,12 +286,8 @@ extension ClientStore {
                     dispatchMode: dispatchMode,
                     targetRunId: targetRunId
                 )
-                if self.connectionGeneration == generation,
-                   self.activeProfile?.environmentId == environmentId {
-                    self.finishRichSend(session, dispatched: true, draftCleared: draftCleared, secondary: secondary)
-                } else {
-                    self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
-                }
+                // Dispatch succeeded (server ACKed); honor the clear for this submission ID even after a reconnect.
+                self.finishRichSend(session, dispatched: true, draftCleared: draftCleared, secondary: secondary)
             } catch {
                 self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
                 if self.connectionGeneration == generation,

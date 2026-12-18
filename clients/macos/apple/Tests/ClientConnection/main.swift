@@ -48,6 +48,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var rpcGate: Gate?
     private var actionGate: Gate?
     private var sendGate: Gate?
+    private var dispatchGate: Gate?
     var settingsByEnv: [String: String] = [:]
     var settingsWrites: [(String, String)] = []
     private var recordedRpcCalls: [(env: String, method: String, payloadJson: String)] = []
@@ -59,6 +60,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     func setRpcGate(_ gate: Gate?) { recordsLock.withLock { rpcGate = gate } }
     func setActionGate(_ gate: Gate?) { recordsLock.withLock { actionGate = gate } }
     func setSendGate(_ gate: Gate?) { recordsLock.withLock { sendGate = gate } }
+    func setDispatchGate(_ gate: Gate?) { recordsLock.withLock { dispatchGate = gate } }
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
@@ -285,6 +287,8 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         dispatchMode: String,
         targetRunId: String?
     ) throws -> Bool {
+        let gate = recordsLock.withLock { dispatchGate }
+        gate?.hold()
         if let err = recordsLock.withLock({ dispatchMessageError }) {
             throw err
         }
@@ -368,7 +372,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         precondition(store.providers.isEmpty && store.quotaAccounts.isEmpty && store.hostTelemetry == nil)
         precondition(store.activeThread == nil && store.proposals.isEmpty && !store.isLoadingProposals)
         precondition(store.proposalsProjectId == nil)
-        precondition(store.errorBanner == nil && store.threadArchive == nil)
+        precondition(store.errorBanner == nil && store.primaryError == nil && store.threadArchive == nil)
     }
 
     queue(first, token: "current")
@@ -1169,14 +1173,14 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     core.actionDispatchError = NSError(domain: "Fixture", code: 500, userInfo: [NSLocalizedDescriptionKey: "policy rejected auto mode"])
     await store.setActiveThreadRuntimeMode("auto")?.value
-    precondition(store.errorBanner?.contains("policy rejected auto mode") == true)
-    store.errorBanner = nil
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
     await store.setActiveThreadModelWithEffort(
         providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5",
         reasoningEffort: .high, effortOptionId: "effort"
     )?.value
-    precondition(store.errorBanner?.contains("policy rejected auto mode") == true)
-    store.errorBanner = nil
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
     core.actionDispatchError = nil
 
     // Empty rich send without attachments is rejected by ComposerDraftState.begin.
@@ -1200,43 +1204,52 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(!store.composer.isSending && !store.composer.hasPendingSubmission(for: visit1.origin))
     precondition(store.pendingAttachments(for: visit1).isEmpty)
 
-    // Failed rich send unlocks draft & attachments, preserves both, and shows errorBanner.
+    // Failed rich send unlocks draft & attachments, preserves both, and shows primaryError.
     store.editDraft("retry me", on: visit1)
     precondition(store.appendAttachments([img], on: visit1))
     core.dispatchMessageError = NSError(domain: "Fixture", code: 502, userInfo: [NSLocalizedDescriptionKey: "dispatch boom"])
     await store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)?.value
     precondition(!store.composer.isSending && store.composer.text == "retry me")
     precondition(store.pendingAttachments(for: visit1) == [img])
-    precondition(store.errorBanner?.contains("dispatch boom") == true)
-    store.errorBanner = nil
+    precondition(store.primaryError?.contains("dispatch boom") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
     core.dispatchMessageError = nil
 
-    // Successful rich send whose SQLite draft clear fails clears attachments but warns instead of swallowing.
+    // Successful rich send whose SQLite draft clear fails warns in primaryError; switching away without dismissing clears it while preserving connection errorBanner.
     core.failEmptyDraftSave = true
     await store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)?.value
     core.failEmptyDraftSave = false
     precondition(!store.composer.isSending && store.pendingAttachments(for: visit1).isEmpty)
     precondition(store.composer.text == "retry me")
-    precondition(store.errorBanner?.contains("saved draft could not be cleared") == true)
+    precondition(store.primaryError?.contains("saved draft could not be cleared") == true && store.errorBanner == nil)
+    store.errorBanner = "Connection degraded"
+    await store.selectThread("t2")?.value
+    precondition(store.primaryError == nil && store.errorBanner == "Connection degraded")
     store.errorBanner = nil
+    await store.selectThread("t1")?.value
+    let visit1Reopen = store.composer.visit!
+    precondition(store.primaryError == nil && store.composer.text == "retry me")
 
-    // Offscreen draft-clear failure retains the warning by origin until the user revisits the thread.
+    // Offscreen draft-clear failure retains the warning by origin until revisit, and navigating away without dismissing clears it.
     let offscreenGate = Gate()
     core.setRpcGate(offscreenGate)
     core.failEmptyDraftSave = true
-    precondition(store.appendAttachments([img], on: visit1))
-    let offscreenClearSend = store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)!
+    precondition(store.appendAttachments([img], on: visit1Reopen))
+    let offscreenClearSend = store.submitRichMessage(on: visit1Reopen, dispatchMode: "start_immediately", targetRunId: nil)!
     await offscreenGate.waitUntilStarted()
     await store.selectThread("t2")?.value
     core.setRpcGate(nil)
     offscreenGate.finish()
     await offscreenClearSend.value
     core.failEmptyDraftSave = false
-    precondition(store.errorBanner == nil)
+    precondition(store.primaryError == nil)
     await store.selectThread("t1")?.value
     precondition(store.composer.text == "retry me")
-    precondition(store.errorBanner?.contains("saved draft could not be cleared") == true)
-    store.errorBanner = nil
+    precondition(store.primaryError?.contains("saved draft could not be cleared") == true && store.errorBanner == nil)
+    await store.selectThread("t3")?.value
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.primaryError == nil)
 
     // Offscreen secondary rich-send failure is retained by origin and shown when returning to that thread.
     await store.selectSecondaryThread("t2")?.value
@@ -1307,7 +1320,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.secondaryError?.contains("plan rejected by server") == true)
 
     // Delayed primary edit rejection does not pollute the newly selected thread and appears on revisit.
-    store.errorBanner = nil
+    store.clearPrimaryError()
     let priGate = Gate()
     core.setActionGate(priGate)
     core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "primary runtime rejected"])
@@ -1318,12 +1331,12 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     priGate.finish()
     await priTask.value
     core.actionDispatchError = nil
-    precondition(store.errorBanner == nil)
+    precondition(store.primaryError == nil)
     await store.selectThread("t1")?.value
-    precondition(store.errorBanner?.contains("primary runtime rejected") == true)
+    precondition(store.primaryError?.contains("primary runtime rejected") == true && store.errorBanner == nil)
 
     // Offscreen runtime edit failure on t1 must survive a subsequent successful rich send on t1.
-    store.errorBanner = nil
+    store.clearPrimaryError()
     let richRaceVisit = store.composer.visit!
     store.editDraft("rich race msg", on: richRaceVisit)
     precondition(store.appendAttachments([img], on: richRaceVisit))
@@ -1340,17 +1353,17 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     richEditGate.finish()
     await richEditTask.value
     core.actionDispatchError = nil
-    precondition(store.errorBanner == nil)
+    precondition(store.primaryError == nil)
     core.setRpcGate(nil)
     richSendGate.finish()
     await richSendTask.value
-    precondition(store.errorBanner == nil)
+    precondition(store.primaryError == nil)
     await store.selectThread("t1")?.value
     precondition(store.composer.text.isEmpty && !store.composer.isSending)
-    precondition(store.errorBanner?.contains("edit rejected before rich send") == true)
+    precondition(store.primaryError?.contains("edit rejected before rich send") == true)
 
     // Offscreen runtime edit failure on t1 must also survive a subsequent successful plain send on t1.
-    store.errorBanner = nil
+    store.clearPrimaryError()
     obs.onThreadUpdated(view: .init(
         visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 3,
         activeRunId: nil, activeRunStatus: nil, modelLabel: nil, modelSelection: nil,
@@ -1373,14 +1386,14 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     plainEditGate.finish()
     await plainEditTask.value
     core.actionDispatchError = nil
-    precondition(store.errorBanner == nil)
+    precondition(store.primaryError == nil)
     core.setSendGate(nil)
     plainSendGate.finish()
     await plainSendTask.value
-    precondition(store.errorBanner == nil)
+    precondition(store.primaryError == nil)
     await store.selectThread("t1")?.value
     precondition(store.composer.text.isEmpty && !store.composer.isSending)
-    precondition(store.errorBanner?.contains("edit rejected before plain send") == true)
+    precondition(store.primaryError?.contains("edit rejected before plain send") == true)
 
     // Canonical modelSelection lacking a provider hint preserves its explicit instanceId when missing from the catalog.
     let codexPersonal = FfiProviderEntry(
@@ -1400,6 +1413,57 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         effortOptionId: canonicalTarget.effortOptionId, preservedOptions: canonicalTarget.preservedOptions
     )?.value
     precondition(core.modelEdits.last?.instanceId == "codex" && core.modelEdits.last?.effort == "high")
+
+    // Disconnecting after rich dispatch, reconnecting to the same environment, and reopening t1 before ACK
+    // must still honor the successful clear for the matching submission ID instead of unlocking sent text.
+    store.clearPrimaryError()
+    let reconnectVisit = store.composer.visit!
+    store.editDraft("sent before reconnect", on: reconnectVisit)
+    precondition(store.appendAttachments([img], on: reconnectVisit))
+    let dispatchGate = Gate()
+    core.setDispatchGate(dispatchGate)
+    let reconnectSend = store.submitRichMessage(on: reconnectVisit, dispatchMode: "start_immediately", targetRunId: nil)!
+    await dispatchGate.waitUntilStarted()
+    store.disconnect()
+    store.connectProfile(a)
+    let obsA2 = core.observers.last!
+    obsA2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obsA2.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.isSending && store.composer.text == "sent before reconnect")
+    core.setDispatchGate(nil)
+    dispatchGate.finish()
+    await reconnectSend.value
+    precondition(!store.composer.isSending && !store.composer.hasPendingSubmission(for: reconnectVisit.origin))
+    precondition(store.composer.text.isEmpty && store.primaryError == nil && store.errorBanner == nil)
+
+    // Same disconnect -> reconnect -> reopen ordering for plain send also honors the successful draft clear.
+    obsA2.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 4,
+        activeRunId: nil, activeRunStatus: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, rows: [], pendingRequests: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let plainReconnectVisit = store.composer.visit!
+    store.editDraft("plain sent before reconnect", on: plainReconnectVisit)
+    let plainReconnectGate = Gate()
+    core.setSendGate(plainReconnectGate)
+    let plainReconnectSend = store.sendCurrentMessage(on: plainReconnectVisit)!
+    await plainReconnectGate.waitUntilStarted()
+    store.disconnect()
+    store.connectProfile(a)
+    let obsA3 = core.observers.last!
+    obsA3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obsA3.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.isSending && store.composer.text == "plain sent before reconnect")
+    core.setSendGate(nil)
+    plainReconnectGate.finish()
+    await plainReconnectSend.value
+    precondition(!store.composer.isSending && store.composer.text.isEmpty && store.primaryError == nil)
 }
 
 try await check()
