@@ -9,8 +9,8 @@ MACOS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APPLE_DIR="$MACOS_ROOT/apple"
 DIST_DIR="$MACOS_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/zxczCode.app"
-APP_VERSION="${APP_VERSION:-0.1.0-alpha.4}"
-APP_BUILD="${APP_BUILD:-4}"
+APP_VERSION="${APP_VERSION:-0.1.0-alpha.5}"
+APP_BUILD="${APP_BUILD:-5}"
 
 build_only=false
 if [[ "$#" -eq 1 && "$1" == "--build-only" ]]; then
@@ -73,9 +73,11 @@ cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/ZxczMac"
 if [[ -f "$APPLE_DIR/Resources/AppIcon.icns" ]]; then
   cp "$APPLE_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
-if [[ -f "$APPLE_DIR/Resources/Assets.car" ]]; then
-  cp "$APPLE_DIR/Resources/Assets.car" "$APP_BUNDLE/Contents/Resources/Assets.car"
-fi
+# Do NOT copy legacy `.appiconset`-compiled `Assets.car` or set `CFBundleIconName`:
+# on macOS 26 (Tahoe), `ISBundleIdentifierIcon` (used by NotificationCenter) resolves
+# `ISMultisizedAppAssetCatalogResource` to a blank placeholder when built outside Xcode's
+# Icon Composer pipeline, whereas `CFBundleIconFile=AppIcon` + full 10-size `AppIcon.icns`
+# resolves via `ISIconStackCompositeResource` and renders correctly in Dock, Finder, and banners.
 
 cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -89,8 +91,6 @@ cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key>
   <string>ZxczMac</string>
   <key>CFBundleIconFile</key>
-  <string>AppIcon.icns</string>
-  <key>CFBundleIconName</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>dev.zxcz.code.macos</string>
