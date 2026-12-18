@@ -3528,6 +3528,36 @@ it("reconciles abbreviated diffstat paths for quoted renames and mid-escape trun
   expect(wc.deletions).toBe(1);
 });
 
+it("preserves literal quote and null filenames in structured review changes", () => {
+  const quotedPath = '"literal.ts"';
+  const quotedPrevious = '"previous.ts"';
+  const parsed = parseReviewChangesOutput(
+    JSON.stringify({
+      continuation: null,
+      diff: {
+        files: [
+          { path: quotedPath, old_path: quotedPrevious, status: "renamed" },
+          { path: "renamed.txt", old_path: "null", status: "renamed" },
+          { path: "added.txt", old_path: null, status: "added" },
+        ],
+      },
+      files: [
+        { path: quotedPath, previous_path: quotedPrevious, status: "renamed" },
+        { path: "renamed.txt", previous_path: "null", status: "renamed" },
+        { path: "added.txt", previous_path: null, status: "added" },
+      ],
+    }),
+  );
+
+  const expected = [
+    { path: quotedPath, oldPath: quotedPrevious },
+    { path: "renamed.txt", oldPath: "null" },
+    { path: "added.txt", oldPath: null },
+  ];
+  expect(parsed.files.map(({ path, oldPath }) => ({ path, oldPath }))).toEqual(expected);
+  expect(parsed.diffFiles.map(({ path, oldPath }) => ({ path, oldPath }))).toEqual(expected);
+});
+
 effectIt.effect(
   "parses Git-quoted review_changes paths and synthesizes Git-standard patch headers for spaces, quotes, non-ASCII, and renames",
   () =>
@@ -3540,14 +3570,14 @@ effectIt.effect(
             truncated: false,
             files: [
               {
-                path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
-                old_path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+                path: "café/résumé.ts",
+                old_path: "café/résumé.ts",
                 status: "modified",
                 hunks: [{ diff: "@@ -1,1 +1,1 @@\n-a\n+b", header: "@@ -1,1 +1,1 @@" }],
               },
               {
-                path: '"new \\"q\\".ts"',
-                previous_path: '"old \\"q\\".ts"',
+                path: 'new "q".ts',
+                previous_path: 'old "q".ts',
                 status: "renamed",
                 hunks: [{ diff: "@@ -1,1 +1,1 @@\n-old\n+new", header: "@@ -1,1 +1,1 @@" }],
               },
@@ -3560,15 +3590,15 @@ effectIt.effect(
           },
           files: [
             {
-              path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+              path: "café/résumé.ts",
               status: "modified",
               kind: "tracked",
               additions: 1,
               deletions: 1,
             },
             {
-              path: '"new \\"q\\".ts"',
-              previous_path: '"old \\"q\\".ts"',
+              path: 'new "q".ts',
+              previous_path: 'old "q".ts',
               status: "renamed",
               kind: "tracked",
               additions: 1,
