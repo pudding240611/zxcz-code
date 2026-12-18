@@ -1027,6 +1027,38 @@ struct SettingsView: View {
 
                             if isExpanded {
                                 VStack(alignment: .leading, spacing: 8) {
+                                    if supportsUsageHistory(for: provider.driver) {
+                                        HStack(spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text("Usage History")
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                Text("Scan local transcripts on the server for tokens, cost, and cache savings.")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Toggle(
+                                                "Usage History",
+                                                isOn: Binding(
+                                                    get: { resolvedUsageAccessAllowed(for: provider) },
+                                                    set: { allow in
+                                                        updateProviderUsagePolicy(
+                                                            provider: provider,
+                                                            usageAccess: allow ? "allow" : "deny",
+                                                            quotaMode: nil
+                                                        )
+                                                    }
+                                                )
+                                            )
+                                            .labelsHidden()
+                                            .toggleStyle(.switch)
+                                            .controlSize(.small)
+                                            .disabled(!store.canManageServerProviders)
+                                        }
+                                        .padding(.leading, 18)
+                                        .padding(.vertical, 2)
+                                    }
+
                                     let quotaModes = supportedQuotaModes(for: provider.driver)
                                     if quotaModes.count >= 2 {
                                         HStack(spacing: 10) {
@@ -1045,7 +1077,11 @@ struct SettingsView: View {
                                                 selection: Binding(
                                                     get: { resolvedQuotaMode(for: provider) },
                                                     set: { newMode in
-                                                        updateProviderQuotaMode(provider: provider, quotaMode: newMode)
+                                                        updateProviderUsagePolicy(
+                                                            provider: provider,
+                                                            usageAccess: nil,
+                                                            quotaMode: newMode
+                                                        )
                                                     }
                                                 )
                                             ) {
@@ -1148,23 +1184,46 @@ struct SettingsView: View {
         return supported.contains("provider_reported") ? "provider_reported" : "off"
     }
 
-    private func updateProviderQuotaMode(provider: FfiProviderEntry, quotaMode: String) {
+    private func supportsUsageHistory(for driver: String) -> Bool {
+        ["antigravity", "claudeAgent", "codex", "cursor", "grok", "muse", "opencode", "pi"].contains(driver)
+    }
+
+    private func resolvedUsageAccessAllowed(for provider: FfiProviderEntry) -> Bool {
+        guard let rawJson = store.serverSettingsJson,
+              let data = rawJson.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let instances = root["providerInstances"] as? [String: Any],
+              let inst = instances[provider.instanceId] as? [String: Any],
+              let access = inst["usageAccess"] as? String
+        else {
+            return false
+        }
+        return access == "allow"
+    }
+
+    private func updateProviderUsagePolicy(
+        provider: FfiProviderEntry,
+        usageAccess: String?,
+        quotaMode: String?
+    ) {
         guard store.canManageServerProviders else { return }
         providerActionError = nil
         let targetEnv = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
+        var mutation: [String: Any] = [
+            "operation": "usagePolicy",
+            "instanceId": provider.instanceId,
+            "driver": provider.driver,
+        ]
+        if let usageAccess { mutation["usageAccess"] = usageAccess }
+        if let quotaMode { mutation["quotaMode"] = quotaMode }
         Task {
             do {
                 _ = try await store.callRpc(
                     "server.updateSettings",
                     payload: [
                         "patch": [:] as [String: Any],
-                        "providerInstanceMutation": [
-                            "operation": "usagePolicy",
-                            "instanceId": provider.instanceId,
-                            "driver": provider.driver,
-                            "quotaMode": quotaMode,
-                        ],
+                        "providerInstanceMutation": mutation,
                     ],
                     environmentId: targetEnv,
                     on: gen

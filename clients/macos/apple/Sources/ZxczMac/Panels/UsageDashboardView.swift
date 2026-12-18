@@ -336,7 +336,10 @@ struct UsageDashboardView: View {
                 // Prefer deduplicated session counts from `sources` when present.
                 if let sources = res["sources"] as? [[String: Any]], !sources.isEmpty {
                     let srcSessions = sources.reduce(0) { acc, s in
-                        acc + ((s["sessions"] as? NSNumber)?.intValue ?? 0)
+                        let distinct = (s["distinctSessions"] as? NSNumber)?.intValue
+                            ?? (s["sessions"] as? NSNumber)?.intValue
+                            ?? 0
+                        return acc + distinct
                     }
                     if srcSessions > 0 { sumSessions = srcSessions }
                 }
@@ -351,7 +354,7 @@ struct UsageDashboardView: View {
                 dayPoints = byDay.map { DayPoint(day: $0.key, costUsd: $0.value.cost, tokens: $0.value.tokens) }
                     .sorted { $0.day < $1.day }
             } catch {
-                errorMsg = error.localizedDescription
+                errorMsg = ClientStore.friendlyError(error)
             }
             isLoading = false
         }
