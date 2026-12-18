@@ -85,8 +85,8 @@ fn snapshot_item(seq: u64, proj: &Value) -> ThreadStreamItem {
 fn event_item(seq: u64, kind: &str, thread_id: &str, payload: Value) -> ThreadStreamItem {
     let ev = json!({ "type": kind, "threadId": thread_id, "occurredAt": format!("2026-12-09T00:00:{:02}Z", seq % 60), "payload": payload });
     ThreadStreamItem::Event {
-        sequence: seq, event_type: kind.to_string(),
-        event: RawValue::from_string(ev.to_string()).unwrap(),
+        sequence: seq,
+        event: serde_json::from_value(ev).unwrap(),
     }
 }
 
@@ -110,8 +110,8 @@ fn golden_thread_deltas_reconstruct_full_view_model_across_batch_sizes() {
             for ev in chunk {
                 seq += 1;
                 store.apply_stream_item(ThreadStreamItem::Event {
-                    sequence: seq, event_type: ev.event_type.clone(),
-                    event: RawValue::from_string(serde_json::to_string(ev).unwrap()).unwrap(),
+                    sequence: seq,
+                    event: ev.clone(),
                 }).unwrap();
             }
             let Some(ThreadUpdate::Delta(delta)) = store.take_update() else {

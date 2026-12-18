@@ -356,17 +356,20 @@ private final class TranscriptAsyncPrepState: @unchecked Sendable {
         let generation: UInt64
         let itemId: String
         let contentHash: UInt64
-        let isDark: Bool
+        let style: TranscriptRenderStyle
         let expandedTool: Bool
     }
 
-    struct CompletedPayload {
+    struct CompletedPayload: @unchecked Sendable {
         let generation: UInt64
         let itemId: String
         let contentHash: UInt64
-        let isDark: Bool
+        let style: TranscriptRenderStyle
+        let isStreaming: Bool
         let blocks: [FfiRenderedBlock]?
+        let segments: [TranscriptAssistantSegment]?
         let highlights: [TranscriptCodeHighlightKey: AttributedString]
+        let preformattedCode: [TranscriptCodeBlockKey: NSAttributedString]
     }
 
     let lock = NSLock()
@@ -392,12 +395,15 @@ private enum TranscriptAsyncPrepRunner {
         prepState: TranscriptAsyncPrepState,
         markdownLock: NSLock,
         rawHighlights: TranscriptRawHighlightStore,
+        segmentStore: TranscriptSegmentAttributedStore,
         gen: UInt64,
         flightKey: TranscriptAsyncPrepState.InFlightKey,
         itemId: String,
         contentHash: UInt64,
-        isDark: Bool,
+        style: TranscriptRenderStyle,
         isAssistant: Bool,
+        isStreaming: Bool,
+        cachedBlocks: [FfiRenderedBlock]?,
         highlightLanguage: String?,
         body: String,
         renderFn: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
@@ -426,42 +432,85 @@ private enum TranscriptAsyncPrepRunner {
             guard isStillCurrent() else { abortAsStale(); return }
 
             var parsedBlocks: [FfiRenderedBlock]?
+            var preparedSegments: [TranscriptAssistantSegment]?
             var highlights: [TranscriptCodeHighlightKey: AttributedString] = [:]
-            let scheme: ColorScheme = isDark ? .dark : .light
+            var preformattedCode: [TranscriptCodeBlockKey: NSAttributedString] = [:]
+            let scheme: ColorScheme = style.isDark ? .dark : .light
 
             if isAssistant {
-                markdownLock.lock()
-                let blocks = renderFn(itemId, body)
-                markdownLock.unlock()
+                let blocks: [FfiRenderedBlock]
+                if let cachedBlocks {
+                    blocks = cachedBlocks
+                } else {
+                    markdownLock.lock()
+                    blocks = renderFn(itemId, body)
+                    markdownLock.unlock()
+                    parsedBlocks = blocks
+                }
                 guard isStillCurrent() else { abortAsStale(); return }
-                parsedBlocks = blocks
+                let codeFontSize = CGFloat(style.codeFontSize)
+                let codeTenths = Int((codeFontSize * 10).rounded())
                 for block in blocks {
                     if case .codeBlock(let lang, let rawCode) = block {
                         guard isStillCurrent() else { abortAsStale(); return }
                         let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(rawCode)
-                        let hk = TranscriptCodeHighlightKey(
-                            language: lang, codeHash: TranscriptRowDiff.hashString(normalized), isDark: isDark
-                        )
-                        if highlights[hk] == nil && rawHighlights.peek(for: hk) == nil {
-                            highlights[hk] = CodeSyntaxHighlighter.highlight(normalized, language: lang, colorScheme: scheme)
+                        let codeHash = TranscriptRowDiff.hashString(normalized)
+                        let hk = TranscriptCodeHighlightKey(language: lang, codeHash: codeHash, isDark: style.isDark)
+                        let ck = TranscriptCodeBlockKey(language: lang, codeHash: codeHash, fontTenths: codeTenths, isDark: style.isDark)
+                        let rawAttr = highlights[hk] ?? rawHighlights.peek(for: hk) ?? {
+                            let h = CodeSyntaxHighlighter.highlight(normalized, language: lang, colorScheme: scheme)
+                            highlights[hk] = h
+                            return h
+                        }()
+                        if preformattedCode[ck] == nil {
+                            preformattedCode[ck] = TranscriptRowRenderer.buildHighlightedCode(
+                                normalized,
+                                language: lang,
+                                fontSize: codeFontSize,
+                                style: style,
+                                preHighlighted: rawAttr
+                            )
                         }
                     }
                 }
+                guard isStillCurrent() else { abortAsStale(); return }
+                preparedSegments = TranscriptRowRenderer.buildSegmentsFromBlocks(
+                    body: body,
+                    blocks: blocks,
+                    style: style,
+                    segmentStore: segmentStore
+                )
             } else {
                 let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(body)
-                let hk = TranscriptCodeHighlightKey(
-                    language: highlightLanguage, codeHash: TranscriptRowDiff.hashString(normalized), isDark: isDark
+                let codeHash = TranscriptRowDiff.hashString(normalized)
+                let hk = TranscriptCodeHighlightKey(language: highlightLanguage, codeHash: codeHash, isDark: style.isDark)
+                let rawAttr = rawHighlights.peek(for: hk) ?? {
+                    let h = CodeSyntaxHighlighter.highlight(normalized, language: highlightLanguage, colorScheme: scheme)
+                    highlights[hk] = h
+                    return h
+                }()
+                let drawerFontSize = max(CGFloat(style.codeFontSize) - 0.5, 10)
+                let ck = TranscriptCodeBlockKey(
+                    language: highlightLanguage,
+                    codeHash: codeHash,
+                    fontTenths: Int((drawerFontSize * 10).rounded()),
+                    isDark: style.isDark
                 )
-                if rawHighlights.peek(for: hk) == nil {
-                    highlights[hk] = CodeSyntaxHighlighter.highlight(normalized, language: highlightLanguage, colorScheme: scheme)
-                }
+                preformattedCode[ck] = TranscriptRowRenderer.buildHighlightedCode(
+                    normalized,
+                    language: highlightLanguage,
+                    fontSize: drawerFontSize,
+                    style: style,
+                    preHighlighted: rawAttr
+                )
             }
 
             guard isStillCurrent() else { abortAsStale(); return }
 
             let payload = TranscriptAsyncPrepState.CompletedPayload(
-                generation: gen, itemId: itemId, contentHash: contentHash, isDark: isDark,
-                blocks: parsedBlocks, highlights: highlights
+                generation: gen, itemId: itemId, contentHash: contentHash, style: style,
+                isStreaming: isStreaming, blocks: parsedBlocks, segments: preparedSegments,
+                highlights: highlights, preformattedCode: preformattedCode
             )
             prepState.lock.lock()
             prepState.inFlightKeys.remove(flightKey)
@@ -1552,7 +1601,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
         let itemId = entry.itemId
         let contentHash = entry.contentHash
-        let isDark = style.isDark
+        let currentStyle = style
+        let cachedBlocks = isAssistant ? renderCache.parsedBlocks(itemId: itemId, contentHash: contentHash) : nil
         let highlightLanguage = isAssistant ? nil : TranscriptRowRenderer.toolAppearance(for: entry.row).highlightLanguage
         let body = TranscriptRowRenderer.combinedBody(for: entry.row)
 
@@ -1560,7 +1610,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         let gen = prepState.generation
         prepState.latestHashByItemId[itemId] = contentHash
         let flightKey = TranscriptAsyncPrepState.InFlightKey(
-            generation: gen, itemId: itemId, contentHash: contentHash, isDark: isDark, expandedTool: isExpandedTool
+            generation: gen, itemId: itemId, contentHash: contentHash, style: currentStyle, expandedTool: isExpandedTool
         )
         let inserted = prepState.inFlightKeys.insert(flightKey).inserted
         prepState.lock.unlock()
@@ -1572,12 +1622,15 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             prepState: prepState,
             markdownLock: markdownLock,
             rawHighlights: renderCache.rawHighlights,
+            segmentStore: renderCache.segmentAttributedStore,
             gen: gen,
             flightKey: flightKey,
             itemId: itemId,
             contentHash: contentHash,
-            isDark: isDark,
+            style: currentStyle,
             isAssistant: isAssistant,
+            isStreaming: entry.row.streaming,
+            cachedBlocks: cachedBlocks,
             highlightLanguage: highlightLanguage,
             body: body,
             renderFn: renderMarkdown
@@ -1596,15 +1649,21 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         let width = currentContentWidth()
         for payload in batch {
             guard payload.generation == currentGen,
-                  payload.isDark == style.isDark,
+                  payload.style == style,
                   let idx = entries.firstIndex(where: { $0.itemId == payload.itemId && $0.contentHash == payload.contentHash })
             else {
                 prepState.recordStaleDiscard()
                 continue
             }
             renderCache.seedPreparedContent(
-                itemId: payload.itemId, contentHash: payload.contentHash,
-                blocks: payload.blocks, highlights: payload.highlights
+                itemId: payload.itemId,
+                contentHash: payload.contentHash,
+                style: payload.style,
+                blocks: payload.blocks,
+                segments: payload.segments,
+                highlights: payload.highlights,
+                preformattedCode: payload.preformattedCode,
+                isStreaming: payload.isStreaming
             )
             let entry = entries[idx]
             let expanded = isExpanded(for: entry)

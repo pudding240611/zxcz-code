@@ -1108,15 +1108,22 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     let tailBox = store.activeThreadRows.rows[rowCount - 1]
     var durationsMs: [Double] = []
     durationsMs.reserveCapacity(tickCount)
-    for delta in deltas {
+    for (tick, delta) in deltas.enumerated() {
         // Retain the previous displayed rows, tail row value, and thread metadata across each tick.
         let retainedRows = store.activeThreadRows.rows
         let retainedTailRow = tailBox.row
         let retainedThread = store.activeThread
         let rowsListChanged = ObservationFlag(), firstRowChanged = ObservationFlag(), tailRowChanged = ObservationFlag()
+        let activeThreadChanged = ObservationFlag(), telemetryChanged = ObservationFlag()
         withObservationTracking { _ = store.activeThreadRows.rows } onChange: { rowsListChanged.tripped = true }
         withObservationTracking { _ = firstBox.row } onChange: { firstRowChanged.tripped = true }
         withObservationTracking { _ = tailBox.row } onChange: { tailRowChanged.tripped = true }
+        withObservationTracking { _ = store.activeThread } onChange: { activeThreadChanged.tripped = true }
+        withObservationTracking {
+            _ = store.liveTelemetry.activeSequence
+            _ = store.liveTelemetry.activeLatestRunOutputChars
+            _ = store.liveTelemetry.activeTelemetry
+        } onChange: { telemetryChanged.tripped = true }
 
         let start = CFAbsoluteTimeGetCurrent()
         obs.onThreadDelta(delta: delta)
@@ -1127,6 +1134,12 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         precondition(!rendered.isEmpty)
         precondition(!rowsListChanged.tripped && !firstRowChanged.tripped && tailRowChanged.tripped,
                      "Streaming delta with metadata must invalidate only the streaming row, not the 2,000-row list")
+        precondition(telemetryChanged.tripped,
+                     "Streaming delta with sequence/output-char updates must notify ThreadLiveTelemetryStore")
+        if tick > 0 {
+            precondition(!activeThreadChanged.tripped,
+                         "Sequence/telemetry-only streaming delta must not invalidate store.activeThread")
+        }
         precondition(store.activeThreadRows.rows[rowCount - 1] === tailBox)
         precondition(retainedRows.count == rowCount && retainedTailRow.itemId == "row-1999" && retainedThread != nil)
     }

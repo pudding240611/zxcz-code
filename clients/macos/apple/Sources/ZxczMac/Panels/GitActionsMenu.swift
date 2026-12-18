@@ -52,7 +52,7 @@ struct GitActionsMenu: View {
             if let wt = TerminalSessionController.normalizePath(t.worktreePath) {
                 return wt == normTarget
             }
-            if let proj = store.sidebar.projects.first(where: { $0.id == t.projectId }),
+            if let proj = store.projectsById[t.projectId],
                let root = TerminalSessionController.normalizePath(proj.workspaceRoot) {
                 return root == normTarget
             }

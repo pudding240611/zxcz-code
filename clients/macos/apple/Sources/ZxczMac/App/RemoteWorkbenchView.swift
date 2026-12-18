@@ -120,13 +120,12 @@ private struct WorkspaceSessionPane: View {
     @State private var slashCommandsTask: Task<Void, Never>?
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
-    @State private var showTelemetryPopover: Bool = false
     @State private var showModelPopover: Bool = false
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
     @State private var findCaseSensitive: Bool = false
+    @State private var cachedFindMatches: [ExactItemID] = []
     @FocusState private var findFieldFocused: Bool
-    @State private var runSpeed = RunSpeedTracker()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var isPrimary: Bool { lane == .primary }
@@ -227,17 +226,35 @@ private struct WorkspaceSessionPane: View {
             slashCommandsTask = nil
         }
         .onChange(of: draft.visit, initial: true) { _, newVisit in
-            runSpeed.reset(for: newVisit?.id.uuidString)
             mentionTask?.cancel()
             mentionTask = nil
             popup.reset(for: newVisit)
             isDropTargeted = false
         }
-        .onChange(of: thread?.activeRunId, initial: true) { _, _ in
-            observeRunSpeed()
-        }
-        .onChange(of: thread?.latestRunOutputChars ?? 0) { _, _ in
-            observeRunSpeed()
+        .task(id: transcriptFindKey) {
+            let key = transcriptFindKey
+            guard key.isShowing else {
+                if !cachedFindMatches.isEmpty { cachedFindMatches = [] }
+                return
+            }
+            let raw = key.query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else {
+                if !cachedFindMatches.isEmpty { cachedFindMatches = [] }
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            let options: String.CompareOptions = key.caseSensitive ? [] : [.caseInsensitive]
+            let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
+            let matches: [ExactItemID] = rows.compactMap { model in
+                let r = model.row
+                let hit = (r.text?.range(of: raw, options: options) != nil)
+                    || (r.detail?.range(of: raw, options: options) != nil)
+                    || (r.title?.range(of: raw, options: options) != nil)
+                return hit ? model.exactId : nil
+            }
+            guard !Task.isCancelled else { return }
+            cachedFindMatches = matches
         }
     }
 
@@ -286,13 +303,17 @@ private struct WorkspaceSessionPane: View {
                         .background(theme.bgSubtle, in: Capsule())
                 }
 
-                telemetryHudPills
+                TelemetryHudPillView(
+                    isPrimary: isPrimary,
+                    subagents: thread?.subagents ?? [],
+                    showThreadFamilySheet: $showThreadFamilySheet
+                )
             }
 
             Spacer(minLength: 8)
 
             if thread != nil, let checkoutCwd = store.workspaceRoot(for: threadId) {
-                let row = store.sidebar.threads.first(where: { $0.id == threadId })
+                let row = threadId.flatMap { store.threadsById[$0] }
                 GitActionsMenu(
                     cwd: checkoutCwd,
                     threadId: threadId,
@@ -409,121 +430,7 @@ private struct WorkspaceSessionPane: View {
         .background(tint.opacity(0.12), in: Capsule())
     }
 
-    @ViewBuilder
-    private var telemetryHudPills: some View {
-        let subagents = thread?.subagents ?? []
-        let runningSubagents = subagents.filter(\.isRunning)
-        let currentRows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
-        let stepsMetrics = TurnStepsMetrics.compute(from: currentRows)
-        let tel = thread?.telemetry
-        let hasTelemetryOrExtras = (tel?.hasData == true) || stepsMetrics.latestTurnSteps > 0 || !subagents.isEmpty
-
-        if hasTelemetryOrExtras, let tel {
-            Button {
-                showTelemetryPopover.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    if !runningSubagents.isEmpty {
-                        HStack(spacing: 3.5) {
-                            Circle()
-                                .fill(Color(hex: 0x3B82F6))
-                                .frame(width: 5.5, height: 5.5)
-                            Text(runningSubagents.count == 1 ? "1 agent" : "\(runningSubagents.count) agents")
-                                .foregroundStyle(Color(hex: 0x60A5FA))
-                        }
-                    }
-                    if let tps = tel.tps {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(theme.doneGreen)
-                                .frame(width: 5.5, height: 5.5)
-                            Text("\(Int(tps.rounded())) tok/s")
-                                .foregroundStyle(theme.doneGreen)
-                        }
-                    }
-                    if let ttft = tel.ttftSeconds {
-                        Text(String(format: "%.1fs", ttft))
-                            .foregroundStyle(.secondary)
-                    }
-                    if let cache = tel.cacheHitPercent {
-                        Text(String(format: "%.1f%%", cache))
-                            .foregroundStyle(cache >= 50 ? theme.doneGreen : .secondary)
-                    }
-                    if tel.turnCostUsd != nil {
-                        Text(tel.formattedCost)
-                            .foregroundStyle(.secondary)
-                    }
-                    if stepsMetrics.latestTurnSteps > 0 {
-                        Text(stepsMetrics.latestTurnSteps == 1 ? "1 step" : "\(stepsMetrics.latestTurnSteps) steps")
-                            .foregroundStyle(.secondary)
-                    }
-                    if let ctxPct = tel.contextUsedPercent {
-                        Text(String(format: "ctx %.1f%%", ctxPct))
-                            .foregroundStyle(Color(hex: 0x38BDF8))
-                    }
-                }
-                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(theme.bgSurface, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
-            }
-            .buttonStyle(.plain)
-            .layoutPriority(1)
-            .help("Click for Lineage, Live Speed, TTFT, Cache Hit, Turn Steps & Context Window")
-            .popover(isPresented: $showTelemetryPopover, arrowEdge: .bottom) {
-                ThreadTelemetryCard(
-                    telemetry: tel,
-                    steps: stepsMetrics,
-                    subagents: subagents,
-                    compact: false,
-                    onOpenChildThread: { childId in
-                        showTelemetryPopover = false
-                        store.openRelatedThread(childId, secondary: !isPrimary)
-                    },
-                    onOpenFamilySheet: {
-                        showTelemetryPopover = false
-                        showThreadFamilySheet = true
-                    }
-                )
-                .padding(12)
-                .frame(width: 318)
-                .background(theme.bgApp)
-            }
-        }
-
-        if let tel = store.hostTelemetry {
-            Button {
-                store.mainDestination = .usage
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(tel.cpuPercent >= 80 ? Color.red : Color.secondary)
-                    Text(String(format: "%.0f%%", tel.cpuPercent))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    if tel.rssBytes > 0 {
-                        let mb = Double(tel.rssBytes) / 1_048_576.0
-                        Text(mb >= 1024 ? String(format: "· %.1fG", mb / 1024.0) : String(format: "· %.0fM", mb))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(theme.bgSubtle, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
-            }
-            .buttonStyle(.plain)
-            .layoutPriority(1)
-            .help("Host CPU & Memory RSS (click to open Usage & Monitor)")
-        }
-    }
+    // Live telemetry & host HUD pills live in TelemetryHudPillView so streaming updates do not invalidate the whole pane.
 
     @ViewBuilder
     private var modelMenuPill: some View {
@@ -735,7 +642,7 @@ private struct WorkspaceSessionPane: View {
 
             switch surface {
             case .conversation:
-                let matchingIds = transcriptFindMatches
+                let matchingIds = cachedFindMatches
                 let activeMatchId: ExactItemID? = (isPrimary && store.showTranscriptFind && !matchingIds.isEmpty)
                     ? matchingIds[min(max(findMatchIndex, 0), matchingIds.count - 1)]
                     : nil
@@ -1243,7 +1150,7 @@ private struct WorkspaceSessionPane: View {
             y: 2
         )
         .overlay(alignment: .bottom) {
-            let row = store.sidebar.threads.first(where: { $0.id == threadId })
+            let row = threadId.flatMap { store.threadsById[$0] }
             HStack(spacing: 8) {
                 if let branch = row?.branch, !branch.isEmpty {
                     HStack(spacing: 4) {
@@ -1323,18 +1230,6 @@ private struct WorkspaceSessionPane: View {
         return all.filter {
             $0.command.lowercased().contains(trimmed) || $0.description.lowercased().contains(trimmed)
         }
-    }
-
-    private func observeRunSpeed() {
-        guard let thread, let visit = draft.visit, thread.threadId == visit.origin.thread else {
-            runSpeed.reset(for: draft.visit?.id.uuidString)
-            return
-        }
-        runSpeed.observe(
-            threadId: visit.id.uuidString,
-            activeRunId: thread.activeRunId,
-            latestRunOutputChars: thread.latestRunOutputChars
-        )
     }
 
     private func loadSlashCommandsIfNeeded() {
@@ -1471,19 +1366,14 @@ private struct WorkspaceSessionPane: View {
         else { store.sendSecondaryMessage(on: visit) }
     }
 
-    private var transcriptFindMatches: [ExactItemID] {
-        guard isPrimary, store.showTranscriptFind else { return [] }
-        let raw = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return [] }
-        let options: String.CompareOptions = findCaseSensitive ? [] : [.caseInsensitive]
-        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
-        return rows.compactMap { model in
-            let r = model.row
-            let hit = (r.text?.range(of: raw, options: options) != nil)
-                || (r.detail?.range(of: raw, options: options) != nil)
-                || (r.title?.range(of: raw, options: options) != nil)
-            return hit ? model.exactId : nil
-        }
+    private var transcriptFindKey: TranscriptFindKey {
+        TranscriptFindKey(
+            isShowing: isPrimary && store.showTranscriptFind,
+            query: findQuery,
+            caseSensitive: findCaseSensitive,
+            rowCount: (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).count,
+            threadId: threadId
+        )
     }
 
     private func transcriptFindBar(matchCount: Int) -> some View {
@@ -1604,5 +1494,140 @@ private struct WorkspaceSessionPane: View {
     private func refreshDiff() {
         if isPrimary { store.refreshActiveDiff() }
         else { store.refreshSecondaryDiff() }
+    }
+}
+
+private struct TranscriptFindKey: Equatable {
+    let isShowing: Bool
+    let query: String
+    let caseSensitive: Bool
+    let rowCount: Int
+    let threadId: String?
+}
+
+private struct TelemetryHudPillView: View {
+    @Environment(ClientStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
+
+    let isPrimary: Bool
+    let subagents: [FfiSubagentSummary]
+    @Binding var showThreadFamilySheet: Bool
+
+    @State private var showTelemetryPopover = false
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    var body: some View {
+        let runningSubagents = subagents.filter(\.isRunning)
+        let currentRows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
+        let stepsMetrics = TurnStepsMetrics.compute(from: currentRows)
+        let tel = isPrimary ? store.liveTelemetry.activeTelemetry : store.liveTelemetry.secondaryTelemetry
+        let hasTelemetryOrExtras = (tel?.hasData == true) || stepsMetrics.latestTurnSteps > 0 || !subagents.isEmpty
+
+        if hasTelemetryOrExtras, let tel {
+            Button {
+                showTelemetryPopover.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    if !runningSubagents.isEmpty {
+                        HStack(spacing: 3.5) {
+                            Circle()
+                                .fill(Color(hex: 0x3B82F6))
+                                .frame(width: 5.5, height: 5.5)
+                            Text(runningSubagents.count == 1 ? "1 agent" : "\(runningSubagents.count) agents")
+                                .foregroundStyle(Color(hex: 0x60A5FA))
+                        }
+                    }
+                    if let tps = tel.tps {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(theme.doneGreen)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("\(Int(tps.rounded())) tok/s")
+                                .foregroundStyle(theme.doneGreen)
+                        }
+                    }
+                    if let ttft = tel.ttftSeconds {
+                        Text(String(format: "%.1fs", ttft))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let cache = tel.cacheHitPercent {
+                        Text(String(format: "%.1f%%", cache))
+                            .foregroundStyle(cache >= 50 ? theme.doneGreen : .secondary)
+                    }
+                    if tel.turnCostUsd != nil {
+                        Text(tel.formattedCost)
+                            .foregroundStyle(.secondary)
+                    }
+                    if stepsMetrics.latestTurnSteps > 0 {
+                        Text(stepsMetrics.latestTurnSteps == 1 ? "1 step" : "\(stepsMetrics.latestTurnSteps) steps")
+                            .foregroundStyle(.secondary)
+                    }
+                    if let ctxPct = tel.contextUsedPercent {
+                        Text(String(format: "ctx %.1f%%", ctxPct))
+                            .foregroundStyle(Color(hex: 0x38BDF8))
+                    }
+                }
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(theme.bgSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .layoutPriority(1)
+            .help("Click for Lineage, Live Speed, TTFT, Cache Hit, Turn Steps & Context Window")
+            .popover(isPresented: $showTelemetryPopover, arrowEdge: .bottom) {
+                ThreadTelemetryCard(
+                    telemetry: tel,
+                    steps: stepsMetrics,
+                    subagents: subagents,
+                    compact: false,
+                    onOpenChildThread: { childId in
+                        showTelemetryPopover = false
+                        store.openRelatedThread(childId, secondary: !isPrimary)
+                    },
+                    onOpenFamilySheet: {
+                        showTelemetryPopover = false
+                        showThreadFamilySheet = true
+                    }
+                )
+                .padding(12)
+                .frame(width: 318)
+                .background(theme.bgApp)
+            }
+        }
+
+        if let tel = store.hostTelemetry {
+            Button {
+                store.mainDestination = .usage
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(tel.cpuPercent >= 80 ? Color.red : Color.secondary)
+                    Text(String(format: "%.0f%%", tel.cpuPercent))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if tel.rssBytes > 0 {
+                        let mb = Double(tel.rssBytes) / 1_048_576.0
+                        Text(mb >= 1024 ? String(format: "· %.1fG", mb / 1024.0) : String(format: "· %.0fM", mb))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(theme.bgSubtle, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+            .layoutPriority(1)
+            .help("Host CPU & Memory RSS (click to open Usage & Monitor)")
+        }
     }
 }

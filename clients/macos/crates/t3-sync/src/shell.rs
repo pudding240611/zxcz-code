@@ -270,6 +270,8 @@ impl ShellStore {
                     };
                 }
                 let tid = thread.id.clone();
+                let was_archived = snap.archived_threads.iter().any(|t| t.id == tid);
+                let mut content_changed = was_archived;
                 if location == "active" {
                     let unchanged = snap
                         .threads
@@ -277,21 +279,27 @@ impl ShellStore {
                         .find(|t| t.id == tid)
                         .is_some_and(|existing| existing == &thread);
                     if !unchanged {
+                        content_changed = true;
                         upsert_thread(&mut snap.threads, thread);
                     }
                 } else {
+                    let before_len = snap.threads.len();
                     snap.threads.retain(|t| t.id != tid);
+                    content_changed |= snap.threads.len() != before_len;
                 }
                 // Mirror shellReducer.ts: legacy archive deltas drop from normal shell cache.
-                snap.archived_threads.retain(|t| t.id != tid);
+                if was_archived {
+                    snap.archived_threads.retain(|t| t.id != tid);
+                }
                 snap.snapshot_sequence = sequence;
+                let prev_status = self.status.clone();
                 self.status = if self.awaiting_completion {
                     SyncStatus::Synchronizing
                 } else {
                     SyncStatus::Live
                 };
                 ShellApplyOutcome {
-                    changed: true,
+                    changed: content_changed || prev_status != self.status,
                     snapshot_required: false,
                     became_live: false,
                 }
@@ -427,11 +435,7 @@ impl ShellStore {
                 active_thread_count: *counts_by_project.get(p.id.as_str()).unwrap_or(&0),
             })
             .collect();
-        projects.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-        });
+        projects.sort_by_cached_key(|p| (!p.pinned, p.title.to_lowercase()));
 
         SidebarViewModel {
             status: self.status.clone(),
@@ -676,5 +680,25 @@ mod tests {
         assert_eq!(wt_row.worktree_path.as_deref(), Some("/repo/.worktrees/feat"));
         assert_eq!(wt_row.branch.as_deref(), Some("feat/worktree"));
         assert_eq!(root_row.worktree_path, None);
+    }
+
+    #[test]
+    fn no_op_thread_updated_advances_sequence_without_marking_changed() {
+        let mut store = ShellStore::from_cached(ShellSnapshot {
+            schema_version: 1,
+            snapshot_sequence: 5,
+            projects: vec![sample_project("p1", "/repo", None)],
+            threads: vec![sample_thread("t1", "p1", "idle")],
+            archived_threads: Vec::new(),
+            older_settled: None,
+        });
+        store.apply_item(ShellStreamItem::Synchronized);
+        let outcome = store.apply_item(ShellStreamItem::ThreadUpdated {
+            sequence: 6,
+            location: "active".to_string(),
+            thread: sample_thread("t1", "p1", "idle"),
+        });
+        assert!(!outcome.changed);
+        assert_eq!(store.snapshot_sequence(), Some(6));
     }
 }

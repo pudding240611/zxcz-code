@@ -94,24 +94,143 @@ enum SystemTimeFormatter {
         return f
     }()
 
-    private static var parsedIsoCache: [String: Date] = [:]
-    private static let maxParsedIsoEntries = 1024
+    private static var parsedIsoPrimary: [String: Date] = [:]
+    private static var parsedIsoSecondary: [String: Date] = [:]
+    private static let maxParsedIsoGenerationEntries = 512
 
     static func parseISO(_ raw: String?) -> Date? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        if let cached = parsedIsoCache[raw] {
+        if let cached = parsedIsoPrimary[raw] {
             return cached
         }
-        guard let date = isoFractional.date(from: raw) ?? isoStandard.date(from: raw) else {
+        if let secondaryHit = parsedIsoSecondary[raw] {
+            storeParsedISO(secondaryHit, for: raw)
+            return secondaryHit
+        }
+        guard let date = parseFastISO8601(raw) ?? isoFractional.date(from: raw) ?? isoStandard.date(from: raw) else {
             return nil
         }
-        if parsedIsoCache.count >= maxParsedIsoEntries {
-            parsedIsoCache.removeAll(keepingCapacity: true)
-        }
-        parsedIsoCache[raw] = date
+        storeParsedISO(date, for: raw)
         return date
+    }
+
+    private static func storeParsedISO(_ date: Date, for key: String) {
+        if parsedIsoPrimary.count >= maxParsedIsoGenerationEntries {
+            parsedIsoSecondary = parsedIsoPrimary
+            parsedIsoPrimary.removeAll(keepingCapacity: true)
+        }
+        parsedIsoPrimary[key] = date
+    }
+
+    /// Lock-free ASCII UTF-8 ISO-8601 parser (`YYYY-MM-DD[T ]HH:MM:SS[.fff...](Z|+HH:MM|-HH:MM|+HHMM|-HHMM)`).
+    private static func parseFastISO8601(_ raw: String) -> Date? {
+        var copy = raw
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { bytes -> Date? in
+            let count = bytes.count
+            guard count >= 20 else { return nil }
+
+            @inline(__always)
+            func digit(_ index: Int) -> Int? {
+                let b = bytes[index]
+                guard b >= 0x30 && b <= 0x39 else { return nil }
+                return Int(b - 0x30)
+            }
+
+            @inline(__always)
+            func twoDigits(_ index: Int) -> Int? {
+                guard let a = digit(index), let b = digit(index + 1) else { return nil }
+                return a * 10 + b
+            }
+
+            guard let y0 = digit(0), let y1 = digit(1), let y2 = digit(2), let y3 = digit(3),
+                  bytes[4] == 0x2D,
+                  let month = twoDigits(5),
+                  bytes[7] == 0x2D,
+                  let day = twoDigits(8),
+                  (bytes[10] == 0x54 || bytes[10] == 0x74 || bytes[10] == 0x20),
+                  let hour = twoDigits(11),
+                  bytes[13] == 0x3A,
+                  let minute = twoDigits(14),
+                  bytes[16] == 0x3A,
+                  let second = twoDigits(17) else {
+                return nil
+            }
+            let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+            guard (1...12).contains(month),
+                  (0...23).contains(hour),
+                  (0...59).contains(minute),
+                  (0...59).contains(second) else {
+                return nil
+            }
+
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            let maxDay: Int
+            switch month {
+            case 2: maxDay = isLeap ? 29 : 28
+            case 4, 6, 9, 11: maxDay = 30
+            default: maxDay = 31
+            }
+            guard (1...maxDay).contains(day) else { return nil }
+
+            var pos = 19
+            var fractionSeconds = 0.0
+            if pos < count && (bytes[pos] == 0x2E || bytes[pos] == 0x2C) {
+                pos += 1
+                guard pos < count, digit(pos) != nil else { return nil }
+                var nanos = 0
+                var scale = 100_000_000
+                while pos < count, let d = digit(pos) {
+                    if scale > 0 {
+                        nanos += d * scale
+                        scale /= 10
+                    }
+                    pos += 1
+                }
+                fractionSeconds = Double(nanos) / 1_000_000_000.0
+            }
+
+            guard pos < count else { return nil }
+            let tzOffsetSeconds: Int
+            if bytes[pos] == 0x5A || bytes[pos] == 0x7A {
+                guard pos + 1 == count else { return nil }
+                tzOffsetSeconds = 0
+            } else if bytes[pos] == 0x2B || bytes[pos] == 0x2D {
+                let sign = bytes[pos] == 0x2B ? 1 : -1
+                pos += 1
+                guard pos + 1 < count, let tzHour = twoDigits(pos), (0...23).contains(tzHour) else { return nil }
+                pos += 2
+                let tzMin: Int
+                if pos < count {
+                    if bytes[pos] == 0x3A {
+                        pos += 1
+                    }
+                    guard pos + 1 < count, pos + 2 == count, let m = twoDigits(pos), (0...59).contains(m) else {
+                        return nil
+                    }
+                    tzMin = m
+                } else {
+                    tzMin = 0
+                }
+                tzOffsetSeconds = sign * (tzHour * 3600 + tzMin * 60)
+            } else {
+                return nil
+            }
+
+            var y = year
+            if month <= 2 { y -= 1 }
+            let era = (y >= 0 ? y : y - 399) / 400
+            let yoe = y - era * 400
+            let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let daysSinceEpoch = era * 146_097 + doe - 719_468
+            let totalSeconds = Double(daysSinceEpoch) * 86_400.0
+                + Double(hour * 3600 + minute * 60 + second - tzOffsetSeconds)
+                + fractionSeconds
+            return Date(timeIntervalSince1970: totalSeconds)
+        } ?? nil
     }
 
     /// Short clock time in the server environment's timezone (matches Web).

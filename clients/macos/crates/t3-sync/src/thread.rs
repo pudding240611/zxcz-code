@@ -424,6 +424,24 @@ impl RunOutputCharCounter {
         }
     }
 
+    fn update_item_with_append(
+        &mut self,
+        source_item_id: &str,
+        item: &Value,
+        append_chars: Option<u64>,
+    ) {
+        if let Some(delta_chars) = append_chars
+            && let Some((existing_run, item_count)) = self.by_item.get_mut(source_item_id)
+            && str_field(item, "runId") == Some(existing_run.as_str())
+            && let Some(run_total) = self.by_run.get_mut(existing_run.as_str())
+        {
+            *item_count += delta_chars;
+            *run_total += delta_chars;
+            return;
+        }
+        self.update_item(source_item_id, item);
+    }
+
     fn remove_item(&mut self, source_item_id: &str) {
         if let Some((prev_run, prev_count)) = self.by_item.remove(source_item_id)
             && let Some(total) = self.by_run.get_mut(&prev_run)
@@ -440,18 +458,25 @@ impl RunOutputCharCounter {
     }
 }
 
-fn item_output_chars(item: &Value) -> Option<(&str, u64)> {
+fn utf8_char_count(s: &str) -> u64 {
+    s.bytes().filter(|&b| (b as i8) >= -0x40).count() as u64
+}
+
+fn item_char_fields(item: &Value) -> Option<(&str, &str, &str)> {
     let item_type = str_field(item, "type")?;
     let text = match item_type {
         "assistant_message" | "reasoning" => str_field(item, "text"),
         "proposed_plan" => str_field(item, "markdown"),
         _ => return None,
-    };
+    }
+    .unwrap_or("");
     let run_id = str_field(item, "runId")?;
-    let detail = str_field(item, "detail");
-    let count = text.map_or(0, |s| s.chars().count()) as u64
-        + detail.map_or(0, |s| s.chars().count()) as u64;
-    Some((run_id, count))
+    Some((run_id, text, str_field(item, "detail").unwrap_or("")))
+}
+
+fn item_output_chars(item: &Value) -> Option<(&str, u64)> {
+    let (run_id, text, detail) = item_char_fields(item)?;
+    Some((run_id, utf8_char_count(text) + utf8_char_count(detail)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -467,18 +492,33 @@ impl AppendBase {
     }
 
     fn record(&mut self, prev: Option<&str>, next: Option<&str>) -> bool {
-        if prev == next {
-            return false;
+        match (prev, next) {
+            (None, None) => false,
+            (None, Some(_)) => true,
+            (Some(_), None) => {
+                if !matches!(self, Self::Rewrite) {
+                    *self = Self::Rewrite;
+                }
+                true
+            }
+            (Some(p), Some(n)) => {
+                if p.len() == n.len() {
+                    if p.as_bytes() == n.as_bytes() {
+                        return false;
+                    }
+                    *self = Self::Rewrite;
+                    return true;
+                }
+                if !matches!(self, Self::Rewrite)
+                    && !(n.len() > p.len()
+                        && n.is_char_boundary(p.len())
+                        && n.as_bytes()[..p.len()] == *p.as_bytes())
+                {
+                    *self = Self::Rewrite;
+                }
+                true
+            }
         }
-        let is_append = match (prev, next) {
-            (None, _) => true,
-            (Some(p), Some(n)) => n.starts_with(p),
-            (Some(_), None) => false,
-        };
-        if !matches!(self, Self::Rewrite) && !is_append {
-            *self = Self::Rewrite;
-        }
-        true
     }
 
     fn suffix(self, cur: Option<&str>) -> Option<String> {
@@ -649,7 +689,7 @@ impl ThreadDeltaTracker {
 
 #[derive(Default)]
 struct VisibleItemsMutations {
-    upserted: Vec<usize>,
+    upserted: Vec<(usize, Option<u64>)>,
     removed: Vec<String>,
     rebuilt: bool,
 }
@@ -838,9 +878,7 @@ impl ThreadStore {
                     unknown_event_count: 0,
                 })
             }
-            ThreadStreamItem::Event {
-                sequence, event, ..
-            } => {
+            ThreadStreamItem::Event { sequence, event } => {
                 if self.last_sequence.is_some_and(|s| sequence <= s) {
                     return Ok(ThreadApplyOutcome {
                         changed: false,
@@ -848,7 +886,6 @@ impl ThreadStore {
                         unknown_event_count: 0,
                     });
                 }
-                let domain_event: DomainEvent = serde_json::from_str(event.get())?;
                 let partial_timeline = self.has_more_history;
                 let latest_local = self.latest_local_turn_ordinal;
                 let unknown = if let Some(proj) = self.projection.as_mut() {
@@ -856,7 +893,7 @@ impl ThreadStore {
                         .then_some(&mut self.delta_tracker);
                     let (recognized, mutations) = apply_domain_event_tracked(
                         proj,
-                        &domain_event,
+                        Cow::Owned(event),
                         partial_timeline,
                         latest_local,
                         tracker,
@@ -867,10 +904,13 @@ impl ThreadStore {
                         for item_id in &mutations.removed {
                             self.run_output_chars.remove_item(item_id);
                         }
-                        for idx in mutations.upserted {
+                        for (idx, append_chars) in mutations.upserted {
                             if let Some(row) = proj.visible_turn_items.get(idx) {
-                                self.run_output_chars
-                                    .update_item(&row.source_item_id, &row.item);
+                                self.run_output_chars.update_item_with_append(
+                                    &row.source_item_id,
+                                    &row.item,
+                                    append_chars,
+                                );
                             }
                         }
                     }
@@ -2342,7 +2382,7 @@ pub fn apply_domain_event_with_options(
 ) -> bool {
     apply_domain_event_tracked(
         projection,
-        event,
+        Cow::Borrowed(event),
         partial_timeline,
         latest_local_turn_ordinal,
         None,
@@ -2352,7 +2392,7 @@ pub fn apply_domain_event_with_options(
 
 fn apply_domain_event_tracked(
     projection: &mut ThreadProjection,
-    event: &DomainEvent,
+    event: Cow<'_, DomainEvent>,
     partial_timeline: bool,
     latest_local_turn_ordinal: Option<i64>,
     mut tracker: Option<&mut ThreadDeltaTracker>,
@@ -2369,6 +2409,13 @@ fn apply_domain_event_tracked(
     if bump_updated_at {
         projection.updated_at = event.occurred_at.clone();
     }
+
+    let take_payload = |ev: Cow<'_, DomainEvent>| -> Value {
+        match ev {
+            Cow::Owned(owned) => owned.payload,
+            Cow::Borrowed(borrowed) => borrowed.payload.clone(),
+        }
+    };
 
     let mut mutations = VisibleItemsMutations::default();
     let recognized = match event.event_type.as_str() {
@@ -2397,7 +2444,7 @@ fn apply_domain_event_tracked(
         | "thread.visited"
         | "thread.tags-updated"
         | "thread.marked-unread" => {
-            projection.thread = event.payload.clone();
+            projection.thread = take_payload(event);
             true
         }
         "thread.visit-recorded" => {
@@ -2425,7 +2472,7 @@ fn apply_domain_event_tracked(
             true
         }
         "run.created" | "run.updated" => {
-            let mut run = event.payload.clone();
+            let mut run = take_payload(event);
             let run_id = str_field(&run, "id").unwrap_or("").to_string();
             let known = projection
                 .runs
@@ -2455,7 +2502,7 @@ fn apply_domain_event_tracked(
                     Some(run_id.as_str()),
                     tracker.as_deref_mut(),
                 );
-                mutations.upserted.extend(restored);
+                mutations.upserted.extend(restored.into_iter().map(|idx| (idx, None)));
             }
             true
         }
@@ -2486,7 +2533,7 @@ fn apply_domain_event_tracked(
             true
         }
         "run-attempt.created" | "run-attempt.updated" => {
-            upsert_by_id(&mut projection.attempts, event.payload.clone());
+            upsert_by_id(&mut projection.attempts, take_payload(event));
             let removed = refresh_active_visible_turn_items(projection);
             if !removed.is_empty() {
                 if let Some(tracker) = tracker.as_deref_mut() {
@@ -2499,11 +2546,11 @@ fn apply_domain_event_tracked(
             true
         }
         "node.updated" => {
-            upsert_by_id(&mut projection.nodes, event.payload.clone());
+            upsert_by_id(&mut projection.nodes, take_payload(event));
             true
         }
         "subagent.updated" => {
-            let mut sub = event.payload.clone();
+            let mut sub = take_payload(event);
             let sub_id = str_field(&sub, "id").map(ToString::to_string);
             let child_tid = str_field(&sub, "childThreadId").map(ToString::to_string);
             if let Some(ref sid) = sub_id
@@ -2543,7 +2590,7 @@ fn apply_domain_event_tracked(
             true
         }
         "provider-session.attached" | "provider-session.updated" => {
-            upsert_by_id(&mut projection.provider_sessions, event.payload.clone());
+            upsert_by_id(&mut projection.provider_sessions, take_payload(event));
             true
         }
         "provider-session.detached" => {
@@ -2555,20 +2602,21 @@ fn apply_domain_event_tracked(
             true
         }
         "provider-thread.updated" => {
+            let payload = take_payload(event);
             let matches_thread =
-                str_field(&event.payload, "appThreadId") == Some(proj_thread_id);
+                str_field(&payload, "appThreadId") == Some(proj_thread_id);
             if matches_thread
-                && !is_queued_provider_thread_placeholder(&event.payload)
-                && let Some(pt_id) = str_field(&event.payload, "id").map(ToString::to_string)
+                && !is_queued_provider_thread_placeholder(&payload)
+                && let Some(pt_id) = str_field(&payload, "id").map(ToString::to_string)
                 && let Some(thread_obj) = projection.thread.as_object_mut()
             {
                 thread_obj.insert("activeProviderThreadId".to_string(), Value::String(pt_id));
             }
-            upsert_by_id(&mut projection.provider_threads, event.payload.clone());
+            upsert_by_id(&mut projection.provider_threads, payload);
             true
         }
         "provider-turn.updated" => {
-            let mut turn = event.payload.clone();
+            let mut turn = take_payload(event);
             if turn.get("tokenUsage").is_none()
                 && let Some(tid) = str_field(&turn, "id").map(ToString::to_string)
                 && let Some(prev_usage) = projection
@@ -2585,19 +2633,19 @@ fn apply_domain_event_tracked(
             true
         }
         "runtime-request.updated" => {
-            upsert_by_id(&mut projection.runtime_requests, event.payload.clone());
+            upsert_by_id(&mut projection.runtime_requests, take_payload(event));
             true
         }
         "message.updated" => {
-            upsert_by_id(&mut projection.messages, event.payload.clone());
+            upsert_by_id(&mut projection.messages, take_payload(event));
             true
         }
         "plan.updated" => {
-            upsert_by_id(&mut projection.plans, event.payload.clone());
+            upsert_by_id(&mut projection.plans, take_payload(event));
             true
         }
         "turn-item.updated" => {
-            let mut payload = event.payload.clone();
+            let mut payload = take_payload(event);
             restore_turn_item_bodies_from_projection(&mut payload, projection);
             let item_id = str_field(&payload, "id").unwrap_or("").to_string();
             let existing_idx = projection
@@ -2644,14 +2692,14 @@ fn apply_domain_event_tracked(
                 &projection.attempts,
                 &projection.turn_items,
             ) {
-                if let Some(idx) = upsert_visible_turn_item(
+                if let Some(upserted) = upsert_visible_turn_item_delta(
                     projection,
                     payload,
                     partial_timeline,
                     latest_local_turn_ordinal,
                     tracker.as_deref_mut(),
                 ) {
-                    mutations.upserted.push(idx);
+                    mutations.upserted.push(upserted);
                 }
             } else if remove_visible_item(&mut projection.visible_turn_items, &item_id) {
                 if let Some(tracker) = tracker.as_deref_mut() {
@@ -2662,20 +2710,20 @@ fn apply_domain_event_tracked(
             true
         }
         "checkpoint-scope.created" => {
-            upsert_by_id(&mut projection.checkpoint_scopes, event.payload.clone());
+            upsert_by_id(&mut projection.checkpoint_scopes, take_payload(event));
             true
         }
         "checkpoint.captured" => {
-            upsert_by_id(&mut projection.checkpoints, event.payload.clone());
+            upsert_by_id(&mut projection.checkpoints, take_payload(event));
             true
         }
         "checkpoint.rollback-requested" => true,
         "context-handoff.updated" => {
-            upsert_by_id(&mut projection.context_handoffs, event.payload.clone());
+            upsert_by_id(&mut projection.context_handoffs, take_payload(event));
             true
         }
         "context-transfer.created" | "context-transfer.updated" => {
-            upsert_by_id(&mut projection.context_transfers, event.payload.clone());
+            upsert_by_id(&mut projection.context_transfers, take_payload(event));
             true
         }
         _ => false,
@@ -2911,8 +2959,25 @@ fn upsert_visible_turn_item(
     item: Value,
     partial_timeline: bool,
     latest_local_turn_ordinal: Option<i64>,
-    mut tracker: Option<&mut ThreadDeltaTracker>,
+    tracker: Option<&mut ThreadDeltaTracker>,
 ) -> Option<usize> {
+    upsert_visible_turn_item_delta(
+        projection,
+        item,
+        partial_timeline,
+        latest_local_turn_ordinal,
+        tracker,
+    )
+    .map(|(idx, _)| idx)
+}
+
+fn upsert_visible_turn_item_delta(
+    projection: &mut ThreadProjection,
+    item: Value,
+    partial_timeline: bool,
+    latest_local_turn_ordinal: Option<i64>,
+    mut tracker: Option<&mut ThreadDeltaTracker>,
+) -> Option<(usize, Option<u64>)> {
     let source_item_id = str_field(&item, "id").unwrap_or("").to_string();
     let source_thread_id = str_field(&item, "threadId").unwrap_or("").to_string();
     let item_ordinal = item.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
@@ -2937,8 +3002,25 @@ fn upsert_visible_turn_item(
                     &item,
                 );
             }
+            let append_char_delta = match (
+                item_char_fields(&projection.visible_turn_items[idx].item),
+                item_char_fields(&item),
+            ) {
+                (Some((pr, pt, pd)), Some((nr, nt, nd)))
+                    if pr == nr
+                        && nt.len() >= pt.len()
+                        && nd.len() >= pd.len()
+                        && nt.as_bytes().starts_with(pt.as_bytes())
+                        && nd.as_bytes().starts_with(pd.as_bytes()) =>
+                {
+                    Some(
+                        utf8_char_count(&nt[pt.len()..]) + utf8_char_count(&nd[pd.len()..]),
+                    )
+                }
+                _ => None,
+            };
             projection.visible_turn_items[idx].item = item;
-            return Some(idx);
+            return Some((idx, append_char_delta));
         }
     } else if partial_timeline
         && should_drop_missing_partial_turn_item(projection, &item, latest_local_turn_ordinal)
@@ -2981,7 +3063,7 @@ fn upsert_visible_turn_item(
             tracker.record_inserted(&source_item_id, insert_pos);
         }
     }
-    Some(insert_pos)
+    Some((insert_pos, None))
 }
 
 fn restore_queued_user_items(
@@ -3545,8 +3627,8 @@ mod tests {
         let send = |store: &mut ThreadStore, seq: u64, kind: &str, payload: Value| {
             let ev = json!({ "type": kind, "threadId": "t-inc", "occurredAt": "2026-12-09T00:00:02Z", "payload": payload });
             store.apply_stream_item(ThreadStreamItem::Event {
-                sequence: seq, event_type: kind.to_string(),
-                event: serde_json::value::RawValue::from_string(ev.to_string()).unwrap(),
+                sequence: seq,
+                event: serde_json::from_value(ev).unwrap(),
             }).unwrap();
         };
 
@@ -3654,8 +3736,7 @@ mod tests {
         store
             .apply_stream_item(ThreadStreamItem::Event {
                 sequence: 2,
-                event_type: "thread.model-selection-updated".into(),
-                event: serde_json::value::RawValue::from_string(ev.to_string()).unwrap(),
+                event: serde_json::from_value(ev).unwrap(),
             })
             .unwrap();
         let Some(ThreadUpdate::Delta(delta)) = store.take_update() else {
@@ -3850,8 +3931,7 @@ mod tests {
         store
             .apply_stream_item(ThreadStreamItem::Event {
                 sequence: 2,
-                event_type: "turn-item.updated".to_string(),
-                event: serde_json::value::RawValue::from_string(ev.to_string()).unwrap(),
+                event: serde_json::from_value(ev).unwrap(),
             })
             .unwrap();
         let update = store.take_update().expect("expected delta update");

@@ -656,12 +656,10 @@ private struct FileDiffView: View {
                                     .background(Color.secondary.opacity(0.06))
                                 }
 
-                                ForEach(Array(hunk.lines.enumerated()), id: \.offset) { _, line in
-                                    DiffLineRowView(
-                                        line: line,
-                                        language: FileTypeStyle.forPath(file.path).language
-                                    )
-                                }
+                                DiffHunkLinesView(
+                                    hunk: hunk,
+                                    language: FileTypeStyle.forPath(file.path).language
+                                )
                             }
                         }
                     }
@@ -683,10 +681,67 @@ private struct FileDiffView: View {
     }
 }
 
-private struct DiffLineRowView: View {
-    let line: FfiDiffLine
+private struct DiffHunkTaskKey: Equatable {
+    let count: Int
+    let digest: Int
+    let language: String?
+    let isDark: Bool
+
+    init(lines: [FfiDiffLine], language: String?, isDark: Bool) {
+        var hasher = Hasher()
+        hasher.combine(lines.count)
+        for line in lines {
+            hasher.combine(line.text)
+        }
+        self.count = lines.count
+        self.digest = hasher.finalize()
+        self.language = language
+        self.isDark = isDark
+    }
+}
+
+private struct DiffHunkLinesView: View {
+    let hunk: FfiDiffHunk
     let language: String?
     @Environment(\.colorScheme) private var colorScheme
+    @State private var highlightedLines: [AttributedString]?
+
+    private var taskKey: DiffHunkTaskKey {
+        DiffHunkTaskKey(lines: hunk.lines, language: language, isDark: colorScheme == .dark)
+    }
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(hunk.lines.enumerated()), id: \.offset) { index, line in
+                let preHighlighted: AttributedString? = {
+                    if let lines = highlightedLines, index < lines.count {
+                        return lines[index]
+                    }
+                    return CodeSyntaxHighlighter.cachedHighlight(
+                        line.text,
+                        language: language,
+                        colorScheme: colorScheme
+                    )
+                }()
+                DiffLineRowView(line: line, highlightedText: preHighlighted)
+            }
+        }
+        .task(id: taskKey) {
+            let texts = hunk.lines.map(\.text)
+            let lang = language
+            let scheme = colorScheme
+            let computed = await Task.detached(priority: .userInitiated) {
+                texts.map { CodeSyntaxHighlighter.highlight($0, language: lang, colorScheme: scheme) }
+            }.value
+            guard !Task.isCancelled else { return }
+            highlightedLines = computed
+        }
+    }
+}
+
+private struct DiffLineRowView: View {
+    let line: FfiDiffLine
+    let highlightedText: AttributedString?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -701,7 +756,13 @@ private struct DiffLineRowView: View {
             Text(prefix)
                 .foregroundStyle(prefixColor)
                 .accessibilityHidden(true)
-            Text(CodeSyntaxHighlighter.highlight(line.text, language: language, colorScheme: colorScheme))
+            Group {
+                if let highlightedText {
+                    Text(highlightedText)
+                } else {
+                    Text(verbatim: line.text)
+                }
+            }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel(Text(verbatim: line.spokenDescription))
         }

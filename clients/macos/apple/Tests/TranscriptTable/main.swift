@@ -364,6 +364,7 @@ private func runCoreTableLifecycleChecks(
     TranscriptRowEstimateMetrics.totalSampledBytes = 0
     TranscriptRowEstimateMetrics.maxBytesScannedSingleRow = 0
     TranscriptRowRenderer.mainThreadSyntaxHighlightCount = 0
+    TranscriptRowRenderer.mainThreadSegmentBuildCount = 0
     coordinator.apply(rows: rows, style: baseStyle)
     tableView.tile(); scrollView.layoutSubtreeIfNeeded(); tableView.layoutSubtreeIfNeeded()
     coordinator.drainPreparations()
@@ -377,8 +378,8 @@ private func runCoreTableLifecycleChecks(
           "Collapsed tool/thinking/checkpoint rows must never sample body text on initial load: sampleCalls=\(initialSampleCalls) nonFixed=\(nonFixedRowCount)")
     check(TranscriptRowEstimateMetrics.maxBytesScannedSingleRow <= TranscriptRowEstimateMetrics.maxTextSampleBytes + TranscriptRowEstimateMetrics.maxDetailSampleBytes,
           "Cold estimate sampling must stay bounded per row, got \(TranscriptRowEstimateMetrics.maxBytesScannedSingleRow) bytes")
-    check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == 0,
-          "Coordinator must parse Markdown and highlight code off the main thread")
+    check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == 0 && TranscriptRowRenderer.mainThreadSegmentBuildCount == 0,
+          "Coordinator must parse Markdown, build NSAttributedString segments, and highlight code off the main thread")
 
     // Growing a collapsed 400-line command_execution log across streaming ticks must perform 0 estimate samples.
     let samplesBeforeCollapsedToolStream = TranscriptRowEstimateMetrics.sampleCallCount
@@ -653,6 +654,7 @@ private func runCoreTableLifecycleChecks(
     }
     let reloadsBeforeScroll = coordinator.fullReloadCount
     let hlBeforeScrollBench = TranscriptRowRenderer.mainThreadSyntaxHighlightCount
+    let segBeforeScrollBench = TranscriptRowRenderer.mainThreadSegmentBuildCount
     let scrollFrames = 60
     let stepY: CGFloat = 220
     let scrollRegions: [CGFloat] = [2_000, 22_000]
@@ -701,8 +703,8 @@ private func runCoreTableLifecycleChecks(
             }
         }
         check(coordinator.fullReloadCount == reloadsBeforeScroll, "Scrolling must never trigger reloadData()")
-        check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == hlBeforeScrollBench,
-              "Cold scrolling must perform 0 Markdown parses and 0 syntax highlights on the main thread")
+        check(coordinator.mainThreadParseCount == 0 && TranscriptRowRenderer.mainThreadSyntaxHighlightCount == hlBeforeScrollBench && TranscriptRowRenderer.mainThreadSegmentBuildCount == segBeforeScrollBench,
+              "Cold scrolling must perform 0 Markdown parses, 0 segment attribute builds, and 0 syntax highlights on the main thread")
         check(regionColdParses > 0 && regionColdParses < 120,
               "Cold 60-frame scroll at y=\(Int(regionStart)) must parse only newly revealed assistant rows off-main, got \(regionColdParses)")
         if strictBenchmark {

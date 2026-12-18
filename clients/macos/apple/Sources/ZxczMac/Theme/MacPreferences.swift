@@ -19,7 +19,7 @@ enum MacAppearanceMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum MacAccentPreset: String, CaseIterable, Identifiable {
+enum MacAccentPreset: String, CaseIterable, Identifiable, Sendable {
     case fox, blue, emerald, violet, rose
     var id: Self { self }
     var label: String {

@@ -153,12 +153,60 @@ final class TerminalSessionController {
     private static let ansiRegex = try! NSRegularExpression(
         pattern: #"\x{1B}\][^\x{07}\x{1B}]*(?:\x{07}|\x{1B}\\)|\x{1B}\[[0-9;?]*[ -/]*[@-~]|\x{1B}[()][AB012]"#
     )
+    private static let listeningPortRegex = try! NSRegularExpression(
+        pattern: #"(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]):(\d{4,5})\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private enum ParsedTerminalEvent: @unchecked Sendable {
+        case snapshot([String: Any], cleanedHistory: String)
+        case missingSnapshot
+        case output(String)
+        case cleared
+        case exited(Int?)
+        case closed
+        case error(String)
+        case activity(String)
+    }
+
+    private final class EventCoalescer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var queue: [ParsedTerminalEvent] = []
+        private var flushScheduled = false
+
+        func enqueue(_ event: ParsedTerminalEvent) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if case .output(let chunk) = event,
+               let lastIdx = queue.indices.last,
+               case .output(let existing) = queue[lastIdx] {
+                queue[lastIdx] = .output(existing + chunk)
+            } else {
+                queue.append(event)
+            }
+            if flushScheduled {
+                return false
+            }
+            flushScheduled = true
+            return true
+        }
+
+        func drain() -> [ParsedTerminalEvent] {
+            lock.lock()
+            defer { lock.unlock() }
+            let batch = queue
+            queue.removeAll(keepingCapacity: true)
+            flushScheduled = false
+            return batch
+        }
+    }
 
     var outputBuffer: String = ""
     var statusText: String = "Connecting…"
     var isRunning: Bool = false
     var checkoutVerification: TerminalCheckoutVerification = .pending
     var actionError: String?
+    private(set) var detectedListeningPorts: [Int] = []
     private(set) var verifiedPid: Int?
     private(set) var requestedCheckoutPath: String?
     private(set) var actualCheckoutPath: String?
@@ -167,6 +215,7 @@ final class TerminalSessionController {
     private(set) var terminalId: String = TerminalSelectionStore.defaultTerminalId
 
     private let selectionStore: TerminalSelectionStore
+    private var portScanTail: String = ""
     private var requestedWorktreePath: String?
     private var activeToken: UUID?
     private var activeGate: TerminalAttachGate?
@@ -278,6 +327,8 @@ final class TerminalSessionController {
     ) {
         detach()
         outputBuffer = ""
+        detectedListeningPorts = []
+        portScanTail = ""
         isRunning = false
         verifiedPid = nil
         checkoutVerification = .pending
@@ -329,15 +380,22 @@ final class TerminalSessionController {
 
         let token = UUID()
         let gate = TerminalAttachGate()
+        let coalescer = EventCoalescer()
         activeToken = token
         activeGate = gate
         activeTransport = transport
 
         let onEvent: @Sendable (String) -> Void = { [weak self] json in
-            guard !gate.isCancelled else { return }
-            DispatchQueue.main.async {
-                guard let self, self.activeToken == token else { return }
-                self.handleTerminalEvent(json)
+            guard !gate.isCancelled,
+                  let parsed = Self.decodeEventOffMain(json) else {
+                return
+            }
+            if coalescer.enqueue(parsed) {
+                DispatchQueue.main.async {
+                    let batch = coalescer.drain()
+                    guard let self, self.activeToken == token else { return }
+                    self.applyParsedEvents(batch)
+                }
             }
         }
         let onClosed: @Sendable (String?) -> Void = { [weak self] reason in
@@ -449,6 +507,8 @@ final class TerminalSessionController {
 
     func clearBuffer() {
         outputBuffer = ""
+        detectedListeningPorts = []
+        portScanTail = ""
     }
 
     @discardableResult
@@ -509,6 +569,8 @@ final class TerminalSessionController {
                 if self.activeToken == capturedToken,
                    self.verifiedPid == capturedPid {
                     self.outputBuffer = ""
+                    self.detectedListeningPorts = []
+                    self.portScanTail = ""
                 }
             } catch {
                 let processChanged = Self.isProcessChangedError(error)
@@ -637,58 +699,89 @@ final class TerminalSessionController {
         return "\(actionLabel) failed: \(error.localizedDescription)"
     }
 
-    func handleTerminalEvent(_ rawJson: String) {
+    private nonisolated static func decodeEventOffMain(_ rawJson: String) -> ParsedTerminalEvent? {
         guard let data = rawJson.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else {
-            return
+            return nil
         }
         switch type {
         case "snapshot", "started", "restarted":
             if let snap = obj["snapshot"] as? [String: Any] {
-                applySnapshot(snap)
-            } else {
-                isRunning = false
-                verifiedPid = nil
-                checkoutVerification = .unverified(requestedPath: requestedCheckoutPath ?? "")
-                statusText = "Unverified snapshot"
+                let hist = (snap["history"] as? String) ?? ""
+                return .snapshot(snap, cleanedHistory: stripAnsi(hist))
             }
+            return .missingSnapshot
         case "output":
-            if let chunk = obj["data"] as? String {
-                appendOutput(Self.stripAnsi(chunk))
-                if verifiedPid != nil, case .verified = checkoutVerification {
-                    isRunning = true
-                    statusText = "Running"
-                }
-            }
+            guard let chunk = obj["data"] as? String else { return nil }
+            return .output(stripAnsi(chunk))
         case "cleared":
-            outputBuffer = ""
+            return .cleared
         case "exited":
-            isRunning = false
-            verifiedPid = nil
-            let code = obj["exitCode"] as? Int
-            statusText = code.map { "Exited (\($0))" } ?? "Exited"
+            return .exited(obj["exitCode"] as? Int)
         case "closed":
-            isRunning = false
-            verifiedPid = nil
-            statusText = "Closed"
+            return .closed
         case "error":
-            isRunning = false
-            verifiedPid = nil
-            statusText = (obj["message"] as? String) ?? "Terminal error"
+            return .error((obj["message"] as? String) ?? "Terminal error")
         case "activity":
-            if let label = obj["label"] as? String, !label.isEmpty {
-                if verifiedPid != nil, case .verified = checkoutVerification {
-                    isRunning = true
-                    statusText = label
-                }
-            }
+            guard let label = obj["label"] as? String, !label.isEmpty else { return nil }
+            return .activity(label)
         default:
-            break
+            return nil
         }
     }
 
-    private func applySnapshot(_ snap: [String: Any]) {
+    func handleTerminalEvent(_ rawJson: String) {
+        guard let parsed = Self.decodeEventOffMain(rawJson) else { return }
+        applyParsedEvent(parsed)
+    }
+
+    private func applyParsedEvents(_ batch: [ParsedTerminalEvent]) {
+        for event in batch {
+            applyParsedEvent(event)
+        }
+    }
+
+    private func applyParsedEvent(_ event: ParsedTerminalEvent) {
+        switch event {
+        case .snapshot(let snap, let cleanedHistory):
+            applySnapshot(snap, cleanedHistory: cleanedHistory)
+        case .missingSnapshot:
+            isRunning = false
+            verifiedPid = nil
+            checkoutVerification = .unverified(requestedPath: requestedCheckoutPath ?? "")
+            statusText = "Unverified snapshot"
+        case .output(let text):
+            appendOutput(text)
+            if verifiedPid != nil, case .verified = checkoutVerification {
+                isRunning = true
+                statusText = "Running"
+            }
+        case .cleared:
+            outputBuffer = ""
+            detectedListeningPorts = []
+            portScanTail = ""
+        case .exited(let code):
+            isRunning = false
+            verifiedPid = nil
+            statusText = code.map { "Exited (\($0))" } ?? "Exited"
+        case .closed:
+            isRunning = false
+            verifiedPid = nil
+            statusText = "Closed"
+        case .error(let message):
+            isRunning = false
+            verifiedPid = nil
+            statusText = message
+        case .activity(let label):
+            if verifiedPid != nil, case .verified = checkoutVerification {
+                isRunning = true
+                statusText = label
+            }
+        }
+    }
+
+    private func applySnapshot(_ snap: [String: Any], cleanedHistory: String) {
         if let snapThreadId = snap["threadId"] as? String,
            let expectedThreadId = activeThreadId,
            snapThreadId != expectedThreadId {
@@ -725,13 +818,9 @@ final class TerminalSessionController {
             checkoutVerification = .unverified(requestedPath: requestedCheckoutPath ?? "")
         }
 
-        let hist = (snap["history"] as? String) ?? ""
-        let cleaned = Self.stripAnsi(hist)
-        if cleaned.count > Self.maxOutputChars {
-            outputBuffer = String(cleaned.suffix(Self.trimmedOutputChars))
-        } else {
-            outputBuffer = cleaned
-        }
+        outputBuffer = Self.trimToUtf8Limit(cleanedHistory)
+        detectedListeningPorts = Self.scanListeningPorts(in: String(outputBuffer.suffix(4000)), existing: [])
+        portScanTail = String(outputBuffer.suffix(64))
         let parsedPid = Self.parsePositivePid(snap["pid"])
         let status = (snap["status"] as? String) ?? "running"
         switch status {
@@ -786,13 +875,43 @@ final class TerminalSessionController {
     }
 
     private func appendOutput(_ text: String) {
+        guard !text.isEmpty else { return }
         outputBuffer += text
-        if outputBuffer.count > Self.maxOutputChars {
-            outputBuffer = String(outputBuffer.suffix(Self.trimmedOutputChars))
+        if outputBuffer.utf8.count > Self.maxOutputChars {
+            outputBuffer = Self.trimToUtf8Limit(outputBuffer)
         }
+        let scanSlice = portScanTail + text
+        detectedListeningPorts = Self.scanListeningPorts(in: scanSlice, existing: detectedListeningPorts)
+        portScanTail = String(scanSlice.suffix(64))
     }
 
-    static func stripAnsi(_ input: String) -> String {
+    private static func trimToUtf8Limit(_ input: String) -> String {
+        let total = input.utf8.count
+        guard total > maxOutputChars else { return input }
+        let keep = min(trimmedOutputChars, total)
+        var idx = input.utf8.index(input.utf8.endIndex, offsetBy: -keep)
+        while idx < input.utf8.endIndex && (input.utf8[idx] & 0xC0) == 0x80 {
+            idx = input.utf8.index(after: idx)
+        }
+        return String(decoding: input.utf8[idx...], as: UTF8.self)
+    }
+
+    private static func scanListeningPorts(in text: String, existing: [Int]) -> [Int] {
+        guard !text.isEmpty else { return existing }
+        var seen = existing
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in listeningPortRegex.matches(in: text, options: [], range: range) {
+            guard match.numberOfRanges >= 2,
+                  let portRange = Range(match.range(at: 1), in: text),
+                  let port = Int(text[portRange]),
+                  (1024...65535).contains(port),
+                  !seen.contains(port) else { continue }
+            seen.append(port)
+        }
+        return seen
+    }
+
+    nonisolated static func stripAnsi(_ input: String) -> String {
         let normalized = input.replacingOccurrences(of: "\r\n", with: "\n")
         let regex = ansiRegex
         let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)

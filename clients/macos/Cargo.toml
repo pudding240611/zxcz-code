@@ -34,3 +34,8 @@ tracing = "0.1"
 uniffi = { version = "0.29", features = ["tokio"] }
 url = "2.5"
 uuid = { version = "1.16", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
