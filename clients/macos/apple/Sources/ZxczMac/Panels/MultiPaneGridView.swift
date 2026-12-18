@@ -368,7 +368,7 @@ private struct GridThreadCard: View {
         guard !trimmed.isEmpty else { return }
         let env = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
-        let dispatchMode: [String: Any] = thread.activeRunId != nil
+        let dispatchMode: [String: Any] = thread.isLiveRun
             ? ["type": "queue_after_active"]
             : ["type": "start_immediately"]
         isSending = true
