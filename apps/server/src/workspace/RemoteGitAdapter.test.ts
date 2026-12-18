@@ -3271,6 +3271,521 @@ for (const stop of ["interruption", "deadline"] as const) {
   });
 }
 
+it("parses rename diffstats and spaced, quoted, and non-ASCII paths without wrong paths or duplicates", () => {
+  const wc = parseReadWorkspaceChangesOutput(
+    [
+      "## main...origin/main",
+      "RM src/old.ts -> src/new.ts",
+      "RM src/old -> src/new}.ts",
+      "R  src/{v1}/old.ts -> src/{v1}/new.ts",
+      'R  old -> "new{a => b}.ts"',
+      'R  "src/{a => b}/old.ts" -> "src/{a => b}/new.ts"',
+      "R  src/sub/move_up.ts -> src/move_up.ts",
+      "R  src/move_down.ts -> src/sub/move_down.ts",
+      "R  sub/root_up.ts -> root_up.ts",
+      'RM "dir one/old file.ts" -> "dir two/new file.ts"',
+      'RM "src/caf\\303\\251 old.ts" -> "src/caf\\303\\251 new.ts"',
+      'R  src/dir/old.ts -> "src/dir/caf\\303\\251.ts"',
+      "R  assets/old.png -> assets/new.png",
+      ' M "caf\\303\\251.ts"',
+      ' M "quo\\"te.ts"',
+      ' M "src/a -> b.ts"',
+      ' M "src/a => b.ts"',
+      'R  "a -> b.ts" -> "c -> d.ts"',
+      "R  a -> b",
+      '?? "a => b"',
+      "R  c -> d",
+      '!! "c => d"',
+      ' M " report.txt"',
+      ' M " diagram.png"',
+      ' M " lead => target.txt"',
+      ' M "trailing.txt "',
+      'R  old-report.txt -> " next-report.txt"',
+      'R  "caf\\303\\251-report.txt" -> " quoted-next.txt"',
+      '?? "untracked \\"q\\" caf\\303\\251.ts"',
+      '?? "\\056\\056/escape.ts"',
+      " src/{old.ts => new.ts} | 3 ++-",
+      " src/{old => new}.ts} | 1 +",
+      " src/{v1}/{old.ts => new.ts} | 0",
+      " old => new{a => b}.ts | 0",
+      " src/{a => b}/{old.ts => new.ts} | 0",
+      " src/{sub => }/move_up.ts | 0",
+      " src/{ => sub}/move_down.ts | 0",
+      " {sub => }/root_up.ts | 0",
+      " dir one/old file.ts => dir two/new file.ts | 2 +-",
+      ' "src/caf\\303\\251 old.ts" => "src/caf\\303\\251 new.ts" | 1 +',
+      ' src/dir/old.ts => "src/dir/caf\\303\\251.ts" | 0',
+      " assets/{old.png => new.png} | Bin 10 -> 12 bytes",
+      ' "caf\\303\\251.ts" | 1 +',
+      ' "quo\\"te.ts" | 1 +',
+      " src/a -> b.ts | 1 +",
+      " src/a => b.ts | 1 +",
+      " a => b | 1 +",
+      " c => d | 2 --",
+      "  report.txt   | 1 +",
+      "  diagram.png  | Bin 0 -> 8 bytes",
+      "  lead => target.txt | 1 +",
+      " trailing.txt  | 1 +",
+      " old-report.txt =>  next-report.txt | 1 +",
+      ' "caf\\303\\251-report.txt" =>  quoted-next.txt | 1 +',
+      " 18 files changed, 15 insertions(+), 4 deletions(-)",
+    ].join("\n"),
+  );
+
+  expect(wc.branch).toBe("main");
+  expect(wc.files).toEqual([
+    { path: "src/new.ts", insertions: 2, deletions: 1 },
+    { path: "src/new}.ts", insertions: 1, deletions: 0 },
+    { path: "src/{v1}/new.ts", insertions: 0, deletions: 0 },
+    { path: "new{a => b}.ts", insertions: 0, deletions: 0 },
+    { path: "src/{a => b}/new.ts", insertions: 0, deletions: 0 },
+    { path: "src/move_up.ts", insertions: 0, deletions: 0 },
+    { path: "src/sub/move_down.ts", insertions: 0, deletions: 0 },
+    { path: "root_up.ts", insertions: 0, deletions: 0 },
+    { path: "dir two/new file.ts", insertions: 1, deletions: 1 },
+    { path: "src/café new.ts", insertions: 1, deletions: 0 },
+    { path: "src/dir/café.ts", insertions: 0, deletions: 0 },
+    { path: "assets/new.png", insertions: 0, deletions: 0 },
+    { path: "café.ts", insertions: 1, deletions: 0 },
+    { path: 'quo"te.ts', insertions: 1, deletions: 0 },
+    { path: "src/a -> b.ts", insertions: 1, deletions: 0 },
+    { path: "src/a => b.ts", insertions: 1, deletions: 0 },
+    { path: "b", insertions: 1, deletions: 0 },
+    { path: "d", insertions: 0, deletions: 2 },
+    { path: "c -> d.ts", insertions: 0, deletions: 0 },
+    { path: "a => b", insertions: 0, deletions: 0 },
+    { path: "c => d", insertions: 0, deletions: 0 },
+    { path: 'untracked "q" café.ts', insertions: 0, deletions: 0 },
+  ]);
+  expect(wc.insertions).toBe(10);
+  expect(wc.deletions).toBe(4);
+});
+
+it("reconciles repeated diffstat labels across colliding tracked literal files and renames", () => {
+  const wc = parseReadWorkspaceChangesOutput(
+    [
+      "## main",
+      ' M "a => b"',
+      "RM a -> b",
+      "R  z -> c",
+      ' M "z => c"',
+      "RM src/old.ts -> src/new.ts",
+      ' M "src/{old.ts => new.ts}"',
+      ' M "p => q => r"',
+      'RM p -> "q => r"',
+      'RM "p => q" -> r',
+      ' M "x => y"',
+      "RD x -> y",
+      " a => b | 1 +",
+      " a => b | 1 +",
+      " z => c | 1 +",
+      " z => c | 3 +++",
+      " src/{old.ts => new.ts} | 2 +-",
+      " src/{old.ts => new.ts} | 3 +++",
+      " p => q => r | 1 +",
+      " p => q => r | 2 ++",
+      " p => q => r | 3 +++",
+      " x | 4 ----",
+      " x => y | 1 +",
+      " 11 files changed, 17 insertions(+), 5 deletions(-)",
+    ].join("\n"),
+  );
+
+  expect(wc.files).toEqual([
+    { path: "a => b", insertions: 1, deletions: 0 },
+    { path: "b", insertions: 1, deletions: 0 },
+    { path: "c", insertions: 1, deletions: 0 },
+    { path: "z => c", insertions: 3, deletions: 0 },
+    { path: "src/new.ts", insertions: 1, deletions: 1 },
+    { path: "src/{old.ts => new.ts}", insertions: 3, deletions: 0 },
+    { path: "p => q => r", insertions: 1, deletions: 0 },
+    { path: "q => r", insertions: 2, deletions: 0 },
+    { path: "r", insertions: 3, deletions: 0 },
+    { path: "x", insertions: 0, deletions: 4 },
+    { path: "x => y", insertions: 1, deletions: 0 },
+    { path: "y", insertions: 0, deletions: 0 },
+  ]);
+  expect(wc.insertions).toBe(17);
+  expect(wc.deletions).toBe(5);
+});
+
+it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbreviations without inventing phantom files", () => {
+  const longBase = `${"0".repeat(90)}001.ts`;
+  const longDirFile = "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/file.ts";
+  const longRenameOld =
+    "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/old.ts";
+  const longRenameNew =
+    "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/new.ts";
+  const longQuotedTail = `${"k".repeat(70)}.ts`;
+  const longQuotedPath = `src/café/${longQuotedTail}`;
+  const ambigTail = `${"z".repeat(80)}.ts`;
+  const ambig1 = `src/ambig1/${ambigTail}`;
+  const ambig2 = `src/ambig2/${ambigTail}`;
+  const literalEllipsisShared =
+    ".../d/e/very-long-directory-name-one/very-long-directory-name-two/shared.ts";
+  const longTruncatedShared =
+    "a/b/c/d/e/very-long-directory-name-one/very-long-directory-name-two/shared.ts";
+
+  const wc = parseReadWorkspaceChangesOutput(
+    [
+      "## main",
+      " M ...notes",
+      " M mynotes",
+      " M verylongprefix_notes",
+      "RM ...old -> ...new",
+      " M mynew",
+      "RM ...dir/old.ts -> ...dir/new.ts",
+      ` M ${literalEllipsisShared}`,
+      ` M ${longTruncatedShared}`,
+      ` M ${longBase}`,
+      ` M ${longDirFile}`,
+      `RM ${longRenameOld} -> ${longRenameNew}`,
+      ` M "src/caf\\303\\251/${longQuotedTail}"`,
+      ` M ${ambig1}`,
+      ` M ${ambig2}`,
+      `?? src/untracked/${longBase}`,
+      `!! src/ignored/${longBase}`,
+      " ...notes | 1 +",
+      " mynotes | 2 ++",
+      " verylongprefix_notes | 1 +",
+      " ...old => ...new | 1 +",
+      " mynew | 1 +",
+      " ...dir/{old.ts => new.ts} | 1 +",
+      ` ${literalEllipsisShared} | 1 +`,
+      ` ${literalEllipsisShared} | 3 +++`,
+      ` ...${longBase.slice(28)} | 2 +-`,
+      " .../e/very-long-directory-name-one/very-long-directory-name-two/file.ts | 1 +",
+      " .../very-long-directory-name-two/{old.ts => new.ts} | 3 ++-",
+      ` ...${longQuotedTail.slice(5)}" | 1 +`,
+      ` ...${ambigTail.slice(12)} | 4 ++++`,
+      ` ...${ambigTail.slice(12)} | 2 --`,
+    ].join("\n"),
+  );
+
+  expect(wc.files).toEqual([
+    { path: "...notes", insertions: 1, deletions: 0 },
+    { path: "mynotes", insertions: 2, deletions: 0 },
+    { path: "verylongprefix_notes", insertions: 1, deletions: 0 },
+    { path: "...new", insertions: 1, deletions: 0 },
+    { path: "mynew", insertions: 1, deletions: 0 },
+    { path: "...dir/new.ts", insertions: 1, deletions: 0 },
+    { path: literalEllipsisShared, insertions: 1, deletions: 0 },
+    { path: longTruncatedShared, insertions: 3, deletions: 0 },
+    { path: longBase, insertions: 1, deletions: 1 },
+    { path: longDirFile, insertions: 1, deletions: 0 },
+    { path: longRenameNew, insertions: 2, deletions: 1 },
+    { path: longQuotedPath, insertions: 1, deletions: 0 },
+    { path: ambig1, insertions: 0, deletions: 0 },
+    { path: ambig2, insertions: 0, deletions: 0 },
+    { path: `src/untracked/${longBase}`, insertions: 0, deletions: 0 },
+    { path: `src/ignored/${longBase}`, insertions: 0, deletions: 0 },
+  ]);
+  expect(wc.insertions).toBe(16);
+  expect(wc.deletions).toBe(2);
+});
+
+it("reconciles abbreviated diffstat paths for quoted renames and mid-escape truncations", () => {
+  const longSource =
+    "a_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt";
+  const longQuoteSource =
+    "another_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt";
+  const longSharedDirSource =
+    "dir/sub/a_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt";
+  const longNoQuoteSource =
+    "core_noquote_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt";
+  const midOctalTail = `${"x".repeat(60)}.txt`;
+  const midOctalPath = `${"é".repeat(15)}_${midOctalTail}`;
+  const midOctalEscaped = `${"\\303\\251".repeat(15)}_${midOctalTail}`;
+
+  const wc = parseReadWorkspaceChangesOutput(
+    [
+      "## main",
+      `R  ${longSource} -> "caf\\303\\251.txt"`,
+      `R  ${longQuoteSource} -> "quote\\"name.txt"`,
+      'R  "caf\\303\\251_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt" -> plain-dest.txt',
+      `R  ${longSharedDirSource} -> "dir/sub/caf\\303\\251-nested.txt"`,
+      `R  ${longNoQuoteSource} -> résumé.txt`,
+      ` M "${midOctalEscaped}"`,
+      ' ...ond_the_usual_display_limit_for_git_diffstat.txt => "caf\\303\\251.txt" | 1 +',
+      ' ...ond_the_usual_display_limit_for_git_diffstat.txt => "quote\\"name.txt" | 2 +-',
+      ' ...name_beyond_the_usual_display_limit_for_git_diffstat.txt" => plain-dest.txt | 3 +++',
+      ' .../sub/caf\\303\\251-nested.txt" | 4 ++++',
+      " ...ond_the_usual_display_limit_for_git_diffstat.txt => résumé.txt | 1 +",
+      ` ...251_${midOctalTail}" | 2 ++`,
+      " 6 files changed, 12 insertions(+), 1 deletion(-)",
+    ].join("\n"),
+  );
+
+  expect(wc.files).toEqual([
+    { path: "café.txt", insertions: 1, deletions: 0 },
+    { path: 'quote"name.txt', insertions: 1, deletions: 1 },
+    { path: "plain-dest.txt", insertions: 3, deletions: 0 },
+    { path: "dir/sub/café-nested.txt", insertions: 4, deletions: 0 },
+    { path: "résumé.txt", insertions: 1, deletions: 0 },
+    { path: midOctalPath, insertions: 2, deletions: 0 },
+  ]);
+  expect(wc.insertions).toBe(12);
+  expect(wc.deletions).toBe(1);
+});
+
+effectIt.effect(
+  "parses Git-quoted review_changes paths and synthesizes Git-standard patch headers for spaces, quotes, non-ASCII, and renames",
+  () =>
+    Effect.gen(function* () {
+      const jsonReview = parseReviewChangesOutput(
+        JSON.stringify({
+          continuation: null,
+          diff: {
+            has_more: false,
+            truncated: false,
+            files: [
+              {
+                path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+                old_path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+                status: "modified",
+                hunks: [{ diff: "@@ -1,1 +1,1 @@\n-a\n+b", header: "@@ -1,1 +1,1 @@" }],
+              },
+              {
+                path: '"new \\"q\\".ts"',
+                previous_path: '"old \\"q\\".ts"',
+                status: "renamed",
+                hunks: [{ diff: "@@ -1,1 +1,1 @@\n-old\n+new", header: "@@ -1,1 +1,1 @@" }],
+              },
+              {
+                path: " report.ts",
+                status: "modified",
+                hunks: [{ diff: "@@ -1,1 +1,1 @@\n-a\n+b", header: "@@ -1,1 +1,1 @@" }],
+              },
+            ],
+          },
+          files: [
+            {
+              path: '"caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+              status: "modified",
+              kind: "tracked",
+              additions: 1,
+              deletions: 1,
+            },
+            {
+              path: '"new \\"q\\".ts"',
+              previous_path: '"old \\"q\\".ts"',
+              status: "renamed",
+              kind: "tracked",
+              additions: 1,
+              deletions: 1,
+            },
+            {
+              path: " report.ts",
+              status: "modified",
+              kind: "tracked",
+              additions: 1,
+              deletions: 0,
+            },
+          ],
+          summary: { branch: "main", non_git_project: false },
+        }),
+      );
+      expect(jsonReview.files.map((f) => ({ path: f.path, oldPath: f.oldPath }))).toEqual([
+        { path: "café/résumé.ts", oldPath: null },
+        { path: 'new "q".ts', oldPath: 'old "q".ts' },
+        { path: " report.ts", oldPath: null },
+      ]);
+      expect(jsonReview.diffFiles.map((f) => ({ path: f.path, oldPath: f.oldPath }))).toEqual([
+        { path: "café/résumé.ts", oldPath: "café/résumé.ts" },
+        { path: 'new "q".ts', oldPath: 'old "q".ts' },
+        { path: " report.ts", oldPath: null },
+      ]);
+
+      const fixture = yield* makeRemoteFixture();
+      const transport = makeMcpFetch(() => ({
+        text: [
+          "continuation: null",
+          "diff:",
+          "  files:",
+          "    [0]",
+          "      hunks:",
+          "        [0]",
+          "        diff: @@ -1,1 +1,1 @@",
+          "-before",
+          "+after",
+          "        header: @@ -1,1 +1,1 @@",
+          "        truncated: false",
+          '      old_path: "caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+          '      path: "caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+          "      status: modified",
+          "    [1]",
+          "      hunks:",
+          "        [0]",
+          "        diff: @@ -1,1 +1,1 @@",
+          "-old",
+          "+new",
+          "        header: @@ -1,1 +1,1 @@",
+          "        truncated: false",
+          '      previous_path: "old \\"q\\".ts"',
+          '      path: "new \\"q\\".ts"',
+          "      status: renamed",
+          "    [2]",
+          "      hunks:",
+          '      old_path: "dir one/old file.ts"',
+          '      path: "dir two/new file.ts"',
+          "      status: renamed",
+          "    [3]",
+          "      hunks:",
+          "        [0]",
+          "        diff: @@ -1,1 +1,1 @@",
+          "-before",
+          "+after",
+          "        header: @@ -1,1 +1,1 @@",
+          "        truncated: false",
+          "      path:  report.ts",
+          "      status: modified",
+          "  has_more: false",
+          "  truncated: false",
+          "files:",
+          "  [0]",
+          "    additions: 1",
+          "    deletions: 1",
+          "    kind: tracked",
+          '    path: "caf\\303\\251/r\\303\\251sum\\303\\251.ts"',
+          "    status: modified",
+          "  [1]",
+          "    additions: 1",
+          "    deletions: 1",
+          "    kind: tracked",
+          '    previous_path: "old \\"q\\".ts"',
+          '    path: "new \\"q\\".ts"',
+          "    status: renamed",
+          "  [2]",
+          "    additions: 0",
+          "    deletions: 0",
+          "    kind: tracked",
+          '    old_path: "dir one/old file.ts"',
+          '    path: "dir two/new file.ts"',
+          "    status: renamed",
+          "  [3]",
+          "    additions: 1",
+          "    deletions: 0",
+          "    kind: tracked",
+          "    path:  report.ts",
+          "    status: modified",
+          "summary:",
+          "  branch: main",
+          "  non_git_project: false",
+        ].join("\n"),
+      }));
+
+      yield* Effect.gen(function* () {
+        const preview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree" },
+          { transport },
+        );
+        const wt = preview?.sources[0];
+        expect(wt?.files).toEqual([
+          {
+            path: "café/résumé.ts",
+            previousPath: null,
+            changeType: "change",
+            additions: 1,
+            deletions: 1,
+          },
+          {
+            path: 'new "q".ts',
+            previousPath: 'old "q".ts',
+            changeType: "rename-changed",
+            additions: 1,
+            deletions: 1,
+          },
+          {
+            path: "dir two/new file.ts",
+            previousPath: "dir one/old file.ts",
+            changeType: "rename-pure",
+            additions: 0,
+            deletions: 0,
+          },
+        ]);
+        expect(wt?.diff).toContain(
+          "diff --git a/café/résumé.ts b/café/résumé.ts\n--- a/café/résumé.ts\n+++ b/café/résumé.ts",
+        );
+        expect(wt?.diff).toContain(
+          [
+            'diff --git "a/old \\"q\\".ts" "b/new \\"q\\".ts"',
+            "similarity index 0%",
+            'rename from "old \\"q\\".ts"',
+            'rename to "new \\"q\\".ts"',
+            '--- "a/old \\"q\\".ts"',
+            '+++ "b/new \\"q\\".ts"',
+          ].join("\n"),
+        );
+        expect(wt?.diff).toContain(
+          [
+            "diff --git a/dir one/old file.ts b/dir two/new file.ts",
+            "similarity index 100%",
+            "rename from dir one/old file.ts",
+            "rename to dir two/new file.ts",
+            "--- a/dir one/old file.ts",
+            "+++ b/dir two/new file.ts",
+          ].join("\n"),
+        );
+        expect(wt?.diff).not.toContain("report.ts");
+        const localStatus = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+        });
+        expect(localStatus?.workingTree.files.map((f) => f.path)).toEqual([
+          "café/résumé.ts",
+          'new "q".ts',
+          "dir two/new file.ts",
+        ]);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "reports non-Git remote workspaces when review_changes fails and read_workspace_changes returns non_git_project: true",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      for (const fallbackPayload of [
+        JSON.stringify({ non_git_project: true }),
+        JSON.stringify({ summary: { non_git_project: true } }),
+        "summary:\n  non_git_project: true\n",
+      ]) {
+        const transport = makeMcpFetch((tool) =>
+          tool === "review_changes"
+            ? { text: "error: review_changes unavailable", isError: true }
+            : { text: fallbackPayload },
+        );
+        yield* Effect.gen(function* () {
+          const status = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, { transport });
+          expect(status).toEqual({
+            isRepo: false,
+            hasPrimaryRemote: false,
+            isDefaultRef: false,
+            refName: null,
+            hasWorkingTreeChanges: false,
+            workingTree: { files: [], insertions: 0, deletions: 0 },
+          });
+          const commits = yield* readRemoteBranchCommitsIfRemote(
+            { cwd: fixture.placeholder },
+            { transport },
+          );
+          expect(commits).toEqual({ commits: [], truncated: false });
+        }).pipe(Effect.provide(fixture.layer));
+      }
+
+      const errorFallbackTransport = makeMcpFetch((tool) =>
+        tool === "review_changes"
+          ? { text: "error: review_changes unavailable", isError: true }
+          : { text: "non_git_project: true\nerror: runner failed\n" },
+      );
+      const err = yield* Effect.flip(
+        readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: errorFallbackTransport,
+        }).pipe(Effect.provide(fixture.layer)),
+      );
+      expect(err._tag).toBe("GitCommandError");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 effectIt.effect(
   "fails closed for selected-commit diffs on remote runners (merge, root, single-parent, uppercase SHA, and per-file commit requests) without calling read_git_log or review_changes",
   () =>

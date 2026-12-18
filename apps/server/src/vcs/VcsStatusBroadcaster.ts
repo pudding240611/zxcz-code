@@ -514,8 +514,13 @@ export const make = Effect.gen(function* () {
           if (watch !== undefined && branchConfirmedUnder.get(cwd) === watch) {
             return cached.local.value;
           }
-          const branch = yield* workflow.currentBranch(cwd);
-          if (branch === cached.local.value.refName) return confirm(cached.local.value);
+          const branch = yield* workflow.branchStatus(cwd);
+          if (
+            branch.refName === cached.local.value.refName &&
+            branch.isRepo === cached.local.value.isRepo
+          ) {
+            return confirm(cached.local.value);
+          }
         }
         yield* workflow.invalidateLocalStatus(cwd);
         return confirm(yield* loadLocalStatus(cwd, { publish: true }));
@@ -1083,9 +1088,7 @@ export const make = Effect.gen(function* () {
 
   const readHeadBranch = Effect.fn("VcsStatusBroadcaster.readHeadBranch")(function* (cwd: string) {
     const observation = ++branchObservation;
-    const refName = yield* workflow.currentBranch(cwd);
-    // A null branch is a detached HEAD or a checkout that is gone, such as a removed worktree.
-    const isRepo = refName !== null || (yield* workflow.repositoryRoot(cwd)) !== null;
+    const { refName, isRepo } = yield* workflow.branchStatus(cwd);
     return { observation, refName, isRepo };
   });
 
