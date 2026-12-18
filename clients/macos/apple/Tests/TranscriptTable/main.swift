@@ -151,7 +151,7 @@ private func runCacheAndEstimationChecks(
     detachedTextView.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
     check(detachedTextView.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
     if let container = detachedTextView.textContainer, let layoutManager = detachedTextView.layoutManager {
-        container.containerSize = NSSize(width: 240, height: .greatestFiniteMagnitude)
+        container.containerSize = NSSize(width: 240, height: CGFloat.greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: container)
         let used = layoutManager.usedRect(for: container)
         check(used.width > 10 && used.height > 8, "TextKit 1 layout must compute valid bounds on detached cell text view")
