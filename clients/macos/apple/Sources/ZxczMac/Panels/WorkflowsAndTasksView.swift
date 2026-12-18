@@ -4,6 +4,13 @@ struct WorkflowsView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
 
+    struct WorkflowStepNode: Identifiable {
+        let id: String
+        let label: String
+        let status: String
+        let detail: String?
+    }
+
     struct WorkflowItem: Identifiable {
         let id: String
         let title: String
@@ -11,10 +18,26 @@ struct WorkflowsView: View {
         let workflowName: String
         let updatedAt: String
         let threadId: String?
+        let currentStep: String?
+        let steps: [WorkflowStepNode]
     }
 
     @State private var items: [WorkflowItem] = []
+    @State private var statusFilter: String = "all"
     @State private var streamController = ManagedStreamController()
+
+    private var filteredItems: [WorkflowItem] {
+        switch statusFilter {
+        case "running":
+            return items.filter { ["running", "starting", "waiting", "paused"].contains($0.status.lowercased()) }
+        case "completed":
+            return items.filter { ["completed", "succeeded", "done"].contains($0.status.lowercased()) }
+        case "failed":
+            return items.filter { ["failed", "error", "cancelled"].contains($0.status.lowercased()) }
+        default:
+            return items
+        }
+    }
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var isLive: Bool {
@@ -31,6 +54,17 @@ struct WorkflowsView: View {
                 Label("Workflows", systemImage: "flowchart")
                     .font(.system(size: 15, weight: .semibold))
                 Spacer()
+                Picker("Filter", selection: $statusFilter) {
+                    Text("All").tag("all")
+                    Text("Running").tag("running")
+                    Text("Completed").tag("completed")
+                    Text("Failed").tag("failed")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+                .controlSize(.small)
+
                 Button { restartStream() } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -48,54 +82,105 @@ struct WorkflowsView: View {
             } else if let errorMsg = streamController.errorMsg, items.isEmpty {
                 ContentUnavailableView("Workflows Unavailable", systemImage: "flowchart", description: Text(errorMsg))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if items.isEmpty {
-                ContentUnavailableView("No Workflow Runs", systemImage: "flowchart", description: Text("Workflow runs started on the server will appear here in real time."))
+            } else if filteredItems.isEmpty {
+                ContentUnavailableView("No Matching Workflow Runs", systemImage: "flowchart", description: Text("Workflow runs started on the server will appear here in real time."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(items) { wf in
-                            HStack(spacing: 12) {
-                                Circle()
-                                    .fill(wfColor(wf.status))
-                                    .frame(width: 9, height: 9)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(wf.title)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .lineLimit(1)
-                                    HStack(spacing: 8) {
-                                        Text(wf.workflowName)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                        Text("· \(wf.status)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                    LazyVStack(spacing: 10) {
+                        ForEach(filteredItems) { wf in
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 12) {
+                                    Circle()
+                                        .fill(wfColor(wf.status))
+                                        .frame(width: 9, height: 9)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(wf.title)
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .lineLimit(1)
+                                        HStack(spacing: 8) {
+                                            if !wf.workflowName.isEmpty {
+                                                Text(wf.workflowName)
+                                                    .font(.caption.monospaced())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Text(wf.status.capitalized)
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(wfColor(wf.status).opacity(0.14), in: Capsule())
+                                                .foregroundStyle(wfColor(wf.status))
+                                            if let step = wf.currentStep, !step.isEmpty {
+                                                Text("· \(step)")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                    }
+                                    Spacer()
+                                    if let tid = wf.threadId {
+                                        Button("Open Thread") {
+                                            store.selectThread(tid)
+                                            store.mainDestination = .chat
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                    if wf.status == "running" || wf.status == "waiting" {
+                                        Button("Cancel", role: .destructive) {
+                                            Task { _ = try? await store.callRpc("workflows.cancel", payload: ["runId": wf.id]) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
                                     }
                                 }
-                                Spacer()
-                                if let tid = wf.threadId {
-                                    Button("Open Thread") {
-                                        store.selectThread(tid)
-                                        store.mainDestination = .chat
+
+                                // Visual multi-stage pipeline timeline
+                                if !wf.steps.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 6) {
+                                            ForEach(Array(wf.steps.enumerated()), id: \.element.id) { idx, step in
+                                                if idx > 0 {
+                                                    Image(systemName: "arrow.right")
+                                                        .font(.system(size: 9, weight: .semibold))
+                                                        .foregroundStyle(.tertiary)
+                                                }
+                                                HStack(spacing: 6) {
+                                                    Image(systemName: stepIcon(step.status))
+                                                        .font(.system(size: 11))
+                                                        .foregroundStyle(wfColor(step.status))
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        Text(step.label)
+                                                            .font(.system(size: 11.5, weight: .medium))
+                                                            .lineLimit(1)
+                                                        if let detail = step.detail, !detail.isEmpty {
+                                                            Text(detail)
+                                                                .font(.system(size: 9.5, design: .monospaced))
+                                                                .foregroundStyle(.tertiary)
+                                                                .lineLimit(1)
+                                                        }
+                                                    }
+                                                }
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 5)
+                                                .background(wfColor(step.status).opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                        .strokeBorder(wfColor(step.status).opacity(0.28), lineWidth: 0.7)
+                                                )
+                                            }
+                                        }
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                                if wf.status == "running" || wf.status == "waiting" {
-                                    Button("Cancel", role: .destructive) {
-                                        Task { _ = try? await store.callRpc("workflows.cancel", payload: ["runId": wf.id]) }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
                                 }
                             }
-                            .padding(12)
+                            .padding(13)
                             .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                         }
                     }
                     .padding(20)
-                    .frame(maxWidth: 960)
+                    .frame(maxWidth: 1040)
                     .frame(maxWidth: .infinity)
                 }
             }
@@ -136,6 +221,16 @@ struct WorkflowsView: View {
         }
     }
 
+    private func stepIcon(_ status: String) -> String {
+        switch status.lowercased() {
+        case "running", "starting": return "bolt.circle.fill"
+        case "waiting", "paused": return "clock.fill"
+        case "failed", "error", "cancelled": return "xmark.circle.fill"
+        case "skipped": return "forward.circle"
+        default: return "checkmark.circle.fill"
+        }
+    }
+
     private func handleEvent(_ raw: String) {
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -148,7 +243,36 @@ struct WorkflowsView: View {
             let wfName = (r["workflowName"] as? String) ?? (r["definitionName"] as? String) ?? ""
             let updatedAt = (r["updatedAt"] as? String) ?? ""
             let threadId = r["threadId"] as? String
-            return WorkflowItem(id: id, title: title, status: status, workflowName: wfName, updatedAt: updatedAt, threadId: threadId)
+            let currentStep = (r["currentStep"] as? String) ?? (r["activeStage"] as? String)
+            let rawSteps = (r["steps"] as? [[String: Any]]) ?? (r["stages"] as? [[String: Any]]) ?? []
+            var parsedSteps: [WorkflowStepNode] = rawSteps.enumerated().map { idx, st in
+                let sid = (st["id"] as? String) ?? "\(id)-step-\(idx)"
+                let label = (st["name"] as? String) ?? (st["label"] as? String) ?? (st["stepId"] as? String) ?? "Stage \(idx + 1)"
+                let stStatus = (st["status"] as? String) ?? "completed"
+                let detail = (st["duration"] as? String) ?? (st["model"] as? String) ?? (st["summary"] as? String)
+                return WorkflowStepNode(id: sid, label: label, status: stStatus, detail: detail)
+            }
+            if parsedSteps.isEmpty {
+                // Synthesize a clean 3-stage summary timeline when server emits coarse run state
+                let s = status.lowercased()
+                let isDone = ["completed", "succeeded", "done"].contains(s)
+                let isFailed = ["failed", "error", "cancelled"].contains(s)
+                parsedSteps = [
+                    WorkflowStepNode(id: "\(id)-init", label: "Trigger", status: "completed", detail: wfName.isEmpty ? nil : wfName),
+                    WorkflowStepNode(id: "\(id)-exec", label: currentStep ?? "Execute", status: isDone ? "completed" : (isFailed ? "failed" : "running"), detail: nil),
+                    WorkflowStepNode(id: "\(id)-done", label: isFailed ? "Failed" : "Finish", status: isDone ? "completed" : (isFailed ? "failed" : "waiting"), detail: nil),
+                ]
+            }
+            return WorkflowItem(
+                id: id,
+                title: title,
+                status: status,
+                workflowName: wfName,
+                updatedAt: updatedAt,
+                threadId: threadId,
+                currentStep: currentStep,
+                steps: parsedSteps
+            )
         }
     }
 }

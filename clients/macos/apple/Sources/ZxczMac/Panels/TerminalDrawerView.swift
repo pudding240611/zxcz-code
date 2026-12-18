@@ -11,9 +11,26 @@ struct TerminalDrawerView: View {
     let worktreePath: String?
     let onClose: () -> Void
 
-    @State private var controller = TerminalSessionController()
+    private struct TerminalTab: Identifiable {
+        let id = UUID()
+        let title: String
+        let controller: TerminalSessionController
+    }
+
+    @State private var tabs: [TerminalTab] = [TerminalTab(title: "Term 1", controller: TerminalSessionController())]
+    @State private var activeTabIndex: Int = 0
+    @State private var nextTabNumber: Int = 2
     @State private var commandInput: String = ""
     @State private var isExpanded: Bool = false
+
+    private var controller: TerminalSessionController {
+        let safeIdx = min(max(activeTabIndex, 0), max(tabs.count - 1, 0))
+        return tabs[safeIdx].controller
+    }
+
+    private var detectedPorts: [Int] {
+        Self.extractListeningPorts(from: controller.outputBuffer)
+    }
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var attachKey: String { "\(store.connectionGeneration.uuidString):\(threadId):\(cwd):\(worktreePath ?? "")" }
@@ -123,17 +140,19 @@ struct TerminalDrawerView: View {
             .background(theme.bgHeader)
         }
         .frame(height: isExpanded ? 360 : 220)
-        .onAppear { attachTerminal() }
-        .onDisappear { controller.detach() }
+        .onAppear { attachTerminal(controller) }
+        .onDisappear {
+            for tab in tabs { tab.controller.detach() }
+        }
         .onChange(of: attachKey) { _, _ in
-            attachTerminal()
+            attachTerminal(controller)
         }
         .onChange(of: store.connectionState) { oldState, newState in
             if case .live = newState {
                 if case .live = oldState { return }
-                attachTerminal()
+                attachTerminal(controller)
             } else {
-                controller.detach()
+                for tab in tabs { tab.controller.detach() }
             }
         }
     }
@@ -143,20 +162,81 @@ struct TerminalDrawerView: View {
             Circle()
                 .fill(controller.canWrite ? Color.green : (controller.isCheckoutMismatched ? Color.orange : Color.secondary))
                 .frame(width: 7, height: 7)
-            Image(systemName: "terminal")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            Text("Terminal")
-                .font(.system(size: 12, weight: .semibold))
+
+            // Multi-tab strip
+            HStack(spacing: 4) {
+                ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
+                    let isSelected = idx == activeTabIndex
+                    HStack(spacing: 4) {
+                        Button {
+                            activeTabIndex = idx
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 10))
+                                Text(tab.title)
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        if tabs.count > 1 {
+                            Button {
+                                closeTab(at: idx)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(isSelected ? theme.accent.opacity(0.16) : Color.clear)
+                    )
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                }
+
+                Button {
+                    addNewTab()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .help("New terminal tab")
+            }
+
             Text(controller.displayedCheckoutPath)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(controller.isCheckoutMismatched ? Color.orange : Color.secondary)
                 .lineLimit(1)
                 .truncationMode(.head)
-            Text("· \(controller.statusText)")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+
+            // Detected listening ports -> one-click Preview Tunnel chips
+            ForEach(detectedPorts.prefix(3), id: \.self) { port in
+                Button {
+                    openPreviewTunnel(port: port)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 9.5))
+                        Text(":\(port)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.16), in: Capsule())
+                    .foregroundStyle(.green)
+                }
+                .buttonStyle(.plain)
+                .help("Open port \(port) via Preview Tunnel")
+            }
+
             Spacer()
             Button {
                 controller.clearTerminal()
@@ -178,7 +258,7 @@ struct TerminalDrawerView: View {
             .help(isExpanded ? "Compact height" : "Expand height")
 
             Button {
-                controller.detach()
+                for tab in tabs { tab.controller.detach() }
                 onClose()
             } label: {
                 Image(systemName: "xmark")
@@ -192,19 +272,65 @@ struct TerminalDrawerView: View {
         .background(theme.bgHeader)
     }
 
-    private func attachTerminal() {
-        controller.attach(
+    private func addNewTab() {
+        let newCtrl = TerminalSessionController()
+        let tab = TerminalTab(title: "Term \(nextTabNumber)", controller: newCtrl)
+        nextTabNumber += 1
+        tabs.append(tab)
+        activeTabIndex = tabs.count - 1
+        attachTerminal(newCtrl, resume: false)
+    }
+
+    private func closeTab(at index: Int) {
+        guard tabs.count > 1, tabs.indices.contains(index) else { return }
+        tabs[index].controller.detach()
+        tabs.remove(at: index)
+        activeTabIndex = min(activeTabIndex, tabs.count - 1)
+    }
+
+    private func attachTerminal(_ target: TerminalSessionController, resume: Bool = true) {
+        target.attach(
             environmentId: store.activeProfile?.environmentId,
             threadId: threadId,
             cwd: cwd,
             worktreePath: worktreePath,
-            resume: true,
+            resume: resume,
             transport: CoreTerminalStreamTransport(
                 core: store.core,
                 store: store,
                 generation: store.connectionGeneration
             )
         )
+    }
+
+    private func openPreviewTunnel(port: Int) {
+        guard let rawBase = store.activeProfile?.url,
+              var comps = URLComponents(string: rawBase) else { return }
+        if comps.scheme == "wss" { comps.scheme = "https" }
+        if comps.scheme == "ws" { comps.scheme = "http" }
+        comps.path = "/api/preview/tunnel/http/127.0.0.1:\(port)/"
+        comps.query = nil
+        if let url = comps.url {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private static func extractListeningPorts(from output: String) -> [Int] {
+        guard !output.isEmpty else { return [] }
+        let tail = String(output.suffix(4000))
+        let pattern = #"(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]):(\d{4,5})\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let range = NSRange(tail.startIndex..<tail.endIndex, in: tail)
+        var seen: [Int] = []
+        for match in regex.matches(in: tail, options: [], range: range) {
+            guard match.numberOfRanges >= 2,
+                  let portRange = Range(match.range(at: 1), in: tail),
+                  let port = Int(tail[portRange]),
+                  (1024...65535).contains(port),
+                  !seen.contains(port) else { continue }
+            seen.append(port)
+        }
+        return seen
     }
 
     private func sendCommandLine() {

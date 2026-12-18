@@ -52,6 +52,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case serverGeneral
     case serverThreads
     case serverProviders
+    case serverSkillsMcp
     case serverProjects
     case serverEnvironments
 
@@ -64,6 +65,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .serverGeneral: "General"
         case .serverThreads: "Threads"
         case .serverProviders: "Providers"
+        case .serverSkillsMcp: "Skills & MCP"
         case .serverProjects: "Projects & Worktrees"
         case .serverEnvironments: "Environments & Access"
         }
@@ -76,6 +78,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .serverGeneral: "slider.horizontal.3"
         case .serverThreads: "text.bubble"
         case .serverProviders: "cpu"
+        case .serverSkillsMcp: "puzzlepiece.extension"
         case .serverProjects: "folder.badge.gearshape"
         case .serverEnvironments: "network"
         }
@@ -83,7 +86,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     static var macSections: [SettingsSection] { [.macAppearance, .macGeneralChat] }
     static var serverSections: [SettingsSection] {
-        [.serverGeneral, .serverThreads, .serverProviders, .serverProjects, .serverEnvironments]
+        [.serverGeneral, .serverThreads, .serverProviders, .serverSkillsMcp, .serverProjects, .serverEnvironments]
     }
 }
 
@@ -112,6 +115,12 @@ struct SettingsView: View {
     @State private var isRunningStorageCleanup = false
     @State private var storageCleanupMessage: String?
     @State private var profileToRemove: FfiServerProfile?
+
+    // Skills & MCP live inspection state
+    @State private var isLoadingSkillsMcp = false
+    @State private var acpProviders: [(id: String, name: String, enabled: Bool, status: String)] = []
+    @State private var discoveredSkills: [(name: String, path: String)] = []
+    @State private var skillsMcpError: String?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -339,6 +348,8 @@ struct SettingsView: View {
                     serverThreadsPane
                 case .serverProviders:
                     serverProvidersPane
+                case .serverSkillsMcp:
+                    serverSkillsMcpPane
                 case .serverProjects:
                     serverProjectsPane
                 case .serverEnvironments:
@@ -1016,6 +1027,168 @@ struct SettingsView: View {
                 ]
                 store.updateServerSettings(patch: payload)
                 store.refreshServerProviders()
+            }
+        }
+    }
+
+    // MARK: - 5b. Skills & MCP
+
+    private var serverSkillsMcpPane: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                sectionHeader("Skills & MCP", subtitle: "Inspect ACP/MCP providers, remote workspace tools, and project skills.")
+                Spacer()
+                Button {
+                    loadSkillsAndMcp()
+                } label: {
+                    Label(isLoadingSkillsMcp ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(isLoadingSkillsMcp || store.activeProfile == nil)
+            }
+
+            if let skillsMcpError {
+                Text(skillsMcpError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if store.activeProfile == nil {
+                serverOfflineNotice
+            } else {
+                settingsCard {
+                    HStack {
+                        Text("ACP / MCP Registry Providers (\(acpProviders.count))")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if isLoadingSkillsMcp { ProgressView().controlSize(.mini) }
+                    }
+
+                    if acpProviders.isEmpty {
+                        Text("No external ACP/MCP registry providers returned by this server.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        ForEach(Array(acpProviders.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 { Divider().opacity(0.5) }
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(item.enabled ? theme.doneGreen : Color.secondary.opacity(0.4))
+                                    .frame(width: 7, height: 7)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                    Text("\(item.id) · \(item.status)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer()
+                                Text(item.enabled ? "Enabled" : "Disabled")
+                                    .font(.caption2)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background((item.enabled ? theme.doneGreen : Color.secondary).opacity(0.14), in: Capsule())
+                                    .foregroundStyle(item.enabled ? theme.doneGreen : .secondary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                settingsCard {
+                    HStack {
+                        Text("Workspace Skills (\(discoveredSkills.count))")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+
+                    if discoveredSkills.isEmpty {
+                        Text("No SKILL.md definitions found in the active project's .agents/skills or .claude/skills.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        ForEach(Array(discoveredSkills.enumerated()), id: \.element.path) { idx, skill in
+                            if idx > 0 { Divider().opacity(0.5) }
+                            HStack(spacing: 10) {
+                                Image(systemName: "wand.and.stars")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(theme.accent)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("/\(skill.name)")
+                                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                    Text(skill.path)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString("/\(skill.name)", forType: .string)
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 11))
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Copy /\(skill.name)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if acpProviders.isEmpty && discoveredSkills.isEmpty && !isLoadingSkillsMcp {
+                loadSkillsAndMcp()
+            }
+        }
+    }
+
+    private func loadSkillsAndMcp() {
+        guard store.activeProfile != nil else { return }
+        isLoadingSkillsMcp = true
+        skillsMcpError = nil
+
+        Task {
+            defer { isLoadingSkillsMcp = false }
+            // 1. Fetch ACP/MCP registry providers
+            if let res = try? await store.callRpc("server.listAcpRegistryProviders", payload: [:]) {
+                let rawList = (res["providers"] as? [[String: Any]]) ?? (res["entries"] as? [[String: Any]]) ?? []
+                acpProviders = rawList.compactMap { dict in
+                    guard let id = dict["id"] as? String ?? dict["providerId"] as? String else { return nil }
+                    let name = (dict["displayName"] as? String) ?? (dict["name"] as? String) ?? id
+                    let enabled = (dict["enabled"] as? Bool) ?? true
+                    let status = (dict["status"] as? String) ?? (enabled ? "ready" : "disabled")
+                    return (id: id, name: name, enabled: enabled, status: status)
+                }
+            }
+
+            // 2. Scan active project (or first project) for SKILL.md files
+            let targetCwd: String? = {
+                if let tid = store.selectedThreadId,
+                   let thread = store.sidebar.threads.first(where: { $0.id == tid }),
+                   let project = store.sidebar.projects.first(where: { $0.id == thread.projectId }) {
+                    return project.workspaceRoot
+                }
+                return store.sidebar.projects.first(where: { !$0.archived })?.workspaceRoot
+            }()
+
+            if let cwd = targetCwd, !cwd.isEmpty {
+                var found: [(name: String, path: String)] = []
+                for query in ["SKILL.md"] {
+                    let paths = await store.searchProjectFiles(cwd: cwd, query: query)
+                    for path in paths where path.hasSuffix("SKILL.md") {
+                        let parts = path.split(separator: "/")
+                        let skillName = parts.count >= 2 ? String(parts[parts.count - 2]) : path
+                        if !found.contains(where: { $0.path == path }) {
+                            found.append((name: skillName, path: path))
+                        }
+                    }
+                }
+                discoveredSkills = found.sorted { $0.name < $1.name }
             }
         }
     }

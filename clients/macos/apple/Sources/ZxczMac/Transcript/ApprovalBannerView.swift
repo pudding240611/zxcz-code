@@ -82,10 +82,17 @@ struct ApprovalBannerView: View {
             }
 
             if let prompt = request.prompt, !prompt.isEmpty {
-                Text(prompt)
-                    .font(.callout.monospaced())
-                    .textSelection(.enabled)
-                    .lineLimit(6)
+                if Self.looksLikeDiff(prompt) || request.kind == "file-change" {
+                    InlineApprovalDiffPreview(text: prompt)
+                } else {
+                    Text(prompt)
+                        .font(.system(size: 12, design: .monospaced))
+                        .textSelection(.enabled)
+                        .lineLimit(8)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
             }
 
             if let reason = request.reason, !reason.isEmpty {
@@ -102,18 +109,31 @@ struct ApprovalBannerView: View {
                 userInputForm
             } else {
                 HStack(spacing: 8) {
-                    TextField("Optional feedback", text: $feedbackText)
+                    TextField("Optional feedback…", text: $feedbackText)
                         .textFieldStyle(.roundedBorder)
-                    Menu {
-                        Button("Approve for Session") { reply("acceptForSession") }
-                        Button("Deny", role: .destructive) { reply("decline") }
+                    Button(role: .destructive) {
+                        reply("decline")
                     } label: {
-                        Label("More approval choices", systemImage: "ellipsis.circle")
-                            .labelStyle(.iconOnly)
+                        Label("Deny", systemImage: "xmark")
                     }
-                    .fixedSize()
-                    Button("Approve Once") { reply("accept") }
-                        .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.delete, modifiers: .command)
+                    .help("Deny request (⌘⌫)")
+
+                    Button("Session") {
+                        reply("acceptForSession")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Approve for this session")
+
+                    Button {
+                        reply("accept")
+                    } label: {
+                        Label("Approve", systemImage: "checkmark")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("y", modifiers: .command)
+                    .help("Approve once (⌘Y)")
                 }
                 .controlSize(.small)
                 .disabled(!enabled)
@@ -279,5 +299,95 @@ struct ApprovalBannerView: View {
         guard controlsEnabled, !isApproval, request.dismissible else { return }
         isSubmitting = true
         dismissUserInput { isSubmitting = false }
+    }
+
+    private static func looksLikeDiff(_ text: String) -> Bool {
+        let lines = text.split(separator: "\n", maxSplits: 40, omittingEmptySubsequences: false)
+        var hasAdd = false
+        var hasDel = false
+        for line in lines {
+            if line.hasPrefix("@@ ") || line.hasPrefix("diff --git") || line.hasPrefix("+++ ") || line.hasPrefix("--- ") {
+                return true
+            }
+            if line.hasPrefix("+") && !line.hasPrefix("+++") { hasAdd = true }
+            if line.hasPrefix("-") && !line.hasPrefix("---") { hasDel = true }
+        }
+        return hasAdd && hasDel
+    }
+}
+
+private struct InlineApprovalDiffPreview: View {
+    let text: String
+    @State private var expanded = true
+
+    var body: some View {
+        let lines = text.components(separatedBy: .newlines)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Inline Diff Preview (\(lines.count) lines)")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                let added = lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }.count
+                let removed = lines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }.count
+                if added > 0 {
+                    Text("+\(added)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.green)
+                }
+                if removed > 0 {
+                    Text("-\(removed)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.05))
+
+            if expanded {
+                ScrollView([.vertical, .horizontal]) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(lines.prefix(200).enumerated()), id: \.offset) { _, line in
+                            let bg: Color = {
+                                if line.hasPrefix("@@") { return Color.blue.opacity(0.10) }
+                                if line.hasPrefix("+") && !line.hasPrefix("+++") { return Color.green.opacity(0.14) }
+                                if line.hasPrefix("-") && !line.hasPrefix("---") { return Color.red.opacity(0.14) }
+                                return Color.clear
+                            }()
+                            let fg: Color = {
+                                if line.hasPrefix("@@") { return Color.blue }
+                                if line.hasPrefix("+") && !line.hasPrefix("+++") { return Color.green }
+                                if line.hasPrefix("-") && !line.hasPrefix("---") { return Color.red }
+                                return Color.primary.opacity(0.88)
+                            }()
+                            Text(line.isEmpty ? " " : line)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(fg)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 1)
+                                .background(bg)
+                        }
+                    }
+                    .textSelection(.enabled)
+                }
+                .frame(maxHeight: 200)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.7)
+        )
     }
 }

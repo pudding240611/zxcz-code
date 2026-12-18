@@ -57,6 +57,12 @@ struct ZxczMacApp: App {
                 }
                 .keyboardShortcut("j", modifiers: [.command, .shift])
                 .disabled(store == nil)
+
+                Button("Toggle 2×2 Grid Monitor") {
+                    store?.showGridMonitor.toggle()
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(store == nil)
             }
             CommandGroup(after: .appSettings) {
                 Button("View Releases…") {
@@ -208,19 +214,23 @@ private struct MainContentView: View {
             SidebarView(onSelectSecondSession: { compactSession = .secondary })
                 .navigationSplitViewColumnWidth(min: 210, ideal: 248, max: 330)
         } detail: {
-            switch store.mainDestination {
-            case .chat:
-                RemoteWorkbenchView(compactSession: $compactSession)
-            case .usage:
-                UsageDashboardView()
-            case .pullRequests:
-                PullRequestsView()
-            case .issues:
-                IssuesView()
-            case .workflows:
-                WorkflowsView()
-            case .scheduledTasks:
-                ScheduledTasksView()
+            if store.showGridMonitor {
+                MultiPaneGridView()
+            } else {
+                switch store.mainDestination {
+                case .chat:
+                    RemoteWorkbenchView(compactSession: $compactSession)
+                case .usage:
+                    UsageDashboardView()
+                case .pullRequests:
+                    PullRequestsView()
+                case .issues:
+                    IssuesView()
+                case .workflows:
+                    WorkflowsView()
+                case .scheduledTasks:
+                    ScheduledTasksView()
+                }
             }
         }
         .toolbar {
@@ -266,6 +276,13 @@ private struct MainContentView: View {
                     Label("Multi-Model", systemImage: "sparkles.rectangle.stack")
                 }
                 .help("Multi-Model Broadcast (⌘⇧M)")
+
+                Button {
+                    store.showGridMonitor.toggle()
+                } label: {
+                    Label("Grid Monitor", systemImage: store.showGridMonitor ? "square.grid.2x2.fill" : "square.grid.2x2")
+                }
+                .help("Toggle 2×2 Multi-Pane Grid Monitor (⌘⇧G)")
 
                 Button {
                     store.showCommandPalette = true

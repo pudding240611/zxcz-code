@@ -110,6 +110,7 @@ final class ClientStore {
     var showQuickSwitcher: Bool = false
     var showApprovalsInbox: Bool = false
     var showMultiModelSheet: Bool = false
+    var showGridMonitor: Bool = false
     var showTranscriptFind: Bool = false
     var showDiffInspector: Bool = false
     var showControlCenter: Bool = false
@@ -355,6 +356,7 @@ final class ClientStore {
         threadArchive = nil
         showNewThreadSheet = false
         showMultiModelSheet = false
+        showGridMonitor = false
         showCommandPalette = false
         showControlCenter = false
         showDiffInspector = false
