@@ -113,10 +113,46 @@ enum CodeSyntaxHighlighter {
         "true", "false", "null", "nil", "None", "True", "False", "undefined", "NaN",
     ]
 
+    private struct CacheKey: Hashable {
+        let code: String
+        let language: String
+        let isDark: Bool
+    }
+
+    @MainActor
+    private static var highlightCache: [CacheKey: AttributedString] = [:]
+    @MainActor
+    private static var highlightCacheOrder: [CacheKey] = []
+    private static let maxCacheEntries = 180
+
+    @MainActor
     static func highlight(
         _ code: String,
         language: String?,
         colorScheme: ColorScheme = .dark
+    ) -> AttributedString {
+        let key = CacheKey(
+            code: code,
+            language: (language ?? "").lowercased(),
+            isDark: colorScheme == .dark
+        )
+        if let cached = highlightCache[key] {
+            return cached
+        }
+        let result = computeHighlight(code, language: language, colorScheme: colorScheme)
+        if highlightCache.count >= maxCacheEntries, let oldest = highlightCacheOrder.first {
+            highlightCacheOrder.removeFirst()
+            highlightCache.removeValue(forKey: oldest)
+        }
+        highlightCache[key] = result
+        highlightCacheOrder.append(key)
+        return result
+    }
+
+    private static func computeHighlight(
+        _ code: String,
+        language: String?,
+        colorScheme: ColorScheme
     ) -> AttributedString {
         let palette = Palette.forScheme(colorScheme)
         let fam = family(for: language)

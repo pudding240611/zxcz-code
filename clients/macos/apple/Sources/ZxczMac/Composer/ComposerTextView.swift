@@ -17,6 +17,7 @@ struct ComposerTextView: NSViewRepresentable {
     var onPopupMove: (Int) -> Void = { _ in }
     var onPopupAccept: () -> Void = {}
     var onPopupDismiss: () -> Void = {}
+    var onFocusChange: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -28,6 +29,7 @@ struct ComposerTextView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
+        ModernScrollbarsManager.shared.patch(scrollView: scrollView)
         scrollView.onWidthChange = { [weak coordinator = context.coordinator] in
             coordinator?.recalculateHeight()
         }
@@ -53,6 +55,11 @@ struct ComposerTextView: NSViewRepresentable {
         }
         textView.onPopupDismiss = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onPopupDismiss()
+        }
+        textView.onFocusChange = { [weak coordinator = context.coordinator] focused in
+            DispatchQueue.main.async {
+                coordinator?.parent.onFocusChange(focused)
+            }
         }
         textView.isEditable = isEditable
         textView.isSelectable = true
@@ -177,8 +184,21 @@ private final class IMEAwareTextView: NSTextView {
     var onPopupMove: ((Int) -> Void)?
     var onPopupAccept: (() -> Void)?
     var onPopupDismiss: (() -> Void)?
+    var onFocusChange: ((Bool) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocusChange?(true) }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { onFocusChange?(false) }
+        return ok
+    }
 
     override func paste(_ sender: Any?) {
         let pb = NSPasteboard.general

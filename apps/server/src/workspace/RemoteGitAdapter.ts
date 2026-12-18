@@ -13,7 +13,9 @@ import {
   type ReviewDiffPreviewResult,
   type ReviewDiffPreviewSource,
   type VcsStatusLocalResult,
+  VcsUnsupportedOperationError,
 } from "@t3tools/contracts";
+import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -135,6 +137,390 @@ function extractTextContent(result: Record<string, unknown>): string {
 function stripOptionalNull(value: string): string | null {
   const trimmed = value.trim();
   return trimmed === "" || trimmed === "null" ? null : trimmed;
+}
+
+function findQuotedTokenEnd(text: string, start = 0): number {
+  for (let at = start + 1; at < text.length; at += 1) {
+    const char = text.charAt(at);
+    if (char === "\\") {
+      at += 1;
+      continue;
+    }
+    if (char === '"') return at;
+  }
+  return -1;
+}
+
+function unquoteIfGitQuoted(token: string): string {
+  if (
+    token.length >= 2 &&
+    token.startsWith('"') &&
+    token.endsWith('"') &&
+    findQuotedTokenEnd(token) === token.length - 1
+  ) {
+    return unquoteGitPatchPath(token);
+  }
+  return token;
+}
+
+function normalizeRemoteGitPath(raw: string): string {
+  if (raw.trim() === "") return "";
+  return unquoteIfGitQuoted(raw);
+}
+
+function normalizeOptionalRemoteGitPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "null") return null;
+  return unquoteIfGitQuoted(raw);
+}
+
+function joinBraceRenameParts(prefix: string, middle: string, suffix: string): string {
+  if (middle.length === 0) {
+    if (prefix.endsWith("/") && suffix.startsWith("/")) {
+      return `${prefix}${suffix.slice(1)}`;
+    }
+    if (prefix.length === 0 && suffix.startsWith("/")) {
+      return suffix.slice(1);
+    }
+  }
+  return `${prefix}${middle}${suffix}`;
+}
+
+function parsePorcelainShortStatusPath(
+  statusCode: string,
+  rawPathField: string,
+): { readonly path: string; readonly oldPath: string | null } {
+  const isRenameOrCopy = statusCode.includes("R") || statusCode.includes("C");
+  if (!isRenameOrCopy) {
+    return { path: unquoteIfGitQuoted(rawPathField), oldPath: null };
+  }
+  if (rawPathField.startsWith('"')) {
+    const end = findQuotedTokenEnd(rawPathField);
+    if (end !== -1 && rawPathField.slice(end + 1).startsWith(" -> ")) {
+      return {
+        oldPath: unquoteGitPatchPath(rawPathField.slice(0, end + 1)),
+        path: unquoteIfGitQuoted(rawPathField.slice(end + 5)),
+      };
+    }
+  }
+  const arrowIndex = rawPathField.indexOf(" -> ");
+  if (arrowIndex !== -1) {
+    return {
+      oldPath: unquoteIfGitQuoted(rawPathField.slice(0, arrowIndex)),
+      path: unquoteIfGitQuoted(rawPathField.slice(arrowIndex + 4)),
+    };
+  }
+  return { path: unquoteIfGitQuoted(rawPathField), oldPath: null };
+}
+
+function findAllArrowPositions(text: string, arrow: string): number[] {
+  const positions: number[] = [];
+  for (let at = text.indexOf(arrow); at !== -1; at = text.indexOf(arrow, at + 1)) {
+    positions.push(at);
+  }
+  return positions;
+}
+
+function renderGitRenameStat(oldPath: string, newPath: string): string {
+  let prefixEnd = 0;
+  const minLen = Math.min(oldPath.length, newPath.length);
+  for (let i = 0; i < minLen && oldPath.charCodeAt(i) === newPath.charCodeAt(i); i += 1) {
+    if (oldPath.charAt(i) === "/") {
+      prefixEnd = i + 1;
+    }
+  }
+  let suffixLen = 0;
+  const maxSuffix = minLen - Math.max(0, prefixEnd - 1);
+  for (let i = 1; i <= maxSuffix; i += 1) {
+    const oldCh = oldPath.charAt(oldPath.length - i);
+    const newCh = newPath.charAt(newPath.length - i);
+    if (oldCh !== newCh) break;
+    if (oldCh === "/") {
+      suffixLen = i;
+    }
+  }
+  if (prefixEnd === 0 && suffixLen === 0) {
+    return `${oldPath} => ${newPath}`;
+  }
+  const prefix = oldPath.slice(0, prefixEnd);
+  const suffix = suffixLen > 0 ? oldPath.slice(oldPath.length - suffixLen) : "";
+  const oldMidEnd = Math.max(prefixEnd, oldPath.length - suffixLen);
+  const newMidEnd = Math.max(prefixEnd, newPath.length - suffixLen);
+  const oldMid = oldPath.slice(prefixEnd, oldMidEnd);
+  const newMid = newPath.slice(prefixEnd, newMidEnd);
+  return `${prefix}{${oldMid} => ${newMid}}${suffix}`;
+}
+
+const GIT_QUOTE_ESCAPES_BY_BYTE: Readonly<Record<number, string>> = {
+  0x07: "\\a",
+  0x08: "\\b",
+  0x09: "\\t",
+  0x0a: "\\n",
+  0x0b: "\\v",
+  0x0c: "\\f",
+  0x0d: "\\r",
+  0x22: '\\"',
+  0x5c: "\\\\",
+};
+
+function quoteGitDiffStatPath(path: string): string {
+  const bytes = Buffer.from(path, "utf8");
+  let needsQuote = false;
+  for (const byte of bytes) {
+    if (byte < 0x20 || byte === 0x22 || byte === 0x5c || byte >= 0x7f) {
+      needsQuote = true;
+      break;
+    }
+  }
+  if (!needsQuote) return path;
+  let body = "";
+  for (const byte of bytes) {
+    const named = GIT_QUOTE_ESCAPES_BY_BYTE[byte];
+    if (named !== undefined) {
+      body += named;
+    } else if (byte < 0x20 || byte >= 0x7f) {
+      body += `\\${byte.toString(8).padStart(3, "0")}`;
+    } else {
+      body += String.fromCharCode(byte);
+    }
+  }
+  return `"${body}"`;
+}
+
+function renderGitRenameStatForQuoteMode(
+  oldPath: string,
+  newPath: string,
+  quoteNonAscii: boolean,
+): string {
+  const quotedOld = quoteNonAscii ? quoteGitDiffStatPath(oldPath) : quoteGitPatchPath(oldPath);
+  const quotedNew = quoteNonAscii ? quoteGitDiffStatPath(newPath) : quoteGitPatchPath(newPath);
+  // Git's pprint_rename skips brace compression whenever either side requires C-quoting.
+  if (quotedOld !== oldPath || quotedNew !== newPath) {
+    return `${quotedOld} => ${quotedNew}`;
+  }
+  return renderGitRenameStat(oldPath, newPath);
+}
+
+interface KnownTrackedRename {
+  readonly oldPath: string;
+  readonly newPath: string;
+  readonly worktreeDeleted: boolean;
+}
+
+function compareGitPathsUtf8(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+}
+
+function matchesAbbreviatedLabel(rendered: string, field: string, rawSuffix: string): boolean {
+  return rendered.length > field.length && rendered.endsWith(rawSuffix);
+}
+
+function matchAbbreviatedStatPath(
+  field: string,
+  knownStatusPaths: ReadonlySet<string>,
+  knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
+  excludedPaths: ReadonlySet<string>,
+): string | null {
+  const rawSuffix = field.slice(3);
+  if (rawSuffix.length === 0) return null;
+  const matches = new Set<string>();
+  for (const statusPath of knownStatusPaths) {
+    if (excludedPaths.has(statusPath)) continue;
+    if (
+      matchesAbbreviatedLabel(statusPath, field, rawSuffix) ||
+      matchesAbbreviatedLabel(quoteGitPatchPath(statusPath), field, rawSuffix) ||
+      matchesAbbreviatedLabel(quoteGitDiffStatPath(statusPath), field, rawSuffix)
+    ) {
+      matches.add(statusPath);
+    }
+  }
+  for (const rename of knownRenames) {
+    if (excludedPaths.has(rename.newPath)) continue;
+    if (
+      matchesAbbreviatedLabel(
+        renderGitRenameStatForQuoteMode(rename.oldPath, rename.newPath, false),
+        field,
+        rawSuffix,
+      ) ||
+      matchesAbbreviatedLabel(
+        renderGitRenameStatForQuoteMode(rename.oldPath, rename.newPath, true),
+        field,
+        rawSuffix,
+      )
+    ) {
+      matches.add(rename.newPath);
+    }
+  }
+  return matches.size === 1 ? (matches.values().next().value ?? null) : null;
+}
+
+function findBraceRenameSpans(
+  field: string,
+): Array<{ readonly open: number; readonly close: number }> {
+  const spans: Array<{ readonly open: number; readonly close: number }> = [];
+  for (let open = field.indexOf("{"); open !== -1; open = field.indexOf("{", open + 1)) {
+    let depth = 0;
+    for (let i = open; i < field.length; i += 1) {
+      const ch = field.charAt(i);
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          if (field.slice(open + 1, i).includes(" => ")) {
+            spans.push({ open, close: i });
+          }
+          break;
+        }
+      }
+    }
+  }
+  return spans;
+}
+
+function extractDiffStatRenameCandidates(field: string): {
+  readonly quotedCandidates: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>;
+  readonly braceCandidates: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>;
+  readonly topCandidates: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>;
+} {
+  const quotedCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
+  if (field.startsWith('"')) {
+    const end = findQuotedTokenEnd(field);
+    if (end !== -1 && field.slice(end + 1).startsWith(" => ")) {
+      quotedCandidates.push({
+        oldPath: unquoteGitPatchPath(field.slice(0, end + 1)),
+        newPath: unquoteIfGitQuoted(field.slice(end + 5)),
+      });
+    }
+  } else if (field.endsWith('"')) {
+    for (const pos of findAllArrowPositions(field, " => ")) {
+      const rightRaw = field.slice(pos + 4);
+      if (rightRaw.startsWith('"') && findQuotedTokenEnd(rightRaw) === rightRaw.length - 1) {
+        quotedCandidates.push({
+          oldPath: field.slice(0, pos),
+          newPath: unquoteGitPatchPath(rightRaw),
+        });
+      }
+    }
+  }
+  const braceCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
+  for (const span of findBraceRenameSpans(field)) {
+    const prefix = field.slice(0, span.open);
+    const inner = field.slice(span.open + 1, span.close);
+    const suffix = field.slice(span.close + 1);
+    for (const pos of findAllArrowPositions(inner, " => ")) {
+      braceCandidates.push({
+        oldPath: unquoteIfGitQuoted(
+          joinBraceRenameParts(prefix, unquoteIfGitQuoted(inner.slice(0, pos)), suffix),
+        ),
+        newPath: unquoteIfGitQuoted(
+          joinBraceRenameParts(prefix, unquoteIfGitQuoted(inner.slice(pos + 4)), suffix),
+        ),
+      });
+    }
+  }
+  const topCandidates: Array<{ readonly oldPath: string; readonly newPath: string }> = [];
+  for (const pos of findAllArrowPositions(field, " => ")) {
+    topCandidates.push({
+      oldPath: unquoteIfGitQuoted(field.slice(0, pos)),
+      newPath: unquoteIfGitQuoted(field.slice(pos + 4)),
+    });
+  }
+  return { quotedCandidates, braceCandidates, topCandidates };
+}
+
+function findMatchingTrackedDiffStatPaths(
+  field: string,
+  knownDiffStatPaths: ReadonlySet<string>,
+  knownRenames: ReadonlyArray<KnownTrackedRename>,
+  rawStatLabels: ReadonlySet<string>,
+): {
+  readonly livePaths: ReadonlyArray<string>;
+  readonly allPaths: ReadonlyArray<string>;
+} {
+  if (
+    field.length >= 2 &&
+    field.startsWith('"') &&
+    field.endsWith('"') &&
+    findQuotedTokenEnd(field) === field.length - 1
+  ) {
+    const unquoted = unquoteGitPatchPath(field);
+    const matched = knownDiffStatPaths.has(unquoted) ? [unquoted] : [];
+    return { livePaths: matched, allPaths: matched };
+  }
+  const liveSet = new Set<string>();
+  const allSet = new Set<string>();
+  if (knownDiffStatPaths.has(field)) {
+    liveSet.add(field);
+    allSet.add(field);
+  }
+  if (knownRenames.length > 0) {
+    const { quotedCandidates, braceCandidates } = extractDiffStatRenameCandidates(field);
+    const structuredCandidates = [...quotedCandidates, ...braceCandidates];
+    for (const rename of knownRenames) {
+      const rendered = renderGitRenameStat(rename.oldPath, rename.newPath);
+      const matches =
+        rendered === field ||
+        structuredCandidates.some(
+          (cand) => cand.oldPath === rename.oldPath && cand.newPath === rename.newPath,
+        ) ||
+        (`${rename.oldPath} => ${rename.newPath}` === field && !rawStatLabels.has(rendered));
+      if (matches) {
+        allSet.add(rename.newPath);
+        if (!rename.worktreeDeleted) {
+          liveSet.add(rename.newPath);
+        }
+      }
+    }
+  }
+  return {
+    livePaths: Array.from(liveSet).sort(compareGitPathsUtf8),
+    allPaths: Array.from(allSet).sort(compareGitPathsUtf8),
+  };
+}
+
+function parseFallbackDiffStatPath(
+  rawField: string,
+  knownDiffStatPaths: ReadonlySet<string>,
+  knownRenames: ReadonlyArray<{ readonly oldPath: string; readonly newPath: string }>,
+  rejectedUnsafeStatusPaths: ReadonlySet<string>,
+): string | null {
+  // Leading spaces after the single diffstat indent belong to the filename and must survive validation.
+  const field = rawField;
+  if (
+    field.length >= 2 &&
+    field.startsWith('"') &&
+    field.endsWith('"') &&
+    findQuotedTokenEnd(field) === field.length - 1
+  ) {
+    return unquoteGitPatchPath(field);
+  }
+  if (rejectedUnsafeStatusPaths.has(field)) {
+    return null;
+  }
+  const { quotedCandidates, braceCandidates, topCandidates } =
+    extractDiffStatRenameCandidates(field);
+  if (quotedCandidates.length > 0) {
+    return quotedCandidates[0]!.newPath;
+  }
+  const allCandidates = [...braceCandidates, ...topCandidates];
+  if (allCandidates.length === 0) {
+    return field;
+  }
+  if (knownRenames.length > 0) {
+    const matchedRename = allCandidates.find((candidate) =>
+      knownRenames.some(
+        (rename) => rename.oldPath === candidate.oldPath && rename.newPath === candidate.newPath,
+      ),
+    );
+    if (matchedRename) return matchedRename.newPath;
+  }
+  if (knownDiffStatPaths.size > 0) {
+    const matchedStatus = allCandidates.find((candidate) =>
+      knownDiffStatPaths.has(candidate.newPath),
+    );
+    if (matchedStatus) return matchedStatus.newPath;
+  }
+  return allCandidates[0]!.newPath;
 }
 
 function stripLeadingKey(line: string, keyPrefix: string): string | undefined {
@@ -363,6 +749,7 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
 
 export function parseReadWorkspaceChangesOutput(text: string): {
   readonly branch: string | null;
+  readonly nonGitProject: boolean;
   readonly files: ReadonlyArray<{
     readonly path: string;
     readonly insertions: number;
@@ -385,8 +772,20 @@ export function parseReadWorkspaceChangesOutput(text: string): {
       throw new Error("Unrecognized remote workspace changes response.");
     }
     const inner = asJsonRecord(root.output);
-    if (hasGatewayErrorRecord(root) || (inner !== undefined && hasGatewayErrorRecord(inner))) {
+    const summaryObj = asJsonRecord(root.summary) ?? asJsonRecord(inner?.summary);
+    if (
+      hasGatewayErrorRecord(root) ||
+      (inner !== undefined && hasGatewayErrorRecord(inner)) ||
+      (summaryObj !== undefined && hasGatewayErrorRecord(summaryObj))
+    ) {
       throw new Error("Remote workspace changes query returned an error.");
+    }
+    if (
+      root.non_git_project === true ||
+      inner?.non_git_project === true ||
+      summaryObj?.non_git_project === true
+    ) {
+      return { branch: null, nonGitProject: true, files: [], insertions: 0, deletions: 0 };
     }
     if (typeof root.output !== "string") {
       throw new Error("Unrecognized remote workspace changes response.");
@@ -396,8 +795,19 @@ export function parseReadWorkspaceChangesOutput(text: string): {
   const lines = sourceText.split(/\r?\n/);
   let branch: string | null = null;
   let sawBranchHeader = false;
-  const stats = new Map<string, { insertions: number; deletions: number }>();
+  let nonGitProject = false;
+  const rawStats: Array<{
+    readonly rawPath: string;
+    readonly insertions: number;
+    readonly deletions: number;
+  }> = [];
   const statusPaths: string[] = [];
+  const seenStatusPaths = new Set<string>();
+  const knownDiffStatPaths = new Set<string>();
+  const rejectedUnsafeStatusPaths = new Set<string>();
+  const rejectedRightTrimmedPaths = new Set<string>();
+  const rejectedRightTrimmedRenameLabels = new Set<string>();
+  const knownRenames: KnownTrackedRename[] = [];
 
   for (const line of lines) {
     if (line.startsWith("## ")) {
@@ -411,49 +821,184 @@ export function parseReadWorkspaceChangesOutput(text: string): {
       }
       continue;
     }
+    if (/^\s*non_git_project:\s*true\s*$/.test(line)) {
+      nonGitProject = true;
+      continue;
+    }
     const binaryStatMatch = /^ (.+?)\s+\|\s+Bin\s+\d+\s+->\s+\d+\s+bytes(?:\s.*)?$/i.exec(line);
     if (binaryStatMatch) {
-      const filePath = binaryStatMatch[1]!.trim();
-      if (isSafeRelativePath(filePath)) {
-        stats.set(filePath, { insertions: 0, deletions: 0 });
-      }
+      rawStats.push({ rawPath: binaryStatMatch[1]!, insertions: 0, deletions: 0 });
       continue;
     }
     const statMatch = /^ (.+?)\s+\|\s+(\d+)\s*([+-]*)$/.exec(line);
     if (statMatch) {
-      const filePath = statMatch[1]!.trim();
-      if (!isSafeRelativePath(filePath)) continue;
       const total = Number(statMatch[2]);
       const plus = (statMatch[3]!.match(/\+/g) ?? []).length;
       const minus = (statMatch[3]!.match(/-/g) ?? []).length;
       if (plus + minus === total) {
-        stats.set(filePath, { insertions: plus, deletions: minus });
+        rawStats.push({ rawPath: statMatch[1]!, insertions: plus, deletions: minus });
       } else if (plus + minus > 0) {
         const insertions = Math.round((total * plus) / (plus + minus));
-        stats.set(filePath, { insertions, deletions: total - insertions });
+        rawStats.push({
+          rawPath: statMatch[1]!,
+          insertions,
+          deletions: total - insertions,
+        });
       } else {
-        stats.set(filePath, { insertions: 0, deletions: 0 });
+        rawStats.push({ rawPath: statMatch[1]!, insertions: 0, deletions: 0 });
       }
       continue;
     }
-    const statusMatch =
-      /^(?:(?:\?\?|!!|[MARCUDT][ MARCUDT?]|[ MARCUDT?][MARCUDT])|[MARCUDT]) (.+)$/.exec(line);
+    const statusMatch = /^(\?\?|!!|[MARCUDT][ MARCUDT?]|[ MARCUDT?][MARCUDT]|[MARCUDT]) (.+)$/.exec(
+      line,
+    );
     if (statusMatch) {
-      let filePath = statusMatch[1]!.trim();
-      const renameIndex = filePath.indexOf(" -> ");
-      if (renameIndex !== -1) {
-        filePath = filePath.slice(renameIndex + 4).trim();
-      }
-      if (filePath.startsWith('"') && filePath.endsWith('"') && filePath.length >= 2) {
-        filePath = filePath.slice(1, -1);
-      }
-      if (filePath && isSafeRelativePath(filePath) && !statusPaths.includes(filePath)) {
-        statusPaths.push(filePath);
+      const statusCode = statusMatch[1]!;
+      const parsedStatus = parsePorcelainShortStatusPath(statusCode, statusMatch[2]!);
+      if (parsedStatus.path && isSafeRelativePath(parsedStatus.path)) {
+        if (!seenStatusPaths.has(parsedStatus.path)) {
+          seenStatusPaths.add(parsedStatus.path);
+          statusPaths.push(parsedStatus.path);
+        }
+        // Git diffstat covers tracked entries only; untracked/ignored filenames like `a => b` must not steal rename stats.
+        if (statusCode !== "??" && statusCode !== "!!") {
+          knownDiffStatPaths.add(parsedStatus.path);
+          if (parsedStatus.oldPath) {
+            knownRenames.push({
+              oldPath: parsedStatus.oldPath,
+              newPath: parsedStatus.path,
+              worktreeDeleted: statusCode.endsWith("D"),
+            });
+          }
+        }
+      } else if (parsedStatus.path && statusCode !== "??" && statusCode !== "!!") {
+        rejectedUnsafeStatusPaths.add(parsedStatus.path);
+        const rightTrimmed = parsedStatus.path.trimEnd();
+        if (rightTrimmed !== parsedStatus.path) {
+          rejectedUnsafeStatusPaths.add(rightTrimmed);
+          rejectedRightTrimmedPaths.add(rightTrimmed);
+          if (parsedStatus.oldPath) {
+            rejectedRightTrimmedRenameLabels.add(
+              renderGitRenameStat(parsedStatus.oldPath, rightTrimmed),
+            );
+            rejectedRightTrimmedRenameLabels.add(
+              renderGitRenameStatForQuoteMode(parsedStatus.oldPath, rightTrimmed, false),
+            );
+            rejectedRightTrimmedRenameLabels.add(
+              renderGitRenameStatForQuoteMode(parsedStatus.oldPath, rightTrimmed, true),
+            );
+            rejectedRightTrimmedRenameLabels.add(`${parsedStatus.oldPath} => ${rightTrimmed}`);
+          }
+        }
       }
       continue;
     }
     if (hasPlainTextGatewayErrorLine(line.trim())) {
       throw new Error("Remote workspace changes query returned an error.");
+    }
+  }
+
+  if (nonGitProject) {
+    return { branch: null, nonGitProject: true, files: [], insertions: 0, deletions: 0 };
+  }
+
+  const rawStatCounts = new Map<string, number>();
+  for (const entry of rawStats) {
+    rawStatCounts.set(entry.rawPath, (rawStatCounts.get(entry.rawPath) ?? 0) + 1);
+  }
+  const rawStatLabels = new Set(rawStatCounts.keys());
+  const exactResultsByLabel = new Map<
+    string,
+    { readonly livePaths: ReadonlyArray<string>; readonly allPaths: ReadonlyArray<string> }
+  >();
+  const exactMatchedPaths = new Set<string>();
+  for (const rawPath of rawStatLabels) {
+    const exact = findMatchingTrackedDiffStatPaths(
+      rawPath,
+      knownDiffStatPaths,
+      knownRenames,
+      rawStatLabels,
+    );
+    exactResultsByLabel.set(rawPath, exact);
+    for (const matchedPath of exact.allPaths) {
+      exactMatchedPaths.add(matchedPath);
+    }
+  }
+
+  const hasKnownStatusContext =
+    knownDiffStatPaths.size > 0 || knownRenames.length > 0 || rejectedUnsafeStatusPaths.size > 0;
+  const resolvedTargetsByLabel = new Map<string, ReadonlyArray<string | null>>();
+  for (const [rawPath, rowCount] of rawStatCounts) {
+    const { livePaths, allPaths } = exactResultsByLabel.get(rawPath)!;
+    if (allPaths.length >= 1) {
+      // Git sorts diffstat rows by destination path in UTF-8 byte order, matching sorted tracked targets.
+      if (rawPath.startsWith("...") && rowCount === livePaths.length + 1) {
+        const abbrev = matchAbbreviatedStatPath(
+          rawPath,
+          knownDiffStatPaths,
+          knownRenames,
+          exactMatchedPaths,
+        );
+        resolvedTargetsByLabel.set(
+          rawPath,
+          abbrev !== null
+            ? [...livePaths, abbrev].sort(compareGitPathsUtf8)
+            : Array.from({ length: rowCount }, () => null),
+        );
+      } else if (allPaths.length === 1 && !rawPath.startsWith("...")) {
+        const singleTarget =
+          rowCount > 1 &&
+          (rejectedUnsafeStatusPaths.has(rawPath) || rejectedRightTrimmedRenameLabels.has(rawPath))
+            ? null
+            : allPaths[0]!;
+        resolvedTargetsByLabel.set(
+          rawPath,
+          Array.from({ length: rowCount }, () => singleTarget),
+        );
+      } else {
+        const aligned =
+          rowCount === livePaths.length
+            ? livePaths
+            : rowCount === allPaths.length
+              ? allPaths
+              : Array.from({ length: rowCount }, () => null);
+        resolvedTargetsByLabel.set(rawPath, aligned);
+      }
+    } else if (rawPath.startsWith("...") && hasKnownStatusContext) {
+      const matched =
+        rowCount === 1
+          ? matchAbbreviatedStatPath(rawPath, knownDiffStatPaths, knownRenames, exactMatchedPaths)
+          : null;
+      resolvedTargetsByLabel.set(
+        rawPath,
+        Array.from({ length: rowCount }, () => matched),
+      );
+    } else {
+      const fallback = parseFallbackDiffStatPath(
+        rawPath,
+        knownDiffStatPaths,
+        knownRenames,
+        rejectedUnsafeStatusPaths,
+      );
+      resolvedTargetsByLabel.set(
+        rawPath,
+        Array.from({ length: rowCount }, () => fallback),
+      );
+    }
+  }
+
+  const stats = new Map<string, { insertions: number; deletions: number }>();
+  const nextRowIndexByLabel = new Map<string, number>();
+  for (const entry of rawStats) {
+    const rowIndex = nextRowIndexByLabel.get(entry.rawPath) ?? 0;
+    nextRowIndexByLabel.set(entry.rawPath, rowIndex + 1);
+    const filePath = resolvedTargetsByLabel.get(entry.rawPath)?.[rowIndex] ?? null;
+    if (
+      filePath !== null &&
+      isSafeRelativePath(filePath) &&
+      (!rejectedRightTrimmedPaths.has(filePath) || knownDiffStatPaths.has(filePath))
+    ) {
+      stats.set(filePath, { insertions: entry.insertions, deletions: entry.deletions });
     }
   }
 
@@ -472,7 +1017,13 @@ export function parseReadWorkspaceChangesOutput(text: string): {
     totalDeletions += entry.deletions;
     return { path: filePath, insertions: entry.insertions, deletions: entry.deletions };
   });
-  return { branch, files, insertions: totalInsertions, deletions: totalDeletions };
+  return {
+    branch,
+    nonGitProject: false,
+    files,
+    insertions: totalInsertions,
+    deletions: totalDeletions,
+  };
 }
 
 export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
@@ -496,7 +1047,7 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       if (Array.isArray(diffObj?.files)) {
         for (const rawFile of diffObj.files) {
           const df = asJsonRecord(rawFile);
-          const filePath = typeof df?.path === "string" ? df.path.trim() : "";
+          const filePath = typeof df?.path === "string" ? normalizeRemoteGitPath(df.path) : "";
           if (!filePath) continue;
           const hunks: ParsedReviewHunk[] = [];
           if (Array.isArray(df?.hunks)) {
@@ -517,9 +1068,9 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
             path: filePath,
             oldPath:
               typeof df?.old_path === "string"
-                ? stripOptionalNull(df.old_path)
+                ? normalizeOptionalRemoteGitPath(df.old_path)
                 : typeof df?.previous_path === "string"
-                  ? stripOptionalNull(df.previous_path)
+                  ? normalizeOptionalRemoteGitPath(df.previous_path)
                   : null,
             status:
               typeof df?.status === "string" && df.status.trim() ? df.status.trim() : "modified",
@@ -531,15 +1082,15 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       if (Array.isArray(jsonOutput.files)) {
         for (const rawStat of jsonOutput.files) {
           const stat = asJsonRecord(rawStat);
-          const filePath = typeof stat?.path === "string" ? stat.path.trim() : "";
+          const filePath = typeof stat?.path === "string" ? normalizeRemoteGitPath(stat.path) : "";
           if (!filePath) continue;
           files.push({
             path: filePath,
             oldPath:
               typeof stat?.previous_path === "string"
-                ? stripOptionalNull(stat.previous_path)
+                ? normalizeOptionalRemoteGitPath(stat.previous_path)
                 : typeof stat?.old_path === "string"
-                  ? stripOptionalNull(stat.old_path)
+                  ? normalizeOptionalRemoteGitPath(stat.old_path)
                   : null,
             status:
               typeof stat?.status === "string" && stat.status.trim()
@@ -753,9 +1304,14 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
         flushHunk();
         currentDiffFile.inHunks = false;
         const body = line.slice(6);
-        if (body.startsWith("path: ")) currentDiffFile.path = body.slice("path: ".length).trim();
+        if (body.startsWith("path: "))
+          currentDiffFile.path = normalizeRemoteGitPath(body.slice("path: ".length));
         else if (body.startsWith("old_path: "))
-          currentDiffFile.oldPath = stripOptionalNull(body.slice("old_path: ".length));
+          currentDiffFile.oldPath = normalizeOptionalRemoteGitPath(body.slice("old_path: ".length));
+        else if (body.startsWith("previous_path: "))
+          currentDiffFile.oldPath = normalizeOptionalRemoteGitPath(
+            body.slice("previous_path: ".length),
+          );
         else if (body.startsWith("status: "))
           currentDiffFile.status = body.slice("status: ".length).trim();
         continue;
@@ -824,11 +1380,13 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
         else if (body.startsWith("kind: "))
           currentFileStat.kind = body.slice("kind: ".length).trim();
         else if (body.startsWith("path: "))
-          currentFileStat.path = body.slice("path: ".length).trim();
+          currentFileStat.path = normalizeRemoteGitPath(body.slice("path: ".length));
         else if (body.startsWith("old_path: "))
-          currentFileStat.oldPath = stripOptionalNull(body.slice("old_path: ".length));
+          currentFileStat.oldPath = normalizeOptionalRemoteGitPath(body.slice("old_path: ".length));
         else if (body.startsWith("previous_path: "))
-          currentFileStat.oldPath = stripOptionalNull(body.slice("previous_path: ".length));
+          currentFileStat.oldPath = normalizeOptionalRemoteGitPath(
+            body.slice("previous_path: ".length),
+          );
         else if (body.startsWith("status: "))
           currentFileStat.status = body.slice("status: ".length).trim();
       }
@@ -929,12 +1487,6 @@ function countHunkDiffChanges(hunks: ReadonlyArray<ParsedReviewHunk>): {
   return { additions, deletions };
 }
 
-function formatDiffPath(filePath: string): string {
-  return /^[\x20-\x7e]+$/.test(filePath) && !filePath.includes('"')
-    ? filePath
-    : `"${filePath.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-}
-
 function synthesizeUnifiedDiff(diffFiles: ReadonlyArray<ParsedReviewDiffFile>): {
   readonly diff: string;
   readonly truncated: boolean;
@@ -947,30 +1499,25 @@ function synthesizeUnifiedDiff(diffFiles: ReadonlyArray<ParsedReviewDiffFile>): 
     if (!isSafeRelativePath(file.path)) continue;
     const oldPath = file.oldPath && isSafeRelativePath(file.oldPath) ? file.oldPath : file.path;
     const status = file.status;
-    const headerLines: string[] = [
-      `diff --git a/${formatDiffPath(oldPath)} b/${formatDiffPath(file.path)}`,
-    ];
+    const oldSide = quoteGitPatchPath(`a/${oldPath}`);
+    const newSide = quoteGitPatchPath(`b/${file.path}`);
+    const headerLines: string[] = [`diff --git ${oldSide} ${newSide}`];
     if (status === "added" || status === "untracked") {
-      headerLines.push(
-        "new file mode 100644",
-        "--- /dev/null",
-        `+++ b/${formatDiffPath(file.path)}`,
-      );
+      headerLines.push("new file mode 100644", "--- /dev/null", `+++ ${newSide}`);
     } else if (status === "deleted") {
+      headerLines.push("deleted file mode 100644", `--- ${oldSide}`, "+++ /dev/null");
+    } else if ((status === "renamed" || status === "copied") && oldPath !== file.path) {
+      const action = status === "copied" ? "copy" : "rename";
       headerLines.push(
-        "deleted file mode 100644",
-        `--- a/${formatDiffPath(oldPath)}`,
-        "+++ /dev/null",
-      );
-    } else if (status === "renamed" && oldPath !== file.path) {
-      headerLines.push(
-        `rename from ${oldPath}`,
-        `rename to ${file.path}`,
-        `--- a/${formatDiffPath(oldPath)}`,
-        `+++ b/${formatDiffPath(file.path)}`,
+        // Pierre needs a similarity index line to preserve rename/copy metadata.
+        `similarity index ${file.hunks.length > 0 ? 0 : 100}%`,
+        `${action} from ${quoteGitPatchPath(oldPath)}`,
+        `${action} to ${quoteGitPatchPath(file.path)}`,
+        `--- ${oldSide}`,
+        `+++ ${newSide}`,
       );
     } else {
-      headerLines.push(`--- a/${formatDiffPath(oldPath)}`, `+++ b/${formatDiffPath(file.path)}`);
+      headerLines.push(`--- ${oldSide}`, `+++ ${newSide}`);
     }
     const hunkBodies = file.hunks.map((hunk) => {
       if (hunk.truncated) truncated = true;
@@ -1924,6 +2471,16 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
           } catch {
             const fallbackText = await client.callGateway("read_workspace_changes", {});
             const parsed = parseReadWorkspaceChangesOutput(fallbackText);
+            if (parsed.nonGitProject) {
+              return {
+                isRepo: false,
+                hasPrimaryRemote: false,
+                isDefaultRef: false,
+                refName: null,
+                hasWorkingTreeChanges: false,
+                workingTree: { files: [], insertions: 0, deletions: 0 },
+              } satisfies VcsStatusLocalResult;
+            }
             return {
               isRepo: true,
               hasPrimaryRemote: false,
@@ -2141,7 +2698,11 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
             } catch {
               try {
                 const wcText = await client.callGateway("read_workspace_changes", {});
-                initialBranchLabel = parseReadWorkspaceChangesOutput(wcText).branch;
+                const wcParsed = parseReadWorkspaceChangesOutput(wcText);
+                if (wcParsed.nonGitProject) {
+                  return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
+                }
+                initialBranchLabel = wcParsed.branch;
               } catch {
                 // Fall back to read_git_log ref inspection when workspace status tools are absent.
               }
@@ -2192,7 +2753,10 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
   function* (
     input: ReviewDiffPreviewInput,
     options?: RemoteGitTransportOptions,
-  ): Effect.fn.Return<ReviewDiffPreviewResult | null, GitCommandError> {
+  ): Effect.fn.Return<
+    ReviewDiffPreviewResult | null,
+    GitCommandError | VcsUnsupportedOperationError
+  > {
     const ctx = yield* resolveRemoteContext(
       "RemoteGitAdapter.getDiffPreview",
       "remote review_changes",
@@ -2228,6 +2792,27 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         input.cwd,
         "Review previous file path must be workspace-relative.",
       );
+    }
+    if (input.commitSha !== undefined || input.file?.sourceKind === "commit") {
+      if (
+        !input.commitSha ||
+        !HEX_COMMIT_PATTERN.test(input.commitSha.toLowerCase()) ||
+        (input.file !== undefined && input.file.sourceKind !== "commit")
+      ) {
+        return yield* makeGitCommandError(
+          "RemoteGitAdapter.getDiffPreview",
+          "remote review_changes",
+          input.cwd,
+          "Selected commit request is invalid.",
+        );
+      }
+      // webcodex v0.5.1 omits commit parents / --first-parent from read_git_log and cannot diff
+      // root commits, so diffing against read_git_log[1] can silently produce the wrong diff.
+      return yield* new VcsUnsupportedOperationError({
+        operation: "RemoteGitAdapter.getDiffPreview",
+        kind: "git",
+        detail: "Selected commit diffs are not supported by this remote runner.",
+      });
     }
 
     const pathsFilter = input.file
@@ -2362,47 +2947,6 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               truncated: anyTruncated || synthesized.truncated,
             };
           };
-
-          if (input.commitSha !== undefined || input.file?.sourceKind === "commit") {
-            if (
-              !input.commitSha ||
-              !HEX_COMMIT_PATTERN.test(input.commitSha) ||
-              (input.file !== undefined && input.file.sourceKind !== "commit")
-            ) {
-              throw makeUserGitError("Selected commit request is invalid.");
-            }
-            const logText = await client.callGateway("read_git_log", {
-              head_commit: input.commitSha,
-              limit: 2,
-            });
-            const log = parseReadGitLogOutput(logText);
-            const commit = log.commits[0];
-            const parent = log.commits[1];
-            if (!commit || !parent || commit.sha !== input.commitSha) {
-              throw makeUserGitError("Selected commit parent is unavailable on the remote runner.");
-            }
-            const commitDiff = await readScopeWithPagination({
-              kind: "committed",
-              base_commit: parent.sha,
-              head_commit: commit.sha,
-            });
-            const redactedSubject = client.redactDisplayText(commit.subject).trim();
-            const diffHash = hashReviewSource(commitDiff.diff, commitDiff.fileStats);
-            const source: ReviewDiffPreviewSource = {
-              id: commit.sha,
-              kind: "commit",
-              title: `Commit ${commit.sha.slice(0, 7)}`,
-              ...(redactedSubject ? { commitSubject: redactedSubject } : {}),
-              baseRef: parent.sha,
-              headRef: commit.sha,
-              diff: commitDiff.diff,
-              files: commitDiff.fileStats,
-              diffHash,
-              truncated: commitDiff.truncated,
-              ...(deferPatches ? { patchesDeferred: true } : {}),
-            };
-            return { sources: [source] };
-          }
 
           const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
           const workspaceResult = await readScopeWithPagination({ kind: "workspace" });

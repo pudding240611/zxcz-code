@@ -59,7 +59,7 @@ private struct QuotaAndHostTabView: View {
                             MetricTile(label: "Memory RSS", value: formatBytes(tel.rssBytes))
                             MetricTile(label: "Processes", value: "\(tel.processCount)")
                             Spacer()
-                            Text(tel.readAt)
+                            Text(SystemTimeFormatter.formatDateTime(tel.readAt) ?? tel.readAt)
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.tertiary)
                         }
@@ -81,42 +81,10 @@ private struct QuotaAndHostTabView: View {
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
                             ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { _, acct in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack {
-                                        Text(acct.sourceLabel)
-                                            .font(.callout.weight(.semibold))
-                                        Text(acct.driver)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                        if let email = acct.email {
-                                            Text(email)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        if let plan = acct.plan {
-                                            Text(plan)
-                                                .font(.caption2)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background(.quaternary, in: Capsule())
-                                        }
-                                        Spacer()
-                                    }
-                                    ForEach(Array(acct.windows.enumerated()), id: \.offset) { _, w in
-                                        HStack(spacing: 10) {
-                                            Text(w.label)
-                                                .font(.caption)
-                                                .frame(width: 90, alignment: .leading)
-                                            ProgressView(value: min(max(w.usedPercent, 0), 100), total: 100)
-                                                .tint(w.usedPercent >= 90 ? .red : (w.usedPercent >= 70 ? .orange : .green))
-                                            Text(String(format: "%.0f%%", w.usedPercent))
-                                                .font(.caption.monospacedDigit())
-                                                .frame(width: 38, alignment: .trailing)
-                                        }
-                                    }
-                                }
-                                .padding(8)
-                                .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                                QuotaAccountRingsView(account: acct, compact: true)
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                         }
                         .padding(6)

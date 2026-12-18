@@ -9,8 +9,8 @@ MACOS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APPLE_DIR="$MACOS_ROOT/apple"
 DIST_DIR="$MACOS_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/zxczCode.app"
-APP_VERSION="${APP_VERSION:-0.1.0-alpha.2}"
-APP_BUILD="${APP_BUILD:-2}"
+APP_VERSION="${APP_VERSION:-0.1.0-alpha.4}"
+APP_BUILD="${APP_BUILD:-4}"
 
 build_only=false
 if [[ "$#" -eq 1 && "$1" == "--build-only" ]]; then
@@ -70,6 +70,12 @@ echo "==> 4. Packaging $APP_BUNDLE"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/ZxczMac"
+if [[ -f "$APPLE_DIR/Resources/AppIcon.icns" ]]; then
+  cp "$APPLE_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+if [[ -f "$APPLE_DIR/Resources/Assets.car" ]]; then
+  cp "$APPLE_DIR/Resources/Assets.car" "$APP_BUNDLE/Contents/Resources/Assets.car"
+fi
 
 cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -78,8 +84,14 @@ cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>zxcz Code</string>
   <key>CFBundleExecutable</key>
   <string>ZxczMac</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon.icns</string>
+  <key>CFBundleIconName</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>dev.zxcz.code.macos</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -102,6 +114,8 @@ PLIST
 
 echo "==> 5. Ad-hoc signing $APP_BUNDLE (Login Keychain compatible, no Apple Developer account required)"
 codesign --force --deep --sign - "$APP_BUNDLE"
+touch "$APP_BUNDLE"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 
 echo "==> Done! App bundle size:"
 du -sh "$APP_BUNDLE"

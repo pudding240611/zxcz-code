@@ -7,14 +7,22 @@ private extension WorkbenchSession {
 }
 
 private enum SessionSurface: String, CaseIterable, Identifiable {
-    case conversation, changes
+    case conversation, changes, files
     var id: Self { self }
-    var label: LocalizedStringKey { self == .conversation ? "Conversation" : "Changes" }
+    var label: LocalizedStringKey {
+        switch self {
+        case .conversation: return "Conversation"
+        case .changes: return "Changes"
+        case .files: return "Files"
+        }
+    }
 }
 
 struct RemoteWorkbenchView: View {
     @Environment(ClientStore.self) private var store
     @Binding var compactSession: WorkbenchSession
+    var showSidebarToggle: Bool = false
+    var onExpandSidebar: (() -> Void)? = nil
     @State private var primarySurface: SessionSurface = .conversation
     @State private var secondarySurface: SessionSurface = .conversation
     @State private var primaryFileID: DiffFileID?
@@ -84,7 +92,9 @@ struct RemoteWorkbenchView: View {
         WorkspaceSessionPane(
             lane: lane,
             surface: lane == .primary ? $primarySurface : $secondarySurface,
-            selectedFileID: lane == .primary ? $primaryFileID : $secondaryFileID
+            selectedFileID: lane == .primary ? $primaryFileID : $secondaryFileID,
+            showSidebarToggle: lane == .primary && showSidebarToggle,
+            onExpandSidebar: lane == .primary ? onExpandSidebar : nil
         )
             .id(lane)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -97,15 +107,25 @@ private struct WorkspaceSessionPane: View {
     let lane: WorkbenchSession
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
+    var showSidebarToggle: Bool = false
+    var onExpandSidebar: (() -> Void)? = nil
     @State private var composerHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
     @State private var popup = ComposerPopupState()
+    @State private var composerFocused: Bool = false
+    @State private var composerHovered: Bool = false
     @State private var mentionTask: Task<Void, Never>?
     @State private var providerSlashCommands: [SlashCommandOption] = []
     @State private var loadedSlashCommands = false
     @State private var slashCommandsTask: Task<Void, Never>?
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
+    @State private var showTelemetryPopover: Bool = false
+    @State private var showModelPopover: Bool = false
+    @State private var findQuery: String = ""
+    @State private var findMatchIndex: Int = 0
+    @State private var findCaseSensitive: Bool = false
+    @FocusState private var findFieldFocused: Bool
     @State private var runSpeed = RunSpeedTracker()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
@@ -222,35 +242,103 @@ private struct WorkspaceSessionPane: View {
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    if let title = thread?.title, !title.isEmpty {
-                        Text(verbatim: title)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .lineLimit(1)
-                            .accessibilityAddTraits(.isHeader)
-                    } else {
-                        Text("Conversation")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .accessibilityAddTraits(.isHeader)
-                    }
-                    statusPill
-                    telemetryHudPills
+        HStack(spacing: 10) {
+            if showSidebarToggle, let onExpandSidebar {
+                Button(action: onExpandSidebar) {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
                 }
+                .buttonStyle(.plain)
+                .help("Show Sidebar")
+            }
+
+            HStack(spacing: 8) {
+                Circle()
+                    .trim(from: 0, to: thread?.activeRunId != nil ? 0.72 : 1.0)
+                    .stroke(
+                        thread?.activeRunId != nil ? theme.doneGreen : theme.accent.opacity(0.75),
+                        style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                    )
+                    .frame(width: 11, height: 11)
+
+                if let title = thread?.title, !title.isEmpty {
+                    Text(verbatim: title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.95))
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                } else {
+                    Text("Conversation")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                }
+
                 if !isPrimary {
-                    HStack(spacing: 5) {
-                        Text(lane.label)
-                        Text("·")
-                        Text(verbatim: store.activeProfile?.label ?? "—")
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+                    Text(lane.label)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.bgSubtle, in: Capsule())
                 }
+
+                telemetryHudPills
             }
 
             Spacer(minLength: 8)
+
+            if thread != nil, let checkoutCwd = store.workspaceRoot(for: threadId) {
+                let row = store.sidebar.threads.first(where: { $0.id == threadId })
+                GitActionsMenu(
+                    cwd: checkoutCwd,
+                    threadId: threadId,
+                    projectId: row?.projectId,
+                    initialBranch: store.threadBranch(for: threadId) ?? row?.branch,
+                    onMutated: { refreshDiff() }
+                )
+            }
+
+            if thread != nil {
+                Button {
+                    showThreadFamilySheet = true
+                } label: {
+                    Image(systemName: "person.2")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
+                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .help("Subagents & Thread Family")
+            }
+
+            // Custom sleek pill segmented switcher (Chat | Changes | Files)
+            HStack(spacing: 2) {
+                ForEach(SessionSurface.allCases) { item in
+                    let active = surface == item
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) { surface = item }
+                    } label: {
+                        Text(item == .conversation ? "Chat" : item.label)
+                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? Color.primary : Color.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(active ? theme.bgSubtle : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2.5)
+            .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+            .disabled(thread == nil)
 
             if thread != nil, store.workspaceRoot(for: threadId) != nil {
                 Button {
@@ -261,37 +349,14 @@ private struct WorkspaceSessionPane: View {
                     Image(systemName: "terminal")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(showTerminalDrawer ? theme.accent : Color.secondary)
-                        .frame(width: 24, height: 22)
-                        .background(showTerminalDrawer ? theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .frame(width: 26, height: 24)
+                        .background(showTerminalDrawer ? theme.accent.opacity(0.14) : theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(showTerminalDrawer ? theme.accent.opacity(0.35) : theme.borderSubtle, lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut("j", modifiers: [.command])
                 .help("Toggle Remote Terminal (⌘J)")
             }
-
-            if thread != nil {
-                Button {
-                    showThreadFamilySheet = true
-                } label: {
-                    Image(systemName: "person.2")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 22)
-                }
-                .buttonStyle(.plain)
-                .help("Subagents & Thread Family")
-            }
-
-            Picker("Session view", selection: $surface) {
-                ForEach(SessionSurface.allCases) { item in
-                    Text(item.label).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .fixedSize()
-            .disabled(thread == nil)
 
             if !isPrimary {
                 let generation = store.connectionGeneration
@@ -302,10 +367,11 @@ private struct WorkspaceSessionPane: View {
                     store.selectSecondaryThread(nil)
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                        .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+                        .frame(width: 24, height: 24)
+                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
                 .help("Close Second Session")
@@ -340,25 +406,84 @@ private struct WorkspaceSessionPane: View {
 
     @ViewBuilder
     private var telemetryHudPills: some View {
-        if let tps = runSpeed.liveTps, tps >= 0.5 {
-            HStack(spacing: 4) {
-                Image(systemName: "gauge.with.dots.needle.67percent")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(theme.accent)
-                Text(String(format: "%.0f tok/s", tps))
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                if let dur = runSpeed.lastTurnDurationSec, thread?.activeRunId == nil {
-                    Text(String(format: "· %.1fs", dur))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
+        let subagents = thread?.subagents ?? []
+        let runningSubagents = subagents.filter(\.isRunning)
+        let currentRows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
+        let stepsMetrics = TurnStepsMetrics.compute(from: currentRows)
+        let tel = thread?.telemetry
+        let hasTelemetryOrExtras = (tel?.hasData == true) || stepsMetrics.latestTurnSteps > 0 || !subagents.isEmpty
+
+        if hasTelemetryOrExtras, let tel {
+            Button {
+                showTelemetryPopover.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    if !runningSubagents.isEmpty {
+                        HStack(spacing: 3.5) {
+                            Circle()
+                                .fill(Color(hex: 0x3B82F6))
+                                .frame(width: 5.5, height: 5.5)
+                            Text(runningSubagents.count == 1 ? "1 agent" : "\(runningSubagents.count) agents")
+                                .foregroundStyle(Color(hex: 0x60A5FA))
+                        }
+                    }
+                    if let tps = tel.tps {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(theme.doneGreen)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("\(Int(tps.rounded())) tok/s")
+                                .foregroundStyle(theme.doneGreen)
+                        }
+                    }
+                    if let ttft = tel.ttftSeconds {
+                        Text(String(format: "%.1fs", ttft))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let cache = tel.cacheHitPercent {
+                        Text(String(format: "%.1f%%", cache))
+                            .foregroundStyle(cache >= 50 ? theme.doneGreen : .secondary)
+                    }
+                    if tel.turnCostUsd != nil {
+                        Text(tel.formattedCost)
+                            .foregroundStyle(.secondary)
+                    }
+                    if stepsMetrics.latestTurnSteps > 0 {
+                        Text(stepsMetrics.latestTurnSteps == 1 ? "1 step" : "\(stepsMetrics.latestTurnSteps) steps")
+                            .foregroundStyle(.secondary)
+                    }
+                    if let ctxPct = tel.contextUsedPercent {
+                        Text(String(format: "ctx %.1f%%", ctxPct))
+                            .foregroundStyle(Color(hex: 0x38BDF8))
+                    }
                 }
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(theme.bgSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(theme.bgSubtle, in: Capsule())
-            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
-            .help("Estimated token generation speed")
+            .buttonStyle(.plain)
+            .help("Click for Lineage, Live Speed, TTFT, Cache Hit, Turn Steps & Context Window")
+            .popover(isPresented: $showTelemetryPopover, arrowEdge: .bottom) {
+                ThreadTelemetryCard(
+                    telemetry: tel,
+                    steps: stepsMetrics,
+                    subagents: subagents,
+                    compact: false,
+                    onOpenChildThread: { childId in
+                        showTelemetryPopover = false
+                        store.openRelatedThread(childId, secondary: !isPrimary)
+                    },
+                    onOpenFamilySheet: {
+                        showTelemetryPopover = false
+                        showThreadFamilySheet = true
+                    }
+                )
+                .padding(12)
+                .frame(width: 318)
+                .background(theme.bgApp)
+            }
         }
 
         if let tel = store.hostTelemetry {
@@ -400,50 +525,57 @@ private struct WorkspaceSessionPane: View {
                 fallbackLabel: thread.modelLabel,
                 providers: providerDescriptors
             )
-            Menu {
-                ForEach(store.providers.filter { $0.enabled && !$0.models.isEmpty }, id: \.instanceId) { provider in
-                    Section(provider.displayName) {
-                        ForEach(provider.models, id: \.slug) { model in
-                            let selected = ThreadModelSelectionResolver.isSelected(
-                                providerInstanceId: provider.instanceId,
-                                driver: provider.driver,
-                                modelSlug: model.slug,
-                                in: selection
-                            )
-                            Button {
-                                guard owns(visit), canAct, !selected else { return }
-                                store.selectActiveThreadModel(
-                                    providerInstanceId: provider.instanceId,
-                                    driver: provider.driver,
-                                    model: model.slug
-                                )
-                            } label: {
-                                if selected {
-                                    Label(model.name, systemImage: "checkmark")
-                                } else {
-                                    Text(model.name)
-                                }
-                            }
-                        }
+            let pillTitle: String = {
+                let instanceId = selection?.instanceId ?? thread.providerInstanceId
+                if let instanceId,
+                   let provider = store.providers.first(where: { $0.instanceId == instanceId }) {
+                    let siblingCount = store.providers.filter { $0.enabled && $0.driver == provider.driver }.count
+                    if siblingCount > 1 {
+                        return "\(provider.displayName) · \(modelDisplay)"
                     }
                 }
+                return modelDisplay
+            }()
+            Button {
+                showModelPopover.toggle()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "cpu")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                    Text(verbatim: modelDisplay)
+                    Text(verbatim: pillTitle)
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(theme.bgSubtle, in: Capsule())
                 .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            .buttonStyle(.plain)
             .disabled(!canAct)
+            .popover(isPresented: $showModelPopover, arrowEdge: .top) {
+                TwoColumnModelPickerPopover(
+                    providers: store.providers.filter { $0.enabled && !$0.models.isEmpty },
+                    currentProviderInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
+                    currentModelLabel: thread.modelSelection?.model ?? thread.modelLabel,
+                    quotaAccounts: store.quotaAccounts,
+                    allProviderInstanceIds: Set(store.providers.map(\.instanceId)),
+                    onRefreshProviders: { store.refreshServerProviders() },
+                    onSelect: { provider, model in
+                        showModelPopover = false
+                        guard owns(visit), canAct else { return }
+                        store.selectActiveThreadModel(
+                            providerInstanceId: provider.instanceId,
+                            driver: provider.driver,
+                            model: model.slug
+                        )
+                    }
+                )
+            }
         } else if selection != nil || thread?.modelLabel != nil {
             let modelDisplay = ThreadModelSelectionResolver.displayModelName(
                 selection: selection,
@@ -592,13 +724,33 @@ private struct WorkspaceSessionPane: View {
 
             switch surface {
             case .conversation:
+                let matchingIds = transcriptFindMatches
+                let activeMatchId: ExactItemID? = (isPrimary && store.showTranscriptFind && !matchingIds.isEmpty)
+                    ? matchingIds[min(max(findMatchIndex, 0), matchingIds.count - 1)]
+                    : nil
+                let isRunLive: Bool = {
+                    guard let st = thread.activeRunStatus?.lowercased() else { return false }
+                    return st == "running" || st == "pending" || st == "waiting" || st == "starting" || st == "preparing" || st == "queued"
+                }()
                 TranscriptTableView(
                     rowStore: isPrimary ? store.activeThreadRows : store.secondaryThreadRows,
-                    core: store.core
+                    core: store.core,
+                    highlightedRowId: activeMatchId,
+                    isSecondary: !isPrimary,
+                    isThreadRunLive: isRunLive
                 )
                 .equatable()
                 .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .topTrailing) {
+                    if isPrimary && store.showTranscriptFind {
+                        transcriptFindBar(matchCount: matchingIds.count)
+                            .padding(.top, 10)
+                            .padding(.trailing, 18)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                .animation(.easeOut(duration: 0.14), value: store.showTranscriptFind)
             case .changes:
                 let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId)
                 InlineThreadChanges(
@@ -609,10 +761,32 @@ private struct WorkspaceSessionPane: View {
                     canRefresh: canAct,
                     checkpointErrorMessage: diffError,
                     refreshCheckpoint: { if owns(visit) { refreshDiff() } },
-                    selectedFileID: $selectedFileID
+                    selectedFileID: $selectedFileID,
+                    onSendReview: { reviewMarkdown in
+                        guard owns(visit) else { return }
+                        if isPrimary { store.editDraft(reviewMarkdown, on: visit) }
+                        else { store.editSecondaryDraft(reviewMarkdown, on: visit) }
+                        surface = .conversation
+                    }
                 )
                 .id("\(visit.id.uuidString):\(resolvedWorkspaceRoot ?? "")")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .files:
+                if let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId) {
+                    WorkspaceFileBrowserView(cwd: resolvedWorkspaceRoot) { path in
+                        let current = owns(visit) ? draft.text : ""
+                        let sep = current.isEmpty || current.hasSuffix(" ") || current.hasSuffix("\n") ? "" : " "
+                        let updated = "\(current)\(sep)@\(path) "
+                        if isPrimary { store.editDraft(updated, on: visit) }
+                        else { store.editSecondaryDraft(updated, on: visit) }
+                        surface = .conversation
+                    }
+                    .id("\(visit.id.uuidString):files:\(resolvedWorkspaceRoot)")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView("Files Unavailable", systemImage: "folder", description: Text("This thread's project has no local workspace root."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
 
             if thread.pendingRequests.count > 1 {
@@ -632,6 +806,21 @@ private struct WorkspaceSessionPane: View {
                     .padding(.bottom, 8)
             }
 
+            if thread.subagents.contains(where: \.isRunning) {
+                LiveSubagentStripView(
+                    subagents: thread.subagents,
+                    onOpenChildThread: { childId in
+                        store.openRelatedThread(childId, secondary: !isPrimary)
+                    },
+                    onOpenFamilySheet: {
+                        showThreadFamilySheet = true
+                    }
+                )
+                .frame(maxWidth: 780)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 6)
+            }
+
             composer(visit, runId: thread.activeRunId)
 
             if showTerminalDrawer, let tid = threadId, let checkout = store.checkoutTarget(for: tid) {
@@ -648,7 +837,7 @@ private struct WorkspaceSessionPane: View {
         }
         .sheet(isPresented: $showThreadFamilySheet) {
             if let tid = threadId {
-                ThreadFamilySheet(threadId: tid).environment(store)
+                ThreadFamilySheet(threadId: tid, isSecondary: !isPrimary).environment(store)
             }
         }
     }
@@ -855,6 +1044,11 @@ private struct WorkspaceSessionPane: View {
                     },
                     onPopupDismiss: {
                         dismissPopups()
+                    },
+                    onFocusChange: { focused in
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            composerFocused = focused
+                        }
                     }
                 )
                 .id(visit)
@@ -933,18 +1127,63 @@ private struct WorkspaceSessionPane: View {
                 .help(runId == nil ? "Send message" : "Steer active run")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
-        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isDropTargeted ? theme.accent : theme.borderDefault, lineWidth: isDropTargeted ? 1.5 : 0.8)
+        .padding(.horizontal, 14)
+        .padding(.top, 11)
+        .padding(.bottom, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(colorScheme == .dark ? Color(hex: 0x1D1E24) : theme.bgSurface)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(
+                    isDropTargeted
+                        ? AnyShapeStyle(theme.accent)
+                        : composerFocused
+                            ? AnyShapeStyle(
+                                LinearGradient(
+                                    colors: [
+                                        theme.accent.opacity(0.62),
+                                        theme.accent.opacity(0.28),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            : AnyShapeStyle(
+                                LinearGradient(
+                                    colors: colorScheme == .dark
+                                        ? [
+                                            Color.white.opacity(composerHovered ? 0.20 : 0.14),
+                                            Color.white.opacity(composerHovered ? 0.10 : 0.065),
+                                        ]
+                                        : [
+                                            Color.black.opacity(composerHovered ? 0.16 : 0.11),
+                                            Color.black.opacity(composerHovered ? 0.11 : 0.08),
+                                        ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            ),
+                    lineWidth: isDropTargeted ? 1.5 : (composerFocused ? 1.15 : 1.0)
+                )
+        )
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                composerHovered = hovering
+            }
+        }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             let dropVisit = visit
             let secondaryPane = !isPrimary
             let targetStore = store
+            if sending {
+                targetStore.showPaneError(
+                    "Wait for the current message to finish sending before attaching images.",
+                    secondary: secondaryPane
+                )
+                return false
+            }
             for provider in providers {
                 _ = provider.loadObject(ofClass: URL.self) { url, error in
                     Task {
@@ -966,11 +1205,42 @@ private struct WorkspaceSessionPane: View {
             }
             return true
         }
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.08), radius: 12, y: 4)
+        .shadow(
+            color: composerFocused
+                ? theme.accent.opacity(colorScheme == .dark ? 0.14 : 0.10)
+                : Color.black.opacity(colorScheme == .dark ? 0.48 : 0.10),
+            radius: composerFocused ? 18 : 22,
+            y: composerFocused ? 6 : 10
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.06),
+            radius: 5,
+            y: 2
+        )
+        .overlay(alignment: .bottom) {
+            let row = store.sidebar.threads.first(where: { $0.id == threadId })
+            HStack(spacing: 8) {
+                if let branch = row?.branch, !branch.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10))
+                        Text(branch)
+                            .font(.system(size: 11, design: .monospaced))
+                    }
+                    .foregroundStyle(.tertiary)
+                }
+                Spacer()
+                Text(prefs.sendWithCommandEnter ? "⌘↩ Send · ↩ New line" : "↩ Send · ⇧↩ New line")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 6)
+            .offset(y: 22)
+        }
         .frame(maxWidth: 780)
         .padding(.horizontal, 24)
-        .padding(.top, 2)
-        .padding(.bottom, 14)
+        .padding(.top, 4)
+        .padding(.bottom, 30)
         .frame(maxWidth: .infinity)
     }
 
@@ -1174,6 +1444,136 @@ private struct WorkspaceSessionPane: View {
         }
         if isPrimary { store.sendCurrentMessage(on: visit) }
         else { store.sendSecondaryMessage(on: visit) }
+    }
+
+    private var transcriptFindMatches: [ExactItemID] {
+        guard isPrimary, store.showTranscriptFind else { return [] }
+        let raw = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return [] }
+        let options: String.CompareOptions = findCaseSensitive ? [] : [.caseInsensitive]
+        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
+        return rows.compactMap { model in
+            let r = model.row
+            let hit = (r.text?.range(of: raw, options: options) != nil)
+                || (r.detail?.range(of: raw, options: options) != nil)
+                || (r.title?.range(of: raw, options: options) != nil)
+            return hit ? model.exactId : nil
+        }
+    }
+
+    private func transcriptFindBar(matchCount: Int) -> some View {
+        let hasQuery = !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                TextField("Find", text: $findQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .focused($findFieldFocused)
+                    .frame(width: 170)
+                    .onChange(of: findQuery) { _, _ in findMatchIndex = 0 }
+                    .onChange(of: findCaseSensitive) { _, _ in findMatchIndex = 0 }
+                    .onSubmit {
+                        guard matchCount > 0 else { return }
+                        findMatchIndex = (findMatchIndex + 1) % matchCount
+                    }
+
+                Button {
+                    findCaseSensitive.toggle()
+                } label: {
+                    Text("Aa")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(findCaseSensitive ? Color.white : Color.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(
+                            findCaseSensitive ? theme.accent : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Match Case")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(colorScheme == .dark ? Color(hex: 0x16171C) : Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(findFieldFocused ? theme.accent.opacity(0.7) : theme.borderDefault, lineWidth: 0.9)
+            )
+
+            Text(
+                !hasQuery
+                    ? "No results"
+                    : (matchCount > 0 ? "\(min(findMatchIndex + 1, matchCount)) of \(matchCount)" : "No results")
+            )
+            .font(.system(size: 11.5).monospacedDigit())
+            .foregroundStyle(hasQuery && matchCount == 0 ? Color.red.opacity(0.9) : Color.secondary)
+            .frame(minWidth: 56, alignment: .leading)
+            .lineLimit(1)
+
+            HStack(spacing: 2) {
+                Button {
+                    guard matchCount > 0 else { return }
+                    findMatchIndex = (findMatchIndex - 1 + matchCount) % matchCount
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(matchCount > 0 ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.4))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(matchCount == 0)
+                .help("Previous Match")
+
+                Button {
+                    guard matchCount > 0 else { return }
+                    findMatchIndex = (findMatchIndex + 1) % matchCount
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(matchCount > 0 ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.4))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(matchCount == 0)
+                .help("Next Match")
+
+                Button {
+                    findQuery = ""
+                    store.showTranscriptFind = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.escape, modifiers: [])
+                .help("Close (Esc)")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(colorScheme == .dark ? Color(hex: 0x202229) : theme.bgSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(theme.borderDefault, lineWidth: 0.9)
+        )
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14), radius: 14, y: 6)
+        .onAppear {
+            DispatchQueue.main.async {
+                findFieldFocused = true
+            }
+        }
     }
 
     private func refreshDiff() {

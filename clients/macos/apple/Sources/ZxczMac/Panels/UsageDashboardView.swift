@@ -50,6 +50,7 @@ struct UsageDashboardView: View {
     @State private var totalSavings: Double = 0
     @State private var totalTokens: Int64 = 0
     @State private var totalSessions: Int = 0
+    @State private var loadTask: Task<Void, Never>?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -145,37 +146,13 @@ struct UsageDashboardView: View {
                             Text("Provider Quotas")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], spacing: 12) {
                                 ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { _, acct in
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack {
-                                            Text(acct.sourceLabel)
-                                                .font(.system(size: 13, weight: .semibold))
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Text(acct.driver)
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        ForEach(Array(acct.windows.enumerated()), id: \.offset) { _, win in
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                HStack {
-                                                    Text(win.label)
-                                                        .font(.caption)
-                                                        .foregroundStyle(.secondary)
-                                                    Spacer()
-                                                    Text("\(Int(win.usedPercent.rounded()))%")
-                                                        .font(.caption.monospacedDigit().weight(.medium))
-                                                        .foregroundStyle(win.usedPercent >= 85 ? Color.red : Color.primary)
-                                                }
-                                                ProgressView(value: min(max(win.usedPercent, 0), 100), total: 100)
-                                                    .tint(win.usedPercent >= 85 ? .red : (win.usedPercent >= 65 ? .orange : theme.accent))
-                                            }
-                                        }
-                                    }
-                                    .padding(12)
-                                    .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                                    QuotaAccountRingsView(account: acct)
+                                        .padding(14)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                                 }
                             }
                         }
@@ -273,7 +250,12 @@ struct UsageDashboardView: View {
         }
         .background(theme.bgApp)
         .onAppear { loadUsage(awaitRefresh: false) }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+        }
         .onChange(of: window) { _, _ in loadUsage(awaitRefresh: false) }
+        .onChange(of: store.connectionGeneration) { _, _ in loadUsage(awaitRefresh: false) }
     }
 
     private func kpiCard(title: String, value: String, icon: String, tint: Color) -> some View {
@@ -293,26 +275,41 @@ struct UsageDashboardView: View {
     }
 
     private func loadUsage(awaitRefresh: Bool) {
+        loadTask?.cancel()
         isLoading = true
         errorMsg = nil
-        let cal = Calendar.current
+        let envId = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        let shouldAwaitRefresh = awaitRefresh || modelRows.isEmpty
+        let tzObj = SystemTimeFormatter.activeTimeZone
+        var cal = Calendar.autoupdatingCurrent
+        cal.timeZone = tzObj
         let today = Date()
         let sinceDate = cal.date(byAdding: .day, value: -(window.rawValue - 1), to: today) ?? today
         let fmt = DateFormatter()
+        fmt.timeZone = tzObj
         fmt.dateFormat = "yyyy-MM-dd"
         let sinceDay = fmt.string(from: sinceDate)
         let untilDay = fmt.string(from: today)
-        let tz = TimeZone.current.identifier
+        let tz = tzObj.identifier
 
-        Task {
+        loadTask = Task {
             do {
-                let res = try await store.callRpc("server.getUsageSummary", payload: [
-                    "sinceDay": sinceDay,
-                    "untilDay": untilDay,
-                    "timeZone": tz,
-                    "awaitRefresh": true,
-                    "provisional": false,
-                ])
+                let res = try await store.callRpc(
+                    "server.getUsageSummary",
+                    payload: [
+                        "sinceDay": sinceDay,
+                        "untilDay": untilDay,
+                        "timeZone": tz,
+                        "awaitRefresh": shouldAwaitRefresh,
+                        "provisional": false,
+                    ],
+                    environmentId: envId,
+                    on: gen
+                )
+                guard !Task.isCancelled,
+                      store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == envId else { return }
                 let buckets = res["buckets"] as? [[String: Any]] ?? []
                 var byModel: [String: (provider: String, model: String, inp: Int64, out: Int64, cache: Int64, cost: Double, save: Double, sess: Int)] = [:]
                 var byDay: [String: (cost: Double, tokens: Int64)] = [:]
@@ -357,7 +354,10 @@ struct UsageDashboardView: View {
                 // Prefer deduplicated session counts from `sources` when present.
                 if let sources = res["sources"] as? [[String: Any]], !sources.isEmpty {
                     let srcSessions = sources.reduce(0) { acc, s in
-                        acc + ((s["sessions"] as? NSNumber)?.intValue ?? 0)
+                        let distinct = (s["distinctSessions"] as? NSNumber)?.intValue
+                            ?? (s["sessions"] as? NSNumber)?.intValue
+                            ?? 0
+                        return acc + distinct
                     }
                     if srcSessions > 0 { sumSessions = srcSessions }
                 }
@@ -371,10 +371,19 @@ struct UsageDashboardView: View {
                 }.sorted { $0.costUsd > $1.costUsd }
                 dayPoints = byDay.map { DayPoint(day: $0.key, costUsd: $0.value.cost, tokens: $0.value.tokens) }
                     .sorted { $0.day < $1.day }
+            } catch is CancellationError {
+                return
             } catch {
-                errorMsg = error.localizedDescription
+                guard !Task.isCancelled,
+                      store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == envId else { return }
+                errorMsg = ClientStore.friendlyError(error)
             }
-            isLoading = false
+            if !Task.isCancelled,
+               store.connectionGeneration == gen,
+               store.activeProfile?.environmentId == envId {
+                isLoading = false
+            }
         }
     }
 

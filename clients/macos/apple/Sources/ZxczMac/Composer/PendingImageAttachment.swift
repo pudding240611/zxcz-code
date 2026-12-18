@@ -94,13 +94,35 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         return String(data: data, encoding: .utf8) ?? "{}"
     }
 
-    static func extractPersistedAttachmentsJson(from responseJson: String) -> String {
+    enum UploadResponseError: LocalizedError, Equatable, Sendable {
+        case invalidResponse
+        case incompleteUpload(expected: Int, received: Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidResponse:
+                return "Image upload returned an invalid response from the server."
+            case .incompleteUpload(let expected, let received):
+                return "Image upload was incomplete (uploaded \(received) of \(expected) attachment\(expected == 1 ? "" : "s"))."
+            }
+        }
+    }
+
+    static func extractPersistedAttachmentsJson(
+        from responseJson: String,
+        expectedCount: Int = 1
+    ) throws -> String {
         guard let data = responseJson.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = obj["attachments"] as? [[String: Any]],
-              let encoded = try? JSONSerialization.data(withJSONObject: list, options: []),
+              let list = obj["attachments"] as? [[String: Any]] else {
+            throw UploadResponseError.invalidResponse
+        }
+        if expectedCount > 0 && list.count != expectedCount {
+            throw UploadResponseError.incompleteUpload(expected: expectedCount, received: list.count)
+        }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: list, options: []),
               let json = String(data: encoded, encoding: .utf8) else {
-            return "[]"
+            throw UploadResponseError.invalidResponse
         }
         return json
     }

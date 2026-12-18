@@ -1,0 +1,218 @@
+name: Build fork macOS App
+
+on:
+  push:
+    branches:
+      - build/macos-app
+    tags:
+      - "macos-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "macOS CFBundleShortVersionString (X.Y.Z, e.g. 0.2.0)"
+        required: true
+        default: "0.2.0"
+        type: string
+      build_number:
+        description: "Optional numeric CFBundleVersion (defaults to GitHub run_number)"
+        required: false
+        type: string
+      publish_release:
+        description: "Publish GitHub Release (macos-v<version>-b<build>) with zip, SHA256SUMS & macos-latest.json"
+        required: true
+        default: true
+        type: boolean
+      release_notes:
+        description: "Optional release notes shown in the in-app updater"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-macos-app
+  cancel-in-progress: false
+
+jobs:
+  build-macos-app:
+    name: macOS App Bundle (Apple Silicon arm64)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out native macOS sources
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git init --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set --cone .cargo clients/macos
+          git fetch --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$GITHUB_SHA"
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+
+      - name: Resolve macOS version and build number
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            raw="${GITHUB_REF_NAME#macos-v}"
+            if [[ "$raw" == "$GITHUB_REF_NAME" ]]; then
+              echo "::error::Tag must start with macos-v (got ${GITHUB_REF_NAME})."
+              exit 1
+            fi
+            if [[ "$raw" =~ ^(.+)-b([0-9]+)$ ]]; then
+              version="${BASH_REMATCH[1]}"
+              build_number="${BASH_REMATCH[2]}"
+            else
+              version="$raw"
+              build_number="$GITHUB_RUN_NUMBER"
+            fi
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag version must match X.Y.Z[-prerelease] (got ${GITHUB_REF_NAME})."
+              exit 1
+            fi
+            tag="$GITHUB_REF_NAME"
+          else
+            version="${INPUT_VERSION:-0.2.0}"
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::macOS version must match X.Y.Z (for example 0.2.0)."
+              exit 1
+            fi
+            build_number="${INPUT_BUILD_NUMBER:-$GITHUB_RUN_NUMBER}"
+            if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
+              echo "::error::build_number must be numeric."
+              exit 1
+            fi
+            tag="macos-v${version}-b${build_number}"
+          fi
+
+          zip_name="zxczCode-${version}-b${build_number}-macos-arm64.zip"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$zip_name" >> "$GITHUB_OUTPUT"
+          echo "Building zxcz Code macOS ${version} (build ${build_number}) -> ${zip_name}"
+
+      - name: Run Rust workspace tests
+        working-directory: clients/macos
+        run: |
+          test "$(uname -m)" = arm64
+          cargo test --workspace --locked --lib
+
+      - name: Build and package zxczCode.app
+        working-directory: clients/macos
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_BUILD: ${{ steps.version.outputs.build_number }}
+        run: |
+          ./scripts/build-macos-app.sh
+          test -d dist/zxczCode.app
+          binary="dist/zxczCode.app/Contents/MacOS/ZxczMac"
+          test -x "$binary"
+          lipo "$binary" -verify_arch arm64
+          libraries=$(otool -L "$binary")
+          if grep -Fq libt3_client_core <<< "$libraries"; then
+            echo 'Expected the Rust core to be linked statically.' >&2
+            exit 1
+          fi
+
+      - name: Archive zip, SHA256SUMS and macos-latest.json manifest
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          TAG: ${{ steps.version.outputs.tag }}
+          ZIP_NAME: ${{ steps.version.outputs.zip_name }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          mkdir -p release-macos
+          ditto -c -k --sequesterRsrc --keepParent \
+            clients/macos/dist/zxczCode.app \
+            "release-macos/$ZIP_NAME"
+
+          (cd release-macos && shasum -a 256 "$ZIP_NAME" > SHA256SUMS)
+          zip_size=$(stat -f%z "release-macos/$ZIP_NAME")
+          zip_sha256=$(awk '{print $1}' release-macos/SHA256SUMS)
+          download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ZIP_NAME}"
+          published_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          notes="${RELEASE_NOTES:-zxcz Code macOS ${VERSION} (build ${BUILD_NUMBER}) for Apple Silicon (macOS 15+).}"
+
+          jq -n \
+            --arg version "$VERSION" \
+            --argjson buildNumber "$BUILD_NUMBER" \
+            --arg tag "$TAG" \
+            --arg assetName "$ZIP_NAME" \
+            --arg downloadUrl "$download_url" \
+            --arg sha256 "$zip_sha256" \
+            --argjson size "$zip_size" \
+            --arg publishedAt "$published_at" \
+            --arg notes "$notes" \
+            --arg minOsVersion "15.0" \
+            '{
+              version: $version,
+              buildNumber: $buildNumber,
+              tag: $tag,
+              assetName: $assetName,
+              downloadUrl: $downloadUrl,
+              sha256: $sha256,
+              size: $size,
+              publishedAt: $publishedAt,
+              minOsVersion: $minOsVersion,
+              notes: $notes
+            }' > release-macos/macos-latest.json
+
+          echo "size=$zip_size" >> "$GITHUB_OUTPUT"
+          echo "sha256=$zip_sha256" >> "$GITHUB_OUTPUT"
+          echo "download_url=$download_url" >> "$GITHUB_OUTPUT"
+          cat release-macos/macos-latest.json
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zxczCode-macos-arm64-${{ steps.version.outputs.version }}-b${{ steps.version.outputs.build_number }}
+          path: |
+            release-macos/*.zip
+            release-macos/SHA256SUMS
+            release-macos/macos-latest.json
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          ZIP_NAME: ${{ steps.version.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.package.outputs.sha256 }}
+          DOWNLOAD_URL: ${{ steps.package.outputs.download_url }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          notes="${RELEASE_NOTES:-zxcz Code macOS ${VERSION} (build ${BUILD_NUMBER}) for Apple Silicon (macOS 15+).}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release tag ${TAG} already exists. Use a higher build_number."
+            exit 1
+          fi
+          gh release create "$TAG" \
+            "release-macos/$ZIP_NAME" \
+            "release-macos/SHA256SUMS" \
+            "release-macos/macos-latest.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "zxcz Code macOS ${VERSION} (build ${BUILD_NUMBER})" \
+            --notes "$notes" \
+            --latest=false
+
+          {
+            echo "### macOS App Release Published"
+            echo ""
+            echo "- **Tag**: \`${TAG}\`"
+            echo "- **Download URL**: ${DOWNLOAD_URL}"
+            echo "- **SHA-256**: \`${ZIP_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

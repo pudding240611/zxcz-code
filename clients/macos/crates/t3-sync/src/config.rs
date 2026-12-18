@@ -115,7 +115,7 @@ impl ServerConfigStore {
                         && let Some(prev) = prev_by_id.get(id)
                         && let Some(obj) = next.as_object_mut()
                     {
-                        for keep_key in ["models", "slashCommands", "skills"] {
+                        for keep_key in ["models", "slashCommands", "skills", "usageLimits", "auth", "quotaMode"] {
                             if !obj.contains_key(keep_key)
                                 && let Some(prev_val) = prev.get(keep_key)
                             {
@@ -266,6 +266,21 @@ impl ServerConfigStore {
                 .and_then(Value::as_str)
                 .unwrap_or("Provider")
                 .to_string();
+            let auth_obj = p.get("auth");
+            let email = auth_obj
+                .and_then(|a| {
+                    a.get("email")
+                        .or_else(|| a.get("label"))
+                        .or_else(|| a.get("account"))
+                })
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
+            let plan = auth_obj
+                .and_then(|a| a.get("plan").or_else(|| a.get("tier")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
             out.push(QuotaAccountView {
                 source_label: display.clone(),
                 account_id: p
@@ -278,8 +293,8 @@ impl ServerConfigStore {
                     .and_then(Value::as_str)
                     .unwrap_or("provider")
                     .to_string(),
-                email: None,
-                plan: None,
+                email,
+                plan,
                 windows,
             });
         }
@@ -683,5 +698,69 @@ mod tests {
         assert_eq!(parsed.process_count, 7);
         assert!((parsed.cpu_percent - 14.2).abs() < 0.01);
         assert_eq!(parsed.rss_bytes, 512_000_000);
+    }
+
+    #[test]
+    fn preserves_direct_antigravity_usage_limits_and_auth_across_deltas() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [{
+                        "instanceId": "antigravity_a2",
+                        "driver": "antigravity",
+                        "displayName": "A_ultra",
+                        "enabled": true,
+                        "status": "ready",
+                        "auth": { "label": "user@example.com", "plan": "Google AI Ultra" },
+                        "usageLimits": {
+                            "checkedAt": "2026-12-18T06:00:00Z",
+                            "windows": [
+                                { "id": "gemini-5h", "label": "Gemini Models · 5-hour", "usedPercent": 20.0, "resetsAt": "2026-12-18T07:01:39Z" },
+                                { "id": "gemini-weekly", "label": "Gemini Models · Weekly", "usedPercent": 33.3, "resetsAt": "2026-12-23T03:15:54Z" }
+                            ]
+                        },
+                        "models": [{"slug": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev1 = ServerConfigStreamEvent::from_raw(snap_raw).unwrap();
+        assert!(store.apply_event(&ev1));
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].driver, "antigravity");
+        assert_eq!(store.quota_accounts()[0].email.as_deref(), Some("user@example.com"));
+        assert_eq!(store.quota_accounts()[0].plan.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(store.quota_accounts()[0].windows.len(), 2);
+
+        // Delta omitting usageLimits and auth must preserve them.
+        let delta_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [{
+                    "instanceId": "antigravity_a2",
+                    "driver": "antigravity",
+                    "displayName": "A_ultra",
+                    "enabled": true,
+                    "status": "ready"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev2 = ServerConfigStreamEvent::from_raw(delta_raw).unwrap();
+        assert!(store.apply_event(&ev2));
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].windows.len(), 2);
+        assert_eq!(store.quota_accounts()[0].email.as_deref(), Some("user@example.com"));
     }
 }

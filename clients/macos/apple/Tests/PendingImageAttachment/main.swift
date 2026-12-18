@@ -46,11 +46,42 @@ private func check() async throws {
         threadId: "t1", messageId: "msg:1", images: loaded
     )
     precondition(encodedJson.contains("\"threadId\":\"t1\"") && encodedJson.contains("data:image/png;base64,"))
-    let extracted = PendingImageAttachment.extractPersistedAttachmentsJson(
-        from: #"{"attachments":[{"id":"persisted-1","type":"image"}]}"#
+    let extracted = try PendingImageAttachment.extractPersistedAttachmentsJson(
+        from: #"{"attachments":[{"id":"persisted-1","type":"image"}]}"#,
+        expectedCount: 1
     )
     precondition(extracted.contains("persisted-1"))
-    precondition(PendingImageAttachment.extractPersistedAttachmentsJson(from: "{}") == "[]")
+    // Invalid, empty, or partial upload responses must throw rather than silently dispatching text without images.
+    do {
+        _ = try PendingImageAttachment.extractPersistedAttachmentsJson(from: "{}", expectedCount: 1)
+        preconditionFailure("missing attachments array must throw")
+    } catch let err as PendingImageAttachment.UploadResponseError {
+        precondition(err == .invalidResponse)
+    }
+    do {
+        _ = try PendingImageAttachment.extractPersistedAttachmentsJson(from: "not json", expectedCount: 1)
+        preconditionFailure("malformed JSON must throw")
+    } catch let err as PendingImageAttachment.UploadResponseError {
+        precondition(err == .invalidResponse)
+    }
+    do {
+        _ = try PendingImageAttachment.extractPersistedAttachmentsJson(
+            from: #"{"attachments":[{"id":"persisted-1","type":"image"}]}"#,
+            expectedCount: 2
+        )
+        preconditionFailure("partial attachment upload must throw")
+    } catch let err as PendingImageAttachment.UploadResponseError {
+        precondition(err == .incompleteUpload(expected: 2, received: 1))
+    }
+    do {
+        _ = try PendingImageAttachment.extractPersistedAttachmentsJson(
+            from: #"{"attachments":[]}"#,
+            expectedCount: 1
+        )
+        preconditionFailure("empty persisted attachment list for non-empty upload must throw")
+    } catch let err as PendingImageAttachment.UploadResponseError {
+        precondition(err == .incompleteUpload(expected: 1, received: 0))
+    }
 
     // 5. RunSpeedTracker updates incrementally without transcript scanning and resets on thread switch.
     var tracker = RunSpeedTracker()

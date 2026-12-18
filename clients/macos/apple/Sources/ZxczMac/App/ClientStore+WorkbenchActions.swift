@@ -183,13 +183,60 @@ extension ClientStore {
         _ = try await callRpc("projects.mutate", payload: payload)
     }
 
-    func deleteProject(projectId: String, force: Bool = true) async throws {
-        _ = try await callRpc("projects.mutate", payload: [
+    func deleteProject(
+        projectId: String,
+        force: Bool = true,
+        expectedThreadIds: [String]? = nil,
+        snapshotSequence: UInt64? = nil,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws {
+        var payload: [String: Any] = [
             "type": "project.delete",
             "commandId": "cmd:\(UUID().uuidString.lowercased())",
             "projectId": projectId,
             "force": force,
-        ])
+        ]
+        if let expectedThreadIds {
+            payload["expectedThreadIds"] = expectedThreadIds
+        }
+        if let snapshotSequence {
+            payload["snapshotSequence"] = NSNumber(value: snapshotSequence)
+        }
+        _ = try await callRpc(
+            "projects.mutate",
+            payload: payload,
+            environmentId: explicitEnvironmentId,
+            on: expectedGeneration
+        )
+    }
+
+    func deleteProjectCompletely(
+        project: FfiProjectRow,
+        runStorageCleanup: Bool,
+        expectedThreadIds: [String]? = nil,
+        snapshotSequence: UInt64? = nil,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws {
+        let targetEnv = explicitEnvironmentId ?? activeProfile?.environmentId
+        let generation = expectedGeneration ?? connectionGeneration
+        try await deleteProject(
+            projectId: project.id,
+            force: true,
+            expectedThreadIds: expectedThreadIds,
+            snapshotSequence: snapshotSequence,
+            environmentId: targetEnv,
+            on: generation
+        )
+        if runStorageCleanup {
+            _ = try? await callRpc(
+                "server.runStorageCleanup",
+                payload: [:],
+                environmentId: targetEnv,
+                on: generation
+            )
+        }
     }
 
     // MARK: - Thread CRUD & Runtime/Effort
@@ -213,6 +260,184 @@ extension ClientStore {
         }
         if secondaryThreadId == threadId {
             selectSecondaryThread(nil)
+        }
+    }
+
+    func snoozeThread(_ threadId: String, until date: Date) async throws {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.snooze",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+            "snoozedUntil": iso.string(from: date),
+        ])
+    }
+
+    func unsnoozeThread(_ threadId: String) async throws {
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.unsnooze",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+            "reason": "user",
+        ])
+    }
+
+    func markThreadUnread(_ threadId: String) async throws {
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.mark-unread",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+        ])
+    }
+
+    /// Instantly creates a new thread using server defaults (no modal dialog).
+    /// Users can adjust model, mode, or effort right inside the chat composer.
+    func quickCreateThread(projectId explicitProjectId: String? = nil) {
+        let activeProjectId = selectedThreadId.flatMap { tid in
+            sidebar.threads.first(where: { $0.id == tid })?.projectId
+        }
+        let targetProjectId = explicitProjectId
+            ?? activeProjectId
+            ?? sidebar.projects.first(where: { !$0.archived && !$0.workspaceRoot.isEmpty && $0.title.lowercased() != "no project" })?.id
+            ?? sidebar.projects.first(where: { !$0.archived })?.id
+
+        guard let projectId = targetProjectId else {
+            showNewThreadSheet = true
+            return
+        }
+
+        let enabledProviders = providers.filter { $0.enabled && !$0.models.isEmpty }
+        var chosenProvider = enabledProviders.first
+        var chosenModel = chosenProvider?.models.first
+
+        if hasLoadedServerSettingsForActiveProfile,
+           let defInst = decodedServerSettings.nestedString("defaultModelSelection", key: "instanceId"),
+           let defModel = decodedServerSettings.nestedString("defaultModelSelection", key: "model"),
+           let matchedProvider = enabledProviders.first(where: { $0.instanceId == defInst }),
+           let matchedModel = matchedProvider.models.first(where: { $0.slug == defModel }) {
+            chosenProvider = matchedProvider
+            chosenModel = matchedModel
+        }
+
+        guard let provider = chosenProvider, let model = chosenModel else {
+            showNewThreadSheet = true
+            return
+        }
+
+        let defaultRuntime = preferredDefaultRuntimeMode
+        let generation = connectionGeneration
+
+        Task {
+            do {
+                try await launchNewThread(
+                    on: generation,
+                    projectId: projectId,
+                    title: "New thread",
+                    providerInstanceId: provider.instanceId,
+                    driver: provider.driver,
+                    model: model.slug,
+                    runtimeMode: defaultRuntime,
+                    interactionMode: "default",
+                    initialMessage: nil
+                )
+                showGridMonitor = false
+                mainDestination = .chat
+            } catch {
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+
+    func reusePromptInActiveComposer(_ text: String, secondary: Bool = false) {
+        if secondary {
+            guard let visit = secondaryComposer.visit else { return }
+            editSecondaryDraft(text, on: visit)
+        } else {
+            guard let visit = composer.visit else { return }
+            editDraft(text, on: visit)
+        }
+    }
+
+    func forkThreadFromResponse(_ responseExcerpt: String, runId: String? = nil, secondary: Bool = false) {
+        let sourceTid = secondary ? secondaryThreadId : selectedThreadId
+        guard let tid = sourceTid,
+              let targetEnv = activeProfile?.environmentId else {
+            return
+        }
+        let sourceTitle = sidebar.threads.first(where: { $0.id == tid })?.title
+            ?? (secondary ? secondaryThread?.title : activeThread?.title)
+            ?? "Thread"
+        let trimmed = responseExcerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpt = String(trimmed.prefix(2400))
+        let seedPrompt = excerpt.isEmpty
+            ? ""
+            : "Continuing in a forked thread from \"\(sourceTitle)\":\n\n> \(excerpt.replacingOccurrences(of: "\n", with: "\n> "))\n\n"
+        let trimmedRunId = runId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sourcePoint: [String: Any] = trimmedRunId.isEmpty
+            ? ["type": "latest_stable"]
+            : ["type": "run", "runId": trimmedRunId]
+        let newThreadId = UUID().uuidString.lowercased()
+        let generation = connectionGeneration
+        Task {
+            do {
+                _ = try await callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: [
+                        "type": "thread.fork",
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "sourceThreadId": tid,
+                        "targetThreadId": newThreadId,
+                        "sourcePoint": sourcePoint,
+                        "title": "Fork: \(sourceTitle)",
+                    ],
+                    environmentId: targetEnv,
+                    on: generation
+                )
+                guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                if !seedPrompt.isEmpty {
+                    try? core.saveDraft(environmentId: targetEnv, threadId: newThreadId, text: seedPrompt)
+                }
+                showGridMonitor = false
+                mainDestination = .chat
+                if secondary {
+                    if selectSecondaryThread(newThreadId, allowUnlisted: true) == nil {
+                        if selectedThreadId == nil {
+                            _ = selectThread(newThreadId)
+                        } else if secondaryError == nil || secondaryError?.isEmpty == true {
+                            showPaneError("Forked thread created, but split pane could not switch while disconnected or saving draft.", secondary: true)
+                        }
+                    }
+                } else {
+                    _ = selectThread(newThreadId)
+                }
+            } catch {
+                showPaneError(error.localizedDescription, secondary: secondary)
+            }
+        }
+    }
+
+    func openRelatedThread(_ targetThreadId: String, secondary: Bool) {
+        showGridMonitor = false
+        mainDestination = .chat
+        if secondary {
+            if selectedThreadId == targetThreadId {
+                showPaneError("That thread is already open in the primary pane.", secondary: true)
+                return
+            }
+            if selectSecondaryThread(targetThreadId, allowUnlisted: true) == nil, secondaryThreadId != targetThreadId {
+                if secondaryError == nil || secondaryError?.isEmpty == true {
+                    showPaneError("Unable to open thread in split pane while disconnected or saving draft.", secondary: true)
+                }
+            }
+        } else {
+            if secondaryThreadId == targetThreadId {
+                showPaneError("That thread is already open in the split pane.", secondary: false)
+                return
+            }
+            _ = selectThread(targetThreadId)
         }
     }
 
@@ -341,7 +566,10 @@ extension ClientStore {
                     method: "assets.persistChatAttachments",
                     payloadJson: payloadJson
                 )
-                return PendingImageAttachment.extractPersistedAttachmentsJson(from: raw)
+                return try PendingImageAttachment.extractPersistedAttachmentsJson(
+                    from: raw,
+                    expectedCount: images.count
+                )
             }.value
         } else {
             attachJson = "[]"
@@ -477,18 +705,57 @@ extension ClientStore {
         )
     }
 
+    // MARK: - Server Environment TimeZone (matches Web `server.getConfig -> environment.timeZone`)
+
+    func refreshServerTimeZone(environmentId: String) {
+        let generation = connectionGeneration
+        Task {
+            do {
+                let res = try await callRpc("server.getConfig", payload: [:], environmentId: environmentId, on: generation)
+                guard self.connectionGeneration == generation,
+                      self.activeProfile?.environmentId == environmentId else { return }
+                if let env = res["environment"] as? [String: Any],
+                   let tz = env["timeZone"] as? String,
+                   !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if self.serverTimeZone != trimmed {
+                        self.serverTimeZone = trimmed
+                        self.onServerTimeZoneUpdated?(trimmed)
+                    }
+                }
+            } catch {
+                // Non-fatal: keep existing or fallback timezone.
+            }
+        }
+    }
+
     // MARK: - Provider Slash Commands & Skills (from server.getConfig)
 
     func fetchProviderSlashCommands(
         environmentId: String? = nil,
         on generation: UUID? = nil
     ) async throws -> [SlashCommandOption] {
+        let targetEnv = environmentId ?? activeProfile?.environmentId
+        let targetGen = generation ?? connectionGeneration
         let res = try await callRpc(
             "server.getConfig",
             payload: [:],
-            environmentId: environmentId,
-            on: generation
+            environmentId: targetEnv,
+            on: targetGen
         )
+        if self.connectionGeneration == targetGen,
+           self.activeProfile?.environmentId == targetEnv,
+           let env = res["environment"] as? [String: Any],
+           let tz = env["timeZone"] as? String,
+           !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.serverTimeZone != trimmed {
+                self.serverTimeZone = trimmed
+                self.onServerTimeZoneUpdated?(trimmed)
+            }
+        }
         let providers = res["providers"] as? [[String: Any]] ?? []
         var seen = Set<String>()
         var result: [SlashCommandOption] = []

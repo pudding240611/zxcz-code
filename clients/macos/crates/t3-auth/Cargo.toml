@@ -15,5 +15,6 @@ serde_json.workspace = true
 sha2.workspace = true
 t3-wire = { path = "../t3-wire" }
 thiserror.workspace = true
+tokio.workspace = true
 url.workspace = true
 uuid.workspace = true

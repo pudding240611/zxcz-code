@@ -714,7 +714,7 @@ impl DispatchMessageCommand {
             attachments,
             dispatch_mode,
             created_by: Some("user"),
-            creation_source: Some("desktop"),
+            creation_source: Some("web"),
         }
     }
 }
@@ -865,7 +865,16 @@ pub fn thread_snooze_command(thread_id: &str, until_iso: &str) -> Value {
         "type": "thread.snooze",
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
         "threadId": thread_id,
-        "until": until_iso,
+        "snoozedUntil": until_iso,
+    })
+}
+
+pub fn thread_unsnooze_command(thread_id: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.unsnooze",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "reason": "user",
     })
 }
 
@@ -1019,7 +1028,7 @@ pub fn launch_thread_payload(
 ) -> Value {
     let mut obj = serde_json::json!({
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
-        "creationSource": "desktop",
+        "creationSource": "web",
         "projectId": project_id,
         "title": title,
         "generateTitle": title == "New thread",
@@ -1070,6 +1079,62 @@ pub fn optimization_proposals_list_payload(
         }
     }
     obj
+}
+
+pub const RESPONSE_STREAMING_MODES: &[&str] = &["turn", "paragraph"];
+pub const RUNTIME_MODES: &[&str] = &[
+    "approval-required",
+    "auto-accept-edits",
+    "auto",
+    "full-access",
+];
+pub const AGENT_FEEDBACK_MODES: &[&str] = &["off", "on-request", "auto"];
+
+/// Validates known enum fields in a `server.updateSettings` patch against the contract literals.
+pub fn validate_server_settings_patch(patch: &Value) -> Result<(), String> {
+    let Some(obj) = patch.as_object() else {
+        return Err("Server settings patch must be a JSON object.".to_string());
+    };
+    if let Some(v) = obj.get("responseStreamingMode") {
+        let Some(s) = v.as_str() else {
+            return Err("responseStreamingMode must be a string.".to_string());
+        };
+        if !RESPONSE_STREAMING_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid responseStreamingMode '{s}'; expected one of: {}",
+                RESPONSE_STREAMING_MODES.join(", ")
+            ));
+        }
+    }
+    if let Some(v) = obj.get("defaultRuntimeMode") {
+        let Some(s) = v.as_str() else {
+            return Err("defaultRuntimeMode must be a string.".to_string());
+        };
+        if !RUNTIME_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid defaultRuntimeMode '{s}'; expected one of: {}",
+                RUNTIME_MODES.join(", ")
+            ));
+        }
+    }
+    if let Some(af) = obj.get("agentFeedback") {
+        let Some(af_obj) = af.as_object() else {
+            return Err("agentFeedback must be an object.".to_string());
+        };
+        let Some(v) = af_obj.get("mode") else {
+            return Err("agentFeedback.mode is required.".to_string());
+        };
+        let Some(s) = v.as_str() else {
+            return Err("agentFeedback.mode must be a string.".to_string());
+        };
+        if !AGENT_FEEDBACK_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid agentFeedback.mode '{s}'; expected one of: {}",
+                AGENT_FEEDBACK_MODES.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn optimization_proposals_triage_payload(
@@ -1332,5 +1397,40 @@ mod tests {
         let runtime = thread_runtime_mode_command("t-1", "auto");
         assert_eq!(runtime["type"], "thread.runtime-mode.set");
         assert_eq!(runtime["runtimeMode"], "auto");
+    }
+
+    #[test]
+    fn validates_server_settings_patch_enums() {
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "turn",
+            "defaultRuntimeMode": "full-access",
+            "agentFeedback": { "mode": "on-request" }
+        })).is_ok());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "paragraph"
+        })).is_ok());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "character"
+        })).is_err());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "defaultRuntimeMode": "invalid-mode"
+        })).is_err());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "agentFeedback": { "mode": "transcript" }
+        })).is_err());
+    }
+
+    #[test]
+    fn builds_valid_snooze_and_unsnooze_commands() {
+        let snooze = thread_snooze_command("t-1", "2026-12-18T09:00:00.000Z");
+        assert_eq!(snooze["type"], "thread.snooze");
+        assert_eq!(snooze["threadId"], "t-1");
+        assert_eq!(snooze["snoozedUntil"], "2026-12-18T09:00:00.000Z");
+        assert!(snooze.get("until").is_none());
+
+        let unsnooze = thread_unsnooze_command("t-1");
+        assert_eq!(unsnooze["type"], "thread.unsnooze");
+        assert_eq!(unsnooze["threadId"], "t-1");
+        assert_eq!(unsnooze["reason"], "user");
     }
 }

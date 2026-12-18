@@ -90,6 +90,7 @@ impl ClientObserver for RecordingObserver {
                 next.branch = meta.branch;
                 next.worktree_path = meta.worktree_path;
                 next.latest_run_output_chars = meta.latest_run_output_chars;
+                next.telemetry = meta.telemetry;
                 next.pending_requests = meta.pending_requests;
                 next.has_more_history = meta.has_more_history;
                 next.history_cursor = meta.history_cursor;

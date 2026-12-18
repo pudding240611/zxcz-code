@@ -1,12 +1,14 @@
 pub mod config;
 pub mod shell;
 pub mod supervisor;
+pub mod telemetry;
 pub mod thread;
 
 pub use config::{
     HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelOptionChoice, ProviderModelView,
     QuotaAccountView, QuotaWindowView, ServerConfigStore, parse_resource_telemetry,
 };
+pub use telemetry::{TurnTelemetry, derive_turn_telemetry};
 pub use shell::{
     HudSummary, ShellApplyOutcome, ShellStore, SidebarProjectRow, SidebarThreadRow,
     SidebarViewModel, SyncStatus, merge_shell_snapshot_projects,
@@ -17,7 +19,7 @@ pub use supervisor::{
 };
 pub use thread::{
     CachedThreadSeed, ModelSelectionOption, ModelSelectionOptionValue, PendingQuestion,
-    PendingQuestionOption, PendingRequestCard, ThreadApplyOutcome, ThreadDelta,
+    PendingQuestionOption, PendingRequestCard, SubagentSummary, ThreadApplyOutcome, ThreadDelta,
     ThreadDetailViewModel, ThreadMetadata, ThreadModelSelection, ThreadStore, ThreadUpdate,
     ThreadVisit, TranscriptRow, TranscriptRowTextAppend, apply_domain_event,
     apply_domain_event_with_options, is_turn_item_visible, restore_snapshot_bodies,
