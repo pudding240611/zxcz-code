@@ -625,16 +625,11 @@ struct SidebarView: View {
     }
 
     private func threadRowButton(_ thread: FfiThreadRow, generation: UUID, indented: Bool) -> some View {
-        let isSelected = !store.showGridMonitor && store.mainDestination == .chat && store.selectedThreadId == thread.id
+        let isSelected = !store.showGridMonitor && store.mainDestination == .chat && store.displayedSelectedThreadId == thread.id
         return Button {
             guard store.connectionGeneration == generation else { return }
             store.showGridMonitor = false
-            store.mainDestination = .chat
-            if thread.id == store.secondaryThreadId {
-                onSelectSecondSession()
-            } else {
-                store.selectThread(thread.id)
-            }
+            store.selectSidebarThread(thread.id, onSelectSecondSession: onSelectSecondSession)
         } label: {
             ThreadSidebarRowView(
                 thread: thread,
@@ -665,11 +660,12 @@ struct SidebarView: View {
                 Button("Open in Second Session") {
                     guard store.connectionGeneration == generation,
                           store.selectedThreadId != thread.id,
+                          store.displayedSelectedThreadId != thread.id,
                           store.sidebar.threads.contains(where: { $0.id == thread.id && !$0.archived }) else { return }
                     store.selectSecondaryThread(thread.id)
                     if store.secondaryThreadId == thread.id { onSelectSecondSession() }
                 }
-                .disabled(store.selectedThreadId == thread.id)
+                .disabled(store.selectedThreadId == thread.id || store.displayedSelectedThreadId == thread.id)
             }
             Button("Open in New Window") {
                 openWindow(

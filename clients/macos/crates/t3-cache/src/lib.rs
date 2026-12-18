@@ -256,6 +256,24 @@ impl CacheStore {
         database_migration: Option<u32>,
     ) -> Result<(), CacheError> {
         let payload_json = serde_json::to_string(snapshot)?;
+        self.save_shell_json(
+            environment_id,
+            snapshot.snapshot_sequence,
+            server_version,
+            database_migration,
+            &payload_json,
+        )
+    }
+
+    /// Saves a pre-serialized shell snapshot so JSON encoding can run without holding the cache mutex.
+    pub fn save_shell_json(
+        &mut self,
+        environment_id: &str,
+        snapshot_sequence: u64,
+        server_version: &str,
+        database_migration: Option<u32>,
+        payload_json: &str,
+    ) -> Result<(), CacheError> {
         let now = now_millis();
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -270,7 +288,7 @@ impl CacheStore {
                payload_json = excluded.payload_json",
             params![
                 environment_id,
-                snapshot.snapshot_sequence as i64,
+                snapshot_sequence as i64,
                 server_version,
                 database_migration.map(i64::from),
                 now,
@@ -316,6 +334,29 @@ impl CacheStore {
         latest_local_turn_ordinal: Option<i64>,
     ) -> Result<(), CacheError> {
         let payload_json = serde_json::to_string(projection)?;
+        self.save_thread_json(
+            environment_id,
+            thread_id,
+            snapshot_sequence,
+            &payload_json,
+            has_more_history,
+            history_cursor,
+            latest_local_turn_ordinal,
+        )
+    }
+
+    /// Saves a pre-serialized thread projection so JSON encoding can run without holding the cache mutex.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_thread_json(
+        &mut self,
+        environment_id: &str,
+        thread_id: &str,
+        snapshot_sequence: u64,
+        payload_json: &str,
+        has_more_history: bool,
+        history_cursor: Option<&str>,
+        latest_local_turn_ordinal: Option<i64>,
+    ) -> Result<(), CacheError> {
         let now = now_millis();
         let max_keep = self.max_cached_threads as i64;
         let tx = self.conn.transaction()?;
