@@ -14,6 +14,7 @@ struct ThreadFamilySheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let threadId: String
+    var isSecondary: Bool = false
 
     @State private var nodes: [ThreadFamilyNode] = []
     @State private var isLoading = true
@@ -85,12 +86,12 @@ struct ThreadFamilySheet: View {
                         Spacer()
                         if !node.isCurrent {
                             Button("Open") {
-                                store.selectThread(node.id)
+                                store.openRelatedThread(node.id, secondary: isSecondary)
                                 dismiss()
                             }
                             .controlSize(.small)
-                            Button("Split") {
-                                store.selectSecondaryThread(node.id)
+                            Button(isSecondary ? "Primary" : "Split") {
+                                store.openRelatedThread(node.id, secondary: !isSecondary)
                                 dismiss()
                             }
                             .controlSize(.small)

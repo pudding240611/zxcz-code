@@ -113,10 +113,62 @@ enum CodeSyntaxHighlighter {
         "true", "false", "null", "nil", "None", "True", "False", "undefined", "NaN",
     ]
 
+    private struct CacheKey: Hashable {
+        let code: String
+        let language: String
+        let isDark: Bool
+    }
+
+    private final class HighlightCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var map: [CacheKey: AttributedString] = [:]
+        private var order: [CacheKey] = []
+        private let maxEntries = 180
+
+        func get(_ key: CacheKey) -> AttributedString? {
+            lock.lock()
+            defer { lock.unlock() }
+            return map[key]
+        }
+
+        func set(_ value: AttributedString, for key: CacheKey) {
+            lock.lock()
+            defer { lock.unlock() }
+            if map[key] == nil {
+                if map.count >= maxEntries, let oldest = order.first {
+                    order.removeFirst()
+                    map.removeValue(forKey: oldest)
+                }
+                order.append(key)
+            }
+            map[key] = value
+        }
+    }
+
+    private static let cache = HighlightCacheBox()
+
     static func highlight(
         _ code: String,
         language: String?,
         colorScheme: ColorScheme = .dark
+    ) -> AttributedString {
+        let key = CacheKey(
+            code: code,
+            language: (language ?? "").lowercased(),
+            isDark: colorScheme == .dark
+        )
+        if let cached = cache.get(key) {
+            return cached
+        }
+        let result = computeHighlight(code, language: language, colorScheme: colorScheme)
+        cache.set(result, for: key)
+        return result
+    }
+
+    private static func computeHighlight(
+        _ code: String,
+        language: String?,
+        colorScheme: ColorScheme
     ) -> AttributedString {
         let palette = Palette.forScheme(colorScheme)
         let fam = family(for: language)

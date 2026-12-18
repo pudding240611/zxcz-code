@@ -8,16 +8,22 @@ struct DecodedServerSettings: Equatable, Sendable {
 
     private let bools: [String: Bool]
     private let strings: [String: String]
+    private let ints: [String: Int]
     private let nestedBools: [String: [String: Bool]]
+    private let nestedStrings: [String: [String: String]]
 
     init(
         bools: [String: Bool] = [:],
         strings: [String: String] = [:],
-        nestedBools: [String: [String: Bool]] = [:]
+        ints: [String: Int] = [:],
+        nestedBools: [String: [String: Bool]] = [:],
+        nestedStrings: [String: [String: String]] = [:]
     ) {
         self.bools = bools
         self.strings = strings
+        self.ints = ints
         self.nestedBools = nestedBools
+        self.nestedStrings = nestedStrings
     }
 
     static func decode(json raw: String?) -> DecodedServerSettings {
@@ -28,25 +34,41 @@ struct DecodedServerSettings: Equatable, Sendable {
         }
         var bools: [String: Bool] = [:]
         var strings: [String: String] = [:]
+        var ints: [String: Int] = [:]
         var nestedBools: [String: [String: Bool]] = [:]
+        var nestedStrings: [String: [String: String]] = [:]
         for (key, value) in dict {
             if let boolValue = Self.exactBool(value) {
                 bools[key] = boolValue
+            } else if let intValue = value as? Int {
+                ints[key] = intValue
             } else if let stringValue = value as? String {
                 strings[key] = stringValue
             } else if let nested = value as? [String: Any] {
                 var childBools: [String: Bool] = [:]
+                var childStrings: [String: String] = [:]
                 for (nestedKey, nestedValue) in nested {
                     if let boolValue = Self.exactBool(nestedValue) {
                         childBools[nestedKey] = boolValue
+                    } else if let stringValue = nestedValue as? String {
+                        childStrings[nestedKey] = stringValue
                     }
                 }
                 if !childBools.isEmpty {
                     nestedBools[key] = childBools
                 }
+                if !childStrings.isEmpty {
+                    nestedStrings[key] = childStrings
+                }
             }
         }
-        return DecodedServerSettings(bools: bools, strings: strings, nestedBools: nestedBools)
+        return DecodedServerSettings(
+            bools: bools,
+            strings: strings,
+            ints: ints,
+            nestedBools: nestedBools,
+            nestedStrings: nestedStrings
+        )
     }
 
     // JSONSerialization boxes both Bool and numeric values as NSNumber on Darwin.
@@ -74,8 +96,16 @@ struct DecodedServerSettings: Equatable, Sendable {
         strings[key]
     }
 
+    func int(_ key: String) -> Int? {
+        ints[key]
+    }
+
     func nestedBool(_ parent: String, key: String, fallback: Bool) -> Bool {
         nestedBools[parent]?[key] ?? fallback
+    }
+
+    func nestedString(_ parent: String, key: String) -> String? {
+        nestedStrings[parent]?[key]
     }
 }
 

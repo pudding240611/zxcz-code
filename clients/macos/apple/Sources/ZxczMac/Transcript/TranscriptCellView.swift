@@ -66,10 +66,53 @@ final class TranscriptCopyButton: NSButton {
 
 class TranscriptBaseCellView: NSTableCellView {
     override var isFlipped: Bool { true }
+    private var highlightBackdrop: NSView?
+    private var isSearchHighlighted = false
 
     func contentRect() -> NSRect {
         let w = TranscriptLayoutMetrics.contentWidth(forTableWidth: bounds.width)
         return NSRect(x: TranscriptLayoutMetrics.contentX(forCellWidth: bounds.width, contentWidth: w), y: 0, width: w, height: bounds.height)
+    }
+
+    func applySearchHighlight(_ highlighted: Bool, style: TranscriptRenderStyle) {
+        isSearchHighlighted = highlighted
+        if highlighted {
+            let backdrop: NSView
+            if let existing = highlightBackdrop {
+                backdrop = existing
+            } else {
+                let v = NSView()
+                addSubview(v, positioned: .below, relativeTo: subviews.first)
+                highlightBackdrop = v
+                backdrop = v
+            }
+            backdrop.isHidden = false
+            Self.styleLayer(
+                backdrop,
+                bg: style.accentNSColor.withAlphaComponent(0.10),
+                border: style.accentNSColor.withAlphaComponent(0.65),
+                borderWidth: 1.2,
+                radius: 10,
+                isDark: style.isDark
+            )
+            needsLayout = true
+        } else {
+            highlightBackdrop?.isHidden = true
+        }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isSearchHighlighted = false
+        highlightBackdrop?.isHidden = true
+    }
+
+    override func layout() {
+        super.layout()
+        if isSearchHighlighted, let backdrop = highlightBackdrop {
+            let content = contentRect()
+            backdrop.frame = NSRect(x: max(4, content.minX - 6), y: 0, width: min(bounds.width - 8, content.width + 12), height: bounds.height)
+        }
     }
 
     static func styleLayer(_ view: NSView, bg: NSColor?, border: NSColor? = nil, borderWidth: CGFloat = 0, radius: CGFloat = 0, isDark: Bool) {
@@ -148,24 +191,57 @@ class TranscriptHoverCopyCellView: TranscriptBaseCellView {
 final class TranscriptUserCellView: TranscriptHoverCopyCellView {
     private let bubbleView = TranscriptFlippedView()
     private let textView = TranscriptBaseCellView.makeProseTextView()
+    private let reuseButton = NSButton(frame: .zero)
     private var attributed = NSAttributedString()
+    private var onReusePrompt: ((String) -> Void)?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         self.identifier = identifier
         addSubview(bubbleView); bubbleView.addSubview(textView); installCopyButton()
+        reuseButton.wantsLayer = true
+        reuseButton.isBordered = false
+        reuseButton.setButtonType(.momentaryChange)
+        reuseButton.imagePosition = .imageOnly
+        reuseButton.layer?.cornerRadius = 5
+        reuseButton.image = NSImage(systemSymbolName: "arrow.uturn.left", accessibilityDescription: "Reuse prompt")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
+        reuseButton.contentTintColor = .secondaryLabelColor
+        reuseButton.toolTip = "Edit / reuse in composer"
+        reuseButton.target = self
+        reuseButton.action = #selector(handleReuse)
+        reuseButton.isHidden = true
+        addSubview(reuseButton)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
-    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle) {
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        onReusePrompt = nil
+        reuseButton.isHidden = true
+    }
+
+    override func syncCopyVisibility() {
+        super.syncCopyVisibility()
+        reuseButton.isHidden = copyButton.isHidden || onReusePrompt == nil
+    }
+
+    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle, onReusePrompt: ((String) -> Void)? = nil) {
+        self.onReusePrompt = onReusePrompt
         let content = TranscriptRowRenderer.combinedBody(for: row)
         copyableText = content
         attributed = TranscriptRowRenderer.styledText(content.isEmpty ? " " : content, font: .systemFont(ofSize: CGFloat(style.proseFontSize)), color: .labelColor, lineSpacing: 3.5)
         textView.textStorage?.setAttributedString(attributed)
         Self.styleLayer(bubbleView, bg: NSColor(style.theme.userBubbleBg), border: NSColor(style.theme.userBubbleBorder), borderWidth: 0.8, radius: 16, isDark: style.isDark)
+        reuseButton.layer?.backgroundColor = TranscriptRowRenderer.resolvedCGColor(NSColor.controlBackgroundColor.withAlphaComponent(style.isDark ? 0.85 : 0.92), isDark: style.isDark)
         copyButton.configure(text: content, isDark: style.isDark)
         syncCopyVisibility(); needsLayout = true
+    }
+
+    @objc private func handleReuse() {
+        guard !copyableText.isEmpty else { return }
+        onReusePrompt?(copyableText)
     }
 
     override func layout() {
@@ -183,7 +259,10 @@ final class TranscriptUserCellView: TranscriptHoverCopyCellView {
         bubbleView.frame = NSRect(x: bubbleX, y: M.userBubbleTopPadding, width: bubbleW, height: bubbleH)
         textView.frame = NSRect(x: M.userBubblePaddingH, y: M.userBubblePaddingV, width: bubbleW - M.userBubblePaddingH * 2, height: textH)
         textView.textContainer?.containerSize = NSSize(width: textView.frame.width, height: .greatestFiniteMagnitude)
-        copyButton.frame = NSRect(x: max(content.minX, bubbleX - 28), y: M.userBubbleTopPadding + bubbleH - 26, width: 22, height: 22)
+        let copyX = max(content.minX, bubbleX - 28)
+        let actionY = M.userBubbleTopPadding + bubbleH - 26
+        copyButton.frame = NSRect(x: copyX, y: actionY, width: 22, height: 22)
+        reuseButton.frame = NSRect(x: max(content.minX, copyX - 26), y: actionY, width: 22, height: 22)
     }
 }
 
@@ -378,6 +457,9 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
     private let cardView = TranscriptFlippedView()
     private let headerIcon = TranscriptBaseCellView.makeSymbolView()
     private let headerLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 11.5, weight: .semibold), color: .secondaryLabelColor)
+    private let bottomCopyButton = TranscriptCopyButton(frame: .zero)
+    private let forkButton = NSButton(frame: .zero)
+    private let timestampLabel = TranscriptBaseCellView.makeLabel(font: .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular), color: .tertiaryLabelColor)
 
     private(set) var segmentViews: [NSView] = []
     private(set) var segmentConfigureCount = 0
@@ -388,10 +470,12 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
     private var appliedOwnerGeneration: UInt64 = 0
     private var cachedSegmentHeights: [CGFloat] = []
     private var cachedHeightsWidth: CGFloat = -1
-    private var isPlan = false, showHeader = false
+    private var isPlan = false, showHeader = false, showBottomActionBar = false
+    private var currentRunId: String?
+    private var onForkResponse: ((String, String?) -> Void)?
     private var currentStyle: TranscriptRenderStyle?
     private weak var currentRenderCache: TranscriptRenderCache?
-    private var lastKey: (itemId: String, contentHash: UInt64, style: TranscriptRenderStyle, generation: UInt64)?
+    private var lastKey: (itemId: String, contentHash: UInt64, style: TranscriptRenderStyle, generation: UInt64, showBar: Bool)?
 
     var hasPlaceholderCodeCard: Bool {
         segmentViews.contains { ($0 as? TranscriptCodeCardView)?.isShowingPlainPlaceholder == true }
@@ -409,7 +493,21 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         super.init(frame: .zero)
         self.identifier = identifier
         addSubview(cardView)
-        ([headerIcon, headerLabel] as [NSView]).forEach { cardView.addSubview($0) }
+        ([headerIcon, headerLabel, bottomCopyButton, forkButton, timestampLabel] as [NSView]).forEach { cardView.addSubview($0) }
+        bottomCopyButton.isHidden = true
+        forkButton.wantsLayer = true
+        forkButton.isBordered = false
+        forkButton.setButtonType(.momentaryChange)
+        forkButton.imagePosition = .imageOnly
+        forkButton.layer?.cornerRadius = 5
+        forkButton.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "Fork thread")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
+        forkButton.contentTintColor = .secondaryLabelColor
+        forkButton.toolTip = "Fork new thread from this response"
+        forkButton.target = self
+        forkButton.action = #selector(handleFork)
+        forkButton.isHidden = true
+        timestampLabel.isHidden = true
         installCopyButton()
     }
 
@@ -422,9 +520,29 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         appliedSegmentStyle = nil
         appliedOwnerItemId = nil
         appliedOwnerGeneration = 0
+        showBottomActionBar = false
+        currentRunId = nil
+        onForkResponse = nil
+        bottomCopyButton.reset()
+        bottomCopyButton.isHidden = true
+        forkButton.isHidden = true
+        timestampLabel.isHidden = true
         for view in segmentViews {
             (view as? TranscriptCodeCardView)?.resetForReuse()
         }
+    }
+
+    override func syncCopyVisibility() {
+        if showBottomActionBar {
+            copyButton.isHidden = true
+        } else {
+            super.syncCopyVisibility()
+        }
+    }
+
+    @objc private func handleFork() {
+        guard !copyableText.isEmpty else { return }
+        onForkResponse?(copyableText, currentRunId)
     }
 
     func configure(
@@ -433,22 +551,29 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         renderMarkdown: (String, String) -> [FfiRenderedBlock],
         renderCache: TranscriptRenderCache,
         ownerGeneration: UInt64 = 0,
-        allowSyncHighlight: Bool = true
+        allowSyncHighlight: Bool = true,
+        onForkResponse: ((String, String?) -> Void)? = nil,
+        formattedTimestamp: String? = nil
     ) {
+        let wantBar = onForkResponse != nil && !entry.row.streaming && entry.hasNonEmptyBody
+        self.onForkResponse = onForkResponse
+        self.currentRunId = entry.row.runId
         if let lastKey,
            lastKey.itemId == entry.itemId,
            lastKey.contentHash == entry.contentHash,
            lastKey.style == style,
            lastKey.generation == ownerGeneration,
+           lastKey.showBar == wantBar,
            !hasPlaceholderCodeCard {
+            updateTimestamp(formattedTimestamp)
             return
         }
-        lastKey = (entry.itemId, entry.contentHash, style, ownerGeneration)
+        lastKey = (entry.itemId, entry.contentHash, style, ownerGeneration, wantBar)
         currentStyle = style
         currentRenderCache = renderCache
         cachedHeightsWidth = -1
 
-        applyChrome(row: entry.row, style: style)
+        applyChrome(row: entry.row, style: style, showBar: wantBar, formattedTimestamp: formattedTimestamp)
         segments = TranscriptRowRenderer.buildAssistantSegments(entry: entry, style: style, renderMarkdown: renderMarkdown, renderCache: renderCache)
         rebuildSegmentViews(
             style: style,
@@ -465,12 +590,17 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         style: TranscriptRenderStyle,
         renderCache: TranscriptRenderCache,
         ownerGeneration: UInt64 = 0,
-        fallbackSegments: [TranscriptAssistantSegment]?
+        fallbackSegments: [TranscriptAssistantSegment]?,
+        onForkResponse: ((String, String?) -> Void)? = nil,
+        formattedTimestamp: String? = nil
     ) {
+        let wantBar = onForkResponse != nil && !entry.row.streaming && entry.hasNonEmptyBody
+        self.onForkResponse = onForkResponse
+        self.currentRunId = entry.row.runId
         lastKey = nil
         currentStyle = style
         currentRenderCache = renderCache
-        applyChrome(row: entry.row, style: style)
+        applyChrome(row: entry.row, style: style, showBar: wantBar, formattedTimestamp: formattedTimestamp)
         if appliedOwnerGeneration == ownerGeneration,
            appliedOwnerItemId == entry.itemId,
            appliedSegmentStyle == style,
@@ -500,10 +630,30 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         needsLayout = true
     }
 
-    private func applyChrome(row: FfiTranscriptRow, style: TranscriptRenderStyle) {
+    private func updateTimestamp(_ ts: String?) {
+        if showBottomActionBar, let ts, !ts.isEmpty {
+            if timestampLabel.stringValue != ts || timestampLabel.isHidden {
+                timestampLabel.stringValue = ts
+                timestampLabel.isHidden = false
+                needsLayout = true
+            }
+        } else if !timestampLabel.isHidden {
+            timestampLabel.stringValue = ""
+            timestampLabel.isHidden = true
+        }
+    }
+
+    private func applyChrome(row: FfiTranscriptRow, style: TranscriptRenderStyle, showBar: Bool, formattedTimestamp: String?) {
         isPlan = row.itemType == "proposed_plan"; showHeader = isPlan || row.streaming
+        showBottomActionBar = showBar
         copyableText = TranscriptRowRenderer.combinedBody(for: row)
         copyButton.configure(text: copyableText, isDark: style.isDark)
+        bottomCopyButton.configure(text: copyableText, isDark: style.isDark)
+        bottomCopyButton.layer?.backgroundColor = NSColor.clear.cgColor
+        forkButton.layer?.backgroundColor = NSColor.clear.cgColor
+        bottomCopyButton.isHidden = !showBar
+        forkButton.isHidden = !showBar
+        updateTimestamp(formattedTimestamp)
         syncCopyVisibility()
         if isPlan {
             Self.styleLayer(cardView, bg: style.accentNSColor.withAlphaComponent(0.06), border: style.accentNSColor.withAlphaComponent(0.22), borderWidth: 0.8, radius: 12, isDark: style.isDark)
@@ -632,6 +782,20 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
                 view.frame = NSRect(x: inset, y: y + 4, width: innerW, height: 0.7)
             }
             y += h
+        }
+        if showBottomActionBar {
+            let barY = y + M.assistantActionBarGap
+            bottomCopyButton.frame = NSRect(x: inset, y: barY + 1, width: 22, height: 22)
+            forkButton.frame = NSRect(x: inset + 26, y: barY + 1, width: 22, height: 22)
+            if !timestampLabel.isHidden {
+                timestampLabel.sizeToFit()
+                timestampLabel.frame = NSRect(
+                    x: inset + 54,
+                    y: barY + (M.assistantActionBarHeight - timestampLabel.frame.height) / 2,
+                    width: min(120, timestampLabel.frame.width),
+                    height: timestampLabel.frame.height
+                )
+            }
         }
         copyButton.frame = NSRect(x: content.maxX - 24, y: M.assistantPaddingV + 2, width: 22, height: 22)
     }
@@ -1018,6 +1182,597 @@ final class TranscriptErrorCellView: TranscriptBaseCellView {
             let y = M.errorCardPadding + M.errorTitleHeight + M.errorBodyGap
             bodyTextView.frame = NSRect(x: textX, y: y, width: textW, height: max(16, cardView.frame.height - y - M.errorCardPadding))
             bodyTextView.textContainer?.containerSize = NSSize(width: textW, height: .greatestFiniteMagnitude)
+        }
+    }
+}
+
+final class TranscriptSubagentCellView: TranscriptBaseCellView {
+    private let headerBg = TranscriptFlippedView(), headerButton = NSButton()
+    private let avatarCircle = TranscriptFlippedView(), avatarIcon = TranscriptBaseCellView.makeSymbolView()
+    private let statusDot = NSView()
+    private let titleLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 13, weight: .semibold), color: .labelColor)
+    private let previewLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 12, weight: .regular), color: .secondaryLabelColor)
+    private let statusLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 12, weight: .regular), color: .secondaryLabelColor)
+    private let timeLabel = TranscriptBaseCellView.makeLabel(font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular), color: .tertiaryLabelColor)
+    private let chevronView = TranscriptBaseCellView.makeSymbolView()
+
+    private let drawerBox = TranscriptFlippedView(), drawerScroll = TranscriptPassthroughScrollView()
+    private let drawerTextView = TranscriptBaseCellView.makeProseTextView()
+    private let openThreadButton = NSButton(frame: .zero)
+
+    private var itemId = "", expanded = false
+    private var childThreadId: String?
+    private var hasPreview = false
+    private var drawerNaturalH: CGFloat = 40
+    private var onToggleExpand: ((String) -> Void)?
+    private var onOpenChildThread: ((String) -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        addSubview(headerBg); addSubview(drawerBox); addSubview(openThreadButton)
+        avatarCircle.addSubview(avatarIcon)
+        ([avatarCircle, statusDot, titleLabel, previewLabel, statusLabel, timeLabel, chevronView] as [NSView]).forEach { headerBg.addSubview($0) }
+        headerButton.isBordered = false; headerButton.title = ""; headerButton.target = self; headerButton.action = #selector(handleToggle)
+        headerBg.addSubview(headerButton)
+
+        drawerBox.wantsLayer = true; drawerBox.layer?.masksToBounds = true
+        drawerScroll.hasVerticalScroller = true; drawerScroll.hasHorizontalScroller = false
+        drawerScroll.autohidesScrollers = true; drawerScroll.drawsBackground = false; drawerScroll.borderType = .noBorder
+        drawerScroll.documentView = drawerTextView
+        drawerBox.addSubview(drawerScroll)
+
+        openThreadButton.bezelStyle = .rounded
+        openThreadButton.controlSize = .small
+        openThreadButton.title = "Open Subagent Thread"
+        openThreadButton.image = NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
+        openThreadButton.imagePosition = .imageLeading
+        openThreadButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        openThreadButton.target = self
+        openThreadButton.action = #selector(handleOpenChild)
+        openThreadButton.isHidden = true
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        childThreadId = nil
+        onToggleExpand = nil
+        onOpenChildThread = nil
+        openThreadButton.isHidden = true
+    }
+
+    func configure(
+        entry: TranscriptRowEntry,
+        style: TranscriptRenderStyle,
+        expanded: Bool,
+        formattedTimestamp: String?,
+        onToggleExpand: @escaping (String) -> Void,
+        onOpenChildThread: ((String) -> Void)?
+    ) {
+        let row = entry.row
+        itemId = row.itemId
+        self.expanded = expanded
+        self.onToggleExpand = onToggleExpand
+        self.onOpenChildThread = onOpenChildThread
+
+        let meta = TranscriptRowRenderer.parseSubagentMeta(row.detail)
+        childThreadId = meta.childThreadId
+
+        let rawTitle = (row.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleText = rawTitle.isEmpty ? "Subagent" : rawTitle
+        let primaryText = (row.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = primaryText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        hasPreview = !preview.isEmpty
+
+        let statusRaw = (!meta.outcome.isEmpty ? meta.outcome : (row.status ?? "")).lowercased()
+        let statusText: String
+        let dotColor: NSColor
+        switch statusRaw {
+        case "failed", "error":
+            statusText = "Failed"; dotColor = .systemRed
+        case "cancelled", "interrupted", "stopped":
+            statusText = "Stopped"; dotColor = .secondaryLabelColor
+        case "running", "pending", "waiting", "in_progress", "inprogress":
+            statusText = "Running"; dotColor = NSColor(Color(red: 0.36, green: 0.72, blue: 0.98))
+        case "updated":
+            statusText = "Updated"; dotColor = .systemOrange
+        default:
+            statusText = "Finished"; dotColor = NSColor(Color(red: 0.24, green: 0.78, blue: 0.50))
+        }
+
+        let driverLower = meta.driver.lowercased()
+        let titleLower = titleText.lowercased()
+        let avatarSymbol: String
+        let avatarFg: NSColor
+        let avatarBg: NSColor
+        if driverLower.contains("claude") || titleLower.hasPrefix("claude") {
+            let c = NSColor(Color(red: 0.93, green: 0.49, blue: 0.33))
+            avatarSymbol = "asterisk"; avatarFg = c; avatarBg = c.withAlphaComponent(0.14)
+        } else if driverLower.contains("codex") || driverLower.contains("openai") || titleLower.hasPrefix("codex") {
+            avatarSymbol = "hurricane"; avatarFg = NSColor.labelColor.withAlphaComponent(0.9); avatarBg = NSColor.labelColor.withAlphaComponent(0.08)
+        } else if driverLower.contains("antigravity") || driverLower.contains("gemini") || titleLower.hasPrefix("gemini") {
+            let c = NSColor(Color(red: 0.56, green: 0.66, blue: 0.99))
+            avatarSymbol = "sparkles"; avatarFg = c; avatarBg = c.withAlphaComponent(0.14)
+        } else {
+            avatarSymbol = "cpu"; avatarFg = .secondaryLabelColor; avatarBg = NSColor.secondaryLabelColor.withAlphaComponent(0.12)
+        }
+
+        Self.styleLayer(avatarCircle, bg: avatarBg, border: NSColor.separatorColor.withAlphaComponent(0.55), borderWidth: 0.7, radius: 13, isDark: style.isDark)
+        Self.setSymbol(avatarIcon, name: avatarSymbol, size: 12, weight: .semibold, color: avatarFg)
+        Self.styleLayer(statusDot, bg: dotColor, border: NSColor(style.theme.bgApp), borderWidth: 1.5, radius: 4, isDark: style.isDark)
+        Self.styleLayer(headerBg, bg: expanded ? NSColor.labelColor.withAlphaComponent(style.isDark ? 0.04 : 0.035) : nil, radius: 8, isDark: style.isDark)
+
+        titleLabel.stringValue = titleText
+        previewLabel.stringValue = preview
+        previewLabel.isHidden = !hasPreview
+        statusLabel.stringValue = statusText
+        statusLabel.textColor = statusText == "Failed" ? .systemRed : .secondaryLabelColor
+        if let ts = formattedTimestamp, !ts.isEmpty {
+            timeLabel.stringValue = ts
+            timeLabel.isHidden = false
+        } else {
+            timeLabel.stringValue = ""
+            timeLabel.isHidden = true
+        }
+        Self.setSymbol(chevronView, name: expanded ? "chevron.down" : "chevron.right", size: 9.5, weight: .semibold, color: .tertiaryLabelColor)
+        headerButton.setAccessibilityLabel(titleText)
+
+        drawerBox.isHidden = !expanded
+        openThreadButton.isHidden = !(expanded && childThreadId != nil && onOpenChildThread != nil)
+        if expanded {
+            let out = NSMutableAttributedString()
+            if !primaryText.isEmpty {
+                out.append(TranscriptRowRenderer.styledText(primaryText, font: .systemFont(ofSize: 12.5), color: .labelColor, lineSpacing: 3.5))
+            }
+            if let extra = meta.extraBody, !extra.isEmpty {
+                if out.length > 0 { out.append(NSAttributedString(string: "\n\n")) }
+                out.append(TranscriptRowRenderer.styledText("Task Prompt\n", font: .systemFont(ofSize: 10.5, weight: .semibold), color: .tertiaryLabelColor, lineSpacing: 2))
+                out.append(TranscriptRowRenderer.styledText(extra, font: .systemFont(ofSize: 12), color: .secondaryLabelColor, lineSpacing: 3))
+            }
+            if out.length == 0 {
+                out.append(TranscriptRowRenderer.styledText("No output yet.", font: .systemFont(ofSize: 12), color: .tertiaryLabelColor, lineSpacing: 3))
+            }
+            drawerTextView.textStorage?.setAttributedString(out)
+            drawerTextView.textContainerInset = NSSize(width: TranscriptLayoutMetrics.subagentDrawerPaddingH, height: TranscriptLayoutMetrics.subagentDrawerPaddingV)
+            Self.styleLayer(drawerBox, bg: NSColor(style.theme.bgSurface).withAlphaComponent(0.65), border: NSColor(style.theme.borderSubtle), borderWidth: 0.7, radius: 9, isDark: style.isDark)
+        }
+        needsLayout = true
+    }
+
+    @objc private func handleToggle() { onToggleExpand?(itemId) }
+    @objc private func handleOpenChild() {
+        guard let childThreadId else { return }
+        onOpenChildThread?(childThreadId)
+    }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect(), M = TranscriptLayoutMetrics.self
+        let headerH = M.subagentCollapsedHeight
+        headerBg.frame = NSRect(x: content.minX, y: 0, width: content.width, height: headerH)
+        headerButton.frame = headerBg.bounds
+
+        avatarCircle.frame = NSRect(x: 8, y: floor((headerH - 26) / 2), width: 26, height: 26)
+        avatarIcon.frame = NSRect(x: 6, y: 6, width: 14, height: 14)
+        statusDot.frame = NSRect(x: avatarCircle.frame.maxX - 6, y: avatarCircle.frame.minY - 1, width: 8, height: 8)
+
+        var rightX = headerBg.bounds.width - 10
+        chevronView.frame = NSRect(x: rightX - 10, y: floor((headerH - 11) / 2), width: 10, height: 11)
+        rightX -= 18
+        if !timeLabel.isHidden {
+            timeLabel.sizeToFit()
+            let tw = min(64, timeLabel.frame.width)
+            timeLabel.frame = NSRect(x: rightX - tw, y: floor((headerH - timeLabel.frame.height) / 2), width: tw, height: timeLabel.frame.height)
+            rightX -= (tw + 8)
+        }
+        statusLabel.sizeToFit()
+        let sw = min(72, statusLabel.frame.width)
+        statusLabel.frame = NSRect(x: rightX - sw, y: floor((headerH - statusLabel.frame.height) / 2), width: sw, height: statusLabel.frame.height)
+        rightX -= (sw + 10)
+
+        let textX: CGFloat = 44
+        let textW = max(60, rightX - textX)
+        if hasPreview {
+            titleLabel.frame = NSRect(x: textX, y: 7, width: textW, height: 16)
+            previewLabel.frame = NSRect(x: textX, y: 24, width: textW, height: 15)
+        } else {
+            titleLabel.frame = NSRect(x: textX, y: floor((headerH - 16) / 2), width: textW, height: 16)
+            previewLabel.frame = .zero
+        }
+
+        if expanded {
+            let y = headerH + M.subagentDrawerGap
+            let drawerX = content.minX + M.subagentDrawerLeading
+            let drawerW = max(80, content.width - M.subagentDrawerLeading)
+            let btnExtra: CGFloat = !openThreadButton.isHidden ? (M.subagentOpenButtonHeight + 8) : 0
+            let drawerH = max(36, bounds.height - y - btnExtra)
+            drawerBox.frame = NSRect(x: drawerX, y: y, width: drawerW, height: drawerH)
+            drawerScroll.frame = drawerBox.bounds
+
+            let innerW = max(60, drawerW - M.subagentDrawerPaddingH * 2)
+            let attr = drawerTextView.attributedString()
+            let measuredH = TranscriptRowRenderer.measureAttributedHeight(attr, width: innerW) + M.subagentDrawerPaddingV * 2
+            let docH = max(drawerH, measuredH)
+            drawerTextView.frame = NSRect(x: 0, y: 0, width: drawerW, height: docH)
+            drawerTextView.textContainer?.containerSize = NSSize(width: innerW, height: .greatestFiniteMagnitude)
+            drawerScroll.allowVerticalScroll = docH > drawerH + 1
+
+            if !openThreadButton.isHidden {
+                openThreadButton.sizeToFit()
+                openThreadButton.frame = NSRect(x: drawerX, y: drawerBox.frame.maxY + 6, width: min(drawerW, max(160, openThreadButton.frame.width + 12)), height: M.subagentOpenButtonHeight)
+            }
+        }
+    }
+}
+
+final class TranscriptNoticeCellView: TranscriptBaseCellView {
+    private let cardBg = TranscriptFlippedView(), headerButton = NSButton()
+    private let iconView = TranscriptBaseCellView.makeSymbolView()
+    private let titleLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 12.5, weight: .regular), color: .secondaryLabelColor)
+    private let timeLabel = TranscriptBaseCellView.makeLabel(font: .monospacedDigitSystemFont(ofSize: 11, weight: .regular), color: .quaternaryLabelColor)
+    private let chevronView = TranscriptBaseCellView.makeSymbolView()
+    private let bodyTextView = TranscriptBaseCellView.makeProseTextView()
+
+    private var itemId = "", isSystemNotice = false, expanded = false, canExpand = false
+    private var onToggleExpand: ((String) -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        addSubview(cardBg); addSubview(bodyTextView)
+        ([iconView, titleLabel, timeLabel, chevronView] as [NSView]).forEach { cardBg.addSubview($0) }
+        headerButton.isBordered = false; headerButton.title = ""; headerButton.target = self; headerButton.action = #selector(handleToggle)
+        cardBg.addSubview(headerButton)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(
+        entry: TranscriptRowEntry,
+        style: TranscriptRenderStyle,
+        expanded: Bool,
+        formattedTimestamp: String?,
+        onToggleExpand: @escaping (String) -> Void
+    ) {
+        let row = entry.row
+        itemId = row.itemId
+        self.expanded = expanded
+        self.onToggleExpand = onToggleExpand
+        isSystemNotice = row.itemType == "system_notice"
+
+        if isSystemNotice {
+            canExpand = false
+            Self.styleLayer(cardBg, bg: NSColor.secondaryLabelColor.withAlphaComponent(0.08), radius: 8, isDark: style.isDark)
+            Self.setSymbol(iconView, name: "info.circle", size: 11.5, color: .secondaryLabelColor)
+            titleLabel.isHidden = true; timeLabel.isHidden = true; chevronView.isHidden = true; headerButton.isEnabled = false
+            let text = TranscriptRowRenderer.combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines)
+            bodyTextView.isHidden = text.isEmpty
+            if !text.isEmpty {
+                bodyTextView.textStorage?.setAttributedString(TranscriptRowRenderer.styledText(text, font: .systemFont(ofSize: 12), color: .secondaryLabelColor, lineSpacing: 3))
+            }
+        } else {
+            Self.styleLayer(cardBg, bg: nil, isDark: style.isDark)
+            let sym = row.itemType == "fork" ? "arrow.triangle.branch" : "bell"
+            Self.setSymbol(iconView, name: sym, size: 11.5, color: NSColor.secondaryLabelColor.withAlphaComponent(0.75))
+            let rawTitle = (row.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = (row.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = !rawTitle.isEmpty ? rawTitle : (TranscriptRowRenderer.firstNonEmptyLine(of: body) ?? "Update")
+            canExpand = !body.isEmpty && body != title
+            titleLabel.isHidden = false; titleLabel.stringValue = title
+            if let ts = formattedTimestamp, !ts.isEmpty {
+                timeLabel.stringValue = ts; timeLabel.isHidden = false
+            } else {
+                timeLabel.stringValue = ""; timeLabel.isHidden = true
+            }
+            chevronView.isHidden = !canExpand
+            if canExpand { Self.setSymbol(chevronView, name: expanded ? "chevron.down" : "chevron.right", size: 9, weight: .semibold, color: .tertiaryLabelColor) }
+            headerButton.isEnabled = canExpand
+            let showBody = expanded && canExpand
+            bodyTextView.isHidden = !showBody
+            if showBody {
+                bodyTextView.textStorage?.setAttributedString(TranscriptRowRenderer.styledText(body, font: .systemFont(ofSize: 12), color: .secondaryLabelColor, lineSpacing: 3))
+            }
+        }
+        needsLayout = true
+    }
+
+    @objc private func handleToggle() { if canExpand { onToggleExpand?(itemId) } }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect(), M = TranscriptLayoutMetrics.self
+        if isSystemNotice {
+            cardBg.frame = NSRect(x: content.minX, y: 0, width: content.width, height: bounds.height)
+            iconView.frame = NSRect(x: M.noticeCardPaddingH, y: M.noticeCardPaddingV + 2, width: 14, height: 14)
+            let tx = content.minX + M.noticeCardPaddingH + 22
+            let tw = max(60, content.maxX - tx - M.noticeCardPaddingH)
+            bodyTextView.frame = NSRect(x: tx, y: M.noticeCardPaddingV, width: tw, height: max(16, bounds.height - M.noticeCardPaddingV * 2))
+            bodyTextView.textContainer?.containerSize = NSSize(width: tw, height: .greatestFiniteMagnitude)
+        } else {
+            let h = M.noticeCollapsedHeight
+            cardBg.frame = NSRect(x: content.minX, y: 0, width: content.width, height: h)
+            headerButton.frame = cardBg.bounds
+            iconView.frame = NSRect(x: 6, y: floor((h - 14) / 2), width: 14, height: 14)
+            var rightX = cardBg.bounds.width - 8
+            if !chevronView.isHidden {
+                chevronView.frame = NSRect(x: rightX - 10, y: floor((h - 11) / 2), width: 10, height: 11)
+                rightX -= 16
+            }
+            if !timeLabel.isHidden {
+                timeLabel.sizeToFit()
+                let tw = min(64, timeLabel.frame.width)
+                timeLabel.frame = NSRect(x: rightX - tw, y: floor((h - timeLabel.frame.height) / 2), width: tw, height: timeLabel.frame.height)
+                rightX -= (tw + 8)
+            }
+            titleLabel.frame = NSRect(x: 28, y: floor((h - 16) / 2), width: max(40, rightX - 28), height: 16)
+            if expanded && canExpand {
+                let y = h + 4
+                let tx = content.minX + 28
+                let tw = max(60, content.maxX - tx - 4)
+                bodyTextView.frame = NSRect(x: tx, y: y, width: tw, height: max(16, bounds.height - y - 4))
+                bodyTextView.textContainer?.containerSize = NSSize(width: tw, height: .greatestFiniteMagnitude)
+            }
+        }
+    }
+}
+
+private final class TranscriptWorkStepRowView: NSView {
+    override var isFlipped: Bool { true }
+    private let statusIcon = TranscriptBaseCellView.makeSymbolView()
+    private let stepIcon = TranscriptBaseCellView.makeSymbolView()
+    private let titleLabel = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 11.5, weight: .medium), color: .labelColor, lineBreakMode: .byTruncatingMiddle)
+    private let previewLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 11.5, weight: .regular), color: .tertiaryLabelColor)
+    private var hasPreview = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        ([statusIcon, stepIcon, titleLabel, previewLabel] as [NSView]).forEach { addSubview($0) }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle, isHighlighted: Bool) {
+        if isHighlighted {
+            TranscriptBaseCellView.styleLayer(self, bg: style.accentNSColor.withAlphaComponent(0.12), border: style.accentNSColor.withAlphaComponent(0.65), borderWidth: 1.0, radius: 6, isDark: style.isDark)
+        } else {
+            TranscriptBaseCellView.styleLayer(self, bg: nil, isDark: style.isDark)
+        }
+
+        if row.itemType == "reasoning" {
+            TranscriptBaseCellView.setSymbol(statusIcon, name: row.streaming ? "ellipsis.circle" : "brain.head.profile", size: 10.5, weight: .medium, color: row.streaming ? style.accentNSColor : .secondaryLabelColor)
+            stepIcon.isHidden = true
+            titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+            titleLabel.textColor = .secondaryLabelColor
+            titleLabel.stringValue = row.streaming ? "Thinking…" : "Thought"
+            let preview = TranscriptRowRenderer.previewLine(for: row, maxCharacters: 180) ?? ""
+            hasPreview = !preview.isEmpty
+            previewLabel.stringValue = preview
+            previewLabel.isHidden = !hasPreview
+        } else {
+            let statusLower = (row.status ?? "").lowercased()
+            if row.streaming || ["running", "in_progress", "pending"].contains(statusLower) {
+                TranscriptBaseCellView.setSymbol(statusIcon, name: "circle.inset.filled", size: 10, weight: .semibold, color: style.accentNSColor)
+            } else if ["failed", "error", "denied"].contains(statusLower) {
+                TranscriptBaseCellView.setSymbol(statusIcon, name: "xmark.circle.fill", size: 10.5, color: .systemRed)
+            } else {
+                TranscriptBaseCellView.setSymbol(statusIcon, name: "checkmark.circle", size: 10.5, color: NSColor.secondaryLabelColor.withAlphaComponent(0.75))
+            }
+            let app = TranscriptRowRenderer.toolAppearance(for: row)
+            stepIcon.isHidden = false
+            TranscriptBaseCellView.setSymbol(stepIcon, name: app.symbol, size: 11, color: app.iconColor)
+            titleLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
+            titleLabel.textColor = .labelColor
+            titleLabel.stringValue = app.label
+            let preview = TranscriptRowRenderer.previewLine(for: row, maxCharacters: 140)
+            if let preview, !preview.isEmpty, preview != app.label {
+                hasPreview = true
+                previewLabel.stringValue = preview
+                previewLabel.isHidden = false
+            } else {
+                hasPreview = false
+                previewLabel.stringValue = ""
+                previewLabel.isHidden = true
+            }
+        }
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let h = bounds.height
+        var x: CGFloat = 6
+        statusIcon.frame = NSRect(x: x, y: floor((h - 12) / 2), width: 12, height: 12); x += 18
+        if !stepIcon.isHidden {
+            stepIcon.frame = NSRect(x: x, y: floor((h - 12) / 2), width: 13, height: 12); x += 18
+        }
+        let maxRight = bounds.width - 8
+        titleLabel.sizeToFit()
+        let maxTitleW = hasPreview ? min(titleLabel.frame.width, max(80, (maxRight - x) * 0.58)) : max(40, maxRight - x)
+        titleLabel.frame = NSRect(x: x, y: floor((h - titleLabel.frame.height) / 2), width: maxTitleW, height: titleLabel.frame.height)
+        x = titleLabel.frame.maxX + 8
+        if hasPreview && x < maxRight - 20 {
+            previewLabel.frame = NSRect(x: x, y: floor((h - 15) / 2), width: maxRight - x, height: 15)
+        } else {
+            previewLabel.frame = .zero
+        }
+    }
+}
+
+final class TranscriptWorkGroupCellView: TranscriptBaseCellView {
+    private let headerBg = TranscriptFlippedView(), headerButton = NSButton()
+    private let leadIcon = TranscriptBaseCellView.makeSymbolView()
+    private let summaryLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 13, weight: .regular), color: .secondaryLabelColor)
+    private let metaLabel = TranscriptBaseCellView.makeLabel(font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular), color: .tertiaryLabelColor)
+    private let chevronView = TranscriptBaseCellView.makeSymbolView()
+    private let livePreviewLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 12, weight: .regular), color: .secondaryLabelColor)
+
+    private let leftRail = NSView()
+    private let drawerScroll = TranscriptPassthroughScrollView()
+    private let drawerDoc = TranscriptFlippedView()
+    private var stepViews: [TranscriptWorkStepRowView] = []
+
+    private var groupId = "", expanded = false, showLivePreview = false
+    private var stepCount = 0
+    private var lastGroupId: String?
+    private var onToggleExpand: ((String) -> Void)?
+
+    var drawerClipHeightForTesting: CGFloat { drawerScroll.contentView.bounds.height }
+    var drawerAllowsVerticalScrollForTesting: Bool { drawerScroll.allowVerticalScroll }
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        addSubview(headerBg); addSubview(livePreviewLabel); addSubview(leftRail); addSubview(drawerScroll)
+        ([leadIcon, summaryLabel, metaLabel, chevronView] as [NSView]).forEach { headerBg.addSubview($0) }
+        headerButton.isBordered = false; headerButton.title = ""; headerButton.target = self; headerButton.action = #selector(handleToggle)
+        headerBg.addSubview(headerButton)
+
+        drawerScroll.hasVerticalScroller = true; drawerScroll.hasHorizontalScroller = false
+        drawerScroll.autohidesScrollers = true; drawerScroll.drawsBackground = false; drawerScroll.borderType = .noBorder
+        drawerScroll.documentView = drawerDoc
+        livePreviewLabel.isHidden = true
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        lastGroupId = nil
+        onToggleExpand = nil
+        drawerScroll.contentView.scroll(to: .zero)
+        drawerScroll.reflectScrolledClipView(drawerScroll.contentView)
+    }
+
+    func configure(
+        entry: TranscriptRowEntry,
+        style: TranscriptRenderStyle,
+        expanded: Bool,
+        highlightedRowId: ExactItemID?,
+        onToggleExpand: @escaping (String) -> Void
+    ) {
+        guard let info = entry.workGroup else { return }
+        groupId = info.groupId
+        self.expanded = expanded
+        self.onToggleExpand = onToggleExpand
+        stepCount = info.rows.count
+
+        if lastGroupId != info.groupId {
+            lastGroupId = info.groupId
+            drawerScroll.contentView.scroll(to: .zero)
+            drawerScroll.reflectScrolledClipView(drawerScroll.contentView)
+        }
+
+        if info.isWorking {
+            Self.setSymbol(leadIcon, name: "circle.inset.filled", size: 11, weight: .semibold, color: style.accentNSColor)
+            summaryLabel.textColor = .labelColor
+            summaryLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        } else {
+            Self.setSymbol(leadIcon, name: info.isReasoningOnly ? "brain.head.profile" : "wrench.and.screwdriver", size: 11.5, color: NSColor.secondaryLabelColor.withAlphaComponent(0.70))
+            summaryLabel.textColor = .secondaryLabelColor
+            summaryLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        }
+        summaryLabel.stringValue = info.summaryText
+
+        var metaParts: [String] = []
+        if !info.isWorking && info.rows.count > 1 {
+            metaParts.append("· \(info.rows.count) steps")
+        }
+        if let dur = info.durationLabel {
+            metaParts.append("· \(dur)")
+        }
+        let metaText = metaParts.joined(separator: " ")
+        metaLabel.stringValue = metaText
+        metaLabel.isHidden = metaText.isEmpty
+
+        Self.setSymbol(chevronView, name: expanded ? "chevron.down" : "chevron.right", size: 9.5, weight: .semibold, color: .tertiaryLabelColor)
+        headerButton.setAccessibilityLabel(info.summaryText)
+
+        showLivePreview = info.isWorking && !expanded && (info.latestPreview?.isEmpty == false)
+        livePreviewLabel.isHidden = !showLivePreview
+        livePreviewLabel.stringValue = info.latestPreview ?? ""
+
+        leftRail.isHidden = !expanded
+        drawerScroll.isHidden = !expanded
+        if expanded {
+            Self.styleLayer(leftRail, bg: NSColor.separatorColor.withAlphaComponent(0.40), radius: 1, isDark: style.isDark)
+            let targetScrollerStyle: NSScroller.Style = style.legacyScrollers ? .legacy : NSScroller.preferredScrollerStyle
+            if drawerScroll.scrollerStyle != targetScrollerStyle {
+                drawerScroll.scrollerStyle = targetScrollerStyle
+            }
+            while stepViews.count < info.rows.count {
+                let v = TranscriptWorkStepRowView(frame: .zero)
+                drawerDoc.addSubview(v)
+                stepViews.append(v)
+            }
+            for (idx, step) in info.rows.enumerated() {
+                let v = stepViews[idx]
+                v.isHidden = false
+                v.configure(row: step, style: style, isHighlighted: highlightedRowId == ExactItemID(step.itemId))
+            }
+            if stepViews.count > info.rows.count {
+                for idx in info.rows.count..<stepViews.count {
+                    stepViews[idx].isHidden = true
+                }
+            }
+        }
+        needsLayout = true
+    }
+
+    @objc private func handleToggle() { onToggleExpand?(groupId) }
+
+    override func layout() {
+        super.layout()
+        let content = contentRect(), M = TranscriptLayoutMetrics.self
+        let h = M.workGroupHeaderHeight
+        headerBg.frame = NSRect(x: content.minX, y: 0, width: content.width, height: h)
+        headerButton.frame = headerBg.bounds
+
+        leadIcon.frame = NSRect(x: 4, y: floor((h - 14) / 2), width: 14, height: 14)
+        var x: CGFloat = 24
+        let maxHeaderX = headerBg.bounds.width - 18
+
+        summaryLabel.sizeToFit()
+        let sumW = min(summaryLabel.frame.width, max(60, maxHeaderX - x - (metaLabel.isHidden ? 16 : 90)))
+        summaryLabel.frame = NSRect(x: x, y: floor((h - summaryLabel.frame.height) / 2), width: sumW, height: summaryLabel.frame.height)
+        x = summaryLabel.frame.maxX + 6
+
+        if !metaLabel.isHidden && x < maxHeaderX - 24 {
+            metaLabel.sizeToFit()
+            let mw = min(metaLabel.frame.width, max(0, maxHeaderX - x - 16))
+            metaLabel.frame = NSRect(x: x, y: floor((h - metaLabel.frame.height) / 2), width: mw, height: metaLabel.frame.height)
+            x = metaLabel.frame.maxX + 6
+        } else {
+            metaLabel.frame = .zero
+        }
+        chevronView.frame = NSRect(x: min(x, maxHeaderX), y: floor((h - 11) / 2), width: 10, height: 11)
+
+        if showLivePreview {
+            livePreviewLabel.frame = NSRect(x: content.minX + 24, y: h, width: max(60, content.width - 28), height: M.workGroupLivePreviewHeight)
+        } else {
+            livePreviewLabel.frame = .zero
+        }
+
+        if expanded {
+            let drawerY = h + M.workGroupDrawerGap
+            let drawerH = max(M.workGroupStepRowHeight, bounds.height - drawerY)
+            leftRail.frame = NSRect(x: content.minX + 9, y: drawerY + 3, width: 1.2, height: max(12, drawerH - 6))
+            let scrollX = content.minX + 18
+            let scrollW = max(80, content.width - 18)
+            drawerScroll.frame = NSRect(x: scrollX, y: drawerY, width: scrollW, height: drawerH)
+
+            let naturalH = CGFloat(max(1, stepCount)) * M.workGroupStepRowHeight + M.workGroupExpandedPaddingV * 2
+            let docH = max(drawerH, naturalH)
+            drawerDoc.frame = NSRect(x: 0, y: 0, width: scrollW, height: docH)
+            drawerScroll.allowVerticalScroll = naturalH > drawerH + 1
+
+            for idx in 0..<stepCount where idx < stepViews.count {
+                let y = M.workGroupExpandedPaddingV + CGFloat(idx) * M.workGroupStepRowHeight
+                stepViews[idx].frame = NSRect(x: 0, y: y, width: max(40, scrollW - 10), height: M.workGroupStepRowHeight)
+            }
         }
     }
 }

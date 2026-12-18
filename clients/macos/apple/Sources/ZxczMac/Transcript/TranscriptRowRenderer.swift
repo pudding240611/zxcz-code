@@ -8,14 +8,25 @@ enum TranscriptLayoutMetrics {
     static let userBubblePaddingH: CGFloat = 14, userBubblePaddingV: CGFloat = 9, userBubbleTopPadding: CGFloat = 6
     static let planCardPadding: CGFloat = 14, assistantPaddingV: CGFloat = 2
     static let assistantHeaderHeight: CGFloat = 18, assistantHeaderGap: CGFloat = 8, assistantSegmentSpacing: CGFloat = 9
+    static let assistantActionBarHeight: CGFloat = 24, assistantActionBarGap: CGFloat = 6
     static let quoteRailWidth: CGFloat = 2.5, quoteRailGap: CGFloat = 10, quotePaddingV: CGFloat = 2, thematicBreakHeight: CGFloat = 9
     static let codeHeaderHeight: CGFloat = 30, codeSeparatorHeight: CGFloat = 1
     static let codePaddingH: CGFloat = 12, codePaddingV: CGFloat = 10, codeGutterPaddingH: CGFloat = 10, codeDrawerMaxHeight: CGFloat = 280
     static let thinkingHeaderHeight: CGFloat = 22, thinkingExpandedGap: CGFloat = 6, thinkingExpandedBottomPad: CGFloat = 4
     static let thinkingRailLeading: CGFloat = 4, thinkingRailWidth: CGFloat = 2, thinkingRailGap: CGFloat = 10
     static let toolHeaderHeight: CGFloat = 28, toolDrawerLeading: CGFloat = 18, toolDrawerGap: CGFloat = 6
+    static let subagentCollapsedHeight: CGFloat = 46, subagentDrawerLeading: CGFloat = 34, subagentDrawerGap: CGFloat = 6
+    static let subagentDrawerPaddingH: CGFloat = 12, subagentDrawerPaddingV: CGFloat = 10, subagentDrawerMaxHeight: CGFloat = 260, subagentOpenButtonHeight: CGFloat = 26
+    static let noticeCollapsedHeight: CGFloat = 26, noticeCardPaddingH: CGFloat = 10, noticeCardPaddingV: CGFloat = 7
+    static let workGroupHeaderHeight: CGFloat = 28, workGroupLivePreviewHeight: CGFloat = 22, workGroupDrawerGap: CGFloat = 4
+    static let workGroupStepRowHeight: CGFloat = 26, workGroupExpandedMaxHeight: CGFloat = 320, workGroupExpandedPaddingV: CGFloat = 4
     static let checkpointHeight: CGFloat = 20
     static let errorCardPadding: CGFloat = 11, errorIconColumnWidth: CGFloat = 24, errorTitleHeight: CGFloat = 17, errorBodyGap: CGFloat = 4
+
+    static func workGroupExpandedBodyHeight(stepCount: Int) -> CGFloat {
+        let natural = CGFloat(max(1, stepCount)) * workGroupStepRowHeight + workGroupExpandedPaddingV * 2
+        return min(workGroupExpandedMaxHeight, max(workGroupStepRowHeight + workGroupExpandedPaddingV * 2, natural))
+    }
 
     static func contentWidth(forTableWidth tableWidth: CGFloat) -> CGFloat {
         let usable = tableWidth > 1 ? tableWidth : (maxColumnWidth + horizontalMargin * 2)
@@ -210,6 +221,23 @@ struct TranscriptHeightCacheKey: Hashable {
     let width: Int
     let fontScale: TranscriptFontScale
     let expanded: Bool
+    let showActionBar: Bool
+
+    init(
+        itemId: String,
+        contentHash: UInt64,
+        width: Int,
+        fontScale: TranscriptFontScale,
+        expanded: Bool,
+        showActionBar: Bool = false
+    ) {
+        self.itemId = itemId
+        self.contentHash = contentHash
+        self.width = width
+        self.fontScale = fontScale
+        self.expanded = expanded
+        self.showActionBar = showActionBar
+    }
 }
 
 /// Bounded O(1) LRU height cache indexed by `(itemId, contentHash, width, fontScale, expanded)`.
@@ -491,7 +519,7 @@ final class TranscriptRenderCache {
 
     func hasPreparedContent(for entry: TranscriptRowEntry, style: TranscriptRenderStyle, expanded: Bool) -> Bool {
         switch TranscriptRowKind.classify(entry.row) {
-        case .checkpoint, .user, .error, .thinking:
+        case .checkpoint, .user, .error, .thinking, .subagent, .notice, .workGroup:
             return true
         case .tool:
             guard expanded, entry.hasNonEmptyBody else { return true }
@@ -768,10 +796,255 @@ struct TranscriptRowEstimateMetrics {
     }
 }
 
+struct TranscriptSubagentMeta: Equatable {
+    let driver: String
+    let childThreadId: String?
+    let outcome: String
+    let extraBody: String?
+}
+
+struct TranscriptWorkGroupInfo {
+    let groupId: String
+    let rows: [FfiTranscriptRow]
+    let rowExactIds: Set<ExactItemID>
+    let isTrailingLiveRun: Bool
+    let isWorking: Bool
+    let summaryText: String
+    let durationLabel: String?
+    let latestPreview: String?
+    let isReasoningOnly: Bool
+    let contentHash: UInt64
+
+    static func isWorkItemType(_ itemType: String) -> Bool {
+        switch itemType {
+        case "user_message",
+             "assistant_message",
+             "proposed_plan",
+             "subagent",
+             "notification",
+             "thread_created",
+             "fork",
+             "error",
+             "system_notice",
+             "__work_group__":
+            return false
+        default:
+            return true
+        }
+    }
+
+    static func make(rows: [FfiTranscriptRow], isTrailingLiveRun: Bool) -> TranscriptWorkGroupInfo {
+        let first = rows[0]
+        let groupId = "__wg__:\(first.itemId)"
+        var exactIds = Set<ExactItemID>(minimumCapacity: rows.count)
+        var isWorking = isTrailingLiveRun
+        var toolCount = 0
+        var commands = 0, edits = 0, reads = 0, searches = 0, others = 0
+        var latestReasoningPreview: String?
+        var latestToolLabel: String?
+        var startDate: Date?
+        var endDate: Date?
+
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        let prime: UInt64 = 0x0000_0100_0000_01b3
+        h ^= isTrailingLiveRun ? 0x33 : 0x66; h &*= prime
+
+        for r in rows {
+            exactIds.insert(ExactItemID(r.itemId))
+            let rowHash = TranscriptRowDiff.contentHash(for: r)
+            var v = rowHash.littleEndian
+            withUnsafeBytes(of: &v) { raw in for b in raw { h ^= UInt64(b); h &*= prime } }
+            for b in r.itemId.utf8 { h ^= UInt64(b); h &*= prime }
+            h ^= 0xfe; h &*= prime
+
+            if !isWorking {
+                if r.streaming {
+                    isWorking = true
+                } else {
+                    let st = (r.status ?? "").lowercased()
+                    if st == "running" || st == "pending" || st == "in_progress" || st == "inprogress" || st == "waiting" {
+                        isWorking = true
+                    }
+                }
+            }
+            if startDate == nil, let iso = r.createdAt ?? r.updatedAt {
+                startDate = TranscriptRowRenderer.parseISODate(iso)
+            }
+            if let iso = r.updatedAt ?? r.createdAt, let d = TranscriptRowRenderer.parseISODate(iso) {
+                endDate = d
+            }
+            if r.itemType == "reasoning" {
+                if let p = TranscriptRowRenderer.previewLine(for: r, maxCharacters: 160) {
+                    latestReasoningPreview = p
+                }
+            } else if r.itemType != "checkpoint" {
+                toolCount += 1
+                let lower = (r.title ?? "").lowercased()
+                if r.itemType == "command_execution" || lower.hasPrefix("ran ") {
+                    commands += 1
+                } else if r.itemType == "file_change" || lower.hasPrefix("edited ") || lower.hasPrefix("changed ") {
+                    edits += 1
+                } else if lower.hasPrefix("read ") || lower.hasPrefix("viewed ") {
+                    reads += 1
+                } else if r.itemType == "file_search" || r.itemType == "web_search" || lower.hasPrefix("searched ") {
+                    searches += 1
+                } else {
+                    others += 1
+                }
+                latestToolLabel = TranscriptRowRenderer.toolAppearance(for: r).label
+            }
+        }
+
+        h ^= h >> 30; h &*= 0xbf58_476d_1ce4_e5b9
+        h ^= h >> 27; h &*= 0x94d0_49bb_1331_11eb
+        h ^= h >> 31
+        let digest = h == 0 ? 1 : h
+
+        let durationSecs: Int? = {
+            guard let startDate, let endDate else { return nil }
+            return max(0, Int(endDate.timeIntervalSince(startDate)))
+        }()
+        let durationLabel: String? = durationSecs.flatMap { $0 >= 10 ? TranscriptRowRenderer.formatCompactDuration($0) : nil }
+
+        let summaryText: String
+        if isWorking {
+            summaryText = rows.count > 1 ? "Working · \(rows.count) steps" : "Working"
+        } else if toolCount == 0 {
+            if let secs = durationSecs, secs >= 3 {
+                summaryText = "Thought for \(TranscriptRowRenderer.formatCompactDuration(secs))"
+            } else {
+                summaryText = "Thought"
+            }
+        } else {
+            var clauses: [String] = []
+            if commands > 0 { clauses.append(commands == 1 ? "Ran 1 command" : "Ran \(commands) commands") }
+            if edits > 0 {
+                let verb = clauses.isEmpty ? "Changed" : "changed"
+                clauses.append(edits == 1 ? "\(verb) 1 file" : "\(verb) \(edits) files")
+            }
+            if reads > 0 {
+                let verb = clauses.isEmpty ? "Read" : "read"
+                clauses.append(reads == 1 ? "\(verb) 1 file" : "\(verb) \(reads) files")
+            }
+            if searches > 0 {
+                let verb = clauses.isEmpty ? "Ran" : "ran"
+                clauses.append(searches == 1 ? "\(verb) 1 search" : "\(verb) \(searches) searches")
+            }
+            if others > 0 {
+                if clauses.isEmpty { clauses.append(others == 1 ? "Used 1 tool" : "Used \(others) tools") }
+                else if others == 1 { clauses.append("used 1 tool") }
+                else { clauses.append("performed \(others) other actions") }
+            }
+            switch clauses.count {
+            case 0: summaryText = "Worked"
+            case 1: summaryText = clauses[0]
+            case 2: summaryText = "\(clauses[0]) and \(clauses[1])"
+            default: summaryText = "\(clauses.dropLast().joined(separator: ", ")), and \(clauses.last!)"
+            }
+        }
+
+        let latestPreview = latestToolLabel ?? latestReasoningPreview
+        return TranscriptWorkGroupInfo(
+            groupId: groupId,
+            rows: rows,
+            rowExactIds: exactIds,
+            isTrailingLiveRun: isTrailingLiveRun,
+            isWorking: isWorking,
+            summaryText: summaryText,
+            durationLabel: durationLabel,
+            latestPreview: latestPreview,
+            isReasoningOnly: toolCount == 0,
+            contentHash: digest
+        )
+    }
+
+    static func buildEntries(from rawRows: [FfiTranscriptRow], isThreadRunLive: Bool) -> [TranscriptRowEntry] {
+        var result: [TranscriptRowEntry] = []
+        result.reserveCapacity(rawRows.count)
+        var pending: [FfiTranscriptRow] = []
+
+        func flushPending(isTrailing: Bool) {
+            guard !pending.isEmpty else { return }
+            let info = TranscriptWorkGroupInfo.make(rows: pending, isTrailingLiveRun: isTrailing && isThreadRunLive)
+            let first = pending[0]
+            let synthetic = FfiTranscriptRow(
+                position: first.position,
+                itemId: info.groupId,
+                itemType: "__work_group__",
+                ordinal: first.ordinal,
+                runId: first.runId,
+                status: info.isWorking ? "running" : "completed",
+                streaming: info.isWorking,
+                title: info.summaryText,
+                text: info.latestPreview,
+                detail: info.durationLabel,
+                createdAt: first.createdAt,
+                updatedAt: pending.last?.updatedAt ?? first.updatedAt,
+                contentDigest: info.contentHash
+            )
+            result.append(TranscriptRowEntry(row: synthetic, contentHash: info.contentHash, workGroup: info))
+            pending.removeAll(keepingCapacity: true)
+        }
+
+        for row in rawRows {
+            if isWorkItemType(row.itemType) {
+                pending.append(row)
+            } else {
+                flushPending(isTrailing: false)
+                result.append(TranscriptRowEntry(row: row))
+            }
+        }
+        flushPending(isTrailing: true)
+        return result
+    }
+
+    static func buildEntries(from models: [ObservableTranscriptRow<FfiTranscriptRow>], isThreadRunLive: Bool) -> [TranscriptRowEntry] {
+        var result: [TranscriptRowEntry] = []
+        result.reserveCapacity(models.count)
+        var pending: [FfiTranscriptRow] = []
+
+        func flushPending(isTrailing: Bool) {
+            guard !pending.isEmpty else { return }
+            let info = TranscriptWorkGroupInfo.make(rows: pending, isTrailingLiveRun: isTrailing && isThreadRunLive)
+            let first = pending[0]
+            let synthetic = FfiTranscriptRow(
+                position: first.position,
+                itemId: info.groupId,
+                itemType: "__work_group__",
+                ordinal: first.ordinal,
+                runId: first.runId,
+                status: info.isWorking ? "running" : "completed",
+                streaming: info.isWorking,
+                title: info.summaryText,
+                text: info.latestPreview,
+                detail: info.durationLabel,
+                createdAt: first.createdAt,
+                updatedAt: pending.last?.updatedAt ?? first.updatedAt,
+                contentDigest: info.contentHash
+            )
+            result.append(TranscriptRowEntry(row: synthetic, contentHash: info.contentHash, workGroup: info))
+            pending.removeAll(keepingCapacity: true)
+        }
+
+        for model in models {
+            let row = model.row
+            if isWorkItemType(row.itemType) {
+                pending.append(row)
+            } else {
+                flushPending(isTrailing: false)
+                result.append(TranscriptRowEntry(model: model))
+            }
+        }
+        flushPending(isTrailing: true)
+        return result
+    }
+}
+
 final class TranscriptRowEntry {
     let row: FfiTranscriptRow
     let contentHash: UInt64
     let hasNonEmptyBody: Bool
+    let workGroup: TranscriptWorkGroupInfo?
     weak var observableRow: ObservableTranscriptRow<FfiTranscriptRow>?
     let observableVersion: UInt64
     private var cachedMetrics: TranscriptRowEstimateMetrics?
@@ -789,9 +1062,11 @@ final class TranscriptRowEntry {
         contentHash: UInt64? = nil,
         metrics: TranscriptRowEstimateMetrics? = nil,
         observableRow: ObservableTranscriptRow<FfiTranscriptRow>? = nil,
-        observableVersion: UInt64 = 0
+        observableVersion: UInt64 = 0,
+        workGroup: TranscriptWorkGroupInfo? = nil
     ) {
         self.row = row
+        self.workGroup = workGroup
         if let contentHash {
             self.contentHash = contentHash
         } else if row.contentDigest != 0 {
@@ -802,11 +1077,16 @@ final class TranscriptRowEntry {
         self.observableRow = observableRow
         self.observableVersion = observableVersion
         self.cachedMetrics = metrics
-        self.hasNonEmptyBody = metrics?.hasNonEmptyBody ?? TranscriptRowEstimateMetrics.containsNonWhitespace(row)
+        self.hasNonEmptyBody = workGroup != nil || (metrics?.hasNonEmptyBody ?? TranscriptRowEstimateMetrics.containsNonWhitespace(row))
     }
 
     convenience init(model: ObservableTranscriptRow<FfiTranscriptRow>) {
         self.init(row: model.row, observableRow: model, observableVersion: model.contentVersion)
+    }
+
+    func contains(exactId: ExactItemID) -> Bool {
+        if ExactItemID(row.itemId) == exactId { return true }
+        return workGroup?.rowExactIds.contains(exactId) == true
     }
 }
 
@@ -1023,6 +1303,82 @@ enum TranscriptRowDiff {
         }
         return (next, removed.isEmpty && inserted.isEmpty && updated.isEmpty ? .noChange : .incremental(removed: removed, inserted: inserted, updated: updated))
     }
+
+    static func diffEntries(
+        from old: [TranscriptRowEntry],
+        to proposed: [TranscriptRowEntry]
+    ) -> (entries: [TranscriptRowEntry], changes: TranscriptRowChangeSet) {
+        if old.isEmpty && proposed.isEmpty { return ([], .noChange) }
+        if old.isEmpty || proposed.isEmpty {
+            return (proposed, .reloadAll)
+        }
+
+        func entriesEqual(_ a: TranscriptRowEntry, _ b: TranscriptRowEntry) -> Bool {
+            guard a.itemId == b.itemId else { return false }
+            if let om = a.observableRow, let nm = b.observableRow, om === nm, a.observableVersion == b.observableVersion {
+                return true
+            }
+            if a.workGroup != nil || b.workGroup != nil {
+                return a.contentHash == b.contentHash
+            }
+            return isUnchanged(a, b.row)
+        }
+
+        if proposed.count >= old.count {
+            var updated = IndexSet()
+            var next: [TranscriptRowEntry] = []
+            next.reserveCapacity(proposed.count)
+            var prefixIdsMatch = true
+            for i in 0..<old.count {
+                if old[i].itemId != proposed[i].itemId {
+                    prefixIdsMatch = false
+                    break
+                }
+                if entriesEqual(old[i], proposed[i]) {
+                    next.append(old[i])
+                } else {
+                    updated.insert(i)
+                    next.append(proposed[i])
+                }
+            }
+            if prefixIdsMatch {
+                for i in old.count..<proposed.count { next.append(proposed[i]) }
+                let inserted = proposed.count > old.count ? IndexSet(integersIn: old.count..<proposed.count) : IndexSet()
+                return (next, inserted.isEmpty && updated.isEmpty ? .noChange : .incremental(removed: IndexSet(), inserted: inserted, updated: updated))
+            }
+        }
+
+        let oldIds = old.map(\.itemId), newIds = proposed.map(\.itemId)
+        if Set(oldIds).count != oldIds.count || Set(newIds).count != newIds.count {
+            return (proposed, .reloadAll)
+        }
+        var removed = IndexSet(), inserted = IndexSet()
+        for change in newIds.difference(from: oldIds) {
+            switch change {
+            case .remove(let offset, _, _): removed.insert(offset)
+            case .insert(let offset, _, _): inserted.insert(offset)
+            }
+        }
+        if removed.count + inserted.count > max(64, max(old.count, proposed.count) / 2) {
+            let oldById = Dictionary(uniqueKeysWithValues: old.map { ($0.itemId, $0) })
+            let next = proposed.map { cand -> TranscriptRowEntry in
+                if let prev = oldById[cand.itemId], entriesEqual(prev, cand) { return prev }
+                return cand
+            }
+            return (next, .reloadAll)
+        }
+
+        var next: [TranscriptRowEntry] = [], updated = IndexSet(), oldIdx = 0
+        next.reserveCapacity(proposed.count)
+        for newIdx in 0..<proposed.count {
+            if inserted.contains(newIdx) { next.append(proposed[newIdx]); continue }
+            while oldIdx < old.count && removed.contains(oldIdx) { oldIdx += 1 }
+            if oldIdx < old.count, entriesEqual(old[oldIdx], proposed[newIdx]) { next.append(old[oldIdx]) }
+            else { updated.insert(newIdx); next.append(proposed[newIdx]) }
+            oldIdx += 1
+        }
+        return (next, removed.isEmpty && inserted.isEmpty && updated.isEmpty ? .noChange : .incremental(removed: removed, inserted: inserted, updated: updated))
+    }
 }
 
 struct TranscriptTailFollowState: Equatable {
@@ -1072,15 +1428,22 @@ struct TranscriptTailFollowState: Equatable {
 enum TranscriptRowKind: String {
     case user = "TranscriptUserCell", assistant = "TranscriptAssistantCell", thinking = "TranscriptThinkingCell"
     case tool = "TranscriptToolCell", checkpoint = "TranscriptCheckpointCell", error = "TranscriptErrorCell"
+    case subagent = "TranscriptSubagentCell", notice = "TranscriptNoticeCell", workGroup = "TranscriptWorkGroupCell"
 
     var identifier: NSUserInterfaceItemIdentifier { NSUserInterfaceItemIdentifier(rawValue) }
 
     static func classify(_ row: FfiTranscriptRow) -> TranscriptRowKind {
         switch row.itemType {
+        case "__work_group__": return .workGroup
         case "user_message": return .user
         case "assistant_message", "proposed_plan": return .assistant
         case "reasoning": return .thinking
-        case "command_execution", "file_change", "subagent": return .tool
+        case "subagent": return .subagent
+        case "notification":
+            return (row.detail ?? "").hasPrefix("__subagent__:") ? .subagent : .notice
+        case "thread_created", "fork", "system_notice":
+            return .notice
+        case "command_execution", "file_change": return .tool
         case "checkpoint": return .checkpoint
         case "error": return .error
         default: return ((row.text?.isEmpty == false) || (row.detail?.isEmpty == false)) ? .tool : .checkpoint
@@ -1159,18 +1522,83 @@ enum TranscriptRowRenderer {
         text.isEmpty ? 1 : max(1, text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count)
     }
 
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoStandardFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func parseISODate(_ raw: String?) -> Date? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return isoFractionalFormatter.date(from: raw) ?? isoStandardFormatter.date(from: raw)
+    }
+
+    static func formatCompactDuration(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        if s < 60 { return "\(s)s" }
+        let m = s / 60
+        let rem = s % 60
+        if m < 60 { return rem == 0 ? "\(m)m" : "\(m)m \(rem)s" }
+        let h = m / 60
+        let remM = m % 60
+        return remM == 0 ? "\(h)h" : "\(h)h \(remM)m"
+    }
+
+    static func parseSubagentMeta(_ detail: String?) -> TranscriptSubagentMeta {
+        guard let detail, detail.hasPrefix("__subagent__:") else {
+            let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return TranscriptSubagentMeta(driver: "", childThreadId: nil, outcome: "", extraBody: trimmed?.isEmpty == false ? trimmed : nil)
+        }
+        let lines = detail.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        let header = String(lines[0].dropFirst("__subagent__:".count))
+        let parts = header.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        let driver = parts.count > 0 ? parts[0] : ""
+        let childTid = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
+        let outcome = parts.count > 2 ? parts[2] : ""
+        let extra = lines.count > 1 ? String(lines[1]).trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        return TranscriptSubagentMeta(
+            driver: driver,
+            childThreadId: childTid,
+            outcome: outcome,
+            extraBody: extra?.isEmpty == false ? extra : nil
+        )
+    }
+
     static func toolAppearance(for row: FfiTranscriptRow) -> TranscriptToolAppearance {
+        let title = row.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerTitle = title.lowercased()
         switch row.itemType {
         case "command_execution":
-            return TranscriptToolAppearance(symbol: "terminal", iconColor: NSColor(Color(red: 0.54, green: 0.84, blue: 0.48)), label: row.title?.isEmpty == false ? row.title! : "Shell", fileStyle: nil, highlightLanguage: "bash")
+            return TranscriptToolAppearance(symbol: "terminal", iconColor: NSColor(Color(red: 0.54, green: 0.84, blue: 0.48)), label: !title.isEmpty ? title : "Shell", fileStyle: nil, highlightLanguage: "bash")
         case "file_change":
-            let path = row.title?.isEmpty == false ? row.title! : "File edit"
+            let path = !title.isEmpty ? title : "File edit"
             let fs = FileTypeStyle.forPath(path)
             return TranscriptToolAppearance(symbol: fs.symbol, iconColor: NSColor(fs.color), label: path, fileStyle: fs, highlightLanguage: "diff")
+        case "file_search":
+            return TranscriptToolAppearance(symbol: "magnifyingglass", iconColor: NSColor(Color(red: 0.45, green: 0.72, blue: 0.98)), label: !title.isEmpty ? title : "File search", fileStyle: nil, highlightLanguage: nil)
+        case "web_search":
+            return TranscriptToolAppearance(symbol: "globe", iconColor: NSColor(Color(red: 0.45, green: 0.72, blue: 0.98)), label: !title.isEmpty ? title : "Web search", fileStyle: nil, highlightLanguage: nil)
+        case "mcp_tool":
+            return TranscriptToolAppearance(symbol: "puzzlepiece.extension", iconColor: NSColor(Color(red: 0.65, green: 0.55, blue: 0.95)), label: !title.isEmpty ? title : "MCP tool", fileStyle: nil, highlightLanguage: "json")
         case "subagent":
-            return TranscriptToolAppearance(symbol: "person.2", iconColor: NSColor(Color(red: 0.75, green: 0.58, blue: 0.97)), label: row.title?.isEmpty == false ? row.title! : "Subagent", fileStyle: nil, highlightLanguage: nil)
+            return TranscriptToolAppearance(symbol: "person.2", iconColor: NSColor(Color(red: 0.75, green: 0.58, blue: 0.97)), label: !title.isEmpty ? title : "Subagent", fileStyle: nil, highlightLanguage: nil)
         default:
-            return TranscriptToolAppearance(symbol: "wrench.and.screwdriver", iconColor: .secondaryLabelColor, label: row.title?.isEmpty == false ? row.title! : row.itemType, fileStyle: nil, highlightLanguage: nil)
+            if lowerTitle.hasPrefix("read ") || lowerTitle.hasPrefix("viewed ") {
+                let path = String(title.drop(while: { $0 != " " })).trimmingCharacters(in: .whitespaces)
+                if !path.isEmpty {
+                    let fs = FileTypeStyle.forPath(path)
+                    return TranscriptToolAppearance(symbol: fs.symbol, iconColor: NSColor(fs.color), label: title, fileStyle: nil, highlightLanguage: nil)
+                }
+            } else if lowerTitle.hasPrefix("searched ") || lowerTitle.hasPrefix("grep") {
+                return TranscriptToolAppearance(symbol: "magnifyingglass", iconColor: NSColor(Color(red: 0.45, green: 0.72, blue: 0.98)), label: title, fileStyle: nil, highlightLanguage: nil)
+            }
+            return TranscriptToolAppearance(symbol: "wrench.and.screwdriver", iconColor: .secondaryLabelColor, label: !title.isEmpty ? title : row.itemType, fileStyle: nil, highlightLanguage: nil)
         }
     }
 
@@ -1196,10 +1624,35 @@ enum TranscriptRowRenderer {
     }
 
     /// True O(1) zero-allocation height estimate; fixed-height collapsed disclosures avoid scanning body text.
-    static func estimateHeight(entry: TranscriptRowEntry, contentWidth: CGFloat, style: TranscriptRenderStyle, expanded: Bool) -> CGFloat {
+    static func estimateHeight(
+        entry: TranscriptRowEntry,
+        contentWidth: CGFloat,
+        style: TranscriptRenderStyle,
+        expanded: Bool,
+        showAssistantActionBar: Bool = false
+    ) -> CGFloat {
         let M = TranscriptLayoutMetrics.self
         switch TranscriptRowKind.classify(entry.row) {
         case .checkpoint: return M.checkpointHeight
+        case .subagent:
+            guard expanded else { return M.subagentCollapsedHeight }
+            return M.subagentCollapsedHeight + M.subagentDrawerGap + min(M.subagentDrawerMaxHeight, 120)
+        case .notice:
+            if entry.row.itemType == "system_notice" {
+                let m = entry.metrics
+                let w = max(80, contentWidth - M.noticeCardPaddingH * 2 - 22)
+                return max(M.noticeCollapsedHeight, M.noticeCardPaddingV * 2 + estimateLinesHeight(m, width: w, fontSize: 12, lineSpacing: 3))
+            }
+            guard expanded, entry.hasNonEmptyBody else { return M.noticeCollapsedHeight }
+            let m = entry.metrics
+            return M.noticeCollapsedHeight + 4 + estimateLinesHeight(m, width: max(80, contentWidth - 32), fontSize: 12, lineSpacing: 3)
+        case .workGroup:
+            let wg = entry.workGroup
+            let headerH = (wg?.isWorking == true && wg?.latestPreview != nil && !expanded)
+                ? (M.workGroupHeaderHeight + M.workGroupLivePreviewHeight)
+                : M.workGroupHeaderHeight
+            guard expanded, let wg else { return headerH }
+            return headerH + M.workGroupDrawerGap + M.workGroupExpandedBodyHeight(stepCount: wg.rows.count)
         case .thinking:
             guard expanded, entry.hasNonEmptyBody else { return M.thinkingHeaderHeight }
             let m = entry.metrics
@@ -1222,9 +1675,10 @@ enum TranscriptRowRenderer {
             let isPlan = entry.row.itemType == "proposed_plan"
             let inset: CGFloat = isPlan ? M.planCardPadding : 2
             let extraHeader: CGFloat = (isPlan || entry.row.streaming) ? (M.assistantHeaderHeight + M.assistantHeaderGap) : 0
+            let actionBar: CGFloat = (showAssistantActionBar && !entry.row.streaming && entry.hasNonEmptyBody) ? (M.assistantActionBarGap + M.assistantActionBarHeight) : 0
             let perCardChrome = M.codeHeaderHeight + M.codeSeparatorHeight + M.codePaddingV * 2 + M.legacyHorizontalScrollerReserve(style.legacyScrollers)
             let codeChrome = CGFloat(m.codeBlockCount) * perCardChrome
-            return max(26, M.assistantPaddingV * 2 + inset * 2 + extraHeader + codeChrome + estimateLinesHeight(m, width: max(80, contentWidth - inset * 2), fontSize: CGFloat(style.proseFontSize), lineSpacing: 4.5))
+            return max(26, M.assistantPaddingV * 2 + inset * 2 + extraHeader + actionBar + codeChrome + estimateLinesHeight(m, width: max(80, contentWidth - inset * 2), fontSize: CGFloat(style.proseFontSize), lineSpacing: 4.5))
         }
     }
 
@@ -1235,8 +1689,22 @@ enum TranscriptRowRenderer {
         return CGFloat(lines) * (ceil(fontSize * 1.32) + lineSpacing)
     }
 
-    static func cacheKey(for entry: TranscriptRowEntry, contentWidth: CGFloat, style: TranscriptRenderStyle, expanded: Bool) -> TranscriptHeightCacheKey {
-        TranscriptHeightCacheKey(itemId: entry.itemId, contentHash: entry.contentHash, width: Int(contentWidth.rounded()), fontScale: style.fontScale, expanded: expanded)
+    static func cacheKey(
+        for entry: TranscriptRowEntry,
+        contentWidth: CGFloat,
+        style: TranscriptRenderStyle,
+        expanded: Bool,
+        showAssistantActionBar: Bool = false
+    ) -> TranscriptHeightCacheKey {
+        let isAssistant = TranscriptRowKind.classify(entry.row) == .assistant
+        return TranscriptHeightCacheKey(
+            itemId: entry.itemId,
+            contentHash: entry.contentHash,
+            width: Int(contentWidth.rounded()),
+            fontScale: style.fontScale,
+            expanded: expanded,
+            showActionBar: isAssistant && showAssistantActionBar
+        )
     }
 
     static func measureHeight(
@@ -1244,13 +1712,22 @@ enum TranscriptRowRenderer {
         contentWidth: CGFloat,
         style: TranscriptRenderStyle,
         expanded: Bool,
+        showAssistantActionBar: Bool = false,
         renderMarkdown: (String, String) -> [FfiRenderedBlock],
         heightCache: TranscriptHeightCache,
         renderCache: TranscriptRenderCache
     ) -> CGFloat {
-        let key = cacheKey(for: entry, contentWidth: contentWidth, style: style, expanded: expanded)
+        let key = cacheKey(for: entry, contentWidth: contentWidth, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
         if let cached = heightCache.height(for: key) { return cached }
-        let h = computeExactHeight(entry: entry, contentWidth: CGFloat(key.width), style: style, expanded: expanded, renderMarkdown: renderMarkdown, renderCache: renderCache)
+        let h = computeExactHeight(
+            entry: entry,
+            contentWidth: CGFloat(key.width),
+            style: style,
+            expanded: expanded,
+            showAssistantActionBar: showAssistantActionBar,
+            renderMarkdown: renderMarkdown,
+            renderCache: renderCache
+        )
         heightCache.store(h, for: key)
         return h
     }
@@ -1260,6 +1737,7 @@ enum TranscriptRowRenderer {
         contentWidth: CGFloat,
         style: TranscriptRenderStyle,
         expanded: Bool,
+        showAssistantActionBar: Bool = false,
         renderMarkdown: (String, String) -> [FfiRenderedBlock],
         renderCache: TranscriptRenderCache
     ) -> CGFloat {
@@ -1268,6 +1746,45 @@ enum TranscriptRowRenderer {
         switch TranscriptRowKind.classify(row) {
         case .checkpoint:
             return M.checkpointHeight
+        case .subagent:
+            guard expanded else { return M.subagentCollapsedHeight }
+            let meta = parseSubagentMeta(row.detail)
+            let primary = (row.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let drawerW = max(80, contentWidth - M.subagentDrawerLeading - M.subagentDrawerPaddingH * 2)
+            var innerH: CGFloat = M.subagentDrawerPaddingV * 2
+            var hasText = false
+            if !primary.isEmpty {
+                hasText = true
+                innerH += measureAttributedHeight(styledText(primary, font: .systemFont(ofSize: 12.5), color: .labelColor, lineSpacing: 3.5), width: drawerW)
+            }
+            if let extra = meta.extraBody, !extra.isEmpty {
+                if hasText { innerH += 10 }
+                innerH += 16 + measureAttributedHeight(styledText(extra, font: .systemFont(ofSize: 12), color: .secondaryLabelColor, lineSpacing: 3), width: drawerW)
+            }
+            let bodyH = min(M.subagentDrawerMaxHeight, max(36, innerH))
+            let buttonExtra: CGFloat = meta.childThreadId != nil ? (M.subagentOpenButtonHeight + 8) : 0
+            return M.subagentCollapsedHeight + M.subagentDrawerGap + bodyH + buttonExtra
+        case .notice:
+            if row.itemType == "system_notice" {
+                let text = combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return M.noticeCollapsedHeight }
+                let w = max(80, contentWidth - M.noticeCardPaddingH * 2 - 22)
+                let bodyH = measureAttributedHeight(styledText(text, font: .systemFont(ofSize: 12), color: .secondaryLabelColor, lineSpacing: 3), width: w)
+                return max(M.noticeCollapsedHeight, M.noticeCardPaddingV * 2 + bodyH)
+            }
+            let body = (row.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (row.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard expanded, !body.isEmpty, body != title else { return M.noticeCollapsedHeight }
+            let w = max(80, contentWidth - 32)
+            let bodyH = measureAttributedHeight(styledText(body, font: .systemFont(ofSize: 12), color: .secondaryLabelColor, lineSpacing: 3), width: w)
+            return M.noticeCollapsedHeight + 6 + bodyH + 4
+        case .workGroup:
+            let wg = entry.workGroup
+            let headerH = (wg?.isWorking == true && wg?.latestPreview != nil && !expanded)
+                ? (M.workGroupHeaderHeight + M.workGroupLivePreviewHeight)
+                : M.workGroupHeaderHeight
+            guard expanded, let wg else { return headerH }
+            return headerH + M.workGroupDrawerGap + M.workGroupExpandedBodyHeight(stepCount: wg.rows.count)
         case .thinking:
             guard expanded, entry.hasNonEmptyBody else { return M.thinkingHeaderHeight }
             let body = combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1309,6 +1826,9 @@ enum TranscriptRowRenderer {
             for (idx, seg) in segments.enumerated() {
                 if idx > 0 { total += M.assistantSegmentSpacing }
                 total += renderCache.segmentHeight(for: seg, innerWidth: innerW, style: style)
+            }
+            if showAssistantActionBar && !row.streaming && entry.hasNonEmptyBody {
+                total += M.assistantActionBarGap + M.assistantActionBarHeight
             }
             return max(26, total)
         }

@@ -10,27 +10,72 @@ struct TranscriptTableView: View, Equatable {
     private let staticRows: [FfiTranscriptRow]?
     private let core: T3ClientCore?
     private let customRenderMarkdown: ((String, String) -> [FfiRenderedBlock])?
+    private let highlightedRowId: ExactItemID?
+    private let isSecondary: Bool
+    private let isThreadRunLive: Bool
+    private let groupWorkItems: Bool
+    private let onReusePrompt: ((String) -> Void)?
+    private let onForkResponse: ((String, String?) -> Void)?
+    private let onOpenChildThread: ((String) -> Void)?
+    private let formatTimestamp: ((String?) -> String?)?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var prefs = MacPreferences.shared
     @State private var isPinnedToBottom = true
     @State private var scrollToLatestToken = 0
 
-    init(rowStore: ThreadRowStore<FfiTranscriptRow>, core: T3ClientCore) {
+    init(
+        rowStore: ThreadRowStore<FfiTranscriptRow>,
+        core: T3ClientCore,
+        highlightedRowId: ExactItemID? = nil,
+        isSecondary: Bool = false,
+        isThreadRunLive: Bool = false,
+        groupWorkItems: Bool = false,
+        onReusePrompt: ((String) -> Void)? = nil,
+        onForkResponse: ((String, String?) -> Void)? = nil,
+        onOpenChildThread: ((String) -> Void)? = nil,
+        formatTimestamp: ((String?) -> String?)? = nil
+    ) {
         self.rowStore = rowStore
         self.staticRows = nil
         self.core = core
         self.customRenderMarkdown = nil
+        self.highlightedRowId = highlightedRowId
+        self.isSecondary = isSecondary
+        self.isThreadRunLive = isThreadRunLive
+        self.groupWorkItems = groupWorkItems
+        self.onReusePrompt = onReusePrompt
+        self.onForkResponse = onForkResponse
+        self.onOpenChildThread = onOpenChildThread
+        self.formatTimestamp = formatTimestamp
     }
 
-    init(rows: [FfiTranscriptRow], renderMarkdown: @escaping (String, String) -> [FfiRenderedBlock]) {
+    init(
+        rows: [FfiTranscriptRow],
+        renderMarkdown: @escaping (String, String) -> [FfiRenderedBlock],
+        highlightedRowId: ExactItemID? = nil,
+        isThreadRunLive: Bool = false,
+        groupWorkItems: Bool = false
+    ) {
         self.rowStore = nil
         self.staticRows = rows
         self.core = nil
         self.customRenderMarkdown = renderMarkdown
+        self.highlightedRowId = highlightedRowId
+        self.isSecondary = false
+        self.isThreadRunLive = isThreadRunLive
+        self.groupWorkItems = groupWorkItems
+        self.onReusePrompt = nil
+        self.onForkResponse = nil
+        self.onOpenChildThread = nil
+        self.formatTimestamp = nil
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.highlightedRowId == rhs.highlightedRowId,
+              lhs.isSecondary == rhs.isSecondary,
+              lhs.isThreadRunLive == rhs.isThreadRunLive,
+              lhs.groupWorkItems == rhs.groupWorkItems else { return false }
         if let lStore = lhs.rowStore, let rStore = rhs.rowStore {
             return lStore === rStore && lhs.core === rhs.core
         }
@@ -56,6 +101,13 @@ struct TranscriptTableView: View, Equatable {
                 style: TranscriptRenderStyle.current(colorScheme: colorScheme, prefs: prefs),
                 renderMarkdown: renderFn,
                 scrollToLatestToken: scrollToLatestToken,
+                highlightedRowId: highlightedRowId,
+                isThreadRunLive: isThreadRunLive,
+                groupWorkItems: groupWorkItems,
+                onReusePrompt: onReusePrompt,
+                onForkResponse: onForkResponse,
+                onOpenChildThread: onOpenChildThread,
+                formatTimestamp: formatTimestamp,
                 onPinnedChange: { isPinnedToBottom = $0 }
             )
 
@@ -88,16 +140,30 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let style: TranscriptRenderStyle
     let renderMarkdown: (String, String) -> [FfiRenderedBlock]
     let scrollToLatestToken: Int
+    let highlightedRowId: ExactItemID?
+    let isThreadRunLive: Bool
+    let groupWorkItems: Bool
+    let onReusePrompt: ((String) -> Void)?
+    let onForkResponse: ((String, String?) -> Void)?
+    let onOpenChildThread: ((String) -> Void)?
+    let formatTimestamp: ((String?) -> String?)?
     let onPinnedChange: (Bool) -> Void
 
     func makeCoordinator() -> TranscriptTableCoordinator {
-        TranscriptTableCoordinator(
+        let coord = TranscriptTableCoordinator(
             style: style,
             renderMarkdown: renderMarkdown,
             heightCache: .shared,
             renderCache: .shared,
             onPinnedChange: onPinnedChange
         )
+        coord.groupWorkItems = groupWorkItems
+        coord.isThreadRunLive = isThreadRunLive
+        coord.onReusePrompt = onReusePrompt
+        coord.onForkResponse = onForkResponse
+        coord.onOpenChildThread = onOpenChildThread
+        coord.formatTimestamp = formatTimestamp
+        return coord
     }
 
     func makeNSView(context: Context) -> TranscriptScrollView {
@@ -121,15 +187,24 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         scrollView.documentView = tableView
         context.coordinator.attach(tableView: tableView, scrollView: scrollView)
         applyCurrentSource(to: context.coordinator)
+        context.coordinator.updateHighlightedRowId(highlightedRowId)
         return scrollView
     }
 
     func updateNSView(_ scrollView: TranscriptScrollView, context: Context) {
         _ = storeRevision
-        context.coordinator.renderMarkdown = renderMarkdown
-        context.coordinator.onPinnedChange = onPinnedChange
-        applyCurrentSource(to: context.coordinator)
-        context.coordinator.handleScrollToLatestRequest(scrollToLatestToken)
+        let coord = context.coordinator
+        coord.renderMarkdown = renderMarkdown
+        coord.onPinnedChange = onPinnedChange
+        coord.groupWorkItems = groupWorkItems
+        coord.isThreadRunLive = isThreadRunLive
+        coord.onReusePrompt = onReusePrompt
+        coord.onForkResponse = onForkResponse
+        coord.onOpenChildThread = onOpenChildThread
+        coord.formatTimestamp = formatTimestamp
+        applyCurrentSource(to: coord)
+        coord.updateHighlightedRowId(highlightedRowId)
+        coord.handleScrollToLatestRequest(scrollToLatestToken)
     }
 
     private func applyCurrentSource(to coordinator: TranscriptTableCoordinator) {
@@ -270,6 +345,14 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     weak var scrollView: NSScrollView?
     var renderMarkdown: (String, String) -> [FfiRenderedBlock]
     var onPinnedChange: ((Bool) -> Void)?
+    var groupWorkItems: Bool = false
+    var isThreadRunLive: Bool = false
+    var onReusePrompt: ((String) -> Void)?
+    var onForkResponse: ((String, String?) -> Void)?
+    var onOpenChildThread: ((String) -> Void)?
+    var formatTimestamp: ((String?) -> String?)?
+    private(set) var highlightedRowId: ExactItemID?
+    private var showAssistantActionBar: Bool { onForkResponse != nil }
 
     let heightCache: TranscriptHeightCache
     let renderCache: TranscriptRenderCache
@@ -396,7 +479,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     }
 
     var hasResolvedWidth: Bool {
-        (tableView?.bounds.width ?? 0) > 1 || (scrollView?.contentSize.width ?? 0) > 1
+        if let scrollView { return scrollView.contentSize.width > 1 }
+        return (tableView?.bounds.width ?? 0) > 1
     }
 
     func handleInitialWidthResolved(_ tableWidth: CGFloat) {
@@ -424,7 +508,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             showCodeLineNumbers: style.showCodeLineNumbers,
             legacyScrollers: legacy
         )
-        apply(rows: entries.map(\.row), style: nextStyle)
+        applyDiff(nextEntries: entries, changes: .noChange, style: nextStyle)
     }
 
     func isExpanded(for row: FfiTranscriptRow) -> Bool {
@@ -433,6 +517,74 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             return row.streaming || stickyExpandedThinkingIds.contains(row.itemId) || style.expandThinkingByDefault
         }
         return false
+    }
+
+    func isExpanded(for entry: TranscriptRowEntry) -> Bool {
+        if let override = expandedOverrides[entry.itemId] { return override }
+        if let wg = entry.workGroup, let highlightedRowId, wg.rowExactIds.contains(highlightedRowId) {
+            return true
+        }
+        return isExpanded(for: entry.row)
+    }
+
+    func updateHighlightedRowId(_ nextId: ExactItemID?) {
+        guard nextId != highlightedRowId else { return }
+        let prevId = highlightedRowId
+        highlightedRowId = nextId
+        guard let tableView, !entries.isEmpty else { return }
+
+        var affected = IndexSet()
+        var targetIdx: Int?
+        for (idx, entry) in entries.enumerated() {
+            if let prevId, entry.contains(exactId: prevId) {
+                affected.insert(idx)
+            }
+            if let nextId, entry.contains(exactId: nextId) {
+                affected.insert(idx)
+                targetIdx = idx
+            }
+        }
+        if !affected.isEmpty && tableView.numberOfColumns > 0 {
+            withProgrammaticScroll {
+                withoutAnimation {
+                    reconfigureMountedCellsAndNoteHeights(affected, in: tableView)
+                }
+            }
+        }
+        if let targetIdx {
+            scrollToRowCentered(targetIdx)
+        }
+    }
+
+    func scrollToRowCentered(_ row: Int) {
+        guard let tableView, let scrollView, row >= 0, row < entries.count else { return }
+        cancelAnimatedScroll()
+        if tailFollow.isPinnedToBottom {
+            let docH = tableView.frame.height
+            let vpH = scrollView.contentView.bounds.height
+            if docH + scrollView.contentInsets.bottom > vpH + 1 {
+                _ = tailFollow.observeScroll(
+                    visibleMaxY: 0,
+                    documentHeight: docH,
+                    viewportHeight: vpH,
+                    bottomInset: scrollView.contentInsets.bottom,
+                    isProgrammaticScroll: false,
+                    movedUp: true
+                )
+                reportPinnedIfNeeded(tailFollow.isPinnedToBottom)
+            }
+        }
+        withProgrammaticScroll {
+            tableView.tile()
+            let rect = tableView.rect(ofRow: row)
+            let vpH = scrollView.contentView.bounds.height
+            let centeredY = rect.midY - vpH / 2
+            let clampedY = min(bottomOriginY(), max(-scrollView.contentInsets.top, centeredY))
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            previousBoundsMinY = scrollView.contentView.bounds.minY
+            lastScrollMovedUp = false
+        }
     }
 
     func currentContentWidth() -> CGFloat {
@@ -448,7 +600,14 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             return
         }
         pendingInitialApply = nil
-        let (nextEntries, changes) = TranscriptRowDiff.diff(from: entries, to: next)
+        let nextEntries: [TranscriptRowEntry]
+        let changes: TranscriptRowChangeSet
+        if groupWorkItems {
+            let grouped = TranscriptWorkGroupInfo.buildEntries(from: next, isThreadRunLive: isThreadRunLive)
+            (nextEntries, changes) = TranscriptRowDiff.diffEntries(from: entries, to: grouped)
+        } else {
+            (nextEntries, changes) = TranscriptRowDiff.diff(from: entries, to: next)
+        }
         applyDiff(nextEntries: nextEntries, changes: changes, style: nextStyle)
     }
 
@@ -460,7 +619,14 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             return
         }
         pendingInitialApply = nil
-        let (nextEntries, changes) = TranscriptRowDiff.diff(from: entries, to: next)
+        let nextEntries: [TranscriptRowEntry]
+        let changes: TranscriptRowChangeSet
+        if groupWorkItems {
+            let grouped = TranscriptWorkGroupInfo.buildEntries(from: next, isThreadRunLive: isThreadRunLive)
+            (nextEntries, changes) = TranscriptRowDiff.diffEntries(from: entries, to: grouped)
+        } else {
+            (nextEntries, changes) = TranscriptRowDiff.diff(from: entries, to: next)
+        }
         applyDiff(nextEntries: nextEntries, changes: changes, style: nextStyle)
     }
 
@@ -592,15 +758,17 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     heightCache.invalidate(itemId: entry.itemId)
                     pendingRefinementItemIds.remove(entry.itemId)
                     if isInTransientLiveResize {
-                        let exp = isExpanded(for: entry.row)
+                        let exp = isExpanded(for: entry)
                         if renderCache.hasPreparedContent(for: entry, style: style, expanded: exp) {
                             transientLiveHeights[entry.itemId] = TranscriptRowRenderer.computeExactHeight(
                                 entry: entry, contentWidth: lastLiveReflowWidth, style: style, expanded: exp,
+                                showAssistantActionBar: showAssistantActionBar,
                                 renderMarkdown: guardedRenderMarkdown, renderCache: renderCache
                             )
                         } else {
                             transientLiveHeights[entry.itemId] = TranscriptRowRenderer.estimateHeight(
-                                entry: entry, contentWidth: lastLiveReflowWidth, style: style, expanded: exp
+                                entry: entry, contentWidth: lastLiveReflowWidth, style: style, expanded: exp,
+                                showAssistantActionBar: showAssistantActionBar
                             )
                             scheduleAsyncPreparation(for: entry, expanded: exp)
                         }
@@ -611,15 +779,17 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 if isInTransientLiveResize {
                     for i in inserted where i < nextEntries.count {
                         let entry = nextEntries[i]
-                        let exp = isExpanded(for: entry.row)
+                        let exp = isExpanded(for: entry)
                         if renderCache.hasPreparedContent(for: entry, style: style, expanded: exp) {
                             transientLiveHeights[entry.itemId] = TranscriptRowRenderer.computeExactHeight(
                                 entry: entry, contentWidth: lastLiveReflowWidth, style: style, expanded: exp,
+                                showAssistantActionBar: showAssistantActionBar,
                                 renderMarkdown: guardedRenderMarkdown, renderCache: renderCache
                             )
                         } else {
                             transientLiveHeights[entry.itemId] = TranscriptRowRenderer.estimateHeight(
-                                entry: entry, contentWidth: lastLiveReflowWidth, style: style, expanded: exp
+                                entry: entry, contentWidth: lastLiveReflowWidth, style: style, expanded: exp,
+                                showAssistantActionBar: showAssistantActionBar
                             )
                             scheduleAsyncPreparation(for: entry, expanded: exp)
                         }
@@ -709,8 +879,11 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             let liveOrigin = sv.contentView.layer?.presentation()?.bounds.origin ?? sv.contentView.bounds.origin
             sv.contentView.layer?.removeAllAnimations()
             withProgrammaticScroll {
-                sv.contentView.scroll(to: NSPoint(x: 0, y: liveOrigin.y))
-                sv.reflectScrolledClipView(sv.contentView)
+                withoutAnimation {
+                    sv.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: liveOrigin.y))
+                    sv.contentView.scroll(to: NSPoint(x: 0, y: liveOrigin.y))
+                    sv.reflectScrolledClipView(sv.contentView)
+                }
             }
             previousBoundsMinY = sv.contentView.bounds.minY
         }
@@ -745,15 +918,17 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         transientLiveHeights.removeAll(keepingCapacity: true)
         for row in liveRows where row < entries.count {
             let entry = entries[row]
-            let exp = isExpanded(for: entry.row)
+            let exp = isExpanded(for: entry)
             if renderCache.hasPreparedContent(for: entry, style: style, expanded: exp) {
                 transientLiveHeights[entry.itemId] = TranscriptRowRenderer.computeExactHeight(
                     entry: entry, contentWidth: liveWidth, style: style, expanded: exp,
+                    showAssistantActionBar: showAssistantActionBar,
                     renderMarkdown: guardedRenderMarkdown, renderCache: renderCache
                 )
             } else {
                 transientLiveHeights[entry.itemId] = TranscriptRowRenderer.estimateHeight(
-                    entry: entry, contentWidth: liveWidth, style: style, expanded: exp
+                    entry: entry, contentWidth: liveWidth, style: style, expanded: exp,
+                    showAssistantActionBar: showAssistantActionBar
                 )
                 scheduleAsyncPreparation(for: entry, expanded: exp)
             }
@@ -789,10 +964,11 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         let liveRows = availableAndPreparedRowIndexes(in: tableView)
         for row in liveRows where row < entries.count {
             let entry = entries[row]
-            let exp = isExpanded(for: entry.row)
+            let exp = isExpanded(for: entry)
             if renderCache.hasPreparedContent(for: entry, style: style, expanded: exp) {
                 let h = TranscriptRowRenderer.measureHeight(
                     for: entry, contentWidth: width, style: style, expanded: exp,
+                    showAssistantActionBar: showAssistantActionBar,
                     renderMarkdown: guardedRenderMarkdown, heightCache: heightCache, renderCache: renderCache
                 )
                 lastExactHeightByItemId[entry.itemId] = h
@@ -813,12 +989,13 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func toggleExpanded(itemId: String) {
         guard let idx = entries.firstIndex(where: { $0.itemId == itemId }) else { return }
-        let nextExpanded = !isExpanded(for: entries[idx].row)
+        let nextExpanded = !isExpanded(for: entries[idx])
         expandedOverrides[itemId] = nextExpanded
         lastExactHeightByItemId.removeValue(forKey: itemId)
         guard let tableView, tableView.numberOfColumns > 0 else { return }
         let h = TranscriptRowRenderer.measureHeight(
             for: entries[idx], contentWidth: currentContentWidth(), style: style, expanded: nextExpanded,
+            showAssistantActionBar: showAssistantActionBar,
             renderMarkdown: guardedRenderMarkdown, heightCache: heightCache, renderCache: renderCache
         )
         lastExactHeightByItemId[itemId] = h
@@ -884,12 +1061,12 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         guard row >= 0, row < entries.count else { return 24 }
         let entry = entries[row]
         if let liveH = transientLiveHeights[entry.itemId] { return liveH }
-        let expanded = isExpanded(for: entry.row)
+        let expanded = isExpanded(for: entry)
         let width = currentContentWidth()
         if isInTransientLiveResize {
-            return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded)
+            return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
         }
-        let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded)
+        let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
         if let cached = heightCache.height(for: key) {
             lastExactHeightByItemId[entry.itemId] = cached
             return cached
@@ -900,6 +1077,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             if renderCache.hasPreparedContent(for: entry, style: style, expanded: expanded) {
                 let exact = TranscriptRowRenderer.computeExactHeight(
                     entry: entry, contentWidth: CGFloat(key.width), style: style, expanded: expanded,
+                    showAssistantActionBar: showAssistantActionBar,
                     renderMarkdown: guardedRenderMarkdown, renderCache: renderCache
                 )
                 heightCache.store(exact, for: key)
@@ -909,40 +1087,44 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             if let prevExact = lastExactHeightByItemId[entry.itemId] {
                 return prevExact
             }
-            return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded)
+            return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
         }
 
-        let isFixedOrCheap = kind == .checkpoint || (!expanded && (kind == .tool || kind == .thinking))
+        let isFixedOrCheap = kind == .checkpoint
+            || kind == .workGroup
+            || (!expanded && (kind == .tool || kind == .thinking || kind == .subagent || (kind == .notice && entry.row.itemType != "system_notice")))
         let isNearTail = entries.count <= Self.smallThreadThreshold || row >= entries.count - Self.exactTailWindow
         if isFixedOrCheap || isNearTail {
             let exact = TranscriptRowRenderer.computeExactHeight(
                 entry: entry, contentWidth: CGFloat(key.width), style: style, expanded: expanded,
+                showAssistantActionBar: showAssistantActionBar,
                 renderMarkdown: guardedRenderMarkdown, renderCache: renderCache
             )
             heightCache.store(exact, for: key)
             lastExactHeightByItemId[entry.itemId] = exact
             return exact
         }
-        return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded)
+        return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard row >= 0, row < entries.count else { return nil }
         let entry = entries[row], item = entry.row
-        let expanded = isExpanded(for: item)
+        let expanded = isExpanded(for: entry)
         let width = currentContentWidth()
         let prepared = renderCache.hasPreparedContent(for: entry, style: style, expanded: expanded)
         if !prepared {
             scheduleAsyncPreparation(for: entry, expanded: expanded)
         } else if !isInTransientLiveResize {
-            let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded)
+            let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
             if heightCache.peek(for: key) == nil {
                 let currentRect = tableView.rect(ofRow: row)
                 let currentRowH = currentRect.height > 0
                     ? max(0, currentRect.height - tableView.intercellSpacing.height)
-                    : TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded)
+                    : TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
                 let exact = TranscriptRowRenderer.computeExactHeight(
                     entry: entry, contentWidth: CGFloat(key.width), style: style, expanded: expanded,
+                    showAssistantActionBar: showAssistantActionBar,
                     renderMarkdown: guardedRenderMarkdown, renderCache: renderCache
                 )
                 heightCache.store(exact, for: key)
@@ -953,11 +1135,15 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             }
         }
 
+        let isHighlighted = highlightedRowId.map { $0 == ExactItemID(item.itemId) } ?? false
+        let formattedTs = formatTimestamp?(item.updatedAt ?? item.createdAt)
         let kind = TranscriptRowKind.classify(item), id = kind.identifier
         switch kind {
         case .user:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptUserCellView) ?? TranscriptUserCellView(identifier: id)
-            cell.configure(row: item, style: style); return cell
+            cell.configure(row: item, style: style, onReusePrompt: onReusePrompt)
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return cell
         case .assistant:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptAssistantCellView) ?? TranscriptAssistantCellView(identifier: id)
             if prepared {
@@ -967,7 +1153,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     renderMarkdown: guardedRenderMarkdown,
                     renderCache: renderCache,
                     ownerGeneration: sessionGeneration,
-                    allowSyncHighlight: false
+                    allowSyncHighlight: false,
+                    onForkResponse: onForkResponse,
+                    formattedTimestamp: formattedTs
                 )
                 recordSessionFallbackSegments(cell.segments, forItemId: entry.itemId)
                 if cell.hasPlaceholderCodeCard {
@@ -979,22 +1167,67 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     style: style,
                     renderCache: renderCache,
                     ownerGeneration: sessionGeneration,
-                    fallbackSegments: fallbackSegmentsForSession(itemId: entry.itemId)
+                    fallbackSegments: fallbackSegmentsForSession(itemId: entry.itemId),
+                    onForkResponse: onForkResponse,
+                    formattedTimestamp: formattedTs
                 )
             }
+            cell.applySearchHighlight(isHighlighted, style: style)
             return cell
         case .thinking:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptThinkingCellView) ?? TranscriptThinkingCellView(identifier: id)
-            cell.configure(entry: entry, style: style, expanded: expanded, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
+            cell.configure(entry: entry, style: style, expanded: expanded, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) })
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return cell
         case .tool:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptToolCellView) ?? TranscriptToolCellView(identifier: id)
-            cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, allowSyncHighlight: false, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
+            cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, allowSyncHighlight: false, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) })
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return cell
+        case .subagent:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptSubagentCellView) ?? TranscriptSubagentCellView(identifier: id)
+            cell.configure(
+                entry: entry,
+                style: style,
+                expanded: expanded,
+                formattedTimestamp: formattedTs,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) },
+                onOpenChildThread: onOpenChildThread
+            )
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return cell
+        case .notice:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptNoticeCellView) ?? TranscriptNoticeCellView(identifier: id)
+            cell.configure(
+                entry: entry,
+                style: style,
+                expanded: expanded,
+                formattedTimestamp: formattedTs,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }
+            )
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return cell
+        case .workGroup:
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptWorkGroupCellView) ?? TranscriptWorkGroupCellView(identifier: id)
+            cell.configure(
+                entry: entry,
+                style: style,
+                expanded: expanded,
+                highlightedRowId: highlightedRowId,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }
+            )
+            cell.applySearchHighlight(false, style: style)
+            return cell
         case .checkpoint:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptCheckpointCellView) ?? TranscriptCheckpointCellView(identifier: id)
-            cell.configure(row: item, style: style); return cell
+            cell.configure(row: item, style: style)
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return cell
         case .error:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptErrorCellView) ?? TranscriptErrorCellView(identifier: id)
-            cell.configure(row: item, style: style); return cell
+            cell.configure(row: item, style: style)
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return cell
         }
     }
 
@@ -1290,19 +1523,21 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 blocks: payload.blocks, highlights: payload.highlights
             )
             let entry = entries[idx]
-            let expanded = isExpanded(for: entry.row)
+            let expanded = isExpanded(for: entry)
             if isInTransientLiveResize {
                 transientLiveHeights[entry.itemId] = TranscriptRowRenderer.computeExactHeight(
                     entry: entry, contentWidth: lastLiveReflowWidth, style: style, expanded: expanded,
+                    showAssistantActionBar: showAssistantActionBar,
                     renderMarkdown: guardedRenderMarkdown, renderCache: renderCache
                 )
                 scheduleHeightRefinement(forItemId: entry.itemId)
             } else if let tableView {
-                let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded)
+                let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
                 let currentRect = tableView.rect(ofRow: idx)
                 let currentRowH = currentRect.height > 0 ? max(0, currentRect.height - tableView.intercellSpacing.height) : -1
                 let exact = TranscriptRowRenderer.computeExactHeight(
                     entry: entry, contentWidth: CGFloat(key.width), style: style, expanded: expanded,
+                    showAssistantActionBar: showAssistantActionBar,
                     renderMarkdown: guardedRenderMarkdown, renderCache: renderCache
                 )
                 heightCache.store(exact, for: key)
@@ -1335,7 +1570,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         var fallbackReload = IndexSet()
         for row in indexes where row >= 0 && row < entries.count {
             let entry = entries[row]
-            let expanded = isExpanded(for: entry.row)
+            let expanded = isExpanded(for: entry)
             let prepared = renderCache.hasPreparedContent(for: entry, style: style, expanded: expanded)
             if !prepared {
                 scheduleAsyncPreparation(for: entry, expanded: expanded)
@@ -1349,6 +1584,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             if prepared && !isInTransientLiveResize {
                 let h = TranscriptRowRenderer.measureHeight(
                     for: entry, contentWidth: width, style: style, expanded: expanded,
+                    showAssistantActionBar: showAssistantActionBar,
                     renderMarkdown: guardedRenderMarkdown, heightCache: heightCache, renderCache: renderCache
                 )
                 lastExactHeightByItemId[entry.itemId] = h
@@ -1371,10 +1607,13 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     private func configureCellInPlace(_ view: NSView, for entry: TranscriptRowEntry, expanded: Bool, prepared: Bool) -> Bool {
         let item = entry.row
+        let isHighlighted = highlightedRowId.map { $0 == ExactItemID(item.itemId) } ?? false
+        let formattedTs = formatTimestamp?(item.updatedAt ?? item.createdAt)
         switch TranscriptRowKind.classify(item) {
         case .user:
             guard let cell = view as? TranscriptUserCellView else { return false }
-            cell.configure(row: item, style: style)
+            cell.configure(row: item, style: style, onReusePrompt: onReusePrompt)
+            cell.applySearchHighlight(isHighlighted, style: style)
             return true
         case .assistant:
             guard let cell = view as? TranscriptAssistantCellView else { return false }
@@ -1385,7 +1624,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     renderMarkdown: guardedRenderMarkdown,
                     renderCache: renderCache,
                     ownerGeneration: sessionGeneration,
-                    allowSyncHighlight: false
+                    allowSyncHighlight: false,
+                    onForkResponse: onForkResponse,
+                    formattedTimestamp: formattedTs
                 )
                 recordSessionFallbackSegments(cell.segments, forItemId: entry.itemId)
                 if cell.hasPlaceholderCodeCard {
@@ -1397,25 +1638,66 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     style: style,
                     renderCache: renderCache,
                     ownerGeneration: sessionGeneration,
-                    fallbackSegments: fallbackSegmentsForSession(itemId: entry.itemId)
+                    fallbackSegments: fallbackSegmentsForSession(itemId: entry.itemId),
+                    onForkResponse: onForkResponse,
+                    formattedTimestamp: formattedTs
                 )
             }
+            cell.applySearchHighlight(isHighlighted, style: style)
             return true
         case .thinking:
             guard let cell = view as? TranscriptThinkingCellView else { return false }
             cell.configure(entry: entry, style: style, expanded: expanded, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) })
+            cell.applySearchHighlight(isHighlighted, style: style)
             return true
         case .tool:
             guard let cell = view as? TranscriptToolCellView else { return false }
             cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, allowSyncHighlight: false, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) })
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return true
+        case .subagent:
+            guard let cell = view as? TranscriptSubagentCellView else { return false }
+            cell.configure(
+                entry: entry,
+                style: style,
+                expanded: expanded,
+                formattedTimestamp: formattedTs,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) },
+                onOpenChildThread: onOpenChildThread
+            )
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return true
+        case .notice:
+            guard let cell = view as? TranscriptNoticeCellView else { return false }
+            cell.configure(
+                entry: entry,
+                style: style,
+                expanded: expanded,
+                formattedTimestamp: formattedTs,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }
+            )
+            cell.applySearchHighlight(isHighlighted, style: style)
+            return true
+        case .workGroup:
+            guard let cell = view as? TranscriptWorkGroupCellView else { return false }
+            cell.configure(
+                entry: entry,
+                style: style,
+                expanded: expanded,
+                highlightedRowId: highlightedRowId,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }
+            )
+            cell.applySearchHighlight(false, style: style)
             return true
         case .checkpoint:
             guard let cell = view as? TranscriptCheckpointCellView else { return false }
             cell.configure(row: item, style: style)
+            cell.applySearchHighlight(isHighlighted, style: style)
             return true
         case .error:
             guard let cell = view as? TranscriptErrorCellView else { return false }
             cell.configure(row: item, style: style)
+            cell.applySearchHighlight(isHighlighted, style: style)
             return true
         }
     }
@@ -1442,23 +1724,27 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     func availableAndPreparedRowIndexes(in tableView: NSTableView) -> IndexSet {
         var set = IndexSet()
+        func addRows(in rect: NSRect) {
+            let clamped = rect.intersection(tableView.bounds)
+            guard !clamped.isEmpty else { return }
+            let r = tableView.rows(in: clamped)
+            guard r.location >= 0, r.length > 0 else { return }
+            let upper = min(entries.count, r.location + r.length)
+            if r.location < upper { set.formUnion(IndexSet(integersIn: r.location..<upper)) }
+        }
         tableView.enumerateAvailableRowViews { _, row in
             if row >= 0 && row < self.entries.count { set.insert(row) }
         }
-        var rect = tableView.preparedContentRect.union(tableView.visibleRect)
+        var clipRect = NSRect.zero
         if let scrollView {
-            let clipRect = tableView.convert(scrollView.contentView.bounds, from: scrollView.contentView)
+            clipRect = tableView.convert(scrollView.contentView.bounds, from: scrollView.contentView)
                 .intersection(tableView.bounds)
-            if !clipRect.isEmpty {
-                rect = rect.isEmpty ? clipRect : rect.union(clipRect)
-            }
+            addRows(in: clipRect)
         }
-        if !rect.isEmpty {
-            let r = tableView.rows(in: rect)
-            if r.location >= 0, r.length > 0 {
-                let upper = min(entries.count, r.location + r.length)
-                if r.location < upper { set.formUnion(IndexSet(integersIn: r.location..<upper)) }
-            }
+        addRows(in: tableView.visibleRect)
+        let prepRect = tableView.preparedContentRect
+        if !prepRect.isEmpty && (clipRect.isEmpty || prepRect.intersects(clipRect)) {
+            addRows(in: prepRect)
         }
         return set
     }

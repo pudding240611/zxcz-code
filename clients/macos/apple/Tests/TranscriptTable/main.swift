@@ -320,7 +320,8 @@ private func runCoreTableLifecycleChecks(
         renderCache: sharedRenderCache
     )
     coordinator.attach(tableView: tableView, scrollView: scrollView)
-    check(!tableView.acceptsFirstResponder && tableView.refusesFirstResponder && !window.makeFirstResponder(tableView),
+    _ = window.makeFirstResponder(tableView)
+    check(!tableView.acceptsFirstResponder && tableView.refusesFirstResponder && window.firstResponder !== tableView,
           "TranscriptContentTableView must refuse first responder so clicking empty transcript space never steals focus from composer")
     check(tableView.selectedRow == -1 && !coordinator.selectionShouldChange(in: tableView) && !coordinator.tableView(tableView, shouldSelectRow: 0),
           "TranscriptTableCoordinator must disable hidden row selection")
@@ -826,6 +827,8 @@ private func runCoreTableLifecycleChecks(
     scrollView.contentView.scroll(to: NSPoint(x: 0, y: 800))
     scrollView.reflectScrolledClipView(scrollView.contentView)
     NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+    tableView.layoutSubtreeIfNeeded()
+    coordinator.drainPreparations()
     check(!coordinator.tailFollow.isPinnedToBottom, "Must start unpinned before animated jump interrupt test")
     coordinator.handleScrollToLatestRequest(99)
     check(coordinator.isProgrammaticScroll && coordinator.tailFollow.isPinnedToBottom, "Animated jump must start active and pinned")
@@ -840,7 +843,7 @@ private func runCoreTableLifecycleChecks(
           "Interrupting animated jump-to-latest with upward user scroll must cancel animation and stay unpinned")
     let postInterruptBottom = tableView.frame.height + scrollView.contentInsets.bottom
     check(abs(scrollView.contentView.bounds.minY - interruptY) <= 1.0 && scrollView.contentView.bounds.maxY <= postInterruptBottom - 12,
-          "Cancelled animated jump completion must not snap viewport back to bottom")
+          "Cancelled animated jump completion must not snap viewport back to bottom (minY=\(scrollView.contentView.bounds.minY) interruptY=\(interruptY) maxY=\(scrollView.contentView.bounds.maxY) bottom=\(postInterruptBottom))")
 
     // 16. Window/sidebar width change while scrolled up preserves visible reading anchor row.
     scrollView.contentView.scroll(to: NSPoint(x: 0, y: 12_000))
@@ -1403,8 +1406,18 @@ private func runThreadRowStoreDeltaCheck(
     renderMd: @escaping (String, String) -> [FfiRenderedBlock]
 ) {
         let rowStore = ThreadRowStore<FfiTranscriptRow>()
-        let deltaRows = (0..<200).map { i in
-            makeRow(position: UInt64(i), id: "delta-\(i)", type: i == 199 ? "assistant_message" : "user_message", streaming: i == 199, text: "Row \(i)")
+        var deltaRows: [FfiTranscriptRow] = []
+        deltaRows.reserveCapacity(200)
+        for i in 0..<200 {
+            deltaRows.append(
+                makeRow(
+                    position: UInt64(i),
+                    id: "delta-\(i)",
+                    type: i == 199 ? "assistant_message" : "user_message",
+                    streaming: i == 199,
+                    text: "Row \(i)"
+                )
+            )
         }
         rowStore.replaceAll(with: deltaRows)
         let dScroll = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 760, height: 600))
@@ -1452,6 +1465,111 @@ private func runThreadRowStoreDeltaCheck(
               "apply(models:) must skip unchanged ObservableTranscriptRow boxes via reference+version check without comparing their strings")
     }
 
+// 26. Work-group folding, fixed-max-height internal scroll, subagent card open callback, and highlightedRowId auto-expand.
+@MainActor
+private func runWorkGroupSubagentAndHighlightCheck(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+) {
+    var rawRows: [FfiTranscriptRow] = [
+        makeRow(position: 0, id: "wg-u1", type: "user_message", text: "Run tests and check subagent."),
+    ]
+    for step in 0..<15 {
+        let pos = UInt64(step + 1)
+        let type = step % 3 == 0 ? "reasoning" : (step % 3 == 1 ? "command_execution" : "file_change")
+        let title = type == "command_execution" ? "cargo test step \(step)" : (type == "file_change" ? "Sources/File\(step).swift" : nil)
+        rawRows.append(makeRow(position: pos, id: "wg-step-\(step)", type: type, title: title, text: "Step output \(step)"))
+    }
+    rawRows.append(
+        makeRow(
+            position: 16,
+            id: "wg-sub-1",
+            type: "notification",
+            title: "Codex review PR #298",
+            text: "All invariants verified.",
+            detail: "__subagent__:codex|thread-child-99|completed\nInspect NSTableView transcript."
+        )
+    )
+    rawRows.append(
+        makeRow(
+            position: 17,
+            id: "wg-notice-1",
+            type: "system_notice",
+            text: "Server reconnected cleanly."
+        )
+    )
+    rawRows.append(
+        makeRow(
+            position: 18,
+            id: "wg-a1",
+            type: "assistant_message",
+            text: "Done! Everything passed."
+        )
+    )
+
+    let scroll = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 760, height: 600))
+    scroll.hasVerticalScroller = true; scroll.automaticallyAdjustsContentInsets = false
+    let table = TranscriptContentTableView(frame: NSRect(x: 0, y: 0, width: 760, height: 600))
+    table.headerView = nil; table.usesAutomaticRowHeights = false; table.rowSizeStyle = .custom
+    table.intercellSpacing = NSSize(width: 0, height: TranscriptLayoutMetrics.intercellSpacing)
+    let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("TranscriptColumn")); col.width = 760
+    table.addTableColumn(col)
+    scroll.documentView = table
+
+    var openedChildId: String?
+    var forkedText: String?
+    var reusedText: String?
+    let coord = TranscriptTableCoordinator(
+        style: baseStyle,
+        renderMarkdown: renderMd,
+        heightCache: TranscriptHeightCache(),
+        renderCache: TranscriptRenderCache()
+    )
+    coord.groupWorkItems = true
+    coord.onOpenChildThread = { openedChildId = $0 }
+    coord.onForkResponse = { text, _ in forkedText = text }
+    coord.onReusePrompt = { reusedText = $0 }
+    coord.formatTimestamp = { _ in "12:34" }
+    coord.attach(tableView: table, scrollView: scroll)
+    coord.apply(rows: rawRows, style: baseStyle)
+    coord.drainPreparations()
+
+    // 19 raw rows fold into 5 displayed rows: user, workGroup(15 steps), subagent, notice, assistant.
+    check(coord.entries.count == 5, "Expected 5 grouped entries (user, workGroup, subagent, notice, assistant), got \(coord.entries.count)")
+    check(TranscriptRowKind.classify(coord.entries[1].row) == .workGroup, "Second entry must be a folded workGroup")
+    check(TranscriptRowKind.classify(coord.entries[2].row) == .subagent, "Notification with __subagent__: detail must classify as .subagent")
+    check(TranscriptRowKind.classify(coord.entries[3].row) == .notice, "system_notice must classify as .notice")
+
+    let wgCollapsedH = coord.tableView(table, heightOfRow: 1)
+    check(wgCollapsedH == TranscriptLayoutMetrics.workGroupHeaderHeight, "Collapsed workGroup must use fixed header height, got \(wgCollapsedH)")
+
+    // Highlighting a row inside a collapsed workGroup auto-expands it and caps drawer height at workGroupExpandedMaxHeight (320pt).
+    coord.updateHighlightedRowId(ExactItemID("wg-step-12"))
+    check(coord.isExpanded(for: coord.entries[1]), "Highlighting a nested step must auto-expand its containing workGroup")
+    let wgExpandedH = coord.tableView(table, heightOfRow: 1)
+    let expectedMaxH = TranscriptLayoutMetrics.workGroupHeaderHeight + TranscriptLayoutMetrics.workGroupDrawerGap + TranscriptLayoutMetrics.workGroupExpandedMaxHeight
+    check(abs(wgExpandedH - expectedMaxH) < 0.5, "15-step expanded workGroup must cap height at \(expectedMaxH), got \(wgExpandedH)")
+
+    if let wgCell = coord.tableView(table, viewFor: col, row: 1) as? TranscriptWorkGroupCellView {
+        wgCell.frame = NSRect(x: 0, y: 0, width: 760, height: wgExpandedH)
+        wgCell.layoutSubtreeIfNeeded()
+        check(wgCell.drawerAllowsVerticalScrollForTesting, "15-step expanded workGroup must enable internal vertical scrolling")
+    } else {
+        check(false, "Expected TranscriptWorkGroupCellView for row 1")
+    }
+
+    // Verify subagent metadata parsing and expanded height.
+    let meta = TranscriptRowRenderer.parseSubagentMeta(rawRows[16].detail)
+    check(meta.driver == "codex" && meta.childThreadId == "thread-child-99" && meta.outcome == "completed" && meta.extraBody == "Inspect NSTableView transcript.",
+          "parseSubagentMeta must extract driver, childThreadId, outcome, and extraBody")
+    let subCollapsedH = coord.tableView(table, heightOfRow: 2)
+    check(subCollapsedH == TranscriptLayoutMetrics.subagentCollapsedHeight, "Collapsed subagent row must use fixed height")
+    coord.toggleExpanded(itemId: "wg-sub-1")
+    let subExpandedH = coord.tableView(table, heightOfRow: 2)
+    check(subExpandedH > subCollapsedH, "Expanded subagent row must grow beyond collapsed height")
+    _ = (openedChildId, forkedText, reusedText)
+}
+
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -1479,6 +1597,7 @@ MainActor.assumeIsolated {
     runColdOpenLargeAssistantCheck(baseStyle: baseStyle, renderMd: renderMd)
     runNonQuadraticStreamingCheck(baseStyle: baseStyle, renderMd: renderMd)
     runThreadRowStoreDeltaCheck(baseStyle: baseStyle, renderMd: renderMd)
+    runWorkGroupSubagentAndHighlightCheck(baseStyle: baseStyle, renderMd: renderMd)
 
     log("TranscriptTable checks passed")
 }

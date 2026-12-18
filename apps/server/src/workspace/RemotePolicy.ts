@@ -916,7 +916,8 @@ export async function connectWorkspace(
         args.tool !== "list_jobs" ||
         !nested ||
         nested.project !== binding.remoteProject ||
-        nested.status !== "running"
+        (nested.status !== undefined && nested.status !== "running") ||
+        Object.keys(nested).some((k) => k !== "project" && k !== "status")
       ) {
         return undefined;
       }
