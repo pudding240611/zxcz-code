@@ -352,70 +352,128 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
   expect(await mut.reconcilePendingWork()).toEqual(ok());
   expect(probeCount).toBe(2);
 
-  // Job-control reactivation right after terminal observation (or mid-flight) must invalidate inFlightReconcile.
+  // Job-control reactivation and late internal overlapping/concurrent runs must invalidate inFlightReconcile.
   now = 70_000;
   let obsCount = 0;
   let reactState: "completed" | "running" = "completed";
-  const rGate = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
-  let blockReact = true;
   const react = makeMock({
-    observe: async (ids) => {
+    observe: (ids) => {
       obsCount += 1;
-      if (blockReact) {
-        blockReact = false;
-        rGate.in.resolve();
-        await rGate.out.promise;
-      }
       return txt(ids.map((id) => obs(id, reactState)).join("\n"));
     },
   }).tracker;
   adoptOwned(react, ["wc_job_react"]);
-  const rFirst = react.reconcilePendingWork();
-  await rGate.in.promise;
-  rGate.out.resolve();
   let rSecond!: ReturnType<typeof react.reconcilePendingWork>;
-  await Promise.resolve()
-    .then(() => Promise.resolve())
-    .then(() => Promise.resolve())
-    .then(() => {
-      reactState = "running";
-      react.ingestJobControlOutput(
-        txt(obs("wc_job_react", "running")),
-        ["wc_job_react"],
-        undefined,
-        "observe_jobs",
-      );
-      expect(react.hasPendingStopWork()).toBe(true);
-      rSecond = react.reconcilePendingWork();
-    });
-  expect(await rFirst).toEqual(ok("wc_job_react"));
+  const rFirst = react.reconcilePendingWork().then((res) => {
+    expect(res).toEqual(ok("wc_job_react"));
+    reactState = "running";
+    react.ingestJobControlOutput(
+      txt(obs("wc_job_react", "running")),
+      ["wc_job_react"],
+      undefined,
+      "observe_jobs",
+    );
+    expect(react.hasPendingStopWork()).toBe(true);
+    rSecond = react.reconcilePendingWork();
+    return res;
+  });
+  await rFirst;
   expect(await rSecond).toMatchObject({ confirmed: false });
   expect(obsCount).toBe(2);
 
-  blockReact = true;
-  const midGate = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
-  reactState = "completed";
-  const mid = makeMock({
+  // Overlapping reconciliations & concurrent stopJobs returning out of order with active/malformed/failed discovery.
+  const g1 = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
+  const gP = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
+  let callIdx = 0;
+  let overlapCalls = 0;
+  let blockOvProbe = true;
+  const ov = makeMock({
     observe: async (ids) => {
-      if (blockReact) {
-        blockReact = false;
-        midGate.in.resolve();
-        await midGate.out.promise;
+      const idx = ++callIdx;
+      overlapCalls += 1;
+      if (idx === 1) {
+        g1.in.resolve();
+        await g1.out.promise;
+        return txt(obs("wc_job_ov", "running"));
       }
-      return txt(ids.map((id) => obs(id, reactState)).join("\n"));
+      return txt(ids.map((id) => obs(id, idx === 2 ? "completed" : "running")).join("\n"));
+    },
+    probe: async () => {
+      if (blockOvProbe) {
+        blockOvProbe = false;
+        gP.in.resolve();
+        await gP.out.promise;
+      }
+      return { tools: [] };
     },
   }).tracker;
-  adoptOwned(mid, ["wc_job_mid"]);
-  const mFirst = mid.reconcilePendingWork();
-  await midGate.in.promise;
-  mid.ingestJobControlOutput(
-    txt(obs("wc_job_mid", "running")),
-    ["wc_job_mid"],
-    undefined,
-    "observe_jobs",
-  );
-  const mSecond = mid.reconcilePendingWork();
-  midGate.out.resolve();
-  expect(await mFirst).toMatchObject({ confirmed: false });
-  expect(await mSecond).toEqual(ok("wc_job_mid"));
+  adoptOwned(ov, ["wc_job_ov"]);
+  const ov1 = ov.reconcilePendingWork();
+  await g1.in.promise;
+  ov.adoptPendingState({
+    activeJobIds: ["wc_job_ov"],
+    ownedJobIds: ["wc_job_ov"],
+    uncertainExecute: false,
+    uncertainMutation: true,
+    uncertainMutationGraceRemainingMs: 1,
+  });
+  now = 70_100;
+  const ov2 = ov.reconcilePendingWork();
+  await gP.in.promise;
+  g1.out.resolve(); // Older ov1 returns "running" while ov2 is mid-probe; must invalidate ov2 cache & fail confirmation.
+  await ov1;
+  gP.out.resolve();
+  expect(await ov2).toMatchObject({ confirmed: false });
+  expect(await ov.reconcilePendingWork()).toMatchObject({ confirmed: false });
+  expect(overlapCalls).toBe(3);
+
+  // Concurrent stopJobs returning late malformed/failed discovery after reconcile confirmed terminal state.
+  let cStep = 0;
+  const sg = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
+  const conc = makeMock({
+    stop: () => txt("stopped\n"),
+    observe: async (ids) => {
+      if (++cStep === 1) {
+        sg.in.resolve();
+        await sg.out.promise;
+        return txt("malformed unparseable output");
+      }
+      return txt(ids.map((id) => obs(id, cStep === 2 ? "completed" : "running")).join("\n"));
+    },
+  }).tracker;
+  adoptOwned(conc, ["wc_job_conc"]);
+  const stopP = conc.stopJobs();
+  await sg.in.promise;
+  expect(await conc.reconcilePendingWork()).toEqual(ok("wc_job_conc"));
+  sg.out.resolve();
+  expect((await stopP).confirmed).toBe(false);
+  expect(conc.hasPendingStopWork()).toBe(true);
+  expect((await conc.reconcilePendingWork()).confirmed).toBe(false);
+
+  // Failed discovery in superseded run also invalidates newer cache.
+  const dg = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
+  let lStep = 0;
+  const disc = makeMock({
+    list: async () => {
+      const step = ++lStep;
+      if (step === 1) {
+        dg.in.resolve();
+        await dg.out.promise;
+        return json({ status_filter: "running", jobs: [] });
+      }
+      return step === 2 ? txt("No jobs.\n") : json({ status_filter: "running", jobs: [] });
+    },
+  }).tracker;
+  disc.adoptPendingState({ activeJobIds: [], uncertainExecute: true });
+  const d1 = disc.reconcilePendingWork();
+  await dg.in.promise;
+  disc.adoptPendingState({ activeJobIds: [], uncertainExecute: true });
+  now += 2_500;
+  const d2 = disc.reconcilePendingWork();
+  expect(await d2).toEqual(ok());
+  dg.out.resolve();
+  await d1;
+  expect(disc.hasPendingStopWork()).toBe(true);
+  expect(await disc.reconcilePendingWork()).toMatchObject({ confirmed: false });
+  expect(lStep).toBe(3);
 });
