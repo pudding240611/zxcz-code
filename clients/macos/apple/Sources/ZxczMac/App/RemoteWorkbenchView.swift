@@ -583,7 +583,13 @@ private struct WorkspaceSessionPane: View {
                     canRefresh: canAct,
                     checkpointErrorMessage: diffError,
                     refreshCheckpoint: { if owns(visit) { refreshDiff() } },
-                    selectedFileID: $selectedFileID
+                    selectedFileID: $selectedFileID,
+                    onSendReview: { reviewMarkdown in
+                        guard owns(visit) else { return }
+                        if isPrimary { store.editDraft(reviewMarkdown, on: visit) }
+                        else { store.editSecondaryDraft(reviewMarkdown, on: visit) }
+                        surface = .conversation
+                    }
                 )
                 .id("\(visit.id.uuidString):\(resolvedWorkspaceRoot ?? "")")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

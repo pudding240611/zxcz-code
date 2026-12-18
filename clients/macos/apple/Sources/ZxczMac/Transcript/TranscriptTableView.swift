@@ -199,6 +199,7 @@ private struct TranscriptRowView: View, Equatable {
 
 private struct UserMessageBubble: View {
     let row: FfiTranscriptRow
+    @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovered = false
     @State private var copied = false
@@ -211,8 +212,21 @@ private struct UserMessageBubble: View {
         HStack(alignment: .bottom, spacing: 6) {
             Spacer(minLength: 72)
             if hovered || copied {
-                CopyIconButton(text: content, copied: $copied)
-                    .padding(.bottom, 4)
+                HStack(spacing: 4) {
+                    Button {
+                        store.reusePromptInActiveComposer(content)
+                    } label: {
+                        Image(systemName: "arrow.uturn.left")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(4)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Edit / reuse in composer")
+                    CopyIconButton(text: content, copied: $copied)
+                }
+                .padding(.bottom, 4)
             }
             Text(content.isEmpty ? " " : content)
                 .font(.system(size: prefs.proseFontSize))
@@ -241,6 +255,7 @@ private struct UserMessageBubble: View {
 private struct AssistantMessageView: View, Equatable {
     let row: FfiTranscriptRow
     let core: T3ClientCore
+    @Environment(ClientStore.self) private var store
     @State private var hovered = false
     @State private var copied = false
 
@@ -299,9 +314,22 @@ private struct AssistantMessageView: View, Equatable {
             }
 
             if (hovered || copied) && !content.isEmpty {
-                CopyIconButton(text: content, copied: $copied)
-                    .padding(.top, 2)
-                    .padding(.trailing, 2)
+                HStack(spacing: 4) {
+                    Button {
+                        store.forkThreadFromResponse(content)
+                    } label: {
+                        Image(systemName: "tuningfork")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(4)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Fork new thread from this response")
+                    CopyIconButton(text: content, copied: $copied)
+                }
+                .padding(.top, 2)
+                .padding(.trailing, 2)
             }
         }
         .padding(.vertical, 2)

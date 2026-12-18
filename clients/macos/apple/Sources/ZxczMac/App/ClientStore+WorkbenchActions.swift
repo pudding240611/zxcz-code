@@ -210,6 +210,44 @@ extension ClientStore {
         ])
     }
 
+    func reusePromptInActiveComposer(_ text: String) {
+        guard let visit = composer.visit else { return }
+        editDraft(text, on: visit)
+    }
+
+    func forkThreadFromResponse(_ responseExcerpt: String) {
+        guard let tid = selectedThreadId,
+              let row = sidebar.threads.first(where: { $0.id == tid }),
+              let provider = providers.first(where: { $0.enabled && !$0.models.isEmpty }),
+              let model = provider.models.first else {
+            return
+        }
+        let excerpt = String(responseExcerpt.prefix(2400))
+        let seedPrompt = "Continuing in a forked thread from \"\(row.title)\":\n\n> \(excerpt.replacingOccurrences(of: "\n", with: "\n> "))\n\n"
+        let generation = connectionGeneration
+        Task {
+            do {
+                try await launchNewThread(
+                    on: generation,
+                    projectId: row.projectId,
+                    title: "Fork: \(row.title)",
+                    providerInstanceId: provider.instanceId,
+                    driver: provider.driver,
+                    model: model.slug,
+                    runtimeMode: activeThread?.runtimeMode ?? "full-access",
+                    interactionMode: activeThread?.interactionMode ?? "default",
+                    initialMessage: nil
+                )
+                mainDestination = .chat
+                if let visit = composer.visit {
+                    editDraft(seedPrompt, on: visit)
+                }
+            } catch {
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+
     func setActiveThreadRuntimeMode(_ mode: String) {
         guard let tid = selectedThreadId else { return }
         let core = self.core
