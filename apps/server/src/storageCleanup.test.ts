@@ -37,6 +37,7 @@ import { layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as Settings from "./serverSettings.ts";
+import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -51,6 +52,7 @@ import {
   CheckpointScopeId,
   EnvironmentId,
   EventId,
+  MilestoneId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -65,7 +67,6 @@ import {
 import * as DateTime from "effect/DateTime";
 import {
   storageCleanupActivityAt,
-  storageCleanupPullRequestClosed,
   storageCleanupPullRequestMerged,
   storageCleanupTemporaryThread,
   storageCleanupThreadIdle,
@@ -391,6 +392,7 @@ const cleanupFixture = (
     let onLiveCheck: Effect.Effect<void> = Effect.void;
     let outboxStatus: string | null = null;
     let scheduledThreadIds: string[] = [];
+    let activeWorkflowRunIds: string[] = [];
     let branchPullRequests: Record<string, GitManager.GitBranchPullRequest> = {};
     let fullStatusCalls = 0;
     let statusCommands = 0;
@@ -542,7 +544,9 @@ const cleanupFixture = (
                           ].map((worktreePath) => ({ worktreePath }))
                         : strings.join("").includes("scheduled_tasks")
                           ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                          : [],
+                          : strings.join("").includes("workflow_runs")
+                            ? activeWorkflowRunIds.map((runId) => ({ runId }))
+                            : [],
             )) as unknown as SqlClient.SqlClient),
       ),
       Effect.provideService(GitManager.GitManager, {
@@ -629,6 +633,9 @@ const cleanupFixture = (
       },
       setScheduledThreadIds: (next: string[]) => {
         scheduledThreadIds = next;
+      },
+      setActiveWorkflowRunIds: (next: string[]) => {
+        activeWorkflowRunIds = next;
       },
       setDeletedThreads: (next: OrchestrationV2ThreadShell[]) => {
         deletedThreads = next;
@@ -4784,28 +4791,6 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
     expect(storageCleanupTemporaryThread(shell({ branch: "t3/user-branch" }))).toBe(false);
   });
 
-  it("checks exact head match for closed pull request branch cleanup", () => {
-    const sha = "b".repeat(40);
-    expect(
-      storageCleanupPullRequestClosed(
-        { state: "closed", headRef: "t3/review-pr-1", headSha: sha },
-        { name: "t3/review-pr-1", headSha: sha },
-      ),
-    ).toBe(true);
-    expect(
-      storageCleanupPullRequestClosed(
-        { state: "closed", headRef: "t3/review-pr-1", headSha: "c".repeat(40) },
-        { name: "t3/review-pr-1", headSha: sha },
-      ),
-    ).toBe(false);
-    expect(
-      storageCleanupPullRequestClosed(
-        { state: "open", headRef: "t3/review-pr-1", headSha: sha },
-        { name: "t3/review-pr-1", headSha: sha },
-      ),
-    ).toBe(false);
-  });
-
   it.effect.each(["completed", "cancelled", "failed"] as const)(
     "reclaims a clean workflow worktree, deletes its t3/* branch, and prunes on %s under default settings",
     (status) =>
@@ -5151,7 +5136,7 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
   );
 
   it.effect(
-    "deletes temporary t3/* branches only when integrated or PR merged/closed at exact head, and keeps unpushed or user branches",
+    "deletes temporary t3/* branches only when integrated or PR merged, and keeps closed-unmerged, unpushed, or user branches",
     () =>
       runCleanupTest(
         Effect.gen(function* () {
@@ -5172,6 +5157,8 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
             return { wt, sha };
           });
 
+          const integratedWt = `${fixture.config.worktreesDir}/zxcz-code/t3-integrated`;
+          yield* command(repo, ["worktree", "add", "-b", "t3/integrated", integratedWt]);
           const unpushed = yield* makeCommitted("t3/unpushed-work", "t3-unpushed");
           const mergedPr = yield* makeCommitted("t3/merged-pr", "t3-merged");
           const closedExact = yield* makeCommitted("t3/closed-exact", "t3-closed-exact");
@@ -5217,6 +5204,11 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
 
           fixture.setThreads([
             workflowShell({
+              id: ThreadId.make("workflow:integrated"),
+              branch: "t3/integrated",
+              worktreePath: integratedWt,
+            }),
+            workflowShell({
               id: ThreadId.make("workflow:unpushed"),
               branch: "t3/unpushed-work",
               worktreePath: unpushed.wt,
@@ -5245,8 +5237,9 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
 
           yield* fixture.service.runNow;
 
-          // All clean workflow worktrees are removed.
+          // All clean workflow worktrees are removed from disk.
           for (const removed of [
+            integratedWt,
             unpushed.wt,
             mergedPr.wt,
             closedExact.wt,
@@ -5263,10 +5256,11 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
           ])).stdout
             .trim()
             .split("\n");
-          // Merged PR and exact-head closed PR temporary branches are deleted.
+          // Integrated and merged PR temporary branches are deleted.
+          expect(branches).not.toContain("t3/integrated");
           expect(branches).not.toContain("t3/merged-pr");
-          expect(branches).not.toContain("t3/closed-exact");
-          // Unpushed temporary branch, stale-head closed PR branch, and user feature branch are kept.
+          // Closed-unmerged, unpushed, and user feature branches are kept so commits stay recoverable.
+          expect(branches).toContain("t3/closed-exact");
           expect(branches).toContain("t3/unpushed-work");
           expect(branches).toContain("t3/closed-stale");
           expect(branches).toContain("topic/keep-me");
@@ -5359,6 +5353,92 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
           expect((yield* fixture.service.runNow).entries).toEqual([]);
           expect(yield* fixture.fs.exists(optOutWt)).toBe(true);
         }),
+      ),
+  );
+
+  it.effect(
+    "keeps non-iteration workflow worktrees while workflow_runs.ended_at is NULL and reclaims on workflow.run_ended",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const hub = yield* MilestoneHub.MilestoneHub;
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          const wfWt = `${fixture.config.worktreesDir}/zxcz-code/t3-neon-implement`;
+          yield* fixture.command(fixture.repo, [
+            "worktree",
+            "add",
+            "-b",
+            "t3/neon-implement",
+            wfWt,
+          ]);
+          const wfThread = workflowShell({
+            id: ThreadId.make("workflow:neon-implement"),
+            branch: "t3/neon-implement",
+            worktreePath: wfWt,
+            status: "completed",
+            workflowRun: {
+              environmentId: EnvironmentId.make("env-local"),
+              runId: "wf-run-neon",
+              workflow: "neon-contributor",
+              step: "implement",
+            },
+          });
+          fixture.setActiveWorkflowRunIds(["wf-run-neon"]);
+          fixture.setThreads([wfThread]);
+
+          const protectedReport = yield* fixture.service.runNow;
+          expect(protectedReport.counts.removed).toBe(0);
+          expect(yield* fixture.fs.exists(wfWt)).toBe(true);
+
+          yield* fixture.activate(Stream.empty);
+          yield* fixture.service.reports.pipe(
+            Stream.filter((report) => report !== null),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          yield* fixture.service.drain;
+          expect(yield* fixture.fs.exists(wfWt)).toBe(true);
+
+          const reclaimed = yield* fixture.service.reports.pipe(
+            Stream.filter(
+              (report) =>
+                report?.entries.some(
+                  (entry) => entry.path === wfWt && entry.outcome === "removed",
+                ) ?? false,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          fixture.setActiveWorkflowRunIds([]);
+          yield* hub.publish({
+            id: MilestoneId.make("ms-wf-neon-ended"),
+            type: "workflow.run_ended",
+            occurredAt: "2026-06-10T12:00:00.000Z",
+            projectId: null,
+            threadId: null,
+            parentThreadId: null,
+            actor: { type: "system" },
+            isSubagentChild: false,
+            workflowRunId: "wf-run-neon",
+            workflow: "neon-contributor",
+            runTitle: "Contributor",
+            parentWorkflowRunId: null,
+            outcome: "completed",
+            detail: null,
+          });
+          yield* Fiber.join(reclaimed);
+          yield* fixture.service.drain;
+          expect(yield* fixture.fs.exists(wfWt)).toBe(false);
+          const branchCheck = yield* fixture.command(fixture.repo, [
+            "branch",
+            "--list",
+            "t3/neon-implement",
+          ]);
+          expect(branchCheck.stdout.trim()).toBe("");
+        }).pipe(Effect.provide(MilestoneHub.layer)),
       ),
   );
 });

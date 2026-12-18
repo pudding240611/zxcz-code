@@ -48,6 +48,7 @@ import { withUpdateAdmission } from "./cloud/updateAdmission.ts";
 import * as ServerConfig from "./config.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import { scratchFolderRoot } from "./project/ManagedProjectFolders.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -356,18 +357,6 @@ export function storageCleanupPullRequestMerged(
   );
 }
 
-/** A closed PR only justifies deleting a temporary branch when no newer commits exist locally. */
-export function storageCleanupPullRequestClosed(
-  pullRequest: Pick<GitManager.GitBranchPullRequest, "state" | "headRef" | "headSha"> | null,
-  branch: { readonly name: string; readonly headSha: string },
-): boolean {
-  return (
-    pullRequest?.state === "closed" &&
-    pullRequest.headRef === branch.name &&
-    pullRequest.headSha === branch.headSha
-  );
-}
-
 export class StorageCleanup extends Context.Service<
   StorageCleanup,
   {
@@ -386,6 +375,7 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const sql = yield* SqlClient.SqlClient;
+  const milestoneHub = yield* Effect.serviceOption(MilestoneHub.MilestoneHub);
   const git = yield* GitVcsDriver.GitVcsDriver;
   const gitManager = yield* GitManager.GitManager;
   const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
@@ -1446,9 +1436,7 @@ const make = Effect.gen(function* () {
     )).filter((thread) => thread.worktreePath !== null);
     const snapshot = yield* readThreads();
     const threadsById = new Map(snapshot.threads.map((thread) => [thread.id, thread]));
-    const activeWorkflowRuns = snapshot.threads.some(
-      (thread) => thread.workflowRun?.workflow === "autonomous-iteration",
-    )
+    const activeWorkflowRuns = snapshot.threads.some((thread) => thread.workflowRun !== undefined)
       ? new Set(
           (yield* sql<{ runId: string }>`
             SELECT run_id AS "runId" FROM workflow_runs WHERE ended_at IS NULL
@@ -1621,14 +1609,12 @@ const make = Effect.gen(function* () {
                       { refresh: true, includeHeadRepository: true },
                     )
                     .pipe(Effect.orElseSucceed(() => null));
-            safeToDelete =
-              storageCleanupPullRequestMerged(pullRequest, {
-                branch,
-                defaultBranch,
-                headSha: branchSha,
-                integrated: false,
-              }) ||
-              storageCleanupPullRequestClosed(pullRequest, { name: branch, headSha: branchSha });
+            safeToDelete = storageCleanupPullRequestMerged(pullRequest, {
+              branch,
+              defaultBranch,
+              headSha: branchSha,
+              integrated: false,
+            });
           }
         }
         if (!safeToDelete) return false;
@@ -1772,12 +1758,13 @@ const make = Effect.gen(function* () {
         bytes: null,
         files: null,
       };
+      const isActiveWorkflowRun =
+        thread.workflowRun !== undefined && activeWorkflowRuns.has(thread.workflowRun.runId);
       const isActiveIteration =
-        thread.workflowRun?.workflow === "autonomous-iteration" &&
-        activeWorkflowRuns.has(thread.workflowRun.runId);
+        isActiveWorkflowRun && thread.workflowRun?.workflow === "autonomous-iteration";
       const terminalTemporary =
         !deleted &&
-        !isActiveIteration &&
+        !isActiveWorkflowRun &&
         storageCleanupTemporaryThread(thread) &&
         TERMINAL_RECLAIM_STATUSES.has(thread.status);
       const canCapEvict =
@@ -3014,6 +3001,27 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
+    if (Option.isSome(milestoneHub)) {
+      const workflowEnded = yield* milestoneHub.value.subscribe({
+        types: ["workflow.run_ended"],
+        includeSubagentChildren: true,
+      });
+      yield* forkParked(
+        Stream.runForEach(workflowEnded, () =>
+          Effect.sync(() => anyWorktreePolicy(lastSettings, worktreeCleanupEnabled)).pipe(
+            Effect.flatMap((enabled) => {
+              if (!enabled) return Effect.void;
+              terminalReclaims++;
+              return requestSweep;
+            }),
+          ),
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Storage cleanup milestone stream failed", { cause }),
+          ),
+        ),
+      );
+    }
   });
   yield* start();
   return StorageCleanup.of({
