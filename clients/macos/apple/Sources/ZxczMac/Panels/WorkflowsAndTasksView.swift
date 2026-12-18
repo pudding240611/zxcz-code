@@ -238,12 +238,15 @@ struct WorkflowsView: View {
         guard let rawRuns else { return }
         items = rawRuns.compactMap { r in
             guard let id = (r["id"] as? String) ?? (r["runId"] as? String) else { return nil }
-            let title = (r["title"] as? String) ?? (r["workflowName"] as? String) ?? "Workflow Run"
+            let wfName = (r["workflow"] as? String) ?? (r["workflowName"] as? String) ?? (r["definitionName"] as? String) ?? ""
+            let title = (r["title"] as? String) ?? (wfName.isEmpty ? "Workflow Run" : wfName)
             let status = (r["status"] as? String) ?? "unknown"
-            let wfName = (r["workflowName"] as? String) ?? (r["definitionName"] as? String) ?? ""
             let updatedAt = (r["updatedAt"] as? String) ?? ""
             let threadId = r["threadId"] as? String
-            let currentStep = (r["currentStep"] as? String) ?? (r["activeStage"] as? String)
+            let currentStep = (r["currentStep"] as? String)
+                ?? (r["activeStage"] as? String)
+                ?? ((r["waitReason"] as? [String: Any])?["step"] as? String)
+                ?? (r["detail"] as? String)
             let rawSteps = (r["steps"] as? [[String: Any]]) ?? (r["stages"] as? [[String: Any]]) ?? []
             let parsedSteps: [WorkflowStepNode] = rawSteps.enumerated().map { idx, st in
                 let sid = (st["id"] as? String) ?? "\(id)-step-\(idx)"

@@ -69,6 +69,8 @@ private struct QuickPromptPanelView: View {
 
     @State private var selectedProjectId: String = ""
     @State private var selectedModelKey: String = ""
+    @State private var boundGeneration: UUID?
+    @State private var boundEnvironmentId: String?
     @State private var prompt: String = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
@@ -124,6 +126,7 @@ private struct QuickPromptPanelView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: 200)
+                .disabled(isSubmitting)
 
                 Picker("Model", selection: $selectedModelKey) {
                     ForEach(modelOptions, id: \.key) { opt in
@@ -132,6 +135,7 @@ private struct QuickPromptPanelView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: .infinity)
+                .disabled(isSubmitting)
             }
 
             TextEditor(text: $prompt)
@@ -141,6 +145,7 @@ private struct QuickPromptPanelView: View {
                 .padding(8)
                 .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                .disabled(isSubmitting)
 
             if let errorMessage {
                 Text(errorMessage)
@@ -171,19 +176,62 @@ private struct QuickPromptPanelView: View {
         .frame(width: 560)
         .background(theme.bgApp)
         .onAppear {
-            if selectedProjectId.isEmpty {
+            resetForCurrentConnection(notifyIfDraftCleared: false)
+        }
+        .onChange(of: store.connectionGeneration) { _, _ in
+            if boundGeneration != store.connectionGeneration || boundEnvironmentId != store.activeProfile?.environmentId {
+                resetForCurrentConnection(notifyIfDraftCleared: true)
+            }
+        }
+        .onChange(of: store.activeProfile?.environmentId) { _, _ in
+            if boundGeneration != store.connectionGeneration || boundEnvironmentId != store.activeProfile?.environmentId {
+                resetForCurrentConnection(notifyIfDraftCleared: true)
+            }
+        }
+        .onChange(of: store.sidebar.projects.map(\.id)) { _, _ in
+            guard !isSubmitting else { return }
+            if selectedProjectId.isEmpty || !activeProjects.contains(where: { $0.id == selectedProjectId }) {
                 selectedProjectId = activeProjects.first?.id ?? ""
             }
-            if selectedModelKey.isEmpty {
+        }
+        .onChange(of: modelOptions.map(\.key)) { _, _ in
+            guard !isSubmitting else { return }
+            if selectedModelKey.isEmpty || !modelOptions.contains(where: { $0.key == selectedModelKey }) {
+                selectedModelKey = modelOptions.first?.key ?? ""
+            }
+        }
+    }
+
+    private func resetForCurrentConnection(notifyIfDraftCleared: Bool) {
+        let hadDraft = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        boundGeneration = store.connectionGeneration
+        boundEnvironmentId = store.activeProfile?.environmentId
+        if notifyIfDraftCleared {
+            prompt = ""
+            selectedProjectId = activeProjects.first?.id ?? ""
+            selectedModelKey = modelOptions.first?.key ?? ""
+            errorMessage = hadDraft ? "Active server changed — draft cleared for the new environment." : nil
+        } else {
+            if selectedProjectId.isEmpty || !activeProjects.contains(where: { $0.id == selectedProjectId }) {
+                selectedProjectId = activeProjects.first?.id ?? ""
+            }
+            if selectedModelKey.isEmpty || !modelOptions.contains(where: { $0.key == selectedModelKey }) {
                 selectedModelKey = modelOptions.first?.key ?? ""
             }
         }
     }
 
     private func submit() {
+        guard boundGeneration == store.connectionGeneration,
+              boundEnvironmentId == store.activeProfile?.environmentId else {
+            resetForCurrentConnection(notifyIfDraftCleared: true)
+            return
+        }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
+              activeProjects.contains(where: { $0.id == selectedProjectId }),
               let choice = modelOptions.first(where: { $0.key == selectedModelKey }) else { return }
+        let projectId = selectedProjectId
         let generation = store.connectionGeneration
         let env = store.activeProfile?.environmentId
         let runtimeMode = store.preferredDefaultRuntimeMode
@@ -198,7 +246,7 @@ private struct QuickPromptPanelView: View {
                     payload: [
                         "commandId": "cmd:\(UUID().uuidString.lowercased())",
                         "creationSource": "web",
-                        "projectId": selectedProjectId,
+                        "projectId": projectId,
                         "title": String(trimmed.prefix(52)),
                         "generateTitle": true,
                         "modelSelection": [
@@ -218,9 +266,11 @@ private struct QuickPromptPanelView: View {
                     environmentId: env,
                     on: generation
                 )
-                if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String),
-                   store.connectionGeneration == generation,
-                   store.activeProfile?.environmentId == env {
+                guard store.connectionGeneration == generation,
+                      store.activeProfile?.environmentId == env else {
+                    return
+                }
+                if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
                     store.showGridMonitor = false
                     store.mainDestination = .chat
                     store.selectThread(newTid)

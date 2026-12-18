@@ -73,12 +73,14 @@ struct MultiModelSendSheet: View {
                     }
                     .labelsHidden()
                     .frame(maxWidth: 260)
+                    .disabled(isLaunching)
 
                     Spacer()
 
                     Toggle("Isolated Worktree per Model", isOn: $isolateWorktreePerModel)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 12))
+                        .disabled(isLaunching)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -91,6 +93,7 @@ struct MultiModelSendSheet: View {
                                 .buttonStyle(.borderless)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .disabled(isLaunching)
                         }
                     }
 
@@ -132,6 +135,7 @@ struct MultiModelSendSheet: View {
                                                 )
                                             }
                                             .buttonStyle(.plain)
+                                            .disabled(isLaunching)
                                         }
                                     }
                                 }
@@ -154,6 +158,7 @@ struct MultiModelSendSheet: View {
                         .padding(8)
                         .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                        .disabled(isLaunching)
                 }
 
                 if let errorMessage {
@@ -215,18 +220,20 @@ struct MultiModelSendSheet: View {
     private func launchFanOut() {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !selectedProjectId.isEmpty, !selectedTargets.isEmpty else { return }
+        let capturedProjectId = selectedProjectId
+        let shouldIsolateWorktrees = isolateWorktreePerModel
         let targets = Array(selectedTargets)
         let generation = store.connectionGeneration
         let env = store.activeProfile?.environmentId
         let runtimeMode = store.preferredDefaultRuntimeMode
-        let projectRoot = activeProjects.first(where: { $0.id == selectedProjectId })?.workspaceRoot ?? ""
+        let projectRoot = activeProjects.first(where: { $0.id == capturedProjectId })?.workspaceRoot ?? ""
         isLaunching = true
         errorMessage = nil
 
         Task {
             defer { isLaunching = false }
             var baseRef = "HEAD"
-            if isolateWorktreePerModel, !projectRoot.isEmpty {
+            if shouldIsolateWorktrees, !projectRoot.isEmpty {
                 let refs = await store.fetchGitRefs(cwd: projectRoot, environmentId: env, on: generation)
                 if let branch = refs.first(where: { !$0.isRemote && $0.isDefault })?.name
                     ?? refs.first(where: { !$0.isRemote && $0.current })?.name
@@ -234,7 +241,7 @@ struct MultiModelSendSheet: View {
                     baseRef = branch
                 }
             }
-            let strategy: [String: Any] = isolateWorktreePerModel
+            let strategy: [String: Any] = shouldIsolateWorktrees
                 ? ["type": "worktree", "baseRef": baseRef]
                 : ["type": "root"]
 
@@ -246,7 +253,7 @@ struct MultiModelSendSheet: View {
                 let payload: [String: Any] = [
                     "commandId": "cmd:\(UUID().uuidString.lowercased())",
                     "creationSource": "web",
-                    "projectId": selectedProjectId,
+                    "projectId": capturedProjectId,
                     "title": "[\(target.modelName)] \(String(trimmed.prefix(48)))",
                     "generateTitle": true,
                     "modelSelection": [
@@ -284,9 +291,9 @@ struct MultiModelSendSheet: View {
                store.activeProfile?.environmentId == env {
                 store.showGridMonitor = false
                 store.mainDestination = .chat
-                store.selectThread(first)
+                _ = store.selectThread(first)
                 if createdIds.count >= 2 {
-                    store.selectSecondaryThread(createdIds[1])
+                    _ = store.selectSecondaryThread(createdIds[1], allowUnlisted: true)
                 }
             }
 

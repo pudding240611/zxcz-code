@@ -398,7 +398,7 @@ struct WorkspaceFileBrowserView: View {
                 searchHits = raw.compactMap { item in
                     guard let path = (item["path"] as? String) ?? (item["relativePath"] as? String) else { return nil }
                     let line = (item["line"] as? NSNumber)?.intValue ?? (item["lineNumber"] as? NSNumber)?.intValue ?? 1
-                    let preview = (item["text"] as? String) ?? (item["preview"] as? String) ?? (item["lineText"] as? String) ?? ""
+                    let preview = (item["lineContent"] as? String) ?? (item["text"] as? String) ?? (item["preview"] as? String) ?? (item["lineText"] as? String) ?? ""
                     return SearchHit(path: path, line: line, preview: preview.trimmingCharacters(in: .whitespaces))
                 }
             } catch {
