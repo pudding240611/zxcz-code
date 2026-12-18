@@ -1,13 +1,52 @@
 import Foundation
 
+private final class DraftVisitCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextValue: UInt64 = 0
+
+    func next() -> UInt64 {
+        lock.withLock {
+            nextValue &+= 1
+            return nextValue
+        }
+    }
+}
+
 struct ComposerDraftState {
+    private static let visitCounter = DraftVisitCounter()
+
     struct Origin: Hashable, Sendable {
         let environment: String
         let thread: String
     }
     struct Visit: Hashable, Sendable {
         let origin: Origin
-        let id = UUID()
+        let id: UUID
+        let sequence: UInt64
+
+        init(origin: Origin, id: UUID = UUID(), sequence: UInt64 = ComposerDraftState.visitCounter.next()) {
+            self.origin = origin
+            self.id = id
+            self.sequence = sequence
+        }
+    }
+    struct DraftVersion: Hashable, Sendable {
+        let visit: Visit
+        let revision: UInt64
+
+        func isStrictlyNewer(than other: DraftVersion) -> Bool {
+            if visit == other.visit {
+                return revision > other.revision
+            }
+            return visit.sequence > other.visit.sequence
+        }
+
+        func isAtLeastAsNew(as other: DraftVersion) -> Bool {
+            if visit == other.visit {
+                return revision >= other.revision
+            }
+            return visit.sequence > other.visit.sequence
+        }
     }
     struct Submission: Equatable, Sendable {
         let visit: Visit
@@ -18,6 +57,10 @@ struct ComposerDraftState {
         let visit: Visit
         let revision: UInt64
         let text: String
+
+        var version: DraftVersion {
+            DraftVersion(visit: visit, revision: revision)
+        }
     }
 
     private(set) var visit: Visit?

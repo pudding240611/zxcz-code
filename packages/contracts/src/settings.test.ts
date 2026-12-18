@@ -56,14 +56,15 @@ it("drops theme defaults from a client's settings patch", () => {
 });
 
 describe("storage cleanup settings", () => {
-  it("keeps cleanup disabled for existing installations", () => {
+  it("enables a safe worktree cleanup policy by default", () => {
     expect(decodeServerSettings({}).worktreeCleanup).toBeNull();
     expect(decodeServerSettings({}).storageCleanup).toEqual({
       worktreeAfterDays: null,
-      worktreeSettledAfterDays: null,
-      worktreeOnMerge: false,
-      worktreeOnDelete: false,
-      worktreeUnchanged: false,
+      worktreeSettledAfterDays: 7,
+      worktreeOnMerge: true,
+      worktreeOnDelete: true,
+      worktreeUnchanged: true,
+      worktreeMaxCount: 20,
       worktreeKeepWhen: "uncommitted-changes",
       browserArtifactsAfterDays: null,
       logsAfterDays: null,
@@ -118,11 +119,15 @@ describe("storage cleanup settings", () => {
       },
     });
     expect(settings.worktreeCleanup).toMatchObject({
-      rules: { worktreeKeepWhen: "uncommitted-changes" },
+      rules: { worktreeKeepWhen: "uncommitted-changes", worktreeMaxCount: null },
     });
     expect(
       decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "tracked-changes" } }),
     ).toEqual({ storageCleanup: { worktreeKeepWhen: "tracked-changes" } });
+    expect(decodeServerSettingsPatch({ storageCleanup: { worktreeMaxCount: 10 } })).toEqual({
+      storageCleanup: { worktreeMaxCount: 10 },
+    });
+    expect(() => decodeServerSettingsPatch({ storageCleanup: { worktreeMaxCount: 0 } })).toThrow();
     expect(() =>
       decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "unknown" } }),
     ).toThrow();

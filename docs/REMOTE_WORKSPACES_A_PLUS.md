@@ -30,7 +30,9 @@ The runner must independently enforce project scope and deny access outside its 
    provider process too, with a restricted home, tools and network. Output filtering is
    defense in depth. Reuse only focused redaction rules and fixtures from `a041539c32`.
 3. **Remote Git Adapter** reads status, diffs and previews directly over MCP for the right-hand
-   Diff panel. Local checkpoints, rollback, host filesystem/directory access, local Git
+   Diff panel. Selected-commit diffs fail closed on `webcodex v0.5.1` (whose `read_git_log`
+   omits parent SHAs / first-parent semantics and whose `review_changes` cannot diff root
+   commits). Local checkpoints, rollback, host filesystem/directory access, local Git
    mutations/worktrees, and local host terminals fail closed for remote workspaces.
 4. **Remote Job Bridge** connects `thread.stop`, Force Stop, and abandoned-turn recovery to
    `stop_job` and `observe_jobs` (plus mid-flight `list_jobs` discovery) and confirms terminal

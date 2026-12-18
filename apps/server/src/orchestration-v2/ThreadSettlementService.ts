@@ -839,7 +839,14 @@ export const make = Effect.gen(function* () {
             ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
           }),
         );
-        if (parent?.worktreePath === worktreePath) return;
+        if (parent?.worktreePath != null) {
+          if (parent.worktreePath === worktreePath) return;
+          const [parentReal, childReal] = yield* Effect.all([
+            fileSystem.realPath(parent.worktreePath).pipe(Effect.orElseSucceed(() => null)),
+            fileSystem.realPath(worktreePath).pipe(Effect.orElseSucceed(() => null)),
+          ]);
+          if (parentReal !== null && parentReal === childReal) return;
+        }
       }
       const run = yield* projectScripts.runForThread({
         threadId,

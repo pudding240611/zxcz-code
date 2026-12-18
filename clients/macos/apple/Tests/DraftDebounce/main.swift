@@ -345,6 +345,28 @@ private func drainQueue(_ queue: DispatchQueue) async {
     box.state.open(.init(environment: "server-1", thread: "thread-b"), draft: "")
     precondition(box.state.edit("b draft", on: box.state.visit!))
     precondition(!box.state.markSaved(recovered) && box.state.needsSave)
+
+    // DraftVersion strictly orders revisions within a visit and across subsequent visits of the same origin.
+    let sameOrigin = ComposerDraftState.Origin(environment: "server-1", thread: "thread-order")
+    var orderState = ComposerDraftState()
+    orderState.open(sameOrigin, draft: "")
+    let firstVisit = orderState.visit!
+    precondition(orderState.edit("v1-r1", on: firstVisit))
+    let v1r1 = orderState.pendingSave()!
+    precondition(orderState.edit("v1-r2", on: firstVisit))
+    let v1r2 = orderState.pendingSave()!
+    precondition(v1r2.version.isStrictlyNewer(than: v1r1.version))
+    precondition(!v1r1.version.isStrictlyNewer(than: v1r2.version))
+    precondition(!v1r1.version.isStrictlyNewer(than: v1r1.version))
+    precondition(v1r1.version.isAtLeastAsNew(as: v1r1.version))
+
+    orderState.open(nil)
+    orderState.open(sameOrigin, draft: "")
+    let secondVisit = orderState.visit!
+    precondition(orderState.edit("v2-r1", on: secondVisit))
+    let v2r1 = orderState.pendingSave()!
+    precondition(v2r1.version.isStrictlyNewer(than: v1r2.version))
+    precondition(!v1r2.version.isAtLeastAsNew(as: v2r1.version))
 }
 
 await checkRapidTypingCoalescesAtExactDeadlineWithin300ms()

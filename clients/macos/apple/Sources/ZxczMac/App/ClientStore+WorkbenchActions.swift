@@ -175,7 +175,7 @@ extension ClientStore {
         try await Task.detached(priority: .userInitiated) {
             try core.deleteThread(environmentId: env, threadId: threadId)
         }.value
-        if selectedThreadId == threadId {
+        if selectedThreadId == threadId || displayedSelectedThreadId == threadId {
             selectThread(nil)
         }
         if secondaryThreadId == threadId {
@@ -184,7 +184,7 @@ extension ClientStore {
     }
 
     func setActiveThreadRuntimeMode(_ mode: String) {
-        guard let tid = selectedThreadId else { return }
+        guard let tid = actionableSelectedThreadId else { return }
         let core = self.core
         Task.detached(priority: .userInitiated) {
             try? core.setThreadRuntimeMode(threadId: tid, runtimeMode: mode)
@@ -197,7 +197,7 @@ extension ClientStore {
         model: String,
         reasoningEffort: ReasoningEffortLevel
     ) {
-        guard let env = activeProfile?.environmentId, let tid = selectedThreadId else { return }
+        guard let env = activeProfile?.environmentId, let tid = actionableSelectedThreadId else { return }
         let core = self.core
         let effort: String? = reasoningEffort == .auto ? nil : reasoningEffort.rawValue
         Task.detached(priority: .userInitiated) {
@@ -429,24 +429,6 @@ extension ClientStore {
             environmentId: environmentId,
             on: generation
         )
-    }
-
-    func respondUserInput(
-        threadId: String,
-        requestId: String,
-        answers: [String: UserInputAnswerValue]
-    ) async throws {
-        guard let env = activeProfile?.environmentId else { return }
-        let answersJson = try UserInputAnswerBuilder.encodeAnswersJson(answers)
-        let core = self.core
-        try await Task.detached(priority: .userInitiated) {
-            try core.respondUserInputJson(
-                environmentId: env,
-                threadId: threadId,
-                requestId: requestId,
-                answersJson: answersJson
-            )
-        }.value
     }
 
     // MARK: - Provider Slash Commands & Skills (from server.getConfig)

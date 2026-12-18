@@ -54,10 +54,10 @@ struct ZxczMacApp: App {
                 .disabled(store == nil)
 
                 Button("Inspect Primary Thread Diff") {
-                    store?.showDiffInspector = true
+                    store?.openDiffInspector()
                 }
                 .keyboardShortcut("d", modifiers: .command)
-                .disabled(store?.selectedThreadId == nil)
+                .disabled(store?.actionableSelectedThreadId == nil)
 
                 Button("Personal Command Center (Quota / Dispatch)") {
                     store?.openControlCenter(.quota)
@@ -83,7 +83,7 @@ struct ZxczMacApp: App {
                     store?.openSelectedThreadInBrowser()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
-                .disabled(store?.selectedThreadId == nil)
+                .disabled(store?.actionableSelectedThreadId == nil)
 
                 Divider()
 
@@ -200,11 +200,11 @@ private struct MainContentView: View {
                 .help("Quota & Dispatch (⌘⇧D)")
 
                 Button {
-                    store.showDiffInspector = true
+                    store.openDiffInspector()
                 } label: {
                     Label("Primary Diff", systemImage: "doc.text.magnifyingglass")
                 }
-                .disabled(store.selectedThreadId == nil)
+                .disabled(store.actionableSelectedThreadId == nil)
                 .help("Inspect primary thread diff (⌘D)")
 
                 Button {
@@ -212,6 +212,7 @@ private struct MainContentView: View {
                 } label: {
                     Label("Open in Browser", systemImage: "safari")
                 }
+                .disabled(store.isSwitchingPrimaryThread)
                 .help("Open current thread in Web browser (⌘⇧O)")
 
                 Button {
@@ -271,6 +272,7 @@ private struct MenuBarHudView: View {
         }
         Button("Reconnect Now") { store.reconnectNow() }
         Button("Open in Browser") { store.openSelectedThreadInBrowser() }
+            .disabled(store.isSwitchingPrimaryThread)
         Divider()
         Button("Quit zxcz Code") {
             store.disconnect()
