@@ -25,6 +25,16 @@ const GRANT_TYPE_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-
 const SUBJECT_TYPE_BOOTSTRAP: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
 const SUBJECT_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 const REQUESTED_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
+const TRANSIENT_HTTP_RETRY_DELAYS: [Duration; 2] = [
+    Duration::from_millis(250),
+    Duration::from_millis(600),
+];
+
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    // Only retry pre-response transport/connection failures (e.g. Fake-IP TUN instant RST,
+    // TLS handshake reset, Broken pipe) — never HTTP status rejections or decode errors.
+    err.status().is_none() && (err.is_connect() || err.is_request() || err.is_timeout())
+}
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -451,16 +461,46 @@ impl AuthClient {
         Self::decode_response(status.as_u16(), &resp.bytes().await?)
     }
 
+    /// Sends an idempotent/safe HTTP request with short automatic retries on transient
+    /// pre-response transport errors (such as Fake-IP TUN / proxy instant TCP RST).
+    async fn send_with_transient_retry<F>(
+        &self,
+        mut build_request: F,
+    ) -> Result<reqwest::Response, AuthError>
+    where
+        F: FnMut() -> Result<reqwest::RequestBuilder, AuthError>,
+    {
+        let mut attempt = 0usize;
+        loop {
+            let req = build_request()?;
+            match req.send().await {
+                Ok(resp) => return Ok(resp),
+                Err(err)
+                    if is_retryable_transport_error(&err)
+                        && attempt < TRANSIENT_HTTP_RETRY_DELAYS.len() =>
+                {
+                    let delay = TRANSIENT_HTTP_RETRY_DELAYS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(AuthError::Http(err)),
+            }
+        }
+    }
+
     /// Fetches `GET /.well-known/t3/environment` and validates `orchestrationProtocolVersion == 2`.
     pub async fn fetch_descriptor(&self) -> Result<EnvironmentDescriptor, AuthError> {
         let url = self.endpoint("/.well-known/t3/environment")?;
-        let req = self
-            .apply_gateway_headers(self.http.get(url.clone()), &url)
-            .header(
-                ORCHESTRATION_PROTOCOL_HEADER,
-                ORCHESTRATION_PROTOCOL_VERSION.to_string(),
-            );
-        let resp = req.send().await?;
+        let resp = self
+            .send_with_transient_retry(|| {
+                Ok(self
+                    .apply_gateway_headers(self.http.get(url.clone()), &url)
+                    .header(
+                        ORCHESTRATION_PROTOCOL_HEADER,
+                        ORCHESTRATION_PROTOCOL_VERSION.to_string(),
+                    ))
+            })
+            .await?;
         let desc: EnvironmentDescriptor = Self::check_json_response(resp).await?;
         if desc.orchestration_protocol_version != Some(ORCHESTRATION_PROTOCOL_VERSION) {
             return Err(AuthError::ProtocolIncompatible {
@@ -530,22 +570,26 @@ impl AuthClient {
         dpop_signer: Option<&dyn DpopSigner>,
     ) -> Result<SessionStateResponse, AuthError> {
         let url = self.endpoint("/api/auth/session")?;
-        let mut req = self.apply_gateway_headers(self.http.get(url.clone()), &url);
-        if let Some(signer) = dpop_signer {
-            let proof = create_dpop_proof(
-                signer,
-                "GET",
-                &url,
-                Some(access_token),
-                self.clock_offset_secs,
-            )?;
-            req = req
-                .header("Authorization", format!("DPoP {access_token}"))
-                .header("DPoP", proof);
-        } else {
-            req = req.header("Authorization", format!("Bearer {access_token}"));
-        }
-        let resp = req.send().await?;
+        let resp = self
+            .send_with_transient_retry(|| {
+                let mut req = self.apply_gateway_headers(self.http.get(url.clone()), &url);
+                if let Some(signer) = dpop_signer {
+                    let proof = create_dpop_proof(
+                        signer,
+                        "GET",
+                        &url,
+                        Some(access_token),
+                        self.clock_offset_secs,
+                    )?;
+                    req = req
+                        .header("Authorization", format!("DPoP {access_token}"))
+                        .header("DPoP", proof);
+                } else {
+                    req = req.header("Authorization", format!("Bearer {access_token}"));
+                }
+                Ok(req)
+            })
+            .await?;
         Self::check_json_response(resp).await
     }
 
@@ -622,22 +666,26 @@ impl AuthClient {
         access_token: &str,
         dpop_signer: Option<&dyn DpopSigner>,
     ) -> Result<WebSocketTicketResponse, AuthError> {
-        let mut req = self.apply_gateway_headers(self.http.post(url.clone()), url);
-        if let Some(signer) = dpop_signer {
-            let proof = create_dpop_proof(
-                signer,
-                "POST",
-                url,
-                Some(access_token),
-                self.clock_offset_secs,
-            )?;
-            req = req
-                .header("Authorization", format!("DPoP {access_token}"))
-                .header("DPoP", proof);
-        } else {
-            req = req.header("Authorization", format!("Bearer {access_token}"));
-        }
-        let resp = req.send().await?;
+        let resp = self
+            .send_with_transient_retry(|| {
+                let mut req = self.apply_gateway_headers(self.http.post(url.clone()), url);
+                if let Some(signer) = dpop_signer {
+                    let proof = create_dpop_proof(
+                        signer,
+                        "POST",
+                        url,
+                        Some(access_token),
+                        self.clock_offset_secs,
+                    )?;
+                    req = req
+                        .header("Authorization", format!("DPoP {access_token}"))
+                        .header("DPoP", proof);
+                } else {
+                    req = req.header("Authorization", format!("Bearer {access_token}"));
+                }
+                Ok(req)
+            })
+            .await?;
         Self::check_json_response(resp).await
     }
 }
@@ -898,5 +946,39 @@ mod tests {
                 .iter()
                 .any(|s| s == "source_control:write")
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_ws_url_retries_once_after_transient_tcp_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Attempt 1: immediately drop the TCP socket (simulates Fake-IP TUN instant RST/EOF).
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+
+            // Attempt 2: return a valid WebSocket ticket JSON response.
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = second.read(&mut buf).await;
+            let body = r#"{"ticket":"tok-retry-ok"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            second.write_all(response.as_bytes()).await.unwrap();
+            let _ = second.shutdown().await;
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let ws_url = client
+            .resolve_ws_url("access-token-test", None)
+            .await
+            .expect("retry should recover after transient drop");
+        assert!(ws_url.as_str().contains("wsTicket=tok-retry-ok"));
+        server.await.unwrap();
     }
 }

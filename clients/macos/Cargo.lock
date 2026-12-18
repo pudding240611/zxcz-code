@@ -1730,6 +1730,7 @@ dependencies = [
  "sha2",
  "t3-wire",
  "thiserror",
+ "tokio",
  "url",
  "uuid",
 ]

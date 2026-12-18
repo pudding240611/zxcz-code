@@ -750,6 +750,9 @@ final class ClientStore {
         if lower.contains("websocket connect timed out") || lower.contains("handshake timed out") {
             return "Server handshake timed out. Retrying…"
         }
+        if lower.contains("error sending request for url") || lower.contains("http request failed") {
+            return "Network request interrupted by proxy or network. Retrying automatically…"
+        }
         return raw
     }
 
@@ -786,6 +789,8 @@ final class ClientStore {
             || lower.contains("websocket transport error")
             || lower.contains("liveness timeout")
             || lower.contains("rpc session closed")
+            || lower.contains("error sending request for url")
+            || lower.contains("network request interrupted")
     }
 
     private static func friendlyDiffError(_ raw: String) -> String {

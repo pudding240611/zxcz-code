@@ -28,7 +28,10 @@ const CACHE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const RENEW_BEFORE_EXPIRY_SECS: i64 = 300;
 const INITIAL_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
-const HANDSHAKE_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
+const HANDSHAKE_TRANSIENT_RETRY_DELAYS: [Duration; 2] = [
+    Duration::from_millis(250),
+    Duration::from_millis(600),
+];
 const SHORT_SESSION_THRESHOLD: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
@@ -429,22 +432,28 @@ async fn establish_connection(
     };
 
     set_conn_state(state, ev_tx, ConnectionState::Handshaking).await;
-    let mut cfg = ConnectConfig::new(ws_url.to_string());
-    cfg.extra_headers = auth.ws_gateway_headers(&ws_url);
-    let conn = match RpcConnection::connect(cfg).await {
-        Ok(conn) => conn,
-        Err(err) if err.is_transient_transport() => {
-            // Fake-IP TUN proxies and Cloudflare edge hops occasionally reset the initial TCP/TLS
-            // handshake with EPIPE (Broken pipe) or ECONNRESET. Do one quick retry with a fresh
-            // WS ticket before surfacing a reconnect backoff to the UI.
-            tracing::info!(error = %err, "transient websocket handshake error; retrying once");
-            tokio::time::sleep(HANDSHAKE_TRANSIENT_RETRY_DELAY).await;
-            let retry_ws_url = auth.resolve_ws_url(&creds.access_token, signer_ref).await?;
-            let mut retry_cfg = ConnectConfig::new(retry_ws_url.to_string());
-            retry_cfg.extra_headers = auth.ws_gateway_headers(&retry_ws_url);
-            RpcConnection::connect(retry_cfg).await?
+    let mut current_ws_url = ws_url;
+    let mut retry_idx = 0usize;
+    let conn = loop {
+        let mut cfg = ConnectConfig::new(current_ws_url.to_string());
+        cfg.extra_headers = auth.ws_gateway_headers(&current_ws_url);
+        match RpcConnection::connect(cfg).await {
+            Ok(conn) => break conn,
+            Err(err)
+                if err.is_transient_transport()
+                    && retry_idx < HANDSHAKE_TRANSIENT_RETRY_DELAYS.len() =>
+            {
+                // Fake-IP TUN proxies and Cloudflare edge hops occasionally reset the initial TCP/TLS
+                // handshake with EPIPE (Broken pipe) or ECONNRESET. Retry briefly with a fresh WS
+                // ticket before surfacing a reconnect backoff to the UI.
+                let delay = HANDSHAKE_TRANSIENT_RETRY_DELAYS[retry_idx];
+                retry_idx += 1;
+                tracing::info!(attempt = retry_idx, error = %err, "transient websocket handshake error; retrying");
+                tokio::time::sleep(delay).await;
+                current_ws_url = auth.resolve_ws_url(&creds.access_token, signer_ref).await?;
+            }
+            Err(err) => return Err(SyncError::Proto(err)),
         }
-        Err(err) => return Err(SyncError::Proto(err)),
     };
 
     let mut cfg_stream = conn
