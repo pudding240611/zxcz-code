@@ -576,7 +576,15 @@ private func runCoreTableLifecycleChecks(
         return
     }
     let normalFontH = coordinator.tableView(tableView, heightOfRow: wrapIdx)
-    let largerStyle = TranscriptRenderStyle(isDark: true, accentPreset: .fox, proseFontSize: 18.0, codeFontSize: 15.0, expandThinkingByDefault: false, showCodeLineNumbers: true)
+    let largerStyle = TranscriptRenderStyle(
+        isDark: true,
+        accentPreset: .fox,
+        proseFontSize: 18.0,
+        codeFontSize: 15.0,
+        expandThinkingByDefault: false,
+        showCodeLineNumbers: true,
+        legacyScrollers: baseStyle.legacyScrollers
+    )
     coordinator.apply(rows: rows, style: largerStyle)
     coordinator.drainPreparations()
     check(coordinator.tableView(tableView, heightOfRow: wrapIdx) > normalFontH, "Larger font scale must increase wrapped row height")
@@ -607,11 +615,12 @@ private func runCoreTableLifecycleChecks(
     // 9b. Interleaved incremental removal above a pending height-refinement row before flushPendingHeightRefinements().
     coordinator.drainPreparations()
     let currentWidth = coordinator.currentContentWidth()
+    let activeStyle = coordinator.style
     guard let targetInterleaveIdx = (100..<1_800).first(where: { idx in
         guard rows[idx].itemType == "assistant_message", rows[idx].text?.contains("```swift") == true else { return false }
         let entry = coordinator.entries[idx]
-        let k = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: currentWidth, style: baseStyle, expanded: false)
-        return sharedHeightCache.peek(for: k) == nil && !sharedRenderCache.hasPreparedContent(for: entry, style: baseStyle, expanded: false)
+        let k = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: currentWidth, style: activeStyle, expanded: false)
+        return sharedHeightCache.peek(for: k) == nil && !sharedRenderCache.hasPreparedContent(for: entry, style: activeStyle, expanded: false)
     }) else {
         check(false, "Expected an uncached code-heavy assistant row in 100..<1800")
         return
@@ -620,7 +629,7 @@ private func runCoreTableLifecycleChecks(
     let targetKey = TranscriptRowRenderer.cacheKey(
         for: coordinator.entries[targetInterleaveIdx],
         contentWidth: currentWidth,
-        style: baseStyle,
+        style: activeStyle,
         expanded: false
     )
     let hlBeforeColdViewFor = TranscriptRowRenderer.mainThreadSyntaxHighlightCount
@@ -1671,6 +1680,8 @@ private func runWorkGroupSubagentAndHighlightCheck(
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    _ = NSScroller.preferredScrollerStyle
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
 
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("transcript-table-check-\(UUID().uuidString)")
     try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1679,8 +1690,13 @@ MainActor.assumeIsolated {
 
     let strictBenchmark = ProcessInfo.processInfo.environment["STRICT_BENCHMARK"] == "1"
     let baseStyle = TranscriptRenderStyle(
-        isDark: true, accentPreset: .fox, proseFontSize: 13.5, codeFontSize: 12.0,
-        expandThinkingByDefault: false, showCodeLineNumbers: true
+        isDark: true,
+        accentPreset: .fox,
+        proseFontSize: 13.5,
+        codeFontSize: 12.0,
+        expandThinkingByDefault: false,
+        showCodeLineNumbers: true,
+        legacyScrollers: NSScroller.preferredScrollerStyle == .legacy
     )
     let renderMd = FixtureMarkdown.makeRenderer(core: core)
 
