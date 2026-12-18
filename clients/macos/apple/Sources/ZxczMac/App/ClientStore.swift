@@ -191,6 +191,10 @@ final class ClientStore {
         isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && canWriteServerSettings
     }
 
+    var canManageServerProviders: Bool {
+        isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && (sessionPermissions?.contains("providers:manage") == true)
+    }
+
     var serverSettingsWriteDisabledReason: String? {
         if activeProfile == nil {
             return "Connect to a paired server to view and edit server settings."

@@ -1008,7 +1008,7 @@ struct SettingsView: View {
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
-                                .disabled(!store.canEditServerSettings)
+                                .disabled(!store.canManageServerProviders)
 
                                 Button {
                                     if isExpanded {
@@ -1056,7 +1056,7 @@ struct SettingsView: View {
                                             .labelsHidden()
                                             .pickerStyle(.menu)
                                             .frame(width: 190)
-                                            .disabled(!store.canEditServerSettings)
+                                            .disabled(!store.canManageServerProviders)
                                         }
                                         .padding(.leading, 18)
                                         .padding(.vertical, 2)
@@ -1149,31 +1149,21 @@ struct SettingsView: View {
     }
 
     private func updateProviderQuotaMode(provider: FfiProviderEntry, quotaMode: String) {
+        guard store.canManageServerProviders else { return }
         providerActionError = nil
         let targetEnv = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
         Task {
             do {
-                let rawSettings = try await store.callRpc(
-                    "server.getSettings",
-                    payload: [:],
-                    environmentId: targetEnv,
-                    on: gen
-                )
-                let existingInstances = rawSettings["providerInstances"] as? [String: Any] ?? [:]
-                var instance = existingInstances[provider.instanceId] as? [String: Any] ?? [:]
-                if (instance["driver"] as? String)?.isEmpty ?? true {
-                    instance["driver"] = provider.driver
-                }
-                instance["quotaMode"] = quotaMode
                 _ = try await store.callRpc(
                     "server.updateSettings",
                     payload: [
                         "patch": [:] as [String: Any],
                         "providerInstanceMutation": [
-                            "operation": "upsert",
+                            "operation": "usagePolicy",
                             "instanceId": provider.instanceId,
-                            "instance": instance,
+                            "driver": provider.driver,
+                            "quotaMode": quotaMode,
                         ],
                     ],
                     environmentId: targetEnv,
@@ -1183,12 +1173,16 @@ struct SettingsView: View {
                 store.loadServerSettings()
                 store.refreshServerProviders()
             } catch {
+                guard store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
                 providerActionError = ClientStore.friendlyError(error)
             }
         }
     }
 
     private func toggleProviderEnabled(provider: FfiProviderEntry, enabled: Bool) {
+        guard store.canManageServerProviders else { return }
         providerActionError = nil
         let targetEnv = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
@@ -1223,7 +1217,10 @@ struct SettingsView: View {
                 store.loadServerSettings()
                 store.refreshServerProviders()
             } catch {
-                providerActionError = error.localizedDescription
+                guard store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
+                providerActionError = ClientStore.friendlyError(error)
             }
         }
     }

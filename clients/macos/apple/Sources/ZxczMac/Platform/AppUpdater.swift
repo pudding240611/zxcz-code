@@ -559,22 +559,33 @@ final class AppUpdater {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<URL, Error>?
         private var finished = false
+        private var terminalError: Error?
 
         init(destination: URL, onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
             self.destination = destination
             self.onProgress = onProgress
         }
 
-        func setContinuation(_ cont: CheckedContinuation<URL, Error>) {
-            lock.withLock {
+        func installContinuation(_ cont: CheckedContinuation<URL, Error>) -> Bool {
+            let earlyError: Error? = lock.withLock {
+                if finished {
+                    return terminalError ?? CancellationError()
+                }
                 continuation = cont
+                return nil
             }
+            if let earlyError {
+                cont.resume(throwing: earlyError)
+                return false
+            }
+            return true
         }
 
         func failIfNeeded(with error: Error) {
             let cont: CheckedContinuation<URL, Error>? = lock.withLock {
                 guard !finished else { return nil }
                 finished = true
+                terminalError = error
                 let c = continuation
                 continuation = nil
                 return c
@@ -653,7 +664,10 @@ final class AppUpdater {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
-                delegate.setContinuation(cont)
+                guard delegate.installContinuation(cont) else {
+                    session.invalidateAndCancel()
+                    return
+                }
                 if Task.isCancelled {
                     session.invalidateAndCancel()
                     delegate.failIfNeeded(with: CancellationError())

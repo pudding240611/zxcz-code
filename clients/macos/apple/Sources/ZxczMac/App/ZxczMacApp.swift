@@ -247,9 +247,9 @@ struct ZxczMacApp: App {
             NetworkWakeMonitor.shared.start { [weak created] in
                 guard let store = created, store.activeProfile != nil else { return }
                 switch store.connectionState {
-                case .live, .connecting, .handshaking, .reconnecting:
+                case .live, .reconnecting:
                     store.reconnectNow()
-                case .disconnected, .cfAccessBlocked, .authRequired:
+                case .connecting, .handshaking, .disconnected, .cfAccessBlocked, .authRequired:
                     break
                 }
             }
