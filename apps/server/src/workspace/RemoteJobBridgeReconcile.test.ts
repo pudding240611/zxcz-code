@@ -351,4 +351,71 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
   expect(probeCount).toBe(1);
   expect(await mut.reconcilePendingWork()).toEqual(ok());
   expect(probeCount).toBe(2);
+
+  // Job-control reactivation right after terminal observation (or mid-flight) must invalidate inFlightReconcile.
+  now = 70_000;
+  let obsCount = 0;
+  let reactState: "completed" | "running" = "completed";
+  const rGate = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
+  let blockReact = true;
+  const react = makeMock({
+    observe: async (ids) => {
+      obsCount += 1;
+      if (blockReact) {
+        blockReact = false;
+        rGate.in.resolve();
+        await rGate.out.promise;
+      }
+      return txt(ids.map((id) => obs(id, reactState)).join("\n"));
+    },
+  }).tracker;
+  adoptOwned(react, ["wc_job_react"]);
+  const rFirst = react.reconcilePendingWork();
+  await rGate.in.promise;
+  rGate.out.resolve();
+  let rSecond!: ReturnType<typeof react.reconcilePendingWork>;
+  await Promise.resolve()
+    .then(() => Promise.resolve())
+    .then(() => Promise.resolve())
+    .then(() => {
+      reactState = "running";
+      react.ingestJobControlOutput(
+        txt(obs("wc_job_react", "running")),
+        ["wc_job_react"],
+        undefined,
+        "observe_jobs",
+      );
+      expect(react.hasPendingStopWork()).toBe(true);
+      rSecond = react.reconcilePendingWork();
+    });
+  expect(await rFirst).toEqual(ok("wc_job_react"));
+  expect(await rSecond).toMatchObject({ confirmed: false });
+  expect(obsCount).toBe(2);
+
+  blockReact = true;
+  const midGate = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
+  reactState = "completed";
+  const mid = makeMock({
+    observe: async (ids) => {
+      if (blockReact) {
+        blockReact = false;
+        midGate.in.resolve();
+        await midGate.out.promise;
+      }
+      return txt(ids.map((id) => obs(id, reactState)).join("\n"));
+    },
+  }).tracker;
+  adoptOwned(mid, ["wc_job_mid"]);
+  const mFirst = mid.reconcilePendingWork();
+  await midGate.in.promise;
+  mid.ingestJobControlOutput(
+    txt(obs("wc_job_mid", "running")),
+    ["wc_job_mid"],
+    undefined,
+    "observe_jobs",
+  );
+  const mSecond = mid.reconcilePendingWork();
+  midGate.out.resolve();
+  expect(await mFirst).toMatchObject({ confirmed: false });
+  expect(await mSecond).toEqual(ok("wc_job_mid"));
 });

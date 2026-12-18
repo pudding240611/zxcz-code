@@ -3414,8 +3414,10 @@ export function createRemoteJobTracker(input: {
         isErrorResult ||
         (requireStateForAllTargets && state === undefined)
       ) {
+        invalidateInFlightReconcile();
         markJobContradicted(id);
       } else if (state === "active") {
+        invalidateInFlightReconcile();
         setJobActive(id);
       } else if (state === "terminal") {
         if (
@@ -4427,11 +4429,16 @@ export function createRemoteJobTracker(input: {
         return Promise.resolve({ attempted: false, confirmed: true, stoppedJobIds: [] });
       }
       if (!inFlightReconcile) {
-        const run = executeStop(true).finally(() => {
-          if (inFlightReconcile === run) {
-            inFlightReconcile = undefined;
+        let run: Promise<RemoteStopResult> | undefined;
+        run = (async () => {
+          try {
+            return await executeStop(true);
+          } finally {
+            if (inFlightReconcile === run) {
+              inFlightReconcile = undefined;
+            }
           }
-        });
+        })();
         inFlightReconcile = run;
       }
       return inFlightReconcile;
