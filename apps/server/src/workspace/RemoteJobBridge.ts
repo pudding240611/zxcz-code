@@ -69,14 +69,9 @@ const MUTATION_DEADLINE_SYMBOL = Symbol("RemoteMutationDeadlineMs");
 const EXECUTE_DEADLINE_SYMBOL = Symbol("RemoteExecuteDeadlineMs");
 const TRANSIENT_CONTROL_TRANSPORT_SYMBOL = Symbol("RemoteTransientControlTransportError");
 const SESSION_EXPIRED_CONTROL_SYMBOL = Symbol("RemoteSessionExpiredControlError");
-const LIVE_PENDING_STATE_DEADLINES = new WeakMap<
+const LIVE_DEADLINES = new WeakMap<
   RemotePendingWorkState,
-  {
-    readonly uncertainExecuteGracePending: boolean;
-    readonly uncertainExecuteDeadlineMs: number;
-    readonly uncertainMutation: boolean;
-    readonly uncertainMutationDeadlineMs: number;
-  }
+  readonly [execGrace: boolean, execDl: number, mut: boolean, mutDl: number]
 >();
 
 export function markTransientControlTransportError(error: unknown): Error {
@@ -1686,7 +1681,6 @@ const LIST_JOBS_ROW_PATTERN =
   /^(wc_job_[A-Za-z0-9_-]+)\s*\|\s*(running|pending|queued|starting|in_progress|stopping|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|exited)(?:\s*\||\s*$)/i;
 const LIST_JOBS_METADATA_PATTERN =
   /^(elapsed_secs|kind|project|matched_count|matchedCount|truncated|continuation|cursor|next_cursor|nextCursor|next_page_token|nextPageToken|has_more|hasMore|status|exit_code|is_error|isError|ok|success):\s*(.*)$/i;
-const LIST_BOOLEAN_TRUNCATION_KEYS = ["truncated", "has_more", "hasMore"] as const;
 const LIST_CURSOR_KEYS = [
   "continuation",
   "cursor",
@@ -1695,19 +1689,14 @@ const LIST_CURSOR_KEYS = [
   "next_page_token",
   "nextPageToken",
 ] as const;
-
-const listMatchedCountOf = (record: Readonly<Record<string, unknown>>) =>
-  record.matched_count ?? record.matchedCount;
-
-const isAllowedListStatusFilter = (val: string, runningOnly: boolean) => {
-  const normalized = val.trim().toLowerCase();
-  return normalized === "all" || (runningOnly && normalized === "running");
-};
+const matchedOf = (r: Readonly<Record<string, unknown>>) => r.matched_count ?? r.matchedCount;
+const allowedStatusFilter = (v: string, runOnly: boolean) =>
+  /^all$/i.test(v.trim()) || (runOnly && /^running$/i.test(v.trim()));
 
 function isFailedListEnvelope(
   record: Readonly<Record<string, unknown>>,
-  expectedProject: string,
-  runningOnly = false,
+  proj: string,
+  runOnly = false,
 ): boolean {
   if (
     hasExplicitFailureFlag(record) ||
@@ -1718,9 +1707,8 @@ function isFailedListEnvelope(
     return true;
   }
   if (
-    record.project !== undefined &&
-    record.project !== null &&
-    (typeof record.project !== "string" || record.project.trim() !== expectedProject)
+    record.project != null &&
+    (typeof record.project !== "string" || record.project.trim() !== proj)
   ) {
     return true;
   }
@@ -1732,15 +1720,13 @@ function isFailedListEnvelope(
     }
   }
   if (
-    record.matched_count !== undefined &&
-    record.matched_count !== null &&
-    record.matchedCount !== undefined &&
-    record.matchedCount !== null &&
+    record.matched_count != null &&
+    record.matchedCount != null &&
     String(record.matched_count).trim() !== String(record.matchedCount).trim()
   ) {
     return true;
   }
-  for (const key of LIST_BOOLEAN_TRUNCATION_KEYS) {
+  for (const key of ["truncated", "has_more", "hasMore"] as const) {
     const val = record[key];
     if (val !== undefined && val !== null && typeof val !== "boolean") {
       return true;
@@ -1754,29 +1740,24 @@ function isFailedListEnvelope(
   }
   for (const key of ["status_filter", "statusFilter"] as const) {
     const val = record[key];
-    if (val === undefined || val === null) continue;
-    if (typeof val !== "string" || !isAllowedListStatusFilter(val, runningOnly)) {
-      return true;
-    }
+    if (val != null && (typeof val !== "string" || !allowedStatusFilter(val, runOnly))) return true;
   }
   for (const key of ["filter", "filters"] as const) {
     const val = record[key];
-    if (val === undefined || val === null) continue;
+    if (val == null) continue;
     if (typeof val === "string") {
-      if (!isAllowedListStatusFilter(val, runningOnly)) return true;
+      if (!allowedStatusFilter(val, runOnly)) return true;
       continue;
     }
     const filterRec = asJsonRecord(val);
     if (!filterRec) return true;
     for (const [fKey, fVal] of Object.entries(filterRec)) {
-      if (fVal === undefined || fVal === null) continue;
-      if (fKey === "project" && typeof fVal === "string" && fVal.trim() === expectedProject) {
-        continue;
-      }
+      if (fVal == null) continue;
+      if (fKey === "project" && typeof fVal === "string" && fVal.trim() === proj) continue;
       if (
         (fKey === "status" || fKey === "state") &&
         typeof fVal === "string" &&
-        isAllowedListStatusFilter(fVal, runningOnly)
+        allowedStatusFilter(fVal, runOnly)
       ) {
         continue;
       }
@@ -1808,18 +1789,17 @@ function hasContradictoryMatchedCount(
 
 function isTruncatedListEnvelope(record: Readonly<Record<string, unknown>>): boolean {
   return (
-    LIST_BOOLEAN_TRUNCATION_KEYS.some((key) => record[key] === true) ||
-    LIST_CURSOR_KEYS.some((key) => {
-      const val = record[key];
-      return val !== undefined && val !== null && val !== "";
-    })
+    record.truncated === true ||
+    record.has_more === true ||
+    record.hasMore === true ||
+    LIST_CURSOR_KEYS.some((k) => record[k] != null && record[k] !== "")
   );
 }
 
 function parsePlainListJobsText(
   sourceText: string,
-  expectedProject: string,
-  runningOnly = false,
+  proj: string,
+  runOnly = false,
 ): {
   readonly available: true;
   readonly ok: boolean;
@@ -1880,12 +1860,7 @@ function parsePlainListJobsText(
           return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
       } else if (
-        (key === "continuation" ||
-          key === "cursor" ||
-          key === "next_cursor" ||
-          key === "nextcursor" ||
-          key === "next_page_token" ||
-          key === "nextpagetoken") &&
+        LIST_CURSOR_KEYS.some((k) => k.toLowerCase() === key) &&
         val !== "" &&
         !/^(?:null|none)$/i.test(val)
       ) {
@@ -1893,7 +1868,7 @@ function parsePlainListJobsText(
       } else if (
         key === "status" &&
         !/^(?:ok|success|succeeded|completed)$/i.test(val) &&
-        !(runningOnly && /^running$/i.test(val))
+        !(runOnly && /^running$/i.test(val))
       ) {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       } else if (key === "exit_code" && !/^0$/.test(val)) {
@@ -1902,7 +1877,7 @@ function parsePlainListJobsText(
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       } else if ((key === "ok" || key === "success") && !/^true$/i.test(val)) {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
-      } else if (key === "project" && val !== expectedProject) {
+      } else if (key === "project" && val !== proj) {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       } else if (key === "matched_count" || key === "matchedcount") {
         if (matchedCountRaw !== undefined && matchedCountRaw !== val) {
@@ -1967,8 +1942,8 @@ function parseJsonJobsArray(
 
 function parseSingleListJobsPayload(
   text: string,
-  expectedProject: string,
-  runningOnly = false,
+  proj: string,
+  runOnly = false,
 ): {
   readonly ok: boolean;
   readonly truncated: boolean;
@@ -1984,24 +1959,16 @@ function parseSingleListJobsPayload(
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const root = asJsonRecord(parsedJson);
-    if (
-      !root ||
-      isFailedListEnvelope(root, expectedProject, runningOnly) ||
-      root.job !== undefined
-    ) {
+    if (!root || isFailedListEnvelope(root, proj, runOnly) || root.job !== undefined) {
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
     const outerTruncated = isTruncatedListEnvelope(root);
     if (typeof root.output === "string") {
-      const inner = parsePlainListJobsText(root.output, expectedProject, runningOnly);
+      const inner = parsePlainListJobsText(root.output, proj, runOnly);
       const combinedTruncated = outerTruncated || inner.truncated;
       if (
         !inner.ok ||
-        hasContradictoryMatchedCount(
-          listMatchedCountOf(root),
-          inner.totalRowCount,
-          combinedTruncated,
-        )
+        hasContradictoryMatchedCount(matchedOf(root), inner.totalRowCount, combinedTruncated)
       ) {
         return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
@@ -2009,7 +1976,7 @@ function parseSingleListJobsPayload(
         if (!Array.isArray(root.jobs)) {
           return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
-        const parsedRootJobs = parseJsonJobsArray(root.jobs, expectedProject);
+        const parsedRootJobs = parseJsonJobsArray(root.jobs, proj);
         const innerIdSet = new Set(inner.ids);
         if (
           !parsedRootJobs.ok ||
@@ -2037,7 +2004,7 @@ function parseSingleListJobsPayload(
     const data = asJsonRecord(root.output) ?? root;
     if (
       (data !== root &&
-        (isFailedListEnvelope(data, expectedProject, runningOnly) ||
+        (isFailedListEnvelope(data, proj, runOnly) ||
           data.job !== undefined ||
           root.jobs !== undefined)) ||
       !Array.isArray(data.jobs)
@@ -2046,13 +2013,13 @@ function parseSingleListJobsPayload(
     }
     const finalTruncated = outerTruncated || isTruncatedListEnvelope(data);
     if (
-      hasContradictoryMatchedCount(listMatchedCountOf(data), data.jobs.length, finalTruncated) ||
+      hasContradictoryMatchedCount(matchedOf(data), data.jobs.length, finalTruncated) ||
       (data !== root &&
-        hasContradictoryMatchedCount(listMatchedCountOf(root), data.jobs.length, finalTruncated))
+        hasContradictoryMatchedCount(matchedOf(root), data.jobs.length, finalTruncated))
     ) {
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
-    const parsedJobs = parseJsonJobsArray(data.jobs, expectedProject);
+    const parsedJobs = parseJsonJobsArray(data.jobs, proj);
     if (!parsedJobs.ok) {
       return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
     }
@@ -2060,21 +2027,13 @@ function parseSingleListJobsPayload(
       if (typeof data.output !== "string") {
         return { ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
-      const nestedText = parsePlainListJobsText(data.output, expectedProject, runningOnly);
+      const nestedText = parsePlainListJobsText(data.output, proj, runOnly);
       const nestedIdSet = new Set(nestedText.ids);
       const combinedTruncated = finalTruncated || nestedText.truncated;
       if (
         !nestedText.ok ||
-        hasContradictoryMatchedCount(
-          listMatchedCountOf(data),
-          data.jobs.length,
-          combinedTruncated,
-        ) ||
-        hasContradictoryMatchedCount(
-          listMatchedCountOf(root),
-          data.jobs.length,
-          combinedTruncated,
-        ) ||
+        hasContradictoryMatchedCount(matchedOf(data), data.jobs.length, combinedTruncated) ||
+        hasContradictoryMatchedCount(matchedOf(root), data.jobs.length, combinedTruncated) ||
         nestedText.totalRowCount !== data.jobs.length ||
         parsedJobs.ids.length !== nestedText.ids.length ||
         !parsedJobs.ids.every((id) => nestedIdSet.has(id))
@@ -2096,7 +2055,7 @@ function parseSingleListJobsPayload(
     };
   }
 
-  const plain = parsePlainListJobsText(text, expectedProject, runningOnly);
+  const plain = parsePlainListJobsText(text, proj, runOnly);
   return {
     ok: plain.ok,
     truncated: plain.truncated,
@@ -2107,8 +2066,8 @@ function parseSingleListJobsPayload(
 
 function parseListJobs(
   result: Readonly<Record<string, unknown>>,
-  expectedProject: string,
-  runningOnly = false,
+  proj: string,
+  runOnly = false,
 ): {
   readonly available: true;
   readonly ok: boolean;
@@ -2117,7 +2076,7 @@ function parseListJobs(
 } {
   if (
     isControlMcpResultFailure(result, { rejectNonZeroExit: true }) ||
-    isFailedListEnvelope(result, expectedProject, runningOnly) ||
+    isFailedListEnvelope(result, proj, runOnly) ||
     result.job !== undefined ||
     (result.output !== undefined && result.output !== null) ||
     !Array.isArray(result.content) ||
@@ -2156,18 +2115,14 @@ function parseListJobs(
       return tr.startsWith("{") || tr.startsWith("[");
     })
   ) {
-    const parsed = parseSingleListJobsPayload(
-      nonEmptyTexts.join("\n"),
-      expectedProject,
-      runningOnly,
-    );
+    const parsed = parseSingleListJobsPayload(nonEmptyTexts.join("\n"), proj, runOnly);
     if (!parsed.ok) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
     sources.push(parsed);
   } else {
     for (const itemText of nonEmptyTexts) {
-      const parsed = parseSingleListJobsPayload(itemText, expectedProject, runningOnly);
+      const parsed = parseSingleListJobsPayload(itemText, proj, runOnly);
       if (!parsed.ok) {
         return { available: true, ok: false, truncated: false, ids: [] };
       }
@@ -2179,7 +2134,7 @@ function parseListJobs(
     if (!Array.isArray(result.jobs)) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
-    const parsedOuterJobs = parseJsonJobsArray(result.jobs, expectedProject);
+    const parsedOuterJobs = parseJsonJobsArray(result.jobs, proj);
     if (!parsedOuterJobs.ok) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
@@ -2195,7 +2150,7 @@ function parseListJobs(
     if (!sc) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
-    const scParsed = parseSingleListJobsPayload(JSON.stringify(sc), expectedProject, runningOnly);
+    const scParsed = parseSingleListJobsPayload(JSON.stringify(sc), proj, runOnly);
     if (!scParsed.ok) {
       return { available: true, ok: false, truncated: false, ids: [] };
     }
@@ -2216,9 +2171,7 @@ function parseListJobs(
   }
 
   const finalTruncated = isTruncatedListEnvelope(result) || sources.some((s) => s.truncated);
-  if (
-    hasContradictoryMatchedCount(listMatchedCountOf(result), primary.totalRowCount, finalTruncated)
-  ) {
+  if (hasContradictoryMatchedCount(matchedOf(result), primary.totalRowCount, finalTruncated)) {
     return { available: true, ok: false, truncated: false, ids: [] };
   }
   return {
@@ -2470,18 +2423,16 @@ export function createRemoteJobTracker(input: {
     uncertainExecute = true;
     uncertainExecuteGeneration += 1;
   };
-  const armExecuteGrace = (deadlineMs: number) => {
+  const armExecuteGrace = (d: number) => {
     uncertainExecuteDeadlineMs = uncertainExecuteGracePending
-      ? Math.max(uncertainExecuteDeadlineMs, deadlineMs)
-      : deadlineMs;
+      ? Math.max(uncertainExecuteDeadlineMs, d)
+      : d;
     uncertainExecuteGracePending = true;
   };
   let uncertainMutation = false;
   let uncertainMutationDeadlineMs = 0;
-  const armMutationGrace = (deadlineMs: number) => {
-    uncertainMutationDeadlineMs = uncertainMutation
-      ? Math.max(uncertainMutationDeadlineMs, deadlineMs)
-      : deadlineMs;
+  const armMutationGrace = (d: number) => {
+    uncertainMutationDeadlineMs = uncertainMutation ? Math.max(uncertainMutationDeadlineMs, d) : d;
     uncertainMutation = true;
   };
   let inFlightStop: Promise<RemoteStopResult> | undefined;
@@ -3513,12 +3464,12 @@ export function createRemoteJobTracker(input: {
       ...(unsettledExecutes.length > 0 ? { inFlightExecutes: unsettledExecutes } : {}),
       ...(unsettledMutations.length > 0 ? { inFlightMutations: unsettledMutations } : {}),
     };
-    LIVE_PENDING_STATE_DEADLINES.set(exported, {
+    LIVE_DEADLINES.set(exported, [
       uncertainExecuteGracePending,
       uncertainExecuteDeadlineMs,
       uncertainMutation,
       uncertainMutationDeadlineMs,
-    });
+    ]);
     return exported;
   };
 
@@ -3548,18 +3499,16 @@ export function createRemoteJobTracker(input: {
       typeof (p as { then?: unknown } | null)?.then === "function";
     const liveInFlightExecutes = (state.inFlightExecutes ?? []).filter(isLivePromise);
     const liveInFlightMutations = (state.inFlightMutations ?? []).filter(isLivePromise);
-    const liveDeadlines = LIVE_PENDING_STATE_DEADLINES.get(state);
+    const live = LIVE_DEADLINES.get(state);
     const now = performance.now();
-    const rebaseGrace = (remainingMs: number | undefined, maxGraceMs: number) =>
+    const rebase = (rem: number | undefined, max: number) =>
       now +
-      (typeof remainingMs === "number" && Number.isFinite(remainingMs)
-        ? Math.min(Math.max(0, remainingMs), maxGraceMs)
-        : maxGraceMs);
+      (typeof rem === "number" && Number.isFinite(rem) ? Math.min(Math.max(0, rem), max) : max);
 
-    if (liveDeadlines) {
-      if (liveDeadlines.uncertainExecuteGracePending) {
+    if (live) {
+      if (live[0]) {
         markUncertainExecute();
-        armExecuteGrace(liveDeadlines.uncertainExecuteDeadlineMs);
+        armExecuteGrace(live[1]);
       } else if (state.uncertainExecute) {
         markUncertainExecute();
       }
@@ -3567,9 +3516,9 @@ export function createRemoteJobTracker(input: {
       typeof state.uncertainExecuteGraceRemainingMs === "number" ||
       (typeof state.uncertainExecuteDeadlineMs === "number" && state.uncertainExecuteDeadlineMs > 0)
     ) {
-      // Persisted performance.now() deadlines come from a previous process clock; rebase on restart.
+      // Persisted performance.now() deadlines belong to a previous process clock; rebase on restart.
       markUncertainExecute();
-      armExecuteGrace(rebaseGrace(state.uncertainExecuteGraceRemainingMs, executeRecoveryGraceMs));
+      armExecuteGrace(rebase(state.uncertainExecuteGraceRemainingMs, executeRecoveryGraceMs));
     } else if (state.uncertainExecute) {
       markUncertainExecute();
       if (state.uncertainExecuteDeadlineMs === undefined && liveInFlightExecutes.length === 0) {
@@ -3580,13 +3529,9 @@ export function createRemoteJobTracker(input: {
       markUncertainExecute();
       armExecuteGrace(now + executeRecoveryGraceMs);
     }
-
-    if (liveDeadlines?.uncertainMutation) {
-      armMutationGrace(liveDeadlines.uncertainMutationDeadlineMs);
-    } else if (state.uncertainMutation) {
-      armMutationGrace(
-        rebaseGrace(state.uncertainMutationGraceRemainingMs, mutationRecoveryGraceMs),
-      );
+    if (live?.[2]) armMutationGrace(live[3]);
+    else if (state.uncertainMutation) {
+      armMutationGrace(rebase(state.uncertainMutationGraceRemainingMs, mutationRecoveryGraceMs));
     }
     if (state.hasInFlightMutation && liveInFlightMutations.length === 0) {
       armMutationGrace(now + mutationRecoveryGraceMs);
