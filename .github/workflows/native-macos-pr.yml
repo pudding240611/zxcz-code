@@ -159,7 +159,7 @@ jobs:
         working-directory: clients/macos/apple
         run: |
           s=Sources/ZxczMac
-          swiftc -O -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
+          swiftc -O -g -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -framework QuartzCore -framework SwiftUI -liconv -lz \
             "$s/Generated/t3_client_core.swift" \
@@ -174,7 +174,15 @@ jobs:
             "$s/Transcript/TranscriptTableView.swift" \
             Tests/TranscriptTable/main.swift \
             -o "$RUNNER_TEMP/transcript-table-check"
-          "$RUNNER_TEMP/transcript-table-check"
+          if ! "$RUNNER_TEMP/transcript-table-check"; then
+            status=$?
+            for report in "$HOME"/Library/Logs/DiagnosticReports/transcript-table-check*; do
+              if [[ -f "$report" ]]; then
+                head -n 160 "$report" >&2
+              fi
+            done
+            exit "$status"
+          fi
 
       - name: Capture synthetic transcript before and after
         id: transcript_evidence

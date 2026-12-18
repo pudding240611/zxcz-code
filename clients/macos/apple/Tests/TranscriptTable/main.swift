@@ -135,14 +135,16 @@ private func runCacheAndEstimationChecks(
     weak var weakProseStorage: NSTextStorage?
     weak var weakProseLayoutManager: NSLayoutManager?
     autoreleasepool {
-        let tv = TranscriptBaseCellView.makeProseTextView()
-        weakProseTextView = tv
-        weakProseStorage = tv.textStorage
-        weakProseLayoutManager = tv.layoutManager
-        check(tv.textStorage != nil && tv.layoutManager != nil && tv.textContainer != nil,
-              "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
-        tv.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
-        check(tv.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
+        autoreleasepool {
+            let tv = TranscriptBaseCellView.makeProseTextView()
+            weakProseTextView = tv
+            weakProseStorage = tv.textStorage
+            weakProseLayoutManager = tv.layoutManager
+            check(tv.textStorage != nil && tv.layoutManager != nil && tv.textContainer != nil,
+                  "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
+            tv.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
+            check(tv.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
+        }
     }
     check(weakProseTextView == nil && weakProseStorage == nil && weakProseLayoutManager == nil,
           "Releasing makeProseTextView() must deallocate view, storage, and layoutManager without retain cycles")

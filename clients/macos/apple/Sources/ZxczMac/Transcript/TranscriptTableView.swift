@@ -2,16 +2,26 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+private struct TranscriptMarkdownRendererBox: Sendable {
+    let render: @Sendable (String, String) -> [FfiRenderedBlock]
+
+    nonisolated init(_ render: @escaping @Sendable (String, String) -> [FfiRenderedBlock]) {
+        self.render = render
+    }
+}
+
 private enum TranscriptCoreMarkdownBridge {
     nonisolated static func make(
         core: T3ClientCore?,
-        custom: (@Sendable (String, String) -> [FfiRenderedBlock])?
-    ) -> @Sendable (String, String) -> [FfiRenderedBlock] {
+        custom: TranscriptMarkdownRendererBox?
+    ) -> TranscriptMarkdownRendererBox {
         if let custom { return custom }
         if let core {
-            return { [core] id, text in core.renderMarkdown(itemId: id, markdown: text) }
+            return TranscriptMarkdownRendererBox { [core] id, text in
+                core.renderMarkdown(itemId: id, markdown: text)
+            }
         }
-        return { _, _ in [] }
+        return TranscriptMarkdownRendererBox { _, _ in [] }
     }
 }
 
@@ -22,7 +32,7 @@ struct TranscriptTableView: View, Equatable {
     private let rowStore: ThreadRowStore<FfiTranscriptRow>?
     private let staticRows: [FfiTranscriptRow]?
     private let core: T3ClientCore?
-    private let customRenderMarkdown: (@Sendable (String, String) -> [FfiRenderedBlock])?
+    private let customRenderMarkdown: TranscriptMarkdownRendererBox?
     private let highlightedRowId: ExactItemID?
     private let isSecondary: Bool
     private let isThreadRunLive: Bool
@@ -73,7 +83,7 @@ struct TranscriptTableView: View, Equatable {
         self.rowStore = nil
         self.staticRows = rows
         self.core = nil
-        self.customRenderMarkdown = renderMarkdown
+        self.customRenderMarkdown = TranscriptMarkdownRendererBox(renderMarkdown)
         self.highlightedRowId = highlightedRowId
         self.isSecondary = false
         self.isThreadRunLive = isThreadRunLive
@@ -98,7 +108,7 @@ struct TranscriptTableView: View, Equatable {
     var body: some View {
         let storeRevision = rowStore?.mutationRevision ?? 0
         let isEmpty = rowStore?.rows.isEmpty ?? (staticRows?.isEmpty ?? true)
-        let renderFn = TranscriptCoreMarkdownBridge.make(core: core, custom: customRenderMarkdown)
+        let renderBox = TranscriptCoreMarkdownBridge.make(core: core, custom: customRenderMarkdown)
 
         ZStack(alignment: .bottomTrailing) {
             TranscriptTableRepresentable(
@@ -106,7 +116,7 @@ struct TranscriptTableView: View, Equatable {
                 staticRows: staticRows,
                 storeRevision: storeRevision,
                 style: TranscriptRenderStyle.current(colorScheme: colorScheme, prefs: prefs),
-                renderMarkdown: renderFn,
+                renderMarkdown: renderBox,
                 scrollToLatestToken: scrollToLatestToken,
                 highlightedRowId: highlightedRowId,
                 isThreadRunLive: isThreadRunLive,
@@ -145,7 +155,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let staticRows: [FfiTranscriptRow]?
     let storeRevision: UInt64
     let style: TranscriptRenderStyle
-    let renderMarkdown: @Sendable (String, String) -> [FfiRenderedBlock]
+    let renderMarkdown: TranscriptMarkdownRendererBox
     let scrollToLatestToken: Int
     let highlightedRowId: ExactItemID?
     let isThreadRunLive: Bool
@@ -161,7 +171,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         staticRows: [FfiTranscriptRow]?,
         storeRevision: UInt64,
         style: TranscriptRenderStyle,
-        renderMarkdown: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
+        renderMarkdown: TranscriptMarkdownRendererBox,
         scrollToLatestToken: Int,
         highlightedRowId: ExactItemID?,
         isThreadRunLive: Bool,
@@ -191,7 +201,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     func makeCoordinator() -> TranscriptTableCoordinator {
         let coord = TranscriptTableCoordinator(
             style: style,
-            renderMarkdown: renderMarkdown,
+            renderMarkdown: renderMarkdown.render,
             heightCache: .shared,
             renderCache: .shared,
             onPinnedChange: onPinnedChange
@@ -233,7 +243,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     func updateNSView(_ scrollView: TranscriptScrollView, context: Context) {
         _ = storeRevision
         let coord = context.coordinator
-        coord.renderMarkdown = renderMarkdown
+        coord.renderMarkdown = renderMarkdown.render
         coord.onPinnedChange = onPinnedChange
         coord.groupWorkItems = groupWorkItems
         coord.isThreadRunLive = isThreadRunLive
