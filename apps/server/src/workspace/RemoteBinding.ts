@@ -214,7 +214,11 @@ export function prepareIdleRemoteStopEffect(
 export class RemoteRoutes {
   private readonly routes = new Map<ThreadId, RouteEntry | null>();
   private readonly pendingStopEntries = new Map<ThreadId, RouteEntry>();
-  private readonly writers = new Map<string, symbol>();
+  private readonly confirmedStops = new Map<ThreadId, { readonly ownerRunId: RunId | undefined }>();
+  private readonly writers = new Map<
+    string,
+    { readonly lease: symbol; readonly threadId: ThreadId }
+  >();
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
     return entry === undefined ? undefined : entry === null || entry.fenced ? null : entry.proxy;
@@ -252,14 +256,34 @@ export class RemoteRoutes {
         !pending.proxy.hasPendingStopWork?.()
       ) {
         this.pendingStopEntries.delete(thread);
+        if (!this.hasActiveRoute(thread)) {
+          this.confirmedStops.set(thread, { ownerRunId: pending.ownerRunId });
+        }
         if (
           pending.binding.access === "write" &&
-          this.writers.get(pending.binding.remoteProject) === pending.lease
+          this.writers.get(pending.binding.remoteProject)?.lease === pending.lease
         ) {
           this.writers.delete(pending.binding.remoteProject);
         }
       }
     }
+  }
+  getWriterLockHolder(thread: ThreadId): ThreadId | null {
+    this.pruneSettledPendingEntries();
+    const active = this.routes.get(thread);
+    const entry =
+      (active !== undefined && active !== null ? active : undefined) ??
+      this.pendingStopEntries.get(thread);
+    if (!entry) return null;
+    return this.writers.get(entry.binding.remoteProject)?.threadId ?? null;
+  }
+  hasConfirmedStop(
+    thread: ThreadId,
+    predicate?: (ownerRunId: RunId | undefined) => boolean,
+  ): boolean {
+    const confirmed = this.confirmedStops.get(thread);
+    if (confirmed === undefined) return false;
+    return predicate === undefined ? true : predicate(confirmed.ownerRunId);
   }
   hasUnconfirmedStop(thread: ThreadId): boolean {
     this.pruneSettledPendingEntries();
@@ -299,7 +323,7 @@ export class RemoteRoutes {
     }
     if (
       active.binding.access === "write" &&
-      this.writers.get(active.binding.remoteProject) === active.lease
+      this.writers.get(active.binding.remoteProject)?.lease === active.lease
     ) {
       this.writers.delete(active.binding.remoteProject);
     }
@@ -327,18 +351,20 @@ export class RemoteRoutes {
           const confirmedClean = result.confirmed && !stillPending;
           entry.unconfirmedStop = !confirmedClean;
           if (confirmedClean) {
+            this.confirmedStops.set(thread, { ownerRunId: entry.ownerRunId });
             if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
               this.pendingStopEntries.delete(thread);
             }
             if (
               entry.released &&
               entry.binding.access === "write" &&
-              this.writers.get(entry.binding.remoteProject) === entry.lease
+              this.writers.get(entry.binding.remoteProject)?.lease === entry.lease
             ) {
               this.writers.delete(entry.binding.remoteProject);
             }
             return result;
           }
+          this.confirmedStops.delete(thread);
           return {
             ...result,
             confirmed: false,
@@ -430,7 +456,7 @@ export class RemoteRoutes {
     ) {
       throw new Error("Remote workspace busy");
     }
-    const writerLease = this.writers.get(target);
+    const writerLease = this.writers.get(target)?.lease;
     const writerOwnedByPriorSameThread =
       priorPending !== undefined &&
       (writerLease === undefined || writerLease === priorPending.lease);
@@ -446,7 +472,7 @@ export class RemoteRoutes {
     }
     const lease = Symbol("remote-route-lease");
     if (binding.access === "write") {
-      this.writers.set(target, lease);
+      this.writers.set(target, { lease, threadId: thread });
     }
     const entry: RouteEntry = {
       binding,
@@ -458,6 +484,7 @@ export class RemoteRoutes {
       stopping: undefined,
       unconfirmedStop: false,
     };
+    this.confirmedStops.delete(thread);
     this.routes.set(thread, entry);
     return () => {
       if (entry.released) return;
@@ -471,13 +498,13 @@ export class RemoteRoutes {
         this.pendingStopEntries.set(thread, entry);
       }
       // Keep the exclusive writer lock until active/unconfirmed remote work settles cleanly.
-      if (
-        !entry.stopping &&
-        !hasPending &&
-        entry.binding.access === "write" &&
-        this.writers.get(target) === lease
-      ) {
-        this.writers.delete(target);
+      if (!entry.stopping && !hasPending) {
+        if (!this.hasActiveRoute(thread)) {
+          this.confirmedStops.set(thread, { ownerRunId: entry.ownerRunId });
+        }
+        if (entry.binding.access === "write" && this.writers.get(target)?.lease === lease) {
+          this.writers.delete(target);
+        }
       }
     };
   }

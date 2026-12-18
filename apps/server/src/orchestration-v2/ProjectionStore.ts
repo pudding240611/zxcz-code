@@ -41,6 +41,7 @@ import type {
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
+  OrchestrationV2RemoteStopStatus,
   OrchestrationV2Run,
   OrchestrationV2QuotaContinuation,
   OrchestrationV2RuntimeRequest,
@@ -1093,6 +1094,22 @@ export function emptyProjection(
   };
 }
 
+function applyRemoteStopStatusUpdate(
+  current: OrchestrationV2RemoteStopStatus | null | undefined,
+  next: OrchestrationV2RemoteStopStatus,
+): OrchestrationV2RemoteStopStatus {
+  if (
+    next.state === "remote_terminal_confirmed" &&
+    current != null &&
+    current.state !== "remote_terminal_confirmed" &&
+    current.runId != null &&
+    current.runId !== next.runId
+  ) {
+    return current;
+  }
+  return next;
+}
+
 export function applyToProjection(
   projection: OrchestrationV2ThreadProjection,
   event: OrchestrationV2DomainEvent,
@@ -1155,6 +1172,18 @@ export function applyToProjection(
       return {
         ...projection,
         thread: applyOrchestrationV2ThreadVisit(projection.thread, event.payload),
+      };
+    case "thread.remote-stop-updated":
+      return {
+        ...base,
+        thread: {
+          ...base.thread,
+          remoteStopStatus: applyRemoteStopStatusUpdate(
+            base.thread.remoteStopStatus,
+            event.payload,
+          ),
+          updatedAt: event.occurredAt,
+        },
       };
     case "run.created":
     case "run.updated":
@@ -2105,6 +2134,7 @@ export function threadShellFromProjection(
     titleRegeneration: projection.thread.titleRegeneration ?? null,
     lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
     limitRecovery: projection.thread.limitRecovery ?? null,
+    remoteStopStatus: projection.thread.remoteStopStatus ?? null,
     deletedAt: projection.thread.deletedAt,
   };
 }
@@ -2410,6 +2440,7 @@ function shellFromState(input: {
     titleRegeneration: input.state.thread.titleRegeneration ?? null,
     lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,
     limitRecovery: input.state.thread.limitRecovery ?? null,
+    remoteStopStatus: input.state.thread.remoteStopStatus ?? null,
     deletedAt: input.state.thread.deletedAt,
   };
 }
@@ -2593,6 +2624,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ...event,
                 type: "thread.visited",
                 payload: applyOrchestrationV2ThreadVisit(thread, event.payload),
+              });
+              break;
+            }
+            case "thread.remote-stop-updated": {
+              const thread = yield* getThread(event.threadId);
+              yield* apply({
+                ...event,
+                type: "thread.metadata-updated",
+                payload: {
+                  ...thread,
+                  remoteStopStatus: applyRemoteStopStatusUpdate(
+                    thread.remoteStopStatus,
+                    event.payload,
+                  ),
+                  updatedAt: event.occurredAt,
+                },
               });
               break;
             }
@@ -3490,6 +3537,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             event.type !== "thread.tags-updated" &&
             event.type !== "thread.visited" &&
             event.type !== "thread.visit-recorded" &&
+            event.type !== "thread.remote-stop-updated" &&
             event.type !== "thread.marked-unread" &&
             event.type !== "thread.metadata-updated" &&
             event.type !== "thread.pull-request-synced" &&
@@ -5519,6 +5567,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 UNION
                 SELECT thread_id FROM orchestration_v2_effect_outbox
                 WHERE status IN ('pending', 'running')
+                UNION
+                SELECT thread_id FROM orchestration_v2_projection_threads
+                WHERE deleted_at IS NULL
+                  AND CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json, '$.remoteStopStatus.state') IN ('stop_accepted', 'remote_state_unknown')
+                      AND COALESCE(json_extract(payload_json, '$.remoteStopStatus.needsAttention'), 0) != 1
+                    ELSE 0 END
               `;
           }
         })();
@@ -6420,11 +6475,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ? undefined
                 : yield* decodeMessagePayload(messageRows[0].payload_json);
             let run: OrchestrationV2Run | undefined;
-            if (target.messageId !== undefined && providerTurn !== undefined) {
-              const rows =
-                yield* sql<PayloadRow>`SELECT payload_json FROM orchestration_v2_projection_runs
-            WHERE thread_id = ${threadId} AND json_extract(payload_json, '$.activeAttemptId') IS ${providerTurn.runAttemptId}
-            ORDER BY ordinal ASC LIMIT 1`;
+            if (providerTurn !== undefined && providerTurn.runAttemptId !== null) {
+              const rows = yield* sql<PayloadRow>`SELECT r.payload_json
+            FROM orchestration_v2_projection_runs AS r
+            LEFT JOIN orchestration_v2_projection_run_attempts AS a
+              ON a.thread_id = r.thread_id AND a.run_id = r.run_id AND a.attempt_id = ${providerTurn.runAttemptId}
+            WHERE r.thread_id = ${threadId}
+              AND (json_extract(r.payload_json, '$.activeAttemptId') IS ${providerTurn.runAttemptId} OR a.attempt_id IS NOT NULL)
+            ORDER BY r.ordinal ASC LIMIT 1`;
               if (rows[0] !== undefined) run = yield* decodeRunPayload(rows[0].payload_json);
             }
             return { providerThread, providerTurn, attempt, message, run };

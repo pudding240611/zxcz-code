@@ -490,6 +490,27 @@ export const OrchestrationV2LimitRecoveryUpdate = Schema.Struct({
 );
 export type OrchestrationV2LimitRecoveryUpdate = typeof OrchestrationV2LimitRecoveryUpdate.Type;
 
+export const OrchestrationV2RemoteStopState = Schema.Literals([
+  "stop_accepted",
+  "remote_terminal_confirmed",
+  "remote_state_unknown",
+]);
+export type OrchestrationV2RemoteStopState = typeof OrchestrationV2RemoteStopState.Type;
+
+export const OrchestrationV2RemoteStopStatus = Schema.Struct({
+  state: OrchestrationV2RemoteStopState,
+  /** True once bounded automatic retries are exhausted or operator attention is needed. */
+  needsAttention: Schema.optionalKey(Schema.Boolean),
+  /** Run that owned the stop, if known, so retries can target it without hitting a newer run. */
+  runId: Schema.optionalKey(Schema.NullOr(RunId)),
+  /** Thread currently holding the remote workspace writer lock, if known. */
+  writerLockHolderThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  /** Diagnostic detail explaining why remote confirmation is still pending or unknown. */
+  detail: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  updatedAt: IsoDateTime,
+});
+export type OrchestrationV2RemoteStopStatus = typeof OrchestrationV2RemoteStopStatus.Type;
+
 /**
  * `score` is an open count that halves every two weeks, as of `openedAt`.
  * `picks` stores lowercase palette queries, newest first.
@@ -586,6 +607,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
+  remoteStopStatus: Schema.optional(Schema.NullOr(OrchestrationV2RemoteStopStatus)),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2311,6 +2333,11 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread.remote-stop-updated"),
+    payload: OrchestrationV2RemoteStopStatus,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("run.created"),
     payload: OrchestrationV2Run,
   }),
@@ -2553,6 +2580,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
+  remoteStopStatus: Schema.optional(Schema.NullOr(OrchestrationV2RemoteStopStatus)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -3271,6 +3299,11 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("thread.visit-recorded"),
     payload: OrchestrationV2ThreadVisitJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread.remote-stop-updated"),
+    payload: OrchestrationV2RemoteStopStatus,
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
@@ -4677,14 +4710,10 @@ export const OrchestrationV2ForceStopThreadInput = Schema.Struct({
 export type OrchestrationV2ForceStopThreadInput = typeof OrchestrationV2ForceStopThreadInput.Type;
 
 export const OrchestrationV2ForceStopThreadResult = Schema.Struct({
-  /**
-   * `killed`: its own agent processes were killed. `released`: its provider session was torn
-   * down (killing the agent's process group) or handed to its newer run. `releasing`: teardown
-   * continues on the server. `shared`: the agent process also works for `sharedWithThreadIds`,
-   * so only this thread's turn was ended.
-   */
-  outcome: Schema.Literals(["killed", "released", "releasing", "shared"]),
+  /** `killed`/`released`/`releasing`/`shared` describe local teardown; `remote_state_unknown` means remote jobs were not confirmed stopped. */
+  outcome: Schema.Literals(["killed", "released", "releasing", "shared", "remote_state_unknown"]),
   sharedWithThreadIds: Schema.Array(ThreadId),
+  remoteStop: Schema.optionalKey(OrchestrationV2RemoteStopStatus),
 });
 export type OrchestrationV2ForceStopThreadResult = typeof OrchestrationV2ForceStopThreadResult.Type;
 

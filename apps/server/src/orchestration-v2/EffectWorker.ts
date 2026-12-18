@@ -87,6 +87,35 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
     ),
   );
 
+const hasDurableRemoteWorkspaceStopFailure = (cause: Cause.Cause<unknown>) =>
+  Cause.findErrorOption(cause).pipe(
+    Option.exists(
+      (error) =>
+        isOrchestrationEffectExecutionError(error) &&
+        ProviderTurnControlService.isRemoteWorkspaceStopError(error.cause) &&
+        error.cause.reason === "unconfirmed" &&
+        error.cause.needsAttention === true,
+    ),
+  );
+
+const hasUnpersistedRemoteStopInterruptFailure = (cause: Cause.Cause<unknown>) =>
+  Cause.findErrorOption(cause).pipe(
+    Option.exists(
+      (error) =>
+        isOrchestrationEffectExecutionError(error) &&
+        isProviderTurnControlError(error.cause) &&
+        error.cause.remoteStopPersistenceFailed === true,
+    ),
+  );
+
+const mustRetryUntilSettled = (
+  request: EffectOutbox.OrchestrationEffectV2["request"],
+  cause: Cause.Cause<unknown>,
+) =>
+  (ownsStartingRun(request) && !cannotSettleRun(cause)) ||
+  (request.type === "remote-workspace.stop" && !hasDurableRemoteWorkspaceStopFailure(cause)) ||
+  (request.type === "provider-turn.interrupt" && hasUnpersistedRemoteStopInterruptFailure(cause));
+
 export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
     effect: EffectOutbox.OrchestrationEffectV2,
@@ -279,6 +308,7 @@ export const layerExecutor: Layer.Layer<
                     targetRunId: effect.request.targetRunId,
                     routeOwnerRunId: effect.request.routeOwnerRunId,
                     warnRunId: effect.request.warnRunId,
+                    willRetry,
                   })
                 : Effect.void
             ).pipe(
@@ -288,6 +318,10 @@ export const layerExecutor: Layer.Layer<
                     effectId: effect.id,
                     effectType: effect.request.type,
                     cause,
+                    ...(ProviderTurnControlService.isRemoteWorkspaceStopError(cause) &&
+                    cause.unrecoverable === true
+                      ? { terminalFailure: true }
+                      : {}),
                   }),
               ),
             );
@@ -323,6 +357,13 @@ export const layerExecutor: Layer.Layer<
                 providerSessionId: request.providerSessionId,
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
+                ...(request.runId === undefined ? {} : { runId: request.runId }),
+                ...(request.routeOwnerRunId === undefined
+                  ? {}
+                  : { routeOwnerRunId: request.routeOwnerRunId }),
+                ...(request.remoteStopAccepted === undefined
+                  ? {}
+                  : { remoteStopAccepted: request.remoteStopAccepted }),
                 ...(request.subagent === undefined
                   ? {}
                   : {
@@ -345,12 +386,16 @@ export const layerExecutor: Layer.Layer<
                 // Settling here would end the run while the agent may still be running; the
                 // user decides with Force stop instead.
                 Effect.catchIf(
-                  (cause) => request.subagent === undefined && cause.unresponsive === true,
+                  (cause) =>
+                    request.subagent === undefined &&
+                    cause.unresponsive === true &&
+                    cause.remoteStopPersistenceFailed !== true,
                   () => Effect.succeed({ unresponsive: true, outcome: undefined } as const),
                 ),
                 Effect.catchIf(
                   (cause) =>
                     request.subagent === undefined &&
+                    cause.remoteStopPersistenceFailed !== true &&
                     isNonRetryableProviderTurnControlFailure(
                       request.type,
                       Cause.pretty(Cause.fail(cause)),
@@ -1159,7 +1204,9 @@ export const layerWithOptions = (
           const terminalFailure =
             isOrchestrationEffectExecutionError(executionFailure) &&
             executionFailure.terminalFailure === true;
-          const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
+          const nonRetryable =
+            !hasUnpersistedRemoteStopInterruptFailure(exit.cause) &&
+            isNonRetryableProviderTurnControlFailure(effect.request.type, error);
           yield* Effect.logWarning("Orchestration effect execution failed", {
             effectId: effect.id,
             effectType: effect.request.type,
@@ -1172,9 +1219,8 @@ export const layerWithOptions = (
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : terminalFailure ||
-                (effect.attemptCount >= maxAttempts &&
-                  (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause)))
+            : !mustRetryUntilSettled(effect.request, exit.cause) &&
+                (terminalFailure || effect.attemptCount >= maxAttempts)
               ? yield* outbox
                   .fail({
                     effectId: effect.id,
