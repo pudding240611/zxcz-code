@@ -412,6 +412,21 @@ final class ClientStore {
         endConnection()
     }
 
+    func removeProfile(_ profile: FfiServerProfile) {
+        if activeProfile?.environmentId == profile.environmentId {
+            endConnection()
+        }
+        if let slot = profile.credentialSlot {
+            credentials.remove(slot)
+        }
+        do {
+            try core.deleteProfile(environmentId: profile.environmentId)
+            profiles = try core.listProfiles()
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
     @discardableResult
     func selectThread(_ threadId: String?) -> Task<Void, Never>? {
         guard let environment = activeProfile?.environmentId else { return nil }

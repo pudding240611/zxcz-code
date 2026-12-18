@@ -42,6 +42,41 @@ enum MacAccentPreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum MacFollowUpBehavior: String, CaseIterable, Identifiable {
+    case steer, queue
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .steer: "Steer Active Run"
+        case .queue: "Queue Next Turn"
+        }
+    }
+}
+
+enum MacToolCallVisibility: String, CaseIterable, Identifiable {
+    case showAll, compact, hidden
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .showAll: "Show All"
+        case .compact: "Compact"
+        case .hidden: "Hidden"
+        }
+    }
+}
+
+enum MacTimestampFormat: String, CaseIterable, Identifiable {
+    case relative, hour24, hour12
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .relative: "Relative"
+        case .hour24: "24-hour"
+        case .hour12: "12-hour"
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class MacPreferences {
@@ -73,6 +108,24 @@ final class MacPreferences {
     var enableDesktopNotifications: Bool {
         didSet { defaults.set(enableDesktopNotifications, forKey: "mac.enableDesktopNotifications") }
     }
+    var hideNotificationContent: Bool {
+        didSet { defaults.set(hideNotificationContent, forKey: "mac.hideNotificationContent") }
+    }
+    var confirmThreadArchive: Bool {
+        didSet { defaults.set(confirmThreadArchive, forKey: "mac.confirmThreadArchive") }
+    }
+    var confirmThreadDelete: Bool {
+        didSet { defaults.set(confirmThreadDelete, forKey: "mac.confirmThreadDelete") }
+    }
+    var followUpBehavior: MacFollowUpBehavior {
+        didSet { defaults.set(followUpBehavior.rawValue, forKey: "mac.followUpBehavior") }
+    }
+    var toolCallVisibility: MacToolCallVisibility {
+        didSet { defaults.set(toolCallVisibility.rawValue, forKey: "mac.toolCallVisibility") }
+    }
+    var timestampFormat: MacTimestampFormat {
+        didSet { defaults.set(timestampFormat.rawValue, forKey: "mac.timestampFormat") }
+    }
 
     private init() {
         let modeRaw = defaults.string(forKey: "mac.appearanceMode") ?? MacAppearanceMode.dark.rawValue
@@ -91,6 +144,18 @@ final class MacPreferences {
         self.expandThinkingByDefault = defaults.bool(forKey: "mac.expandThinkingByDefault")
         self.showCodeLineNumbers = defaults.object(forKey: "mac.showCodeLineNumbers") as? Bool ?? true
         self.enableDesktopNotifications = defaults.object(forKey: "mac.enableDesktopNotifications") as? Bool ?? true
+        self.hideNotificationContent = defaults.bool(forKey: "mac.hideNotificationContent")
+        self.confirmThreadArchive = defaults.bool(forKey: "mac.confirmThreadArchive")
+        self.confirmThreadDelete = defaults.object(forKey: "mac.confirmThreadDelete") as? Bool ?? true
+
+        let followUpRaw = defaults.string(forKey: "mac.followUpBehavior") ?? MacFollowUpBehavior.steer.rawValue
+        self.followUpBehavior = MacFollowUpBehavior(rawValue: followUpRaw) ?? .steer
+
+        let toolVisRaw = defaults.string(forKey: "mac.toolCallVisibility") ?? MacToolCallVisibility.showAll.rawValue
+        self.toolCallVisibility = MacToolCallVisibility(rawValue: toolVisRaw) ?? .showAll
+
+        let timeRaw = defaults.string(forKey: "mac.timestampFormat") ?? MacTimestampFormat.relative.rawValue
+        self.timestampFormat = MacTimestampFormat(rawValue: timeRaw) ?? .relative
     }
 
     func resetToDefaults() {
@@ -102,5 +167,11 @@ final class MacPreferences {
         expandThinkingByDefault = false
         showCodeLineNumbers = true
         enableDesktopNotifications = true
+        hideNotificationContent = false
+        confirmThreadArchive = false
+        confirmThreadDelete = true
+        followUpBehavior = .steer
+        toolCallVisibility = .showAll
+        timestampFormat = .relative
     }
 }

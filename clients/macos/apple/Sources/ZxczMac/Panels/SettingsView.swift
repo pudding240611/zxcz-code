@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum ServerResponseStreamingMode: String, CaseIterable, Identifiable, Codable {
@@ -30,42 +31,60 @@ enum ServerRuntimeMode: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+enum ServerBranchNamingMode: String, CaseIterable, Identifiable {
+    case staticPrefix = "static"
+    case aiGenerated = "ai"
+
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .staticPrefix: return "Static Prefix"
+        case .aiGenerated: return "AI Generated"
+        }
+    }
+}
+
 enum SettingsSection: String, CaseIterable, Identifiable {
     // macOS local client settings
     case macAppearance
-    case macBehavior
+    case macGeneralChat
     // Server-side settings (synced with Web workbench via server.getSettings / server.updateSettings)
     case serverGeneral
+    case serverThreads
     case serverProviders
-    case serverConnections
-    case serverLabs
+    case serverProjects
+    case serverEnvironments
 
     var id: Self { self }
 
     var title: String {
         switch self {
         case .macAppearance: "Appearance"
-        case .macBehavior: "Behavior"
+        case .macGeneralChat: "General & Chat"
         case .serverGeneral: "General"
+        case .serverThreads: "Threads"
         case .serverProviders: "Providers"
-        case .serverConnections: "Connections & Access"
-        case .serverLabs: "Labs & Advanced"
+        case .serverProjects: "Projects & Worktrees"
+        case .serverEnvironments: "Environments & Access"
         }
     }
 
     var icon: String {
         switch self {
         case .macAppearance: "paintbrush"
-        case .macBehavior: "keyboard"
+        case .macGeneralChat: "bubble.left.and.text.bubble.right"
         case .serverGeneral: "slider.horizontal.3"
+        case .serverThreads: "text.bubble"
         case .serverProviders: "cpu"
-        case .serverConnections: "network"
-        case .serverLabs: "flask"
+        case .serverProjects: "folder.badge.gearshape"
+        case .serverEnvironments: "network"
         }
     }
 
-    static var macSections: [SettingsSection] { [.macAppearance, .macBehavior] }
-    static var serverSections: [SettingsSection] { [.serverGeneral, .serverProviders, .serverConnections, .serverLabs] }
+    static var macSections: [SettingsSection] { [.macAppearance, .macGeneralChat] }
+    static var serverSections: [SettingsSection] {
+        [.serverGeneral, .serverThreads, .serverProviders, .serverProjects, .serverEnvironments]
+    }
 }
 
 struct SettingsView: View {
@@ -73,6 +92,26 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var selection: SettingsSection = .macAppearance
     @State private var prefs = MacPreferences.shared
+
+    // Draft text fields for server string settings (saved explicitly to avoid spamming RPC on every keystroke)
+    @State private var titleInstructionsDraft = ""
+    @State private var reviewGuideInstructionsDraft = ""
+    @State private var worktreesDirDraft = ""
+    @State private var branchPrefixDraft = ""
+    @State private var branchInstructionsDraft = ""
+    @State private var addProjectBaseDirDraft = ""
+    @State private var didSeedServerDrafts = false
+
+    // Interactive pane states
+    @State private var expandedProviderIds: Set<String> = []
+    @State private var providerActionError: String?
+    @State private var renamingProjectId: String?
+    @State private var renamingProjectTitle = ""
+    @State private var projectActionError: String?
+    @State private var projectToDelete: FfiProjectRow?
+    @State private var isRunningStorageCleanup = false
+    @State private var storageCleanupMessage: String?
+    @State private var profileToRemove: FfiServerProfile?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -86,18 +125,61 @@ struct SettingsView: View {
             Divider().opacity(0.6)
             detail
         }
-        .frame(minWidth: 740, minHeight: 520)
+        .frame(minWidth: 780, minHeight: 560)
         .background(theme.bgApp)
         .tint(theme.accent)
         .preferredColorScheme(prefs.appearanceMode.colorScheme)
         .onAppear {
             loadServerSettingsIfNeeded()
+            seedServerDraftsIfNeeded(force: false)
         }
         .onChange(of: store.connectionGeneration) { _, _ in
+            didSeedServerDrafts = false
             loadServerSettingsIfNeeded()
         }
         .onChange(of: store.isLiveConnection) { _, _ in
             loadServerSettingsIfNeeded()
+        }
+        .onChange(of: store.hasLoadedServerSettingsForActiveProfile) { _, loaded in
+            if loaded { seedServerDraftsIfNeeded(force: true) }
+        }
+        .alert("Delete Project?", isPresented: Binding(
+            get: { projectToDelete != nil },
+            set: { if !$0 { projectToDelete = nil } }
+        )) {
+            Button("Cancel", role: .cancel) { projectToDelete = nil }
+            Button("Delete", role: .destructive) {
+                if let p = projectToDelete {
+                    projectToDelete = nil
+                    Task {
+                        do {
+                            try await store.deleteProject(projectId: p.id, force: true)
+                        } catch {
+                            projectActionError = error.localizedDescription
+                        }
+                    }
+                }
+            }
+        } message: {
+            if let p = projectToDelete {
+                Text("Remove project \"\(p.title)\" from zxcz Code? Files on disk will remain untouched.")
+            }
+        }
+        .alert("Remove Saved Server?", isPresented: Binding(
+            get: { profileToRemove != nil },
+            set: { if !$0 { profileToRemove = nil } }
+        )) {
+            Button("Cancel", role: .cancel) { profileToRemove = nil }
+            Button("Remove", role: .destructive) {
+                if let profile = profileToRemove {
+                    profileToRemove = nil
+                    store.removeProfile(profile)
+                }
+            }
+        } message: {
+            if let profile = profileToRemove {
+                Text("Remove \"\(profile.label)\" (\(profile.url)) and delete its Keychain credentials from this Mac?")
+            }
         }
     }
 
@@ -108,6 +190,20 @@ struct SettingsView: View {
               !store.isLoadingServerSettings else { return }
         store.loadServerSettings()
     }
+
+    private func seedServerDraftsIfNeeded(force: Bool) {
+        guard store.hasLoadedServerSettingsForActiveProfile else { return }
+        guard force || !didSeedServerDrafts else { return }
+        didSeedServerDrafts = true
+        titleInstructionsDraft = serverSettings.string("threadTitleInstructions", fallback: "")
+        reviewGuideInstructionsDraft = serverSettings.string("reviewGuideInstructions", fallback: "")
+        worktreesDirDraft = serverSettings.string("worktreesDirectory", fallback: "")
+        branchPrefixDraft = serverSettings.string("branchNamePrefix", fallback: "t3")
+        branchInstructionsDraft = serverSettings.string("branchNameInstructions", fallback: "")
+        addProjectBaseDirDraft = serverSettings.string("addProjectBaseDirectory", fallback: "")
+    }
+
+    // MARK: - Sidebar
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -162,7 +258,7 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 14)
-        .frame(width: 205)
+        .frame(width: 215)
         .background(theme.bgSidebar)
     }
 
@@ -194,6 +290,8 @@ struct SettingsView: View {
         }
         .buttonStyle(.plain)
     }
+
+    // MARK: - Detail Container
 
     @ViewBuilder
     private var detail: some View {
@@ -233,16 +331,18 @@ struct SettingsView: View {
                 switch selection {
                 case .macAppearance:
                     macAppearancePane
-                case .macBehavior:
-                    macBehaviorPane
+                case .macGeneralChat:
+                    macGeneralChatPane
                 case .serverGeneral:
                     serverGeneralPane
+                case .serverThreads:
+                    serverThreadsPane
                 case .serverProviders:
                     serverProvidersPane
-                case .serverConnections:
-                    serverConnectionsPane
-                case .serverLabs:
-                    serverLabsPane
+                case .serverProjects:
+                    serverProjectsPane
+                case .serverEnvironments:
+                    serverEnvironmentsPane
                 }
             }
             .padding(24)
@@ -251,7 +351,7 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - macOS Appearance
+    // MARK: - 1. macOS Appearance
 
     private var macAppearancePane: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -332,11 +432,11 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - macOS Behavior
+    // MARK: - 2. macOS General, Chat & Notifications (#277)
 
-    private var macBehaviorPane: some View {
+    private var macGeneralChatPane: some View {
         VStack(alignment: .leading, spacing: 18) {
-            sectionHeader("Mac Behavior", subtitle: "Keyboard shortcuts and reading preferences specific to this Mac.")
+            sectionHeader("General, Chat & Notifications", subtitle: "Shortcuts, transcript display, confirmations, and desktop alerts on this Mac.")
 
             settingsCard {
                 settingsRow(
@@ -352,10 +452,44 @@ struct SettingsView: View {
 
                 Divider().opacity(0.5)
 
-                settingsRow(
-                    "Expand Thinking by Default",
-                    subtitle: "Keep completed Thinking blocks expanded instead of collapsed."
-                ) {
+                settingsRow("Follow-Up Behavior", subtitle: "When sending while a turn is running.") {
+                    Picker("", selection: $prefs.followUpBehavior) {
+                        ForEach(MacFollowUpBehavior.allCases) { item in
+                            Text(item.label).tag(item)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 165)
+                }
+
+                Divider().opacity(0.5)
+
+                settingsRow("Tool Calls in Chat", subtitle: "How tool invocations appear in the conversation transcript.") {
+                    Picker("", selection: $prefs.toolCallVisibility) {
+                        ForEach(MacToolCallVisibility.allCases) { item in
+                            Text(item.label).tag(item)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 140)
+                }
+
+                Divider().opacity(0.5)
+
+                settingsRow("Timestamp Format") {
+                    Picker("", selection: $prefs.timestampFormat) {
+                        ForEach(MacTimestampFormat.allCases) { item in
+                            Text(item.label).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 210)
+                }
+
+                Divider().opacity(0.5)
+
+                settingsRow("Expand Thinking by Default", subtitle: "Keep completed Thinking blocks expanded instead of collapsed.") {
                     Toggle("", isOn: $prefs.expandThinkingByDefault)
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -363,10 +497,7 @@ struct SettingsView: View {
 
                 Divider().opacity(0.5)
 
-                settingsRow(
-                    "Show Settled Threads in Sidebar",
-                    subtitle: "Include settled conversations in the sidebar list."
-                ) {
+                settingsRow("Show Settled Threads in Sidebar", subtitle: "Include settled conversations in the sidebar list.") {
                     Toggle("", isOn: Binding(
                         get: { store.showSettledThreads },
                         set: { store.showSettledThreads = $0 }
@@ -374,11 +505,36 @@ struct SettingsView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                 }
+            }
+
+            settingsCard {
+                settingsRow("Desktop Notifications", subtitle: "Alert on approvals, input requests, and finished background runs.") {
+                    Toggle("", isOn: $prefs.enableDesktopNotifications)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
 
                 Divider().opacity(0.5)
 
-                settingsRow("Desktop Notifications", subtitle: "Alert on approvals, input requests, and finished background runs.") {
-                    Toggle("", isOn: $prefs.enableDesktopNotifications)
+                settingsRow("Hide Notification Content", subtitle: "Mask thread titles in macOS notification banners.") {
+                    Toggle("", isOn: $prefs.hideNotificationContent)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(!prefs.enableDesktopNotifications)
+                }
+            }
+
+            settingsCard {
+                settingsRow("Confirm Before Archiving Threads") {
+                    Toggle("", isOn: $prefs.confirmThreadArchive)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                Divider().opacity(0.5)
+
+                settingsRow("Confirm Before Deleting Threads") {
+                    Toggle("", isOn: $prefs.confirmThreadDelete)
                         .labelsHidden()
                         .toggleStyle(.switch)
                 }
@@ -386,12 +542,12 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Server General (Synced with Web)
+    // MARK: - 3. Server General
 
     private var serverGeneralPane: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                sectionHeader("Server General", subtitle: "Synced directly with oracle-phi (same as Web Settings).")
+                sectionHeader("Server General", subtitle: "Synced directly with the paired server (same as Web Settings).")
                 Spacer()
                 Button {
                     store.loadServerSettings()
@@ -407,64 +563,17 @@ struct SettingsView: View {
             } else if !store.hasLoadedServerSettingsForActiveProfile {
                 serverLoadingNotice
             } else {
-                if !store.canEditServerSettings, let reason = store.serverSettingsWriteDisabledReason {
-                    HStack(spacing: 8) {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                        Text(reason)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-
                 settingsCard {
-                    settingsRow("Response Streaming", subtitle: "How assistant text streams to clients.") {
-                        Picker("", selection: Binding<ServerResponseStreamingMode>(
-                            get: {
-                                ServerResponseStreamingMode(rawValue: serverSettings.string("responseStreamingMode", fallback: "paragraph")) ?? .paragraph
-                            },
-                            set: { mode in
-                                guard store.canEditServerSettings else { return }
-                                store.updateServerSettings(patch: ["responseStreamingMode": mode.rawValue])
-                            }
-                        )) {
-                            ForEach(ServerResponseStreamingMode.allCases) { mode in
-                                Text(mode.label).tag(mode)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 140)
-                    }
-
-                    Divider().opacity(0.5)
-
-                    settingsRow("Default Runtime Mode", subtitle: "Approval policy for newly created threads.") {
-                        Picker("", selection: Binding<ServerRuntimeMode>(
-                            get: {
-                                ServerRuntimeMode(rawValue: serverSettings.string("defaultRuntimeMode", fallback: "full-access")) ?? .fullAccess
-                            },
-                            set: { mode in
-                                guard store.canEditServerSettings else { return }
-                                store.updateServerSettings(patch: ["defaultRuntimeMode": mode.rawValue])
-                            }
-                        )) {
-                            ForEach(ServerRuntimeMode.allCases) { mode in
-                                Text(mode.label).tag(mode)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 165)
-                    }
-
-                    Divider().opacity(0.5)
-
                     settingsRow("Default Auto-Pull", subtitle: "Automatically pull remote changes on project checkout.") {
                         Toggle("", isOn: serverBoolBinding("defaultAutoPull", fallback: false))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Durable Workflows (Beta)", subtitle: "Enable automated workflow runs from the server workflows directory.") {
+                        Toggle("", isOn: serverBoolBinding("workflowsEnabled", fallback: false))
                             .labelsHidden()
                             .toggleStyle(.switch)
                     }
@@ -507,12 +616,266 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Server Providers
+    // MARK: - 4. Server Threads (#272)
+
+    private var allModelChoices: [(key: String, label: String, instanceId: String, model: String)] {
+        var result: [(String, String, String, String)] = []
+        for p in store.providers where p.enabled {
+            for m in p.models {
+                let key = "\(p.instanceId)::\(m.slug)"
+                let label = "\(p.displayName) · \(m.name)"
+                result.append((key, label, p.instanceId, m.slug))
+            }
+        }
+        return result
+    }
+
+    private func modelSelectionBinding(_ settingKey: String) -> Binding<String> {
+        Binding(
+            get: {
+                if let inst = serverSettings.nestedString(settingKey, key: "instanceId"),
+                   let model = serverSettings.nestedString(settingKey, key: "model"),
+                   !inst.isEmpty, !model.isEmpty {
+                    return "\(inst)::\(model)"
+                }
+                return ""
+            },
+            set: { newVal in
+                guard store.canEditServerSettings else { return }
+                if newVal.isEmpty {
+                    store.updateServerSettings(patch: [settingKey: NSNull()])
+                } else {
+                    let parts = newVal.components(separatedBy: "::")
+                    if parts.count == 2 {
+                        store.updateServerSettings(patch: [
+                            settingKey: ["instanceId": parts[0], "model": parts[1]]
+                        ])
+                    }
+                }
+            }
+        )
+    }
+
+    private var serverThreadsPane: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                sectionHeader("Threads", subtitle: "Default models, runtime permissions, streaming, auto-settle, and orchestration.")
+                Spacer()
+                Button {
+                    store.loadServerSettings()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(store.isLoadingServerSettings || store.activeProfile == nil)
+            }
+
+            if store.activeProfile == nil {
+                serverOfflineNotice
+            } else if !store.hasLoadedServerSettingsForActiveProfile {
+                serverLoadingNotice
+            } else {
+                settingsCard {
+                    settingsRow("Default Model", subtitle: "Used for newly created threads when not explicitly overridden.") {
+                        Picker("", selection: modelSelectionBinding("defaultModelSelection")) {
+                            Text("Server Default").tag("")
+                            ForEach(allModelChoices, id: \.key) { choice in
+                                Text(choice.label).tag(choice.key)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Fallback Model", subtitle: "Used automatically when the primary model is unavailable.") {
+                        Picker("", selection: modelSelectionBinding("fallbackModelSelection")) {
+                            Text("None").tag("")
+                            ForEach(allModelChoices, id: \.key) { choice in
+                                Text(choice.label).tag(choice.key)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Default Runtime Mode", subtitle: "Approval policy for newly created threads.") {
+                        Picker("", selection: Binding<ServerRuntimeMode>(
+                            get: {
+                                ServerRuntimeMode(rawValue: serverSettings.string("defaultRuntimeMode", fallback: "full-access")) ?? .fullAccess
+                            },
+                            set: { mode in
+                                guard store.canEditServerSettings else { return }
+                                store.updateServerSettings(patch: ["defaultRuntimeMode": mode.rawValue])
+                            }
+                        )) {
+                            ForEach(ServerRuntimeMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Response Streaming", subtitle: "How assistant text streams to clients.") {
+                        Picker("", selection: Binding<ServerResponseStreamingMode>(
+                            get: {
+                                ServerResponseStreamingMode(rawValue: serverSettings.string("responseStreamingMode", fallback: "paragraph")) ?? .paragraph
+                            },
+                            set: { mode in
+                                guard store.canEditServerSettings else { return }
+                                store.updateServerSettings(patch: ["responseStreamingMode": mode.rawValue])
+                            }
+                        )) {
+                            ForEach(ServerResponseStreamingMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 140)
+                    }
+                }
+                .disabled(!store.canEditServerSettings)
+
+                settingsCard {
+                    settingsRow("Auto-Settle Inactive Threads", subtitle: "Move idle threads to Settled after N days (0 = disabled).") {
+                        let days = serverSettings.int("sidebarAutoSettleAfterDays") ?? 0
+                        Stepper(value: Binding(
+                            get: { days },
+                            set: { val in
+                                guard store.canEditServerSettings else { return }
+                                if val <= 0 {
+                                    store.updateServerSettings(patch: ["sidebarAutoSettleAfterDays": NSNull()])
+                                } else {
+                                    store.updateServerSettings(patch: ["sidebarAutoSettleAfterDays": val])
+                                }
+                            }
+                        ), in: 0...90) {
+                            Text(days > 0 ? "\(days) days" : "Off")
+                                .font(.system(size: 12).monospacedDigit())
+                                .frame(width: 60, alignment: .trailing)
+                        }
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Auto-Settle on PR Merge", subtitle: "Automatically settle threads when their linked PR merges.") {
+                        Toggle("", isOn: serverBoolBinding("sidebarAutoSettleOnMerge", fallback: true))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Keep Open PR Threads Active", subtitle: "Skip auto-settling threads that have an open pull request.") {
+                        Toggle("", isOn: serverBoolBinding("sidebarAutoSettleKeepPullRequests", fallback: false))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Snooze Rate-Limited Threads") {
+                        Toggle("", isOn: serverBoolBinding("snoozeLimitedThreads", fallback: false))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Auto-Resume Snoozed Threads") {
+                        Toggle("", isOn: serverBoolBinding("autoResumeLimitedThreads", fallback: false))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Prompt Suggestions (Beta)", subtitle: "Predict follow-up prompts after completed turns.") {
+                        Toggle("", isOn: serverBoolBinding("promptSuggestionsEnabled", fallback: false))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+                }
+                .disabled(!store.canEditServerSettings)
+
+                settingsCard {
+                    settingsRow("Multi-Model Orchestration", subtitle: "Enable server-side role-based model orchestration.") {
+                        Toggle("", isOn: serverNestedBoolBinding("modelOrchestration", key: "enabled", fallback: false))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("Auto-Adapt Reasoning Effort") {
+                        Toggle("", isOn: serverNestedBoolBinding("modelOrchestration", key: "autoAdaptEffort", fallback: true))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    settingsRow("PR Review Guides", subtitle: "Generate structured review guides for pull requests.") {
+                        Toggle("", isOn: serverBoolBinding("reviewGuidesEnabled", fallback: false))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
+                }
+                .disabled(!store.canEditServerSettings)
+
+                settingsCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Thread Title Instructions")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("Custom guidance for auto-generated thread titles.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("e.g. Keep titles concise and in Chinese…", text: $titleInstructionsDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+                            Button("Save") {
+                                store.updateServerSettings(patch: ["threadTitleInstructions": titleInstructionsDraft])
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Divider().opacity(0.5)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Review Guide Instructions")
+                            .font(.system(size: 13, weight: .medium))
+                        HStack(spacing: 8) {
+                            TextField("Optional focus areas for audit / review guides…", text: $reviewGuideInstructionsDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+                            Button("Save") {
+                                store.updateServerSettings(patch: ["reviewGuideInstructions": reviewGuideInstructionsDraft])
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(!store.canEditServerSettings)
+            }
+        }
+    }
+
+    // MARK: - 5. Server Providers (#273)
 
     private var serverProvidersPane: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                sectionHeader("Providers", subtitle: "AI CLI instances managed on the paired server.")
+                sectionHeader("Providers", subtitle: "AI CLI instances, health status, models, and quota sources on the paired server.")
                 Spacer()
                 Button {
                     store.refreshServerProviders()
@@ -523,67 +886,494 @@ struct SettingsView: View {
                 .disabled(store.isRefreshingProviders || store.activeProfile == nil)
             }
 
+            if let providerActionError {
+                Text(providerActionError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
             if store.providers.isEmpty {
                 serverOfflineNotice
             } else {
                 settingsCard {
                     ForEach(Array(store.providers.enumerated()), id: \.element.instanceId) { idx, provider in
                         if idx > 0 { Divider().opacity(0.5) }
-                        HStack(spacing: 10) {
-                            Circle()
-                                .fill(provider.enabled ? theme.doneGreen : Color.secondary.opacity(0.4))
-                                .frame(width: 7, height: 7)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(provider.displayName)
-                                    .font(.system(size: 13, weight: .medium))
-                                Text("\(provider.driver) · \(provider.instanceId)")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.tertiary)
+                        let isExpanded = expandedProviderIds.contains(provider.instanceId)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(providerStatusColor(provider))
+                                    .frame(width: 8, height: 8)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(provider.displayName)
+                                            .font(.system(size: 13, weight: .semibold))
+                                        Text(provider.status)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(providerStatusColor(provider).opacity(0.14), in: Capsule())
+                                            .foregroundStyle(providerStatusColor(provider))
+                                    }
+                                    Text("\(provider.driver) · \(provider.instanceId) · \(provider.models.count) models")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { provider.enabled },
+                                    set: { newEnabled in
+                                        toggleProviderEnabled(provider: provider, enabled: newEnabled)
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .disabled(!store.canEditServerSettings)
+
+                                Button {
+                                    if isExpanded {
+                                        expandedProviderIds.remove(provider.instanceId)
+                                    } else {
+                                        expandedProviderIds.insert(provider.instanceId)
+                                    }
+                                } label: {
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            Spacer()
-                            Text("\(provider.models.count) models")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            .padding(.vertical, 3)
+
+                            if isExpanded {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(provider.models, id: \.slug) { model in
+                                        HStack(spacing: 6) {
+                                            Text(model.name)
+                                                .font(.system(size: 11.5, weight: .medium))
+                                            Text(model.slug)
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                            Spacer()
+                                        }
+                                        .padding(.leading, 18)
+                                    }
+                                }
+                                .padding(.bottom, 4)
+                            }
                         }
-                        .padding(.vertical, 4)
+                    }
+                }
+
+                if !store.quotaAccounts.isEmpty {
+                    settingsCard {
+                        Text("Quota Sources")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { idx, account in
+                            if idx > 0 { Divider().opacity(0.5) }
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(account.sourceLabel)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                    Text("\(account.driver) · \(account.email ?? account.accountId)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer()
+                                if let plan = account.plan, !plan.isEmpty {
+                                    Text(plan)
+                                        .font(.caption2)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(theme.bgSubtle, in: Capsule())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func providerStatusColor(_ provider: FfiProviderEntry) -> Color {
+        if !provider.enabled { return .secondary }
+        let s = provider.status.lowercased()
+        if s == "ready" || s == "ok" || s == "available" { return theme.doneGreen }
+        if s == "warning" || s == "degraded" { return .orange }
+        return .red
+    }
+
+    private func toggleProviderEnabled(provider: FfiProviderEntry, enabled: Bool) {
+        providerActionError = nil
+        Task {
+            do {
+                let payload: [String: Any] = [
+                    "providerInstances": [
+                        provider.instanceId: ["enabled": enabled]
+                    ]
+                ]
+                store.updateServerSettings(patch: payload)
+                store.refreshServerProviders()
+            }
+        }
+    }
+
+    // MARK: - 6. Projects & Worktrees (#275)
+
+    private var serverProjectsPane: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            sectionHeader("Projects & Worktrees", subtitle: "Manage registered projects, worktree storage, and branch naming.")
+
+            if let projectActionError {
+                Text(projectActionError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if store.activeProfile == nil {
+                serverOfflineNotice
+            } else {
+                settingsCard {
+                    HStack {
+                        Text("Registered Projects (\(store.sidebar.projects.count))")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    if store.sidebar.projects.isEmpty {
+                        Text("No projects registered on this server.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        ForEach(Array(store.sidebar.projects.enumerated()), id: \.element.id) { idx, project in
+                            if idx > 0 { Divider().opacity(0.5) }
+                            HStack(spacing: 10) {
+                                Image(systemName: project.pinned ? "pin.fill" : "folder")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(project.pinned ? theme.accent : .secondary)
+                                    .frame(width: 16)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if renamingProjectId == project.id {
+                                        HStack(spacing: 6) {
+                                            TextField("Project title", text: $renamingProjectTitle)
+                                                .textFieldStyle(.roundedBorder)
+                                                .font(.system(size: 12))
+                                                .frame(maxWidth: 220)
+                                                .onSubmit { commitProjectRename(project) }
+                                            Button("Save") { commitProjectRename(project) }
+                                                .buttonStyle(.borderedProminent)
+                                                .controlSize(.mini)
+                                            Button("Cancel") { renamingProjectId = nil }
+                                                .buttonStyle(.borderless)
+                                                .controlSize(.mini)
+                                        }
+                                    } else {
+                                        HStack(spacing: 6) {
+                                            Text(project.title)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                            if project.archived {
+                                                Text("Archived")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.secondary.opacity(0.15), in: Capsule())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    Text(project.workspaceRoot)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                HStack(spacing: 6) {
+                                    Button {
+                                        renamingProjectId = project.id
+                                        renamingProjectTitle = project.title
+                                    } label: {
+                                        Image(systemName: "pencil")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Rename Project")
+
+                                    Button {
+                                        Task {
+                                            do {
+                                                try await store.updateProject(projectId: project.id, pinned: !project.pinned)
+                                            } catch {
+                                                projectActionError = error.localizedDescription
+                                            }
+                                        }
+                                    } label: {
+                                        Image(systemName: project.pinned ? "pin.slash" : "pin")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help(project.pinned ? "Unpin Project" : "Pin Project")
+
+                                    Button {
+                                        Task {
+                                            do {
+                                                try await store.updateProject(projectId: project.id, archived: !project.archived)
+                                            } catch {
+                                                projectActionError = error.localizedDescription
+                                            }
+                                        }
+                                    } label: {
+                                        Image(systemName: project.archived ? "tray.and.arrow.up" : "archivebox")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help(project.archived ? "Unarchive Project" : "Archive Project")
+
+                                    Button {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(project.workspaceRoot, forType: .string)
+                                    } label: {
+                                        Image(systemName: "doc.on.doc")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Copy Workspace Path")
+
+                                    Button(role: .destructive) {
+                                        projectToDelete = project
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .foregroundStyle(.red.opacity(0.85))
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Remove Project")
+                                }
+                                .font(.system(size: 11.5))
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                 }
 
                 if store.hasLoadedServerSettingsForActiveProfile {
                     settingsCard {
-                        settingsRow("Multi-Model Orchestration", subtitle: "Enable server-side role-based model orchestration.") {
-                            Toggle("", isOn: serverNestedBoolBinding("modelOrchestration", key: "enabled", fallback: false))
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Worktrees Directory")
+                                .font(.system(size: 13, weight: .medium))
+                            HStack(spacing: 8) {
+                                TextField("Default server worktrees path", text: $worktreesDirDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                Button("Save") {
+                                    store.updateServerSettings(patch: ["worktreesDirectory": worktreesDirDraft])
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        Divider().opacity(0.5)
+
+                        settingsRow("Fast Worktree Checkout (Beta)") {
+                            Toggle("", isOn: serverBoolBinding("fastWorktreeCheckout", fallback: false))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                         }
 
                         Divider().opacity(0.5)
 
-                        settingsRow("Auto-Adapt Reasoning Effort") {
-                            Toggle("", isOn: serverNestedBoolBinding("modelOrchestration", key: "autoAdaptEffort", fallback: true))
+                        settingsRow("New Worktrees Start From Origin", subtitle: "Branch off origin default ref instead of local HEAD.") {
+                            Toggle("", isOn: serverBoolBinding("newWorktreesStartFromOrigin", fallback: true))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                        }
+
+                        Divider().opacity(0.5)
+
+                        settingsRow("Branch Naming Mode") {
+                            Picker("", selection: Binding<ServerBranchNamingMode>(
+                                get: {
+                                    ServerBranchNamingMode(rawValue: serverSettings.string("branchNamingMode", fallback: "static")) ?? .staticPrefix
+                                },
+                                set: { mode in
+                                    guard store.canEditServerSettings else { return }
+                                    store.updateServerSettings(patch: ["branchNamingMode": mode.rawValue])
+                                }
+                            )) {
+                                ForEach(ServerBranchNamingMode.allCases) { mode in
+                                    Text(mode.label).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 145)
+                        }
+
+                        Divider().opacity(0.5)
+
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Branch Name Prefix")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("Prefix applied to newly created worktree branches.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            TextField("t3", text: $branchPrefixDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                                .frame(width: 110)
+                            Button("Save") {
+                                store.updateServerSettings(patch: ["branchNamePrefix": branchPrefixDraft])
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Divider().opacity(0.5)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Add-Project Base Directory")
+                                .font(.system(size: 13, weight: .medium))
+                            HStack(spacing: 8) {
+                                TextField("e.g. /home/dev/code", text: $addProjectBaseDirDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                Button("Save") {
+                                    store.updateServerSettings(patch: ["addProjectBaseDirectory": addProjectBaseDirDraft])
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        Divider().opacity(0.5)
+
+                        settingsRow("ghq Clone Layout", subtitle: "Clone repositories into <base>/<host>/<owner>/<repo>.") {
+                            Toggle("", isOn: serverBoolBinding("ghqCloneLayout", fallback: false))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                         }
                     }
                     .disabled(!store.canEditServerSettings)
+
+                    settingsCard {
+                        settingsRow(
+                            "Storage & Worktree Cleanup",
+                            subtitle: storageCleanupMessage ?? "Run server-side cleanup of stale worktrees and temporary artifacts."
+                        ) {
+                            Button {
+                                runServerStorageCleanup()
+                            } label: {
+                                if isRunningStorageCleanup {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Text("Run Cleanup")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isRunningStorageCleanup || !store.canEditServerSettings)
+                        }
+                    }
                 }
             }
         }
     }
 
-    // MARK: - Connections & Access
+    private func commitProjectRename(_ project: FfiProjectRow) {
+        let trimmed = renamingProjectTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        renamingProjectId = nil
+        guard !trimmed.isEmpty, trimmed != project.title else { return }
+        Task {
+            do {
+                try await store.updateProject(projectId: project.id, title: trimmed)
+            } catch {
+                projectActionError = error.localizedDescription
+            }
+        }
+    }
 
-    private var serverConnectionsPane: some View {
+    private func runServerStorageCleanup() {
+        isRunningStorageCleanup = true
+        storageCleanupMessage = nil
+        Task {
+            defer { isRunningStorageCleanup = false }
+            do {
+                _ = try await store.callRpc("server.runStorageCleanup", payload: [:])
+                storageCleanupMessage = "Cleanup completed successfully."
+            } catch {
+                storageCleanupMessage = "Cleanup failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - 7. Environments & Access (#276)
+
+    private var serverEnvironmentsPane: some View {
         VStack(alignment: .leading, spacing: 18) {
-            sectionHeader("Connections & Access", subtitle: "Paired server connection and access policies.")
+            HStack {
+                sectionHeader("Environments & Access", subtitle: "Saved server profiles, Keychain credentials, and remote access policies.")
+                Spacer()
+                Button {
+                    store.showPairingSheet = true
+                } label: {
+                    Label("Pair Server…", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
 
             settingsCard {
-                settingsRow("Paired Server", subtitle: store.activeProfile?.url ?? "Not connected") {
-                    HStack(spacing: 8) {
-                        Button("Reconnect") { store.reconnectNow() }
-                            .controlSize(.small)
-                        Button("Manage / Pair…") { store.showPairingSheet = true }
-                            .controlSize(.small)
+                Text("Saved Server Profiles (\(store.profiles.count))")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                if store.profiles.isEmpty {
+                    Text("No paired servers saved on this Mac yet.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    ForEach(Array(store.profiles.enumerated()), id: \.element.environmentId) { idx, profile in
+                        if idx > 0 { Divider().opacity(0.5) }
+                        let isActive = store.activeProfile?.environmentId == profile.environmentId
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(isActive && store.isLiveConnection ? theme.doneGreen : (isActive ? .orange : Color.secondary.opacity(0.4)))
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(profile.label)
+                                        .font(.system(size: 13, weight: .semibold))
+                                    if isActive {
+                                        Text(store.isLiveConnection ? "Connected" : "Active")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(theme.accent.opacity(0.15), in: Capsule())
+                                            .foregroundStyle(theme.accent)
+                                    }
+                                }
+                                Text(profile.url)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Spacer()
+                            if isActive {
+                                Button("Reconnect") { store.reconnectNow() }
+                                    .controlSize(.small)
+                            } else {
+                                Button("Switch") { store.connectProfile(profile) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                            Button(role: .destructive) {
+                                profileToRemove = profile
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red.opacity(0.85))
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Remove Saved Server & Keychain Entry")
+                        }
+                        .padding(.vertical, 2)
                     }
                 }
             }
@@ -622,66 +1412,16 @@ struct SettingsView: View {
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                         }
-                    }
-                    .disabled(!store.canEditServerSettings)
-                }
-            }
-        }
-    }
 
-    // MARK: - Labs & Advanced
+                        Divider().opacity(0.5)
 
-    private var serverLabsPane: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            sectionHeader("Labs & Advanced", subtitle: "Experimental features and thread/worktree lifecycle settings on the server.")
-
-            if store.activeProfile == nil {
-                serverOfflineNotice
-            } else if !store.hasLoadedServerSettingsForActiveProfile {
-                serverLoadingNotice
-            } else {
-                settingsCard {
-                    settingsRow("Linked Environments / Peer Links (Beta)", subtitle: "Allow cross-hub delegation between independent zxcz servers.") {
-                        Toggle("", isOn: serverBoolBinding("linkedEnvironmentsEnabled", fallback: false))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                    }
-
-                    Divider().opacity(0.5)
-
-                    settingsRow("Snooze Rate-Limited Threads") {
-                        Toggle("", isOn: serverBoolBinding("snoozeLimitedThreads", fallback: false))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                    }
-
-                    Divider().opacity(0.5)
-
-                    settingsRow("Auto-Resume Snoozed Threads") {
-                        Toggle("", isOn: serverBoolBinding("autoResumeLimitedThreads", fallback: false))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                    }
-
-                    Divider().opacity(0.5)
-
-                    settingsRow("Fast Worktree Checkout (Beta)") {
-                        Toggle("", isOn: serverBoolBinding("fastWorktreeCheckout", fallback: false))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                    }
-                }
-                .disabled(!store.canEditServerSettings)
-
-                if let wtDir = serverSettings.optionalString("worktreesDirectory"), !wtDir.isEmpty {
-                    settingsCard {
-                        settingsRow("Worktrees Directory") {
-                            Text(wtDir)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
+                        settingsRow("Linked Environments / Peer Links (Beta)", subtitle: "Allow cross-hub delegation between independent zxcz servers.") {
+                            Toggle("", isOn: serverBoolBinding("linkedEnvironmentsEnabled", fallback: false))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
                         }
                     }
+                    .disabled(!store.canEditServerSettings)
                 }
             }
         }
@@ -758,16 +1498,6 @@ struct SettingsView: View {
     private func serverBoolBinding(_ key: String, fallback: Bool) -> Binding<Bool> {
         Binding(
             get: { serverSettings.bool(key, fallback: fallback) },
-            set: { value in
-                guard store.canEditServerSettings else { return }
-                store.updateServerSettings(patch: [key: value])
-            }
-        )
-    }
-
-    private func serverStringBinding(_ key: String, fallback: String) -> Binding<String> {
-        Binding(
-            get: { serverSettings.string(key, fallback: fallback) },
             set: { value in
                 guard store.canEditServerSettings else { return }
                 store.updateServerSettings(patch: [key: value])

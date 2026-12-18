@@ -83,7 +83,7 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     private func postNotification(identifier: String, title: String, body: String, threadId: String) {
         let content = UNMutableNotificationContent()
         content.title = title
-        content.body = body
+        content.body = MacPreferences.shared.hideNotificationContent ? "Open zxcz Code to view details." : body
         content.sound = .default
         content.userInfo = ["threadId": threadId]
         let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
