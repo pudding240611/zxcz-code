@@ -112,7 +112,8 @@ struct TranscriptTableView: View, Equatable {
                         .padding(.bottom, 18)
                         .frame(maxWidth: .infinity)
                     }
-                    .scrollIndicators(.hidden)
+                    .scrollIndicators(.automatic)
+                    .borderlessOverlayScrollbars()
                     .onAppear {
                         scrollToBottom(proxy: proxy, animated: false)
                     }

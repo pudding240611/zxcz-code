@@ -291,6 +291,7 @@ private struct MainContentView: View {
             .padding(.leading, showSidebar ? 0 : 8)
         }
         .background(theme.bgShell)
+        .borderlessOverlayScrollbars()
         .ignoresSafeArea(.container, edges: .top)
         .sheet(isPresented: $bindable.showPairingSheet) {
             if let presentation = store.pairingPresentation {
