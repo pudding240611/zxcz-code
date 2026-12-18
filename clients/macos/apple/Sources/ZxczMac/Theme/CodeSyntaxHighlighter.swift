@@ -119,13 +119,34 @@ enum CodeSyntaxHighlighter {
         let isDark: Bool
     }
 
-    @MainActor
-    private static var highlightCache: [CacheKey: AttributedString] = [:]
-    @MainActor
-    private static var highlightCacheOrder: [CacheKey] = []
-    private static let maxCacheEntries = 180
+    private final class HighlightCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var map: [CacheKey: AttributedString] = [:]
+        private var order: [CacheKey] = []
+        private let maxEntries = 180
 
-    @MainActor
+        func get(_ key: CacheKey) -> AttributedString? {
+            lock.lock()
+            defer { lock.unlock() }
+            return map[key]
+        }
+
+        func set(_ value: AttributedString, for key: CacheKey) {
+            lock.lock()
+            defer { lock.unlock() }
+            if map[key] == nil {
+                if map.count >= maxEntries, let oldest = order.first {
+                    order.removeFirst()
+                    map.removeValue(forKey: oldest)
+                }
+                order.append(key)
+            }
+            map[key] = value
+        }
+    }
+
+    private static let cache = HighlightCacheBox()
+
     static func highlight(
         _ code: String,
         language: String?,
@@ -136,16 +157,11 @@ enum CodeSyntaxHighlighter {
             language: (language ?? "").lowercased(),
             isDark: colorScheme == .dark
         )
-        if let cached = highlightCache[key] {
+        if let cached = cache.get(key) {
             return cached
         }
         let result = computeHighlight(code, language: language, colorScheme: colorScheme)
-        if highlightCache.count >= maxCacheEntries, let oldest = highlightCacheOrder.first {
-            highlightCacheOrder.removeFirst()
-            highlightCache.removeValue(forKey: oldest)
-        }
-        highlightCache[key] = result
-        highlightCacheOrder.append(key)
+        cache.set(result, for: key)
         return result
     }
 

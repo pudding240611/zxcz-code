@@ -748,9 +748,23 @@ private struct WorkspaceSessionPane: View {
                     core: store.core,
                     highlightedRowId: activeMatchId,
                     isSecondary: !isPrimary,
-                    isThreadRunLive: isRunLive
+                    isThreadRunLive: isRunLive,
+                    groupWorkItems: true,
+                    onReusePrompt: { text in
+                        store.reusePromptInActiveComposer(text, secondary: !isPrimary)
+                    },
+                    onForkResponse: { content, runId in
+                        store.forkThreadFromResponse(content, runId: runId, secondary: !isPrimary)
+                    },
+                    onOpenChildThread: { childThreadId in
+                        store.openRelatedThread(childThreadId, secondary: !isPrimary)
+                    },
+                    formatTimestamp: { raw in
+                        SystemTimeFormatter.formatClock(raw)
+                    }
                 )
                 .equatable()
+                .borderlessOverlayScrollbars()
                 .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topTrailing) {

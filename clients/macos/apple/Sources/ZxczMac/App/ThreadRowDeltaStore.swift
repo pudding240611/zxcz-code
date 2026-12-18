@@ -16,6 +16,11 @@ protocol TranscriptRowPatchable {
     var status: String? { get set }
     var streaming: Bool { get set }
     var updatedAt: String? { get set }
+    mutating func didApplyTextAppend()
+}
+
+extension TranscriptRowPatchable {
+    mutating func didApplyTextAppend() {}
 }
 
 protocol TranscriptRowTextAppendable {
@@ -35,6 +40,7 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
     let exactId: ExactItemID
     let itemId: String
     var row: Row
+    @ObservationIgnored private(set) var contentVersion: UInt64 = 0
     var id: ExactItemID { exactId }
 
     init(_ row: Row) {
@@ -45,6 +51,7 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
 
     func replace(with next: Row) {
         row = next
+        contentVersion &+= 1
     }
 
     func setPosition(_ position: UInt64) {
@@ -63,6 +70,8 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
         row.status = append.status
         row.streaming = append.streaming
         row.updatedAt = append.updatedAt
+        row.didApplyTextAppend()
+        contentVersion &+= 1
     }
 }
 
@@ -72,6 +81,7 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
 @Observable
 final class ThreadRowStore<Row: TranscriptRowPatchable> {
     private(set) var rows: [ObservableTranscriptRow<Row>] = []
+    private(set) var mutationRevision: UInt64 = 0
     @ObservationIgnored private var indexByItemId: [ExactItemID: Int] = [:]
     /// Monotonically incremented only when `rows` membership or ordering changes (not on in-place streaming appends).
     @ObservationIgnored private(set) var structureVersion: UInt64 = 0
@@ -91,6 +101,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
         indexByItemId.removeAll(keepingCapacity: false)
         if !rows.isEmpty {
             rows = []
+            mutationRevision &+= 1
             structureVersion &+= 1
         }
     }
@@ -106,6 +117,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
             indexByItemId[model.exactId] = i
         }
         rows = next
+        mutationRevision &+= 1
         structureVersion &+= 1
     }
 
@@ -117,6 +129,9 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
         if !removedItemIds.isEmpty { applyRemovals(removedItemIds) }
         if !upserts.isEmpty { applyUpserts(upserts) }
         if !textAppends.isEmpty { applyTextAppends(textAppends) }
+        if !removedItemIds.isEmpty || !upserts.isEmpty || !textAppends.isEmpty {
+            mutationRevision &+= 1
+        }
     }
 
     private func earliestExistingIndex(for ids: Set<ExactItemID>) -> Int? {

@@ -2257,9 +2257,6 @@ private extension FfiThreadDelta {
     }
 }
 
-extension FfiTranscriptRow: TranscriptRowPatchable {}
-extension FfiTranscriptRowTextAppend: TranscriptRowTextAppendable {}
-
 private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     private weak var store: ClientStore?
 

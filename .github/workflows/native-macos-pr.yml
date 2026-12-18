@@ -143,7 +143,8 @@ jobs:
             -framework AppKit -liconv -lz \
             "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
             "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/SidebarGrouping.swift" \
-            "$s/App/ThreadRowDeltaStore.swift" "$s/App/WorkbenchSession.swift" \
+            "$s/App/ThreadRowDeltaStore.swift" "$s/App/ThreadRowDeltaStore+FFI.swift" \
+            "$s/App/WorkbenchSession.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
             "$s/Composer/PendingImageAttachment.swift" "$s/Composer/ThreadComposerSelection.swift" \
             "$s/Diff/ThreadCheckoutResolver.swift" \
@@ -153,6 +154,99 @@ jobs:
             Tests/Support/MemoryKeychain.swift Tests/ClientConnection/main.swift \
             -o "$RUNNER_TEMP/native-connection-check"
           "$RUNNER_TEMP/native-connection-check"
+
+      - name: Test NSTableView transcript diffing, height cache, and tail-follow
+        working-directory: clients/macos/apple
+        run: |
+          s=Sources/ZxczMac
+          swiftc -O -g -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
+            -framework Security -framework SystemConfiguration -framework CoreFoundation \
+            -framework AppKit -framework QuartzCore -framework SwiftUI -liconv -lz \
+            "$s/Generated/t3_client_core.swift" \
+            "$s/App/ThreadRowDeltaStore.swift" \
+            "$s/App/ThreadRowDeltaStore+FFI.swift" \
+            "$s/Theme/AppTheme.swift" \
+            "$s/Theme/CodeSyntaxHighlighter.swift" \
+            "$s/Theme/FileTypeStyle.swift" \
+            "$s/Theme/MacPreferences.swift" \
+            "$s/Transcript/TranscriptRowRenderer.swift" \
+            "$s/Transcript/TranscriptCellView.swift" \
+            "$s/Transcript/TranscriptTableView.swift" \
+            Tests/TranscriptTable/main.swift \
+            -o "$RUNNER_TEMP/transcript-table-check"
+          if ! "$RUNNER_TEMP/transcript-table-check"; then
+            status=$?
+            for report in "$HOME"/Library/Logs/DiagnosticReports/transcript-table-check*; do
+              if [[ -f "$report" ]]; then
+                head -n 160 "$report" >&2
+              fi
+            done
+            exit "$status"
+          fi
+
+      - name: Capture synthetic transcript before and after
+        id: transcript_evidence
+        if: >-
+          github.repository == 'pudding240611/zxcz-code' && github.event.pull_request.number == 298 &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'neon/mac-251-nstableview-transcript'
+        continue-on-error: true
+        timeout-minutes: 5
+        working-directory: clients/macos/apple
+        env:
+          BEFORE: 2ebd177a0650e76a34bfab35d870842f4eed7435
+          AFTER: ${{ github.event.pull_request.head.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/transcript-snapshot.XXXXXX")
+          out="$RUNNER_TEMP/transcript-evidence"
+          mkdir -p "$out"
+          git fetch --quiet --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$BEFORE"
+          git show "$BEFORE:clients/macos/apple/Sources/ZxczMac/Transcript/TranscriptTableView.swift" > "$work/BeforeTranscriptTableView.swift"
+          s=Sources/ZxczMac
+          common_flags=(
+            -swift-version 5 -parse-as-library -target arm64-apple-macos15.0
+            -I Generated/FFI -L Generated/Lib -lt3_client_core
+            -framework Security -framework SystemConfiguration -framework CoreFoundation
+            -framework AppKit -framework QuartzCore -framework SwiftUI -framework Vision -liconv -lz
+            "$s/Generated/t3_client_core.swift"
+            "$s/Theme/AppTheme.swift"
+            "$s/Theme/CodeSyntaxHighlighter.swift"
+            "$s/Theme/FileTypeStyle.swift"
+            "$s/Theme/MacPreferences.swift"
+            Tests/ComponentSnapshot/ComponentSnapshot.swift
+            Tests/TranscriptSnapshot/TranscriptSnapshot.swift
+          )
+          swiftc "${common_flags[@]}" "$work/BeforeTranscriptTableView.swift" -o "$work/transcript-before"
+          swiftc "${common_flags[@]}" \
+            "$s/App/ThreadRowDeltaStore.swift" \
+            "$s/App/ThreadRowDeltaStore+FFI.swift" \
+            "$s/Transcript/TranscriptRowRenderer.swift" \
+            "$s/Transcript/TranscriptCellView.swift" \
+            "$s/Transcript/TranscriptTableView.swift" \
+            -o "$work/transcript-after"
+          before_png="$out/before-${BEFORE:0:12}.png"
+          after_png="$out/after-${AFTER:0:12}.png"
+          "$work/transcript-before" "$before_png"
+          "$work/transcript-after" "$after_png"
+          for png in "$before_png" "$after_png"; do
+            [[ -f "$png" && -s "$png" && ! -L "$png" ]]
+            sips -Z 64 -s format png "$png" --out "$work/$(basename "$png")" >/dev/null
+            test -s "$work/$(basename "$png")"
+          done
+          printf 'before=%s\nafter=%s\n' "${BEFORE:0:12}" "${AFTER:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified transcript before and after PNGs
+        if: steps.transcript_evidence.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-transcript-${{ steps.transcript_evidence.outputs.after }}
+          path: |
+            ${{ runner.temp }}/transcript-evidence/before-${{ steps.transcript_evidence.outputs.before }}.png
+            ${{ runner.temp }}/transcript-evidence/after-${{ steps.transcript_evidence.outputs.after }}.png
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Capture compact session picker with synthetic titles
         id: session_evidence
