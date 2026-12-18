@@ -11,6 +11,7 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -1856,7 +1857,9 @@ effectIt.effect(
         expect(interruptTurnCalls).toBe(1);
         expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
         const projAfterAttempt1 = yield* orchestrator.getThreadProjection(threadId);
-        expect(projAfterAttempt1.thread.remoteStopStatus).toBeUndefined();
+        expect(projAfterAttempt1.thread.remoteStopStatus?.state).toBe("stop_accepted");
+        expect(projAfterAttempt1.thread.remoteStopStatus?.needsAttention).toBe(false);
+        expect(projAfterAttempt1.thread.remoteStopStatus?.runId).toBe(run.id);
         expect(
           projAfterAttempt1.turnItems.some(
             (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
@@ -1872,7 +1875,8 @@ effectIt.effect(
           expect(row?.attemptCount).toBe(attempt);
           expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
           const proj = yield* orchestrator.getThreadProjection(threadId);
-          expect(proj.thread.remoteStopStatus).toBeUndefined();
+          expect(proj.thread.remoteStopStatus?.state).toBe("stop_accepted");
+          expect(proj.thread.remoteStopStatus?.needsAttention).toBe(false);
           expect(
             proj.turnItems.some(
               (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
@@ -2306,5 +2310,482 @@ effectIt.effect(
         expect(projAfterRetry.thread.remoteStopStatus?.runId).toBe(runA.id);
         expect(projAfterRetry.thread.remoteStopStatus?.writerLockHolderThreadId).toBeNull();
       }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "does not fence or stop a newer run's rebound remote route when a prior live provider-turn.interrupt retries",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const sessionId = ProviderSessionId.make("session:rebind-before-retry");
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+      let failRemoteStopWrite = false;
+      let interruptTurnCalls = 0;
+
+      const liveRuntime = {
+        providerSession: {
+          id: sessionId,
+          providerInstanceId: instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          status: "ready",
+          capabilities: CodexProviderCapabilitiesV2,
+          cwd: "/tmp/remote-stop-persist-test",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          startedAt: DateTime.makeUnsafe("2026-04-01T00:00:00.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-04-01T00:00:00.000Z"),
+        },
+        interruptTurn: (interruptInput: {
+          readonly providerThread: { readonly id: ProviderThreadId };
+          readonly providerTurnId: ProviderTurnId;
+        }) =>
+          Effect.suspend(() => {
+            interruptTurnCalls += 1;
+            if (interruptTurnCalls > 1) {
+              return Effect.fail(
+                new ProviderAdapter.ProviderAdapterInterruptError({
+                  driver: ProviderDriverKind.make("codex"),
+                  providerThreadId: interruptInput.providerThread.id,
+                  providerTurnId: interruptInput.providerTurnId,
+                  cause: "Provider turn is not active.",
+                }),
+              );
+            }
+            return Effect.void;
+          }),
+        steerTurn: () => Effect.void,
+        respondToRuntimeRequest: () => Effect.void,
+        readThreadSnapshot: () => Effect.die("unused"),
+        rollbackThread: () => Effect.die("unused"),
+        forkThread: () => Effect.die("unused"),
+        startTurn: () => Effect.die("unused"),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+
+      const testLayer = makeOrchestratorTestLayer(
+        routes,
+        SqlitePersistence.layerMemory,
+        {
+          shouldFailRemoteStopWrite: () => failRemoteStopWrite,
+        },
+        {
+          get: (requestedSessionId) =>
+            Effect.succeed(
+              requestedSessionId === sessionId ? Option.some(liveRuntime) : Option.none(),
+            ),
+          isLive: (requestedSessionId) => Effect.succeed(requestedSessionId === sessionId),
+        },
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("project:rebind-before-retry");
+        const threadId = ThreadId.make("thread:rebind-before-retry");
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:rebind-before-retry"),
+          threadId,
+          projectId,
+          title: "Rebind before live interrupt retry",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:rebind-a"),
+          threadId,
+          messageId: MessageId.make("msg:send:rebind-a"),
+          text: "run A",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const projA = yield* orchestrator.getThreadProjection(threadId);
+        const runA = projA.runs.at(-1)!;
+        const attemptA = projA.attempts.find((candidate) => candidate.id === runA.activeAttemptId)!;
+        const providerThreadA = projA.providerThreads.find(
+          (candidate) => candidate.id === runA.providerThreadId,
+        )!;
+        const providerTurnAId = ProviderTurnId.make("provider-turn:rebind-a");
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:rebind:attempt-a-running"),
+              type: "run-attempt.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...attemptA, status: "running", startedAt: now },
+            },
+            {
+              id: EventId.make("event:rebind:run-a-running"),
+              type: "run.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...runA, status: "running", startedAt: now },
+            },
+            {
+              id: EventId.make("event:rebind:session-a"),
+              type: "provider-thread.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...providerThreadA, providerSessionId: sessionId, updatedAt: now },
+            },
+            {
+              id: EventId.make("event:rebind:turn-a-running"),
+              type: "provider-turn.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: providerTurnAId,
+                providerThreadId: providerThreadA.id,
+                nodeId: runA.rootNodeId!,
+                runAttemptId: runA.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "run A live",
+        });
+
+        const proxyAState = { confirmed: false, pending: true, stopCalls: 0 };
+        const releaseA = routes.bind(threadId, binding, makeStubProxy(proxyAState), runA.id);
+
+        const interruptCmdId = CommandId.make("cmd:interrupt:rebind-a");
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: interruptCmdId,
+          threadId,
+          runId: runA.id,
+        });
+        const interruptEffectId = `effect:${interruptCmdId}:provider-turn.interrupt:${providerTurnAId}`;
+
+        // Attempt 1 fails to persist run A's unknown status, leaving provider-turn.interrupt pending.
+        failRemoteStopWrite = true;
+        const attempt1Fiber = yield* Effect.forkChild(worker.runOnce());
+        yield* TestClock.adjust("3 seconds");
+        expect(yield* Fiber.join(attempt1Fiber)).toBe(true);
+        failRemoteStopWrite = false;
+
+        expect(proxyAState.stopCalls).toBe(1);
+        expect(Option.getOrUndefined(yield* outbox.get(interruptEffectId))?.status).toBe("pending");
+
+        // Run A's turn settles, its route confirms and retires, and Run B binds a fresh route on
+        // the same provider session before Run A's interrupt retry executes.
+        const settledAt = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:rebind:turn-a-settled"),
+              type: "provider-turn.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: settledAt,
+              payload: {
+                id: providerTurnAId,
+                providerThreadId: providerThreadA.id,
+                nodeId: runA.rootNodeId!,
+                runAttemptId: runA.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "interrupted",
+                startedAt: now,
+                completedAt: settledAt,
+              },
+            },
+            {
+              id: EventId.make("event:rebind:attempt-a-settled"),
+              type: "run-attempt.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: settledAt,
+              payload: {
+                ...attemptA,
+                status: "interrupted",
+                startedAt: now,
+                completedAt: settledAt,
+              },
+            },
+            {
+              id: EventId.make("event:rebind:run-a-settled"),
+              type: "run.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: settledAt,
+              payload: { ...runA, status: "interrupted", startedAt: now, completedAt: settledAt },
+            },
+          ],
+        });
+
+        proxyAState.confirmed = true;
+        const confirmedA = yield* Effect.promise(() => routes.prepareStop(threadId));
+        expect(confirmedA.confirmed).toBe(true);
+        routes.retireConfirmedRoute(threadId);
+        releaseA();
+
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:rebind-b"),
+          threadId,
+          messageId: MessageId.make("msg:send:rebind-b"),
+          text: "run B",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "run B simulated live",
+        });
+        const runB = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id !== runA.id,
+        )!;
+        const proxyBState = { confirmed: true, pending: true, stopCalls: 0 };
+        const releaseB = routes.bind(threadId, binding, makeStubProxy(proxyBState), runB.id);
+
+        // Retry Run A's pending provider-turn.interrupt; it must NOT fence or stop Run B's route.
+        yield* TestClock.adjust("1 minute");
+        const attempt2Fiber = yield* Effect.forkChild(worker.runOnce());
+        yield* TestClock.adjust("3 seconds");
+        expect(yield* Fiber.join(attempt2Fiber)).toBe(true);
+
+        expect(proxyBState.stopCalls).toBe(0);
+        expect(routes.hasActiveRoute(threadId)).toBe(true);
+        expect(routes.getStopTargetOwnerRunId(threadId)).toBe(runB.id);
+        expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
+        expect(Option.getOrUndefined(yield* outbox.get(interruptEffectId))?.status).toBe(
+          "succeeded",
+        );
+
+        releaseB();
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "persists stop_accepted on live run.interrupt and reconciles to needsAttention if server restarts between a failed write and retry",
+  () =>
+    Effect.gen(function* () {
+      const dbLayer = SqlitePersistence.layerMemory;
+      const sharedDb = yield* Layer.build(dbLayer);
+      const persistentDbLayer = Layer.succeedContext(sharedDb);
+      const sessionId = ProviderSessionId.make("session:live-restart-gap");
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+      const projectId = ProjectId.make("project:live-restart-gap");
+      const threadId = ThreadId.make("thread:live-restart-gap");
+
+      const routesProcess1 = new RemoteRoutes();
+      let failRemoteStopWrite = false;
+      const liveRuntime = {
+        providerSession: {
+          id: sessionId,
+          providerInstanceId: instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          status: "ready",
+          capabilities: CodexProviderCapabilitiesV2,
+          cwd: "/tmp/remote-stop-persist-test",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          startedAt: DateTime.makeUnsafe("2026-04-01T00:00:00.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-04-01T00:00:00.000Z"),
+        },
+        interruptTurn: () => Effect.void,
+        steerTurn: () => Effect.void,
+        respondToRuntimeRequest: () => Effect.void,
+        readThreadSnapshot: () => Effect.die("unused"),
+        rollbackThread: () => Effect.die("unused"),
+        forkThread: () => Effect.die("unused"),
+        startTurn: () => Effect.die("unused"),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+
+      const process1Layer = makeOrchestratorTestLayer(
+        routesProcess1,
+        persistentDbLayer,
+        {
+          shouldFailRemoteStopWrite: () => failRemoteStopWrite,
+        },
+        {
+          get: (requestedSessionId) =>
+            Effect.succeed(
+              requestedSessionId === sessionId ? Option.some(liveRuntime) : Option.none(),
+            ),
+          isLive: (requestedSessionId) => Effect.succeed(requestedSessionId === sessionId),
+        },
+      );
+
+      let runId!: RunId;
+
+      const interruptCmdId = CommandId.make("cmd:interrupt:live-restart-gap");
+      const providerTurnId = ProviderTurnId.make("provider-turn:live-restart-gap");
+      const interruptEffectId = `effect:${interruptCmdId}:provider-turn.interrupt:${providerTurnId}`;
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:live-restart-gap"),
+          threadId,
+          projectId,
+          title: "Live interrupt restart gap",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:live-restart-gap"),
+          threadId,
+          messageId: MessageId.make("msg:send:live-restart-gap"),
+          text: "run live remote job",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const initialProjection = yield* orchestrator.getThreadProjection(threadId);
+        const run = initialProjection.runs.at(-1)!;
+        runId = run.id;
+        const providerThread = initialProjection.providerThreads.find(
+          (candidate) => candidate.id === run.providerThreadId,
+        )!;
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:live-restart-gap:run-running"),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...run, status: "running", startedAt: now },
+            },
+            {
+              id: EventId.make("event:live-restart-gap:session-bind"),
+              type: "provider-thread.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...providerThread, providerSessionId: sessionId, updatedAt: now },
+            },
+            {
+              id: EventId.make("event:live-restart-gap:turn-running"),
+              type: "provider-turn.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: providerTurnId,
+                providerThreadId: providerThread.id,
+                nodeId: run.rootNodeId!,
+                runAttemptId: run.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "simulated live turn already running",
+        });
+
+        const proxyState = { confirmed: false, pending: true, stopCalls: 0 };
+        const release = routesProcess1.bind(threadId, binding, makeStubProxy(proxyState), run.id);
+
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: interruptCmdId,
+          threadId,
+          runId: run.id,
+        });
+
+        // Live run.interrupt must atomically persist stop_accepted.
+        const projAfterDispatch = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterDispatch.thread.remoteStopStatus?.state).toBe("stop_accepted");
+        expect(projAfterDispatch.thread.remoteStopStatus?.needsAttention).toBe(false);
+        expect(projAfterDispatch.thread.remoteStopStatus?.runId).toBe(run.id);
+        expect(projAfterDispatch.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
+
+        // Attempt 1 fails to persist remote_state_unknown, keeping provider-turn.interrupt pending.
+        failRemoteStopWrite = true;
+        const attempt1Fiber = yield* Effect.forkChild(worker.runOnce());
+        yield* TestClock.adjust("3 seconds");
+        expect(yield* Fiber.join(attempt1Fiber)).toBe(true);
+        failRemoteStopWrite = false;
+
+        expect(Option.getOrUndefined(yield* outbox.get(interruptEffectId))?.status).toBe("pending");
+        release();
+      }).pipe(Effect.provide(process1Layer));
+
+      // Process 2 restarts before retry: recovery cancels process-bound provider-turn.interrupt
+      // and must reconcile the persisted stop_accepted to durable remote_state_unknown (needsAttention: true).
+      const routesProcess2 = new RemoteRoutes();
+      const process2Layer = makeOrchestratorTestLayer(routesProcess2, persistentDbLayer);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+
+        yield* recovery.recover;
+
+        expect(Option.getOrUndefined(yield* outbox.get(interruptEffectId))?.status).toBe(
+          "cancelled",
+        );
+        const projAfterRestart = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterRestart.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterRestart.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterRestart.thread.remoteStopStatus?.runId).toBe(runId);
+        expect(projAfterRestart.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
+      }).pipe(Effect.provide(process2Layer));
     }),
 );

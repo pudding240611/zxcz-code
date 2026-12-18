@@ -357,6 +357,13 @@ export const layerExecutor: Layer.Layer<
                 providerSessionId: request.providerSessionId,
                 providerThreadId: request.providerThreadId,
                 providerTurnId: request.providerTurnId,
+                ...(request.runId === undefined ? {} : { runId: request.runId }),
+                ...(request.routeOwnerRunId === undefined
+                  ? {}
+                  : { routeOwnerRunId: request.routeOwnerRunId }),
+                ...(request.remoteStopAccepted === undefined
+                  ? {}
+                  : { remoteStopAccepted: request.remoteStopAccepted }),
                 ...(request.subagent === undefined
                   ? {}
                   : {

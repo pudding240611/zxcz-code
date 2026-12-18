@@ -6475,11 +6475,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ? undefined
                 : yield* decodeMessagePayload(messageRows[0].payload_json);
             let run: OrchestrationV2Run | undefined;
-            if (target.messageId !== undefined && providerTurn !== undefined) {
-              const rows =
-                yield* sql<PayloadRow>`SELECT payload_json FROM orchestration_v2_projection_runs
-            WHERE thread_id = ${threadId} AND json_extract(payload_json, '$.activeAttemptId') IS ${providerTurn.runAttemptId}
-            ORDER BY ordinal ASC LIMIT 1`;
+            if (providerTurn !== undefined && providerTurn.runAttemptId !== null) {
+              const rows = yield* sql<PayloadRow>`SELECT r.payload_json
+            FROM orchestration_v2_projection_runs AS r
+            LEFT JOIN orchestration_v2_projection_run_attempts AS a
+              ON a.thread_id = r.thread_id AND a.run_id = r.run_id AND a.attempt_id = ${providerTurn.runAttemptId}
+            WHERE r.thread_id = ${threadId}
+              AND (json_extract(r.payload_json, '$.activeAttemptId') IS ${providerTurn.runAttemptId} OR a.attempt_id IS NOT NULL)
+            ORDER BY r.ordinal ASC LIMIT 1`;
               if (rows[0] !== undefined) run = yield* decodeRunPayload(rows[0].payload_json);
             }
             return { providerThread, providerTurn, attempt, message, run };

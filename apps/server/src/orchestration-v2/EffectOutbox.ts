@@ -71,6 +71,9 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerSessionId: ProviderSessionId,
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
+    runId: Schema.optional(RunId),
+    routeOwnerRunId: Schema.optional(RunId),
+    remoteStopAccepted: Schema.optional(Schema.Boolean),
     subagent: Schema.optional(Schema.Struct({ id: NodeId, nativeTaskId: Schema.String })),
   }),
   Schema.Struct({

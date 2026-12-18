@@ -110,6 +110,9 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerSessionId: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
+    readonly runId?: RunId | undefined;
+    readonly routeOwnerRunId?: RunId | undefined;
+    readonly remoteStopAccepted?: boolean | undefined;
   }) => Effect.Effect<
     void | ProviderAdapter.ProviderAdapterV2SubagentOutcome,
     ProviderTurnControlError
@@ -692,9 +695,24 @@ export const layer: Layer.Layer<
             sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
               ? sessions.remoteRoutes
               : undefined;
+          const targetRunId =
+            input.runId ?? loaded.context.run?.id ?? loaded.context.attempt?.runId;
+          const allowedRunIds = new Set<RunId>();
+          if (targetRunId !== undefined) allowedRunIds.add(targetRunId);
+          if (input.routeOwnerRunId !== undefined) allowedRunIds.add(input.routeOwnerRunId);
+          const ownerMatches = (actualOwner: RunId | undefined) =>
+            allowedRunIds.size === 0
+              ? true
+              : actualOwner !== undefined
+                ? allowedRunIds.has(actualOwner)
+                : loaded.providerTurn.status === "running";
           const remoteStop =
             remoteRoutes !== undefined
-              ? yield* RemoteBinding.prepareRemoteStopEffect(remoteRoutes, input.threadId)
+              ? yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+                  remoteRoutes,
+                  input.threadId,
+                  ownerMatches,
+                )
               : undefined;
           let remoteStopPersistenceError: unknown;
           const recordUnconfirmedRemoteStop = Effect.fn(
@@ -714,16 +732,21 @@ export const layer: Layer.Layer<
               }
               const records = recordsOpt.value;
               const targetRun =
+                (targetRunId === undefined
+                  ? undefined
+                  : records.runs.find((run) => run.id === targetRunId)) ??
                 records.runs.find(
                   (run) =>
                     loaded.providerTurn.runAttemptId !== null &&
                     run.activeAttemptId === loaded.providerTurn.runAttemptId,
-                ) ?? records.runs.at(-1);
+                ) ??
+                records.runs.at(-1);
+              const statusRunId = targetRunId ?? targetRun?.id ?? null;
               const now = yield* DateTime.now;
               const status: OrchestrationV2RemoteStopStatus = {
                 state: "remote_state_unknown",
                 needsAttention: true,
-                runId: targetRun?.id ?? null,
+                runId: statusRunId,
                 writerLockHolderThreadId: remoteRoutes?.getWriterLockHolder(input.threadId) ?? null,
                 detail,
                 updatedAt: DateTime.formatIso(now),
@@ -731,7 +754,7 @@ export const layer: Layer.Layer<
               const events: Array<OrchestrationV2DomainEvent> = [
                 buildRemoteStopUpdatedEvent({
                   threadId: input.threadId,
-                  runId: targetRun?.id,
+                  runId: statusRunId ?? undefined,
                   now,
                   status,
                 }),
@@ -782,20 +805,27 @@ export const layer: Layer.Layer<
               ),
           );
           const unconfirmedDetail =
-            input.subagent === undefined && remoteStop && !remoteStop.confirmed
+            input.subagent === undefined &&
+            remoteStop !== undefined &&
+            remoteStop.matchedOwner &&
+            !remoteStop.confirmed
               ? (remoteStop.detail ?? "Remote runner did not confirm that running jobs stopped.")
               : undefined;
-          if (unconfirmedDetail !== undefined) {
-            yield* recordUnconfirmedRemoteStop(unconfirmedDetail);
-          } else if (
+          const shouldRecordConfirmedRemoteStop =
             input.subagent === undefined &&
             remoteRoutes !== undefined &&
             remoteStop !== undefined &&
-            remoteStop.confirmed &&
-            remoteStop.attempted
-          ) {
+            ((remoteStop.matchedOwner &&
+              remoteStop.confirmed &&
+              (remoteStop.attempted || input.remoteStopAccepted === true)) ||
+              (!remoteStop.matchedOwner &&
+                input.remoteStopAccepted === true &&
+                remoteRoutes.hasConfirmedStop(input.threadId, ownerMatches)));
+          if (unconfirmedDetail !== undefined) {
+            yield* recordUnconfirmedRemoteStop(unconfirmedDetail);
+          } else if (shouldRecordConfirmedRemoteStop) {
             const now = yield* DateTime.now;
-            const confirmedRunId = loaded.context.run?.id ?? null;
+            const confirmedRunId = targetRunId ?? null;
             yield* eventSink
               .write({
                 events: [
@@ -815,13 +845,21 @@ export const layer: Layer.Layer<
                 ],
               })
               .pipe(
-                Effect.catchCause((cause) =>
-                  Cause.hasInterruptsOnly(cause)
-                    ? Effect.failCause(cause as Cause.Cause<never>)
-                    : Effect.logWarning("Failed to record confirmed remote stop", {
-                        threadId: input.threadId,
-                        cause: Cause.pretty(cause),
-                      }),
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.sync(() => {
+                      if (input.remoteStopAccepted === true) {
+                        remoteStopPersistenceError = Cause.squash(cause);
+                      }
+                    }).pipe(
+                      Effect.andThen(
+                        Effect.logWarning("Failed to record confirmed remote stop", {
+                          threadId: input.threadId,
+                          cause: Cause.pretty(cause),
+                        }),
+                      ),
+                    ),
                 ),
               );
           }
@@ -835,6 +873,14 @@ export const layer: Layer.Layer<
                 ? { cause: new Error(detail) }
                 : { remoteStopPersistenceFailed: true, cause: remoteStopPersistenceError }),
             });
+          const failRemoteStopPersistence = () =>
+            new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "interrupt",
+              providerTurnId: input.providerTurnId,
+              remoteStopPersistenceFailed: true,
+              cause: remoteStopPersistenceError,
+            });
           if (Option.isNone(session)) {
             if (input.subagent !== undefined) {
               return yield* new ProviderTurnControlError({
@@ -846,6 +892,9 @@ export const layer: Layer.Layer<
             }
             if (unconfirmedDetail !== undefined) {
               return yield* failUnconfirmedRemoteStop(unconfirmedDetail);
+            }
+            if (remoteStopPersistenceError !== undefined) {
+              return yield* failRemoteStopPersistence();
             }
             return;
           }
@@ -910,6 +959,9 @@ export const layer: Layer.Layer<
           }
           if (unconfirmedDetail !== undefined) {
             return yield* failUnconfirmedRemoteStop(unconfirmedDetail);
+          }
+          if (remoteStopPersistenceError !== undefined) {
+            return yield* failRemoteStopPersistence();
           }
         },
         (effect, input) =>

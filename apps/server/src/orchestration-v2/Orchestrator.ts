@@ -15287,6 +15287,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .get(owner.providerSessionId)
           .pipe(Effect.orElseSucceed(() => Option.none()));
         if (Option.isNone(ownerSession)) continue;
+        const turnRunId = projection.attempts.find(
+          (candidate) => candidate.id === turn.runAttemptId,
+        )?.runId;
         otherProviderInterrupts.push({
           id: `effect:${command.commandId}:provider-turn.interrupt:${turn.id}`,
           commandId: command.commandId,
@@ -15296,6 +15299,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerSessionId: owner.providerSessionId,
             providerThreadId: owner.id,
             providerTurnId: turn.id,
+            ...(turnRunId === undefined ? {} : { runId: turnRunId }),
           },
         });
       }
@@ -15441,15 +15445,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               providerSessionId: supersededOwner.providerSessionId,
               providerThreadId: supersededOwner.id,
               providerTurnId: supersededTurn.id,
+              runId: run.id,
             },
           });
         }
       }
       yield* stopRemainingWork();
       if (
-        otherProviderInterrupts.length === 0 &&
         providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-        providerSessions.remoteRoutes.hasPendingStop(command.threadId)
+        (providerSessions.remoteRoutes.hasPendingStop(command.threadId) ||
+          (otherProviderInterrupts.length > 0 &&
+            providerSessions.remoteRoutes.getWriterLockHolder(command.threadId) ===
+              command.threadId))
       ) {
         const rawRouteOwner = providerSessions.remoteRoutes.getStopTargetOwnerRunId(
           command.threadId,
@@ -15464,24 +15471,60 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (ownerRun === undefined || ownerRun.ordinal <= run.ordinal)
             ? rawRouteOwner
             : undefined;
-        const warnRunId =
-          run.rootNodeId !== null && run.providerThreadId !== null
-            ? run.id
-            : ownerRun !== undefined &&
-                ownerRun.rootNodeId !== null &&
-                ownerRun.providerThreadId !== null
-              ? ownerRun.id
-              : undefined;
-        yield* enqueueRemoteWorkspaceStopEffect({
-          command,
-          threadId: command.threadId,
-          events,
-          effects,
-          now,
-          targetRunId: run.id,
-          routeOwnerRunId,
-          warnRunId,
-        });
+        if (otherProviderInterrupts.length === 0) {
+          const warnRunId =
+            run.rootNodeId !== null && run.providerThreadId !== null
+              ? run.id
+              : ownerRun !== undefined &&
+                  ownerRun.rootNodeId !== null &&
+                  ownerRun.providerThreadId !== null
+                ? ownerRun.id
+                : undefined;
+          yield* enqueueRemoteWorkspaceStopEffect({
+            command,
+            threadId: command.threadId,
+            events,
+            effects,
+            now,
+            targetRunId: run.id,
+            routeOwnerRunId,
+            warnRunId,
+          });
+        } else if (
+          rawRouteOwner === undefined ||
+          rawRouteOwner === null ||
+          routeOwnerRunId !== undefined
+        ) {
+          yield* emitEvent({
+            type: "thread.remote-stop-updated",
+            threadId: command.threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              state: "stop_accepted",
+              needsAttention: false,
+              runId: run.id,
+              writerLockHolderThreadId: providerSessions.remoteRoutes.getWriterLockHolder(
+                command.threadId,
+              ),
+              detail: null,
+              updatedAt: DateTime.formatIso(now),
+            },
+          });
+          for (let index = 0; index < otherProviderInterrupts.length; index += 1) {
+            const effect = otherProviderInterrupts[index]!;
+            if (effect.request.type === "provider-turn.interrupt") {
+              otherProviderInterrupts[index] = {
+                ...effect,
+                request: {
+                  ...effect.request,
+                  ...(routeOwnerRunId === undefined ? {} : { routeOwnerRunId }),
+                  remoteStopAccepted: true,
+                },
+              };
+            }
+          }
+        }
       }
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
       return {
@@ -15599,6 +15642,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: interruptRequestItem,
     });
     yield* stopRemainingWork();
+    const liveRemoteRoutes =
+      providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+        ? providerSessions.remoteRoutes
+        : undefined;
+    const rawRouteOwner = liveRemoteRoutes?.getStopTargetOwnerRunId(command.threadId);
+    const ownerRun =
+      rawRouteOwner !== undefined && rawRouteOwner !== null
+        ? projection.runs.find((candidate) => candidate.id === rawRouteOwner)
+        : undefined;
+    const routeOwnerRunId =
+      rawRouteOwner !== undefined &&
+      rawRouteOwner !== null &&
+      (ownerRun === undefined || ownerRun.ordinal <= run.ordinal)
+        ? rawRouteOwner
+        : undefined;
+    const hasLiveRemoteStopTarget =
+      liveRemoteRoutes !== undefined &&
+      (liveRemoteRoutes.hasPendingStop(command.threadId) ||
+        liveRemoteRoutes.getWriterLockHolder(command.threadId) === command.threadId) &&
+      (rawRouteOwner === undefined || rawRouteOwner === null || routeOwnerRunId !== undefined);
+    if (hasLiveRemoteStopTarget) {
+      yield* emitEvent({
+        type: "thread.remote-stop-updated",
+        threadId: command.threadId,
+        runId: run.id,
+        occurredAt: now,
+        payload: {
+          state: "stop_accepted",
+          needsAttention: false,
+          runId: run.id,
+          writerLockHolderThreadId: liveRemoteRoutes.getWriterLockHolder(command.threadId),
+          detail: null,
+          updatedAt: DateTime.formatIso(now),
+        },
+      });
+    }
     yield* Ref.update(effects, (existing) => [
       ...existing,
       {
@@ -15610,6 +15689,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerSessionId,
           providerThreadId: providerThread.id,
           providerTurnId: providerTurn.id,
+          runId: run.id,
+          ...(routeOwnerRunId === undefined ? {} : { routeOwnerRunId }),
+          ...(hasLiveRemoteStopTarget ? { remoteStopAccepted: true } : {}),
         },
       } satisfies PendingOrchestrationEffectV2,
       ...otherProviderInterrupts,

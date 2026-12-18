@@ -498,13 +498,13 @@ export class RemoteRoutes {
         this.pendingStopEntries.set(thread, entry);
       }
       // Keep the exclusive writer lock until active/unconfirmed remote work settles cleanly.
-      if (
-        !entry.stopping &&
-        !hasPending &&
-        entry.binding.access === "write" &&
-        this.writers.get(target)?.lease === lease
-      ) {
-        this.writers.delete(target);
+      if (!entry.stopping && !hasPending) {
+        if (!this.hasActiveRoute(thread)) {
+          this.confirmedStops.set(thread, { ownerRunId: entry.ownerRunId });
+        }
+        if (entry.binding.access === "write" && this.writers.get(target)?.lease === lease) {
+          this.writers.delete(target);
+        }
       }
     };
   }
