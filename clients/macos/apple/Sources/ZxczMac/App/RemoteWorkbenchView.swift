@@ -100,6 +100,8 @@ private struct WorkspaceSessionPane: View {
     @State private var popupSelectedIndex: Int = 0
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
+    @State private var findQuery: String = ""
+    @State private var findMatchIndex: Int = 0
     @State private var runSpeed = RunSpeedTracker()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
@@ -549,9 +551,18 @@ private struct WorkspaceSessionPane: View {
 
             switch surface {
             case .conversation:
+                let matchingIds = transcriptFindMatches
+                let activeMatchId: ExactItemID? = (isPrimary && store.showTranscriptFind && !matchingIds.isEmpty)
+                    ? matchingIds[min(max(findMatchIndex, 0), matchingIds.count - 1)]
+                    : nil
+                if isPrimary && store.showTranscriptFind {
+                    transcriptFindBar(matchCount: matchingIds.count)
+                    Divider().opacity(0.6)
+                }
                 TranscriptTableView(
                     rowStore: isPrimary ? store.activeThreadRows : store.secondaryThreadRows,
-                    core: store.core
+                    core: store.core,
+                    highlightedRowId: activeMatchId
                 )
                 .equatable()
                 .id(visit)
@@ -1092,6 +1103,67 @@ private struct WorkspaceSessionPane: View {
         }
         if isPrimary { store.sendCurrentMessage(on: visit) }
         else { store.sendSecondaryMessage(on: visit) }
+    }
+
+    private var transcriptFindMatches: [ExactItemID] {
+        let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return [] }
+        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
+        return rows.compactMap { model in
+            let r = model.row
+            let hit = (r.text?.lowercased().contains(q) ?? false)
+                || (r.detail?.lowercased().contains(q) ?? false)
+                || (r.title?.lowercased().contains(q) ?? false)
+            return hit ? model.exactId : nil
+        }
+    }
+
+    private func transcriptFindBar(matchCount: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            TextField("Find in conversation…", text: $findQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .onChange(of: findQuery) { _, _ in findMatchIndex = 0 }
+                .onSubmit {
+                    guard matchCount > 0 else { return }
+                    findMatchIndex = (findMatchIndex + 1) % matchCount
+                }
+            if !findQuery.isEmpty {
+                Text(matchCount > 0 ? "\(min(findMatchIndex + 1, matchCount)) / \(matchCount)" : "0 matches")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Button {
+                guard matchCount > 0 else { return }
+                findMatchIndex = (findMatchIndex - 1 + matchCount) % matchCount
+            } label: {
+                Image(systemName: "chevron.up").font(.system(size: 10.5, weight: .semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(matchCount == 0)
+            Button {
+                guard matchCount > 0 else { return }
+                findMatchIndex = (findMatchIndex + 1) % matchCount
+            } label: {
+                Image(systemName: "chevron.down").font(.system(size: 10.5, weight: .semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(matchCount == 0)
+            Button {
+                findQuery = ""
+                store.showTranscriptFind = false
+            } label: {
+                Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold))
+            }
+            .buttonStyle(.borderless)
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(theme.bgHeader)
     }
 
     private func refreshDiff() {

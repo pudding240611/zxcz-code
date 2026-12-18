@@ -374,6 +374,14 @@ struct SettingsView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                 }
+
+                Divider().opacity(0.5)
+
+                settingsRow("Desktop Notifications", subtitle: "Alert on approvals, input requests, and finished background runs.") {
+                    Toggle("", isOn: $prefs.enableDesktopNotifications)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
             }
         }
     }

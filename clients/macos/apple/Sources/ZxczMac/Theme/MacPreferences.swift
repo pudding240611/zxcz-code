@@ -70,6 +70,9 @@ final class MacPreferences {
     var showCodeLineNumbers: Bool {
         didSet { defaults.set(showCodeLineNumbers, forKey: "mac.showCodeLineNumbers") }
     }
+    var enableDesktopNotifications: Bool {
+        didSet { defaults.set(enableDesktopNotifications, forKey: "mac.enableDesktopNotifications") }
+    }
 
     private init() {
         let modeRaw = defaults.string(forKey: "mac.appearanceMode") ?? MacAppearanceMode.dark.rawValue
@@ -87,6 +90,7 @@ final class MacPreferences {
         self.sendWithCommandEnter = defaults.bool(forKey: "mac.sendWithCommandEnter")
         self.expandThinkingByDefault = defaults.bool(forKey: "mac.expandThinkingByDefault")
         self.showCodeLineNumbers = defaults.object(forKey: "mac.showCodeLineNumbers") as? Bool ?? true
+        self.enableDesktopNotifications = defaults.object(forKey: "mac.enableDesktopNotifications") as? Bool ?? true
     }
 
     func resetToDefaults() {
@@ -97,5 +101,6 @@ final class MacPreferences {
         sendWithCommandEnter = false
         expandThinkingByDefault = false
         showCodeLineNumbers = true
+        enableDesktopNotifications = true
     }
 }

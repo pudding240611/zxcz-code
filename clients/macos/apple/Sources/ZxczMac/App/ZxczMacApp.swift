@@ -53,6 +53,19 @@ struct ZxczMacApp: App {
                 .keyboardShortcut("p", modifiers: .command)
                 .disabled(store == nil)
 
+                Button("Approvals & Input Inbox...") {
+                    store?.showApprovalsInbox = true
+                }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .disabled(store == nil)
+
+                Button("Find in Conversation...") {
+                    store?.mainDestination = .chat
+                    store?.showTranscriptFind.toggle()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(store?.selectedThreadId == nil)
+
                 Button("Command Palette...") {
                     store?.showCommandPalette = true
                 }
@@ -138,7 +151,12 @@ struct ZxczMacApp: App {
             let core = try await Task.detached(priority: .userInitiated) {
                 try ClientStore.openLocalCore()
             }.value
-            startup.finish(try ClientStore(core: core))
+            let created = try ClientStore(core: core)
+            AttentionNotifier.shared.configure { threadId in
+                created.mainDestination = .chat
+                created.selectThread(threadId)
+            }
+            startup.finish(created)
         } catch {
             startup.finish(nil)
         }
@@ -184,6 +202,22 @@ private struct MainContentView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                let attentionCount = Int(store.sidebar.hud.pendingApprovalCount) + Int(store.sidebar.hud.pendingInputCount)
+                Button {
+                    store.showApprovalsInbox = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: attentionCount > 0 ? "tray.full.fill" : "tray")
+                            .foregroundStyle(attentionCount > 0 ? Color.orange : Color.secondary)
+                        if attentionCount > 0 {
+                            Text("\(attentionCount)")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                .help("Approvals & Input Inbox (⌘⇧A)")
+
                 Button {
                     store.showNewThreadSheet = true
                 } label: {
@@ -244,6 +278,9 @@ private struct MainContentView: View {
         .sheet(isPresented: $bindable.showQuickSwitcher) {
             QuickSwitcherView().environment(store)
         }
+        .sheet(isPresented: $bindable.showApprovalsInbox) {
+            ApprovalsInboxSheet().environment(store)
+        }
         .sheet(isPresented: $bindable.showDiffInspector) {
             DiffInspectorView().environment(store)
         }
@@ -259,9 +296,22 @@ private struct MenuBarHudView: View {
 
     var body: some View {
         let hud = store.sidebar.hud
+        let pendingThreads = store.sidebar.threads.filter { !$0.archived && $0.pendingRequestId != nil }
         Text("Active runs: \(hud.activeRunCount)")
-        Text("Pending approvals: \(hud.pendingApprovalCount)")
+        Text("Pending attention: \(Int(hud.pendingApprovalCount) + Int(hud.pendingInputCount))")
         Text("Unread threads: \(hud.unreadThreadCount)")
+
+        if !pendingThreads.isEmpty {
+            Divider()
+            Text("Needs Attention")
+            ForEach(pendingThreads.prefix(6), id: \.id) { thread in
+                Button("⚠ \(thread.title)") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    store.mainDestination = .chat
+                    store.selectThread(thread.id)
+                }
+            }
+        }
 
         if let tel = store.hostTelemetry {
             Divider()
@@ -274,6 +324,14 @@ private struct MenuBarHudView: View {
         }
 
         Divider()
+        Button("Approvals Inbox (⌘⇧A)") {
+            NSApp.activate(ignoringOtherApps: true)
+            store.showApprovalsInbox = true
+        }
+        Button("New Thread (⌘N)") {
+            NSApp.activate(ignoringOtherApps: true)
+            store.showNewThreadSheet = true
+        }
         Button("View Releases…") { store.openReleases() }
         Button("Command Center (Quota / Dispatch)") {
             store.openControlCenter(.quota)

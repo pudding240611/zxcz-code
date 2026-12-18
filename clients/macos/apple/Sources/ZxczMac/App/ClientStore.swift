@@ -108,6 +108,8 @@ final class ClientStore {
     var showNewProjectSheet: Bool = false
     var showCommandPalette: Bool = false
     var showQuickSwitcher: Bool = false
+    var showApprovalsInbox: Bool = false
+    var showTranscriptFind: Bool = false
     var showDiffInspector: Bool = false
     var showControlCenter: Bool = false
     var controlCenterTab: ControlCenterTab = .quota
@@ -1121,6 +1123,7 @@ final class ClientStore {
             sidebarSnapshotVersion &+= 1
             refreshSidebarSections()
         }
+        AttentionNotifier.shared.update(from: view)
     }
 
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {

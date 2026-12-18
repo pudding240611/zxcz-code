@@ -9,12 +9,15 @@ import SwiftUI
 struct TranscriptTableView: View, Equatable {
     let rowStore: ThreadRowStore<FfiTranscriptRow>
     let core: T3ClientCore
+    var highlightedRowId: ExactItemID? = nil
 
     @State private var pinnedToBottom = true
     @State private var lastScrolledRowId: ExactItemID?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.rowStore === rhs.rowStore && lhs.core === rhs.core
+        lhs.rowStore === rhs.rowStore
+            && lhs.core === rhs.core
+            && lhs.highlightedRowId == rhs.highlightedRowId
     }
 
     var body: some View {
@@ -23,8 +26,22 @@ struct TranscriptTableView: View, Equatable {
                 ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(rowStore.rows) { model in
+                            let isHighlighted = highlightedRowId == model.exactId
                             TranscriptRowView(model: model, core: core)
                                 .equatable()
+                                .padding(isHighlighted ? 4 : 0)
+                                .background(
+                                    isHighlighted
+                                        ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.accentColor.opacity(0.10))
+                                        : nil
+                                )
+                                .overlay(
+                                    isHighlighted
+                                        ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.2)
+                                        : nil
+                                )
                                 .id(model.exactId)
                         }
                         TailScrollObserver(lastRow: rowStore.rows.last) {
@@ -52,6 +69,14 @@ struct TranscriptTableView: View, Equatable {
                     lastScrolledRowId = newLastId
                     if pinnedToBottom {
                         scrollToBottom(proxy: proxy, animated: true)
+                    }
+                }
+                .onChange(of: highlightedRowId) { _, targetId in
+                    if let targetId {
+                        pinnedToBottom = false
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            proxy.scrollTo(targetId, anchor: .center)
+                        }
                     }
                 }
 
