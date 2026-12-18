@@ -247,7 +247,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     var detail = FfiThreadDetailViewModel(visitId: store.selectedVisitId!, threadId: "same", title: "A only", status: .empty, sequence: nil,
         activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-        rows: [], pendingRequests: [request], hasMoreHistory: false, historyCursor: nil)
+        rows: [], pendingRequests: [request], subagents: [], hasMoreHistory: false, historyCursor: nil)
     let config = FfiProviderEntry(instanceId: "p", driver: "test", displayName: "A provider", enabled: true,
                                   status: "", supportsPlanMode: false, models: [])
     let quota = FfiQuotaAccount(sourceLabel: "A quota", accountId: "a", driver: "test", email: nil, plan: nil, windows: [])
@@ -485,7 +485,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         return .init(visitId: visit, threadId: id, title: id, status: .live, sequence: nil,
             activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
             branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-            rows: [], pendingRequests: [request], hasMoreHistory: false, historyCursor: nil)
+            rows: [], pendingRequests: [request], subagents: [], hasMoreHistory: false, historyCursor: nil)
     }
     let leftDetail = detail("left", visit: store.selectedVisitId!)
     let rightDetail = detail("right", visit: rightId)
@@ -666,7 +666,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t-wt", title: "WT", status: .live, sequence: 1,
         activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
         branch: "feat/wt-updated", worktreePath: "/repos/worktrees/feat-wt-2", latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-        rows: [], pendingRequests: [], hasMoreHistory: false, historyCursor: nil
+        rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
     )
     obsB.onThreadUpdated(view: wtDetail)
     await drainObserver()
@@ -783,7 +783,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func meta(_ title: String, _ status: FfiSyncStatus, _ seq: UInt64?, _ chars: UInt64) -> FfiThreadMetadata {
         .init(title: title, status: status, sequence: seq, activeRunId: "run-1", activeRunStatus: "running",
               modelLabel: "model-a", runtimeMode: "full-access", interactionMode: "default", branch: "main",
-              worktreePath: nil, latestRunOutputChars: chars, telemetry: emptyTurnTelemetry, pendingRequests: [], hasMoreHistory: false, historyCursor: nil)
+              worktreePath: nil, latestRunOutputChars: chars, telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
     }
 
     var shell = store.sidebar; shell.status = .live; shell.threads = [sidebarRow("left"), sidebarRow("right")]
@@ -801,11 +801,11 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     let leftSnap = FfiThreadDetailViewModel(visitId: leftVisit, threadId: "left", title: "Left", status: .live, sequence: 1,
         activeRunId: "run-1", activeRunStatus: "running", modelLabel: "model-a", runtimeMode: "full-access",
         interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 5, telemetry: emptyTurnTelemetry,
-        rows: [row(0, "l0", text: "Hello", streaming: true)], pendingRequests: [], hasMoreHistory: false, historyCursor: nil)
+        rows: [row(0, "l0", text: "Hello", streaming: true)], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
     let rightSnap = FfiThreadDetailViewModel(visitId: rightVisit, threadId: "right", title: "Right", status: .live, sequence: 1,
         activeRunId: "run-2", activeRunStatus: "running", modelLabel: "model-b", runtimeMode: "full-access",
         interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 2, telemetry: emptyTurnTelemetry,
-        rows: [row(0, "r0", text: "Hi", streaming: true)], pendingRequests: [], hasMoreHistory: false, historyCursor: nil)
+        rows: [row(0, "r0", text: "Hi", streaming: true)], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
     obs.onThreadUpdated(view: leftSnap); obs.onThreadUpdated(view: rightSnap)
     await drainObserver()
     precondition(store.activeThread?.rows.isEmpty == true && store.secondaryThread?.rows.isEmpty == true)
@@ -938,7 +938,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func detail(_ id: String, visit: UInt64, requests: [FfiPendingRequestCard]) -> FfiThreadDetailViewModel {
         .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1, activeRunId: nil, activeRunStatus: nil,
               modelLabel: nil, runtimeMode: nil, interactionMode: nil, branch: nil, worktreePath: nil,
-              latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: requests, hasMoreHistory: false, historyCursor: nil)
+              latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: requests, subagents: [], hasMoreHistory: false, historyCursor: nil)
     }
     observer.onThreadUpdated(view: detail("primary", visit: primaryVisit, requests: [
         card("req-live", thread: "primary", cap: "live", dismissible: false),

@@ -22,8 +22,9 @@ use t3_render::RenderCache;
 use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, PendingQuestion, PendingQuestionOption,
     PendingRequestCard, SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel,
-    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
-    ThreadMetadata, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
+    SubagentSummary, SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta,
+    ThreadDetailViewModel, ThreadMetadata, ThreadVisit, TranscriptRow, TranscriptRowTextAppend,
+    spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
@@ -422,6 +423,37 @@ impl From<t3_sync::TurnTelemetry> for FfiTurnTelemetry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSubagentSummary {
+    pub id: String,
+    pub title: String,
+    pub driver: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub child_thread_id: Option<String>,
+    pub progress: Option<String>,
+    pub result: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+impl From<SubagentSummary> for FfiSubagentSummary {
+    fn from(s: SubagentSummary) -> Self {
+        Self {
+            id: s.id,
+            title: s.title,
+            driver: s.driver,
+            model: s.model,
+            status: s.status,
+            child_thread_id: s.child_thread_id,
+            progress: s.progress,
+            result: s.result,
+            started_at: s.started_at,
+            completed_at: s.completed_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
     pub visit_id: u64,
@@ -440,6 +472,7 @@ pub struct FfiThreadDetailViewModel {
     pub telemetry: FfiTurnTelemetry,
     pub rows: Vec<FfiTranscriptRow>,
     pub pending_requests: Vec<FfiPendingRequestCard>,
+    pub subagents: Vec<FfiSubagentSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -463,6 +496,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             telemetry: vm.telemetry.into(),
             rows: vm.rows.into_iter().map(Into::into).collect(),
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
+            subagents: vm.subagents.into_iter().map(Into::into).collect(),
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
         }
@@ -484,6 +518,7 @@ pub struct FfiThreadMetadata {
     pub latest_run_output_chars: u64,
     pub telemetry: FfiTurnTelemetry,
     pub pending_requests: Vec<FfiPendingRequestCard>,
+    pub subagents: Vec<FfiSubagentSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -504,6 +539,7 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             latest_run_output_chars: meta.latest_run_output_chars,
             telemetry: meta.telemetry.into(),
             pending_requests: meta.pending_requests.into_iter().map(Into::into).collect(),
+            subagents: meta.subagents.into_iter().map(Into::into).collect(),
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -2046,7 +2082,7 @@ mod tests {
                 model_label: Some("model-a".into()), runtime_mode: None, interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
                 telemetry: t3_sync::TurnTelemetry::default(),
-                pending_requests: Vec::new(), has_more_history: false, history_cursor: None,
+                pending_requests: Vec::new(), subagents: Vec::new(), has_more_history: false, history_cursor: None,
             }),
             removed_item_ids: vec!["old-row".into()],
             upserts: vec![TranscriptRow {

@@ -39,6 +39,9 @@ struct ZxczMacApp: App {
             .frame(minWidth: 960, minHeight: 620)
             .preferredColorScheme(prefs.appearanceMode.colorScheme)
             .task {
+                if let icon = Bundle.main.image(forResource: "AppIcon") {
+                    NSApplication.shared.applicationIconImage = icon
+                }
                 ModernScrollbarsManager.shared.installIfNeeded()
                 if case .idle = startup.phase { await openLocalCache() }
             }

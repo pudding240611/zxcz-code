@@ -59,6 +59,20 @@ pub struct PendingRequestCard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub id: String,
+    pub title: String,
+    pub driver: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub child_thread_id: Option<String>,
+    pub progress: Option<String>,
+    pub result: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMetadata {
     pub title: String,
     pub status: SyncStatus,
@@ -74,6 +88,8 @@ pub struct ThreadMetadata {
     #[serde(default)]
     pub telemetry: TurnTelemetry,
     pub pending_requests: Vec<PendingRequestCard>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -144,6 +160,8 @@ pub struct ThreadDetailViewModel {
     pub telemetry: TurnTelemetry,
     pub rows: Vec<TranscriptRow>,
     pub pending_requests: Vec<PendingRequestCard>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -164,6 +182,7 @@ impl ThreadDetailViewModel {
             latest_run_output_chars: self.latest_run_output_chars,
             telemetry: self.telemetry.clone(),
             pending_requests: self.pending_requests.clone(),
+            subagents: self.subagents.clone(),
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -189,6 +208,7 @@ impl ThreadDetailViewModel {
             self.latest_run_output_chars = meta.latest_run_output_chars;
             self.telemetry = meta.telemetry.clone();
             self.pending_requests = meta.pending_requests.clone();
+            self.subagents = meta.subagents.clone();
             self.has_more_history = meta.has_more_history;
             self.history_cursor = meta.history_cursor.clone();
         }
@@ -963,6 +983,7 @@ impl ThreadStore {
                 latest_run_output_chars: 0,
                 telemetry: TurnTelemetry::default(),
                 pending_requests: Vec::new(),
+                subagents: Vec::new(),
                 has_more_history: self.has_more_history,
                 history_cursor: self.history_cursor.clone(),
             };
@@ -1070,6 +1091,61 @@ impl ThreadStore {
         }
 
         let telemetry = derive_turn_telemetry(proj);
+        let subagents = proj
+            .subagents
+            .iter()
+            .filter_map(|sub| {
+                let id = str_field(sub, "id")?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let title = str_field(sub, "title")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        str_field(sub, "prompt")
+                            .map(str::trim)
+                            .and_then(|p| p.lines().find(|l| !l.trim().is_empty()))
+                    })
+                    .unwrap_or("Subagent");
+                let driver = str_field(sub, "driver").unwrap_or("").to_string();
+                let model = str_field(sub, "executedModel")
+                    .or_else(|| str_field(sub, "model"))
+                    .or_else(|| sub.get("modelSelection").and_then(|ms| str_field(ms, "model")))
+                    .map(ToString::to_string);
+                let status = str_field(sub, "status").unwrap_or("completed").to_string();
+                let child_thread_id = str_field(sub, "childThreadId")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let progress = str_field(sub, "progress")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 220));
+                let result = str_field(sub, "result")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 220));
+                let started_at = str_field(sub, "startedAt")
+                    .or_else(|| str_field(sub, "createdAt"))
+                    .map(ToString::to_string);
+                let completed_at = str_field(sub, "completedAt")
+                    .or_else(|| str_field(sub, "updatedAt"))
+                    .map(ToString::to_string);
+                Some(SubagentSummary {
+                    id: id.to_string(),
+                    title: truncate_chars(title, 120),
+                    driver,
+                    model,
+                    status,
+                    child_thread_id,
+                    progress,
+                    result,
+                    started_at,
+                    completed_at,
+                })
+            })
+            .collect();
 
         ThreadMetadata {
             title,
@@ -1085,6 +1161,7 @@ impl ThreadStore {
             latest_run_output_chars,
             telemetry,
             pending_requests,
+            subagents,
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -1121,6 +1198,7 @@ impl ThreadStore {
             telemetry: meta.telemetry,
             rows,
             pending_requests: meta.pending_requests,
+            subagents: meta.subagents,
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }

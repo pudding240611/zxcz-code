@@ -580,6 +580,12 @@ private struct WorkGroupAccordionView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
+                if rows.count > 1 {
+                    Text("· \(rows.count) steps")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+
                 if let dur = completedDurationLabel {
                     Text("· \(dur)")
                         .font(.system(size: 11.5).monospacedDigit())

@@ -1216,6 +1216,7 @@ final class ClientStore {
         thread.latestRunOutputChars = meta.latestRunOutputChars
         thread.telemetry = meta.telemetry
         thread.pendingRequests = meta.pendingRequests
+        thread.subagents = meta.subagents
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor
     }

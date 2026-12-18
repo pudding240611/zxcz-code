@@ -382,11 +382,27 @@ private struct WorkspaceSessionPane: View {
 
     @ViewBuilder
     private var telemetryHudPills: some View {
-        if let tel = thread?.telemetry, tel.hasData {
+        let subagents = thread?.subagents ?? []
+        let runningSubagents = subagents.filter(\.isRunning)
+        let currentRows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
+        let stepsMetrics = TurnStepsMetrics.compute(from: currentRows)
+        let tel = thread?.telemetry
+        let hasTelemetryOrExtras = (tel?.hasData == true) || stepsMetrics.latestTurnSteps > 0 || !subagents.isEmpty
+
+        if hasTelemetryOrExtras, let tel {
             Button {
                 showTelemetryPopover.toggle()
             } label: {
                 HStack(spacing: 6) {
+                    if !runningSubagents.isEmpty {
+                        HStack(spacing: 3.5) {
+                            Circle()
+                                .fill(Color(hex: 0x3B82F6))
+                                .frame(width: 5.5, height: 5.5)
+                            Text(runningSubagents.count == 1 ? "1 agent" : "\(runningSubagents.count) agents")
+                                .foregroundStyle(Color(hex: 0x60A5FA))
+                        }
+                    }
                     if let tps = tel.tps {
                         HStack(spacing: 3) {
                             Circle()
@@ -408,6 +424,10 @@ private struct WorkspaceSessionPane: View {
                         Text(tel.formattedCost)
                             .foregroundStyle(.secondary)
                     }
+                    if stepsMetrics.latestTurnSteps > 0 {
+                        Text(stepsMetrics.latestTurnSteps == 1 ? "1 step" : "\(stepsMetrics.latestTurnSteps) steps")
+                            .foregroundStyle(.secondary)
+                    }
                     if let ctxPct = tel.contextUsedPercent {
                         Text(String(format: "ctx %.0f%%", ctxPct))
                             .foregroundStyle(Color(hex: 0x38BDF8))
@@ -420,12 +440,29 @@ private struct WorkspaceSessionPane: View {
                 .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
             }
             .buttonStyle(.plain)
-            .help("Click for full Live Speed, TTFT, Cache Hit, Turn Cost & Context Window")
+            .help("Click for Lineage, Live Speed, TTFT, Cache Hit, Turn Steps & Context Window")
             .popover(isPresented: $showTelemetryPopover, arrowEdge: .bottom) {
-                ThreadTelemetryCard(telemetry: tel, compact: false)
-                    .padding(12)
-                    .frame(width: 300)
-                    .background(theme.bgApp)
+                ThreadTelemetryCard(
+                    telemetry: tel,
+                    steps: stepsMetrics,
+                    subagents: subagents,
+                    compact: false,
+                    onOpenChildThread: { childId in
+                        showTelemetryPopover = false
+                        if isPrimary {
+                            _ = store.selectThread(childId)
+                        } else {
+                            _ = store.selectSecondaryThread(childId)
+                        }
+                    },
+                    onOpenFamilySheet: {
+                        showTelemetryPopover = false
+                        showThreadFamilySheet = true
+                    }
+                )
+                .padding(12)
+                .frame(width: 318)
+                .background(theme.bgApp)
             }
         }
 
@@ -705,6 +742,25 @@ private struct WorkspaceSessionPane: View {
                 approval(request, visit: visit, generation: generation)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 8)
+            }
+
+            if thread.subagents.contains(where: \.isRunning) {
+                LiveSubagentStripView(
+                    subagents: thread.subagents,
+                    onOpenChildThread: { childId in
+                        if isPrimary {
+                            _ = store.selectThread(childId)
+                        } else {
+                            _ = store.selectSecondaryThread(childId)
+                        }
+                    },
+                    onOpenFamilySheet: {
+                        showThreadFamilySheet = true
+                    }
+                )
+                .frame(maxWidth: 780)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 6)
             }
 
             composer(visit, runId: thread.activeRunId)
