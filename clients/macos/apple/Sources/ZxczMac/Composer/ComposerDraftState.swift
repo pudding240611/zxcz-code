@@ -118,9 +118,11 @@ struct ComposerDraftState {
         visit == save.visit && savedRevision >= save.revision
     }
 
-    mutating func begin(on expected: Visit) -> Submission? {
-        guard visit == expected, !needsSave, !isSending,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    mutating func begin(on expected: Visit, allowEmptyText: Bool = false) -> Submission? {
+        guard visit == expected, !needsSave, !isSending else { return nil }
+        guard allowEmptyText || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
         let submission = Submission(visit: expected, text: text)
         sending[expected.origin] = submission
         return submission
@@ -128,9 +130,12 @@ struct ComposerDraftState {
 
     /// Reserves a submission immediately on Return so edits stay locked (`isSending == true`)
     /// while any pending draft flushes asynchronously off the main thread.
-    mutating func beginPendingFlush(on expected: Visit) -> (submission: Submission, pendingSave: PendingSave?)? {
+    mutating func beginPendingFlush(
+        on expected: Visit,
+        allowEmptyText: Bool = false
+    ) -> (submission: Submission, pendingSave: PendingSave?)? {
         guard visit == expected, !isSending,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+              allowEmptyText || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let pending = pendingSave()
         let submission = Submission(visit: expected, text: text)
         sending[expected.origin] = submission
@@ -165,8 +170,8 @@ final class DraftSaveDebouncer {
     typealias ClockNow = @Sendable () -> UInt64
     typealias SleepOperation = @Sendable (UInt64) async throws -> Void
 
-    static let defaultDebounceNanoseconds: UInt64 = 200_000_000
-    static let defaultMaxWaitNanoseconds: UInt64 = 280_000_000
+    nonisolated static let defaultDebounceNanoseconds: UInt64 = 200_000_000
+    nonisolated static let defaultMaxWaitNanoseconds: UInt64 = 280_000_000
 
     private let debounceNanoseconds: UInt64
     private let maxWaitNanoseconds: UInt64

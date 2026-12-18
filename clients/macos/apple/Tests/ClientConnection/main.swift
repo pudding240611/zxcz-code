@@ -53,6 +53,12 @@ private final class Sent: PreparedMessage, @unchecked Sendable {
     var text = ""
     var steerRunId: String?
 }
+private final class RichDraft: PreparedRichMessage, @unchecked Sendable {
+    var environmentId = ""
+    var threadId = ""
+    var text = ""
+    var revision: UInt64 = 0
+}
 private enum CommitFault { case none, before, after }
 
 private final class Core: T3ClientCore, @unchecked Sendable {
@@ -61,6 +67,9 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var pairing: Gate?
     var settingsGate: Gate?
     private var rpcGate: Gate?
+    private var actionGate: Gate?
+    private var sendGate: Gate?
+    private var dispatchGate: Gate?
     var settingsByEnv: [String: String] = [:]
     var settingsWrites: [(String, String)] = []
     private var recordedRpcCalls: [(env: String, method: String, payloadJson: String)] = []
@@ -70,12 +79,17 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         recordsLock.withLock { recordedDispatchedMessages }
     }
     func setRpcGate(_ gate: Gate?) { recordsLock.withLock { rpcGate = gate } }
+    func setActionGate(_ gate: Gate?) { recordsLock.withLock { actionGate = gate } }
+    func setSendGate(_ gate: Gate?) { recordsLock.withLock { sendGate = gate } }
+    func setDispatchGate(_ gate: Gate?) { recordsLock.withLock { dispatchGate = gate } }
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
     var recordedUserInputResponses: [(env: String, threadId: String, requestId: String, answersJson: String)] = []
     var recordedUserInputDismissals: [(env: String, threadId: String, requestId: String)] = []
     private var storedDrafts: [String: String] = [:]
+    private var storedDraftRevisions: [String: UInt64] = [:]
+    private var nextDraftRevision: UInt64 = 0
     private var recordedDraftSaveCount = 0
     private var recordedDraftSavesOnMain = 0
     private var recordedPrepareMessagesOnMain = 0
@@ -90,17 +104,34 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var recordedSentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] = []
     private var recordedThreadEdits: [String] = []
     private var recordedDiffRequests: [String] = []
-    private var recordedRuntimeModeEdits: [(threadId: String, mode: String)] = []
+    private var recordedModelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?, preservedOptions: [FfiModelSelectionOption])] = []
+    private var recordedRuntimeModeEdits: [(env: String, threadId: String, mode: String)] = []
+    private var recordedInteractionModeEdits: [(env: String, threadId: String, mode: String)] = []
     private var recordedModelEffortEdits: [(threadId: String, model: String)] = []
     private var recordedDeletedThreads: [String] = []
-    var savedDrafts: [String: String] { recordsLock.withLock { storedDrafts } }
+    var actionDispatchError: Error?
+    var dispatchMessageError: Error?
+    var persistAttachmentsResponseOverride: String?
+    var failEmptyDraftSave = false
+    var savedDrafts: [String: String] {
+        get { recordsLock.withLock { storedDrafts } }
+        set { recordsLock.withLock { storedDrafts = newValue } }
+    }
     var draftSaveCount: Int { recordsLock.withLock { recordedDraftSaveCount } }
     var draftSavesOnMain: Int { recordsLock.withLock { recordedDraftSavesOnMain } }
     var prepareMessagesOnMain: Int { recordsLock.withLock { recordedPrepareMessagesOnMain } }
     var sentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] { recordsLock.withLock { recordedSentMessages } }
     var threadEdits: [String] { recordsLock.withLock { recordedThreadEdits } }
     var diffRequests: [String] { recordsLock.withLock { recordedDiffRequests } }
-    var runtimeModeEdits: [(threadId: String, mode: String)] { recordsLock.withLock { recordedRuntimeModeEdits } }
+    var modelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?, preservedOptions: [FfiModelSelectionOption])] {
+        recordsLock.withLock { recordedModelEdits }
+    }
+    var runtimeModeEdits: [(env: String, threadId: String, mode: String)] {
+        recordsLock.withLock { recordedRuntimeModeEdits }
+    }
+    var interactionModeEdits: [(env: String, threadId: String, mode: String)] {
+        recordsLock.withLock { recordedInteractionModeEdits }
+    }
     var modelEffortEdits: [(threadId: String, model: String)] { recordsLock.withLock { recordedModelEffortEdits } }
     var deletedThreads: [String] { recordsLock.withLock { recordedDeletedThreads } }
     func setDraftSaveGate(_ gate: Gate?) { recordsLock.withLock { draftSaveGate = gate } }
@@ -157,80 +188,51 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         gate?.hold()
         if shouldFail { throw CocoaError(.fileWriteUnknown) }
         recordsLock.withLock {
-            storedDrafts["\(environmentId):\(threadId)"] = text
+            let key = "\(environmentId):\(threadId)"
+            if storedDrafts[key] != text {
+                nextDraftRevision &+= 1
+                storedDraftRevisions[key] = nextDraftRevision
+            }
+            storedDrafts[key] = text
             recordedDraftSaveCount += 1
             if onMain { recordedDraftSavesOnMain += 1 }
-        }
-    }
-    override func prepareMessage(
-        environmentId: String,
-        threadId: String,
-        text: String,
-        steerRunId: String?
-    ) throws -> PreparedMessage {
-        let onMain = Thread.isMainThread
-        let gate = recordsLock.withLock { () -> Gate? in
-            if onMain { recordedPrepareMessagesOnMain += 1 }
-            let current = prepareMessageGate
-            prepareMessageGate = nil
-            return current
-        }
-        gate?.hold()
-        let saved = recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
-        guard saved == text else { throw CocoaError(.fileReadCorruptFile) }
-        let msg = Sent(noPointer: .init())
-        msg.environment = environmentId
-        msg.thread = threadId
-        msg.text = text
-        msg.steerRunId = steerRunId
-        return msg
-    }
-    override func sendPreparedMessage(prepared: PreparedMessage) throws -> Bool {
-        let msg = prepared as! Sent
-        let gate = recordsLock.withLock { () -> Gate? in
-            let current = sendDispatchGate
-            sendDispatchGate = nil
-            return current
-        }
-        gate?.hold()
-        return recordsLock.withLock {
-            recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text, steerRunId: msg.steerRunId))
-            let clears = nextSendClearsDraft
-            nextSendClearsDraft = true
-            if clears {
-                storedDrafts["\(msg.environment):\(msg.thread)"] = ""
-            }
-            return clears
         }
     }
     override func prepareSecondaryThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
         try prepareThreadOpen(environmentId: environmentId, threadId: threadId)
     }
     override func prepareThreadEdit(environmentId: String, threadId: String, edit: FfiThreadEdit) throws -> PreparedThreadAction {
-        if case .visit = edit {
+        switch edit {
+        case .visit:
             let result = Seen(noPointer: .init())
             result.thread = threadId
             return result
+        case .setModel(let providerInstanceId, let driver, let model, let reasoningEffort, let effortOptionId, let preservedOptions):
+            recordsLock.withLock {
+                recordedThreadEdits.append("\(threadId):\(edit)")
+                recordedModelEdits.append((environmentId, threadId, providerInstanceId, driver, model, reasoningEffort, effortOptionId, preservedOptions))
+            }
+            return PreparedThreadAction(noPointer: .init())
+        case .setRuntimeMode(let mode):
+            recordsLock.withLock {
+                recordedThreadEdits.append("\(threadId):\(edit)")
+                recordedRuntimeModeEdits.append((environmentId, threadId, mode))
+            }
+            return PreparedThreadAction(noPointer: .init())
+        case .setInteractionMode(let mode):
+            recordsLock.withLock {
+                recordedThreadEdits.append("\(threadId):\(edit)")
+                recordedInteractionModeEdits.append((environmentId, threadId, mode))
+            }
+            return PreparedThreadAction(noPointer: .init())
+        default:
+            recordsLock.withLock { recordedThreadEdits.append("\(threadId):\(edit)") }
+            return PreparedThreadAction(noPointer: .init())
         }
-        recordsLock.withLock { recordedThreadEdits.append("\(threadId):\(edit)") }
-        return PreparedThreadAction(noPointer: .init())
     }
     override func getFullThreadDiff(environmentId: String, threadId: String) throws -> FfiParsedDiff? {
         recordsLock.withLock { recordedDiffRequests.append(threadId) }
         return nil
-    }
-    override func setThreadRuntimeMode(threadId: String, runtimeMode: String) throws {
-        recordsLock.withLock { recordedRuntimeModeEdits.append((threadId: threadId, mode: runtimeMode)) }
-    }
-    override func setThreadModelWithEffort(
-        environmentId: String,
-        threadId: String,
-        providerInstanceId: String,
-        driver: String,
-        model: String,
-        reasoningEffort: String?
-    ) throws {
-        recordsLock.withLock { recordedModelEffortEdits.append((threadId: threadId, model: model)) }
     }
     override func deleteThread(environmentId: String, threadId: String) throws {
         recordsLock.withLock { recordedDeletedThreads.append("\(environmentId):\(threadId)") }
@@ -267,7 +269,15 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         return PreparedThreadAction(noPointer: .init())
     }
     override func dispatchPreparedThreadAction(action: PreparedThreadAction) throws {
-        if let seen = action as? Seen { recordsLock.withLock { dispatchedVisits.append(seen.thread) } }
+        if let seen = action as? Seen {
+            recordsLock.withLock { dispatchedVisits.append(seen.thread) }
+            return
+        }
+        let gate = recordsLock.withLock { actionGate }
+        gate?.hold()
+        if let err = recordsLock.withLock({ actionDispatchError }) {
+            throw err
+        }
     }
     override func inspectServer(url: String, cfClientId: String?, cfClientSecret: String?) throws -> FfiServerDescriptor {
         recordsLock.withLock { startedExchanges += 1 }
@@ -312,33 +322,114 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         return patchJson
     }
     override func callRpcJson(environmentId: String, method: String, payloadJson: String) throws -> String {
+        precondition(!Thread.isMainThread, "callRpcJson must execute off MainActor")
         let gate = recordsLock.withLock { () -> Gate? in
             recordedRpcCalls.append((env: environmentId, method: method, payloadJson: payloadJson))
             return rpcGate
         }
         gate?.hold()
         if method == "assets.persistChatAttachments" {
+            if let override = recordsLock.withLock({ persistAttachmentsResponseOverride }) {
+                return override
+            }
             return #"{"attachments":[{"id":"persisted-1","type":"image","name":"secret.png","mimeType":"image/png","sizeBytes":3}]}"#
         }
         return "{}"
     }
-    override func dispatchMessageJson(
+    override func prepareMessage(
         environmentId: String,
         threadId: String,
-        messageId: String,
         text: String,
+        steerRunId: String?
+    ) throws -> PreparedMessage {
+        let onMain = Thread.isMainThread
+        let gate = recordsLock.withLock { () -> Gate? in
+            if onMain { recordedPrepareMessagesOnMain += 1 }
+            let current = prepareMessageGate
+            prepareMessageGate = nil
+            return current
+        }
+        gate?.hold()
+        let saved = recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
+        guard saved == text else { throw CocoaError(.fileReadCorruptFile) }
+        let msg = Sent(noPointer: .init())
+        msg.environment = environmentId
+        msg.thread = threadId
+        msg.text = text
+        msg.steerRunId = steerRunId
+        return msg
+    }
+    override func sendPreparedMessage(prepared: PreparedMessage) throws -> Bool {
+        let msg = prepared as! Sent
+        let (gate1, gate2) = recordsLock.withLock { () -> (Gate?, Gate?) in
+            let dGate = sendDispatchGate
+            sendDispatchGate = nil
+            return (sendGate, dGate)
+        }
+        gate1?.hold()
+        gate2?.hold()
+        return recordsLock.withLock {
+            recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text, steerRunId: msg.steerRunId))
+            let clears = nextSendClearsDraft
+            nextSendClearsDraft = true
+            if clears {
+                let key = "\(msg.environment):\(msg.thread)"
+                nextDraftRevision &+= 1
+                storedDraftRevisions[key] = nextDraftRevision
+                storedDrafts[key] = ""
+            }
+            return clears
+        }
+    }
+    override func prepareRichMessage(environmentId: String, threadId: String, text: String) throws -> PreparedRichMessage {
+        // Must never run synchronously on MainActor (SQLite IMMEDIATE transaction can stall the UI).
+        precondition(!Thread.isMainThread, "prepareRichMessage must execute off MainActor")
+        let revision: UInt64 = try recordsLock.withLock {
+            if text.isEmpty { return 0 }
+            let key = "\(environmentId):\(threadId)"
+            guard storedDrafts[key] == text else {
+                throw NSError(domain: "Fixture", code: 409, userInfo: [NSLocalizedDescriptionKey: "The saved draft changed."])
+            }
+            return storedDraftRevisions[key] ?? 0
+        }
+        let prepared = RichDraft(noPointer: .init())
+        prepared.environmentId = environmentId
+        prepared.threadId = threadId
+        prepared.text = text
+        prepared.revision = revision
+        return prepared
+    }
+    override func dispatchPreparedRichMessage(
+        prepared: PreparedRichMessage,
+        messageId: String,
         attachmentsJson: String,
         dispatchMode: String,
         targetRunId: String?
-    ) throws {
-        recordsLock.withLock {
+    ) throws -> Bool {
+        let gate = recordsLock.withLock { dispatchGate }
+        gate?.hold()
+        if let err = recordsLock.withLock({ dispatchMessageError }) {
+            throw err
+        }
+        let draft = prepared as! RichDraft
+        return recordsLock.withLock {
             recordedDispatchedMessages.append((
-                env: environmentId,
-                threadId: threadId,
-                text: text,
+                env: draft.environmentId,
+                threadId: draft.threadId,
+                text: draft.text,
                 attachmentsJson: attachmentsJson,
                 dispatchMode: dispatchMode
             ))
+            if draft.text.isEmpty { return true }
+            if failEmptyDraftSave { return false }
+            let key = "\(draft.environmentId):\(draft.threadId)"
+            guard storedDrafts[key] == draft.text, (storedDraftRevisions[key] ?? 0) == draft.revision else {
+                return false
+            }
+            nextDraftRevision &+= 1
+            storedDraftRevisions[key] = nextDraftRevision
+            storedDrafts[key] = ""
+            return true
         }
     }
 }
@@ -380,7 +471,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         reason: nil, responseCapability: "", dismissible: false, createdAt: "", options: [], questions: [])
     await store.selectThread("same")?.value
     var detail = FfiThreadDetailViewModel(visitId: store.selectedVisitId!, threadId: "same", title: "A only", status: .empty, sequence: nil,
-        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
         rows: [], pendingRequests: [request], subagents: [], hasMoreHistory: false, historyCursor: nil)
     let config = FfiProviderEntry(instanceId: "p", driver: "test", displayName: "A provider", enabled: true,
@@ -400,7 +491,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         precondition(store.providers.isEmpty && store.quotaAccounts.isEmpty && store.hostTelemetry == nil)
         precondition(store.activeThread == nil && store.proposals.isEmpty && !store.isLoadingProposals)
         precondition(store.proposalsProjectId == nil)
-        precondition(store.errorBanner == nil && store.threadArchive == nil)
+        precondition(store.errorBanner == nil && store.primaryError == nil && store.threadArchive == nil)
     }
 
     queue(first, token: "current")
@@ -622,7 +713,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             kind: "approval", prompt: nil, reason: nil, responseCapability: "", dismissible: false,
             createdAt: "", options: [], questions: [])
         return .init(visitId: visit, threadId: id, title: id, status: .live, sequence: nil,
-            activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+            activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
             branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
             rows: [], pendingRequests: [request], subagents: [], hasMoreHistory: false, historyCursor: nil)
     }
@@ -808,7 +899,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await store.selectThread("t-wt")?.value
     let wtDetail = FfiThreadDetailViewModel(
         visitId: store.selectedVisitId!, threadId: "t-wt", title: "WT", status: .live, sequence: 1,
-        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
         branch: "feat/wt-updated", worktreePath: "/repos/worktrees/feat-wt-2", latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
         rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
     )
@@ -848,10 +939,10 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // Queue a rich send on A, then switch to profile B before the scheduled Task executes.
     let queuedSend = store.submitRichMessage(
         on: visitA,
-        text: "secret for A",
         dispatchMode: "start_immediately",
         targetRunId: nil
     )!
+    precondition(store.composer.isSending && store.isRichSending())
     store.connectProfile(b)
     await queuedSend.value
     precondition(core.rpcCalls.isEmpty, "queued rich upload must make zero calls after profile switch, got: \(core.rpcCalls)")
@@ -865,16 +956,17 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await drainObserver()
     await store.selectThread("t-a")?.value
     let visitA2 = store.composer.visit!
+    store.editDraft("in-flight A", on: visitA2)
     precondition(store.appendAttachments([secretImage], on: visitA2))
 
     let uploadGate = Gate()
     core.setRpcGate(uploadGate)
     let inFlightSend = store.submitRichMessage(
         on: visitA2,
-        text: "in-flight A",
         dispatchMode: "start_immediately",
         targetRunId: nil
     )!
+    precondition(store.composer.isSending && store.composer.hasPendingSubmission(for: visitA2.origin))
     await uploadGate.waitUntilStarted()
     store.connectProfile(b)
     let obsB = core.observers[3]
@@ -896,14 +988,13 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.appendAttachments([okImage], on: visitB))
     await store.submitRichMessage(
         on: visitB,
-        text: "hello B",
         dispatchMode: "queue_after_active",
         targetRunId: "run-1"
     )?.value
     precondition(core.rpcCalls.count == 2 && core.rpcCalls[1].env == "B" && core.rpcCalls[1].method == "assets.persistChatAttachments")
     precondition(core.dispatchedMessages.count == 1 && core.dispatchedMessages[0].env == "B" && core.dispatchedMessages[0].threadId == "t-b")
-    precondition(core.dispatchedMessages[0].dispatchMode == "queue_after_active")
-    precondition(store.pendingAttachments(for: visitB).isEmpty && store.composer.text.isEmpty)
+    precondition(core.dispatchedMessages[0].text == "hello B" && core.dispatchedMessages[0].dispatchMode == "queue_after_active")
+    precondition(store.pendingAttachments(for: visitB).isEmpty && store.composer.text.isEmpty && !store.composer.isSending)
 }
 
 @MainActor private func checkThreadDeltas() async throws {
@@ -926,7 +1017,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     }
     func meta(_ title: String, _ status: FfiSyncStatus, _ seq: UInt64?, _ chars: UInt64) -> FfiThreadMetadata {
         .init(title: title, status: status, sequence: seq, activeRunId: "run-1", activeRunStatus: "running",
-              providerInstanceId: nil, modelLabel: "model-a", runtimeMode: "full-access", interactionMode: "default", branch: "main",
+              providerInstanceId: nil, modelLabel: "model-a", modelSelection: nil, runtimeMode: "full-access", interactionMode: "default", branch: "main",
               worktreePath: nil, latestRunOutputChars: chars, telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
     }
 
@@ -943,11 +1034,11 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.activeThread == nil && store.activeThreadRowIndexCount == 0)
 
     let leftSnap = FfiThreadDetailViewModel(visitId: leftVisit, threadId: "left", title: "Left", status: .live, sequence: 1,
-        activeRunId: "run-1", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "model-a", runtimeMode: "full-access",
+        activeRunId: "run-1", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "model-a", modelSelection: nil, runtimeMode: "full-access",
         interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 5, telemetry: emptyTurnTelemetry,
         rows: [row(0, "l0", text: "Hello", streaming: true)], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
     let rightSnap = FfiThreadDetailViewModel(visitId: rightVisit, threadId: "right", title: "Right", status: .live, sequence: 1,
-        activeRunId: "run-2", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "model-b", runtimeMode: "full-access",
+        activeRunId: "run-2", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "model-b", modelSelection: nil, runtimeMode: "full-access",
         interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 2, telemetry: emptyTurnTelemetry,
         rows: [row(0, "r0", text: "Hi", streaming: true)], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
     obs.onThreadUpdated(view: leftSnap); obs.onThreadUpdated(view: rightSnap)
@@ -1081,7 +1172,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     }
     func detail(_ id: String, visit: UInt64, requests: [FfiPendingRequestCard]) -> FfiThreadDetailViewModel {
         .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1, activeRunId: nil, activeRunStatus: nil,
-              providerInstanceId: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil, branch: nil, worktreePath: nil,
+              providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil, branch: nil, worktreePath: nil,
               latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: requests, subagents: [], hasMoreHistory: false, historyCursor: nil)
     }
     observer.onThreadUpdated(view: detail("primary", visit: primaryVisit, requests: [
@@ -1165,7 +1256,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // 2. Pressing Return immediately after typing flushes off-main without blocking the main actor.
     observer.onThreadUpdated(view: FfiThreadDetailViewModel(
         visitId: store.selectedVisitId!, threadId: "t2", title: "t2", status: .live, sequence: 1,
-        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
         rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
     ))
@@ -1181,7 +1272,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(core.sentMessages.count == 1 && core.sentMessages[0].thread == "t2" && core.sentMessages[0].text == "send immediately")
     precondition(core.draftSavesOnMain == 0 && core.savedDrafts["A:t2"] == "" && store.composer.text.isEmpty)
 
-    // 3. A blocked finishRichSend clear queued after switching away drains on termination even with clean composers.
+    // 3. Rich send flushes a debounced draft before prepareRichMessage and clears it cleanly even after switching away.
     await store.selectThread("t1")?.value
     let v1b = store.composer.visit!
     precondition(store.composer.text == "typing-12")
@@ -1191,24 +1282,18 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     let uploadGate = Gate()
     core.setRpcGate(uploadGate)
     let richSend = store.submitRichMessage(
-        on: v1b, text: "sent with image", dispatchMode: "start_immediately", targetRunId: nil
+        on: v1b, dispatchMode: "start_immediately", targetRunId: nil
     )!
     await uploadGate.waitUntilStarted()
     await store.selectThread("t2")?.value
     precondition(core.savedDrafts["A:t1"] == "sent with image")
     precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
 
-    let clearGate = Gate()
-    core.setDraftSaveGate(clearGate)
     core.setRpcGate(nil)
     uploadGate.finish()
     await richSend.value
-    await clearGate.waitUntilStarted()
-    precondition(core.savedDrafts["A:t1"] == "sent with image")
-    precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
-    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) { clearGate.finish() }
-    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
     precondition(core.savedDrafts["A:t1"] == "")
+    precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
 
     // 4. Unsaved primary & secondary drafts flush synchronously on NSApplication.willTerminateNotification.
     let v2b = store.composer.visit!
@@ -1246,7 +1331,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     }
     func detail(_ id: String, visit: UInt64, runId: String?) -> FfiThreadDetailViewModel {
         .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1,
-              activeRunId: runId, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
+              activeRunId: runId, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
               branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
               rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
     }
@@ -1301,8 +1386,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     recoveryGate.finish()
     await uncleanedSend.value
     precondition(!store.composer.isSending && store.composer.text == "keep locked" && !store.composer.needsSave)
-    precondition(store.errorBanner != nil)
-    store.errorBanner = nil
+    precondition(store.primaryError != nil)
+    store.clearPrimaryError()
 
     // 3. Re-selecting the already-selected destination cancels an in-flight switch (primary and secondary)
     //    and displayedSelectedThreadId reflects optimistic selection without snap-back.
@@ -1530,7 +1615,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     )
     gateObs.onThreadUpdated(view: FfiThreadDetailViewModel(
         visitId: gateStore.selectedVisitId!, threadId: "t1", title: "t1", status: .live, sequence: 1,
-        activeRunId: "run-old", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "m1", runtimeMode: nil, interactionMode: "default",
+        activeRunId: "run-old", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "m1", modelSelection: nil, runtimeMode: nil, interactionMode: "default",
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
         rows: [], pendingRequests: [approvalCard, userInputCard], subagents: [], hasMoreHistory: false, historyCursor: nil
     ))
@@ -1577,7 +1662,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(!gateStore.isSwitchingPrimaryThread && gateStore.selectedThreadId == "t2" && gateStore.actionableSelectedThreadId == "t2")
     gateObs.onThreadUpdated(view: FfiThreadDetailViewModel(
         visitId: gateStore.selectedVisitId!, threadId: "t2", title: "t2", status: .live, sequence: 1,
-        activeRunId: "run-new", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "m1", runtimeMode: nil, interactionMode: "default",
+        activeRunId: "run-new", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "m1", modelSelection: nil, runtimeMode: nil, interactionMode: "default",
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
         rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
     ))
@@ -1684,9 +1769,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     failSwitchGate.finish()
     await failingPrimarySwitch.value
-    precondition(gateStore.errorBanner != nil && !gateStore.isSwitchingPrimaryThread)
+    precondition(gateStore.primaryError != nil && !gateStore.isSwitchingPrimaryThread)
     precondition(gateStore.selectedThreadId == nil && gateStore.displayedSelectedThreadId == nil && gateStore.actionableSelectedThreadId == nil)
-    gateStore.errorBanner = nil
+    gateStore.clearPrimaryError()
 
     // Cancelled primary switch after deleting the old thread also stays empty.
     await gateStore.selectThread("t1")?.value
@@ -1764,6 +1849,587 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     gateStore.disconnect()
 }
 
+@MainActor private func checkComposerStateRichSendAndErrorSurfacing() async throws {
+    let core = Core(noPointer: .init()), memory = MemoryKeychain(), vault = memory.store
+    let a = try seed("A", in: vault), store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let obs = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "p1", title: id, status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
+              visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar; shell.status = .live; shell.threads = [row("t1"), row("t2"), row("t3")]
+    obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obs.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    await store.selectThread("t1")?.value
+    let visit1 = store.composer.visit!
+    let sel1 = FfiThreadModelSelection(
+        instanceId: "codex-work",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        options: [
+            .init(id: "fastMode", value: .bool(value: true)),
+            .init(id: "reasoningEffort", value: .text(value: "high")),
+        ]
+    )
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: sel1.instanceId, modelLabel: "gpt-6.3-astra", modelSelection: sel1,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    precondition(store.activeThread?.modelSelection == sel1 && store.activeThread?.runtimeMode == "auto")
+    precondition(ThreadModelSelectionResolver.effort(from: store.activeThread?.modelSelection?.descriptor).level == .high)
+
+    // Delta updates modelSelection and runtimeMode in place, keeping max distinct from xhigh and preserving non-effort options.
+    let sel2 = FfiThreadModelSelection(
+        instanceId: "claude-main",
+        provider: "claudeAgent",
+        model: "claude-opus-5-5",
+        options: [
+            .init(id: "fastMode", value: .bool(value: true)),
+            .init(id: "contextWindow", value: .text(value: "expanded")),
+            .init(id: "effort", value: .text(value: "max")),
+        ]
+    )
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!, threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 2, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: sel2.instanceId, modelLabel: "claude-opus-5-5", modelSelection: sel2, runtimeMode: "auto",
+            interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.activeThread?.modelSelection == sel2)
+    let resolvedEffort2 = ThreadModelSelectionResolver.effort(from: store.activeThread?.modelSelection?.descriptor)
+    precondition(resolvedEffort2.level == .max && resolvedEffort2.label == "Max")
+    let target2 = ThreadModelSelectionResolver.resolveTarget(selection: sel2.descriptor, providers: [])!
+
+    // Runtime mode ("auto") and effort updates dispatch through PreparedThreadAction, keep max/xhigh distinct, preserve options, and surface errors.
+    await store.setActiveThreadRuntimeMode("auto")?.value
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .max, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
+    )?.value
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .xhigh, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
+    )?.value
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .auto, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
+    )?.value
+    precondition(core.runtimeModeEdits.count == 1 && core.runtimeModeEdits[0].mode == "auto")
+    precondition(core.modelEdits.count == 3)
+    precondition(core.modelEdits[0].effort == "max" && core.modelEdits[0].effortOptionId == "effort" && core.modelEdits[0].preservedOptions == sel2.options)
+    precondition(core.modelEdits[1].effort == "xhigh" && core.modelEdits[1].preservedOptions == sel2.options)
+    precondition(core.modelEdits[2].effort == nil && core.modelEdits[2].preservedOptions == sel2.options)
+
+    // Reselecting the already-selected model is a no-op so options are never wiped; switching models dispatches
+    // and disables effort edits until the delayed server update reflects the new model selection.
+    precondition(store.selectActiveThreadModel(providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5") == nil)
+    precondition(core.modelEdits.count == 3 && !store.isActiveThreadModelSwitchPending)
+    await store.selectActiveThreadModel(providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra")?.value
+    precondition(core.modelEdits.count == 4 && core.modelEdits[3].model == "gpt-6.3-astra" && core.modelEdits[3].preservedOptions.isEmpty)
+    precondition(store.isActiveThreadModelSwitchPending)
+    // Effort edit before the delayed model update arrives must not dispatch a stale selection back to Claude.
+    precondition(store.setActiveThreadModelWithEffort(
+        providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5",
+        reasoningEffort: .high, effortOptionId: "effort"
+    ) == nil)
+    precondition(core.modelEdits.count == 4)
+    // Once the delayed delta reflects codex-work / gpt-6.3-astra, effort editing unlocks again.
+    let sel3 = FfiThreadModelSelection(instanceId: "codex-work", provider: "codex", model: "gpt-6.3-astra", options: [])
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!, threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 3, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: sel3.instanceId, modelLabel: "gpt-6.3-astra", modelSelection: sel3, runtimeMode: "auto",
+            interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(!store.isActiveThreadModelSwitchPending)
+
+    core.actionDispatchError = NSError(domain: "Fixture", code: 500, userInfo: [NSLocalizedDescriptionKey: "policy rejected auto mode"])
+    await store.setActiveThreadRuntimeMode("auto")?.value
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
+    // Failed model switch immediately releases the pending lock and surfaces the error.
+    await store.selectActiveThreadModel(providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5")?.value
+    precondition(!store.isActiveThreadModelSwitchPending)
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra",
+        reasoningEffort: .high, effortOptionId: "reasoningEffort"
+    )?.value
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
+    core.actionDispatchError = nil
+
+    // Empty rich send without attachments is rejected by ComposerDraftState.begin.
+    precondition(store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil) == nil)
+
+    // Image-only rich send goes through ComposerDraftState.begin/finish, locks edits & secondary open, and clears images.
+    let img = PendingImageAttachment(id: "img_only", name: "only.png", mimeType: "image/png", data: Data([1, 2]))
+    precondition(store.appendAttachments([img], on: visit1))
+    let gate = Gate()
+    core.setRpcGate(gate)
+    let imgSend = store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)!
+    precondition(store.composer.isSending && store.composer.hasPendingSubmission(for: visit1.origin))
+    store.editDraft("must not edit while sending", on: visit1)
+    precondition(store.composer.text.isEmpty)
+    precondition(!store.removeAttachment(id: img.id, on: visit1))
+    precondition(store.selectSecondaryThread("t1") == nil)
+    await gate.waitUntilStarted()
+    core.setRpcGate(nil)
+    gate.finish()
+    await imgSend.value
+    precondition(!store.composer.isSending && !store.composer.hasPendingSubmission(for: visit1.origin))
+    precondition(store.pendingAttachments(for: visit1).isEmpty)
+
+    // Failed rich send unlocks draft & attachments, preserves both, and shows primaryError.
+    store.editDraft("retry me", on: visit1)
+    precondition(store.appendAttachments([img], on: visit1))
+    core.dispatchMessageError = NSError(domain: "Fixture", code: 502, userInfo: [NSLocalizedDescriptionKey: "dispatch boom"])
+    await store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)?.value
+    precondition(!store.composer.isSending && store.composer.text == "retry me")
+    precondition(store.pendingAttachments(for: visit1) == [img])
+    precondition(store.primaryError?.contains("dispatch boom") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
+    core.dispatchMessageError = nil
+
+    // Successful rich send whose SQLite draft clear fails warns in primaryError; switching away without dismissing clears it while preserving connection errorBanner.
+    core.failEmptyDraftSave = true
+    await store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)?.value
+    core.failEmptyDraftSave = false
+    precondition(!store.composer.isSending && store.pendingAttachments(for: visit1).isEmpty)
+    precondition(store.composer.text == "retry me")
+    precondition(store.primaryError?.contains("saved draft could not be cleared") == true && store.errorBanner == nil)
+    store.errorBanner = "Connection degraded"
+    await store.selectThread("t2")?.value
+    precondition(store.primaryError == nil && store.errorBanner == "Connection degraded")
+    store.errorBanner = nil
+    await store.selectThread("t1")?.value
+    let visit1Reopen = store.composer.visit!
+    precondition(store.primaryError == nil && store.composer.text == "retry me")
+
+    // Offscreen draft-clear failure retains the warning by origin until revisit, and navigating away without dismissing clears it.
+    let offscreenGate = Gate()
+    core.setRpcGate(offscreenGate)
+    core.failEmptyDraftSave = true
+    precondition(store.appendAttachments([img], on: visit1Reopen))
+    let offscreenClearSend = store.submitRichMessage(on: visit1Reopen, dispatchMode: "start_immediately", targetRunId: nil)!
+    await offscreenGate.waitUntilStarted()
+    await store.selectThread("t2")?.value
+    core.setRpcGate(nil)
+    offscreenGate.finish()
+    await offscreenClearSend.value
+    core.failEmptyDraftSave = false
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text == "retry me")
+    precondition(store.primaryError?.contains("saved draft could not be cleared") == true && store.errorBanner == nil)
+    await store.selectThread("t3")?.value
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.primaryError == nil)
+
+    // Offscreen secondary rich-send failure is retained by origin and shown when returning to that thread.
+    await store.selectSecondaryThread("t2")?.value
+    let secVisit2 = store.secondaryComposer.visit!
+    store.editSecondaryDraft("sec unsent", on: secVisit2)
+    precondition(store.appendAttachments([img], on: secVisit2, secondary: true))
+    let secGate = Gate()
+    core.setRpcGate(secGate)
+    core.dispatchMessageError = NSError(domain: "Fixture", code: 503, userInfo: [NSLocalizedDescriptionKey: "secondary failed offscreen"])
+    let secSend = store.submitRichMessage(on: secVisit2, dispatchMode: "start_immediately", targetRunId: nil, secondary: true)!
+    await secGate.waitUntilStarted()
+    await store.selectSecondaryThread("t3")?.value
+    core.setRpcGate(nil)
+    secGate.finish()
+    await secSend.value
+    core.dispatchMessageError = nil
+    precondition(store.secondaryError == nil)
+    await store.selectSecondaryThread("t2")?.value
+    precondition(store.secondaryComposer.text == "sec unsent")
+    precondition(store.secondaryError?.contains("secondary failed offscreen") == true)
+
+    // Antigravity thread starting at Auto (no options) picks up catalog reasoningOptionId ("thought_level").
+    let agyProvider = FfiProviderEntry(
+        instanceId: "agy-1", driver: "antigravity", displayName: "Antigravity", enabled: true, status: "ready",
+        supportsPlanMode: true,
+        models: [
+            .init(
+                slug: "gemini-4-neon", name: "Gemini 4 Neon",
+                reasoningOptionId: "thought_level",
+                reasoningOptions: [.init(id: "low", label: "Low"), .init(id: "high", label: "High")],
+                excludedReasoningOptionIds: []
+            ),
+        ]
+    )
+    obs.onConfigUpdated(providers: [agyProvider], quotaAccounts: [])
+    await drainObserver()
+    let agyAutoSel = FfiThreadModelSelection(instanceId: "agy-1", provider: "antigravity", model: "gemini-4-neon", options: [])
+    let agyTarget = ThreadModelSelectionResolver.resolveTarget(selection: agyAutoSel.descriptor, providers: store.providers.map(\.descriptor))!
+    precondition(agyTarget.effortOptionId == "thought_level")
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: agyTarget.providerInstanceId, driver: agyTarget.driver, model: agyTarget.model,
+        effortValue: "high", effortOptionId: agyTarget.effortOptionId, preservedOptions: agyTarget.preservedOptions
+    )?.value
+    precondition(core.modelEdits.last?.effort == "high" && core.modelEdits.last?.effortOptionId == "thought_level")
+
+    // Delayed edit rejection in the secondary pane (/plan) retains the error for the original thread.
+    let secLive = FfiThreadDetailViewModel(
+        visitId: UInt64(core.reserved.count), threadId: "t2", title: "T2", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: "auto",
+        interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+        rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+    )
+    obs.onThreadUpdated(view: secLive)
+    await drainObserver()
+    store.clearSecondaryError()
+    let secVisitPlan = store.secondaryComposer.visit!
+    let secPlanGate = Gate()
+    core.setActionGate(secPlanGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "plan rejected by server"])
+    let secPlanTask = store.setSecondaryThreadInteractionMode("plan", on: secVisitPlan)!
+    await secPlanGate.waitUntilStarted()
+    await store.selectSecondaryThread("t3")?.value
+    core.setActionGate(nil)
+    secPlanGate.finish()
+    await secPlanTask.value
+    core.actionDispatchError = nil
+    precondition(store.secondaryError == nil)
+    await store.selectSecondaryThread("t2")?.value
+    precondition(store.secondaryError?.contains("plan rejected by server") == true)
+
+    // Delayed primary edit rejection does not pollute the newly selected thread and appears on revisit.
+    store.clearPrimaryError()
+    let priGate = Gate()
+    core.setActionGate(priGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "primary runtime rejected"])
+    let priTask = store.setActiveThreadRuntimeMode("auto")!
+    await priGate.waitUntilStarted()
+    await store.selectThread("t3")?.value
+    core.setActionGate(nil)
+    priGate.finish()
+    await priTask.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.primaryError?.contains("primary runtime rejected") == true && store.errorBanner == nil)
+
+    // Offscreen runtime edit failure on t1 must survive a subsequent successful rich send on t1.
+    store.clearPrimaryError()
+    let richRaceVisit = store.composer.visit!
+    store.editDraft("rich race msg", on: richRaceVisit)
+    precondition(store.appendAttachments([img], on: richRaceVisit))
+    let richEditGate = Gate(), richSendGate = Gate()
+    core.setActionGate(richEditGate)
+    core.setRpcGate(richSendGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "edit rejected before rich send"])
+    let richEditTask = store.setActiveThreadRuntimeMode("auto")!
+    let richSendTask = store.submitRichMessage(on: richRaceVisit, dispatchMode: "start_immediately", targetRunId: nil)!
+    await richEditGate.waitUntilStarted()
+    await richSendGate.waitUntilStarted()
+    await store.selectThread("t3")?.value
+    core.setActionGate(nil)
+    richEditGate.finish()
+    await richEditTask.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError == nil)
+    core.setRpcGate(nil)
+    richSendGate.finish()
+    await richSendTask.value
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text.isEmpty && !store.composer.isSending)
+    precondition(store.primaryError?.contains("edit rejected before rich send") == true)
+
+    // Offscreen runtime edit failure on t1 must also survive a subsequent successful plain send on t1.
+    store.clearPrimaryError()
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 3,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let plainRaceVisit = store.composer.visit!
+    store.editDraft("plain race msg", on: plainRaceVisit)
+    let plainEditGate = Gate(), plainSendGate = Gate()
+    core.setActionGate(plainEditGate)
+    core.setSendGate(plainSendGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "edit rejected before plain send"])
+    let plainEditTask = store.setActiveThreadRuntimeMode("auto")!
+    let plainSendTask = store.sendCurrentMessage(on: plainRaceVisit)!
+    await plainEditGate.waitUntilStarted()
+    await plainSendGate.waitUntilStarted()
+    await store.selectThread("t3")?.value
+    core.setActionGate(nil)
+    plainEditGate.finish()
+    await plainEditTask.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError == nil)
+    core.setSendGate(nil)
+    plainSendGate.finish()
+    await plainSendTask.value
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text.isEmpty && !store.composer.isSending)
+    precondition(store.primaryError?.contains("edit rejected before plain send") == true)
+
+    // Canonical modelSelection lacking a provider hint preserves its explicit instanceId when missing from the catalog.
+    let codexPersonal = FfiProviderEntry(
+        instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true, status: "ready",
+        supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [], excludedReasoningOptionIds: [])]
+    )
+    obs.onConfigUpdated(providers: [codexPersonal], quotaAccounts: [])
+    await drainObserver()
+    let canonicalCodex = FfiThreadModelSelection(instanceId: "codex", provider: nil, model: "gpt-5", options: [])
+    let canonicalTarget = ThreadModelSelectionResolver.resolveTarget(
+        selection: canonicalCodex.descriptor, providers: store.providers.map(\.descriptor)
+    )!
+    precondition(canonicalTarget.providerInstanceId == "codex" && canonicalTarget.driver == "codex")
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: canonicalTarget.providerInstanceId, driver: canonicalTarget.driver,
+        model: canonicalTarget.model, effortValue: "high",
+        effortOptionId: canonicalTarget.effortOptionId, preservedOptions: canonicalTarget.preservedOptions
+    )?.value
+    precondition(core.modelEdits.last?.instanceId == "codex" && core.modelEdits.last?.effort == "high")
+
+    // Disconnecting after rich dispatch, reconnecting to the same environment, and reopening t1 before ACK
+    // must still honor the successful clear for the matching submission ID instead of unlocking sent text.
+    store.clearPrimaryError()
+    let reconnectVisit = store.composer.visit!
+    store.editDraft("sent before reconnect", on: reconnectVisit)
+    precondition(store.appendAttachments([img], on: reconnectVisit))
+    let dispatchGate = Gate()
+    core.setDispatchGate(dispatchGate)
+    let reconnectSend = store.submitRichMessage(on: reconnectVisit, dispatchMode: "start_immediately", targetRunId: nil)!
+    await dispatchGate.waitUntilStarted()
+    store.disconnect()
+    store.connectProfile(a)
+    let obsA2 = core.observers.last!
+    obsA2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obsA2.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.isSending && store.composer.text == "sent before reconnect")
+    core.setDispatchGate(nil)
+    dispatchGate.finish()
+    await reconnectSend.value
+    precondition(!store.composer.isSending && !store.composer.hasPendingSubmission(for: reconnectVisit.origin))
+    precondition(store.composer.text.isEmpty && store.primaryError == nil && store.errorBanner == nil)
+
+    // Same disconnect -> reconnect -> reopen ordering for plain send also honors the successful draft clear.
+    obsA2.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 4,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let plainReconnectVisit = store.composer.visit!
+    store.editDraft("plain sent before reconnect", on: plainReconnectVisit)
+    let plainReconnectGate = Gate()
+    core.setSendGate(plainReconnectGate)
+    let plainReconnectSend = store.sendCurrentMessage(on: plainReconnectVisit)!
+    await plainReconnectGate.waitUntilStarted()
+    store.disconnect()
+    store.connectProfile(a)
+    let obsA3 = core.observers.last!
+    obsA3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obsA3.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.isSending && store.composer.text == "plain sent before reconnect")
+    core.setSendGate(nil)
+    plainReconnectGate.finish()
+    await plainReconnectSend.value
+    precondition(!store.composer.isSending && store.composer.text.isEmpty && store.primaryError == nil)
+
+    // ACP mode descriptor with id "variant" is excluded from effort reading and writing, preserving the mode option.
+    let acpModeProvider = FfiProviderEntry(
+        instanceId: "acp-1", driver: "acp", displayName: "ACP Agent", enabled: true, status: "ready",
+        supportsPlanMode: false,
+        models: [
+            .init(
+                slug: "mode-only", name: "Mode Only",
+                reasoningOptionId: nil, reasoningOptions: [],
+                excludedReasoningOptionIds: ["variant"]
+            ),
+        ]
+    )
+    obsA3.onConfigUpdated(providers: [acpModeProvider], quotaAccounts: [])
+    await drainObserver()
+    let acpModeSel = FfiThreadModelSelection(
+        instanceId: "acp-1", provider: "acp", model: "mode-only",
+        options: [.init(id: "variant", value: .text(value: "bypassPermissions"))]
+    )
+    let acpTarget = ThreadModelSelectionResolver.resolveTarget(
+        selection: acpModeSel.descriptor, providers: store.providers.map(\.descriptor)
+    )!
+    precondition(acpTarget.effortOptionId == nil && acpTarget.excludedReasoningOptionIds == ["variant"])
+    let acpEffort = ThreadModelSelectionResolver.effort(
+        from: acpModeSel.descriptor,
+        preferredOptionId: acpTarget.effortOptionId,
+        knownChoices: acpTarget.reasoningOptions,
+        excludedOptionIds: acpTarget.excludedReasoningOptionIds
+    )
+    precondition(acpEffort.level == .auto && acpEffort.optionId == nil && !acpEffort.isExplicit)
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: acpTarget.providerInstanceId, driver: acpTarget.driver, model: acpTarget.model,
+        effortValue: "high", effortOptionId: acpTarget.effortOptionId, preservedOptions: acpTarget.preservedOptions
+    )?.value
+    precondition(core.modelEdits.last?.effortOptionId == nil)
+    precondition(core.modelEdits.last?.preservedOptions == acpModeSel.options)
+
+    // Sidebar pin/settle/archive rejections on an unselected row surface immediately in errorBanner identifying that thread.
+    var titledShell = shell
+    titledShell.threads = [
+        row("t1"),
+        .init(id: "t2", projectId: "p1", title: "Release prep", status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
+              visibleItemCount: 0, updatedAt: nil),
+        row("t3"),
+    ]
+    obsA3.onSidebarUpdated(view: titledShell)
+    await drainObserver()
+    precondition(store.selectedThreadId == "t1" && store.secondaryThreadId == nil)
+    store.errorBanner = nil
+    store.clearPrimaryError()
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "pin rejected"])
+    await store.setThreadPinned("t2", pinned: true)?.value
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("pin rejected") == true)
+    precondition(store.primaryError == nil)
+
+    store.errorBanner = nil
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "settle rejected"])
+    await store.setThreadSettled("t2", settled: true)?.value
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("settle rejected") == true)
+    precondition(store.primaryError == nil)
+
+    store.errorBanner = nil
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "archive rejected"])
+    await store.setThreadArchived("t2", archived: true, on: store.connectionGeneration)?.value
+    core.actionDispatchError = nil
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("archive rejected") == true)
+    precondition(store.primaryError == nil)
+    // Sidebar errors were shown immediately, not queued into pendingThreadErrors for t2.
+    await store.selectThread("t2")?.value
+    precondition(store.primaryError == nil)
+
+    // Partial image import failures report an error on the originating visit while still attaching valid files;
+    // stale-visit import results are ignored after switching away.
+    let importVisit2 = store.composer.visit!
+    let validImport = PendingImageAttachment(id: "img_ok", name: "ok.png", mimeType: "image/png", data: Data([1, 2, 3]))
+    let partialImport = AttachmentImportResult(
+        attachments: [validImport],
+        failures: [.init(name: "huge.png", reason: "exceeds the 10 MB limit")]
+    )
+    store.applyAttachmentImport(partialImport, on: importVisit2)
+    precondition(store.pendingAttachments(for: importVisit2) == [validImport])
+    precondition(store.primaryError?.contains("huge.png") == true && store.primaryError?.contains("10 MB") == true)
+    await store.selectThread("t3")?.value
+    precondition(store.primaryError == nil)
+    store.applyAttachmentImport(partialImport, on: importVisit2)
+    precondition(store.primaryError == nil && store.pendingAttachments(for: store.composer.visit).isEmpty)
+
+    // Regression 1 (revisit after acknowledged model switch when another client switched to model C):
+    // Switch t3 from A -> B, leave before the delta arrives, let the RPC ACK, revisit t3 with an authoritative
+    // live snapshot showing model C -> pending B entry must clear so effort unlocks and selecting B works again.
+    let selA = FfiThreadModelSelection(instanceId: "codex-work", provider: "codex", model: "model-a", options: [])
+    let selC = FfiThreadModelSelection(instanceId: "claude-main", provider: "claudeAgent", model: "model-c", options: [])
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t3", title: "T3", status: .live, sequence: 10,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: selA.instanceId, modelLabel: "model-a", modelSelection: selA,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let switchGate = Gate()
+    core.setActionGate(switchGate)
+    let switchCountBefore = core.modelEdits.count
+    let switchTask = store.selectActiveThreadModel(providerInstanceId: "codex-work", driver: "codex", model: "model-b")!
+    precondition(store.isActiveThreadModelSwitchPending)
+    await switchGate.waitUntilStarted()
+    await store.selectThread("t1")?.value
+    core.setActionGate(nil)
+    switchGate.finish()
+    await switchTask.value
+    // Revisit t3: another client changed it to C while we were away.
+    await store.selectThread("t3")?.value
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t3", title: "T3", status: .live, sequence: 12,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: selC.instanceId, modelLabel: "model-c", modelSelection: selC,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    precondition(!store.isActiveThreadModelSwitchPending, "authoritative live snapshot on revisit must clear acknowledged pending switch")
+    let reselectB = store.selectActiveThreadModel(providerInstanceId: "codex-work", driver: "codex", model: "model-b")
+    precondition(reselectB != nil, "selecting B again must not be suppressed as duplicate after reconciling to C")
+    await reselectB?.value
+    precondition(core.modelEdits.count == switchCountBefore + 2)
+
+    // Regression 2 (invalid / partial attachment upload response must abort dispatch, report error, and retain draft + images):
+    await store.selectThread("t1")?.value
+    store.clearPrimaryError()
+    let badUploadVisit = store.composer.visit!
+    let img2 = PendingImageAttachment(id: "img_2", name: "two.png", mimeType: "image/png", data: Data([4, 5, 6]))
+    store.editDraft("keep me on upload failure", on: badUploadVisit)
+    precondition(store.appendAttachments([img, img2], on: badUploadVisit))
+    let dispatchedBefore = core.dispatchedMessages.count
+    core.persistAttachmentsResponseOverride = #"{"attachments":[{"id":"persisted-1","type":"image"}]}"#
+    await store.submitRichMessage(on: badUploadVisit, dispatchMode: "start_immediately", targetRunId: nil)?.value
+    core.persistAttachmentsResponseOverride = nil
+    precondition(core.dispatchedMessages.count == dispatchedBefore, "partial upload must not dispatch message")
+    precondition(store.composer.text == "keep me on upload failure", "draft must be retained on partial upload")
+    precondition(store.pendingAttachments(for: badUploadVisit).count == 2, "attachments must be retained on partial upload")
+    precondition(store.primaryError?.contains("incomplete") == true)
+
+    // Regression 3 (same-visit attachment import completing while a send is in flight must visibly report an error):
+    store.clearPrimaryError()
+    await store.selectThread("t2")?.value
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t2", title: "T2", status: .live, sequence: 5,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let importDuringSendVisit = store.composer.visit!
+    store.editDraft("sending now", on: importDuringSendVisit)
+    let sendLockGate = Gate()
+    core.setSendGate(sendLockGate)
+    let lockedSend = store.sendCurrentMessage(on: importDuringSendVisit)!
+    await sendLockGate.waitUntilStarted()
+    let lateImport = PendingImageAttachment(id: "img_late", name: "late.png", mimeType: "image/png", data: Data([7, 8, 9]))
+    store.applyAttachmentImport(
+        AttachmentImportResult(attachments: [lateImport], failures: []),
+        on: importDuringSendVisit
+    )
+    precondition(!store.pendingAttachments(for: importDuringSendVisit).contains(lateImport))
+    precondition(store.primaryError?.contains("late.png") == true && store.primaryError?.contains("currently being sent") == true)
+    core.setSendGate(nil)
+    sendLockGate.finish()
+    await lockedSend.value
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
@@ -1774,4 +2440,5 @@ try await checkUserInputActions()
 try await checkDraftDebounceAndLifecycleFlush()
 try await checkSendSelectionAndFailureRaces()
 try await checkStaleFailurePreservesNewerDraftAndGatesSwitchCommands()
-print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input, draft-flush and durable pairing ownership checks passed.")
+try await checkComposerStateRichSendAndErrorSurfacing()
+print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input, draft-flush, composer-state and durable pairing ownership checks passed.")

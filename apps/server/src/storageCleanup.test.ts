@@ -5356,6 +5356,47 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
       ),
   );
 
+  it.effect("keeps a completed checkout of an active workflow when over the count cap", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DISABLED_STORAGE_CLEANUP,
+          worktreeMaxCount: 1,
+        });
+        const idleWorktree = `${fixture.config.worktreesDir}/idle`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "topic/idle", idleWorktree]);
+        fixture.setActiveWorkflowRunIds(["wf-run-1"]);
+        fixture.setThreads([
+          workflowShell({
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            createdAt: at(-4 * DAY_MS),
+            updatedAt: at(-4 * DAY_MS),
+            latestRunCompletedAt: at(-4 * DAY_MS),
+          }),
+          shell({
+            branch: "topic/idle",
+            worktreePath: idleWorktree,
+            createdAt: at(-2 * DAY_MS),
+            updatedAt: at(-2 * DAY_MS),
+          }),
+        ]);
+
+        const report = yield* fixture.service.runNow;
+
+        expect(yield* fixture.fs.readFileString(`${fixture.worktree}/tracked.txt`)).toBe(
+          "original\n",
+        );
+        expect(yield* fixture.fs.exists(idleWorktree)).toBe(false);
+        expect(report.entries.find((entry) => entry.path === idleWorktree)).toMatchObject({
+          outcome: "removed",
+          reason: "Exceeded maximum worktree count (1)",
+        });
+      }),
+    ),
+  );
+
   it.effect(
     "keeps non-iteration workflow worktrees while workflow_runs.ended_at is NULL and reclaims on workflow.run_ended",
     () =>

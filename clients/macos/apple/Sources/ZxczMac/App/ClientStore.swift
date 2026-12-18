@@ -164,7 +164,22 @@ final class ClientStore {
     var secondaryThreadRowIndexCount: Int { secondaryThreadRows.indexCount }
     private(set) var secondaryComposer = ComposerDraftState()
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
+    private(set) var primaryError: String?
     private(set) var secondaryError: String?
+    private var pendingThreadErrors: [ComposerDraftState.Origin: String] = [:]
+    private struct PendingModelSwitch: Equatable {
+        let id: UUID
+        let providerInstanceId: String
+        let driver: String
+        let model: String
+        let initiatedVisitId: UInt64?
+        let initiatedSequence: UInt64?
+        var acknowledged: Bool = false
+    }
+    private var pendingModelSwitches: [ComposerDraftState.Origin: PendingModelSwitch] = [:]
+    var isActiveThreadModelSwitchPending: Bool {
+        composer.visit.map { pendingModelSwitches[$0.origin] != nil } ?? false
+    }
     private var secondaryVisitId: UInt64?
     private var secondaryDiffState = ThreadDiffState<FfiParsedDiff>()
     var secondaryDiff: FfiParsedDiff? { secondaryDiffState.value }
@@ -501,7 +516,10 @@ final class ClientStore {
         retireIdleDraftVersions()
         secondaryAttachments.reset()
         secondaryDiffState.reset()
+        primaryError = nil
         secondaryError = nil
+        pendingThreadErrors.removeAll()
+        pendingModelSwitches.removeAll()
         diff.reset()
         proposals = []
         proposalsProjectId = nil
@@ -727,7 +745,7 @@ final class ClientStore {
                         draft = try await self.loadDraftAsync(environmentId: environment, threadId: threadId)
                     } catch {
                         if self.connectionGeneration == generation, self.primarySelectionToken == token {
-                            self.errorBanner = Self.friendlyError(error)
+                            self.primaryError = Self.friendlyError(error)
                         }
                         return
                     }
@@ -768,6 +786,7 @@ final class ClientStore {
                 self.activeThread = nil
                 self.activeThreadRows.clear()
                 self.diff.reset()
+                self.primaryError = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
                 let core = self.core
                 let result = await Self.background {
                     try core.openPreparedThread(open: open)
@@ -775,11 +794,11 @@ final class ClientStore {
                 }
                 guard self.connectionGeneration == generation else { return }
                 if self.selectedVisitId == visit, case .failure(let error) = result {
-                    self.errorBanner = Self.friendlyError(error)
+                    self.primaryError = Self.friendlyError(error)
                 }
             } catch {
                 if self.connectionGeneration == generation, self.primarySelectionToken == token {
-                    self.errorBanner = Self.friendlyError(error)
+                    self.primaryError = Self.friendlyError(error)
                 }
             }
         }
@@ -837,7 +856,7 @@ final class ClientStore {
                         draft = try await self.loadDraftAsync(environmentId: environment, threadId: threadId)
                     } catch {
                         if self.connectionGeneration == generation, self.secondarySelectionToken == token {
-                            self.secondaryError = error.localizedDescription
+                            self.secondaryError = Self.friendlyError(error)
                         }
                         return
                     }
@@ -875,7 +894,7 @@ final class ClientStore {
                 }
                 self.secondaryAttachments.open(self.secondaryComposer.visit)
                 self.secondaryDiffState.reset()
-                self.secondaryError = nil
+                self.secondaryError = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
                 let core = self.core
                 let result = await Self.background { try core.openPreparedThread(open: open) }
                 guard self.connectionGeneration == generation else { return }
@@ -918,15 +937,114 @@ final class ClientStore {
         selectThread(try result.get())
     }
 
-    private func edit(_ threadId: String, _ change: FfiThreadEdit) {
-        dispatch(on: connectionGeneration) { environment in
+    @discardableResult
+    private func edit(
+        _ threadId: String,
+        _ change: FfiThreadEdit,
+        secondary: Bool = false,
+        sidebarAction: Bool = false,
+        completed: (() -> Void)? = nil,
+        onFailureOrStale: (() -> Void)? = nil
+    ) -> Task<Void, Never>? {
+        dispatch(
+            on: connectionGeneration,
+            threadId: threadId,
+            completed: completed,
+            secondary: secondary,
+            sidebarAction: sidebarAction,
+            onFailureOrStale: onFailureOrStale
+        ) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: threadId, edit: change)
         }
     }
 
-    func setActiveThreadModel(providerInstanceId: String, driver: String, model: String) {
-        guard let thread = actionableSelectedThreadId else { return }
-        edit(thread, .setModel(providerInstanceId: providerInstanceId, driver: driver, model: model))
+    @discardableResult
+    func selectActiveThreadModel(
+        providerInstanceId: String,
+        driver: String,
+        model: String
+    ) -> Task<Void, Never>? {
+        guard let environment = activeProfile?.environmentId, let thread = actionableSelectedThreadId else { return nil }
+        let origin = ComposerDraftState.Origin(environment: environment, thread: thread)
+        let alreadySelected: Bool
+        if let pending = pendingModelSwitches[origin] {
+            alreadySelected = pending.providerInstanceId == providerInstanceId && pending.model == model
+        } else {
+            alreadySelected = ThreadModelSelectionResolver.isSelected(
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                modelSlug: model,
+                in: activeThread?.modelSelection?.descriptor
+            )
+        }
+        guard !alreadySelected else { return nil }
+        let next = PendingModelSwitch(
+            id: UUID(),
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            initiatedVisitId: selectedVisitId,
+            initiatedSequence: activeThread?.sequence,
+            acknowledged: false
+        )
+        pendingModelSwitches[origin] = next
+        return setActiveThreadModel(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            completed: { [weak self] in
+                guard let self, var current = self.pendingModelSwitches[origin], current.id == next.id else { return }
+                current.acknowledged = true
+                self.pendingModelSwitches[origin] = current
+                if let active = self.activeThread,
+                   active.threadId == origin.thread,
+                   self.activeProfile?.environmentId == origin.environment,
+                   active.status == .live {
+                    self.reconcilePendingModelSwitch(
+                        for: origin,
+                        selection: active.modelSelection?.descriptor,
+                        isAuthoritativeLiveSnapshot: true,
+                        visitId: active.visitId,
+                        sequence: active.sequence
+                    )
+                }
+            },
+            onFailureOrStale: { [weak self] in
+                if self?.pendingModelSwitches[origin]?.id == next.id {
+                    self?.pendingModelSwitches.removeValue(forKey: origin)
+                }
+            }
+        )
+    }
+
+    @discardableResult
+    func setActiveThreadModel(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        reasoningEffort: String? = nil,
+        effortOptionId: String? = nil,
+        preservedOptions: [FfiModelSelectionOption] = [],
+        completed: (() -> Void)? = nil,
+        onFailureOrStale: (() -> Void)? = nil
+    ) -> Task<Void, Never>? {
+        guard let thread = actionableSelectedThreadId else {
+            onFailureOrStale?()
+            return nil
+        }
+        return edit(
+            thread,
+            .setModel(
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                model: model,
+                reasoningEffort: reasoningEffort,
+                effortOptionId: effortOptionId,
+                preservedOptions: preservedOptions
+            ),
+            completed: completed,
+            onFailureOrStale: onFailureOrStale
+        )
     }
 
     func setThreadInteractionMode(_ mode: String, secondary: Bool = false) {
@@ -934,8 +1052,23 @@ final class ClientStore {
         edit(thread, .setInteractionMode(mode: mode))
     }
 
-    func setActiveThreadInteractionMode(_ mode: String) {
-        setThreadInteractionMode(mode, secondary: false)
+    @discardableResult
+    func setActiveThreadInteractionMode(_ mode: String) -> Task<Void, Never>? {
+        guard let thread = actionableSelectedThreadId else { return nil }
+        return edit(thread, .setInteractionMode(mode: mode))
+    }
+
+    @discardableResult
+    func setSecondaryThreadInteractionMode(_ mode: String, on visit: ComposerDraftState.Visit?) -> Task<Void, Never>? {
+        guard let visit, secondaryComposer.visit == visit, canActInSecondary,
+              secondaryThreadId == visit.origin.thread, secondaryThread?.status == .live else { return nil }
+        return edit(visit.origin.thread, .setInteractionMode(mode: mode), secondary: true)
+    }
+
+    @discardableResult
+    func setActiveThreadRuntimeMode(_ mode: String) -> Task<Void, Never>? {
+        guard let thread = actionableSelectedThreadId else { return nil }
+        return edit(thread, .setRuntimeMode(mode: mode))
     }
 
     func openDiffInspector() {
@@ -1231,6 +1364,13 @@ final class ClientStore {
         secondaryDraftDebouncer.schedule(pending)
     }
 
+    struct RichSendSession {
+        let draft: ComposerDraftState.Submission
+        let pendingSave: ComposerDraftState.PendingSave?
+        let attachments: ComposerAttachmentStore<PendingImageAttachment>.Submission
+        let images: [PendingImageAttachment]
+    }
+
     func pendingAttachments(for visit: ComposerDraftState.Visit?, secondary: Bool = false) -> [PendingImageAttachment] {
         secondary ? secondaryAttachments.items(for: visit) : primaryAttachments.items(for: visit)
     }
@@ -1245,6 +1385,10 @@ final class ClientStore {
         on visit: ComposerDraftState.Visit,
         secondary: Bool = false
     ) -> Bool {
+        let draftSending = secondary
+            ? secondaryComposer.hasPendingSubmission(for: visit.origin)
+            : composer.hasPendingSubmission(for: visit.origin)
+        guard !draftSending else { return false }
         if secondary {
             return secondaryAttachments.append(images, on: visit)
         }
@@ -1257,53 +1401,113 @@ final class ClientStore {
         on visit: ComposerDraftState.Visit,
         secondary: Bool = false
     ) -> Bool {
+        let draftSending = secondary
+            ? secondaryComposer.hasPendingSubmission(for: visit.origin)
+            : composer.hasPendingSubmission(for: visit.origin)
+        guard !draftSending else { return false }
         if secondary {
             return secondaryAttachments.remove(id: id, on: visit)
         }
         return primaryAttachments.remove(id: id, on: visit)
     }
 
+    func applyAttachmentImport(
+        _ result: AttachmentImportResult,
+        on visit: ComposerDraftState.Visit,
+        secondary: Bool = false
+    ) {
+        let activeVisit = secondary ? secondaryComposer.visit : composer.visit
+        guard activeProfile?.environmentId == visit.origin.environment, activeVisit == visit else { return }
+        var errors: [String] = []
+        if !result.attachments.isEmpty {
+            if !appendAttachments(result.attachments, on: visit, secondary: secondary) {
+                let count = result.attachments.count
+                errors.append(
+                    count == 1
+                        ? "Could not attach \(result.attachments[0].name): a message is currently being sent."
+                        : "Could not attach \(count) images: a message is currently being sent."
+                )
+            }
+        }
+        if let errorMessage = result.errorSummary {
+            errors.append(errorMessage)
+        }
+        if !errors.isEmpty {
+            showPaneError(errors.joined(separator: " "), secondary: secondary)
+        }
+    }
+
     func beginRichSend(
         on visit: ComposerDraftState.Visit,
         secondary: Bool = false
-    ) -> (submission: ComposerAttachmentStore<PendingImageAttachment>.Submission, images: [PendingImageAttachment])? {
-        if secondary {
-            return secondaryAttachments.beginSend(on: visit).map { (submission: $0.submission, images: $0.items) }
+    ) -> RichSendSession? {
+        guard activeProfile?.environmentId == visit.origin.environment,
+              (secondary ? secondaryComposer.visit : composer.visit) == visit else {
+            return nil
         }
-        return primaryAttachments.beginSend(on: visit).map { (submission: $0.submission, images: $0.items) }
+        let pendingImages = pendingAttachments(for: visit, secondary: secondary)
+        let allowEmptyText = !pendingImages.isEmpty
+        guard let reserved = secondary
+            ? secondaryComposer.beginPendingFlush(on: visit, allowEmptyText: allowEmptyText)
+            : composer.beginPendingFlush(on: visit, allowEmptyText: allowEmptyText) else {
+            return nil
+        }
+        guard let started = secondary
+            ? secondaryAttachments.beginSend(on: visit)
+            : primaryAttachments.beginSend(on: visit) else {
+            _ = finishSubmission(reserved.submission, cleared: false, secondary: secondary)
+            return nil
+        }
+        return RichSendSession(
+            draft: reserved.submission,
+            pendingSave: reserved.pendingSave,
+            attachments: started.submission,
+            images: started.items
+        )
     }
 
+    func flushRichSendDraft(_ session: RichSendSession, secondary: Bool = false) async throws {
+        let debouncer = secondary ? secondaryDraftDebouncer : primaryDraftDebouncer
+        guard session.pendingSave != nil || debouncer.hasPendingWork else { return }
+        try await debouncer.flush(session.pendingSave)
+        if let pendingSave = session.pendingSave {
+            recordDraftSaved(pendingSave, secondary: secondary)
+        }
+    }
+
+    @discardableResult
     func finishRichSend(
-        _ submission: ComposerAttachmentStore<PendingImageAttachment>.Submission,
-        cleared: Bool,
-        sentText: String,
+        _ session: RichSendSession,
+        dispatched: Bool,
+        draftCleared: Bool,
         secondary: Bool = false
-    ) {
-        let stillViewingOrigin = secondary
-            ? secondaryAttachments.finishSend(submission, cleared: cleared)
-            : primaryAttachments.finishSend(submission, cleared: cleared)
-        guard cleared else { return }
-        let origin = submission.visit.origin
-        if unpersistedDraftsByOrigin[origin]?.text == sentText {
-            unpersistedDraftsByOrigin.removeValue(forKey: origin)
-            retireIdleDraftVersions()
-        }
-        draftClearEpoch &+= 1
-        if stillViewingOrigin {
-            let currentVisit = secondary ? secondaryComposer.visit : composer.visit
-            if currentVisit == submission.visit {
-                if secondary { editSecondaryDraft("", on: submission.visit) }
-                else { editDraft("", on: submission.visit) }
-                return
+    ) -> Bool {
+        _ = secondary
+            ? secondaryAttachments.finishSend(session.attachments, cleared: dispatched)
+            : primaryAttachments.finishSend(session.attachments, cleared: dispatched)
+        let origin = session.draft.visit.origin
+        let cleared = dispatched && draftCleared
+        let stillViewingOrigin = finishSubmission(session.draft, cleared: cleared, secondary: secondary)
+        if dispatched && !draftCleared {
+            if stillViewingOrigin {
+                do {
+                    let saved = try core.loadDraft(environmentId: origin.environment, threadId: origin.thread)
+                    if secondary {
+                        secondaryDraftDebouncer.cancel()
+                        secondaryComposer.reloadSaved(saved ?? "")
+                    } else {
+                        primaryDraftDebouncer.cancel()
+                        composer.reloadSaved(saved ?? "")
+                    }
+                } catch { /* Keep the recoverable draft in the composer. */ }
             }
+            reportThreadError(
+                "Message sent. The saved draft could not be cleared safely; check the conversation before sending again.",
+                for: origin,
+                secondary: secondary
+            )
         }
-        let core = self.core
-        draftWriterQueue.async {
-            if let saved = (try? core.loadDraft(environmentId: origin.environment, threadId: origin.thread)) ?? nil,
-               saved == sentText {
-                try? core.saveDraft(environmentId: origin.environment, threadId: origin.thread, text: "")
-            }
-        }
+        return stillViewingOrigin
     }
 
     @discardableResult
@@ -1481,7 +1685,40 @@ final class ClientStore {
     }
 
     func showPaneError(_ message: String, secondary: Bool) {
-        if secondary { secondaryError = message } else { errorBanner = message }
+        if secondary { secondaryError = message } else { primaryError = message }
+    }
+
+    func reportThreadError(_ message: String, for origin: ComposerDraftState.Origin, secondary: Bool) {
+        guard activeProfile?.environmentId == origin.environment else { return }
+        if composer.visit?.origin == origin {
+            pendingThreadErrors.removeValue(forKey: origin)
+            showPaneError(message, secondary: false)
+        } else if secondaryComposer.visit?.origin == origin {
+            pendingThreadErrors.removeValue(forKey: origin)
+            showPaneError(message, secondary: true)
+        } else {
+            pendingThreadErrors[origin] = message
+        }
+    }
+
+    func clearPrimaryError() {
+        primaryError = nil
+    }
+
+    func clearSecondaryError() {
+        secondaryError = nil
+    }
+
+    private func threadDisplayLabel(for threadId: String) -> String {
+        if let title = sidebar.threads.first(where: { $0.id == threadId })?.title
+            .trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        return threadId
+    }
+
+    private func reportSidebarThreadError(_ message: String, threadId: String) {
+        errorBanner = "\(threadDisplayLabel(for: threadId)): \(message)"
     }
 
     @discardableResult
@@ -1530,15 +1767,16 @@ final class ClientStore {
                         self.recordDraftSaved(pendingSave, secondary: secondary)
                     }
                 } catch {
-                    if self.finishSubmission(submission, cleared: false, secondary: secondary) {
-                        self.showPaneError(error.localizedDescription, secondary: secondary)
+                    _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
+                    if self.connectionGeneration == generation {
+                        self.reportThreadError(Self.friendlyError(error), for: visit.origin, secondary: secondary)
                     }
                     return
                 }
             }
             guard self.connectionGeneration == generation,
                   self.activeProfile?.environmentId == visit.origin.environment else {
-                self.finishSubmission(submission, cleared: false, secondary: secondary)
+                _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
                 return
             }
 
@@ -1553,7 +1791,7 @@ final class ClientStore {
             }
             guard self.connectionGeneration == generation,
                   self.activeProfile?.environmentId == visit.origin.environment else {
-                self.finishSubmission(submission, cleared: false, secondary: secondary)
+                _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
                 return
             }
             let prepared: PreparedMessage
@@ -1561,21 +1799,19 @@ final class ClientStore {
             case .success(let value):
                 prepared = value
             case .failure(let error):
-                if self.finishSubmission(submission, cleared: false, secondary: secondary) {
-                    self.showPaneError(error.localizedDescription, secondary: secondary)
+                _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
+                if self.connectionGeneration == generation {
+                    self.reportThreadError(Self.friendlyError(error), for: visit.origin, secondary: secondary)
                 }
                 return
             }
 
             let result = await Self.background { try core.sendPreparedMessage(prepared: prepared) }
-            guard self.connectionGeneration == generation else {
-                self.finishSubmission(submission, cleared: false, secondary: secondary)
-                return
-            }
             switch result {
             case .success(let cleared):
                 if cleared {
-                    self.finishSubmission(submission, cleared: true, secondary: secondary)
+                    // Dispatch succeeded (server ACKed); honor the clear for this submission ID even after a reconnect.
+                    _ = self.finishSubmission(submission, cleared: true, secondary: secondary)
                     return
                 }
                 // Keep the submission locked while recovering the saved draft so concurrent edits cannot be lost.
@@ -1584,20 +1820,27 @@ final class ClientStore {
                     threadId: visit.origin.thread
                 )
                 let stillViewing = self.finishSubmission(submission, cleared: false, secondary: secondary)
-                guard stillViewing, self.connectionGeneration == generation else { return }
-                if let saved = loadedSaved {
-                    if secondary {
-                        self.secondaryDraftDebouncer.cancel()
-                        self.secondaryComposer.reloadSaved(saved)
-                    } else {
-                        self.primaryDraftDebouncer.cancel()
-                        self.composer.reloadSaved(saved)
+                guard self.connectionGeneration == generation else { return }
+                if self.activeProfile?.environmentId == visit.origin.environment {
+                    if stillViewing, let saved = loadedSaved {
+                        if secondary {
+                            self.secondaryDraftDebouncer.cancel()
+                            self.secondaryComposer.reloadSaved(saved)
+                        } else {
+                            self.primaryDraftDebouncer.cancel()
+                            self.composer.reloadSaved(saved)
+                        }
                     }
+                    self.reportThreadError(
+                        "Message sent. The saved draft could not be cleared safely; check the conversation before sending again.",
+                        for: visit.origin,
+                        secondary: secondary
+                    )
                 }
-                self.showPaneError("Message sent. The saved draft could not be cleared safely; check the conversation before sending again.", secondary: secondary)
             case .failure(let error):
-                if self.finishSubmission(submission, cleared: false, secondary: secondary) {
-                    self.showPaneError(Self.friendlyError(error), secondary: secondary)
+                _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
+                if self.connectionGeneration == generation {
+                    self.reportThreadError(Self.friendlyError(error), for: visit.origin, secondary: secondary)
                 }
             }
         }
@@ -1614,40 +1857,64 @@ final class ClientStore {
         guard let visit, secondaryComposer.visit == visit, canActInSecondary,
               let thread = secondaryThread, thread.status == .live,
               thread.threadId == visit.origin.thread, thread.activeRunId == runId else { return }
-        dispatch(on: connectionGeneration, secondary: true) { environment in
+        dispatch(on: connectionGeneration, threadId: visit.origin.thread, secondary: true) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: visit.origin.thread, edit: .interrupt(runId: runId))
         }
     }
 
+    @discardableResult
     private func dispatch(
         on generation: UUID,
+        threadId: String? = nil,
         completed: (() -> Void)? = nil,
         finished: (() -> Void)? = nil,
         secondary: Bool = false,
+        sidebarAction: Bool = false,
+        onFailureOrStale: (() -> Void)? = nil,
         _ prepare: (String) throws -> PreparedThreadAction
-    ) {
+    ) -> Task<Void, Never>? {
         guard connectionGeneration == generation, let environment = activeProfile?.environmentId else {
             finished?()
-            return
+            onFailureOrStale?()
+            return nil
         }
         let capturedSecondaryVisit = secondaryVisitId
+        let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
+        let reportFailure: (Error) -> Void = { error in
+            onFailureOrStale?()
+            let friendly = Self.friendlyError(error)
+            if sidebarAction, let threadId {
+                self.reportSidebarThreadError(friendly, threadId: threadId)
+            } else if let origin {
+                self.reportThreadError(friendly, for: origin, secondary: secondary)
+            } else if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
+                self.showPaneError(friendly, secondary: secondary)
+            }
+        }
         do {
             let action = try prepare(environment)
-            perform(
+            return perform(
                 on: generation,
                 { [core] in try core.dispatchPreparedThreadAction(action: action) },
-                ifStale: { finished?() }
+                ifStale: {
+                    finished?()
+                    onFailureOrStale?()
+                }
             ) { result in
                 finished?()
-                guard !secondary || self.secondaryVisitId == capturedSecondaryVisit else { return }
                 switch result {
-                case .success: completed?()
-                case .failure(let error): self.showPaneError(Self.friendlyError(error), secondary: secondary)
+                case .success:
+                    if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
+                        completed?()
+                    }
+                case .failure(let error):
+                    reportFailure(error)
                 }
             }
         } catch {
             finished?()
-            showPaneError(Self.friendlyError(error), secondary: secondary)
+            reportFailure(error)
+            return nil
         }
     }
 
@@ -1655,7 +1922,7 @@ final class ClientStore {
         guard actionableSelectedThreadId == threadId, activeThread?.pendingRequests.contains(where: {
             $0.threadId == threadId && $0.requestId == requestId
         }) == true else { return }
-        dispatch(on: generation) { environment in
+        dispatch(on: generation, threadId: threadId) { environment in
             try core.prepareApproval(environmentId: environment, threadId: threadId, requestId: requestId,
                                      decision: decision, feedback: feedback)
         }
@@ -1664,7 +1931,7 @@ final class ClientStore {
     func respondSecondaryApproval(threadId: String, requestId: String, decision: String, feedback: String? = nil, on generation: UUID) {
         guard canActInSecondary, secondaryThreadId == threadId, let thread = secondaryThread, thread.status == .live,
               thread.pendingRequests.contains(where: { $0.threadId == threadId && $0.requestId == requestId }) else { return }
-        dispatch(on: generation, secondary: true) { environment in
+        dispatch(on: generation, threadId: threadId, secondary: true) { environment in
             try core.prepareApproval(environmentId: environment, threadId: threadId, requestId: requestId,
                                      decision: decision, feedback: feedback)
         }
@@ -1707,7 +1974,7 @@ final class ClientStore {
             finished?()
             return
         }
-        dispatch(on: generation, finished: finished, secondary: secondary) { environment in
+        dispatch(on: generation, threadId: threadId, finished: finished, secondary: secondary) { environment in
             let answersJson = try UserInputAnswerBuilder.encodeAnswersJson(answers)
             return try core.prepareUserInputResponse(environmentId: environment, threadId: threadId,
                                                      requestId: requestId, answersJson: answersJson)
@@ -1721,17 +1988,19 @@ final class ClientStore {
             finished?()
             return
         }
-        dispatch(on: generation, finished: finished, secondary: secondary) { environment in
+        dispatch(on: generation, threadId: threadId, finished: finished, secondary: secondary) { environment in
             try core.prepareUserInputDismiss(environmentId: environment, threadId: threadId, requestId: requestId)
         }
     }
 
-    func setThreadPinned(_ threadId: String, pinned: Bool) {
-        edit(threadId, .pin(pinned: pinned))
+    @discardableResult
+    func setThreadPinned(_ threadId: String, pinned: Bool) -> Task<Void, Never>? {
+        edit(threadId, .pin(pinned: pinned), sidebarAction: true)
     }
 
-    func setThreadSettled(_ threadId: String, settled: Bool) {
-        edit(threadId, .settle(settled: settled))
+    @discardableResult
+    func setThreadSettled(_ threadId: String, settled: Bool) -> Task<Void, Never>? {
+        edit(threadId, .settle(settled: settled), sidebarAction: true)
     }
 
     func openThreadArchive() {
@@ -1748,9 +2017,10 @@ final class ClientStore {
         }
     }
 
-    func setThreadArchived(_ threadId: String, archived: Bool, on generation: UUID) {
-        guard sidebar.threads.contains(where: { $0.id == threadId }) else { return }
-        dispatch(on: generation) { environment in
+    @discardableResult
+    func setThreadArchived(_ threadId: String, archived: Bool, on generation: UUID) -> Task<Void, Never>? {
+        guard sidebar.threads.contains(where: { $0.id == threadId }) else { return nil }
+        return dispatch(on: generation, threadId: threadId, sidebarAction: true) { environment in
             try core.prepareThreadArchive(environmentId: environment, threadId: threadId, archived: archived)
         }
     }
@@ -1854,14 +2124,56 @@ final class ClientStore {
         onSidebarUpdated?(view)
     }
 
+    private func reconcilePendingModelSwitch(
+        for origin: ComposerDraftState.Origin,
+        selection: ThreadModelSelectionDescriptor?,
+        isAuthoritativeLiveSnapshot: Bool = false,
+        visitId: UInt64? = nil,
+        sequence: UInt64? = nil
+    ) {
+        guard let pending = pendingModelSwitches[origin] else { return }
+        if ThreadModelSelectionResolver.isSelected(
+            providerInstanceId: pending.providerInstanceId,
+            driver: pending.driver,
+            modelSlug: pending.model,
+            in: selection
+        ) {
+            pendingModelSwitches.removeValue(forKey: origin)
+            return
+        }
+        if isAuthoritativeLiveSnapshot && pending.acknowledged {
+            let isNewVisit = visitId != nil && pending.initiatedVisitId != visitId
+            let sequenceAdvanced = sequence != nil && (pending.initiatedSequence == nil || sequence! > pending.initiatedSequence!)
+            if isNewVisit || sequenceAdvanced {
+                pendingModelSwitches.removeValue(forKey: origin)
+            }
+        }
+    }
+
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
         guard activeProfile?.environmentId == environmentId else { return }
         var metadataOnly = view
         metadataOnly.rows = []
         if view.threadId == selectedThreadId, view.visitId == selectedVisitId {
+            let origin = ComposerDraftState.Origin(environment: environmentId, thread: view.threadId)
+            reconcilePendingModelSwitch(
+                for: origin,
+                selection: view.modelSelection?.descriptor,
+                isAuthoritativeLiveSnapshot: view.status == .live,
+                visitId: view.visitId,
+                sequence: view.sequence
+            )
             activeThread = metadataOnly
             activeThreadRows.replaceAll(with: view.rows)
         } else if view.threadId == secondaryThreadId, view.visitId == secondaryVisitId {
+            let origin = ComposerDraftState.Origin(environment: environmentId, thread: view.threadId)
+            reconcilePendingModelSwitch(
+                for: origin,
+                selection: view.modelSelection?.descriptor,
+                isAuthoritativeLiveSnapshot: view.status == .live,
+                visitId: view.visitId,
+                sequence: view.sequence
+            )
             secondaryThread = metadataOnly
             secondaryThreadRows.replaceAll(with: view.rows)
         }
@@ -1872,7 +2184,11 @@ final class ClientStore {
         if delta.threadId == selectedThreadId, delta.visitId == selectedVisitId {
             guard activeThread?.visitId == delta.visitId,
                   activeThread?.threadId == delta.threadId else { return }
-            if let meta = delta.metadata { Self.applyMetadata(meta, to: &activeThread!) }
+            if let meta = delta.metadata {
+                let origin = ComposerDraftState.Origin(environment: environmentId, thread: delta.threadId)
+                reconcilePendingModelSwitch(for: origin, selection: meta.modelSelection?.descriptor)
+                Self.applyMetadata(meta, to: &activeThread!)
+            }
             activeThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
                 upserts: delta.upserts,
@@ -1881,7 +2197,11 @@ final class ClientStore {
         } else if delta.threadId == secondaryThreadId, delta.visitId == secondaryVisitId {
             guard secondaryThread?.visitId == delta.visitId,
                   secondaryThread?.threadId == delta.threadId else { return }
-            if let meta = delta.metadata { Self.applyMetadata(meta, to: &secondaryThread!) }
+            if let meta = delta.metadata {
+                let origin = ComposerDraftState.Origin(environment: environmentId, thread: delta.threadId)
+                reconcilePendingModelSwitch(for: origin, selection: meta.modelSelection?.descriptor)
+                Self.applyMetadata(meta, to: &secondaryThread!)
+            }
             secondaryThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
                 upserts: delta.upserts,
@@ -1898,6 +2218,7 @@ final class ClientStore {
         thread.activeRunStatus = meta.activeRunStatus
         thread.providerInstanceId = meta.providerInstanceId
         thread.modelLabel = meta.modelLabel
+        thread.modelSelection = meta.modelSelection
         thread.runtimeMode = meta.runtimeMode
         thread.interactionMode = meta.interactionMode
         thread.branch = meta.branch

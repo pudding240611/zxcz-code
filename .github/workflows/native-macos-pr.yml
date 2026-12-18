@@ -51,6 +51,11 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
             Tests/DraftDebounce/main.swift -o "$RUNNER_TEMP/draft-debounce-check"
           "$RUNNER_TEMP/draft-debounce-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
+            Sources/ZxczMac/Composer/ThreadComposerSelection.swift \
+            Sources/ZxczMac/App/RunSpeedTracker.swift \
+            Tests/ThreadComposerSelection/main.swift -o "$RUNNER_TEMP/thread-composer-selection-check"
+          "$RUNNER_TEMP/thread-composer-selection-check"
           swiftc -swift-version 5 Sources/ZxczMac/Diff/ThreadDiffState.swift \
             Tests/ThreadDiffState/main.swift -o "$RUNNER_TEMP/thread-diff-check"
           "$RUNNER_TEMP/thread-diff-check"
@@ -140,7 +145,8 @@ jobs:
             "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/SidebarGrouping.swift" \
             "$s/App/ThreadRowDeltaStore.swift" "$s/App/WorkbenchSession.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
-            "$s/Composer/PendingImageAttachment.swift" "$s/Diff/ThreadCheckoutResolver.swift" \
+            "$s/Composer/PendingImageAttachment.swift" "$s/Composer/ThreadComposerSelection.swift" \
+            "$s/Diff/ThreadCheckoutResolver.swift" \
             "$s/Diff/ThreadDiffState.swift" "$s/Panels/ServerSettingsSnapshot.swift" \
             "$s/Platform/LoginKeychainStore.swift" \
             "$s/Transcript/UserInputAnswerState.swift" \

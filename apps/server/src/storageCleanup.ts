@@ -1760,8 +1760,6 @@ const make = Effect.gen(function* () {
       };
       const isActiveWorkflowRun =
         thread.workflowRun !== undefined && activeWorkflowRuns.has(thread.workflowRun.runId);
-      const isActiveIteration =
-        isActiveWorkflowRun && thread.workflowRun?.workflow === "autonomous-iteration";
       const terminalTemporary =
         !deleted &&
         !isActiveWorkflowRun &&
@@ -1772,7 +1770,7 @@ const make = Effect.gen(function* () {
         settings.worktreeMaxCount !== null &&
         thread.pinnedAt == null &&
         thread.settledOverride !== "active" &&
-        !isActiveIteration;
+        !isActiveWorkflowRun;
       const keep = (reason: string) => {
         if (deleted && settings.worktreeOnDelete) keptDeleted.push(worktreePath, worktreeKey);
         if (terminalTemporary) keptTerminal.push(worktreePath, worktreeKey);

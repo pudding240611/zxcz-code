@@ -47,23 +47,56 @@ enum ChangesSourceMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum ReasoningEffortLevel: String, CaseIterable, Identifiable {
-    case auto = ""
-    case low = "low"
-    case medium = "medium"
-    case high = "high"
-    case xhigh = "xhigh"
-
-    var id: Self { self }
-
-    var label: String {
+extension FfiModelSelectionOptionValue {
+    var descriptor: ThreadModelOptionValue {
         switch self {
-        case .auto: return "Auto"
-        case .low: return "Low"
-        case .medium: return "Medium"
-        case .high: return "High"
-        case .xhigh: return "Max"
+        case .text(let value): return .text(value)
+        case .bool(let value): return .bool(value)
         }
+    }
+}
+
+extension ThreadModelOptionDescriptor {
+    var ffi: FfiModelSelectionOption {
+        let ffiValue: FfiModelSelectionOptionValue
+        switch value {
+        case .text(let v): ffiValue = .text(value: v)
+        case .bool(let v): ffiValue = .bool(value: v)
+        }
+        return FfiModelSelectionOption(id: id, value: ffiValue)
+    }
+}
+
+extension FfiThreadModelSelection {
+    var descriptor: ThreadModelSelectionDescriptor {
+        ThreadModelSelectionDescriptor(
+            instanceId: instanceId,
+            provider: provider,
+            model: model,
+            options: options.map { ThreadModelOptionDescriptor(id: $0.id, value: $0.value.descriptor) }
+        )
+    }
+}
+
+extension FfiProviderEntry {
+    var descriptor: ProviderCatalogDescriptor {
+        ProviderCatalogDescriptor(
+            instanceId: instanceId,
+            driver: driver,
+            displayName: displayName,
+            enabled: enabled,
+            models: models.map { model in
+                ProviderModelDescriptor(
+                    slug: model.slug,
+                    name: model.name,
+                    reasoningOptionId: model.reasoningOptionId,
+                    reasoningOptions: model.reasoningOptions.map {
+                        ThreadEffortChoice(id: $0.id, label: $0.label)
+                    },
+                    excludedReasoningOptionIds: model.excludedReasoningOptionIds
+                )
+            }
+        )
     }
 }
 
@@ -406,37 +439,43 @@ extension ClientStore {
         }
     }
 
-    func setThreadRuntimeMode(_ mode: String, secondary: Bool = false) {
-        guard let tid = secondary ? secondaryThreadId : actionableSelectedThreadId else { return }
-        let core = self.core
-        Task.detached(priority: .userInitiated) {
-            try? core.setThreadRuntimeMode(threadId: tid, runtimeMode: mode)
-        }
-    }
-
-    func setActiveThreadRuntimeMode(_ mode: String) {
-        setThreadRuntimeMode(mode, secondary: false)
-    }
-
+    @discardableResult
     func setActiveThreadModelWithEffort(
         providerInstanceId: String,
         driver: String,
         model: String,
-        reasoningEffort: ReasoningEffortLevel
-    ) {
-        guard let env = activeProfile?.environmentId, let tid = actionableSelectedThreadId else { return }
-        let core = self.core
-        let effort: String? = reasoningEffort == .auto ? nil : reasoningEffort.rawValue
-        Task.detached(priority: .userInitiated) {
-            try? core.setThreadModelWithEffort(
-                environmentId: env,
-                threadId: tid,
-                providerInstanceId: providerInstanceId,
-                driver: driver,
-                model: model,
-                reasoningEffort: effort
-            )
-        }
+        reasoningEffort: ReasoningEffortLevel,
+        effortOptionId: String? = nil,
+        preservedOptions: [ThreadModelOptionDescriptor] = []
+    ) -> Task<Void, Never>? {
+        setActiveThreadModelWithEffort(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            effortValue: reasoningEffort.wireValue,
+            effortOptionId: effortOptionId,
+            preservedOptions: preservedOptions
+        )
+    }
+
+    @discardableResult
+    func setActiveThreadModelWithEffort(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        effortValue: String?,
+        effortOptionId: String? = nil,
+        preservedOptions: [ThreadModelOptionDescriptor] = []
+    ) -> Task<Void, Never>? {
+        guard !isActiveThreadModelSwitchPending else { return nil }
+        return setActiveThreadModel(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            reasoningEffort: effortValue,
+            effortOptionId: effortOptionId,
+            preservedOptions: preservedOptions.map(\.ffi)
+        )
     }
 
     // MARK: - Rich Message Dispatch (Attachments + Queue/Steer)
@@ -444,25 +483,32 @@ extension ClientStore {
     @discardableResult
     func submitRichMessage(
         on visit: ComposerDraftState.Visit,
-        text: String,
         dispatchMode: String,
         targetRunId: String?,
         secondary: Bool = false
     ) -> Task<Void, Never>? {
         let environmentId = visit.origin.environment
         guard activeProfile?.environmentId == environmentId else { return nil }
-        guard let started = beginRichSend(on: visit, secondary: secondary) else { return nil }
-        let submission = started.submission
-        let sendImages = started.images
-        let threadId = submission.visit.origin.thread
+        guard let session = beginRichSend(on: visit, secondary: secondary) else { return nil }
+        let origin = session.draft.visit.origin
+        let threadId = origin.thread
+        let text = session.draft.text
+        let sendImages = session.images
         let generation = connectionGeneration
         return Task {
             guard self.connectionGeneration == generation,
                   self.activeProfile?.environmentId == environmentId else {
+                self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
                 return
             }
             do {
-                try await self.sendRichMessage(
+                try await self.flushRichSendDraft(session, secondary: secondary)
+                guard self.connectionGeneration == generation,
+                      self.activeProfile?.environmentId == environmentId else {
+                    self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
+                    return
+                }
+                let draftCleared = try await self.sendRichMessage(
                     environmentId: environmentId,
                     on: generation,
                     threadId: threadId,
@@ -471,17 +517,14 @@ extension ClientStore {
                     dispatchMode: dispatchMode,
                     targetRunId: targetRunId
                 )
-                if self.connectionGeneration == generation,
-                   self.activeProfile?.environmentId == environmentId {
-                    self.finishRichSend(submission, cleared: true, sentText: text, secondary: secondary)
-                }
+                // Dispatch succeeded (server ACKed); honor the clear for this submission ID even after a reconnect.
+                self.finishRichSend(session, dispatched: true, draftCleared: draftCleared, secondary: secondary)
             } catch {
+                self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
                 if self.connectionGeneration == generation,
-                   self.activeProfile?.environmentId == environmentId {
-                    self.finishRichSend(submission, cleared: false, sentText: text, secondary: secondary)
-                    if !(error is CancellationError) {
-                        self.showPaneError(error.localizedDescription, secondary: secondary)
-                    }
+                   self.activeProfile?.environmentId == environmentId,
+                   !(error is CancellationError) {
+                    self.reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
                 }
             }
         }
@@ -495,38 +538,45 @@ extension ClientStore {
         images: [PendingImageAttachment],
         dispatchMode: String,
         targetRunId: String?
-    ) async throws {
+    ) async throws -> Bool {
+        guard connectionGeneration == generation,
+              activeProfile?.environmentId == environmentId else {
+            throw CancellationError()
+        }
+        let core = self.core
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            try core.prepareRichMessage(
+                environmentId: environmentId,
+                threadId: threadId,
+                text: text
+            )
+        }.value
         guard connectionGeneration == generation,
               activeProfile?.environmentId == environmentId else {
             throw CancellationError()
         }
         let messageId = "msg:\(UUID().uuidString.lowercased())"
-        var persistedAttachments: [[String: Any]] = []
-
+        let attachJson: String
         if !images.isEmpty {
-            let uploadPayload: [[String: Any]] = images.map { img in
-                [
-                    "id": img.id,
-                    "type": "image",
-                    "name": img.name,
-                    "mimeType": img.mimeType,
-                    "sizeBytes": img.sizeBytes,
-                    "dataUrl": img.dataUrl,
-                ]
-            }
-            let res = try await callRpc(
-                "assets.persistChatAttachments",
-                payload: [
-                    "threadId": threadId,
-                    "messageId": messageId,
-                    "attachments": uploadPayload,
-                ],
-                environmentId: environmentId,
-                on: generation
-            )
-            if let list = res["attachments"] as? [[String: Any]] {
-                persistedAttachments = list
-            }
+            // Base64-encode image data URLs and serialize/parse the upload JSON off MainActor.
+            attachJson = try await Task.detached(priority: .userInitiated) {
+                let payloadJson = try PendingImageAttachment.encodePersistAttachmentsRequestJson(
+                    threadId: threadId,
+                    messageId: messageId,
+                    images: images
+                )
+                let raw = try core.callRpcJson(
+                    environmentId: environmentId,
+                    method: "assets.persistChatAttachments",
+                    payloadJson: payloadJson
+                )
+                return try PendingImageAttachment.extractPersistedAttachmentsJson(
+                    from: raw,
+                    expectedCount: images.count
+                )
+            }.value
+        } else {
+            attachJson = "[]"
         }
 
         guard connectionGeneration == generation,
@@ -534,15 +584,10 @@ extension ClientStore {
             throw CancellationError()
         }
 
-        let attachData = try JSONSerialization.data(withJSONObject: persistedAttachments, options: [])
-        let attachJson = String(data: attachData, encoding: .utf8) ?? "[]"
-        let core = self.core
-        try await Task.detached(priority: .userInitiated) {
-            try core.dispatchMessageJson(
-                environmentId: environmentId,
-                threadId: threadId,
+        return try await Task.detached(priority: .userInitiated) {
+            try core.dispatchPreparedRichMessage(
+                prepared: prepared,
                 messageId: messageId,
-                text: text,
                 attachmentsJson: attachJson,
                 dispatchMode: dispatchMode,
                 targetRunId: targetRunId
@@ -552,18 +597,24 @@ extension ClientStore {
 
     // MARK: - Workspace Files & Live Git Diff / Branches
 
-    func searchProjectFiles(cwd: String, query: String) async -> [String] {
-        do {
-            let res = try await callRpc("projects.searchEntries", payload: [
+    func searchProjectFiles(
+        cwd: String,
+        query: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> [String] {
+        let res = try await callRpc(
+            "projects.searchEntries",
+            payload: [
                 "cwd": cwd,
                 "query": query,
                 "limit": 15,
-            ])
-            guard let entries = res["entries"] as? [[String: Any]] else { return [] }
-            return entries.compactMap { $0["path"] as? String }
-        } catch {
-            return []
-        }
+            ],
+            environmentId: environmentId,
+            on: generation
+        )
+        guard let entries = res["entries"] as? [[String: Any]] else { return [] }
+        return entries.compactMap { $0["path"] as? String }
     }
 
     func fetchLiveGitDiff(
@@ -685,66 +736,68 @@ extension ClientStore {
 
     // MARK: - Provider Slash Commands & Skills (from server.getConfig)
 
-    func fetchProviderSlashCommands() async -> [SlashCommandOption] {
-        let generation = connectionGeneration
-        let targetEnv = activeProfile?.environmentId
-        do {
-            let res = try await callRpc("server.getConfig", payload: [:], environmentId: targetEnv, on: generation)
-            guard self.connectionGeneration == generation,
-                  self.activeProfile?.environmentId == targetEnv else {
-                return []
+    func fetchProviderSlashCommands(
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> [SlashCommandOption] {
+        let targetEnv = environmentId ?? activeProfile?.environmentId
+        let targetGen = generation ?? connectionGeneration
+        let res = try await callRpc(
+            "server.getConfig",
+            payload: [:],
+            environmentId: targetEnv,
+            on: targetGen
+        )
+        if self.connectionGeneration == targetGen,
+           self.activeProfile?.environmentId == targetEnv,
+           let env = res["environment"] as? [String: Any],
+           let tz = env["timeZone"] as? String,
+           !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.serverTimeZone != trimmed {
+                self.serverTimeZone = trimmed
+                self.onServerTimeZoneUpdated?(trimmed)
             }
-            if let env = res["environment"] as? [String: Any],
-               let tz = env["timeZone"] as? String,
-               !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
-                if self.serverTimeZone != trimmed {
-                    self.serverTimeZone = trimmed
-                    self.onServerTimeZoneUpdated?(trimmed)
-                }
-            }
-            let providers = res["providers"] as? [[String: Any]] ?? []
-            var seen = Set<String>()
-            var result: [SlashCommandOption] = []
-            for p in providers {
-                let pName = (p["displayName"] as? String) ?? (p["provider"] as? String)
-                if let cmds = p["slashCommands"] as? [[String: Any]] {
-                    for c in cmds {
-                        guard let rawName = c["name"] as? String else { continue }
-                        let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-                        guard !name.isEmpty, seen.insert("cmd:\(name.lowercased())").inserted else { continue }
-                        let desc = (c["description"] as? String)
-                            ?? ((c["input"] as? [String: Any])?["hint"] as? String)
-                            ?? "Run provider command"
-                        result.append(SlashCommandOption(
-                            id: "provider:\(name)",
-                            command: name,
-                            description: desc,
-                            kind: .providerCommand,
-                            providerName: pName
-                        ))
-                    }
-                }
-                if let skills = p["skills"] as? [[String: Any]] {
-                    for s in skills {
-                        guard let rawName = s["name"] as? String else { continue }
-                        let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-                        guard !name.isEmpty, seen.insert("skill:\(name.lowercased())").inserted else { continue }
-                        let desc = (s["description"] as? String) ?? "Use skill"
-                        result.append(SlashCommandOption(
-                            id: "skill:\(name)",
-                            command: name,
-                            description: desc,
-                            kind: .skill,
-                            providerName: pName
-                        ))
-                    }
-                }
-            }
-            return result
-        } catch {
-            return []
         }
+        let providers = res["providers"] as? [[String: Any]] ?? []
+        var seen = Set<String>()
+        var result: [SlashCommandOption] = []
+        for p in providers {
+            let pName = (p["displayName"] as? String) ?? (p["provider"] as? String)
+            if let cmds = p["slashCommands"] as? [[String: Any]] {
+                for c in cmds {
+                    guard let rawName = c["name"] as? String else { continue }
+                    let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                    guard !name.isEmpty, seen.insert("cmd:\(name.lowercased())").inserted else { continue }
+                    let desc = (c["description"] as? String)
+                        ?? ((c["input"] as? [String: Any])?["hint"] as? String)
+                        ?? "Run provider command"
+                    result.append(SlashCommandOption(
+                        id: "provider:\(name)",
+                        command: name,
+                        description: desc,
+                        kind: .providerCommand,
+                        providerName: pName
+                    ))
+                }
+            }
+            if let skills = p["skills"] as? [[String: Any]] {
+                for s in skills {
+                    guard let rawName = s["name"] as? String else { continue }
+                    let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                    guard !name.isEmpty, seen.insert("skill:\(name.lowercased())").inserted else { continue }
+                    let desc = (s["description"] as? String) ?? "Use skill"
+                    result.append(SlashCommandOption(
+                        id: "skill:\(name)",
+                        command: name,
+                        description: desc,
+                        kind: .skill,
+                        providerName: pName
+                    ))
+                }
+            }
+        }
+        return result
     }
 }

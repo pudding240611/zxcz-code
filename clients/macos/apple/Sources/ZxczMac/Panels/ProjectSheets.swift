@@ -364,7 +364,7 @@ struct DeleteProjectSheet: View {
                             try await onConfirm(runStorageCleanup)
                             dismiss()
                         } catch {
-                            errorMsg = error.localizedDescription
+                            errorMsg = Self.friendlyError(error)
                             isDeleting = false
                         }
                     }
@@ -383,6 +383,20 @@ struct DeleteProjectSheet: View {
         .padding(20)
         .frame(width: 460)
         .background(theme.bgApp)
+    }
+
+    private static func friendlyError(_ error: Error) -> String {
+        if let coreErr = error as? CoreError {
+            switch coreErr {
+            case .Sync(let msg), .Auth(let msg), .Cache(let msg), .InvalidArgument(let msg), .Internal(let msg):
+                return msg
+            case .NotConnected:
+                return "Not connected to the server."
+            case .CfAccessBlocked(let status):
+                return "Blocked by Cloudflare Access (HTTP \(status))."
+            }
+        }
+        return error.localizedDescription
     }
 }
 
