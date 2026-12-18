@@ -429,13 +429,11 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
   }
 
   const now = yield* DateTime.now;
+  const resolvedRunId =
+    input.targetRunId ??
+    input.routeOwnerRunId ??
+    (Option.isSome(recordsOpt) ? (recordsOpt.value.thread.remoteStopStatus?.runId ?? null) : null);
   if (remoteStop.confirmed) {
-    const resolvedRunId =
-      input.targetRunId ??
-      input.routeOwnerRunId ??
-      (Option.isSome(recordsOpt)
-        ? (recordsOpt.value.thread.remoteStopStatus?.runId ?? null)
-        : null);
     const confirmedStatus: OrchestrationV2RemoteStopStatus = {
       state: "remote_terminal_confirmed",
       needsAttention: false,
@@ -479,7 +477,7 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
   const unknownStatus: OrchestrationV2RemoteStopStatus = {
     state: "remote_state_unknown",
     needsAttention,
-    runId: warnRun?.id ?? input.targetRunId ?? input.routeOwnerRunId ?? null,
+    runId: resolvedRunId,
     writerLockHolderThreadId,
     detail,
     updatedAt: DateTime.formatIso(now),

@@ -2134,3 +2134,177 @@ effectIt.effect(
       }).pipe(Effect.provide(testLayer));
     }),
 );
+
+effectIt.effect(
+  "keeps accepted, unknown, and confirmed stop status on the stop target run when warning attaches to a different run",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const testLayer = makeOrchestratorTestLayer(routes);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("project:two-run-warn-identity");
+        const threadId = ThreadId.make("thread:two-run-warn-identity");
+        const instanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:two-run-warn"),
+          threadId,
+          projectId,
+          title: "Two-run warn identity",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        // Run A has a providerThreadId + rootNodeId and leaves pending remote work behind after ending.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:two-run-a"),
+          threadId,
+          messageId: MessageId.make("msg:send:two-run-a"),
+          text: "run A",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runA = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        expect(runA.rootNodeId).not.toBeNull();
+        expect(runA.providerThreadId).not.toBeNull();
+
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:two-run-warn:complete-a"),
+              type: "run.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...runA,
+                status: "completed",
+                completedAt: now,
+              },
+            },
+          ],
+        });
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "run A completed",
+        });
+
+        const proxyState = { confirmed: false, pending: true, stopCalls: 0 };
+        const releaseA = routes.bind(threadId, binding, makeStubProxy(proxyState), runA.id);
+        releaseA();
+
+        // Run B also finishes (e.g. local/read-only run) while Run A's pending remote route stays held,
+        // so idle thread.stop targets Run A (route owner) while attaching warnings to Run B (warnRun).
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:two-run-b"),
+          threadId,
+          messageId: MessageId.make("msg:send:two-run-b"),
+          text: "run B",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runB = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id !== runA.id,
+        )!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:two-run-warn:complete-b"),
+              type: "run.updated",
+              threadId,
+              runId: runB.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...runB,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+              },
+            },
+          ],
+        });
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "run B completed",
+        });
+
+        const stopCmdId = CommandId.make("cmd:stop:two-run-warn");
+        const stopResult = yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: stopCmdId,
+          threadId,
+        });
+
+        const acceptedEvent = stopResult.storedEvents.find(
+          ({ event }) => event.type === "thread.remote-stop-updated",
+        );
+        expect(acceptedEvent?.event.type).toBe("thread.remote-stop-updated");
+        if (acceptedEvent?.event.type === "thread.remote-stop-updated") {
+          expect(acceptedEvent.event.payload.state).toBe("stop_accepted");
+          expect(acceptedEvent.event.payload.runId).toBe(runA.id);
+        }
+
+        const effectId = `effect:${stopCmdId}:remote-workspace.stop`;
+        const stopEffect = Option.getOrUndefined(yield* outbox.get(effectId));
+        expect(stopEffect?.status).toBe("pending");
+        expect(stopEffect?.request.type).toBe("remote-workspace.stop");
+        if (stopEffect?.request.type === "remote-workspace.stop") {
+          expect(stopEffect.request.targetRunId).toBe(runA.id);
+          expect(stopEffect.request.routeOwnerRunId).toBe(runA.id);
+          expect(stopEffect.request.warnRunId).toBe(runB.id);
+        }
+
+        // First attempt timed out: warning item attaches to warnRun (run B), while remoteStopStatus
+        // keeps the stop target/owner identity (run A) so a later confirmation matches and clears it.
+        const projAfterTimeout = yield* orchestrator.getThreadProjection(threadId);
+        expect(
+          projAfterTimeout.turnItems.some(
+            (item) =>
+              item.type === "error" &&
+              item.title === "Remote job stop unconfirmed" &&
+              item.runId === runB.id,
+          ),
+        ).toBe(true);
+        expect(projAfterTimeout.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterTimeout.thread.remoteStopStatus?.runId).toBe(runA.id);
+
+        // Once the runner confirms on retry, the outbox succeeds, the writer lock releases, and
+        // ProjectionStore transitions remoteStopStatus to remote_terminal_confirmed.
+        proxyState.confirmed = true;
+        yield* TestClock.adjust("1 minute");
+        expect(yield* worker.runOnce()).toBe(true);
+
+        const effectAfterRetry = Option.getOrUndefined(yield* outbox.get(effectId));
+        expect(effectAfterRetry?.status).toBe("succeeded");
+        expect(routes.getWriterLockHolder(threadId)).toBeNull();
+
+        const projAfterRetry = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterRetry.thread.remoteStopStatus?.state).toBe("remote_terminal_confirmed");
+        expect(projAfterRetry.thread.remoteStopStatus?.needsAttention).toBe(false);
+        expect(projAfterRetry.thread.remoteStopStatus?.runId).toBe(runA.id);
+        expect(projAfterRetry.thread.remoteStopStatus?.writerLockHolderThreadId).toBeNull();
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
