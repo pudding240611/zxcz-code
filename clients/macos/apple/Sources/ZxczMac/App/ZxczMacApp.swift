@@ -198,6 +198,9 @@ struct ZxczMacApp: App {
                 created.mainDestination = .chat
                 created.selectThread(threadId)
             }
+            created.onSidebarUpdated = { sidebar in
+                AttentionNotifier.shared.update(from: sidebar)
+            }
             startup.finish(created)
         } catch {
             startup.finish(nil)

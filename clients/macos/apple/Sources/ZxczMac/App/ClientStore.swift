@@ -63,6 +63,7 @@ final class ClientStore {
     private(set) var connectionGeneration = UUID()
     private var credentialWarning: String?
 
+    var onSidebarUpdated: (@MainActor (FfiSidebarViewModel) -> Void)?
     var profiles: [FfiServerProfile] = []
     var activeProfile: FfiServerProfile?
     var connectionState: FfiConnectionState = .disconnected
@@ -1142,7 +1143,7 @@ final class ClientStore {
             sidebarSnapshotVersion &+= 1
             refreshSidebarSections()
         }
-        AttentionNotifier.shared.update(from: view)
+        onSidebarUpdated?(view)
     }
 
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {

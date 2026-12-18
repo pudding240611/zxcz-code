@@ -70,6 +70,9 @@ echo "==> 4. Packaging $APP_BUNDLE"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/ZxczMac"
+if [[ -f "$APPLE_DIR/Resources/AppIcon.icns" ]]; then
+  cp "$APPLE_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -80,6 +83,8 @@ cat >"$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>ZxczMac</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>dev.zxcz.code.macos</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -102,6 +107,7 @@ PLIST
 
 echo "==> 5. Ad-hoc signing $APP_BUNDLE (Login Keychain compatible, no Apple Developer account required)"
 codesign --force --deep --sign - "$APP_BUNDLE"
+touch "$APP_BUNDLE"
 
 echo "==> Done! App bundle size:"
 du -sh "$APP_BUNDLE"
