@@ -388,7 +388,7 @@ enum CodeSyntaxHighlighter {
 
         var copy = code
         copy.makeContiguousUTF8()
-        let spans: [TokenSpan] = copy.withUTF8 { scanSpans(bytes: $0, code: copy, language: language) }
+        let spans: [TokenSpan] = copy.withUTF8 { scanSpans(bytes: $0, language: language) }
         out.beginEditing()
         for span in spans where span.role != .plain {
             let range = NSRange(location: span.utf16Start, length: span.utf16End - span.utf16Start)
@@ -413,7 +413,7 @@ enum CodeSyntaxHighlighter {
 
         var copy = code
         copy.makeContiguousUTF8()
-        let spans = copy.withUTF8 { scanSpans(bytes: $0, code: copy, language: language) }
+        let spans = copy.withUTF8 { scanSpans(bytes: $0, language: language) }
         if spans.count == 1, spans[0].role == .plain {
             var plain = AttributedString(copy)
             plain.foregroundColor = palette.plain
@@ -532,7 +532,6 @@ enum CodeSyntaxHighlighter {
 
     private static func scanSpans(
         bytes: UnsafeBufferPointer<UInt8>,
-        code: String,
         language: String?
     ) -> [TokenSpan] {
         let fam = family(for: language)
@@ -724,7 +723,6 @@ enum CodeSyntaxHighlighter {
             appendCoalesced(&spans, utf8Start: startI, utf8End: i, utf16Start: startU, utf16End: u, role: .plain)
         }
 
-        _ = code
         return spans
     }
 
