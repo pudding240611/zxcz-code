@@ -70,11 +70,19 @@ struct WorkspaceFileBrowserView: View {
             searchTask?.cancel()
         }
         .onChange(of: cwd) { _, _ in
+            openFileTask?.cancel()
+            openFileTask = nil
+            searchTask?.cancel()
+            searchTask = nil
             currentDir = ""
             selectedFilePath = nil
             fileContents = nil
             fileLineCount = 1
             fileGutterText = ""
+            fileError = nil
+            isLoadingFile = false
+            searchHits = []
+            isSearching = false
             loadDirectory("")
         }
     }

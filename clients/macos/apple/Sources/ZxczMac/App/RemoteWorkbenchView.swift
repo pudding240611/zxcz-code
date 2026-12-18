@@ -530,6 +530,7 @@ private struct WorkspaceSessionPane: View {
                     currentProviderInstanceId: thread.providerInstanceId,
                     currentModelLabel: thread.modelLabel,
                     quotaAccounts: store.quotaAccounts,
+                    allProviderInstanceIds: Set(store.providers.map(\.instanceId)),
                     onRefreshProviders: { store.refreshServerProviders() },
                     onSelect: { provider, model in
                         showModelPopover = false
@@ -677,6 +678,9 @@ private struct WorkspaceSessionPane: View {
                 $0.slug == label || $0.name == label || label.hasSuffix("/\($0.slug)")
             }) {
                 return (exactProvider, exactModel)
+            }
+            if !label.isEmpty {
+                return (exactProvider, FfiProviderModel(slug: label, name: label))
             }
             if let firstModel = exactProvider.models.first {
                 return (exactProvider, firstModel)

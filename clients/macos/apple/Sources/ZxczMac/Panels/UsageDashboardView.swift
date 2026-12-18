@@ -50,6 +50,7 @@ struct UsageDashboardView: View {
     @State private var totalSavings: Double = 0
     @State private var totalTokens: Int64 = 0
     @State private var totalSessions: Int = 0
+    @State private var loadTask: Task<Void, Never>?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -249,7 +250,12 @@ struct UsageDashboardView: View {
         }
         .background(theme.bgApp)
         .onAppear { loadUsage(awaitRefresh: false) }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+        }
         .onChange(of: window) { _, _ in loadUsage(awaitRefresh: false) }
+        .onChange(of: store.connectionGeneration) { _, _ in loadUsage(awaitRefresh: false) }
     }
 
     private func kpiCard(title: String, value: String, icon: String, tint: Color) -> some View {
@@ -269,8 +275,12 @@ struct UsageDashboardView: View {
     }
 
     private func loadUsage(awaitRefresh: Bool) {
+        loadTask?.cancel()
         isLoading = true
         errorMsg = nil
+        let envId = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        let shouldAwaitRefresh = awaitRefresh || modelRows.isEmpty
         let tzObj = SystemTimeFormatter.activeTimeZone
         var cal = Calendar.autoupdatingCurrent
         cal.timeZone = tzObj
@@ -283,15 +293,23 @@ struct UsageDashboardView: View {
         let untilDay = fmt.string(from: today)
         let tz = tzObj.identifier
 
-        Task {
+        loadTask = Task {
             do {
-                let res = try await store.callRpc("server.getUsageSummary", payload: [
-                    "sinceDay": sinceDay,
-                    "untilDay": untilDay,
-                    "timeZone": tz,
-                    "awaitRefresh": true,
-                    "provisional": false,
-                ])
+                let res = try await store.callRpc(
+                    "server.getUsageSummary",
+                    payload: [
+                        "sinceDay": sinceDay,
+                        "untilDay": untilDay,
+                        "timeZone": tz,
+                        "awaitRefresh": shouldAwaitRefresh,
+                        "provisional": false,
+                    ],
+                    environmentId: envId,
+                    on: gen
+                )
+                guard !Task.isCancelled,
+                      store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == envId else { return }
                 let buckets = res["buckets"] as? [[String: Any]] ?? []
                 var byModel: [String: (provider: String, model: String, inp: Int64, out: Int64, cache: Int64, cost: Double, save: Double, sess: Int)] = [:]
                 var byDay: [String: (cost: Double, tokens: Int64)] = [:]
@@ -353,10 +371,19 @@ struct UsageDashboardView: View {
                 }.sorted { $0.costUsd > $1.costUsd }
                 dayPoints = byDay.map { DayPoint(day: $0.key, costUsd: $0.value.cost, tokens: $0.value.tokens) }
                     .sorted { $0.day < $1.day }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled,
+                      store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == envId else { return }
                 errorMsg = ClientStore.friendlyError(error)
             }
-            isLoading = false
+            if !Task.isCancelled,
+               store.connectionGeneration == gen,
+               store.activeProfile?.environmentId == envId {
+                isLoading = false
+            }
         }
     }
 

@@ -1172,11 +1172,17 @@ struct SettingsView: View {
            let data = rawJson.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let instances = root["providerInstances"] as? [String: Any],
-           let inst = instances[provider.instanceId] as? [String: Any],
-           let mode = inst["quotaMode"] as? String,
-           supported.contains(mode)
+           let inst = instances[provider.instanceId] as? [String: Any]
         {
-            return mode
+            if let mode = inst["quotaMode"] as? String {
+                return supported.contains(mode) ? mode : "off"
+            }
+            if (provider.driver == "codex" || provider.driver == "claudeAgent"),
+               let endpoint = inst["linkedUsageSourceEndpoint"] as? String,
+               !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                return "linked_source"
+            }
         }
         if provider.driver == "antigravity" {
             return "off"

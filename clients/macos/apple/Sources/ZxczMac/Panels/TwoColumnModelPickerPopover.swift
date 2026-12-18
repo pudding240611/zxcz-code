@@ -7,6 +7,7 @@ struct TwoColumnModelPickerPopover: View {
     let currentProviderInstanceId: String?
     let currentModelLabel: String?
     var quotaAccounts: [FfiQuotaAccount] = []
+    var allProviderInstanceIds: Set<String> = []
     var onRefreshProviders: (() -> Void)? = nil
     let onSelect: (FfiProviderEntry, FfiProviderModel) -> Void
 
@@ -25,9 +26,12 @@ struct TwoColumnModelPickerPopover: View {
         guard let provider else { return quotaAccounts }
         let direct = quotaAccounts.filter { $0.accountId == provider.instanceId }
         if !direct.isEmpty { return direct }
-        let byDriver = quotaAccounts.filter { $0.driver == provider.driver }
-        if !byDriver.isEmpty { return byDriver }
-        return quotaAccounts
+        let knownInstanceIds = allProviderInstanceIds.isEmpty
+            ? Set(providers.map(\.instanceId))
+            : allProviderInstanceIds
+        return quotaAccounts.filter { acct in
+            acct.driver == provider.driver && !knownInstanceIds.contains(acct.accountId)
+        }
     }
 
     private func lowestRemainingPercent(for provider: FfiProviderEntry) -> Int? {
@@ -328,7 +332,9 @@ struct TwoColumnModelPickerPopover: View {
                             }
                             QuotaAccountRingsView(
                                 account: acct,
-                                showAccountHeader: visibleAccounts.count > 1 || acct.windows.allSatisfy { !$0.label.contains(" · ") },
+                                showAccountHeader: visibleAccounts.count > 1
+                                    || acct.accountId != activeProvider?.instanceId
+                                    || acct.windows.allSatisfy { !$0.label.contains(" · ") },
                                 compact: true
                             )
                         }

@@ -662,20 +662,23 @@ final class AppUpdater {
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
+        var req = URLRequest(url: url, timeoutInterval: 300)
+        req.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
+        let task = session.downloadTask(with: req)
+
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 guard delegate.installContinuation(cont) else {
+                    task.cancel()
                     session.invalidateAndCancel()
                     return
                 }
                 if Task.isCancelled {
+                    task.cancel()
                     session.invalidateAndCancel()
                     delegate.failIfNeeded(with: CancellationError())
                     return
                 }
-                var req = URLRequest(url: url, timeoutInterval: 300)
-                req.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
-                let task = session.downloadTask(with: req)
                 task.resume()
             }
         } onCancel: {
