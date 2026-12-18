@@ -79,6 +79,8 @@ pub struct ThreadMetadata {
     pub sequence: Option<u64>,
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
     pub model_label: Option<String>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
@@ -150,6 +152,8 @@ pub struct ThreadDetailViewModel {
     pub sequence: Option<u64>,
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
     pub model_label: Option<String>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
@@ -174,6 +178,7 @@ impl ThreadDetailViewModel {
             sequence: self.sequence,
             active_run_id: self.active_run_id.clone(),
             active_run_status: self.active_run_status.clone(),
+            provider_instance_id: self.provider_instance_id.clone(),
             model_label: self.model_label.clone(),
             runtime_mode: self.runtime_mode.clone(),
             interaction_mode: self.interaction_mode.clone(),
@@ -200,6 +205,7 @@ impl ThreadDetailViewModel {
             self.sequence = meta.sequence;
             self.active_run_id = meta.active_run_id.clone();
             self.active_run_status = meta.active_run_status.clone();
+            self.provider_instance_id = meta.provider_instance_id.clone();
             self.model_label = meta.model_label.clone();
             self.runtime_mode = meta.runtime_mode.clone();
             self.interaction_mode = meta.interaction_mode.clone();
@@ -984,6 +990,7 @@ impl ThreadStore {
                 sequence: self.last_sequence,
                 active_run_id: None,
                 active_run_status: None,
+                provider_instance_id: None,
                 model_label: None,
                 runtime_mode: None,
                 interaction_mode: None,
@@ -1003,6 +1010,11 @@ impl ThreadStore {
         let interaction_mode = str_field(&proj.thread, "interactionMode").map(ToString::to_string);
         let branch = str_field(&proj.thread, "branch").map(ToString::to_string);
         let worktree_path = str_field(&proj.thread, "worktreePath").map(ToString::to_string);
+        let provider_instance_id = proj
+            .thread
+            .get("modelSelection")
+            .and_then(|ms| str_field(ms, "instanceId").or_else(|| str_field(ms, "provider")))
+            .map(ToString::to_string);
         let model_label = proj
             .thread
             .get("modelSelection")
@@ -1162,6 +1174,7 @@ impl ThreadStore {
             sequence: self.last_sequence,
             active_run_id,
             active_run_status,
+            provider_instance_id,
             model_label,
             runtime_mode,
             interaction_mode,
@@ -1198,6 +1211,7 @@ impl ThreadStore {
             sequence: meta.sequence,
             active_run_id: meta.active_run_id,
             active_run_status: meta.active_run_status,
+            provider_instance_id: meta.provider_instance_id,
             model_label: meta.model_label,
             runtime_mode: meta.runtime_mode,
             interaction_mode: meta.interaction_mode,

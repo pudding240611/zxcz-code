@@ -4,6 +4,7 @@ import SwiftUI
 /// and an Antigravity-style expandable "View Usage" side panel.
 struct TwoColumnModelPickerPopover: View {
     let providers: [FfiProviderEntry]
+    let currentProviderInstanceId: String?
     let currentModelLabel: String?
     var quotaAccounts: [FfiQuotaAccount] = []
     var onRefreshProviders: (() -> Void)? = nil
@@ -34,6 +35,17 @@ struct TwoColumnModelPickerPopover: View {
         let windows = matched.flatMap(\.windows)
         guard !windows.isEmpty else { return nil }
         return windows.map { QuotaWindowFormatter.remainingPercent(from: $0.usedPercent) }.min()
+    }
+
+    private func isCurrentSelection(provider: FfiProviderEntry, model: FfiProviderModel) -> Bool {
+        if let currentId = currentProviderInstanceId, !currentId.isEmpty,
+           provider.instanceId != currentId {
+            return false
+        }
+        guard let label = currentModelLabel, !label.isEmpty else { return false }
+        return label == model.slug
+            || label == model.name
+            || label.hasSuffix("/\(model.slug)")
     }
 
     private var searchMatches: [(provider: FfiProviderEntry, model: FfiProviderModel)] {
@@ -96,8 +108,8 @@ struct TwoColumnModelPickerPopover: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(matches, id: \.model.slug) { item in
-                                let isCurrent = currentModelLabel == item.model.slug || currentModelLabel == item.model.name
+                            ForEach(Array(matches.enumerated()), id: \.offset) { _, item in
+                                let isCurrent = isCurrentSelection(provider: item.provider, model: item.model)
                                 Button {
                                     onSelect(item.provider, item.model)
                                 } label: {
@@ -175,9 +187,7 @@ struct TwoColumnModelPickerPopover: View {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 2) {
                                 ForEach(provider.models, id: \.slug) { model in
-                                    let isCurrent = currentModelLabel == model.slug
-                                        || currentModelLabel == model.name
-                                        || (currentModelLabel?.hasSuffix("/\(model.slug)") == true)
+                                    let isCurrent = isCurrentSelection(provider: provider, model: model)
                                     Button {
                                         onSelect(provider, model)
                                     } label: {
@@ -256,10 +266,14 @@ struct TwoColumnModelPickerPopover: View {
         .background(theme.bgApp)
         .onAppear {
             if selectedProviderId.isEmpty {
-                if let label = currentModelLabel,
-                   let match = providers.first(where: { p in
-                       p.models.contains(where: { $0.slug == label || $0.name == label || label.hasSuffix("/\($0.slug)") })
-                   }) {
+                if let currentId = currentProviderInstanceId,
+                   !currentId.isEmpty,
+                   providers.contains(where: { $0.instanceId == currentId }) {
+                    selectedProviderId = currentId
+                } else if let label = currentModelLabel,
+                          let match = providers.first(where: { p in
+                              p.models.contains(where: { $0.slug == label || $0.name == label || label.hasSuffix("/\($0.slug)") })
+                          }) {
                     selectedProviderId = match.instanceId
                 } else {
                     selectedProviderId = providers.first?.instanceId ?? ""

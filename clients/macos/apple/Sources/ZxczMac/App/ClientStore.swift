@@ -1285,6 +1285,7 @@ final class ClientStore {
         thread.sequence = meta.sequence
         thread.activeRunId = meta.activeRunId
         thread.activeRunStatus = meta.activeRunStatus
+        thread.providerInstanceId = meta.providerInstanceId
         thread.modelLabel = meta.modelLabel
         thread.runtimeMode = meta.runtimeMode
         thread.interactionMode = meta.interactionMode

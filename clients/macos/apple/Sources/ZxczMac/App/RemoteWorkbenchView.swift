@@ -496,6 +496,13 @@ private struct WorkspaceSessionPane: View {
     private var modelMenuPill: some View {
         let visit = draft.visit
         if isPrimary, let thread, let visit {
+            let activeSelection = currentProviderAndModel(for: thread)
+            let pillTitle: String = {
+                let modelText = activeSelection?.model.name ?? thread.modelLabel ?? "Select Model"
+                guard let provider = activeSelection?.provider else { return modelText }
+                let siblingCount = store.providers.filter { $0.enabled && $0.driver == provider.driver }.count
+                return siblingCount > 1 ? "\(provider.displayName) · \(modelText)" : modelText
+            }()
             Button {
                 showModelPopover.toggle()
             } label: {
@@ -503,7 +510,7 @@ private struct WorkspaceSessionPane: View {
                     Image(systemName: "cpu")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                    Text(thread.modelLabel ?? "Select Model")
+                    Text(pillTitle)
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                     Image(systemName: "chevron.up.chevron.down")
@@ -520,6 +527,7 @@ private struct WorkspaceSessionPane: View {
             .popover(isPresented: $showModelPopover, arrowEdge: .top) {
                 TwoColumnModelPickerPopover(
                     providers: store.providers.filter { $0.enabled && !$0.models.isEmpty },
+                    currentProviderInstanceId: thread.providerInstanceId,
                     currentModelLabel: thread.modelLabel,
                     quotaAccounts: store.quotaAccounts,
                     onRefreshProviders: { store.refreshServerProviders() },
@@ -662,9 +670,21 @@ private struct WorkspaceSessionPane: View {
 
     private func currentProviderAndModel(for thread: FfiThreadDetailViewModel) -> (provider: FfiProviderEntry, model: FfiProviderModel)? {
         let label = thread.modelLabel ?? ""
+        if let instanceId = thread.providerInstanceId,
+           !instanceId.isEmpty,
+           let exactProvider = store.providers.first(where: { $0.instanceId == instanceId }) {
+            if let exactModel = exactProvider.models.first(where: {
+                $0.slug == label || $0.name == label || label.hasSuffix("/\($0.slug)")
+            }) {
+                return (exactProvider, exactModel)
+            }
+            if let firstModel = exactProvider.models.first {
+                return (exactProvider, firstModel)
+            }
+        }
         for p in store.providers where p.enabled {
             for m in p.models {
-                if label.contains(m.slug) || label.contains(m.name) {
+                if label == m.slug || label == m.name || label.contains(m.slug) || label.contains(m.name) {
                     return (p, m)
                 }
             }
