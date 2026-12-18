@@ -504,3 +504,128 @@ it("reconcilePendingWork stays unsettled on mid-flight adoption and enforces exe
     expect(graceTracker.hasPendingStopWork(), kind).toBe(false);
   }
 });
+
+it("preserves monotonic grace deadlines on live transfer and rebases persisted deadlines after clock reset", async () => {
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
+  let virtualNow = SEVEN_DAYS_MS;
+  using _now = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+
+  const makeHealthyTracker = (graceMs = 2_000) => {
+    let probeHealthy = true;
+    const tracker = makeTracker(
+      async (method, rec) => {
+        if (method === "tools/list") return probeHealthy ? { tools: [] } : { is_error: true };
+        if (isListJobsCall(method, rec)) return textResult("No jobs.\n");
+        throw new Error(`Unexpected call: ${method}`);
+      },
+      { graceMs },
+    );
+    return {
+      tracker,
+      setProbeHealthy: (v: boolean) => {
+        probeHealthy = v;
+      },
+    };
+  };
+
+  // Live in-process transfers preserve original monotonic deadlines without extending grace.
+  for (const kind of ["execute", "mutation"] as const) {
+    virtualNow = SEVEN_DAYS_MS;
+    const { tracker: liveSrc } = makeHealthyTracker(2_000);
+    const slot = await liveSrc.acquireWriteSlot(kind, 1_000);
+    expect(slot.ok).toBe(true);
+    if (!slot.ok) return;
+    if (kind === "execute") liveSrc.endExecute(slot.seq, true);
+    else liveSrc.endMutation(slot.seq, true);
+    const liveSnapshot = liveSrc.exportPendingState();
+
+    virtualNow = SEVEN_DAYS_MS + 1_500;
+    const { tracker: liveDst } = makeHealthyTracker(2_000);
+    liveDst.adoptPendingState(liveSnapshot);
+    virtualNow = SEVEN_DAYS_MS + 1_999;
+    expect((await liveDst.reconcilePendingWork()).confirmed, `live-${kind}-before`).toBe(false);
+    virtualNow = SEVEN_DAYS_MS + 2_001;
+    expect(await liveDst.reconcilePendingWork(), `live-${kind}-after`).toEqual(settled());
+    expect(liveDst.hasPendingStopWork(), `live-${kind}-done`).toBe(false);
+  }
+
+  // Persisted JSON snapshots after 7-day uptime rebase onto the restarted process's clock.
+  for (const kind of ["execute", "mutation"] as const) {
+    virtualNow = SEVEN_DAYS_MS;
+    const { tracker: pre } = makeHealthyTracker(2_000);
+    const slot = await pre.acquireWriteSlot(kind, 1_000);
+    expect(slot.ok).toBe(true);
+    if (!slot.ok) return;
+    if (kind === "execute") pre.endExecute(slot.seq, true);
+    else pre.endMutation(slot.seq, true);
+
+    virtualNow = SEVEN_DAYS_MS + 1_500;
+    const persisted = JSON.parse(JSON.stringify(pre.exportPendingState()));
+
+    virtualNow = 100;
+    const { tracker: post } = makeHealthyTracker(2_000);
+    post.adoptPendingState(persisted);
+    expect((await post.reconcilePendingWork()).confirmed, `json-${kind}-start`).toBe(false);
+    virtualNow = 599;
+    expect((await post.reconcilePendingWork()).confirmed, `json-${kind}-before`).toBe(false);
+    virtualNow = 601;
+    expect(await post.reconcilePendingWork(), `json-${kind}-after`).toEqual(settled());
+    expect(post.hasPendingStopWork(), `json-${kind}-done`).toBe(false);
+  }
+
+  // Overlapping execute dispatches after 7-day uptime + clock reset get one fresh grace window.
+  virtualNow = SEVEN_DAYS_MS;
+  const { tracker: overlapSrc } = makeHealthyTracker(2_000);
+  const firstSlot = await overlapSrc.acquireWriteSlot("execute", 1_000);
+  expect(firstSlot.ok).toBe(true);
+  if (!firstSlot.ok) return;
+  overlapSrc.endExecute(firstSlot.seq, true);
+  virtualNow = SEVEN_DAYS_MS + 1_999;
+  expect((await overlapSrc.acquireWriteSlot("execute", 1_000)).ok).toBe(true);
+  const overlapPersisted = JSON.parse(JSON.stringify(overlapSrc.exportPendingState()));
+
+  virtualNow = 100;
+  const { tracker: overlapDst } = makeHealthyTracker(2_000);
+  overlapDst.adoptPendingState(overlapPersisted);
+  expect((await overlapDst.reconcilePendingWork()).confirmed).toBe(false);
+  virtualNow = 2_099;
+  expect((await overlapDst.reconcilePendingWork()).confirmed).toBe(false);
+  virtualNow = 2_101;
+  expect(await overlapDst.reconcilePendingWork()).toEqual(settled());
+  expect(overlapDst.hasPendingStopWork()).toBe(false);
+
+  // Legacy persisted raw performance.now() deadlines without remaining-ms also rebase safely.
+  virtualNow = 100;
+  const { tracker: legacyDst } = makeHealthyTracker(2_000);
+  legacyDst.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: true,
+    uncertainExecuteDeadlineMs: SEVEN_DAYS_MS + 2_000,
+    uncertainMutation: true,
+    uncertainMutationDeadlineMs: SEVEN_DAYS_MS + 2_000,
+  });
+  virtualNow = 2_099;
+  expect((await legacyDst.reconcilePendingWork()).confirmed).toBe(false);
+  virtualNow = 2_101;
+  expect(await legacyDst.reconcilePendingWork()).toEqual(settled());
+  expect(legacyDst.hasPendingStopWork()).toBe(false);
+
+  // Grace already elapsed at export time still requires a healthy probe even at clock 0.
+  virtualNow = SEVEN_DAYS_MS;
+  const { tracker: expiredSrc } = makeHealthyTracker(2_000);
+  const expiredSlot = await expiredSrc.acquireWriteSlot("execute", 1_000);
+  expect(expiredSlot.ok).toBe(true);
+  if (!expiredSlot.ok) return;
+  expiredSrc.endExecute(expiredSlot.seq, true);
+  virtualNow = SEVEN_DAYS_MS + 5_000;
+  const expiredPersisted = JSON.parse(JSON.stringify(expiredSrc.exportPendingState()));
+
+  virtualNow = 0;
+  const { tracker: expiredDst, setProbeHealthy } = makeHealthyTracker(2_000);
+  setProbeHealthy(false);
+  expiredDst.adoptPendingState(expiredPersisted);
+  expect((await expiredDst.reconcilePendingWork()).confirmed).toBe(false);
+  setProbeHealthy(true);
+  expect(await expiredDst.reconcilePendingWork()).toEqual(settled());
+  expect(expiredDst.hasPendingStopWork()).toBe(false);
+});

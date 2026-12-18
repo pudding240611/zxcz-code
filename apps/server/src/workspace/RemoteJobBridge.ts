@@ -20,9 +20,11 @@ export interface RemotePendingWorkState {
   readonly uncertainExecute: boolean;
   readonly hasInFlightExecute?: boolean | undefined;
   readonly uncertainExecuteDeadlineMs?: number | undefined;
+  readonly uncertainExecuteGraceRemainingMs?: number | undefined;
   readonly uncertainMutation?: boolean | undefined;
   readonly hasInFlightMutation?: boolean | undefined;
   readonly uncertainMutationDeadlineMs?: number | undefined;
+  readonly uncertainMutationGraceRemainingMs?: number | undefined;
   readonly inFlightExecutes?: ReadonlyArray<Promise<void>> | undefined;
   readonly inFlightMutations?: ReadonlyArray<Promise<void>> | undefined;
 }
@@ -67,6 +69,15 @@ const MUTATION_DEADLINE_SYMBOL = Symbol("RemoteMutationDeadlineMs");
 const EXECUTE_DEADLINE_SYMBOL = Symbol("RemoteExecuteDeadlineMs");
 const TRANSIENT_CONTROL_TRANSPORT_SYMBOL = Symbol("RemoteTransientControlTransportError");
 const SESSION_EXPIRED_CONTROL_SYMBOL = Symbol("RemoteSessionExpiredControlError");
+const LIVE_PENDING_STATE_DEADLINES = new WeakMap<
+  RemotePendingWorkState,
+  {
+    readonly uncertainExecuteGracePending: boolean;
+    readonly uncertainExecuteDeadlineMs: number;
+    readonly uncertainMutation: boolean;
+    readonly uncertainMutationDeadlineMs: number;
+  }
+>();
 
 export function markTransientControlTransportError(error: unknown): Error {
   const wrapped =
@@ -2432,13 +2443,26 @@ export function createRemoteJobTracker(input: {
   let fenced = false;
   let uncertainExecute = false;
   let uncertainExecuteGeneration = 0;
+  let uncertainExecuteGracePending = false;
   let uncertainExecuteDeadlineMs = 0;
   const markUncertainExecute = () => {
     uncertainExecute = true;
     uncertainExecuteGeneration += 1;
   };
+  const armExecuteGrace = (deadlineMs: number) => {
+    uncertainExecuteDeadlineMs = uncertainExecuteGracePending
+      ? Math.max(uncertainExecuteDeadlineMs, deadlineMs)
+      : deadlineMs;
+    uncertainExecuteGracePending = true;
+  };
   let uncertainMutation = false;
   let uncertainMutationDeadlineMs = 0;
+  const armMutationGrace = (deadlineMs: number) => {
+    uncertainMutationDeadlineMs = uncertainMutation
+      ? Math.max(uncertainMutationDeadlineMs, deadlineMs)
+      : deadlineMs;
+    uncertainMutation = true;
+  };
   let inFlightStop: Promise<RemoteStopResult> | undefined;
   let inFlightReconcile: Promise<RemoteStopResult> | undefined;
 
@@ -2499,7 +2523,7 @@ export function createRemoteJobTracker(input: {
     return { ok: true, seq, epoch };
   };
 
-  const hasPendingExecuteGrace = () => uncertainExecuteDeadlineMs > 0;
+  const hasPendingExecuteGrace = () => uncertainExecuteGracePending;
   const hasUnsettledExecutes = () => activeExecutes.size > 0 || inheritedExecutes.size > 0;
   const hasUnsettledMutations = () => activeMutations.size > 0 || inheritedMutations.size > 0;
   const currentInFlightPromises = (): ReadonlyArray<Promise<void>> => [
@@ -3436,7 +3460,8 @@ export function createRemoteJobTracker(input: {
     }
     const unsettledExecutes = currentInFlightPromises();
     const unsettledMutations = currentInFlightMutations();
-    return {
+    const now = performance.now();
+    const exported: RemotePendingWorkState = {
       activeJobIds,
       ...(ownedJobIds.size > 0 ? { ownedJobIds: Array.from(ownedJobIds) } : {}),
       ...(confirmedProjectJobIds.size > 0
@@ -3448,16 +3473,32 @@ export function createRemoteJobTracker(input: {
       uncertainExecute:
         uncertainExecute || unsettledExecutes.length > 0 || hasPendingExecuteGrace(),
       ...(unsettledExecutes.length > 0 ? { hasInFlightExecute: true } : {}),
-      ...(uncertainExecuteDeadlineMs > 0
-        ? { uncertainExecuteDeadlineMs }
+      ...(hasPendingExecuteGrace()
+        ? {
+            uncertainExecuteDeadlineMs,
+            uncertainExecuteGraceRemainingMs: Math.max(0, uncertainExecuteDeadlineMs - now),
+          }
         : uncertainExecute && unsettledExecutes.length === 0
           ? { uncertainExecuteDeadlineMs: 0 }
           : {}),
-      ...(uncertainMutation ? { uncertainMutation: true, uncertainMutationDeadlineMs } : {}),
+      ...(uncertainMutation
+        ? {
+            uncertainMutation: true,
+            uncertainMutationDeadlineMs,
+            uncertainMutationGraceRemainingMs: Math.max(0, uncertainMutationDeadlineMs - now),
+          }
+        : {}),
       ...(unsettledMutations.length > 0 ? { hasInFlightMutation: true } : {}),
       ...(unsettledExecutes.length > 0 ? { inFlightExecutes: unsettledExecutes } : {}),
       ...(unsettledMutations.length > 0 ? { inFlightMutations: unsettledMutations } : {}),
     };
+    LIVE_PENDING_STATE_DEADLINES.set(exported, {
+      uncertainExecuteGracePending,
+      uncertainExecuteDeadlineMs,
+      uncertainMutation,
+      uncertainMutationDeadlineMs,
+    });
+    return exported;
   };
 
   const adoptPendingState = (state: RemotePendingWorkState): void => {
@@ -3490,43 +3531,53 @@ export function createRemoteJobTracker(input: {
       (pending): pending is Promise<void> =>
         typeof (pending as { then?: unknown } | null)?.then === "function",
     );
-    if (
+    const liveDeadlines = LIVE_PENDING_STATE_DEADLINES.get(state);
+    const now = performance.now();
+    const clampRemainingGrace = (remainingMs: number, maxGraceMs: number) =>
+      Number.isFinite(remainingMs) ? Math.min(Math.max(0, remainingMs), maxGraceMs) : maxGraceMs;
+
+    if (liveDeadlines) {
+      if (liveDeadlines.uncertainExecuteGracePending) {
+        markUncertainExecute();
+        armExecuteGrace(liveDeadlines.uncertainExecuteDeadlineMs);
+      } else if (state.uncertainExecute) {
+        markUncertainExecute();
+      }
+    } else if (typeof state.uncertainExecuteGraceRemainingMs === "number") {
+      markUncertainExecute();
+      armExecuteGrace(
+        now + clampRemainingGrace(state.uncertainExecuteGraceRemainingMs, executeRecoveryGraceMs),
+      );
+    } else if (
       typeof state.uncertainExecuteDeadlineMs === "number" &&
       state.uncertainExecuteDeadlineMs > 0
     ) {
+      // Persisted performance.now() deadlines come from a previous process clock; rebase on restart.
       markUncertainExecute();
-      uncertainExecuteDeadlineMs = Math.max(
-        uncertainExecuteDeadlineMs,
-        state.uncertainExecuteDeadlineMs,
-      );
+      armExecuteGrace(now + executeRecoveryGraceMs);
     } else if (state.uncertainExecute) {
       markUncertainExecute();
       if (state.uncertainExecuteDeadlineMs === undefined && liveInFlightExecutes.length === 0) {
-        uncertainExecuteDeadlineMs = Math.max(
-          uncertainExecuteDeadlineMs,
-          performance.now() + executeRecoveryGraceMs,
-        );
+        armExecuteGrace(now + executeRecoveryGraceMs);
       }
     }
     if (state.hasInFlightExecute && liveInFlightExecutes.length === 0) {
       markUncertainExecute();
-      uncertainExecuteDeadlineMs = Math.max(
-        uncertainExecuteDeadlineMs,
-        performance.now() + executeRecoveryGraceMs,
+      armExecuteGrace(now + executeRecoveryGraceMs);
+    }
+
+    if (liveDeadlines?.uncertainMutation) {
+      armMutationGrace(liveDeadlines.uncertainMutationDeadlineMs);
+    } else if (state.uncertainMutation) {
+      armMutationGrace(
+        typeof state.uncertainMutationGraceRemainingMs === "number"
+          ? now +
+              clampRemainingGrace(state.uncertainMutationGraceRemainingMs, mutationRecoveryGraceMs)
+          : now + mutationRecoveryGraceMs,
       );
     }
-    if (
-      state.uncertainMutation ||
-      (state.hasInFlightMutation && liveInFlightMutations.length === 0)
-    ) {
-      uncertainMutation = true;
-      uncertainMutationDeadlineMs = Math.max(
-        uncertainMutationDeadlineMs,
-        state.uncertainMutationDeadlineMs ?? 0,
-        state.hasInFlightMutation && liveInFlightMutations.length === 0
-          ? performance.now() + mutationRecoveryGraceMs
-          : (state.uncertainMutationDeadlineMs ?? performance.now() + mutationRecoveryGraceMs),
-      );
+    if (state.hasInFlightMutation && liveInFlightMutations.length === 0) {
+      armMutationGrace(now + mutationRecoveryGraceMs);
     }
     for (const rawPending of liveInFlightExecutes) {
       if (inheritedExecutes.has(rawPending)) continue;
@@ -3544,8 +3595,7 @@ export function createRemoteJobTracker(input: {
               ? ((reason as Record<symbol, number>)[EXECUTE_DEADLINE_SYMBOL] ?? 0)
               : 0;
           markUncertainExecute();
-          uncertainExecuteDeadlineMs = Math.max(
-            uncertainExecuteDeadlineMs,
+          armExecuteGrace(
             inheritedDeadline > 0 ? inheritedDeadline : performance.now() + executeRecoveryGraceMs,
           );
           inheritedExecutes.delete(rawPending);
@@ -3566,9 +3616,7 @@ export function createRemoteJobTracker(input: {
             typeof (reason as Record<symbol, unknown>)[MUTATION_DEADLINE_SYMBOL] === "number"
               ? ((reason as Record<symbol, number>)[MUTATION_DEADLINE_SYMBOL] ?? 0)
               : 0;
-          uncertainMutation = true;
-          uncertainMutationDeadlineMs = Math.max(
-            uncertainMutationDeadlineMs,
+          armMutationGrace(
             inheritedDeadline > 0 ? inheritedDeadline : performance.now() + mutationRecoveryGraceMs,
           );
           inheritedMutations.delete(rawPending);
@@ -3720,7 +3768,7 @@ export function createRemoteJobTracker(input: {
     const needDiscovery = hadUncertainExecute || unverifiedActiveIds.size > 0;
     let discoveryFailed = false;
     let discoveryConfirmedAfterSettle = !needDiscovery;
-    let lastCleanDiscoveryStartedAtMs = 0;
+    let lastCleanDiscoveryStartedAtMs = -Infinity;
     let lastCleanDiscoveryEpoch = 0;
     let scanUncertainGeneration = -1;
     if (needDiscovery) {
@@ -3798,17 +3846,20 @@ export function createRemoteJobTracker(input: {
       if (performance.now() < uncertainExecuteDeadlineMs) return false;
       if (!hasBudget()) return false;
       const snapshotDeadlineMs = uncertainExecuteDeadlineMs;
+      const snapshotGeneration = uncertainExecuteGeneration;
       if (!(await probeRunnerControl(boundedTimeoutMs(3_000), stopControlOptions))) {
         return false;
       }
       if (
         hasUnsettledExecutes() ||
         uncertainExecuteDeadlineMs !== snapshotDeadlineMs ||
+        uncertainExecuteGeneration !== snapshotGeneration ||
         lastCleanDiscoveryStartedAtMs < uncertainExecuteDeadlineMs ||
         performance.now() < uncertainExecuteDeadlineMs
       ) {
         return false;
       }
+      uncertainExecuteGracePending = false;
       uncertainExecuteDeadlineMs = 0;
       return true;
     };
@@ -4319,7 +4370,7 @@ export function createRemoteJobTracker(input: {
       if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
         const deadline = performance.now() + executeRecoveryGraceMs;
         markUncertainExecute();
-        uncertainExecuteDeadlineMs = Math.max(uncertainExecuteDeadlineMs, deadline);
+        armExecuteGrace(deadline);
         const err = new Error("Remote command execution was interrupted or timed out.");
         Object.defineProperty(err, EXECUTE_DEADLINE_SYMBOL, { value: deadline });
         entry.reject(err);
@@ -4333,8 +4384,7 @@ export function createRemoteJobTracker(input: {
       activeMutations.delete(tokenSeq);
       if (transportFailed) {
         const deadline = performance.now() + mutationRecoveryGraceMs;
-        uncertainMutation = true;
-        uncertainMutationDeadlineMs = Math.max(uncertainMutationDeadlineMs, deadline);
+        armMutationGrace(deadline);
         const err = new Error("Remote file mutation failed or timed out.");
         Object.defineProperty(err, MUTATION_DEADLINE_SYMBOL, { value: deadline });
         entry.reject(err);
