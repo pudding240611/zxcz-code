@@ -126,6 +126,12 @@ final class MacPreferences {
     var timestampFormat: MacTimestampFormat {
         didSet { defaults.set(timestampFormat.rawValue, forKey: "mac.timestampFormat") }
     }
+    var autoCheckAppUpdates: Bool {
+        didSet { defaults.set(autoCheckAppUpdates, forKey: "mac.autoCheckAppUpdates") }
+    }
+    var updateGitHubRepo: String {
+        didSet { defaults.set(updateGitHubRepo, forKey: "mac.updateGitHubRepo") }
+    }
 
     private init() {
         let modeRaw = defaults.string(forKey: "mac.appearanceMode") ?? MacAppearanceMode.dark.rawValue
@@ -156,6 +162,10 @@ final class MacPreferences {
 
         let timeRaw = defaults.string(forKey: "mac.timestampFormat") ?? MacTimestampFormat.relative.rawValue
         self.timestampFormat = MacTimestampFormat(rawValue: timeRaw) ?? .relative
+
+        self.autoCheckAppUpdates = defaults.object(forKey: "mac.autoCheckAppUpdates") as? Bool ?? true
+        let storedRepo = defaults.string(forKey: "mac.updateGitHubRepo")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.updateGitHubRepo = (storedRepo?.isEmpty == false ? storedRepo! : "pudding240611/zxcz-code")
     }
 
     func resetToDefaults() {
@@ -173,5 +183,7 @@ final class MacPreferences {
         followUpBehavior = .steer
         toolCallVisibility = .showAll
         timestampFormat = .relative
+        autoCheckAppUpdates = true
+        updateGitHubRepo = "pudding240611/zxcz-code"
     }
 }

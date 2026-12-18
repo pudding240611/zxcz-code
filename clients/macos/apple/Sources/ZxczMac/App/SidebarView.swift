@@ -334,6 +334,36 @@ struct SidebarView: View {
                 .padding(.bottom, 12)
             }
 
+            if let release = AppUpdater.shared.availableRelease {
+                Button {
+                    AppUpdater.shared.showUpdateSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.accent)
+                        Text("Update \(release.displayVersion)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.accent.opacity(0.32), lineWidth: 0.7)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
+            }
+
             // 4. Bottom Docked Profile / Server Utility Bar
             HStack(spacing: 8) {
                 Button {

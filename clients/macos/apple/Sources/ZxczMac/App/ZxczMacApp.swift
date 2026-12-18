@@ -43,12 +43,26 @@ struct ZxczMacApp: App {
                     NSApplication.shared.applicationIconImage = icon
                 }
                 ModernScrollbarsManager.shared.installIfNeeded()
+                AppUpdater.shared.checkInBackgroundIfDue()
                 if case .idle = startup.phase { await openLocalCache() }
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { AppUpdater.shared.showUpdateSheet },
+                    set: { AppUpdater.shared.showUpdateSheet = $0 }
+                )
+            ) {
+                AppUpdateSheet()
             }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1360, height: 840)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    AppUpdater.shared.checkForUpdates(interactive: true)
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Thread") {
                     store?.quickCreateThread()

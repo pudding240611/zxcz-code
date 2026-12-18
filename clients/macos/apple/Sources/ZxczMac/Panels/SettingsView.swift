@@ -538,6 +538,48 @@ struct SettingsView: View {
                 }
             }
 
+            sectionHeader("macOS App Updates", subtitle: "Automatic updates from GitHub Releases (SHA-256 verified).")
+
+            settingsCard {
+                let updater = AppUpdater.shared
+                settingsRow(
+                    "Current Version",
+                    subtitle: updater.availableRelease.map { "Update available: \($0.displayVersion)" } ?? updater.currentDisplayVersion
+                ) {
+                    HStack(spacing: 8) {
+                        if let release = updater.availableRelease {
+                            Button("Update to \(release.displayVersion)") {
+                                updater.showUpdateSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        Button(updater.phase == .checking ? "Checking…" : "Check Now") {
+                            updater.checkForUpdates(interactive: true)
+                        }
+                        .controlSize(.small)
+                        .disabled(updater.phase == .checking)
+                    }
+                }
+
+                Divider().opacity(0.5)
+
+                settingsRow("Check for Updates Automatically", subtitle: "Silently check GitHub Releases every 6 hours on launch.") {
+                    Toggle("", isOn: $prefs.autoCheckAppUpdates)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+
+                Divider().opacity(0.5)
+
+                settingsRow("GitHub Release Repository", subtitle: "owner/repo hosting macos-v* releases.") {
+                    TextField("pudding240611/zxcz-code", text: $prefs.updateGitHubRepo)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 220)
+                }
+            }
+
             settingsCard {
                 settingsRow("Desktop Notifications", subtitle: "Alert on approvals, input requests, and finished background runs.") {
                     Toggle("", isOn: $prefs.enableDesktopNotifications)
