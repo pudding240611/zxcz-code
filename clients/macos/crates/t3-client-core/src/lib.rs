@@ -637,13 +637,19 @@ pub trait StreamEventCallback: Send + Sync {
     fn on_closed(&self, reason: Option<String>);
 }
 
+enum StreamSlot {
+    Pending,
+    Active(tokio::sync::oneshot::Sender<()>),
+    Cancelled,
+}
+
 #[derive(uniffi::Object)]
 pub struct T3ClientCore {
     runtime: tokio::runtime::Runtime,
     cache: Arc<Mutex<CacheStore>>,
     render_cache: Mutex<RenderCache>,
     session: Mutex<Option<ActiveSession>>,
-    streams: Arc<Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>>,
+    streams: Arc<Mutex<std::collections::HashMap<u64, StreamSlot>>>,
     next_stream_id: std::sync::atomic::AtomicU64,
 }
 
@@ -849,8 +855,10 @@ impl T3ClientCore {
 
     pub fn disconnect(&self) {
         if let Ok(mut streams) = self.streams.lock() {
-            for (_, cancel_tx) in streams.drain() {
-                let _ = cancel_tx.send(());
+            for (_, slot) in streams.drain() {
+                if let StreamSlot::Active(cancel_tx) = slot {
+                    let _ = cancel_tx.send(());
+                }
             }
         }
         if let Ok(mut session) = self.session.lock()
@@ -1178,6 +1186,8 @@ impl T3ClientCore {
         }
         let patch: serde_json::Value = serde_json::from_str(&patch_json)
             .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        t3_wire::validate_server_settings_patch(&patch)
+            .map_err(|message| CoreError::InvalidArgument { message })?;
         let res = self.runtime.block_on(handle.call_rpc(
             methods::SERVER_UPDATE_SETTINGS,
             serde_json::json!({ "patch": patch }),
@@ -1323,28 +1333,92 @@ impl T3ClientCore {
         Ok(())
     }
 
-    pub fn open_stream_json(
-        &self,
-        environment_id: String,
-        method: String,
-        payload_json: String,
-        callback: Box<dyn StreamEventCallback>,
-    ) -> Result<u64, CoreError> {
-        let (active_env, handle) = self.active_env_and_handle()?;
-        if active_env != environment_id {
-            return Err(CoreError::NotConnected);
-        }
-        let payload: serde_json::Value = serde_json::from_str(&payload_json)
-            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
-        let mut stream = self.runtime.block_on(handle.open_stream(&method, payload))?;
+    pub fn reserve_stream_id(&self) -> Result<u64, CoreError> {
         let stream_id = self
             .next_stream_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut guard = self.streams.lock().map_err(lock_err)?;
+        guard.insert(stream_id, StreamSlot::Pending);
+        Ok(stream_id)
+    }
+
+    pub fn open_stream_with_id_json(
+        &self,
+        stream_id: u64,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+        callback: Box<dyn StreamEventCallback>,
+    ) -> Result<(), CoreError> {
         {
+            let guard = self.streams.lock().map_err(lock_err)?;
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {}
+                Some(StreamSlot::Cancelled) | None => {
+                    drop(guard);
+                    if let Ok(mut g) = self.streams.lock() {
+                        g.remove(&stream_id);
+                    }
+                    return Ok(());
+                }
+                Some(StreamSlot::Active(_)) => {
+                    return Err(CoreError::InvalidArgument {
+                        message: "Stream ID is already active".to_string(),
+                    });
+                }
+            }
+        }
+        let (active_env, handle) = match self.active_env_and_handle() {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(err);
+            }
+        };
+        if active_env != environment_id {
+            if let Ok(mut g) = self.streams.lock() {
+                g.remove(&stream_id);
+            }
+            return Err(CoreError::NotConnected);
+        }
+        let payload: serde_json::Value = match serde_json::from_str(&payload_json) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(CoreError::InvalidArgument { message: e.to_string() });
+            }
+        };
+        let mut stream = match self.runtime.block_on(handle.open_stream(&method, payload)) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(err.into());
+            }
+        };
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancelled_during_open = {
             let mut guard = self.streams.lock().map_err(lock_err)?;
-            guard.insert(stream_id, cancel_tx);
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {
+                    guard.insert(stream_id, StreamSlot::Active(cancel_tx));
+                    false
+                }
+                _ => {
+                    guard.remove(&stream_id);
+                    true
+                }
+            }
+        };
+        if cancelled_during_open {
+            self.runtime.block_on(stream.interrupt());
+            return Ok(());
         }
         let streams = Arc::clone(&self.streams);
         self.runtime.spawn(async move {
@@ -1375,14 +1449,34 @@ impl T3ClientCore {
             }
             callback.on_closed(reason);
         });
+        Ok(())
+    }
+
+    pub fn open_stream_json(
+        &self,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+        callback: Box<dyn StreamEventCallback>,
+    ) -> Result<u64, CoreError> {
+        let stream_id = self.reserve_stream_id()?;
+        self.open_stream_with_id_json(stream_id, environment_id, method, payload_json, callback)?;
         Ok(stream_id)
     }
 
     pub fn close_stream(&self, stream_id: u64) {
-        if let Ok(mut guard) = self.streams.lock()
-            && let Some(cancel_tx) = guard.remove(&stream_id)
-        {
-            let _ = cancel_tx.send(());
+        if let Ok(mut guard) = self.streams.lock() {
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {
+                    guard.insert(stream_id, StreamSlot::Cancelled);
+                }
+                Some(StreamSlot::Active(_)) => {
+                    if let Some(StreamSlot::Active(cancel_tx)) = guard.remove(&stream_id) {
+                        let _ = cancel_tx.send(());
+                    }
+                }
+                Some(StreamSlot::Cancelled) | None => {}
+            }
         }
     }
 
@@ -1870,7 +1964,7 @@ mod tests {
     fn disconnect_cancels_active_stream_handles() {
         let core = T3ClientCore::new_in_memory().unwrap();
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-        core.streams.lock().unwrap().insert(99, tx);
+        core.streams.lock().unwrap().insert(99, StreamSlot::Active(tx));
         core.disconnect();
         assert!(core.streams.lock().unwrap().is_empty());
         assert!(rx.try_recv().is_ok());

@@ -128,6 +128,14 @@ struct TerminalDrawerView: View {
         .onChange(of: attachKey) { _, _ in
             attachTerminal()
         }
+        .onChange(of: store.connectionState) { oldState, newState in
+            if case .live = newState {
+                if case .live = oldState { return }
+                attachTerminal()
+            } else {
+                controller.detach()
+            }
+        }
     }
 
     private var headerBar: some View {

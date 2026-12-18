@@ -1,5 +1,35 @@
 import SwiftUI
 
+enum ServerResponseStreamingMode: String, CaseIterable, Identifiable, Codable {
+    case turn
+    case paragraph
+
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .turn: return "Turn"
+        case .paragraph: return "Paragraph"
+        }
+    }
+}
+
+enum ServerRuntimeMode: String, CaseIterable, Identifiable, Codable {
+    case approvalRequired = "approval-required"
+    case autoAcceptEdits = "auto-accept-edits"
+    case auto = "auto"
+    case fullAccess = "full-access"
+
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .approvalRequired: return "Approval Required"
+        case .autoAcceptEdits: return "Auto-accept Edits"
+        case .auto: return "Auto"
+        case .fullAccess: return "Full Access"
+        }
+    }
+}
+
 enum SettingsSection: String, CaseIterable, Identifiable {
     // macOS local client settings
     case macAppearance
@@ -369,12 +399,35 @@ struct SettingsView: View {
             } else if !store.hasLoadedServerSettingsForActiveProfile {
                 serverLoadingNotice
             } else {
+                if !store.canEditServerSettings, let reason = store.serverSettingsWriteDisabledReason {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
                 settingsCard {
                     settingsRow("Response Streaming", subtitle: "How assistant text streams to clients.") {
-                        Picker("", selection: serverStringBinding("responseStreamingMode", fallback: "paragraph")) {
-                            Text("Paragraph").tag("paragraph")
-                            Text("Character").tag("character")
-                            Text("Off").tag("off")
+                        Picker("", selection: Binding<ServerResponseStreamingMode>(
+                            get: {
+                                ServerResponseStreamingMode(rawValue: serverSettings.string("responseStreamingMode", fallback: "paragraph")) ?? .paragraph
+                            },
+                            set: { mode in
+                                guard store.canEditServerSettings else { return }
+                                store.updateServerSettings(patch: ["responseStreamingMode": mode.rawValue])
+                            }
+                        )) {
+                            ForEach(ServerResponseStreamingMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
                         }
                         .labelsHidden()
                         .frame(width: 140)
@@ -383,11 +436,18 @@ struct SettingsView: View {
                     Divider().opacity(0.5)
 
                     settingsRow("Default Runtime Mode", subtitle: "Approval policy for newly created threads.") {
-                        Picker("", selection: serverStringBinding("defaultRuntimeMode", fallback: "full-access")) {
-                            Text("Approval Required").tag("approval-required")
-                            Text("Auto-accept Edits").tag("auto-accept-edits")
-                            Text("Auto").tag("auto")
-                            Text("Full Access").tag("full-access")
+                        Picker("", selection: Binding<ServerRuntimeMode>(
+                            get: {
+                                ServerRuntimeMode(rawValue: serverSettings.string("defaultRuntimeMode", fallback: "full-access")) ?? .fullAccess
+                            },
+                            set: { mode in
+                                guard store.canEditServerSettings else { return }
+                                store.updateServerSettings(patch: ["defaultRuntimeMode": mode.rawValue])
+                            }
+                        )) {
+                            ForEach(ServerRuntimeMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
                         }
                         .labelsHidden()
                         .frame(width: 165)

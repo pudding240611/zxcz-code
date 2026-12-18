@@ -1013,6 +1013,56 @@ pub fn optimization_proposals_list_payload(
     obj
 }
 
+pub const RESPONSE_STREAMING_MODES: &[&str] = &["turn", "paragraph"];
+pub const RUNTIME_MODES: &[&str] = &[
+    "approval-required",
+    "auto-accept-edits",
+    "auto",
+    "full-access",
+];
+pub const AGENT_FEEDBACK_MODES: &[&str] = &["off", "on-request", "auto"];
+
+/// Validates known enum fields in a `server.updateSettings` patch against the contract literals.
+pub fn validate_server_settings_patch(patch: &Value) -> Result<(), String> {
+    let Some(obj) = patch.as_object() else {
+        return Err("Server settings patch must be a JSON object.".to_string());
+    };
+    if let Some(v) = obj.get("responseStreamingMode") {
+        let Some(s) = v.as_str() else {
+            return Err("responseStreamingMode must be a string.".to_string());
+        };
+        if !RESPONSE_STREAMING_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid responseStreamingMode '{s}'; expected one of: {}",
+                RESPONSE_STREAMING_MODES.join(", ")
+            ));
+        }
+    }
+    if let Some(v) = obj.get("defaultRuntimeMode") {
+        let Some(s) = v.as_str() else {
+            return Err("defaultRuntimeMode must be a string.".to_string());
+        };
+        if !RUNTIME_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid defaultRuntimeMode '{s}'; expected one of: {}",
+                RUNTIME_MODES.join(", ")
+            ));
+        }
+    }
+    if let Some(v) = obj.get("agentFeedbackMode") {
+        let Some(s) = v.as_str() else {
+            return Err("agentFeedbackMode must be a string.".to_string());
+        };
+        if !AGENT_FEEDBACK_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid agentFeedbackMode '{s}'; expected one of: {}",
+                AGENT_FEEDBACK_MODES.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn optimization_proposals_triage_payload(
     project_id: &str,
     proposal_id: &str,
@@ -1161,5 +1211,23 @@ mod tests {
         assert_eq!(val["threadId"], "t-wt");
         assert_eq!(val["requestId"], "req-9");
         assert_eq!(val.as_object().map(serde_json::Map::len), Some(4));
+    }
+
+    #[test]
+    fn validates_server_settings_patch_enums() {
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "turn",
+            "defaultRuntimeMode": "full-access",
+            "agentFeedbackMode": "on-request"
+        })).is_ok());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "paragraph"
+        })).is_ok());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "character"
+        })).is_err());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "defaultRuntimeMode": "invalid-mode"
+        })).is_err());
     }
 }

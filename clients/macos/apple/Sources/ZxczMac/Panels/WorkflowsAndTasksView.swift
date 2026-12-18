@@ -14,11 +14,16 @@ struct WorkflowsView: View {
     }
 
     @State private var items: [WorkflowItem] = []
-    @State private var isLoading = true
-    @State private var errorMsg: String?
-    @State private var streamId: UInt64?
+    @State private var streamController = ManagedStreamController()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+    private var isLive: Bool {
+        if case .live = store.connectionState { return true }
+        return false
+    }
+    private var connectionKey: String {
+        "\(store.connectionGeneration.uuidString):\(store.activeProfile?.environmentId ?? "")"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,10 +42,10 @@ struct WorkflowsView: View {
 
             Divider().opacity(0.6)
 
-            if isLoading && items.isEmpty {
+            if streamController.isLoading && items.isEmpty {
                 ProgressView("Loading workflows…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let errorMsg, items.isEmpty {
+            } else if let errorMsg = streamController.errorMsg, items.isEmpty {
                 ContentUnavailableView("Workflows Unavailable", systemImage: "flowchart", description: Text(errorMsg))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if items.isEmpty {
@@ -97,7 +102,14 @@ struct WorkflowsView: View {
         }
         .background(theme.bgApp)
         .onAppear { startStream() }
-        .onDisappear { stopStream() }
+        .onDisappear { streamController.stop() }
+        .onChange(of: connectionKey) { _, _ in
+            items = []
+            startStream()
+        }
+        .onChange(of: isLive) { _, live in
+            streamController.handleConnectionStateChanged(isLive: live)
+        }
     }
 
     private func wfColor(_ status: String) -> Color {
@@ -110,58 +122,21 @@ struct WorkflowsView: View {
     }
 
     private func restartStream() {
-        stopStream()
         startStream()
     }
 
     private func startStream() {
-        guard let env = store.activeProfile?.environmentId else {
-            isLoading = false
-            return
-        }
-        isLoading = true
-        errorMsg = nil
-        let core = store.core
-        let bridge = P1StreamBridge(
-            onEvent: { json in
-                DispatchQueue.main.async {
-                    handleEvent(json)
-                }
-            },
-            onClosed: { reason in
-                DispatchQueue.main.async {
-                    isLoading = false
-                    if let reason { errorMsg = reason }
-                }
-            }
-        )
-        Task.detached(priority: .userInitiated) {
-            do {
-                let id = try core.openStreamJson(
-                    environmentId: env,
-                    method: "workflows.subscribe",
-                    payloadJson: "{}",
-                    callback: bridge
-                )
-                await MainActor.run { streamId = id }
-            } catch {
-                await MainActor.run {
-                    isLoading = false
-                    errorMsg = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func stopStream() {
-        if let id = streamId {
-            streamId = nil
-            store.core.closeStream(streamId: id)
+        streamController.start(
+            transport: CoreManagedStreamTransport(core: store.core),
+            environmentId: store.activeProfile?.environmentId,
+            method: "workflows.subscribe",
+            payloadJson: "{}"
+        ) { json in
+            handleEvent(json)
         }
     }
 
     private func handleEvent(_ raw: String) {
-        isLoading = false
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let rawRuns = (obj["runs"] as? [[String: Any]]) ?? (obj["items"] as? [[String: Any]])
@@ -192,11 +167,16 @@ struct ScheduledTasksView: View {
     }
 
     @State private var items: [TaskItem] = []
-    @State private var isLoading = true
-    @State private var errorMsg: String?
-    @State private var streamId: UInt64?
+    @State private var streamController = ManagedStreamController()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+    private var isLive: Bool {
+        if case .live = store.connectionState { return true }
+        return false
+    }
+    private var connectionKey: String {
+        "\(store.connectionGeneration.uuidString):\(store.activeProfile?.environmentId ?? "")"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -215,10 +195,10 @@ struct ScheduledTasksView: View {
 
             Divider().opacity(0.6)
 
-            if isLoading && items.isEmpty {
+            if streamController.isLoading && items.isEmpty {
                 ProgressView("Loading scheduled tasks…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let errorMsg, items.isEmpty {
+            } else if let errorMsg = streamController.errorMsg, items.isEmpty {
                 ContentUnavailableView("Scheduled Tasks Unavailable", systemImage: "clock", description: Text(errorMsg))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if items.isEmpty {
@@ -286,60 +266,32 @@ struct ScheduledTasksView: View {
         }
         .background(theme.bgApp)
         .onAppear { startStream() }
-        .onDisappear { stopStream() }
+        .onDisappear { streamController.stop() }
+        .onChange(of: connectionKey) { _, _ in
+            items = []
+            startStream()
+        }
+        .onChange(of: isLive) { _, live in
+            streamController.handleConnectionStateChanged(isLive: live)
+        }
     }
 
     private func restartStream() {
-        stopStream()
         startStream()
     }
 
     private func startStream() {
-        guard let env = store.activeProfile?.environmentId else {
-            isLoading = false
-            return
-        }
-        isLoading = true
-        errorMsg = nil
-        let core = store.core
-        let bridge = P1StreamBridge(
-            onEvent: { json in
-                DispatchQueue.main.async { handleEvent(json) }
-            },
-            onClosed: { reason in
-                DispatchQueue.main.async {
-                    isLoading = false
-                    if let reason { errorMsg = reason }
-                }
-            }
-        )
-        Task.detached(priority: .userInitiated) {
-            do {
-                let id = try core.openStreamJson(
-                    environmentId: env,
-                    method: "scheduledTasks.subscribe",
-                    payloadJson: "{}",
-                    callback: bridge
-                )
-                await MainActor.run { streamId = id }
-            } catch {
-                await MainActor.run {
-                    isLoading = false
-                    errorMsg = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func stopStream() {
-        if let id = streamId {
-            streamId = nil
-            store.core.closeStream(streamId: id)
+        streamController.start(
+            transport: CoreManagedStreamTransport(core: store.core),
+            environmentId: store.activeProfile?.environmentId,
+            method: "scheduledTasks.subscribe",
+            payloadJson: "{}"
+        ) { json in
+            handleEvent(json)
         }
     }
 
     private func handleEvent(_ raw: String) {
-        isLoading = false
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let rawTasks = (obj["tasks"] as? [[String: Any]]) ?? (obj["items"] as? [[String: Any]])
@@ -359,15 +311,49 @@ struct ScheduledTasksView: View {
     }
 }
 
-private final class P1StreamBridge: StreamEventCallback, @unchecked Sendable {
-    let onEvent: @Sendable (String) -> Void
-    let onClosedCallback: @Sendable (String?) -> Void
+private final class CoreManagedStreamTransport: ManagedStreamTransport, @unchecked Sendable {
+    private let core: T3ClientCore
 
-    init(onEvent: @escaping @Sendable (String) -> Void, onClosed: @escaping @Sendable (String?) -> Void) {
-        self.onEvent = onEvent
-        self.onClosedCallback = onClosed
+    init(core: T3ClientCore) {
+        self.core = core
     }
 
-    func onEventJson(eventJson: String) { onEvent(eventJson) }
-    func onClosed(reason: String?) { onClosedCallback(reason) }
+    func reserveStreamId() throws -> UInt64 {
+        try core.reserveStreamId()
+    }
+
+    func openStreamWithId(
+        streamId: UInt64,
+        environmentId: String,
+        method: String,
+        payloadJson: String,
+        onEvent: @escaping @Sendable (String) -> Void,
+        onClosed: @escaping @Sendable (String?) -> Void
+    ) throws {
+        let bridge = CallbackBridge(onEvent: onEvent, onClosed: onClosed)
+        try core.openStreamWithIdJson(
+            streamId: streamId,
+            environmentId: environmentId,
+            method: method,
+            payloadJson: payloadJson,
+            callback: bridge
+        )
+    }
+
+    func closeStream(streamId: UInt64) {
+        core.closeStream(streamId: streamId)
+    }
+
+    private final class CallbackBridge: StreamEventCallback, @unchecked Sendable {
+        let onEvent: @Sendable (String) -> Void
+        let onClosedCallback: @Sendable (String?) -> Void
+
+        init(onEvent: @escaping @Sendable (String) -> Void, onClosed: @escaping @Sendable (String?) -> Void) {
+            self.onEvent = onEvent
+            self.onClosedCallback = onClosed
+        }
+
+        func onEventJson(eventJson: String) { onEvent(eventJson) }
+        func onClosed(reason: String?) { onClosedCallback(reason) }
+    }
 }
