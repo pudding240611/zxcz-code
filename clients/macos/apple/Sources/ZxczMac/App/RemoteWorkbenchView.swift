@@ -247,6 +247,18 @@ private struct WorkspaceSessionPane: View {
                 .help("Toggle Remote Terminal (⌘J)")
             }
 
+            if thread != nil, let checkoutCwd = store.workspaceRoot(for: threadId) {
+                let row = store.sidebar.threads.first(where: { $0.id == threadId })
+                let effectiveCwd = row?.worktreePath.flatMap { $0.isEmpty ? nil : $0 } ?? checkoutCwd
+                GitActionsMenu(
+                    cwd: effectiveCwd,
+                    threadId: threadId,
+                    projectId: row?.projectId,
+                    initialBranch: row?.branch,
+                    onMutated: { refreshDiff() }
+                )
+            }
+
             if thread != nil {
                 Button {
                     showThreadFamilySheet = true

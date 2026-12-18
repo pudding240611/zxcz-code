@@ -107,6 +107,7 @@ final class ClientStore {
     var newThreadDefaultProjectId: String? = nil
     var showNewProjectSheet: Bool = false
     var showCommandPalette: Bool = false
+    var showQuickSwitcher: Bool = false
     var showDiffInspector: Bool = false
     var showControlCenter: Bool = false
     var controlCenterTab: ControlCenterTab = .quota

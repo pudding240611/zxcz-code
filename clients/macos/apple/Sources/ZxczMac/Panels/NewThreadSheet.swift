@@ -4,7 +4,22 @@ struct NewThreadSheet: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
+    enum WorkspaceMode: String, CaseIterable, Identifiable {
+        case local = "Local"
+        case newWorktree = "New Worktree"
+        case existingWorktree = "Existing Worktree"
+        var id: Self { self }
+    }
+
     @State private var projectId: String = ""
+    @State private var workspaceMode: WorkspaceMode = .local
+    @State private var baseRef: String = ""
+    @State private var newBranchName: String = ""
+    @State private var existingWorktreePath: String = ""
+    @State private var availableRefs: [GitRefItem] = []
+    @State private var isLoadingRefs: Bool = false
+    @State private var refsWarning: String? = nil
+
     @State private var providerInstanceId: String = ""
     @State private var modelSlug: String = ""
     @State private var interactionMode: String = "default"
@@ -22,6 +37,18 @@ struct NewThreadSheet: View {
         enabledProviders.first(where: { $0.instanceId == providerInstanceId }) ?? enabledProviders.first
     }
 
+    private var selectedProject: FfiProjectRow? {
+        store.sidebar.projects.first(where: { $0.id == projectId })
+    }
+
+    private var projectExistingWorktrees: [String] {
+        let paths = store.sidebar.threads
+            .filter { $0.projectId == projectId && !$0.archived }
+            .compactMap(\.worktreePath)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return Array(Set(paths)).sorted()
+    }
+
     var body: some View {
         let generation = store.connectionGeneration
         VStack(alignment: .leading, spacing: 14) {
@@ -32,6 +59,53 @@ struct NewThreadSheet: View {
                 Picker("Project", selection: $projectId) {
                     ForEach(store.sidebar.projects.filter { !$0.archived }, id: \.id) { p in
                         Text(p.title).tag(p.id)
+                    }
+                }
+                .onChange(of: projectId) { _, _ in
+                    loadProjectRefs()
+                }
+
+                Picker("Workspace", selection: $workspaceMode) {
+                    ForEach(WorkspaceMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if let refsWarning, workspaceMode != .local {
+                    Label(refsWarning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if workspaceMode == .newWorktree {
+                    HStack {
+                        Picker("Base Branch", selection: $baseRef) {
+                            if availableRefs.isEmpty {
+                                Text(isLoadingRefs ? "Loading branches…" : "Unavailable").tag("")
+                            } else {
+                                ForEach(availableRefs) { ref in
+                                    Text(ref.isRemote ? "\(ref.name) (remote)" : ref.name).tag(ref.name)
+                                }
+                            }
+                        }
+                        if isLoadingRefs {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    TextField("New branch name (optional)", text: $newBranchName, prompt: Text("Auto-generated if empty"))
+                        .font(.system(.body, design: .monospaced))
+                } else if workspaceMode == .existingWorktree {
+                    if projectExistingWorktrees.isEmpty {
+                        Text("No active worktrees found in this project.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker("Worktree", selection: $existingWorktreePath) {
+                            ForEach(projectExistingWorktrees, id: \.self) { path in
+                                Text((path as NSString).lastPathComponent).tag(path)
+                            }
+                        }
                     }
                 }
 
@@ -81,11 +155,11 @@ struct NewThreadSheet: View {
                 Button("Create Thread") { create(on: generation) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(isCreating || projectId.isEmpty || selectedProvider == nil || modelSlug.isEmpty)
+                    .disabled(!canCreate)
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 520)
         .onDisappear { work?.cancel() }
         .onAppear {
             if let preset = store.newThreadDefaultProjectId,
@@ -99,6 +173,62 @@ struct NewThreadSheet: View {
                 providerInstanceId = first.instanceId
                 modelSlug = first.models.first?.slug ?? ""
             }
+            loadProjectRefs()
+        }
+    }
+
+    private var canCreate: Bool {
+        guard !isCreating, !projectId.isEmpty, selectedProvider != nil, !modelSlug.isEmpty else {
+            return false
+        }
+        switch workspaceMode {
+        case .local:
+            return true
+        case .newWorktree:
+            return !baseRef.isEmpty && refsWarning == nil
+        case .existingWorktree:
+            return !existingWorktreePath.isEmpty
+        }
+    }
+
+    private func loadProjectRefs() {
+        availableRefs = []
+        baseRef = ""
+        refsWarning = nil
+        existingWorktreePath = projectExistingWorktrees.first ?? ""
+        guard let cwd = selectedProject?.workspaceRoot, !cwd.isEmpty else {
+            refsWarning = "This project has no local workspace root for branch/worktree selection."
+            return
+        }
+        isLoadingRefs = true
+        Task {
+            do {
+                let res = try await store.callRpc("vcs.listRefs", payload: [
+                    "cwd": cwd,
+                    "refKind": "all",
+                ])
+                let rawRefs = res["refs"] as? [[String: Any]] ?? []
+                let parsed: [GitRefItem] = rawRefs.compactMap { item in
+                    guard let name = item["name"] as? String else { return nil }
+                    return GitRefItem(
+                        name: name,
+                        current: (item["current"] as? Bool) ?? false,
+                        isDefault: (item["isDefault"] as? Bool) ?? false,
+                        isRemote: (item["isRemote"] as? Bool) ?? false
+                    )
+                }
+                availableRefs = parsed
+                baseRef = parsed.first(where: { $0.isDefault && !$0.isRemote })?.name
+                    ?? parsed.first(where: { $0.current })?.name
+                    ?? parsed.first?.name
+                    ?? ""
+                if parsed.isEmpty {
+                    refsWarning = "No Git branches found in \(cwd). Worktree creation is unavailable."
+                }
+            } catch {
+                refsWarning = "Git branch discovery unavailable for this workspace: \(error.localizedDescription)"
+            }
+            isLoadingRefs = false
         }
     }
 
@@ -110,16 +240,56 @@ struct NewThreadSheet: View {
         work = Task {
             guard !Task.isCancelled, generation == store.connectionGeneration else { return }
             do {
-                try await store.launchNewThread(
-                    on: generation, projectId: projectId,
-                    title: "New thread",
-                    providerInstanceId: provider.instanceId,
-                    driver: provider.driver,
-                    model: modelSlug,
-                    runtimeMode: runtimeMode,
-                    interactionMode: interactionMode,
-                    initialMessage: prompt.isEmpty ? nil : prompt
-                )
+                if workspaceMode == .local {
+                    try await store.launchNewThread(
+                        on: generation, projectId: projectId,
+                        title: "New thread",
+                        providerInstanceId: provider.instanceId,
+                        driver: provider.driver,
+                        model: modelSlug,
+                        runtimeMode: runtimeMode,
+                        interactionMode: interactionMode,
+                        initialMessage: prompt.isEmpty ? nil : prompt
+                    )
+                } else {
+                    var strategy: [String: Any]
+                    if workspaceMode == .newWorktree {
+                        strategy = ["type": "worktree", "baseRef": baseRef]
+                        let trimmedBranch = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedBranch.isEmpty {
+                            strategy["branch"] = trimmedBranch
+                        }
+                    } else {
+                        strategy = ["type": "existing_worktree", "worktreePath": existingWorktreePath]
+                    }
+                    var payload: [String: Any] = [
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "creationSource": "desktop",
+                        "projectId": projectId,
+                        "title": "New thread",
+                        "generateTitle": true,
+                        "modelSelection": [
+                            "provider": provider.driver,
+                            "instanceId": provider.instanceId,
+                            "model": modelSlug,
+                        ],
+                        "runtimeMode": runtimeMode,
+                        "interactionMode": interactionMode,
+                        "workspaceStrategy": strategy,
+                    ]
+                    if !prompt.isEmpty {
+                        payload["initialMessage"] = [
+                            "messageId": "msg:\(UUID().uuidString.lowercased())",
+                            "text": prompt,
+                            "attachments": [],
+                        ]
+                    }
+                    let res = try await store.callRpc("orchestration.launchThread", payload: payload)
+                    if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
+                        store.mainDestination = .chat
+                        store.selectThread(newTid)
+                    }
+                }
                 guard !Task.isCancelled, generation == store.connectionGeneration else { return }
                 dismiss()
             } catch {

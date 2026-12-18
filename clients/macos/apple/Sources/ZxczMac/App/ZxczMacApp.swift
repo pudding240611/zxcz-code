@@ -47,6 +47,12 @@ struct ZxczMacApp: App {
 
                 Divider()
 
+                Button("Quick Switcher (Search Threads)...") {
+                    store?.showQuickSwitcher = true
+                }
+                .keyboardShortcut("p", modifiers: .command)
+                .disabled(store == nil)
+
                 Button("Command Palette...") {
                     store?.showCommandPalette = true
                 }
@@ -234,6 +240,9 @@ private struct MainContentView: View {
         }
         .sheet(isPresented: $bindable.showCommandPalette) {
             CommandPaletteView().environment(store)
+        }
+        .sheet(isPresented: $bindable.showQuickSwitcher) {
+            QuickSwitcherView().environment(store)
         }
         .sheet(isPresented: $bindable.showDiffInspector) {
             DiffInspectorView().environment(store)
