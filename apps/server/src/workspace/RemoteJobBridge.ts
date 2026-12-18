@@ -2483,6 +2483,7 @@ export function createRemoteJobTracker(input: {
   const allocateWriteSlot = (
     kind: "mutation" | "execute",
   ): { readonly ok: true; readonly seq: number; readonly epoch: number } => {
+    invalidateInFlightReconcile();
     if (kind === "mutation") {
       const seq = ++nextMutationSeq;
       let resolve!: () => void;
@@ -3787,7 +3788,7 @@ export function createRemoteJobTracker(input: {
           const unsettledBeforeInitialDiscovery = hasUnsettledExecutes();
           const initialScanEpoch = currentExecuteEpoch;
           const initialScanStartedAtMs = performance.now();
-          scanUncertainGeneration = uncertainExecuteGeneration;
+          const initialScanGeneration = uncertainExecuteGeneration;
           const runningList = await listProjectJobsForStop(4_000);
           discoveryFailed = !runningList.available || !runningList.ok || runningList.truncated;
           if (discoveryFailed) {
@@ -3801,6 +3802,7 @@ export function createRemoteJobTracker(input: {
               initialScanStartedAtMs,
             );
             lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, initialScanEpoch);
+            scanUncertainGeneration = Math.max(scanUncertainGeneration, initialScanGeneration);
           }
           if (runningList.available && runningList.ok) {
             for (const id of runningList.ids) {
@@ -3819,6 +3821,7 @@ export function createRemoteJobTracker(input: {
               const settledBeforeRescan = !hasUnsettledExecutes();
               const rescanEpoch = currentExecuteEpoch;
               const rescanStartedAtMs = performance.now();
+              const rescanGeneration = uncertainExecuteGeneration;
               const postSettle = await listProjectJobsForStop(3_000);
               discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
               if (discoveryFailed) {
@@ -3832,6 +3835,7 @@ export function createRemoteJobTracker(input: {
                   rescanStartedAtMs,
                 );
                 lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, rescanEpoch);
+                scanUncertainGeneration = Math.max(scanUncertainGeneration, rescanGeneration);
               }
               if (postSettle.available && postSettle.ok) {
                 for (const id of postSettle.ids) {
@@ -4013,6 +4017,7 @@ export function createRemoteJobTracker(input: {
           const recheckEpoch = currentExecuteEpoch;
           const unsettledBeforeRecheck = hasUnsettledExecutes();
           const recheckStartedAtMs = performance.now();
+          const recheckGeneration = uncertainExecuteGeneration;
           const recheck = await listProjectJobsForStop(3_000);
           if (!recheck.available || !recheck.ok) {
             discoveryFailed = true;
@@ -4039,6 +4044,9 @@ export function createRemoteJobTracker(input: {
                   recheckStartedAtMs,
                 );
                 lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, recheckEpoch);
+                if (needDiscovery && discoveryConfirmedAfterSettle && !discoveryFailed) {
+                  scanUncertainGeneration = Math.max(scanUncertainGeneration, recheckGeneration);
+                }
               }
               const stillRunning = new Set(recheck.ids);
               for (const jobId of actionableStillUnconfirmed) {
@@ -4057,6 +4065,13 @@ export function createRemoteJobTracker(input: {
         }
         return { hasStopTool: true, newlyDiscoveredIds };
       };
+
+      const isUncertaintyCoveredByCleanScan = () =>
+        !uncertainExecute ||
+        (needDiscovery &&
+          discoveryConfirmedAfterSettle &&
+          !discoveryFailed &&
+          uncertainExecuteGeneration === scanUncertainGeneration);
 
       if (!observeOnly && targets.size === 0) {
         if (hasUnsettledExecutes()) {
@@ -4082,6 +4097,26 @@ export function createRemoteJobTracker(input: {
         if (uncertainMutation) {
           await tryRecoverUncertainMutation();
         }
+        if (hasUnsettledExecutes()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote command execution is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (hasUnsettledMutations()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote file mutation is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
         if (uncertainMutation) {
           return {
             attempted: true,
@@ -4092,7 +4127,10 @@ export function createRemoteJobTracker(input: {
             ),
           };
         }
-        if (needDiscovery && (discoveryFailed || !discoveryConfirmedAfterSettle)) {
+        if (
+          (needDiscovery && (discoveryFailed || !discoveryConfirmedAfterSettle)) ||
+          !isUncertaintyCoveredByCleanScan()
+        ) {
           return {
             attempted: true,
             confirmed: false,
@@ -4105,6 +4143,36 @@ export function createRemoteJobTracker(input: {
         if (hasPendingExecuteGrace()) {
           await tryRecoverInterruptedExecuteGrace();
         }
+        if (hasUnsettledExecutes()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote command execution is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (hasUnsettledMutations()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote file mutation is still in flight; could not confirm workspace is idle.",
+            ),
+          };
+        }
+        if (uncertainMutation) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote file mutation did not confirm completion; could not confirm workspace is idle.",
+            ),
+          };
+        }
         if (hasPendingExecuteGrace()) {
           return {
             attempted: true,
@@ -4115,7 +4183,20 @@ export function createRemoteJobTracker(input: {
             ),
           };
         }
-        if (!needDiscovery || (discoveryConfirmedAfterSettle && !discoveryFailed)) {
+        if (
+          (needDiscovery && (discoveryFailed || !discoveryConfirmedAfterSettle)) ||
+          !isUncertaintyCoveredByCleanScan()
+        ) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote runner could not confirm whether the interrupted command left a running job.",
+            ),
+          };
+        }
+        if (!needDiscovery || isUncertaintyCoveredByCleanScan()) {
           clearDisprovenUnverifiedIds(lastCleanDiscoveryEpoch);
         }
         if (unverifiedActiveIds.size > 0) {
@@ -4128,9 +4209,33 @@ export function createRemoteJobTracker(input: {
             ),
           };
         }
-        if (hadUncertainExecute) {
+        const lateActiveIds = new Set<string>(contradictedJobIds);
+        for (const [id, st] of jobs.entries()) {
+          if (st === "active") lateActiveIds.add(id);
+        }
+        if (lateActiveIds.size > 0) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              `Remote runner did not confirm stop for ${lateActiveIds.size} job(s): ${Array.from(lateActiveIds).join(", ")}.`,
+            ),
+          };
+        }
+        if (hadUncertainExecute && isUncertaintyCoveredByCleanScan()) {
           uncertainExecute = false;
           lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
+        }
+        if (hasPendingStopWork()) {
+          return {
+            attempted: true,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: safeDetail(
+              "Remote runner could not confirm whether the interrupted command left a running job.",
+            ),
+          };
         }
         return {
           attempted: needDiscovery || hadPendingMutation,
@@ -4182,6 +4287,7 @@ export function createRemoteJobTracker(input: {
           const settledBeforeRescan = !hasUnsettledExecutes();
           const rescanEpoch = currentExecuteEpoch;
           const rescanStartedAtMs = performance.now();
+          const rescanGeneration = uncertainExecuteGeneration;
           const postSettle = await listProjectJobsForStop(3_000);
           discoveryFailed = !postSettle.available || !postSettle.ok || postSettle.truncated;
           if (discoveryFailed) {
@@ -4195,6 +4301,7 @@ export function createRemoteJobTracker(input: {
               rescanStartedAtMs,
             );
             lastCleanDiscoveryEpoch = Math.max(lastCleanDiscoveryEpoch, rescanEpoch);
+            scanUncertainGeneration = Math.max(scanUncertainGeneration, rescanGeneration);
           }
           if (postSettle.available && postSettle.ok && postSettle.ids.length > 0) {
             for (const id of postSettle.ids) {
@@ -4224,39 +4331,28 @@ export function createRemoteJobTracker(input: {
       ) {
         await tryRecoverInterruptedExecuteGrace();
       }
-      if (
-        !hasPendingExecuteGrace() &&
-        (!needDiscovery || (discoveryConfirmedAfterSettle && !discoveryFailed))
-      ) {
+      if (!hasPendingExecuteGrace() && (!needDiscovery || isUncertaintyCoveredByCleanScan())) {
         clearDisprovenUnverifiedIds(lastCleanDiscoveryEpoch);
       }
 
-      if (observeOnly) {
-        for (const [id, state] of jobs.entries()) {
-          if (state === "active" && !unconfirmedIds.has(id) && !unverifiedActiveIds.has(id)) {
-            confirmedIds.delete(id);
-            if (isVerifiedControlJob(id)) {
-              unconfirmedIds.add(id);
-              observedActiveIds.add(id);
-            } else {
-              unverifiedActiveIds.add(id);
-            }
+      for (const [id, state] of jobs.entries()) {
+        if (state === "active" && !unconfirmedIds.has(id) && !unverifiedActiveIds.has(id)) {
+          confirmedIds.delete(id);
+          if (isVerifiedControlJob(id)) {
+            unconfirmedIds.add(id);
+            if (observeOnly) observedActiveIds.add(id);
+          } else {
+            unverifiedActiveIds.add(id);
           }
         }
-        for (const id of contradictedJobIds) {
-          confirmedIds.delete(id);
-          unconfirmedIds.add(id);
-        }
+      }
+      for (const id of contradictedJobIds) {
+        confirmedIds.delete(id);
+        unconfirmedIds.add(id);
       }
 
       const stoppedJobIds = Array.from(confirmedIds);
-      const allUncertainResolved = observeOnly
-        ? !uncertainExecute ||
-          (needDiscovery &&
-            discoveryConfirmedAfterSettle &&
-            !discoveryFailed &&
-            uncertainExecuteGeneration === scanUncertainGeneration)
-        : !needDiscovery || discoveryConfirmedAfterSettle;
+      const allUncertainResolved = isUncertaintyCoveredByCleanScan();
       if (
         unconfirmedIds.size === 0 &&
         unverifiedActiveIds.size === 0 &&
@@ -4271,7 +4367,7 @@ export function createRemoteJobTracker(input: {
           uncertainExecute = false;
           lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
         }
-        if (!observeOnly || !hasPendingStopWork()) {
+        if (!hasPendingStopWork()) {
           return {
             attempted: !observeOnly || targets.size > 0 || needDiscovery || hadPendingMutation,
             confirmed: true,

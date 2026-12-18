@@ -422,9 +422,11 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
   await gP.in.promise;
   g1.out.resolve(); // Older ov1 returns "running" while ov2 is mid-probe; must invalidate ov2 cache & fail confirmation.
   await ov1;
+  const ov3 = ov.reconcilePendingWork();
+  expect(ov3).not.toBe(ov2);
   gP.out.resolve();
   expect(await ov2).toMatchObject({ confirmed: false });
-  expect(await ov.reconcilePendingWork()).toMatchObject({ confirmed: false });
+  expect(await ov3).toMatchObject({ confirmed: false });
   expect(overlapCalls).toBe(3);
 
   // Concurrent stopJobs returning late malformed/failed discovery after reconcile confirmed terminal state.
@@ -476,4 +478,44 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
   expect(disc.hasPendingStopWork()).toBe(true);
   expect(await disc.reconcilePendingWork()).toMatchObject({ confirmed: false });
   expect(lStep).toBe(3);
+
+  // Stale stop discovery must not clear newer uncertainty introduced while stopJobs awaits probe (without and with a known job).
+  for (const withKnownJob of [false, true]) {
+    let sList = 0;
+    let blockSp = true;
+    const sp = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
+    const st = makeMock({
+      stop: () => txt("stopped\n"),
+      observe: (ids) => txt(ids.map((id) => obs(id, "completed")).join("\n")),
+      list: () => {
+        sList += 1;
+        return sList === 1 ? txt("No jobs.\n") : json({ nextCursor: "c2", jobs: [] });
+      },
+      probe: async () => {
+        if (blockSp) {
+          blockSp = false;
+          sp.in.resolve();
+          await sp.out.promise;
+        }
+        return { tools: [] };
+      },
+    }).tracker;
+    st.adoptPendingState({
+      activeJobIds: withKnownJob ? ["wc_job_k"] : [],
+      ownedJobIds: withKnownJob ? ["wc_job_k"] : undefined,
+      uncertainExecute: true,
+      uncertainExecuteDeadlineMs: 0,
+      uncertainMutation: true,
+      uncertainMutationGraceRemainingMs: 1,
+    });
+    now += 100;
+    const stopRun = st.stopJobs();
+    await sp.in.promise;
+    expect((await st.reconcilePendingWork()).confirmed).toBe(false);
+    sp.out.resolve();
+    expect((await stopRun).confirmed).toBe(false);
+    expect(st.hasPendingStopWork()).toBe(true);
+    expect((await st.reconcilePendingWork()).attempted).toBe(true);
+    expect(sList).toBe(3);
+  }
 });
