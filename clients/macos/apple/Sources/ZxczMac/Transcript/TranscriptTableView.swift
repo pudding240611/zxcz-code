@@ -37,17 +37,16 @@ struct TranscriptTableView: View, Equatable {
         return lhs.rowStore == nil && rhs.rowStore == nil && lhs.staticRows == rhs.staticRows
     }
 
+    private func makeRenderMarkdown() -> (String, String) -> [FfiRenderedBlock] {
+        if let customRenderMarkdown { return customRenderMarkdown }
+        if let core { return { id, text in core.renderMarkdown(itemId: id, markdown: text) } }
+        return { _, _ in [] }
+    }
+
     var body: some View {
         let storeRevision = rowStore?.mutationRevision ?? 0
         let isEmpty = rowStore?.rows.isEmpty ?? (staticRows?.isEmpty ?? true)
-        let renderFn: (String, String) -> [FfiRenderedBlock]
-        if let customRenderMarkdown {
-            renderFn = customRenderMarkdown
-        } else if let core {
-            renderFn = { id, text in core.renderMarkdown(itemId: id, markdown: text) }
-        } else {
-            renderFn = { _, _ in [] }
-        }
+        let renderFn = makeRenderMarkdown()
 
         ZStack(alignment: .bottomTrailing) {
             TranscriptTableRepresentable(
@@ -1191,8 +1190,8 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         guard inserted else { return }
 
         let renderFn = renderMarkdown
-        let cache = renderCache
-        prepQueue.async { [weak self, prepState, markdownLock] in
+        let rawHighlights = renderCache.rawHighlights
+        prepQueue.async { [weak self, prepState, markdownLock, rawHighlights] in
             prepState.lock.lock()
             let gate = prepState.testGate
             prepState.lock.unlock()
@@ -1232,7 +1231,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                         let hk = TranscriptCodeHighlightKey(
                             language: lang, codeHash: TranscriptRowDiff.hashString(normalized), isDark: isDark
                         )
-                        if highlights[hk] == nil && cache.peekRawHighlight(for: hk) == nil {
+                        if highlights[hk] == nil && rawHighlights.peek(for: hk) == nil {
                             highlights[hk] = CodeSyntaxHighlighter.highlight(normalized, language: lang, colorScheme: scheme)
                         }
                     }
@@ -1242,7 +1241,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 let hk = TranscriptCodeHighlightKey(
                     language: highlightLanguage, codeHash: TranscriptRowDiff.hashString(normalized), isDark: isDark
                 )
-                if cache.peekRawHighlight(for: hk) == nil {
+                if rawHighlights.peek(for: hk) == nil {
                     highlights[hk] = CodeSyntaxHighlighter.highlight(normalized, language: highlightLanguage, colorScheme: scheme)
                 }
             }

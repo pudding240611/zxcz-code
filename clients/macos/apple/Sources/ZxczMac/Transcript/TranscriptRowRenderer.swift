@@ -273,6 +273,40 @@ struct TranscriptCodeHighlightKey: Hashable {
     let isDark: Bool
 }
 
+/// Thread-safe lock-protected LRU cache of off-main syntax highlight outputs shared with background preparation.
+final class TranscriptRawHighlightStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private let lru: TranscriptLRUCache<TranscriptCodeHighlightKey, AttributedString>
+
+    init(capacity: Int) {
+        self.lru = TranscriptLRUCache(capacity: capacity)
+    }
+
+    func get(for key: TranscriptCodeHighlightKey) -> AttributedString? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lru.get(key)
+    }
+
+    func peek(for key: TranscriptCodeHighlightKey) -> AttributedString? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lru.peek(key)
+    }
+
+    func store(_ value: AttributedString, for key: TranscriptCodeHighlightKey) {
+        lock.lock()
+        _ = lru.set(value, for: key)
+        lock.unlock()
+    }
+
+    func remove(_ key: TranscriptCodeHighlightKey) {
+        lock.lock()
+        _ = lru.remove(key)
+        lock.unlock()
+    }
+}
+
 /// Bounded O(1) LRU cache for built assistant segments, per-segment heights, off-main parsed blocks, and highlighted code blocks.
 /// Streaming updates replace the previous revision for the same `itemId` rather than filling slots with dead snapshots.
 final class TranscriptRenderCache {
@@ -320,8 +354,7 @@ final class TranscriptRenderCache {
     private var activeBlocksKeyByItemId: [String: BlocksKey] = [:]
     private let codeLRU: TranscriptLRUCache<CodeKey, (NSAttributedString, CGFloat)>
     private var streamingCodeKeysByItemId: [String: Set<CodeKey>] = [:]
-    private let rawHighlightLock = NSLock()
-    private let rawHighlightLRU: TranscriptLRUCache<TranscriptCodeHighlightKey, AttributedString>
+    let rawHighlights: TranscriptRawHighlightStore
     private let segmentHeightLRU: TranscriptLRUCache<SegmentHeightKey, CGFloat>
     private let segmentAttributedLRU: TranscriptLRUCache<UInt64, NSAttributedString>
     private let thinkingLayoutLRU: TranscriptLRUCache<ThinkingLayoutKey, IncrementalThinkingMeasurer>
@@ -334,7 +367,7 @@ final class TranscriptRenderCache {
         self.rowLRU = TranscriptLRUCache(capacity: max(32, maxRows))
         self.parsedBlocksLRU = TranscriptLRUCache(capacity: max(32, maxRows))
         self.codeLRU = TranscriptLRUCache(capacity: max(32, maxCodeBlocks))
-        self.rawHighlightLRU = TranscriptLRUCache(capacity: max(32, maxCodeBlocks))
+        self.rawHighlights = TranscriptRawHighlightStore(capacity: max(32, maxCodeBlocks))
         self.segmentHeightLRU = TranscriptLRUCache(capacity: max(128, maxRows * 4))
         self.segmentAttributedLRU = TranscriptLRUCache(capacity: max(256, maxRows * 4))
         self.thinkingLayoutLRU = TranscriptLRUCache(capacity: 16)
@@ -410,27 +443,19 @@ final class TranscriptRenderCache {
     var streamingMetadataCount: Int { streamingCodeKeysByItemId.count }
 
     func cachedRawHighlight(for key: TranscriptCodeHighlightKey) -> AttributedString? {
-        rawHighlightLock.lock()
-        defer { rawHighlightLock.unlock() }
-        return rawHighlightLRU.get(key)
+        rawHighlights.get(for: key)
     }
 
     func peekRawHighlight(for key: TranscriptCodeHighlightKey) -> AttributedString? {
-        rawHighlightLock.lock()
-        defer { rawHighlightLock.unlock() }
-        return rawHighlightLRU.peek(key)
+        rawHighlights.peek(for: key)
     }
 
     func storeRawHighlight(_ value: AttributedString, for key: TranscriptCodeHighlightKey) {
-        rawHighlightLock.lock()
-        _ = rawHighlightLRU.set(value, for: key)
-        rawHighlightLock.unlock()
+        rawHighlights.store(value, for: key)
     }
 
     private func removeRawHighlight(_ key: TranscriptCodeHighlightKey) {
-        rawHighlightLock.lock()
-        _ = rawHighlightLRU.remove(key)
-        rawHighlightLock.unlock()
+        rawHighlights.remove(key)
     }
 
     func seedPreparedContent(

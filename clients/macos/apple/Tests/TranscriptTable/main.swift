@@ -1147,7 +1147,9 @@ MainActor.assumeIsolated {
         let crossHeightCache = TranscriptHeightCache()
         let crossRenderCache = TranscriptRenderCache()
 
-        func makeIsolatedPair() -> (TranscriptScrollView, TranscriptContentTableView, TranscriptTableCoordinator) {
+        func makeIsolatedPair() -> (NSWindow, TranscriptScrollView, TranscriptContentTableView, TranscriptTableCoordinator) {
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
             let sv = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 760, height: 500))
             sv.hasVerticalScroller = true; sv.automaticallyAdjustsContentInsets = false
             let tv = TranscriptContentTableView(frame: NSRect(x: 0, y: 0, width: 760, height: 500))
@@ -1156,6 +1158,7 @@ MainActor.assumeIsolated {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("TranscriptColumn")); col.width = 760
             tv.addTableColumn(col)
             sv.documentView = tv
+            win.contentView = sv
             let coord = TranscriptTableCoordinator(
                 style: baseStyle,
                 renderMarkdown: renderMd,
@@ -1163,10 +1166,11 @@ MainActor.assumeIsolated {
                 renderCache: crossRenderCache
             )
             coord.attach(tableView: tv, scrollView: sv)
-            return (sv, tv, coord)
+            return (win, sv, tv, coord)
         }
 
-        let (svA, tvA, coordA) = makeIsolatedPair()
+        let (winA, svA, tvA, coordA) = makeIsolatedPair()
+        defer { winA.close() }
         let serverARows = [
             makeRow(position: 0, id: "shared-item-1", type: "assistant_message", text: "Server A confidential answer.\n\n```swift\nlet serverASecret = 42\n```"),
         ]
@@ -1177,7 +1181,8 @@ MainActor.assumeIsolated {
         check(cellA.renderedTextForTesting.contains("Server A confidential") && cellA.renderedTextForTesting.contains("serverASecret"),
               "Coordinator A must render Server A content")
 
-        let (svB, tvB, coordB) = makeIsolatedPair()
+        let (winB, svB, tvB, coordB) = makeIsolatedPair()
+        defer { winB.close() }
         let crossGate = DispatchSemaphore(value: 0)
         coordB.setPreparationGateForTesting(crossGate)
         let serverBRows = [
