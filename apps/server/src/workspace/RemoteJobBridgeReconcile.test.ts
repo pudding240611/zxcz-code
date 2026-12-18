@@ -27,7 +27,7 @@ const makeMock = (
     list?: (a: Obj) => Resp;
     observe?: (ids: string[]) => Resp;
     stop?: (id: string) => Resp;
-    probe?: () => Obj;
+    probe?: () => Resp;
   },
   tools: ReadonlySet<string> = ALL_TOOLS,
   binding: RemoteBinding = WRITE,
@@ -296,4 +296,59 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
     uncertainMutationDeadlineMs: dl,
   };
   await check(leg, [100, 2_099, 2_101], "legacy-raw");
+
+  // Same-turn idle reconcile must not cache over subsequent adoption; mutation probe must check generation across await.
+  now = 50_000;
+  let syncDone = false;
+  const syncMock = makeMock({
+    observe: (ids) => txt(ids.map((id) => obs(id, syncDone ? "completed" : "queued")).join("\n")),
+  });
+  const idleR = syncMock.tracker.reconcilePendingWork();
+  adoptOwned(syncMock.tracker, ["wc_job_sync"]);
+  expect(syncMock.tracker.hasPendingStopWork()).toBe(true);
+  const adoptedR = syncMock.tracker.reconcilePendingWork();
+  expect([await idleR, await adoptedR]).toMatchObject([
+    { attempted: false, confirmed: true },
+    { confirmed: false },
+  ]);
+  expect(syncMock.calls).toEqual(["observe_jobs"]);
+  syncDone = true;
+  expect(await syncMock.tracker.reconcilePendingWork()).toEqual(ok("wc_job_sync"));
+
+  now = 60_000;
+  let probeCount = 0;
+  const pGate = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
+  let blockProbe = true;
+  const mut = makeMock({
+    probe: async () => {
+      probeCount += 1;
+      if (blockProbe) {
+        blockProbe = false;
+        pGate.in.resolve();
+        await pGate.out.promise;
+      }
+      return { tools: [] };
+    },
+  }).tracker;
+  mut.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: false,
+    uncertainMutation: true,
+    uncertainMutationGraceRemainingMs: 1_000,
+  });
+  now = 61_500;
+  const firstMut = mut.reconcilePendingWork();
+  await pGate.in.promise;
+  mut.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: false,
+    hasInFlightMutation: true,
+  });
+  now = 64_000;
+  pGate.out.resolve();
+  expect(await firstMut).toMatchObject({ confirmed: false });
+  expect(mut.hasPendingStopWork()).toBe(true);
+  expect(probeCount).toBe(1);
+  expect(await mut.reconcilePendingWork()).toEqual(ok());
+  expect(probeCount).toBe(2);
 });

@@ -2430,13 +2430,18 @@ export function createRemoteJobTracker(input: {
     uncertainExecuteGracePending = true;
   };
   let uncertainMutation = false;
+  let uncertainMutationGeneration = 0;
   let uncertainMutationDeadlineMs = 0;
   const armMutationGrace = (d: number) => {
     uncertainMutationDeadlineMs = uncertainMutation ? Math.max(uncertainMutationDeadlineMs, d) : d;
     uncertainMutation = true;
+    uncertainMutationGeneration += 1;
   };
   let inFlightStop: Promise<RemoteStopResult> | undefined;
   let inFlightReconcile: Promise<RemoteStopResult> | undefined;
+  const invalidateInFlightReconcile = () => {
+    inFlightReconcile = undefined;
+  };
 
   const stopTimeoutMs = Math.max(1_000, input.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS);
   const mutationRecoveryGraceMs = Math.max(
@@ -3474,6 +3479,7 @@ export function createRemoteJobTracker(input: {
   };
 
   const adoptPendingState = (state: RemotePendingWorkState): void => {
+    invalidateInFlightReconcile();
     currentExecuteEpoch += 1;
     for (const id of state.activeJobIds) {
       if (isValidRemoteJobId(id) && jobs.get(id) !== "terminal") {
@@ -3654,8 +3660,15 @@ export function createRemoteJobTracker(input: {
     if (!uncertainMutation) return true;
     if (hasUnsettledMutations()) return false;
     if (performance.now() < uncertainMutationDeadlineMs) return false;
+    const snapshotGeneration = uncertainMutationGeneration;
+    const snapshotDeadlineMs = uncertainMutationDeadlineMs;
     if (!(await probeRunnerControl(maxProbeMs, controlOptions))) return false;
-    if (!hasUnsettledMutations() && performance.now() >= uncertainMutationDeadlineMs) {
+    if (
+      uncertainMutationGeneration === snapshotGeneration &&
+      uncertainMutationDeadlineMs === snapshotDeadlineMs &&
+      !hasUnsettledMutations() &&
+      performance.now() >= uncertainMutationDeadlineMs
+    ) {
       uncertainMutation = false;
       uncertainMutationDeadlineMs = 0;
       return true;
@@ -4284,6 +4297,7 @@ export function createRemoteJobTracker(input: {
         if (fenced || signal?.aborted) {
           return Promise.resolve({ ok: false as const, reason: "fenced_or_timeout" as const });
         }
+        invalidateInFlightReconcile();
         return Promise.resolve(allocateWriteSlot(kind));
       }
       const waitDeadline = performance.now() + Math.max(1, Math.floor(timeoutMs));
@@ -4335,12 +4349,14 @@ export function createRemoteJobTracker(input: {
             return { ok: false as const, reason: "fenced_or_timeout" as const };
           }
         }
+        invalidateInFlightReconcile();
         return allocateWriteSlot(kind);
       });
     },
     endExecute: (tokenSeq, transportFailed) => {
       const entry = activeExecutes.get(tokenSeq);
       if (!entry) return;
+      invalidateInFlightReconcile();
       activeExecutes.delete(tokenSeq);
       if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
         const deadline = performance.now() + executeRecoveryGraceMs;
@@ -4356,6 +4372,7 @@ export function createRemoteJobTracker(input: {
     endMutation: (tokenSeq, transportFailed) => {
       const entry = activeMutations.get(tokenSeq);
       if (!entry) return;
+      invalidateInFlightReconcile();
       activeMutations.delete(tokenSeq);
       if (transportFailed) {
         const deadline = performance.now() + mutationRecoveryGraceMs;
@@ -4368,13 +4385,17 @@ export function createRemoteJobTracker(input: {
       }
     },
     isFenced: () => fenced,
-    ingestExecuteOutput,
+    ingestExecuteOutput: (result, startedAtEpoch) => {
+      invalidateInFlightReconcile();
+      return ingestExecuteOutput(result, startedAtEpoch);
+    },
     snapshotExecuteEpoch: () => currentExecuteEpoch,
     noteCorruptedJobControlCall: (
       requestedJobIds: ReadonlyArray<string>,
       toolName?: string,
     ): void => {
       if (toolName !== "observe_jobs") return;
+      invalidateInFlightReconcile();
       for (const id of requestedJobIds) {
         if (jobs.has(id)) {
           markJobContradicted(id);
@@ -4387,6 +4408,7 @@ export function createRemoteJobTracker(input: {
     hasPendingStopWork,
     hasVerifiedControlJob: isVerifiedControlJob,
     fence: () => {
+      invalidateInFlightReconcile();
       fenced = true;
       if (hasUnsettledExecutes()) {
         markUncertainExecute();
@@ -4401,10 +4423,16 @@ export function createRemoteJobTracker(input: {
       return inFlightStop;
     },
     reconcilePendingWork: () => {
+      if (!hasPendingStopWork()) {
+        return Promise.resolve({ attempted: false, confirmed: true, stoppedJobIds: [] });
+      }
       if (!inFlightReconcile) {
-        inFlightReconcile = executeStop(true).finally(() => {
-          inFlightReconcile = undefined;
+        const run = executeStop(true).finally(() => {
+          if (inFlightReconcile === run) {
+            inFlightReconcile = undefined;
+          }
         });
+        inFlightReconcile = run;
       }
       return inFlightReconcile;
     },
