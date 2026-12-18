@@ -113,6 +113,7 @@ private struct WorkspaceSessionPane: View {
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
     @State private var showTelemetryPopover: Bool = false
+    @State private var showModelPopover: Bool = false
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
     @State private var runSpeed = RunSpeedTracker()
@@ -459,17 +460,8 @@ private struct WorkspaceSessionPane: View {
     private var modelMenuPill: some View {
         let visit = draft.visit
         if isPrimary, let thread, let visit {
-            Menu {
-                ForEach(store.providers.filter { $0.enabled && !$0.models.isEmpty }, id: \.instanceId) { provider in
-                    Section(provider.displayName) {
-                        ForEach(provider.models, id: \.slug) { model in
-                            Button(model.name) {
-                                guard owns(visit), canAct else { return }
-                                store.setActiveThreadModel(providerInstanceId: provider.instanceId, driver: provider.driver, model: model.slug)
-                            }
-                        }
-                    }
-                }
+            Button {
+                showModelPopover.toggle()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "cpu")
@@ -478,15 +470,32 @@ private struct WorkspaceSessionPane: View {
                     Text(thread.modelLabel ?? "Select Model")
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(theme.bgSubtle, in: Capsule())
                 .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            .buttonStyle(.plain)
             .disabled(!canAct)
+            .popover(isPresented: $showModelPopover, arrowEdge: .top) {
+                TwoColumnModelPickerPopover(
+                    providers: store.providers.filter { $0.enabled && !$0.models.isEmpty },
+                    currentModelLabel: thread.modelLabel,
+                    onSelect: { provider, model in
+                        showModelPopover = false
+                        guard owns(visit), canAct else { return }
+                        store.setActiveThreadModel(
+                            providerInstanceId: provider.instanceId,
+                            driver: provider.driver,
+                            model: model.slug
+                        )
+                    }
+                )
+            }
         } else if let model = thread?.modelLabel {
             HStack(spacing: 4) {
                 Image(systemName: "cpu").font(.system(size: 10))

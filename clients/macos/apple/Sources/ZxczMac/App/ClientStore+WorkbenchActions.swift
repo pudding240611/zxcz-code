@@ -159,6 +159,50 @@ extension ClientStore {
         ])
     }
 
+    func deleteProjectCompletely(
+        project: FfiProjectRow,
+        runStorageCleanup: Bool,
+        deleteFilesOnDisk: Bool
+    ) async throws {
+        try await deleteProject(projectId: project.id, force: true)
+        if runStorageCleanup {
+            _ = try? await callRpc("server.runStorageCleanup", payload: [:])
+        }
+        if deleteFilesOnDisk {
+            let trimmed = project.workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+            let comps = trimmed.split(separator: "/")
+            guard trimmed.hasPrefix("/"), !trimmed.contains(".."), comps.count >= 3 else {
+                throw NSError(
+                    domain: "ZxczMac",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Refused to delete unsafe path: \(trimmed)"]
+                )
+            }
+            let parentDir = (trimmed as NSString).deletingLastPathComponent
+            let escaped = trimmed.replacingOccurrences(of: "'", with: "'\\''")
+            let termId = "cleanup-\(UUID().uuidString.prefix(8).lowercased())"
+            let threadScope = "project-cleanup:\(project.id)"
+            _ = try await callRpc("terminal.open", payload: [
+                "threadId": threadScope,
+                "terminalId": termId,
+                "cwd": parentDir.isEmpty ? "/" : parentDir,
+                "cols": 80,
+                "rows": 24,
+            ])
+            _ = try await callRpc("terminal.write", payload: [
+                "threadId": threadScope,
+                "terminalId": termId,
+                "data": "rm -rf '\(escaped)' && exit\n",
+            ])
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            _ = try? await callRpc("terminal.close", payload: [
+                "threadId": threadScope,
+                "terminalId": termId,
+                "deleteHistory": true,
+            ])
+        }
+    }
+
     // MARK: - Thread CRUD & Runtime/Effort
 
     func renameThread(_ threadId: String, title: String) async throws {

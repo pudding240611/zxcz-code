@@ -45,8 +45,14 @@ struct SidebarView: View {
         }
     }
 
+    private struct DeleteProjectTarget: Identifiable {
+        let project: FfiProjectRow
+        var id: String { project.id }
+    }
+
     @State private var renameTarget: RenameTarget?
     @State private var deleteTarget: DeleteTarget?
+    @State private var projectToDelete: DeleteProjectTarget?
     @State private var collapsedProjectIds: Set<String> = []
     @State private var showInlineFilter: Bool = false
     @State private var showEnvironmentPopover: Bool = false
@@ -222,24 +228,7 @@ struct SidebarView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Projects")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                            Button {
-                                store.showNewProjectSheet = true
-                            } label: {
-                                Image(systemName: "folder.badge.plus")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.activeProfile == nil)
-                            .help("Add Project")
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 2)
+                        projectsHeaderRow
 
                         ForEach(visibleProjectSections) { section in
                             let project = section.project
@@ -313,7 +302,7 @@ struct SidebarView: View {
                                         Task { try? await store.updateProject(projectId: project.id, archived: true) }
                                     }
                                     Button("Delete Project…", role: .destructive) {
-                                        deleteTarget = .project(id: project.id, title: project.title)
+                                        projectToDelete = DeleteProjectTarget(project: project)
                                     }
                                 }
 
@@ -419,6 +408,17 @@ struct SidebarView: View {
         }
         .background(theme.bgSidebar)
         .tint(theme.accent)
+        .sheet(item: $projectToDelete) { wrapper in
+            let proj = wrapper.project
+            let count = store.sidebar.threads.filter { $0.projectId == proj.id && !$0.archived }.count
+            DeleteProjectSheet(project: proj, threadCount: count) { runCleanup, deleteFiles in
+                try await store.deleteProjectCompletely(
+                    project: proj,
+                    runStorageCleanup: runCleanup,
+                    deleteFilesOnDisk: deleteFiles
+                )
+            }
+        }
         .sheet(item: $renameTarget) { target in
             RenameSheet(heading: target.heading, initialValue: target.title) { newTitle in
                 switch target {
@@ -468,6 +468,53 @@ struct SidebarView: View {
     }
 
     // MARK: - Subcomponents
+
+    private var projectsHeaderRow: some View {
+        let settledCount = store.sidebar.threads.filter { !$0.archived && $0.settled }.count
+        let settledLabel = settledCount > 0 ? "Settled \(settledCount)" : "Settled"
+        let settledForeground: Color = store.showSettledThreads ? theme.accent : Color.secondary
+        return HStack(spacing: 8) {
+            Text("Projects")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.tertiary)
+            Spacer()
+            if settledCount > 0 || store.showSettledThreads {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        store.showSettledThreads.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: store.showSettledThreads ? "checkmark.circle.fill" : "checkmark.circle")
+                            .font(.system(size: 10))
+                        Text(settledLabel)
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    }
+                    .foregroundStyle(settledForeground)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        store.showSettledThreads ? theme.accent.opacity(0.14) : Color.clear,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(store.showSettledThreads ? "Hide settled threads" : "Show settled threads")
+            }
+            Button {
+                store.showNewProjectSheet = true
+            } label: {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.activeProfile == nil)
+            .help("Add Project")
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 2)
+    }
 
     private func sidebarIconButton(_ systemImage: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
