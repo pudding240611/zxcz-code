@@ -251,16 +251,14 @@ extension ClientStore {
 
     func deleteThread(_ threadId: String) async throws {
         guard let env = activeProfile?.environmentId else { return }
+        let generation = connectionGeneration
         let core = self.core
         try await Task.detached(priority: .userInitiated) {
             try core.deleteThread(environmentId: env, threadId: threadId)
         }.value
-        if selectedThreadId == threadId {
-            selectThread(nil)
-        }
-        if secondaryThreadId == threadId {
-            selectSecondaryThread(nil)
-        }
+        guard connectionGeneration == generation, activeProfile?.environmentId == env else { return }
+        clearDeletedPrimarySelection(threadId)
+        clearDeletedSecondarySelection(threadId)
     }
 
     func snoozeThread(_ threadId: String, until date: Date) async throws {
@@ -504,6 +502,12 @@ extension ClientStore {
                 return
             }
             do {
+                try await self.flushRichSendDraft(session, secondary: secondary)
+                guard self.connectionGeneration == generation,
+                      self.activeProfile?.environmentId == environmentId else {
+                    self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
+                    return
+                }
                 let draftCleared = try await self.sendRichMessage(
                     environmentId: environmentId,
                     on: generation,

@@ -997,99 +997,20 @@ impl T3ClientCore {
         };
 
         let _guard = self.runtime.enter();
-        let (handle, mut ev_rx) = spawn_supervisor(creds, cached_shell);
+        let (handle, ev_rx) = spawn_supervisor(creds, cached_shell);
         let shutdown = handle.shutdown_signal();
         let cache = Arc::clone(&self.cache);
         let env_for_task = environment_id.clone();
         let observer: Arc<dyn ClientObserver> = Arc::from(observer);
 
-        // Deliver observer callbacks on a dedicated OS thread (NOT a Tokio worker thread)
-        // so Swift can safely call back into T3ClientCore from inside any observer callback
-        // without triggering `block_on` re-entrancy panics or starving network I/O workers.
-        let observer_thread = std::thread::Builder::new()
-            .name("t3-observer".to_string())
-            .spawn(move || {
-                let can_persist = || !*shutdown.borrow();
-                let mut last_server_version = String::new();
-                while let Some(ev) = ev_rx.blocking_recv() {
-                    match ev {
-                        SupervisorEvent::ConnectionChanged(state) => {
-                            if let ConnectionState::Live {
-                                ref server_version, ..
-                            } = state
-                            {
-                                last_server_version = server_version.clone();
-                            }
-                            observer.on_connection_changed(state.into());
-                        }
-                        SupervisorEvent::TokenRenewed {
-                            access_token,
-                            expires_at_epoch_secs,
-                        } => {
-                            observer.on_token_renewed(
-                                env_for_task.clone(),
-                                access_token,
-                                expires_at_epoch_secs,
-                            );
-                        }
-                        SupervisorEvent::ShellUpdated { view, snapshot } => {
-                            if let Some(snap) = snapshot
-                                && let Ok(mut guard) = cache.lock()
-                                && can_persist()
-                            {
-                                let _ = guard.save_shell(
-                                    &env_for_task,
-                                    &snap,
-                                    &last_server_version,
-                                    None,
-                                );
-                            }
-                            observer.on_sidebar_updated(view.into());
-                        }
-                        SupervisorEvent::ThreadUpdated {
-                            thread_id,
-                            view,
-                            persist,
-                        } => {
-                            persist_thread_seed(&cache, &env_for_task, &thread_id, persist, &shutdown);
-                            observer.on_thread_updated(view.into());
-                        }
-                        SupervisorEvent::ThreadDelta {
-                            thread_id,
-                            delta,
-                            persist,
-                        } => {
-                            deliver_thread_delta(
-                                &cache,
-                                &env_for_task,
-                                &thread_id,
-                                delta,
-                                persist,
-                                &shutdown,
-                                observer.as_ref(),
-                            );
-                        }
-                        SupervisorEvent::ConfigUpdated {
-                            providers,
-                            quota_accounts,
-                        } => {
-                            observer.on_config_updated(
-                                providers.into_iter().map(Into::into).collect(),
-                                quota_accounts.into_iter().map(Into::into).collect(),
-                            );
-                        }
-                        SupervisorEvent::SessionPermissionsUpdated(permissions) => {
-                            observer.on_session_permissions_updated(permissions);
-                        }
-                        SupervisorEvent::TelemetryUpdated(telemetry) => {
-                            observer.on_telemetry_updated(telemetry.into());
-                        }
-                    }
-                }
-            })
-            .map_err(|e| CoreError::Internal {
-                message: format!("failed to spawn observer thread: {e}"),
-            })?;
+        let (observer_thread, _cache_writer) = spawn_observer_delivery(
+            self.runtime.handle(),
+            cache,
+            env_for_task,
+            ev_rx,
+            shutdown,
+            observer,
+        )?;
 
         let mut sess = self.session.lock().map_err(lock_err)?;
         *sess = Some(ActiveSession {
@@ -1887,42 +1808,306 @@ impl T3ClientCore {
 
 }
 
-fn persist_thread_seed(
-    cache: &Arc<Mutex<CacheStore>>,
-    environment_id: &str,
-    thread_id: &str,
-    persist: Option<CachedThreadSeed>,
-    shutdown: &tokio::sync::watch::Receiver<bool>,
-) {
-    if let Some(seed) = persist
-        && let Ok(mut guard) = cache.lock()
-        && !*shutdown.borrow()
-    {
-        let _ = guard.save_thread(
-            environment_id,
-            thread_id,
-            seed.sequence,
-            &seed.projection,
-            seed.has_more_history,
-            seed.history_cursor.as_deref(),
-            seed.latest_local_turn_ordinal,
-        );
+const MAX_PENDING_THREAD_SNAPSHOTS: usize = 64;
+
+#[derive(Default)]
+struct PendingCacheWrites {
+    shell: Option<(t3_wire::ShellSnapshot, String)>,
+    threads: std::collections::HashMap<String, (u64, CachedThreadSeed)>,
+    next_order: u64,
+    closed: bool,
+}
+
+enum CacheWriteItem {
+    Shell(t3_wire::ShellSnapshot, String),
+    Thread(String, CachedThreadSeed),
+}
+
+struct CacheWriteQueue {
+    pending: Mutex<PendingCacheWrites>,
+    notify: tokio::sync::Notify,
+}
+
+impl CacheWriteQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(PendingCacheWrites::default()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn enqueue_shell(&self, snapshot: t3_wire::ShellSnapshot, server_version: String) {
+        if let Ok(mut pending) = self.pending.lock()
+            && !pending.closed
+        {
+            pending.shell = Some((snapshot, server_version));
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn enqueue_thread(&self, thread_id: String, seed: CachedThreadSeed) {
+        if let Ok(mut pending) = self.pending.lock()
+            && !pending.closed
+        {
+            if !pending.threads.contains_key(&thread_id)
+                && pending.threads.len() >= MAX_PENDING_THREAD_SNAPSHOTS
+            {
+                if let Some(oldest_id) = pending
+                    .threads
+                    .iter()
+                    .min_by_key(|(_, (order, _))| *order)
+                    .map(|(id, _)| id.clone())
+                {
+                    pending.threads.remove(&oldest_id);
+                }
+            }
+            pending.next_order = pending.next_order.wrapping_add(1);
+            let order = pending.next_order;
+            pending.threads.insert(thread_id, (order, seed));
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.closed = true;
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn take_next(&self) -> (Option<CacheWriteItem>, bool) {
+        let Ok(mut pending) = self.pending.lock() else {
+            return (None, true);
+        };
+        if let Some((snap, version)) = pending.shell.take() {
+            return (Some(CacheWriteItem::Shell(snap, version)), pending.closed);
+        }
+        // Pop the oldest pending thread snapshot one at a time so recency order in SQLite
+        // matches enqueue order and at most one snapshot is held outside the bounded queue.
+        if let Some(oldest_id) = pending
+            .threads
+            .iter()
+            .min_by_key(|(_, (order, _))| *order)
+            .map(|(id, _)| id.clone())
+        {
+            let closed = pending.closed;
+            if let Some((_, seed)) = pending.threads.remove(&oldest_id) {
+                return (Some(CacheWriteItem::Thread(oldest_id, seed)), closed);
+            }
+        }
+        (None, pending.closed)
     }
 }
 
-fn deliver_thread_delta(
-    cache: &Arc<Mutex<CacheStore>>,
-    environment_id: &str,
-    thread_id: &str,
-    delta: ThreadDelta,
-    persist: Option<CachedThreadSeed>,
-    shutdown: &tokio::sync::watch::Receiver<bool>,
-    observer: &dyn ClientObserver,
-) {
-    persist_thread_seed(cache, environment_id, thread_id, persist, shutdown);
-    if !delta.is_empty() {
-        observer.on_thread_delta(delta.into());
-    }
+fn spawn_cache_writer(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    queue: Arc<CacheWriteQueue>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_cache_writer_with(
+        runtime,
+        cache,
+        environment_id,
+        queue,
+        shutdown,
+        |snap| serde_json::to_string(snap),
+        |projection| serde_json::to_string(projection),
+    )
+}
+
+fn spawn_cache_writer_with<FS, FT>(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    queue: Arc<CacheWriteQueue>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    serialize_shell: FS,
+    serialize_thread: FT,
+) -> tokio::task::JoinHandle<()>
+where
+    FS: Fn(&t3_wire::ShellSnapshot) -> Result<String, serde_json::Error> + Send + Sync + 'static,
+    FT: Fn(&t3_wire::ThreadProjection) -> Result<String, serde_json::Error> + Send + Sync + 'static,
+{
+    let serialize_shell = Arc::new(serialize_shell);
+    let serialize_thread = Arc::new(serialize_thread);
+    runtime.spawn(async move {
+        loop {
+            let (next_item, closed) = queue.take_next();
+            let Some(item) = next_item else {
+                if closed || *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|done| *done) => break,
+                    _ = queue.notify.notified() => continue,
+                }
+            };
+            if *shutdown.borrow() {
+                break;
+            }
+            let cache = Arc::clone(&cache);
+            let env = environment_id.clone();
+            let check_shutdown = shutdown.clone();
+            let serialize_shell = Arc::clone(&serialize_shell);
+            let serialize_thread = Arc::clone(&serialize_thread);
+            let _ = tokio::task::spawn_blocking(move || {
+                // Serialize snapshot JSON outside the cache mutex so save_draft/load_draft
+                // never contend with transcript or sidebar serialization.
+                match item {
+                    CacheWriteItem::Shell(snap, server_version) => {
+                        if !*check_shutdown.borrow()
+                            && let Ok(payload_json) = serialize_shell(&snap)
+                            && !*check_shutdown.borrow()
+                            && let Ok(mut guard) = cache.lock()
+                            && !*check_shutdown.borrow()
+                        {
+                            let _ = guard.save_shell_json(
+                                &env,
+                                snap.snapshot_sequence,
+                                &server_version,
+                                None,
+                                &payload_json,
+                            );
+                        }
+                    }
+                    CacheWriteItem::Thread(thread_id, seed) => {
+                        if !*check_shutdown.borrow()
+                            && let Ok(payload_json) = serialize_thread(&seed.projection)
+                            && !*check_shutdown.borrow()
+                            && let Ok(mut guard) = cache.lock()
+                            && !*check_shutdown.borrow()
+                        {
+                            let _ = guard.save_thread_json(
+                                &env,
+                                &thread_id,
+                                seed.sequence,
+                                &payload_json,
+                                seed.has_more_history,
+                                seed.history_cursor.as_deref(),
+                                seed.latest_local_turn_ordinal,
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+    })
+}
+
+fn spawn_observer_delivery(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    mut ev_rx: tokio::sync::mpsc::Receiver<SupervisorEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    observer: Arc<dyn ClientObserver>,
+) -> Result<(std::thread::JoinHandle<()>, tokio::task::JoinHandle<()>), CoreError> {
+    let persist_queue = CacheWriteQueue::new();
+    let writer_task = spawn_cache_writer(
+        runtime,
+        cache,
+        environment_id.clone(),
+        Arc::clone(&persist_queue),
+        shutdown.clone(),
+    );
+
+    // Deliver observer callbacks on a dedicated OS thread (NOT a Tokio worker thread)
+    // so Swift can safely call back into T3ClientCore from inside any observer callback
+    // without triggering `block_on` re-entrancy panics or starving network I/O workers.
+    let queue_for_observer = Arc::clone(&persist_queue);
+    let observer_thread = std::thread::Builder::new()
+        .name("t3-observer".to_string())
+        .spawn(move || {
+            let can_persist = || !*shutdown.borrow();
+            let mut last_server_version = String::new();
+            while let Some(ev) = ev_rx.blocking_recv() {
+                match ev {
+                    SupervisorEvent::ConnectionChanged(state) => {
+                        if let ConnectionState::Live {
+                            ref server_version, ..
+                        } = state
+                        {
+                            last_server_version = server_version.clone();
+                        }
+                        observer.on_connection_changed(state.into());
+                    }
+                    SupervisorEvent::TokenRenewed {
+                        access_token,
+                        expires_at_epoch_secs,
+                    } => {
+                        observer.on_token_renewed(
+                            environment_id.clone(),
+                            access_token,
+                            expires_at_epoch_secs,
+                        );
+                    }
+                    SupervisorEvent::ShellUpdated { view, snapshot } => {
+                        if let Some(snap) = snapshot
+                            && can_persist()
+                        {
+                            queue_for_observer.enqueue_shell(snap, last_server_version.clone());
+                        }
+                        observer.on_sidebar_updated(view.into());
+                    }
+                    SupervisorEvent::ThreadUpdated {
+                        thread_id,
+                        view,
+                        persist,
+                    } => {
+                        if let Some(seed) = persist
+                            && can_persist()
+                        {
+                            queue_for_observer.enqueue_thread(thread_id, seed);
+                        }
+                        observer.on_thread_updated(view.into());
+                    }
+                    SupervisorEvent::ThreadDelta {
+                        thread_id,
+                        delta,
+                        persist,
+                    } => {
+                        if let Some(seed) = persist
+                            && can_persist()
+                        {
+                            queue_for_observer.enqueue_thread(thread_id, seed);
+                        }
+                        if !delta.is_empty() {
+                            observer.on_thread_delta(delta.into());
+                        }
+                    }
+                    SupervisorEvent::ConfigUpdated {
+                        providers,
+                        quota_accounts,
+                    } => {
+                        observer.on_config_updated(
+                            providers.into_iter().map(Into::into).collect(),
+                            quota_accounts.into_iter().map(Into::into).collect(),
+                        );
+                    }
+                    SupervisorEvent::SessionPermissionsUpdated(permissions) => {
+                        observer.on_session_permissions_updated(permissions);
+                    }
+                    SupervisorEvent::TelemetryUpdated(telemetry) => {
+                        observer.on_telemetry_updated(telemetry.into());
+                    }
+                }
+            }
+            queue_for_observer.close();
+        })
+        .map_err(|e| {
+            persist_queue.close();
+            CoreError::Internal {
+                message: format!("failed to spawn observer thread: {e}"),
+            }
+        })?;
+    Ok((observer_thread, writer_task))
 }
 
 fn build_cf_access(
@@ -2210,6 +2395,131 @@ mod tests {
         assert!(rx.try_recv().is_ok());
     }
 
+    fn test_shell_snapshot(seq: u64) -> t3_wire::ShellSnapshot {
+        t3_wire::ShellSnapshot {
+            schema_version: 1, snapshot_sequence: seq, projects: vec![],
+            threads: vec![], archived_threads: vec![], older_settled: None,
+        }
+    }
+
+    fn test_thread_seed(id: &str, seq: u64) -> CachedThreadSeed {
+        CachedThreadSeed {
+            sequence: seq,
+            projection: serde_json::from_value(serde_json::json!({
+                "thread": { "id": id, "seq": seq },
+                "updatedAt": "2026-12-17T00:00:00Z"
+            })).unwrap(),
+            has_more_history: false, history_cursor: None, latest_local_turn_ordinal: Some(seq as i64),
+        }
+    }
+
+    #[test]
+    fn observer_delivers_updates_without_waiting_for_cache_writes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct RecordingObserver(mpsc::Sender<u64>, mpsc::Sender<u64>);
+        impl ClientObserver for RecordingObserver {
+            fn on_connection_changed(&self, _: FfiConnectionState) {}
+            fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
+            fn on_sidebar_updated(&self, view: FfiSidebarViewModel) { let _ = self.0.send(view.generation); }
+            fn on_thread_updated(&self, view: FfiThreadDetailViewModel) { let _ = self.1.send(view.visit_id); }
+            fn on_thread_delta(&self, _: FfiThreadDelta) {}
+            fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
+            fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+        }
+
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (sidebar_tx, sidebar_rx) = mpsc::channel();
+        let (thread_tx, thread_rx) = mpsc::channel();
+        let observer: Arc<dyn ClientObserver> = Arc::new(RecordingObserver(sidebar_tx, thread_tx));
+        let (observer_thread, writer_task) = spawn_observer_delivery(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-1".into(), ev_rx, shutdown_rx, observer,
+        ).unwrap();
+
+        // Hold the cache mutex to prove delivery does not wait for SQLite writes.
+        let cache_guard = core.cache.lock().unwrap();
+        let sidebar_view = SidebarViewModel {
+            status: SyncStatus::Live, snapshot_sequence: Some(7), generation: 42,
+            projects: vec![], threads: vec![],
+            hud: HudSummary { active_run_count: 0, pending_approval_count: 0, pending_input_count: 0, unread_thread_count: 0 },
+        };
+        let thread_view = ThreadDetailViewModel {
+            visit_id: 99, thread_id: "t-1".into(), title: "T1".into(), status: SyncStatus::Live,
+            sequence: Some(11), active_run_id: None, active_run_status: None,
+            provider_instance_id: None, model_label: None, model_selection: None,
+            runtime_mode: None, interaction_mode: None, branch: None, worktree_path: None,
+            latest_run_output_chars: 0, telemetry: t3_sync::TurnTelemetry::default(),
+            rows: vec![], pending_requests: vec![], subagents: vec![],
+            has_more_history: false, history_cursor: None,
+        };
+        ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
+            environment_id: "env-1".into(), server_version: "1.2.3".into(),
+        })).unwrap();
+        ev_tx.blocking_send(SupervisorEvent::ShellUpdated {
+            view: sidebar_view, snapshot: Some(test_shell_snapshot(7)),
+        }).unwrap();
+        ev_tx.blocking_send(SupervisorEvent::ThreadUpdated {
+            thread_id: "t-1".into(), view: thread_view, persist: Some(test_thread_seed("t-1", 11)),
+        }).unwrap();
+
+        let delivered_sidebar = sidebar_rx.recv_timeout(Duration::from_millis(500));
+        let delivered_thread = thread_rx.recv_timeout(Duration::from_millis(500));
+        drop(cache_guard);
+        drop(ev_tx);
+        observer_thread.join().unwrap();
+        core.runtime.block_on(writer_task).unwrap();
+
+        assert_eq!(delivered_sidebar.expect("sidebar update was blocked by cache write"), 42);
+        assert_eq!(delivered_thread.expect("thread update was blocked by cache write"), 99);
+        let mut cache = core.cache.lock().unwrap();
+        let saved_shell = cache.load_shell("env-1").unwrap().expect("shell persisted");
+        assert_eq!((saved_shell.snapshot.snapshot_sequence, saved_shell.server_version.as_str()), (7, "1.2.3"));
+        let saved_thread = cache.load_thread("env-1", "t-1").unwrap().expect("thread persisted");
+        assert_eq!((saved_thread.snapshot_sequence, saved_thread.latest_local_turn_ordinal), (11, Some(11)));
+    }
+
+    #[test]
+    fn cache_writer_coalesces_pending_writes_and_stops_on_shutdown() {
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let queue = CacheWriteQueue::new();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let cache_guard = core.cache.lock().unwrap();
+        let writer_task = spawn_cache_writer(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-c".into(), Arc::clone(&queue), shutdown_rx,
+        );
+        // Queue older then newer snapshots while SQLite is busy; newer must win.
+        queue.enqueue_shell(test_shell_snapshot(1), "1.0.0".into());
+        queue.enqueue_shell(test_shell_snapshot(2), "2.0.0".into());
+        queue.enqueue_thread("t-c".into(), test_thread_seed("t-c", 10));
+        queue.enqueue_thread("t-c".into(), test_thread_seed("t-c", 20));
+        queue.close();
+        drop(cache_guard);
+        core.runtime.block_on(writer_task).unwrap();
+
+        let mut cache = core.cache.lock().unwrap();
+        let shell = cache.load_shell("env-c").unwrap().unwrap();
+        assert_eq!((shell.snapshot.snapshot_sequence, shell.server_version.as_str()), (2, "2.0.0"));
+        assert_eq!(cache.load_thread("env-c", "t-c").unwrap().unwrap().snapshot_sequence, 20);
+        drop(cache);
+
+        // Shutdown must prevent persisting queued writes and terminate the writer promptly.
+        let queue2 = CacheWriteQueue::new();
+        let cache_guard2 = core.cache.lock().unwrap();
+        let writer_task2 = spawn_cache_writer(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-stopped".into(), Arc::clone(&queue2), shutdown_tx.subscribe(),
+        );
+        queue2.enqueue_shell(test_shell_snapshot(99), "9.9.9".into());
+        shutdown_tx.send_replace(true);
+        drop(cache_guard2);
+        core.runtime.block_on(writer_task2).unwrap();
+        assert!(core.cache.lock().unwrap().load_shell("env-stopped").unwrap().is_none());
+    }
+
     #[test]
     fn transcript_row_content_digest_is_nonzero_and_tracks_visual_fields() {
         let base = TranscriptRow {
@@ -2250,25 +2560,42 @@ mod tests {
 
     #[test]
     fn thread_delta_delivers_ffi_delta_without_resending_full_snapshot() {
-        #[derive(Default)]
+        use std::sync::mpsc;
+        use std::time::Duration;
+
         struct Recording {
             snapshots: Mutex<Vec<FfiThreadDetailViewModel>>,
             deltas: Mutex<Vec<FfiThreadDelta>>,
+            delta_tx: mpsc::Sender<()>,
         }
         impl ClientObserver for Recording {
             fn on_connection_changed(&self, _: FfiConnectionState) {}
             fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
             fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
             fn on_thread_updated(&self, v: FfiThreadDetailViewModel) { self.snapshots.lock().unwrap().push(v); }
-            fn on_thread_delta(&self, d: FfiThreadDelta) { self.deltas.lock().unwrap().push(d); }
+            fn on_thread_delta(&self, d: FfiThreadDelta) {
+                self.deltas.lock().unwrap().push(d);
+                let _ = self.delta_tx.send(());
+            }
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
         }
 
-        let cache = Arc::new(Mutex::new(CacheStore::open_in_memory().unwrap()));
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(16);
         let (_tx, shutdown) = tokio::sync::watch::channel(false);
-        let observer = Recording::default();
+        let (delta_tx, delta_rx) = mpsc::channel();
+        let recording = Arc::new(Recording {
+            snapshots: Mutex::new(Vec::new()),
+            deltas: Mutex::new(Vec::new()),
+            delta_tx,
+        });
+        let observer: Arc<dyn ClientObserver> = recording.clone();
+        let (observer_thread, writer_task) = spawn_observer_delivery(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-1".into(), ev_rx, shutdown, observer,
+        ).unwrap();
+
         let delta = ThreadDelta {
             visit_id: 7, thread_id: "t-1".into(),
             metadata: Some(ThreadMetadata {
@@ -2310,23 +2637,128 @@ mod tests {
             }],
         };
 
-        deliver_thread_delta(&cache, "env-1", "t-1", delta.clone(), None, &shutdown, &observer);
-        assert!(observer.snapshots.lock().unwrap().is_empty());
-        assert_eq!(*observer.deltas.lock().unwrap(), vec![FfiThreadDelta::from(delta)]);
-
-        let seed_projection: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
+        let seed_projection_2: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
             "thread": { "id": "t-1", "projectId": "p-1", "title": "Renamed" },
             "visibleTurnItems": [], "updatedAt": "2026-01-01T00:00:01Z"
         })).unwrap();
-        deliver_thread_delta(
-            &cache, "env-1", "t-1", ThreadDelta::empty(7, "t-1"),
-            Some(CachedThreadSeed {
-                sequence: 2, projection: seed_projection, has_more_history: false,
+        let seed_projection_3: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
+            "thread": { "id": "t-1", "projectId": "p-1", "title": "Renamed" },
+            "visibleTurnItems": [], "updatedAt": "2026-01-01T00:00:02Z"
+        })).unwrap();
+
+        // Hold cache mutex and attach a persist seed to the nonempty delta to prove
+        // ThreadDelta delivery does not wait for save_thread on the observer thread.
+        let cache_guard = core.cache.lock().unwrap();
+        ev_tx.blocking_send(SupervisorEvent::ThreadDelta {
+            thread_id: "t-1".into(),
+            delta: delta.clone(),
+            persist: Some(CachedThreadSeed {
+                sequence: 2, projection: seed_projection_2, has_more_history: false,
                 history_cursor: None, latest_local_turn_ordinal: None,
             }),
-            &shutdown, &observer,
+        }).unwrap();
+        delta_rx.recv_timeout(Duration::from_millis(500)).expect("nonempty thread delta with persist seed was blocked by cache write");
+
+        // An empty delta with a newer seed still persists without emitting another observer callback.
+        ev_tx.blocking_send(SupervisorEvent::ThreadDelta {
+            thread_id: "t-1".into(),
+            delta: ThreadDelta::empty(7, "t-1"),
+            persist: Some(CachedThreadSeed {
+                sequence: 3, projection: seed_projection_3, has_more_history: false,
+                history_cursor: None, latest_local_turn_ordinal: None,
+            }),
+        }).unwrap();
+
+        drop(cache_guard);
+        drop(ev_tx);
+        observer_thread.join().unwrap();
+        core.runtime.block_on(writer_task).unwrap();
+
+        assert!(recording.snapshots.lock().unwrap().is_empty());
+        assert_eq!(*recording.deltas.lock().unwrap(), vec![FfiThreadDelta::from(delta)]);
+        assert_eq!(core.cache.lock().unwrap().load_thread("env-1", "t-1").unwrap().map(|e| e.snapshot_sequence), Some(3));
+    }
+
+    #[test]
+    fn draft_save_persists_while_snapshot_writer_is_stalled_in_serialization() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let core = Arc::new(T3ClientCore::new_in_memory().unwrap());
+        let queue = CacheWriteQueue::new();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+
+        let writer_task = spawn_cache_writer_with(
+            core.runtime.handle(),
+            Arc::clone(&core.cache),
+            "env-d".into(),
+            Arc::clone(&queue),
+            shutdown_rx,
+            |snap| serde_json::to_string(snap),
+            move |projection| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                serde_json::to_string(projection)
+            },
         );
-        assert_eq!(observer.deltas.lock().unwrap().len(), 1);
-        assert_eq!(cache.lock().unwrap().load_thread("env-1", "t-1").unwrap().map(|e| e.snapshot_sequence), Some(2));
+
+        queue.enqueue_thread("t-big".into(), test_thread_seed("t-big", 42));
+        entered_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("snapshot serializer did not start");
+
+        // Save and load a draft on another thread while transcript serialization is stalled;
+        // must complete promptly without waiting for the snapshot writer.
+        let (draft_done_tx, draft_done_rx) = mpsc::channel();
+        let core_for_draft = Arc::clone(&core);
+        std::thread::spawn(move || {
+            let saved = core_for_draft
+                .save_draft("env-d".into(), "t-draft".into(), "typed while snapshot stalled".into())
+                .and_then(|()| core_for_draft.load_draft("env-d".into(), "t-draft".into()));
+            let _ = draft_done_tx.send(saved);
+        });
+
+        let loaded = draft_done_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("draft save/load was blocked by stalled snapshot serialization")
+            .expect("draft save/load failed");
+        assert_eq!(loaded.as_deref(), Some("typed while snapshot stalled"));
+
+        let _ = release_tx.send(());
+        queue.close();
+        core.runtime.block_on(writer_task).unwrap();
+
+        let mut cache = core.cache.lock().unwrap();
+        assert_eq!(
+            cache.load_thread("env-d", "t-big").unwrap().map(|e| e.snapshot_sequence),
+            Some(42)
+        );
+        assert_eq!(
+            cache.load_draft("env-d", "t-draft").unwrap().map(|d| d.text),
+            Some("typed while snapshot stalled".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_write_queue_bounds_pending_threads_and_preserves_recency() {
+        let queue = CacheWriteQueue::new();
+        for i in 0..(MAX_PENDING_THREAD_SNAPSHOTS + 20) {
+            queue.enqueue_thread(format!("t-{i}"), test_thread_seed(&format!("t-{i}"), i as u64));
+        }
+        // Refresh the oldest surviving thread (t-20) so t-21 becomes the next LRU eviction candidate.
+        queue.enqueue_thread("t-20".into(), test_thread_seed("t-20", 999));
+        queue.enqueue_thread("t-new".into(), test_thread_seed("t-new", 1000));
+
+        let mut drained = Vec::new();
+        while let (Some(CacheWriteItem::Thread(id, seed)), _) = queue.take_next() {
+            drained.push((id, seed.sequence));
+        }
+        assert_eq!(drained.len(), MAX_PENDING_THREAD_SNAPSHOTS);
+        assert!(!drained.iter().any(|(id, _)| id == "t-0" || id == "t-19" || id == "t-21"));
+        assert!(drained.iter().any(|(id, seq)| id == "t-20" && *seq == 999));
+        assert_eq!(drained.last().map(|(id, _)| id.as_str()), Some("t-new"));
     }
 }

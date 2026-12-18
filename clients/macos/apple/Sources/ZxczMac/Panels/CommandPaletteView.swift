@@ -17,15 +17,22 @@ struct CommandPaletteView: View {
     }
 
     private var actions: [ResultItem] {
+        let activeThreadId = store.actionableSelectedThreadId
         var list: [ResultItem] = [
             ResultItem(id: .command("new-thread"), title: "New Thread", subtitle: "⌘N", icon: "plus.bubble") {
                 dismiss()
                 store.showNewThreadSheet = true
             },
-            ResultItem(id: .command("diff", threadID: store.selectedThreadId), title: "Inspect Thread Diff", subtitle: "⌘D", icon: "doc.text.magnifyingglass") {
-                dismiss()
-                store.showDiffInspector = true
-            },
+        ]
+        if let activeThreadId {
+            list.append(
+                ResultItem(id: .command("diff", threadID: activeThreadId), title: "Inspect Thread Diff", subtitle: "⌘D", icon: "doc.text.magnifyingglass") {
+                    dismiss()
+                    store.openDiffInspector()
+                }
+            )
+        }
+        list.append(contentsOf: [
             ResultItem(id: .command("quota"), title: "Open Quota & Host Telemetry", subtitle: "⌘⇧D", icon: "gauge.with.dots.needle.50percent") {
                 dismiss()
                 store.openControlCenter(.quota)
@@ -34,10 +41,16 @@ struct CommandPaletteView: View {
                 dismiss()
                 store.openControlCenter(.dispatch)
             },
-            ResultItem(id: .command("browser", threadID: store.selectedThreadId), title: "Open Current Thread in Browser", subtitle: "⌘⇧O", icon: "safari") {
-                dismiss()
-                store.openSelectedThreadInBrowser()
-            },
+        ])
+        if !store.isSwitchingPrimaryThread {
+            list.append(
+                ResultItem(id: .command("browser", threadID: activeThreadId), title: "Open Current Thread in Browser", subtitle: "⌘⇧O", icon: "safari") {
+                    dismiss()
+                    store.openSelectedThreadInBrowser()
+                }
+            )
+        }
+        list.append(contentsOf: [
             ResultItem(id: .command("reconnect"), title: "Reconnect Server Now", subtitle: "⌘R", icon: "arrow.clockwise") {
                 dismiss()
                 store.reconnectNow()
@@ -46,9 +59,9 @@ struct CommandPaletteView: View {
                 dismiss()
                 store.openReleases()
             },
-        ]
+        ])
 
-        if let thread = store.activeThread, thread.threadId == store.selectedThreadId {
+        if let activeThreadId, let thread = store.activeThread, thread.threadId == activeThreadId {
             let nextMode = thread.interactionMode == "plan" ? "default" : "plan"
             list.insert(
                 ResultItem(
