@@ -224,6 +224,12 @@ struct ZxczMacApp: App {
                     environmentId: created?.activeProfile?.environmentId ?? "default"
                 )
             }
+            created.onLiveEnvironmentConnected = { [weak created] environmentId in
+                created?.refreshServerTimeZone(environmentId: environmentId)
+            }
+            created.onServerTimeZoneUpdated = { tz in
+                SystemTimeFormatter.setServerTimeZone(tz)
+            }
             startup.finish(created)
         } catch {
             startup.finish(nil)

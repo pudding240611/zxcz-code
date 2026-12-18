@@ -295,14 +295,17 @@ struct UsageDashboardView: View {
     private func loadUsage(awaitRefresh: Bool) {
         isLoading = true
         errorMsg = nil
-        let cal = Calendar.current
+        let tzObj = SystemTimeFormatter.activeTimeZone
+        var cal = Calendar.autoupdatingCurrent
+        cal.timeZone = tzObj
         let today = Date()
         let sinceDate = cal.date(byAdding: .day, value: -(window.rawValue - 1), to: today) ?? today
         let fmt = DateFormatter()
+        fmt.timeZone = tzObj
         fmt.dateFormat = "yyyy-MM-dd"
         let sinceDay = fmt.string(from: sinceDate)
         let untilDay = fmt.string(from: today)
-        let tz = TimeZone.current.identifier
+        let tz = tzObj.identifier
 
         Task {
             do {

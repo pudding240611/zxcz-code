@@ -118,6 +118,8 @@ private struct WorkspaceSessionPane: View {
     @State private var showModelPopover: Bool = false
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
+    @State private var findCaseSensitive: Bool = false
+    @FocusState private var findFieldFocused: Bool
     @State private var runSpeed = RunSpeedTracker()
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
@@ -693,10 +695,6 @@ private struct WorkspaceSessionPane: View {
                 let activeMatchId: ExactItemID? = (isPrimary && store.showTranscriptFind && !matchingIds.isEmpty)
                     ? matchingIds[min(max(findMatchIndex, 0), matchingIds.count - 1)]
                     : nil
-                if isPrimary && store.showTranscriptFind {
-                    transcriptFindBar(matchCount: matchingIds.count)
-                    Divider().opacity(0.6)
-                }
                 TranscriptTableView(
                     rowStore: isPrimary ? store.activeThreadRows : store.secondaryThreadRows,
                     core: store.core,
@@ -706,6 +704,15 @@ private struct WorkspaceSessionPane: View {
                 .equatable()
                 .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .topTrailing) {
+                    if isPrimary && store.showTranscriptFind {
+                        transcriptFindBar(matchCount: matchingIds.count)
+                            .padding(.top, 10)
+                            .padding(.trailing, 18)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                .animation(.easeOut(duration: 0.14), value: store.showTranscriptFind)
             case .changes:
                 let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId)
                 InlineThreadChanges(
@@ -1356,64 +1363,132 @@ private struct WorkspaceSessionPane: View {
     }
 
     private var transcriptFindMatches: [ExactItemID] {
-        let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return [] }
+        let raw = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return [] }
+        let options: String.CompareOptions = findCaseSensitive ? [] : [.caseInsensitive]
         let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
         return rows.compactMap { model in
             let r = model.row
-            let hit = (r.text?.lowercased().contains(q) ?? false)
-                || (r.detail?.lowercased().contains(q) ?? false)
-                || (r.title?.lowercased().contains(q) ?? false)
+            let hit = (r.text?.range(of: raw, options: options) != nil)
+                || (r.detail?.range(of: raw, options: options) != nil)
+                || (r.title?.range(of: raw, options: options) != nil)
             return hit ? model.exactId : nil
         }
     }
 
     private func transcriptFindBar(matchCount: Int) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            TextField("Find in conversation…", text: $findQuery)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
-                .onChange(of: findQuery) { _, _ in findMatchIndex = 0 }
-                .onSubmit {
+        let hasQuery = !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                TextField("Find", text: $findQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .focused($findFieldFocused)
+                    .frame(width: 170)
+                    .onChange(of: findQuery) { _, _ in findMatchIndex = 0 }
+                    .onChange(of: findCaseSensitive) { _, _ in findMatchIndex = 0 }
+                    .onSubmit {
+                        guard matchCount > 0 else { return }
+                        findMatchIndex = (findMatchIndex + 1) % matchCount
+                    }
+
+                Button {
+                    findCaseSensitive.toggle()
+                } label: {
+                    Text("Aa")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(findCaseSensitive ? Color.white : Color.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(
+                            findCaseSensitive ? theme.accent : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Match Case")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(colorScheme == .dark ? Color(hex: 0x16171C) : Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(findFieldFocused ? theme.accent.opacity(0.7) : theme.borderDefault, lineWidth: 0.9)
+            )
+
+            Text(
+                !hasQuery
+                    ? "No results"
+                    : (matchCount > 0 ? "\(min(findMatchIndex + 1, matchCount)) of \(matchCount)" : "No results")
+            )
+            .font(.system(size: 11.5).monospacedDigit())
+            .foregroundStyle(hasQuery && matchCount == 0 ? Color.red.opacity(0.9) : Color.secondary)
+            .frame(minWidth: 56, alignment: .leading)
+            .lineLimit(1)
+
+            HStack(spacing: 2) {
+                Button {
+                    guard matchCount > 0 else { return }
+                    findMatchIndex = (findMatchIndex - 1 + matchCount) % matchCount
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(matchCount > 0 ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.4))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(matchCount == 0)
+                .help("Previous Match")
+
+                Button {
                     guard matchCount > 0 else { return }
                     findMatchIndex = (findMatchIndex + 1) % matchCount
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(matchCount > 0 ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.4))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
-            if !findQuery.isEmpty {
-                Text(matchCount > 0 ? "\(min(findMatchIndex + 1, matchCount)) / \(matchCount)" : "0 matches")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .disabled(matchCount == 0)
+                .help("Next Match")
+
+                Button {
+                    findQuery = ""
+                    store.showTranscriptFind = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.escape, modifiers: [])
+                .help("Close (Esc)")
             }
-            Button {
-                guard matchCount > 0 else { return }
-                findMatchIndex = (findMatchIndex - 1 + matchCount) % matchCount
-            } label: {
-                Image(systemName: "chevron.up").font(.system(size: 10.5, weight: .semibold))
-            }
-            .buttonStyle(.borderless)
-            .disabled(matchCount == 0)
-            Button {
-                guard matchCount > 0 else { return }
-                findMatchIndex = (findMatchIndex + 1) % matchCount
-            } label: {
-                Image(systemName: "chevron.down").font(.system(size: 10.5, weight: .semibold))
-            }
-            .buttonStyle(.borderless)
-            .disabled(matchCount == 0)
-            Button {
-                findQuery = ""
-                store.showTranscriptFind = false
-            } label: {
-                Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold))
-            }
-            .buttonStyle(.borderless)
-            .keyboardShortcut(.escape, modifiers: [])
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(theme.bgHeader)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(colorScheme == .dark ? Color(hex: 0x202229) : theme.bgSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(theme.borderDefault, lineWidth: 0.9)
+        )
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14), radius: 14, y: 6)
+        .onAppear {
+            DispatchQueue.main.async {
+                findFieldFocused = true
+            }
+        }
     }
 
     private func refreshDiff() {

@@ -370,7 +370,7 @@ struct ScheduledTasksView: View {
                                                 .foregroundStyle(.tertiary)
                                         }
                                         if let next = task.nextRunAt {
-                                            Text("· Next: \(next)")
+                                            Text("· Next: \(SystemTimeFormatter.formatDateTime(next) ?? next)")
                                                 .font(.caption2)
                                                 .foregroundStyle(.tertiary)
                                         }

@@ -1006,26 +1006,8 @@ private struct ThreadSidebarRowView: View {
         return base.replacingOccurrences(of: "-orchestrator", with: "")
     }
 
-    private static let isoWithFrac: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-
-    private static let isoNoFrac: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
-
     private static func formatRelativeTime(_ raw: String) -> String? {
-        guard let date = isoWithFrac.date(from: raw) ?? isoNoFrac.date(from: raw) else { return nil }
-        let secs = max(0, Int(Date().timeIntervalSince(date)))
-        if secs < 60 { return "now" }
-        if secs < 3600 { return "\(secs / 60)m" }
-        if secs < 86400 { return "\(secs / 3600)h" }
-        if secs < 86400 * 30 { return "\(secs / 86400)d" }
-        return "\(secs / (86400 * 30))mo"
+        SystemTimeFormatter.formatSidebarTime(raw)
     }
 }
 

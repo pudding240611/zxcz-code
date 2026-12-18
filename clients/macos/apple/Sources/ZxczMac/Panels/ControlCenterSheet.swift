@@ -59,7 +59,7 @@ private struct QuotaAndHostTabView: View {
                             MetricTile(label: "Memory RSS", value: formatBytes(tel.rssBytes))
                             MetricTile(label: "Processes", value: "\(tel.processCount)")
                             Spacer()
-                            Text(tel.readAt)
+                            Text(SystemTimeFormatter.formatDateTime(tel.readAt) ?? tel.readAt)
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.tertiary)
                         }

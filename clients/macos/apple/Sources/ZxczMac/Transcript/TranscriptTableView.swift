@@ -405,7 +405,6 @@ private struct WorkGroupAccordionView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @State private var userExpanded: Bool = false
-    @State private var expandedContentHeight: CGFloat = 0
 
     private var containsHighlightedRow: Bool {
         guard let highlightedRowId else { return false }
@@ -697,36 +696,40 @@ private struct WorkGroupAccordionView: View {
         }
     }
 
+    @ViewBuilder
     private var expandedStepList: some View {
-        let maxScrollHeight: CGFloat = 320
-        let fallbackEstimate = CGFloat(rows.count) * 32 + 8
-        let measured = expandedContentHeight > 0 ? expandedContentHeight : fallbackEstimate
-        let clampedHeight = min(measured, maxScrollHeight)
-        let isOverflowing = measured > maxScrollHeight + 2
-
-        return ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(rows) { model in
-                    WorkStepItemRow(
-                        model: model,
-                        isHighlighted: highlightedRowId == model.exactId
-                    )
-                    .id(model.exactId)
+        let useInternalScroll = rows.count > 8
+        Group {
+            if useInternalScroll {
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(rows) { model in
+                            WorkStepItemRow(
+                                model: model,
+                                isHighlighted: highlightedRowId == model.exactId
+                            )
+                            .id(model.exactId)
+                        }
+                    }
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 3)
                 }
-            }
-            .padding(.trailing, 8)
-            .padding(.vertical, 3)
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.size.height
-            } action: { newHeight in
-                if abs(expandedContentHeight - newHeight) > 1 {
-                    expandedContentHeight = newHeight
+                .frame(height: 320)
+                .scrollIndicators(.automatic)
+                .borderlessOverlayScrollbars()
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(rows) { model in
+                        WorkStepItemRow(
+                            model: model,
+                            isHighlighted: highlightedRowId == model.exactId
+                        )
+                        .id(model.exactId)
+                    }
                 }
+                .padding(.vertical, 3)
             }
         }
-        .frame(height: max(28, clampedHeight))
-        .scrollIndicators(.automatic)
-        .borderlessOverlayScrollbars()
         .padding(.leading, 10)
         .overlay(alignment: .leading) {
             RoundedRectangle(cornerRadius: 1)
@@ -734,20 +737,6 @@ private struct WorkGroupAccordionView: View {
                 .frame(width: 1)
                 .padding(.leading, 4)
                 .padding(.vertical, 3)
-        }
-        .overlay(alignment: .bottom) {
-            if isOverflowing {
-                LinearGradient(
-                    colors: [
-                        Color.clear,
-                        AppTheme(scheme: colorScheme).bgApp.opacity(0.85),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 18)
-                .allowsHitTesting(false)
-            }
         }
     }
 }
@@ -1916,36 +1905,13 @@ private struct CopyIconButton: View {
 }
 
 @MainActor
-private enum TranscriptDateFormatters {
-    static let isoFractional: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    static let isoStandard: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
-    static let shortTime: DateFormatter = {
-        let f = DateFormatter()
-        f.timeStyle = .short
-        f.dateStyle = .none
-        return f
-    }()
-}
-
-@MainActor
 private func parseIsoDate(_ iso: String?) -> Date? {
-    guard let iso, !iso.isEmpty else { return nil }
-    return TranscriptDateFormatters.isoFractional.date(from: iso)
-        ?? TranscriptDateFormatters.isoStandard.date(from: iso)
+    SystemTimeFormatter.parseISO(iso)
 }
 
 @MainActor
 private func shortRowTimestamp(_ iso: String?) -> String? {
-    guard let date = parseIsoDate(iso) else { return nil }
-    return TranscriptDateFormatters.shortTime.string(from: date)
+    SystemTimeFormatter.formatClock(iso)
 }
 
 private func formatWorkingClock(_ totalSeconds: Int) -> String {

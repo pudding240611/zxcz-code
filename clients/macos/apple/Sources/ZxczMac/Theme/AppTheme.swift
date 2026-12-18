@@ -72,11 +72,11 @@ struct AppTheme {
     }
 
     var codeInlineFg: Color {
-        scheme == .dark ? Color(hex: 0xE5C07B) : Color(hex: 0xB45309)
+        scheme == .dark ? Color(hex: 0xE2E5EC) : Color(hex: 0x1F2937)
     }
 
     var codeInlineBg: Color {
-        scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055)
+        scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.05)
     }
 
     var userBubbleBg: Color {

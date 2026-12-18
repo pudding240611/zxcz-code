@@ -64,6 +64,9 @@ final class ClientStore {
     private var credentialWarning: String?
 
     var onSidebarUpdated: (@MainActor (FfiSidebarViewModel) -> Void)?
+    var onLiveEnvironmentConnected: (@MainActor (String) -> Void)?
+    var onServerTimeZoneUpdated: (@MainActor (String?) -> Void)?
+    var serverTimeZone: String?
     var profiles: [FfiServerProfile] = []
     var activeProfile: FfiServerProfile?
     var connectionState: FfiConnectionState = .disconnected
@@ -391,6 +394,8 @@ final class ClientStore {
         serverSettingsError = nil
         isRefreshingProviders = false
         sessionPermissions = nil
+        serverTimeZone = nil
+        onServerTimeZoneUpdated?(nil)
         core.disconnect()
     }
 
@@ -1114,10 +1119,11 @@ final class ClientStore {
             errorBanner = "Authentication expired: \(reason). Please re-pair."
         case .live(let environment, _):
             errorBanner = credentialWarning
-            if activeProfile?.environmentId == environment,
-               !hasLoadedServerSettingsForActiveProfile,
-               !isLoadingServerSettings {
-                loadServerSettings()
+            if activeProfile?.environmentId == environment {
+                if !hasLoadedServerSettingsForActiveProfile, !isLoadingServerSettings {
+                    loadServerSettings()
+                }
+                onLiveEnvironmentConnected?(environment)
             }
         default:
             break

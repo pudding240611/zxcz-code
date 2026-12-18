@@ -660,11 +660,46 @@ extension ClientStore {
         )
     }
 
+    // MARK: - Server Environment TimeZone (matches Web `server.getConfig -> environment.timeZone`)
+
+    func refreshServerTimeZone(environmentId: String) {
+        let generation = connectionGeneration
+        Task {
+            do {
+                let res = try await callRpc("server.getConfig", payload: [:], environmentId: environmentId, on: generation)
+                guard self.connectionGeneration == generation,
+                      self.activeProfile?.environmentId == environmentId else { return }
+                if let env = res["environment"] as? [String: Any],
+                   let tz = env["timeZone"] as? String,
+                   !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if self.serverTimeZone != trimmed {
+                        self.serverTimeZone = trimmed
+                        self.onServerTimeZoneUpdated?(trimmed)
+                    }
+                }
+            } catch {
+                // Non-fatal: keep existing or fallback timezone.
+            }
+        }
+    }
+
     // MARK: - Provider Slash Commands & Skills (from server.getConfig)
 
     func fetchProviderSlashCommands() async -> [SlashCommandOption] {
         do {
             let res = try await callRpc("server.getConfig", payload: [:])
+            if let env = res["environment"] as? [String: Any],
+               let tz = env["timeZone"] as? String,
+               !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
+                if self.serverTimeZone != trimmed {
+                    self.serverTimeZone = trimmed
+                    self.onServerTimeZoneUpdated?(trimmed)
+                }
+            }
             let providers = res["providers"] as? [[String: Any]] ?? []
             var seen = Set<String>()
             var result: [SlashCommandOption] = []
