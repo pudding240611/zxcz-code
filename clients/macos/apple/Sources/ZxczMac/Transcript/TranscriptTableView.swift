@@ -6,6 +6,13 @@ import SwiftUI
 /// - Quiet borderless inline disclosure with left rail & full word-wrapping for Thinking
 /// - Compact timeline rows for Shell / File / Subagent tool calls (expanding cleanly on demand)
 /// - Crisp right-aligned bubbles for User messages
+@MainActor
+@Observable
+private final class TranscriptScrollChromeState {
+    var pinnedToBottom: Bool = true
+    var activeTurnId: ExactItemID? = nil
+}
+
 struct TranscriptTableView: View, Equatable {
     let rowStore: ThreadRowStore<FfiTranscriptRow>
     let core: T3ClientCore
@@ -13,9 +20,8 @@ struct TranscriptTableView: View, Equatable {
     var isSecondary: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var pinnedToBottom = true
+    @State private var scrollChrome = TranscriptScrollChromeState()
     @State private var lastScrolledRowId: ExactItemID?
-    @State private var activeTurnId: ExactItemID?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.rowStore === rhs.rowStore
@@ -121,7 +127,9 @@ struct TranscriptTableView: View, Equatable {
                                         .id(model.exactId)
                                         .onAppear {
                                             if model.row.itemType == "user_message" {
-                                                activeTurnId = model.exactId
+                                                if scrollChrome.activeTurnId != model.exactId {
+                                                    scrollChrome.activeTurnId = model.exactId
+                                                }
                                             }
                                         }
                                 case .workGroup(let groupId, let rows):
@@ -131,11 +139,12 @@ struct TranscriptTableView: View, Equatable {
                                         isTrailingSegment: segment.id == segments.last?.id,
                                         isSecondary: isSecondary
                                     )
+                                    .equatable()
                                     .id(groupId)
                                 }
                             }
                             TailScrollObserver(lastRow: rowStore.rows.last) {
-                                if pinnedToBottom {
+                                if scrollChrome.pinnedToBottom {
                                     scrollToBottom(proxy: proxy, animated: false)
                                 }
                             }
@@ -143,12 +152,18 @@ struct TranscriptTableView: View, Equatable {
                                 .frame(height: 1)
                                 .id("__transcript_bottom__")
                                 .onAppear {
-                                    pinnedToBottom = true
-                                    if let lastTurn = turns.last {
-                                        activeTurnId = lastTurn.id
+                                    if !scrollChrome.pinnedToBottom {
+                                        scrollChrome.pinnedToBottom = true
+                                    }
+                                    if let lastTurn = turns.last, scrollChrome.activeTurnId != lastTurn.id {
+                                        scrollChrome.activeTurnId = lastTurn.id
                                     }
                                 }
-                                .onDisappear { pinnedToBottom = false }
+                                .onDisappear {
+                                    if scrollChrome.pinnedToBottom {
+                                        scrollChrome.pinnedToBottom = false
+                                    }
+                                }
                         }
                         .frame(maxWidth: 780, alignment: .leading)
                         .padding(.leading, turns.count > 1 ? 42 : 28)
@@ -165,47 +180,37 @@ struct TranscriptTableView: View, Equatable {
                     .onChange(of: rowStore.rows.last?.exactId) { _, newLastId in
                         guard let newLastId, newLastId != lastScrolledRowId else { return }
                         lastScrolledRowId = newLastId
-                        if pinnedToBottom {
+                        if scrollChrome.pinnedToBottom {
                             scrollToBottom(proxy: proxy, animated: true)
                         }
                     }
                     .onChange(of: highlightedRowId) { _, targetId in
                         if let targetId {
-                            pinnedToBottom = false
+                            scrollChrome.pinnedToBottom = false
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 proxy.scrollTo(targetId, anchor: .center)
                             }
                         }
                     }
 
-                    if !pinnedToBottom && !rowStore.rows.isEmpty {
-                        Button {
-                            pinnedToBottom = true
-                            scrollToBottom(proxy: proxy, animated: true)
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 28, height: 28)
-                                .background(theme.bgSurface, in: Circle())
-                                .overlay(Circle().strokeBorder(theme.borderDefault, lineWidth: 0.8))
-                                .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Scroll to latest message")
-                        .padding(.trailing, 22)
-                        .padding(.bottom, 14)
+                    ScrollToBottomOverlayView(
+                        chrome: scrollChrome,
+                        hasRows: !rowStore.rows.isEmpty,
+                        theme: theme
+                    ) {
+                        scrollChrome.pinnedToBottom = true
+                        scrollToBottom(proxy: proxy, animated: true)
                     }
                 }
 
                 // Left Turn Minimap Rail with floating hover preview card (Antigravity style)
                 if turns.count > 1 {
-                    TurnMinimapRail(
+                    TurnMinimapOverlayView(
                         turns: turns,
-                        activeTurnId: activeTurnId ?? turns.last?.id,
+                        chrome: scrollChrome,
                         onJumpToTurn: { targetId in
-                            pinnedToBottom = false
-                            activeTurnId = targetId
+                            scrollChrome.pinnedToBottom = false
+                            scrollChrome.activeTurnId = targetId
                             withAnimation(.easeInOut(duration: 0.22)) {
                                 proxy.scrollTo(targetId, anchor: .top)
                             }
@@ -226,6 +231,45 @@ struct TranscriptTableView: View, Equatable {
         } else {
             proxy.scrollTo("__transcript_bottom__", anchor: .bottom)
         }
+    }
+}
+
+private struct ScrollToBottomOverlayView: View {
+    let chrome: TranscriptScrollChromeState
+    let hasRows: Bool
+    let theme: AppTheme
+    let onTap: () -> Void
+
+    var body: some View {
+        if !chrome.pinnedToBottom && hasRows {
+            Button(action: onTap) {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(theme.bgSurface, in: Circle())
+                    .overlay(Circle().strokeBorder(theme.borderDefault, lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
+            }
+            .buttonStyle(.plain)
+            .help("Scroll to latest message")
+            .padding(.trailing, 22)
+            .padding(.bottom, 14)
+        }
+    }
+}
+
+private struct TurnMinimapOverlayView: View {
+    let turns: [TurnMinimapEntry]
+    let chrome: TranscriptScrollChromeState
+    let onJumpToTurn: (ExactItemID) -> Void
+
+    var body: some View {
+        TurnMinimapRail(
+            turns: turns,
+            activeTurnId: chrome.activeTurnId ?? turns.last?.id,
+            onJumpToTurn: onJumpToTurn
+        )
     }
 }
 
@@ -396,11 +440,28 @@ private func isWorkTranscriptItemType(_ itemType: String) -> Bool {
 
 // MARK: - Web + Antigravity Style Borderless Working / Worked Accordion
 
-private struct WorkGroupAccordionView: View {
+private struct WorkGroupAccordionView: View, Equatable {
     let rows: [ObservableTranscriptRow<FfiTranscriptRow>]
     let highlightedRowId: ExactItemID?
     let isTrailingSegment: Bool
     let isSecondary: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.rows.count == rhs.rows.count,
+              lhs.highlightedRowId == rhs.highlightedRowId,
+              lhs.isTrailingSegment == rhs.isTrailingSegment,
+              lhs.isSecondary == rhs.isSecondary
+        else { return false }
+        guard let lFirst = lhs.rows.first, let rFirst = rhs.rows.first,
+              let lLast = lhs.rows.last, let rLast = rhs.rows.last
+        else { return true }
+        return lFirst === rFirst
+            && lLast === rLast
+            && lLast.row.status == rLast.row.status
+            && lLast.row.streaming == rLast.row.streaming
+            && lLast.row.updatedAt == rLast.row.updatedAt
+            && lLast.row.text?.count == rLast.row.text?.count
+    }
 
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
@@ -1168,6 +1229,7 @@ private struct SubagentResultCardView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         } else {
                             MarkdownBlocksView(blocks: blocks)
+                        .equatable()
                         }
                     }
                     if let extra = meta.extraBody {
@@ -1402,6 +1464,7 @@ private struct AssistantMessageView: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     MarkdownBlocksView(blocks: blocks)
+                        .equatable()
                 }
             }
 
@@ -1758,10 +1821,14 @@ private struct ErrorCalloutView: View {
 
 // MARK: - Markdown Rendering
 
-private struct MarkdownBlocksView: View {
+private struct MarkdownBlocksView: View, Equatable {
     let blocks: [FfiRenderedBlock]
     @Environment(\.colorScheme) private var colorScheme
     private var prefs: MacPreferences { MacPreferences.shared }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.blocks == rhs.blocks
+    }
 
     var body: some View {
         let base = prefs.proseFontSize
@@ -1771,23 +1838,20 @@ private struct MarkdownBlocksView: View {
                 switch block {
                 case .heading(let level, let spans):
                     let size: CGFloat = level <= 1 ? base + 4 : (level == 2 ? base + 1.8 : base + 0.5)
-                    Text(attributedSpans(spans, baseSize: size, codeSize: code, forceBold: true, colorScheme: colorScheme))
-                        .textSelection(.enabled)
+                    Text(cachedAttributedSpans(spans, baseSize: size, codeSize: code, forceBold: true, colorScheme: colorScheme))
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, level <= 2 ? 7 : 3)
                 case .paragraph(let spans):
-                    Text(attributedSpans(spans, baseSize: base, codeSize: code, forceBold: false, colorScheme: colorScheme))
+                    Text(cachedAttributedSpans(spans, baseSize: base, codeSize: code, forceBold: false, colorScheme: colorScheme))
                         .lineSpacing(5.2)
-                        .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 case .quote(let spans):
                     HStack(alignment: .top, spacing: 10) {
                         RoundedRectangle(cornerRadius: 1.5)
                             .fill(Color.secondary.opacity(0.45))
                             .frame(width: 2.5)
-                        Text(attributedSpans(spans, baseSize: max(base - 0.5, 11.5), codeSize: code, forceBold: false, muted: true, colorScheme: colorScheme))
+                        Text(cachedAttributedSpans(spans, baseSize: max(base - 0.5, 11.5), codeSize: code, forceBold: false, muted: true, colorScheme: colorScheme))
                             .lineSpacing(4.5)
-                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.vertical, 2)
@@ -1797,26 +1861,31 @@ private struct MarkdownBlocksView: View {
                             .font(.system(size: max(base - 0.5, 11.5), weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(minWidth: 16, alignment: .trailing)
-                        Text(attributedSpans(spans, baseSize: base, codeSize: code, forceBold: false, colorScheme: colorScheme))
+                        Text(cachedAttributedSpans(spans, baseSize: base, codeSize: code, forceBold: false, colorScheme: colorScheme))
                             .lineSpacing(4.8)
-                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 case .codeBlock(let language, let code):
                     CodeBlockCard(language: language, code: code)
+                        .equatable()
                 case .thematicBreak:
                     Divider().opacity(0.5).padding(.vertical, 4)
                 }
             }
         }
+        .textSelection(.enabled)
     }
 }
 
-private struct CodeBlockCard: View {
+private struct CodeBlockCard: View, Equatable {
     let language: String?
     let code: String
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.language == rhs.language && lhs.code == rhs.code
+    }
 
     private var prefs: MacPreferences { MacPreferences.shared }
     private var langStyle: FileTypeStyle { FileTypeStyle.forLanguage(language) }
@@ -1974,6 +2043,76 @@ private func ideEditorBackground(_ scheme: ColorScheme) -> Color {
 
 private func ideHeaderBackground(_ scheme: ColorScheme) -> Color {
     AppTheme(scheme: scheme).bgCodeHeader
+}
+
+@MainActor
+private enum MarkdownSpanCache {
+    struct Key: Hashable {
+        let spans: [FfiStyledSpan]
+        let baseTenths: Int
+        let codeTenths: Int
+        let forceBold: Bool
+        let muted: Bool
+        let isDark: Bool
+        let accent: MacAccentPreset
+    }
+
+    private static var entries: [Key: AttributedString] = [:]
+    private static let maxEntries = 600
+
+    static func getOrBuild(
+        _ spans: [FfiStyledSpan],
+        baseSize: CGFloat,
+        codeSize: CGFloat,
+        forceBold: Bool,
+        muted: Bool,
+        colorScheme: ColorScheme
+    ) -> AttributedString {
+        let key = Key(
+            spans: spans,
+            baseTenths: Int((baseSize * 10).rounded()),
+            codeTenths: Int((codeSize * 10).rounded()),
+            forceBold: forceBold,
+            muted: muted,
+            isDark: colorScheme == .dark,
+            accent: MacPreferences.shared.accentPreset
+        )
+        if let hit = entries[key] {
+            return hit
+        }
+        let built = attributedSpans(
+            spans,
+            baseSize: baseSize,
+            codeSize: codeSize,
+            forceBold: forceBold,
+            muted: muted,
+            colorScheme: colorScheme
+        )
+        if entries.count >= maxEntries {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = built
+        return built
+    }
+}
+
+@MainActor
+private func cachedAttributedSpans(
+    _ spans: [FfiStyledSpan],
+    baseSize: CGFloat,
+    codeSize: CGFloat = 12,
+    forceBold: Bool,
+    muted: Bool = false,
+    colorScheme: ColorScheme = .dark
+) -> AttributedString {
+    MarkdownSpanCache.getOrBuild(
+        spans,
+        baseSize: baseSize,
+        codeSize: codeSize,
+        forceBold: forceBold,
+        muted: muted,
+        colorScheme: colorScheme
+    )
 }
 
 @MainActor

@@ -110,6 +110,7 @@ final class ModernScrollbarsManager {
 
     private var installed = false
     private var tokens: [NSObjectProtocol] = []
+    private var lastWindowPatchTime: [ObjectIdentifier: CFTimeInterval] = [:]
 
     func installIfNeeded() {
         guard !installed else { return }
@@ -159,9 +160,33 @@ final class ModernScrollbarsManager {
         }
     }
 
-    func patch(window: NSWindow) {
+    func patch(window: NSWindow, force: Bool = false) {
+        let key = ObjectIdentifier(window)
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force, let last = lastWindowPatchTime[key], now - last < 0.75 {
+            return
+        }
+        lastWindowPatchTime[key] = now
         guard let root = window.contentView else { return }
         patchRecursively(root)
+    }
+
+    func patchLocalScrollView(around view: NSView) {
+        var cur: NSView? = view
+        while let node = cur {
+            if let sv = node as? NSScrollView {
+                patch(scrollView: sv)
+                return
+            }
+            cur = node.superview
+        }
+        if let superview = view.superview {
+            for sibling in superview.subviews {
+                if let sv = sibling as? NSScrollView {
+                    patch(scrollView: sv)
+                }
+            }
+        }
     }
 
     func patch(scrollView: NSScrollView) {
@@ -214,9 +239,7 @@ struct OverlayScrollbarsEnforcer: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         ModernScrollbarsManager.shared.installIfNeeded()
-        if let window = nsView.window {
-            ModernScrollbarsManager.shared.patch(window: window)
-        }
+        ModernScrollbarsManager.shared.patchLocalScrollView(around: nsView)
     }
 
     private final class EnforcerHostView: NSView {
@@ -224,19 +247,15 @@ struct OverlayScrollbarsEnforcer: NSViewRepresentable {
             super.viewDidMoveToWindow()
             ModernScrollbarsManager.shared.installIfNeeded()
             if let window {
-                ModernScrollbarsManager.shared.patch(window: window)
-                DispatchQueue.main.async { [weak window] in
+                ModernScrollbarsManager.shared.patchLocalScrollView(around: self)
+                DispatchQueue.main.async { [weak self, weak window] in
+                    if let self {
+                        ModernScrollbarsManager.shared.patchLocalScrollView(around: self)
+                    }
                     if let window {
                         ModernScrollbarsManager.shared.patch(window: window)
                     }
                 }
-            }
-        }
-
-        override func layout() {
-            super.layout()
-            if let window {
-                ModernScrollbarsManager.shared.patch(window: window)
             }
         }
     }

@@ -94,11 +94,24 @@ enum SystemTimeFormatter {
         return f
     }()
 
+    private static var parsedIsoCache: [String: Date] = [:]
+    private static let maxParsedIsoEntries = 1024
+
     static func parseISO(_ raw: String?) -> Date? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        return isoFractional.date(from: raw) ?? isoStandard.date(from: raw)
+        if let cached = parsedIsoCache[raw] {
+            return cached
+        }
+        guard let date = isoFractional.date(from: raw) ?? isoStandard.date(from: raw) else {
+            return nil
+        }
+        if parsedIsoCache.count >= maxParsedIsoEntries {
+            parsedIsoCache.removeAll(keepingCapacity: true)
+        }
+        parsedIsoCache[raw] = date
+        return date
     }
 
     /// Short clock time in the server environment's timezone (matches Web).
