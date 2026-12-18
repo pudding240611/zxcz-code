@@ -28,6 +28,8 @@ const CACHE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const RENEW_BEFORE_EXPIRY_SECS: i64 = 300;
 const INITIAL_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
+const HANDSHAKE_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
+const SHORT_SESSION_THRESHOLD: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -426,12 +428,24 @@ async fn establish_connection(
         }
     };
 
-    let gateway_headers = auth.ws_gateway_headers(&ws_url);
-    let mut cfg = ConnectConfig::new(ws_url.to_string());
-    cfg.extra_headers = gateway_headers;
-
     set_conn_state(state, ev_tx, ConnectionState::Handshaking).await;
-    let conn = RpcConnection::connect(cfg).await?;
+    let mut cfg = ConnectConfig::new(ws_url.to_string());
+    cfg.extra_headers = auth.ws_gateway_headers(&ws_url);
+    let conn = match RpcConnection::connect(cfg).await {
+        Ok(conn) => conn,
+        Err(err) if err.is_transient_transport() => {
+            // Fake-IP TUN proxies and Cloudflare edge hops occasionally reset the initial TCP/TLS
+            // handshake with EPIPE (Broken pipe) or ECONNRESET. Do one quick retry with a fresh
+            // WS ticket before surfacing a reconnect backoff to the UI.
+            tracing::info!(error = %err, "transient websocket handshake error; retrying once");
+            tokio::time::sleep(HANDSHAKE_TRANSIENT_RETRY_DELAY).await;
+            let retry_ws_url = auth.resolve_ws_url(&creds.access_token, signer_ref).await?;
+            let mut retry_cfg = ConnectConfig::new(retry_ws_url.to_string());
+            retry_cfg.extra_headers = auth.ws_gateway_headers(&retry_ws_url);
+            RpcConnection::connect(retry_cfg).await?
+        }
+        Err(err) => return Err(SyncError::Proto(err)),
+    };
 
     let mut cfg_stream = conn
         .subscribe_raw(
@@ -595,6 +609,7 @@ async fn run_supervisor(
                 });
 
                 // Run the active session until socket drop, reconnect request, or shutdown.
+                let session_started = Instant::now();
                 let outcome = run_connected_session(
                     &conn,
                     &mut ctrl_rx,
@@ -604,6 +619,7 @@ async fn run_supervisor(
                     &threads,
                 )
                 .await;
+                let session_duration = session_started.elapsed();
 
                 cfg_task.abort();
                 telemetry_task.abort();
@@ -625,17 +641,45 @@ async fn run_supervisor(
                         break 'outer;
                     }
                     SessionEnd::Reconnect(reason) => {
-                        attempt = 1;
+                        let is_manual = reason == "manual reconnect";
+                        attempt = 0;
                         set_conn_state(
                             &state,
                             &ev_tx,
                             ConnectionState::Reconnecting {
-                                attempt,
+                                attempt: 1,
                                 backoff_ms: INITIAL_BACKOFF_MS,
                                 reason,
                             },
                         )
                         .await;
+                        if !is_manual && session_duration < SHORT_SESSION_THRESHOLD {
+                            let sleep = tokio::time::sleep(Duration::from_millis(INITIAL_BACKOFF_MS));
+                            tokio::pin!(sleep);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut sleep => break,
+                                    msg = next_control(&mut ctrl_rx, &mut shutdown_rx) => {
+                                        match msg {
+                                            Some(ControlMsg::Shutdown) | None => {
+                                                set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
+                                                break 'outer;
+                                            }
+                                            Some(ControlMsg::ReconnectNow) => break,
+                                            Some(ControlMsg::SelectThread { slot, visit, target }) => {
+                                                apply_selection(&threads[slot], &ev_tx, &visit, target, || ()).await;
+                                            }
+                                            Some(ControlMsg::CallRpc { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
+                                            }
+                                            Some(ControlMsg::OpenStream { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -938,7 +982,12 @@ impl<'a> ThreadSubscription<'a> {
         }
     }
 
-    async fn apply(&mut self, conn: &RpcConnection, ev_tx: &mpsc::Sender<SupervisorEvent>, next: Option<Result<Box<RawValue>, ProtoError>>) {
+    async fn apply(
+        &mut self,
+        conn: &RpcConnection,
+        ev_tx: &mpsc::Sender<SupervisorEvent>,
+        next: Option<Result<Box<RawValue>, ProtoError>>,
+    ) -> Option<String> {
         match next {
             Some(Ok(raw)) => {
                 match ThreadStreamItem::from_raw(raw) {
@@ -969,14 +1018,21 @@ impl<'a> ThreadSubscription<'a> {
                         self.subscribe(conn, ev_tx, true).await;
                     }
                 }
+                None
+            }
+            Some(Err(err)) if err.is_transient_transport() => {
+                self.stream = None;
+                Some(format!("thread stream transport error: {err}"))
             }
             Some(Err(err)) => {
                 self.stream = None;
                 self.mark_error(err.to_string()).await;
+                None
             }
             None => {
                 self.stream = None;
                 self.mark_error("Conversation stream closed.".into()).await;
+                None
             }
         }
     }
@@ -1094,8 +1150,16 @@ async fn run_connected_session(
                 }
             }
 
-            item = primary.next() => primary.apply(conn, ev_tx, item).await,
-            item = secondary.next() => secondary.apply(conn, ev_tx, item).await,
+            item = primary.next() => {
+                if let Some(reason) = primary.apply(conn, ev_tx, item).await {
+                    return SessionEnd::Reconnect(reason);
+                }
+            }
+            item = secondary.next() => {
+                if let Some(reason) = secondary.apply(conn, ev_tx, item).await {
+                    return SessionEnd::Reconnect(reason);
+                }
+            }
 
             ctrl = next_control(ctrl_rx, shutdown_rx) => {
                 match ctrl {

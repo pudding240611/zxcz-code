@@ -244,6 +244,15 @@ struct ZxczMacApp: App {
             created.onServerTimeZoneUpdated = { tz in
                 SystemTimeFormatter.setServerTimeZone(tz)
             }
+            NetworkWakeMonitor.shared.start { [weak created] in
+                guard let store = created, store.activeProfile != nil else { return }
+                switch store.connectionState {
+                case .live, .connecting, .handshaking, .reconnecting:
+                    store.reconnectNow()
+                case .disconnected, .cfAccessBlocked, .authRequired:
+                    break
+                }
+            }
             startup.finish(created)
         } catch {
             startup.finish(nil)

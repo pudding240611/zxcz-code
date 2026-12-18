@@ -884,7 +884,7 @@ struct SidebarView: View {
     private var connectionDiagnosticDetail: String? {
         switch store.connectionState {
         case .reconnecting(_, _, let reason) where !reason.isEmpty:
-            return reason
+            return ClientStore.friendlyTransportSummary(reason)
         case .authRequired(let reason) where !reason.isEmpty:
             return reason
         case .cfAccessBlocked(let status):

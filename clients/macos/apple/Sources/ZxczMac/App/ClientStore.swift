@@ -481,10 +481,10 @@ final class ClientStore {
                 try core.openPreparedThread(open: open)
                 if let seen { try core.dispatchPreparedThreadAction(action: seen) }
             }) { result in
-                if self.selectedVisitId == visit, case .failure(let error) = result { self.errorBanner = error.localizedDescription }
+                if self.selectedVisitId == visit, case .failure(let error) = result { self.errorBanner = Self.friendlyError(error) }
             }
         } catch {
-            errorBanner = error.localizedDescription
+            errorBanner = Self.friendlyError(error)
             return nil
         }
     }
@@ -513,11 +513,11 @@ final class ClientStore {
             secondaryError = nil
             return perform(on: connectionGeneration, { [core] in try core.openPreparedThread(open: open) }) { result in
                 if self.secondaryVisitId == visit, case .failure(let error) = result {
-                    self.secondaryError = error.localizedDescription
+                    self.secondaryError = Self.friendlyError(error)
                 }
             }
         } catch {
-            secondaryError = error.localizedDescription
+            secondaryError = Self.friendlyError(error)
             return nil
         }
     }
@@ -733,14 +733,70 @@ final class ClientStore {
         return ThreadCheckoutResolver.normalizedPath(row.branch)
     }
 
+    static func friendlyTransportSummary(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("broken pipe") || lower.contains("os error 32") {
+            return "Connection interrupted (Broken pipe). Reconnecting automatically…"
+        }
+        if lower.contains("connection reset") || lower.contains("os error 54") {
+            return "Connection reset by network/proxy. Reconnecting automatically…"
+        }
+        if lower.contains("unexpected eof") || lower.contains("connection closed normally") || lower.contains("rpc session closed") || lower.contains("shell stream ended") {
+            return "Connection closed by remote server. Reconnecting automatically…"
+        }
+        if lower.contains("liveness timeout") {
+            return "Connection timed out after inactivity or sleep. Reconnecting automatically…"
+        }
+        if lower.contains("websocket connect timed out") || lower.contains("handshake timed out") {
+            return "Server handshake timed out. Retrying…"
+        }
+        return raw
+    }
+
+    static func friendlyError(_ error: Error) -> String {
+        if let coreError = error as? CoreError {
+            switch coreError {
+            case .Sync(let message):
+                return friendlyTransportSummary(message)
+            case .Auth(let message):
+                return message
+            case .CfAccessBlocked(let status):
+                return "Cloudflare Access blocked the request (HTTP \(status))."
+            case .Cache(let message):
+                return message
+            case .InvalidArgument(let message):
+                return message
+            case .NotConnected:
+                return "Not connected to server. Waiting for connection to recover…"
+            case .Internal(let message):
+                return message
+            }
+        }
+        return friendlyTransportSummary(error.localizedDescription)
+    }
+
+    private static func isTransientTransportMessage(_ message: String?) -> Bool {
+        guard let lower = message?.lowercased() else { return false }
+        return lower.contains("broken pipe")
+            || lower.contains("connection interrupted")
+            || lower.contains("connection reset")
+            || lower.contains("connection closed")
+            || lower.contains("connection timed out")
+            || lower.contains("not connected")
+            || lower.contains("websocket transport error")
+            || lower.contains("liveness timeout")
+            || lower.contains("rpc session closed")
+    }
+
     private static func friendlyDiffError(_ raw: String) -> String {
         if raw.contains("OrchestrationGetFullThreadDiffError") || raw.contains("VcsProcessExitError") || raw.contains("diffCheck") {
             return "Git checkpoint diff is unavailable for this conversation (the checkpoint ref may not exist or this is a remote workspace)."
         }
-        if raw.count > 180 {
-            return String(raw.prefix(180)) + "…"
+        let friendly = friendlyTransportSummary(raw)
+        if friendly.count > 180 {
+            return String(friendly.prefix(180)) + "…"
         }
-        return raw
+        return friendly
     }
 
     @discardableResult
@@ -928,7 +984,7 @@ final class ClientStore {
                 self.showPaneError("Message sent. The saved draft could not be cleared safely; check the conversation before sending again.", secondary: secondary)
             case .failure(let error):
                 if self.finishSubmission(submission, cleared: false, secondary: secondary) {
-                    self.showPaneError(error.localizedDescription, secondary: secondary)
+                    self.showPaneError(Self.friendlyError(error), secondary: secondary)
                 }
             }
         }
@@ -971,12 +1027,12 @@ final class ClientStore {
                 guard !secondary || self.secondaryVisitId == capturedSecondaryVisit else { return }
                 switch result {
                 case .success: completed?()
-                case .failure(let error): self.showPaneError(error.localizedDescription, secondary: secondary)
+                case .failure(let error): self.showPaneError(Self.friendlyError(error), secondary: secondary)
                 }
             }
         } catch {
             finished?()
-            showPaneError(error.localizedDescription, secondary: secondary)
+            showPaneError(Self.friendlyError(error), secondary: secondary)
         }
     }
 
@@ -1119,6 +1175,8 @@ final class ClientStore {
             errorBanner = "Authentication expired: \(reason). Please re-pair."
         case .live(let environment, _):
             errorBanner = credentialWarning
+            if Self.isTransientTransportMessage(secondaryError) { secondaryError = nil }
+            if Self.isTransientTransportMessage(serverSettingsError) { serverSettingsError = nil }
             if activeProfile?.environmentId == environment {
                 if !hasLoadedServerSettingsForActiveProfile, !isLoadingServerSettings {
                     loadServerSettings()
