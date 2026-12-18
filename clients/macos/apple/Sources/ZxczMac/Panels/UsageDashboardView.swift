@@ -145,37 +145,13 @@ struct UsageDashboardView: View {
                             Text("Provider Quotas")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], spacing: 12) {
                                 ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { _, acct in
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack {
-                                            Text(acct.sourceLabel)
-                                                .font(.system(size: 13, weight: .semibold))
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Text(acct.driver)
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        ForEach(Array(acct.windows.enumerated()), id: \.offset) { _, win in
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                HStack {
-                                                    Text(win.label)
-                                                        .font(.caption)
-                                                        .foregroundStyle(.secondary)
-                                                    Spacer()
-                                                    Text("\(Int(win.usedPercent.rounded()))%")
-                                                        .font(.caption.monospacedDigit().weight(.medium))
-                                                        .foregroundStyle(win.usedPercent >= 85 ? Color.red : Color.primary)
-                                                }
-                                                ProgressView(value: min(max(win.usedPercent, 0), 100), total: 100)
-                                                    .tint(win.usedPercent >= 85 ? .red : (win.usedPercent >= 65 ? .orange : theme.accent))
-                                            }
-                                        }
-                                    }
-                                    .padding(12)
-                                    .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                                    QuotaAccountRingsView(account: acct)
+                                        .padding(14)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                                 }
                             }
                         }

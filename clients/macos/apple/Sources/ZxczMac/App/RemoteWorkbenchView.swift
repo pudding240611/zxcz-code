@@ -521,6 +521,8 @@ private struct WorkspaceSessionPane: View {
                 TwoColumnModelPickerPopover(
                     providers: store.providers.filter { $0.enabled && !$0.models.isEmpty },
                     currentModelLabel: thread.modelLabel,
+                    quotaAccounts: store.quotaAccounts,
+                    onRefreshProviders: { store.refreshServerProviders() },
                     onSelect: { provider, model in
                         showModelPopover = false
                         guard owns(visit), canAct else { return }

@@ -1,19 +1,39 @@
 import SwiftUI
 
-/// Compact 2-column Provider -> Model selector popover with cross-provider search.
+/// Compact 2-column Provider -> Model selector popover with cross-provider search
+/// and an Antigravity-style expandable "View Usage" side panel.
 struct TwoColumnModelPickerPopover: View {
     let providers: [FfiProviderEntry]
     let currentModelLabel: String?
+    var quotaAccounts: [FfiQuotaAccount] = []
+    var onRefreshProviders: (() -> Void)? = nil
     let onSelect: (FfiProviderEntry, FfiProviderModel) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedProviderId: String = ""
     @State private var query: String = ""
+    @State private var showUsagePanel: Bool = false
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     private var activeProvider: FfiProviderEntry? {
         providers.first(where: { $0.instanceId == selectedProviderId }) ?? providers.first
+    }
+
+    private func quotaAccounts(for provider: FfiProviderEntry?) -> [FfiQuotaAccount] {
+        guard let provider else { return quotaAccounts }
+        let direct = quotaAccounts.filter { $0.accountId == provider.instanceId }
+        if !direct.isEmpty { return direct }
+        let byDriver = quotaAccounts.filter { $0.driver == provider.driver }
+        if !byDriver.isEmpty { return byDriver }
+        return quotaAccounts
+    }
+
+    private func lowestRemainingPercent(for provider: FfiProviderEntry) -> Int? {
+        let matched = quotaAccounts.filter { $0.accountId == provider.instanceId }
+        let windows = matched.flatMap(\.windows)
+        guard !windows.isEmpty else { return nil }
+        return windows.map { QuotaWindowFormatter.remainingPercent(from: $0.usedPercent) }.min()
     }
 
     private var searchMatches: [(provider: FfiProviderEntry, model: FfiProviderModel)] {
@@ -33,140 +53,73 @@ struct TwoColumnModelPickerPopover: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Search header
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
-                TextField("Search models or providers…", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                if !query.isEmpty {
-                    Button { query = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(theme.bgSidebar)
-
-            Divider().opacity(0.6)
-
-            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let matches = searchMatches
-                if matches.isEmpty {
-                    ContentUnavailableView("No Matching Models", systemImage: "cpu")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(matches, id: \.model.slug) { item in
-                                let isCurrent = currentModelLabel == item.model.slug || currentModelLabel == item.model.name
-                                Button {
-                                    onSelect(item.provider, item.model)
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(item.model.name)
-                                                .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
-                                                .foregroundStyle(.primary)
-                                            Text(item.provider.displayName)
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(.tertiary)
-                                        }
-                                        Spacer()
-                                        if isCurrent {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                                .foregroundStyle(theme.accent)
-                                        }
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(isCurrent ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
+        HStack(spacing: 0) {
+            // Primary Model Picker column
+            VStack(spacing: 0) {
+                // Search header
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.tertiary)
+                    TextField("Search models or providers…", text: $query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
                         }
-                        .padding(8)
+                        .buttonStyle(.plain)
+                    }
+                    if let onRefreshProviders {
+                        Button {
+                            onRefreshProviders()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Refresh models & usage limits")
                     }
                 }
-            } else {
-                HStack(spacing: 0) {
-                    // Left column: Providers
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(providers, id: \.instanceId) { provider in
-                                let selected = activeProvider?.instanceId == provider.instanceId
-                                Button {
-                                    selectedProviderId = provider.instanceId
-                                } label: {
-                                    HStack(spacing: 7) {
-                                        Circle()
-                                            .fill(theme.doneGreen)
-                                            .frame(width: 6, height: 6)
-                                        Text(provider.displayName)
-                                            .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                            .foregroundStyle(selected ? .primary : .secondary)
-                                            .lineLimit(1)
-                                        Spacer(minLength: 4)
-                                        Text("\(provider.models.count)")
-                                            .font(.system(size: 10).monospacedDigit())
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 6.5)
-                                    .background(selected ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(7)
-                    }
-                    .frame(width: 175)
-                    .background(theme.bgSidebar.opacity(0.6))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(theme.bgSidebar)
 
-                    Divider().opacity(0.6)
+                Divider().opacity(0.6)
 
-                    // Right column: Models for selected Provider
-                    if let provider = activeProvider {
+                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let matches = searchMatches
+                    if matches.isEmpty {
+                        ContentUnavailableView("No Matching Models", systemImage: "cpu")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 2) {
-                                ForEach(provider.models, id: \.slug) { model in
-                                    let isCurrent = currentModelLabel == model.slug
-                                        || currentModelLabel == model.name
-                                        || (currentModelLabel?.hasSuffix("/\(model.slug)") == true)
+                                ForEach(matches, id: \.model.slug) { item in
+                                    let isCurrent = currentModelLabel == item.model.slug || currentModelLabel == item.model.name
                                     Button {
-                                        onSelect(provider, model)
+                                        onSelect(item.provider, item.model)
                                     } label: {
                                         HStack(spacing: 8) {
                                             VStack(alignment: .leading, spacing: 1) {
-                                                Text(model.name)
+                                                Text(item.model.name)
                                                     .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
                                                     .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                if model.slug != model.name {
-                                                    Text(model.slug)
-                                                        .font(.system(size: 10, design: .monospaced))
-                                                        .foregroundStyle(.tertiary)
-                                                        .lineLimit(1)
-                                                }
+                                                Text(item.provider.displayName)
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(.tertiary)
                                             }
-                                            Spacer(minLength: 4)
+                                            Spacer()
                                             if isCurrent {
                                                 Image(systemName: "checkmark")
                                                     .font(.system(size: 10.5, weight: .semibold))
                                                     .foregroundStyle(theme.accent)
                                             }
                                         }
-                                        .padding(.horizontal, 9)
+                                        .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(isCurrent ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                         .contentShape(Rectangle())
@@ -174,14 +127,140 @@ struct TwoColumnModelPickerPopover: View {
                                     .buttonStyle(.plain)
                                 }
                             }
+                            .padding(8)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        // Left column: Providers
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                ForEach(providers, id: \.instanceId) { provider in
+                                    let selected = activeProvider?.instanceId == provider.instanceId
+                                    let minLeft = lowestRemainingPercent(for: provider)
+                                    Button {
+                                        selectedProviderId = provider.instanceId
+                                    } label: {
+                                        HStack(spacing: 7) {
+                                            Circle()
+                                                .fill(theme.doneGreen)
+                                                .frame(width: 6, height: 6)
+                                            Text(provider.displayName)
+                                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                                .foregroundStyle(selected ? .primary : .secondary)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            if let minLeft {
+                                                QuotaCircularRing(remainingPercent: minLeft, size: 12, lineWidth: 1.8)
+                                            }
+                                            Text("\(provider.models.count)")
+                                                .font(.system(size: 10).monospacedDigit())
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 6.5)
+                                        .background(selected ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
                             .padding(7)
                         }
-                        .frame(maxWidth: .infinity)
+                        .frame(width: 175)
+                        .background(theme.bgSidebar.opacity(0.6))
+
+                        Divider().opacity(0.6)
+
+                        // Right column: Models for selected Provider
+                        if let provider = activeProvider {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(provider.models, id: \.slug) { model in
+                                        let isCurrent = currentModelLabel == model.slug
+                                            || currentModelLabel == model.name
+                                            || (currentModelLabel?.hasSuffix("/\(model.slug)") == true)
+                                        Button {
+                                            onSelect(provider, model)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(model.name)
+                                                        .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    if model.slug != model.name {
+                                                        Text(model.slug)
+                                                            .font(.system(size: 10, design: .monospaced))
+                                                            .foregroundStyle(.tertiary)
+                                                            .lineLimit(1)
+                                                    }
+                                                }
+                                                Spacer(minLength: 4)
+                                                if isCurrent {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                        .foregroundStyle(theme.accent)
+                                                }
+                                            }
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 6)
+                                            .background(isCurrent ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(7)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
                     }
                 }
+
+                Divider().opacity(0.6)
+
+                // Antigravity-style "View Usage ›" footer row
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showUsagePanel.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "gauge.with.dots.needle.33percent")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                        Text("View Usage")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if let provider = activeProvider, let minLeft = lowestRemainingPercent(for: provider) {
+                            Text("\(minLeft)% left")
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(QuotaWindowFormatter.leftTextColor(for: minLeft, muted: false))
+                        }
+                        Image(systemName: showUsagePanel ? "chevron.left" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8.5)
+                    .background(showUsagePanel ? theme.bgSubtle.opacity(0.75) : theme.bgSidebar.opacity(0.45))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(width: 450)
+
+            // Expandable Antigravity-style Usage side panel
+            if showUsagePanel {
+                Divider().opacity(0.6)
+                usageSidePanel
+                    .frame(width: 280)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
-        .frame(width: 450, height: 320)
+        .frame(width: showUsagePanel ? 731 : 450, height: 356)
         .background(theme.bgApp)
         .onAppear {
             if selectedProviderId.isEmpty {
@@ -195,5 +274,63 @@ struct TwoColumnModelPickerPopover: View {
                 }
             }
         }
+    }
+
+    private var usageSidePanel: some View {
+        let visibleAccounts = quotaAccounts(for: activeProvider)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Usage")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let provider = activeProvider {
+                    Text(provider.displayName)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(theme.bgSidebar.opacity(0.7))
+
+            Divider().opacity(0.5)
+
+            if visibleAccounts.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No quota data yet")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(
+                        activeProvider?.driver == "antigravity"
+                            ? "Open Settings → Providers and switch Quota Mode to Official CLI (agy usage) to view 5h and weekly limits."
+                            : "No active usage limits reported for this provider."
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(Array(visibleAccounts.enumerated()), id: \.offset) { idx, acct in
+                            if idx > 0 {
+                                Divider().opacity(0.45)
+                            }
+                            QuotaAccountRingsView(
+                                account: acct,
+                                showAccountHeader: visibleAccounts.count > 1 || acct.windows.allSatisfy { !$0.label.contains(" · ") },
+                                compact: true
+                            )
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+        }
+        .background(theme.bgApp)
     }
 }

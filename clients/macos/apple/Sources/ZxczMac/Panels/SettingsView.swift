@@ -1089,37 +1089,8 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                         ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { idx, account in
                             if idx > 0 { Divider().opacity(0.5) }
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(account.sourceLabel)
-                                            .font(.system(size: 12.5, weight: .medium))
-                                        Text("\(account.driver) · \(account.email ?? account.accountId)")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    Spacer()
-                                    if let plan = account.plan, !plan.isEmpty {
-                                        Text(plan)
-                                            .font(.caption2)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(theme.bgSubtle, in: Capsule())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                ForEach(Array(account.windows.enumerated()), id: \.offset) { _, w in
-                                    HStack(spacing: 8) {
-                                        Text(w.label)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Text("\(Int(w.usedPercent.rounded()))% used")
-                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                            .foregroundStyle(w.usedPercent >= 90 ? .red : (w.usedPercent >= 70 ? .orange : theme.doneGreen))
-                                    }
-                                }
-                            }
+                            QuotaAccountRingsView(account: account, compact: true)
+                                .padding(.vertical, 2)
                         }
                     }
                 }
