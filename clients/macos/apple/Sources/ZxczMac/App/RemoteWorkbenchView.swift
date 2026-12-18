@@ -417,7 +417,7 @@ private struct WorkspaceSessionPane: View {
                             .foregroundStyle(.secondary)
                     }
                     if let cache = tel.cacheHitPercent {
-                        Text(String(format: "%.0f%%", cache))
+                        Text(String(format: "%.1f%%", cache))
                             .foregroundStyle(cache >= 50 ? theme.doneGreen : .secondary)
                     }
                     if tel.turnCostUsd != nil {
@@ -429,7 +429,7 @@ private struct WorkspaceSessionPane: View {
                             .foregroundStyle(.secondary)
                     }
                     if let ctxPct = tel.contextUsedPercent {
-                        Text(String(format: "ctx %.0f%%", ctxPct))
+                        Text(String(format: "ctx %.1f%%", ctxPct))
                             .foregroundStyle(Color(hex: 0x38BDF8))
                     }
                 }
