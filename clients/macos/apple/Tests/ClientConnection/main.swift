@@ -232,6 +232,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         return patchJson
     }
     override func callRpcJson(environmentId: String, method: String, payloadJson: String) throws -> String {
+        precondition(!Thread.isMainThread, "callRpcJson must execute off MainActor")
         let gate = recordsLock.withLock { () -> Gate? in
             recordedRpcCalls.append((env: environmentId, method: method, payloadJson: payloadJson))
             return rpcGate
@@ -1167,19 +1168,46 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(core.modelEdits[1].effort == "xhigh" && core.modelEdits[1].preservedOptions == sel2.options)
     precondition(core.modelEdits[2].effort == nil && core.modelEdits[2].preservedOptions == sel2.options)
 
-    // Reselecting the already-selected model is a no-op so options are never wiped; switching models dispatches.
+    // Reselecting the already-selected model is a no-op so options are never wiped; switching models dispatches
+    // and disables effort edits until the delayed server update reflects the new model selection.
     precondition(store.selectActiveThreadModel(providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5") == nil)
-    precondition(core.modelEdits.count == 3)
+    precondition(core.modelEdits.count == 3 && !store.isActiveThreadModelSwitchPending)
     await store.selectActiveThreadModel(providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra")?.value
     precondition(core.modelEdits.count == 4 && core.modelEdits[3].model == "gpt-6.3-astra" && core.modelEdits[3].preservedOptions.isEmpty)
+    precondition(store.isActiveThreadModelSwitchPending)
+    // Effort edit before the delayed model update arrives must not dispatch a stale selection back to Claude.
+    precondition(store.setActiveThreadModelWithEffort(
+        providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5",
+        reasoningEffort: .high, effortOptionId: "effort"
+    ) == nil)
+    precondition(core.modelEdits.count == 4)
+    // Once the delayed delta reflects codex-work / gpt-6.3-astra, effort editing unlocks again.
+    let sel3 = FfiThreadModelSelection(instanceId: "codex-work", provider: "codex", model: "gpt-6.3-astra", options: [])
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!, threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 3, activeRunId: nil, activeRunStatus: nil,
+            modelLabel: "gpt-6.3-astra", modelSelection: sel3, runtimeMode: "auto",
+            interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+            pendingRequests: [], hasMoreHistory: false, historyCursor: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(!store.isActiveThreadModelSwitchPending)
 
     core.actionDispatchError = NSError(domain: "Fixture", code: 500, userInfo: [NSLocalizedDescriptionKey: "policy rejected auto mode"])
     await store.setActiveThreadRuntimeMode("auto")?.value
     precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
     store.clearPrimaryError()
+    // Failed model switch immediately releases the pending lock and surfaces the error.
+    await store.selectActiveThreadModel(providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5")?.value
+    precondition(!store.isActiveThreadModelSwitchPending)
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
     await store.setActiveThreadModelWithEffort(
-        providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5",
-        reasoningEffort: .high, effortOptionId: "effort"
+        providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra",
+        reasoningEffort: .high, effortOptionId: "reasoningEffort"
     )?.value
     precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
     store.clearPrimaryError()
@@ -1539,6 +1567,22 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // Sidebar errors were shown immediately, not queued into pendingThreadErrors for t2.
     await store.selectThread("t2")?.value
     precondition(store.primaryError == nil)
+
+    // Partial image import failures report an error on the originating visit while still attaching valid files;
+    // stale-visit import results are ignored after switching away.
+    let importVisit2 = store.composer.visit!
+    let validImport = PendingImageAttachment(id: "img_ok", name: "ok.png", mimeType: "image/png", data: Data([1, 2, 3]))
+    let partialImport = AttachmentImportResult(
+        attachments: [validImport],
+        failures: [.init(name: "huge.png", reason: "exceeds the 10 MB limit")]
+    )
+    store.applyAttachmentImport(partialImport, on: importVisit2)
+    precondition(store.pendingAttachments(for: importVisit2) == [validImport])
+    precondition(store.primaryError?.contains("huge.png") == true && store.primaryError?.contains("10 MB") == true)
+    await store.selectThread("t3")?.value
+    precondition(store.primaryError == nil)
+    store.applyAttachmentImport(partialImport, on: importVisit2)
+    precondition(store.primaryError == nil && store.pendingAttachments(for: store.composer.visit).isEmpty)
 }
 
 try await check()

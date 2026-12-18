@@ -244,7 +244,8 @@ extension ClientStore {
         effortOptionId: String? = nil,
         preservedOptions: [ThreadModelOptionDescriptor] = []
     ) -> Task<Void, Never>? {
-        setActiveThreadModel(
+        guard !isActiveThreadModelSwitchPending else { return nil }
+        return setActiveThreadModel(
             providerInstanceId: providerInstanceId,
             driver: driver,
             model: model,
@@ -326,32 +327,24 @@ extension ClientStore {
             throw CancellationError()
         }
         let messageId = "msg:\(UUID().uuidString.lowercased())"
-        var persistedAttachments: [[String: Any]] = []
-
+        let attachJson: String
         if !images.isEmpty {
-            let uploadPayload: [[String: Any]] = images.map { img in
-                [
-                    "id": img.id,
-                    "type": "image",
-                    "name": img.name,
-                    "mimeType": img.mimeType,
-                    "sizeBytes": img.sizeBytes,
-                    "dataUrl": img.dataUrl,
-                ]
-            }
-            let res = try await callRpc(
-                "assets.persistChatAttachments",
-                payload: [
-                    "threadId": threadId,
-                    "messageId": messageId,
-                    "attachments": uploadPayload,
-                ],
-                environmentId: environmentId,
-                on: generation
-            )
-            if let list = res["attachments"] as? [[String: Any]] {
-                persistedAttachments = list
-            }
+            // Base64-encode image data URLs and serialize/parse the upload JSON off MainActor.
+            attachJson = try await Task.detached(priority: .userInitiated) {
+                let payloadJson = try PendingImageAttachment.encodePersistAttachmentsRequestJson(
+                    threadId: threadId,
+                    messageId: messageId,
+                    images: images
+                )
+                let raw = try core.callRpcJson(
+                    environmentId: environmentId,
+                    method: "assets.persistChatAttachments",
+                    payloadJson: payloadJson
+                )
+                return PendingImageAttachment.extractPersistedAttachmentsJson(from: raw)
+            }.value
+        } else {
+            attachJson = "[]"
         }
 
         guard connectionGeneration == generation,
@@ -359,8 +352,6 @@ extension ClientStore {
             throw CancellationError()
         }
 
-        let attachData = try JSONSerialization.data(withJSONObject: persistedAttachments, options: [])
-        let attachJson = String(data: attachData, encoding: .utf8) ?? "[]"
         return try await Task.detached(priority: .userInitiated) {
             try core.dispatchPreparedRichMessage(
                 prepared: prepared,

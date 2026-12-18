@@ -503,7 +503,8 @@ private struct WorkspaceSessionPane: View {
                         : (currentEffort.rawValue?.caseInsensitiveCompare(choice.id) == .orderedSame
                             || currentEffort.level?.rawValue == choice.id)
                     Button {
-                        guard owns(visit), canAct, let target = modelTarget, target.supportsEffortEditing else { return }
+                        guard owns(visit), canAct, !store.isActiveThreadModelSwitchPending,
+                              let target = modelTarget, target.supportsEffortEditing else { return }
                         store.setActiveThreadModelWithEffort(
                             providerInstanceId: target.providerInstanceId,
                             driver: target.driver,
@@ -536,7 +537,7 @@ private struct WorkspaceSessionPane: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .disabled(!canAct || modelTarget?.supportsEffortEditing != true)
+            .disabled(!canAct || store.isActiveThreadModelSwitchPending || modelTarget?.supportsEffortEditing != true)
             .help("Reasoning Effort")
 
             let rMode = ThreadRuntimeMode.resolve(thread.runtimeMode)
@@ -945,13 +946,20 @@ private struct WorkspaceSessionPane: View {
             let secondaryPane = !isPrimary
             let targetStore = store
             for provider in providers {
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
+                _ = provider.loadObject(ofClass: URL.self) { url, error in
                     Task {
-                        let loaded = await PendingImageAttachment.loadFromFileURLs([url])
-                        guard !loaded.isEmpty else { return }
+                        let result: AttachmentImportResult
+                        if let url {
+                            result = await PendingImageAttachment.importFileURLs([url])
+                        } else {
+                            let reason = error?.localizedDescription ?? "dropped item is not a readable file URL"
+                            result = AttachmentImportResult(
+                                attachments: [],
+                                failures: [.init(name: "dropped file", reason: reason)]
+                            )
+                        }
                         await MainActor.run {
-                            targetStore.appendAttachments(loaded, on: dropVisit, secondary: secondaryPane)
+                            targetStore.applyAttachmentImport(result, on: dropVisit, secondary: secondaryPane)
                         }
                     }
                 }
@@ -980,18 +988,22 @@ private struct WorkspaceSessionPane: View {
         guard !urls.isEmpty else { return }
         let secondaryPane = !isPrimary
         Task {
-            let loaded = await PendingImageAttachment.loadFromFileURLs(urls)
-            guard !loaded.isEmpty, owns(visit) else { return }
-            store.appendAttachments(loaded, on: visit, secondary: secondaryPane)
+            let result = await PendingImageAttachment.importFileURLs(urls)
+            store.applyAttachmentImport(result, on: visit, secondary: secondaryPane)
         }
     }
 
     private func loadPasteboardTiff(_ tiff: Data, on visit: ComposerDraftState.Visit) {
         let secondaryPane = !isPrimary
         Task {
-            guard let img = await PendingImageAttachment.loadFromPasteboardTiff(tiff),
-                  owns(visit) else { return }
-            store.appendAttachments([img], on: visit, secondary: secondaryPane)
+            let result: AttachmentImportResult
+            switch await PendingImageAttachment.importPasteboardTiff(tiff) {
+            case .success(let img):
+                result = AttachmentImportResult(attachments: [img], failures: [])
+            case .failure(let failure):
+                result = AttachmentImportResult(attachments: [], failures: [failure])
+            }
+            store.applyAttachmentImport(result, on: visit, secondary: secondaryPane)
         }
     }
 

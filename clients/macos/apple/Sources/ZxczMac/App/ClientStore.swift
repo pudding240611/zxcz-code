@@ -93,6 +93,16 @@ final class ClientStore {
     private(set) var primaryError: String?
     private(set) var secondaryError: String?
     private var pendingThreadErrors: [ComposerDraftState.Origin: String] = [:]
+    private struct PendingModelSwitch: Equatable {
+        let id: UUID
+        let providerInstanceId: String
+        let driver: String
+        let model: String
+    }
+    private var pendingModelSwitches: [ComposerDraftState.Origin: PendingModelSwitch] = [:]
+    var isActiveThreadModelSwitchPending: Bool {
+        composer.visit.map { pendingModelSwitches[$0.origin] != nil } ?? false
+    }
     private var secondaryVisitId: UInt64?
     private var secondaryDiffState = ThreadDiffState<FfiParsedDiff>()
     var secondaryDiff: FfiParsedDiff? { secondaryDiffState.value }
@@ -347,6 +357,7 @@ final class ClientStore {
         primaryError = nil
         secondaryError = nil
         pendingThreadErrors.removeAll()
+        pendingModelSwitches.removeAll()
         diff.reset()
         proposals = []
         proposalsProjectId = nil
@@ -513,9 +524,16 @@ final class ClientStore {
         _ threadId: String,
         _ change: FfiThreadEdit,
         secondary: Bool = false,
-        sidebarAction: Bool = false
+        sidebarAction: Bool = false,
+        onFailureOrStale: (() -> Void)? = nil
     ) -> Task<Void, Never>? {
-        dispatch(on: connectionGeneration, threadId: threadId, secondary: secondary, sidebarAction: sidebarAction) { environment in
+        dispatch(
+            on: connectionGeneration,
+            threadId: threadId,
+            secondary: secondary,
+            sidebarAction: sidebarAction,
+            onFailureOrStale: onFailureOrStale
+        ) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: threadId, edit: change)
         }
     }
@@ -526,18 +544,36 @@ final class ClientStore {
         driver: String,
         model: String
     ) -> Task<Void, Never>? {
-        guard ThreadModelSelectionResolver.shouldDispatchModelChange(
-            providerInstanceId: providerInstanceId,
-            driver: driver,
-            modelSlug: model,
-            in: activeThread?.modelSelection?.descriptor
-        ) else {
-            return nil
+        guard let environment = activeProfile?.environmentId, let thread = selectedThreadId else { return nil }
+        let origin = ComposerDraftState.Origin(environment: environment, thread: thread)
+        let alreadySelected: Bool
+        if let pending = pendingModelSwitches[origin] {
+            alreadySelected = pending.providerInstanceId == providerInstanceId && pending.model == model
+        } else {
+            alreadySelected = ThreadModelSelectionResolver.isSelected(
+                providerInstanceId: providerInstanceId,
+                driver: driver,
+                modelSlug: model,
+                in: activeThread?.modelSelection?.descriptor
+            )
         }
-        return setActiveThreadModel(
+        guard !alreadySelected else { return nil }
+        let next = PendingModelSwitch(
+            id: UUID(),
             providerInstanceId: providerInstanceId,
             driver: driver,
             model: model
+        )
+        pendingModelSwitches[origin] = next
+        return setActiveThreadModel(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            onFailureOrStale: { [weak self] in
+                if self?.pendingModelSwitches[origin]?.id == next.id {
+                    self?.pendingModelSwitches.removeValue(forKey: origin)
+                }
+            }
         )
     }
 
@@ -548,9 +584,13 @@ final class ClientStore {
         model: String,
         reasoningEffort: String? = nil,
         effortOptionId: String? = nil,
-        preservedOptions: [FfiModelSelectionOption] = []
+        preservedOptions: [FfiModelSelectionOption] = [],
+        onFailureOrStale: (() -> Void)? = nil
     ) -> Task<Void, Never>? {
-        guard let thread = selectedThreadId else { return nil }
+        guard let thread = selectedThreadId else {
+            onFailureOrStale?()
+            return nil
+        }
         return edit(
             thread,
             .setModel(
@@ -560,7 +600,8 @@ final class ClientStore {
                 reasoningEffort: reasoningEffort,
                 effortOptionId: effortOptionId,
                 preservedOptions: preservedOptions
-            )
+            ),
+            onFailureOrStale: onFailureOrStale
         )
     }
 
@@ -855,6 +896,21 @@ final class ClientStore {
         return primaryAttachments.remove(id: id, on: visit)
     }
 
+    func applyAttachmentImport(
+        _ result: AttachmentImportResult,
+        on visit: ComposerDraftState.Visit,
+        secondary: Bool = false
+    ) {
+        let activeVisit = secondary ? secondaryComposer.visit : composer.visit
+        guard activeProfile?.environmentId == visit.origin.environment, activeVisit == visit else { return }
+        if !result.attachments.isEmpty {
+            _ = appendAttachments(result.attachments, on: visit, secondary: secondary)
+        }
+        if let errorMessage = result.errorSummary {
+            showPaneError(errorMessage, secondary: secondary)
+        }
+    }
+
     func beginRichSend(
         on visit: ComposerDraftState.Visit,
         secondary: Bool = false
@@ -1056,15 +1112,18 @@ final class ClientStore {
         finished: (() -> Void)? = nil,
         secondary: Bool = false,
         sidebarAction: Bool = false,
+        onFailureOrStale: (() -> Void)? = nil,
         _ prepare: (String) throws -> PreparedThreadAction
     ) -> Task<Void, Never>? {
         guard connectionGeneration == generation, let environment = activeProfile?.environmentId else {
             finished?()
+            onFailureOrStale?()
             return nil
         }
         let capturedSecondaryVisit = secondaryVisitId
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
         let reportFailure: (Error) -> Void = { error in
+            onFailureOrStale?()
             if sidebarAction, let threadId {
                 self.reportSidebarThreadError(error.localizedDescription, threadId: threadId)
             } else if let origin {
@@ -1078,7 +1137,10 @@ final class ClientStore {
             return perform(
                 on: generation,
                 { [core] in try core.dispatchPreparedThreadAction(action: action) },
-                ifStale: { finished?() }
+                ifStale: {
+                    finished?()
+                    onFailureOrStale?()
+                }
             ) { result in
                 finished?()
                 switch result {
@@ -1293,14 +1355,33 @@ final class ClientStore {
         }
     }
 
+    private func reconcilePendingModelSwitch(
+        for origin: ComposerDraftState.Origin,
+        selection: ThreadModelSelectionDescriptor?
+    ) {
+        guard let pending = pendingModelSwitches[origin] else { return }
+        if ThreadModelSelectionResolver.isSelected(
+            providerInstanceId: pending.providerInstanceId,
+            driver: pending.driver,
+            modelSlug: pending.model,
+            in: selection
+        ) {
+            pendingModelSwitches.removeValue(forKey: origin)
+        }
+    }
+
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
         guard activeProfile?.environmentId == environmentId else { return }
         var metadataOnly = view
         metadataOnly.rows = []
         if view.threadId == selectedThreadId, view.visitId == selectedVisitId {
+            let origin = ComposerDraftState.Origin(environment: environmentId, thread: view.threadId)
+            reconcilePendingModelSwitch(for: origin, selection: view.modelSelection?.descriptor)
             activeThread = metadataOnly
             activeThreadRows.replaceAll(with: view.rows)
         } else if view.threadId == secondaryThreadId, view.visitId == secondaryVisitId {
+            let origin = ComposerDraftState.Origin(environment: environmentId, thread: view.threadId)
+            reconcilePendingModelSwitch(for: origin, selection: view.modelSelection?.descriptor)
             secondaryThread = metadataOnly
             secondaryThreadRows.replaceAll(with: view.rows)
         }
@@ -1311,7 +1392,11 @@ final class ClientStore {
         if delta.threadId == selectedThreadId, delta.visitId == selectedVisitId {
             guard activeThread?.visitId == delta.visitId,
                   activeThread?.threadId == delta.threadId else { return }
-            if let meta = delta.metadata { Self.applyMetadata(meta, to: &activeThread!) }
+            if let meta = delta.metadata {
+                let origin = ComposerDraftState.Origin(environment: environmentId, thread: delta.threadId)
+                reconcilePendingModelSwitch(for: origin, selection: meta.modelSelection?.descriptor)
+                Self.applyMetadata(meta, to: &activeThread!)
+            }
             activeThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
                 upserts: delta.upserts,
@@ -1320,7 +1405,11 @@ final class ClientStore {
         } else if delta.threadId == secondaryThreadId, delta.visitId == secondaryVisitId {
             guard secondaryThread?.visitId == delta.visitId,
                   secondaryThread?.threadId == delta.threadId else { return }
-            if let meta = delta.metadata { Self.applyMetadata(meta, to: &secondaryThread!) }
+            if let meta = delta.metadata {
+                let origin = ComposerDraftState.Origin(environment: environmentId, thread: delta.threadId)
+                reconcilePendingModelSwitch(for: origin, selection: meta.modelSelection?.descriptor)
+                Self.applyMetadata(meta, to: &secondaryThread!)
+            }
             secondaryThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
                 upserts: delta.upserts,
