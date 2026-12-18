@@ -394,6 +394,7 @@ describe("resolveWorktreeCleanup", () => {
       worktreeOnDelete: false,
       worktreeOnMerge: false,
       worktreeUnchanged: false,
+      worktreeMaxCount: null,
       worktreeKeepWhen: "any-local-files",
     });
     expect(resolveWorktreeCleanup(off, otherProjectId)).toEqual(inherited);
@@ -433,7 +434,8 @@ describe("resolveWorktreeCleanup", () => {
       worktreeSettledAfterDays: 0,
       worktreeOnDelete: true,
       worktreeOnMerge: true,
-      worktreeUnchanged: false,
+      worktreeUnchanged: true,
+      worktreeMaxCount: 20,
       worktreeKeepWhen: "uncommitted-changes",
     });
     expect(

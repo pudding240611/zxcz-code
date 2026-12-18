@@ -129,6 +129,18 @@ export function isTemporaryWorktreeBranch(refName: string): boolean {
   return TEMP_WORKTREE_BRANCH_PATTERN.test(refName.trim().toLowerCase());
 }
 
+/** Matches system-created worktree branches (`t3/*`, `wt/*`, `t3code/*`, and flat temporary refs). */
+export function isSystemCreatedWorktreeBranch(refName: string): boolean {
+  const normalized = refName.trim().toLowerCase();
+  if (normalized.length === 0) return false;
+  return (
+    TEMP_WORKTREE_BRANCH_PATTERN.test(normalized) ||
+    normalized.startsWith("t3/") ||
+    normalized.startsWith(`${WORKTREE_BRANCH_PREFIX}/`) ||
+    normalized.startsWith("t3code/")
+  );
+}
+
 const stripGitSuffix = (path: string) => path.replace(/\.git$/i, "");
 
 function canonicalPathSegment(segment: string): string {
