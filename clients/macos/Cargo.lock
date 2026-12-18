@@ -1791,6 +1791,7 @@ dependencies = [
 name = "t3-sync"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "serde",
  "serde_json",
  "t3-auth",
@@ -1798,6 +1799,7 @@ dependencies = [
  "t3-wire",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 
