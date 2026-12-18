@@ -246,10 +246,12 @@ private struct WorkspaceSessionPane: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.primary.opacity(0.95))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                         .accessibilityAddTraits(.isHeader)
                 } else {
                     Text("Conversation")
                         .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
                         .accessibilityAddTraits(.isHeader)
                 }
 
@@ -303,6 +305,7 @@ private struct WorkspaceSessionPane: View {
                         Text(item == .conversation ? "Chat" : item.label)
                             .font(.system(size: 11.5, weight: active ? .semibold : .regular))
                             .foregroundStyle(active ? Color.primary : Color.secondary)
+                            .lineLimit(1)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .background(
@@ -316,6 +319,8 @@ private struct WorkspaceSessionPane: View {
             .padding(2.5)
             .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(2)
             .disabled(thread == nil)
 
             if thread != nil, store.workspaceRoot(for: threadId) != nil {
@@ -436,12 +441,15 @@ private struct WorkspaceSessionPane: View {
                     }
                 }
                 .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(theme.bgSurface, in: Capsule())
                 .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
             }
             .buttonStyle(.plain)
+            .layoutPriority(1)
             .help("Click for Lineage, Live Speed, TTFT, Cache Hit, Turn Steps & Context Window")
             .popover(isPresented: $showTelemetryPopover, arrowEdge: .bottom) {
                 ThreadTelemetryCard(
@@ -482,12 +490,15 @@ private struct WorkspaceSessionPane: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .background(theme.bgSubtle, in: Capsule())
                 .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
             }
             .buttonStyle(.plain)
+            .layoutPriority(1)
             .help("Host CPU & Memory RSS (click to open Usage & Monitor)")
         }
     }
