@@ -287,6 +287,7 @@ private struct GridThreadCard: View {
                     TextField(thread.isLiveRun ? "Steer / follow-up…" : "Send message…", text: $quickInput)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
+                        .disabled(isSending)
                         .onSubmit { sendQuickFollowUp(thread: thread) }
                     Button {
                         sendQuickFollowUp(thread: thread)
@@ -364,8 +365,11 @@ private struct GridThreadCard: View {
     }
 
     private func sendQuickFollowUp(thread: FfiThreadRow) {
-        let trimmed = quickInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isSending else { return }
+        let submittedRaw = quickInput
+        let trimmed = submittedRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let targetThreadId = thread.id
         let env = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
         let dispatchMode: [String: Any] = thread.isLiveRun
@@ -383,7 +387,7 @@ private struct GridThreadCard: View {
                         "createdBy": "user",
                         "creationSource": "web",
                         "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "threadId": thread.id,
+                        "threadId": targetThreadId,
                         "messageId": "msg:\(UUID().uuidString.lowercased())",
                         "text": trimmed,
                         "attachments": [],
@@ -392,9 +396,20 @@ private struct GridThreadCard: View {
                     environmentId: env,
                     on: generation
                 )
-                quickInput = ""
+                guard store.connectionGeneration == generation,
+                      store.activeProfile?.environmentId == env else {
+                    return
+                }
+                if quickInput == submittedRaw {
+                    quickInput = ""
+                }
                 statusNote = "Sent."
             } catch {
+                guard store.connectionGeneration == generation,
+                      store.activeProfile?.environmentId == env,
+                      !(error is CancellationError) else {
+                    return
+                }
                 statusNote = error.localizedDescription
             }
         }

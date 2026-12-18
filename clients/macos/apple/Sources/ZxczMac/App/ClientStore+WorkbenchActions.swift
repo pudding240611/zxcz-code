@@ -688,8 +688,14 @@ extension ClientStore {
     // MARK: - Provider Slash Commands & Skills (from server.getConfig)
 
     func fetchProviderSlashCommands() async -> [SlashCommandOption] {
+        let generation = connectionGeneration
+        let targetEnv = activeProfile?.environmentId
         do {
-            let res = try await callRpc("server.getConfig", payload: [:])
+            let res = try await callRpc("server.getConfig", payload: [:], environmentId: targetEnv, on: generation)
+            guard self.connectionGeneration == generation,
+                  self.activeProfile?.environmentId == targetEnv else {
+                return []
+            }
             if let env = res["environment"] as? [String: Any],
                let tz = env["timeZone"] as? String,
                !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

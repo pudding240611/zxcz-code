@@ -239,8 +239,10 @@ struct NewThreadSheet: View {
         isCreating = true
         errorMsg = nil
         let prompt = initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let env = store.activeProfile?.environmentId
         work = Task {
-            guard !Task.isCancelled, generation == store.connectionGeneration else { return }
+            defer { isCreating = false }
+            guard !Task.isCancelled, generation == store.connectionGeneration, store.activeProfile?.environmentId == env else { return }
             do {
                 if workspaceMode == .local {
                     try await store.launchNewThread(
@@ -286,19 +288,19 @@ struct NewThreadSheet: View {
                             "attachments": [],
                         ]
                     }
-                    let res = try await store.callRpc("orchestration.launchThread", payload: payload)
+                    let res = try await store.callRpc("orchestration.launchThread", payload: payload, environmentId: env, on: generation)
+                    guard !Task.isCancelled, generation == store.connectionGeneration, store.activeProfile?.environmentId == env else { return }
                     if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
                         store.mainDestination = .chat
-                        store.selectThread(newTid)
+                        _ = store.selectThread(newTid)
                     }
                 }
-                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
+                guard !Task.isCancelled, generation == store.connectionGeneration, store.activeProfile?.environmentId == env else { return }
                 dismiss()
             } catch {
-                guard !Task.isCancelled, generation == store.connectionGeneration else { return }
+                guard !Task.isCancelled, generation == store.connectionGeneration, store.activeProfile?.environmentId == env else { return }
                 errorMsg = error.localizedDescription
             }
-            isCreating = false
         }
     }
 }

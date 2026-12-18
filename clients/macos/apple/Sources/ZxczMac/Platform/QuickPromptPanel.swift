@@ -8,9 +8,11 @@ final class QuickPromptPanelController {
     static let shared = QuickPromptPanelController()
 
     private var panel: NSPanel?
+    private var activePresentationId = UUID()
 
     func toggle(store: ClientStore) {
         if let panel, panel.isVisible {
+            activePresentationId = UUID()
             panel.orderOut(nil)
             return
         }
@@ -18,9 +20,14 @@ final class QuickPromptPanelController {
     }
 
     func show(store: ClientStore) {
+        let presentationId = UUID()
+        activePresentationId = presentationId
         let content = QuickPromptPanelView(
-            onClose: { [weak self] in
-                self?.panel?.orderOut(nil)
+            presentationId: presentationId,
+            onClose: { [weak self] id in
+                guard let self, self.activePresentationId == id else { return }
+                self.activePresentationId = UUID()
+                self.panel?.orderOut(nil)
             }
         )
         .environment(store)
@@ -65,12 +72,14 @@ final class QuickPromptPanelController {
 private struct QuickPromptPanelView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
-    let onClose: () -> Void
+    let presentationId: UUID
+    let onClose: (UUID) -> Void
 
     @State private var selectedProjectId: String = ""
     @State private var selectedModelKey: String = ""
     @State private var boundGeneration: UUID?
     @State private var boundEnvironmentId: String?
+    @State private var isMounted = true
     @State private var prompt: String = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
@@ -108,7 +117,7 @@ private struct QuickPromptPanelView: View {
                 }
                 Spacer()
                 Button {
-                    onClose()
+                    onClose(presentationId)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
@@ -176,7 +185,11 @@ private struct QuickPromptPanelView: View {
         .frame(width: 560)
         .background(theme.bgApp)
         .onAppear {
+            isMounted = true
             resetForCurrentConnection(notifyIfDraftCleared: false)
+        }
+        .onDisappear {
+            isMounted = false
         }
         .onChange(of: store.connectionGeneration) { _, _ in
             if boundGeneration != store.connectionGeneration || boundEnvironmentId != store.activeProfile?.environmentId {
@@ -222,6 +235,7 @@ private struct QuickPromptPanelView: View {
     }
 
     private func submit() {
+        guard isMounted, !isSubmitting else { return }
         guard boundGeneration == store.connectionGeneration,
               boundEnvironmentId == store.activeProfile?.environmentId else {
             resetForCurrentConnection(notifyIfDraftCleared: true)
@@ -231,6 +245,7 @@ private struct QuickPromptPanelView: View {
         guard !trimmed.isEmpty,
               activeProjects.contains(where: { $0.id == selectedProjectId }),
               let choice = modelOptions.first(where: { $0.key == selectedModelKey }) else { return }
+        let submittedPresentationId = presentationId
         let projectId = selectedProjectId
         let generation = store.connectionGeneration
         let env = store.activeProfile?.environmentId
@@ -239,7 +254,11 @@ private struct QuickPromptPanelView: View {
         errorMessage = nil
 
         Task {
-            defer { isSubmitting = false }
+            defer {
+                if isMounted, presentationId == submittedPresentationId {
+                    isSubmitting = false
+                }
+            }
             do {
                 let res = try await store.callRpc(
                     "orchestration.launchThread",
@@ -266,18 +285,27 @@ private struct QuickPromptPanelView: View {
                     environmentId: env,
                     on: generation
                 )
-                guard store.connectionGeneration == generation,
+                guard isMounted,
+                      presentationId == submittedPresentationId,
+                      store.connectionGeneration == generation,
                       store.activeProfile?.environmentId == env else {
                     return
                 }
                 if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
                     store.showGridMonitor = false
                     store.mainDestination = .chat
-                    store.selectThread(newTid)
+                    _ = store.selectThread(newTid)
                 }
                 prompt = ""
-                onClose()
+                onClose(submittedPresentationId)
             } catch {
+                guard isMounted,
+                      presentationId == submittedPresentationId,
+                      store.connectionGeneration == generation,
+                      store.activeProfile?.environmentId == env,
+                      !(error is CancellationError) else {
+                    return
+                }
                 errorMessage = error.localizedDescription
             }
         }

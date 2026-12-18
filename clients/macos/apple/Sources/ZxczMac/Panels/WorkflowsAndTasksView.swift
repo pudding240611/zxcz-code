@@ -33,7 +33,7 @@ struct WorkflowsView: View {
         case "completed":
             return items.filter { ["completed", "succeeded", "done"].contains($0.status.lowercased()) }
         case "failed":
-            return items.filter { ["failed", "error", "cancelled"].contains($0.status.lowercased()) }
+            return items.filter { ["failed", "error", "cancelled", "stopped"].contains($0.status.lowercased()) }
         default:
             return items
         }
@@ -201,7 +201,8 @@ struct WorkflowsView: View {
         switch status.lowercased() {
         case "running", "starting": return theme.accent
         case "waiting", "paused": return .orange
-        case "failed", "error", "cancelled": return .red
+        case "failed", "error", "cancelled", "stopped": return .red
+        case "skipped": return .secondary
         default: return .green
         }
     }
@@ -225,7 +226,7 @@ struct WorkflowsView: View {
         switch status.lowercased() {
         case "running", "starting": return "bolt.circle.fill"
         case "waiting", "paused": return "clock.fill"
-        case "failed", "error", "cancelled": return "xmark.circle.fill"
+        case "failed", "error", "cancelled", "stopped": return "xmark.circle.fill"
         case "skipped": return "forward.circle"
         default: return "checkmark.circle.fill"
         }
