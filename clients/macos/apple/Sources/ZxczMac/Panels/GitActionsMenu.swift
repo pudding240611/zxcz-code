@@ -73,6 +73,8 @@ struct GitActionsMenu: View {
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 165)
                 if isDirty {
                     Circle()
                         .fill(theme.accent)
@@ -82,11 +84,13 @@ struct GitActionsMenu: View {
                     Text("↑\(aheadCount)")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.green)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 if behindCount > 0 {
                     Text("↓\(behindCount)")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.orange)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.horizontal, 8)
@@ -95,6 +99,7 @@ struct GitActionsMenu: View {
             .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
         }
         .buttonStyle(.plain)
+        .help(displayBranch)
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
             popoverContent
         }

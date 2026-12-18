@@ -32,6 +32,57 @@ private func check() async throws {
     precondition(loaded[0].mimeType == "image/png")
     precondition(loaded[0].data == sampleBytes)
 
+    // 4b. Structured import reports partial and single failures instead of silently dropping files.
+    let partial = await PendingImageAttachment.importFileURLs([txtUrl, emptyPng, bigPng, validPng], maxBytes: 1024)
+    precondition(partial.attachments.count == 1 && partial.attachments[0].name == "shot.png")
+    precondition(partial.failures.map(\.name) == ["notes.txt", "empty.png", "huge.png"])
+    precondition(partial.errorSummary?.contains("3 files") == true)
+    let singleOversized = await PendingImageAttachment.importFileURLs([bigPng], maxBytes: 1024)
+    precondition(singleOversized.attachments.isEmpty && singleOversized.failures.count == 1)
+    precondition(singleOversized.errorSummary?.contains("huge.png") == true)
+
+    // 4c. Off-main upload encoding produces valid JSON with unescaped data URLs and extracts persisted attachments.
+    let encodedJson = try PendingImageAttachment.encodePersistAttachmentsRequestJson(
+        threadId: "t1", messageId: "msg:1", images: loaded
+    )
+    precondition(encodedJson.contains("\"threadId\":\"t1\"") && encodedJson.contains("data:image/png;base64,"))
+    let extracted = try PendingImageAttachment.extractPersistedAttachmentsJson(
+        from: #"{"attachments":[{"id":"persisted-1","type":"image"}]}"#,
+        expectedCount: 1
+    )
+    precondition(extracted.contains("persisted-1"))
+    // Invalid, empty, or partial upload responses must throw rather than silently dispatching text without images.
+    do {
+        _ = try PendingImageAttachment.extractPersistedAttachmentsJson(from: "{}", expectedCount: 1)
+        preconditionFailure("missing attachments array must throw")
+    } catch let err as PendingImageAttachment.UploadResponseError {
+        precondition(err == .invalidResponse)
+    }
+    do {
+        _ = try PendingImageAttachment.extractPersistedAttachmentsJson(from: "not json", expectedCount: 1)
+        preconditionFailure("malformed JSON must throw")
+    } catch let err as PendingImageAttachment.UploadResponseError {
+        precondition(err == .invalidResponse)
+    }
+    do {
+        _ = try PendingImageAttachment.extractPersistedAttachmentsJson(
+            from: #"{"attachments":[{"id":"persisted-1","type":"image"}]}"#,
+            expectedCount: 2
+        )
+        preconditionFailure("partial attachment upload must throw")
+    } catch let err as PendingImageAttachment.UploadResponseError {
+        precondition(err == .incompleteUpload(expected: 2, received: 1))
+    }
+    do {
+        _ = try PendingImageAttachment.extractPersistedAttachmentsJson(
+            from: #"{"attachments":[]}"#,
+            expectedCount: 1
+        )
+        preconditionFailure("empty persisted attachment list for non-empty upload must throw")
+    } catch let err as PendingImageAttachment.UploadResponseError {
+        precondition(err == .incompleteUpload(expected: 1, received: 0))
+    }
+
     // 5. RunSpeedTracker updates incrementally without transcript scanning and resets on thread switch.
     var tracker = RunSpeedTracker()
     let t0 = Date(timeIntervalSince1970: 1_000)

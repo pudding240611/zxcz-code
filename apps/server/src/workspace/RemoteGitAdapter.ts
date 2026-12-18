@@ -1043,11 +1043,12 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       ) {
         throw new Error("Remote review_changes query returned an error.");
       }
+      // Structured Runner fields contain path strings, not Git patch-header syntax.
       const diffFiles: ParsedReviewDiffFile[] = [];
       if (Array.isArray(diffObj?.files)) {
         for (const rawFile of diffObj.files) {
           const df = asJsonRecord(rawFile);
-          const filePath = typeof df?.path === "string" ? normalizeRemoteGitPath(df.path) : "";
+          const filePath = typeof df?.path === "string" ? df.path : "";
           if (!filePath) continue;
           const hunks: ParsedReviewHunk[] = [];
           if (Array.isArray(df?.hunks)) {
@@ -1068,9 +1069,9 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
             path: filePath,
             oldPath:
               typeof df?.old_path === "string"
-                ? normalizeOptionalRemoteGitPath(df.old_path)
+                ? df.old_path || null
                 : typeof df?.previous_path === "string"
-                  ? normalizeOptionalRemoteGitPath(df.previous_path)
+                  ? df.previous_path || null
                   : null,
             status:
               typeof df?.status === "string" && df.status.trim() ? df.status.trim() : "modified",
@@ -1082,15 +1083,15 @@ export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
       if (Array.isArray(jsonOutput.files)) {
         for (const rawStat of jsonOutput.files) {
           const stat = asJsonRecord(rawStat);
-          const filePath = typeof stat?.path === "string" ? normalizeRemoteGitPath(stat.path) : "";
+          const filePath = typeof stat?.path === "string" ? stat.path : "";
           if (!filePath) continue;
           files.push({
             path: filePath,
             oldPath:
               typeof stat?.previous_path === "string"
-                ? normalizeOptionalRemoteGitPath(stat.previous_path)
+                ? stat.previous_path || null
                 : typeof stat?.old_path === "string"
-                  ? normalizeOptionalRemoteGitPath(stat.old_path)
+                  ? stat.old_path || null
                   : null,
             status:
               typeof stat?.status === "string" && stat.status.trim()
