@@ -166,6 +166,45 @@ private func checkModelSelectionAndEffort() {
         from: agyMinimalSel, preferredOptionId: agyAutoTarget.effortOptionId, knownChoices: agyAutoTarget.reasoningOptions
     )
     precondition(agyMinimalEffort.rawValue == "minimal" && agyMinimalEffort.label == "Minimal" && agyMinimalEffort.optionId == "thought_level")
+
+    // ACP select with role "mode" and id "variant" must never be read or written as reasoning effort.
+    let acpProviders: [ProviderCatalogDescriptor] = [
+        ProviderCatalogDescriptor(
+            instanceId: "acp-1", driver: "acp", displayName: "ACP Agent", enabled: true,
+            models: [
+                ProviderModelDescriptor(
+                    slug: "mode-only", name: "Mode Only",
+                    reasoningOptionId: nil, reasoningOptions: [],
+                    excludedReasoningOptionIds: ["variant"]
+                ),
+                ProviderModelDescriptor(
+                    slug: "mode-blocks-default", name: "Mode Blocks Default",
+                    reasoningOptionId: nil, reasoningOptions: [],
+                    excludedReasoningOptionIds: ["reasoningEffort"]
+                ),
+            ]
+        ),
+    ]
+    let acpModeSel = ThreadModelSelectionDescriptor(
+        instanceId: "acp-1", provider: "acp", model: "mode-only",
+        options: [.init(id: "variant", value: .text("bypassPermissions"))]
+    )
+    let acpTarget = ThreadModelSelectionResolver.resolveTarget(selection: acpModeSel, providers: acpProviders)!
+    precondition(acpTarget.effortOptionId == nil && acpTarget.reasoningOptions.isEmpty)
+    precondition(acpTarget.excludedReasoningOptionIds == ["variant"])
+    precondition(acpTarget.preservedOptions == [.init(id: "variant", value: .text("bypassPermissions"))])
+    let acpEffort = ThreadModelSelectionResolver.effort(
+        from: acpModeSel,
+        preferredOptionId: acpTarget.effortOptionId,
+        knownChoices: acpTarget.reasoningOptions,
+        excludedOptionIds: acpTarget.excludedReasoningOptionIds
+    )
+    precondition(acpEffort.level == .auto && acpEffort.rawValue == nil && acpEffort.optionId == nil && !acpEffort.isExplicit)
+    let acpBlockedSel = ThreadModelSelectionDescriptor(
+        instanceId: "acp-1", provider: "acp", model: "mode-blocks-default", options: []
+    )
+    let acpBlockedTarget = ThreadModelSelectionResolver.resolveTarget(selection: acpBlockedSel, providers: acpProviders)!
+    precondition(!acpBlockedTarget.supportsEffortEditing)
 }
 
 private func checkPerVisitPopupsAndTpsReset() {

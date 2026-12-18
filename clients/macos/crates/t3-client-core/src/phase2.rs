@@ -97,6 +97,7 @@ pub struct FfiProviderModel {
     pub name: String,
     pub reasoning_option_id: Option<String>,
     pub reasoning_options: Vec<FfiProviderModelOptionChoice>,
+    pub excluded_reasoning_option_ids: Vec<String>,
 }
 
 impl From<ProviderModelView> for FfiProviderModel {
@@ -106,6 +107,7 @@ impl From<ProviderModelView> for FfiProviderModel {
             name: m.name,
             reasoning_option_id: m.reasoning_option_id,
             reasoning_options: m.reasoning_options.into_iter().map(Into::into).collect(),
+            excluded_reasoning_option_ids: m.excluded_reasoning_option_ids,
         }
     }
 }

@@ -141,6 +141,8 @@ private final class Core: T3ClientCore, @unchecked Sendable {
                 recordedInteractionModeEdits.append((environmentId, threadId, mode))
             }
             return PreparedThreadAction(noPointer: .init())
+        case .pin, .settle:
+            return PreparedThreadAction(noPointer: .init())
         default:
             preconditionFailure("unexpected fixture edit")
         }
@@ -1279,7 +1281,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             .init(
                 slug: "gemini-4-neon", name: "Gemini 4 Neon",
                 reasoningOptionId: "thought_level",
-                reasoningOptions: [.init(id: "low", label: "Low"), .init(id: "high", label: "High")]
+                reasoningOptions: [.init(id: "low", label: "Low"), .init(id: "high", label: "High")],
+                excludedReasoningOptionIds: []
             ),
         ]
     )
@@ -1398,7 +1401,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // Canonical modelSelection lacking a provider hint preserves its explicit instanceId when missing from the catalog.
     let codexPersonal = FfiProviderEntry(
         instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true, status: "ready",
-        supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [])]
+        supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [], excludedReasoningOptionIds: [])]
     )
     obs.onConfigUpdated(providers: [codexPersonal], quotaAccounts: [])
     await drainObserver()
@@ -1464,6 +1467,78 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     plainReconnectGate.finish()
     await plainReconnectSend.value
     precondition(!store.composer.isSending && store.composer.text.isEmpty && store.primaryError == nil)
+
+    // ACP mode descriptor with id "variant" is excluded from effort reading and writing, preserving the mode option.
+    let acpModeProvider = FfiProviderEntry(
+        instanceId: "acp-1", driver: "acp", displayName: "ACP Agent", enabled: true, status: "ready",
+        supportsPlanMode: false,
+        models: [
+            .init(
+                slug: "mode-only", name: "Mode Only",
+                reasoningOptionId: nil, reasoningOptions: [],
+                excludedReasoningOptionIds: ["variant"]
+            ),
+        ]
+    )
+    obsA3.onConfigUpdated(providers: [acpModeProvider], quotaAccounts: [])
+    await drainObserver()
+    let acpModeSel = FfiThreadModelSelection(
+        instanceId: "acp-1", provider: "acp", model: "mode-only",
+        options: [.init(id: "variant", value: .text(value: "bypassPermissions"))]
+    )
+    let acpTarget = ThreadModelSelectionResolver.resolveTarget(
+        selection: acpModeSel.descriptor, providers: store.providers.map(\.descriptor)
+    )!
+    precondition(acpTarget.effortOptionId == nil && acpTarget.excludedReasoningOptionIds == ["variant"])
+    let acpEffort = ThreadModelSelectionResolver.effort(
+        from: acpModeSel.descriptor,
+        preferredOptionId: acpTarget.effortOptionId,
+        knownChoices: acpTarget.reasoningOptions,
+        excludedOptionIds: acpTarget.excludedReasoningOptionIds
+    )
+    precondition(acpEffort.level == .auto && acpEffort.optionId == nil && !acpEffort.isExplicit)
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: acpTarget.providerInstanceId, driver: acpTarget.driver, model: acpTarget.model,
+        effortValue: "high", effortOptionId: acpTarget.effortOptionId, preservedOptions: acpTarget.preservedOptions
+    )?.value
+    precondition(core.modelEdits.last?.effortOptionId == nil)
+    precondition(core.modelEdits.last?.preservedOptions == acpModeSel.options)
+
+    // Sidebar pin/settle/archive rejections on an unselected row surface immediately in errorBanner identifying that thread.
+    var titledShell = shell
+    titledShell.threads = [
+        row("t1"),
+        .init(id: "t2", projectId: "p1", title: "Release prep", status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
+              visibleItemCount: 0, updatedAt: nil),
+        row("t3"),
+    ]
+    obsA3.onSidebarUpdated(view: titledShell)
+    await drainObserver()
+    precondition(store.selectedThreadId == "t1" && store.secondaryThreadId == nil)
+    store.errorBanner = nil
+    store.clearPrimaryError()
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "pin rejected"])
+    await store.setThreadPinned("t2", pinned: true)?.value
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("pin rejected") == true)
+    precondition(store.primaryError == nil)
+
+    store.errorBanner = nil
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "settle rejected"])
+    await store.setThreadSettled("t2", settled: true)?.value
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("settle rejected") == true)
+    precondition(store.primaryError == nil)
+
+    store.errorBanner = nil
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "archive rejected"])
+    await store.setThreadArchived("t2", archived: true, on: store.connectionGeneration)?.value
+    core.actionDispatchError = nil
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("archive rejected") == true)
+    precondition(store.primaryError == nil)
+    // Sidebar errors were shown immediately, not queued into pendingThreadErrors for t2.
+    await store.selectThread("t2")?.value
+    precondition(store.primaryError == nil)
 }
 
 try await check()

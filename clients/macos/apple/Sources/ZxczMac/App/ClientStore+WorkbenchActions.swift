@@ -92,7 +92,8 @@ extension FfiProviderEntry {
                     reasoningOptionId: model.reasoningOptionId,
                     reasoningOptions: model.reasoningOptions.map {
                         ThreadEffortChoice(id: $0.id, label: $0.label)
-                    }
+                    },
+                    excludedReasoningOptionIds: model.excludedReasoningOptionIds
                 )
             }
         )

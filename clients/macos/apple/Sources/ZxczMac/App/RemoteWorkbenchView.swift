@@ -472,7 +472,8 @@ private struct WorkspaceSessionPane: View {
             let currentEffort = ThreadModelSelectionResolver.effort(
                 from: selection,
                 preferredOptionId: modelTarget?.effortOptionId,
-                knownChoices: modelTarget?.reasoningOptions ?? []
+                knownChoices: modelTarget?.reasoningOptions ?? [],
+                excludedOptionIds: modelTarget?.excludedReasoningOptionIds ?? []
             )
             let effortChoices = ThreadModelSelectionResolver.effortMenuChoices(for: modelTarget)
             Button {
@@ -502,7 +503,7 @@ private struct WorkspaceSessionPane: View {
                         : (currentEffort.rawValue?.caseInsensitiveCompare(choice.id) == .orderedSame
                             || currentEffort.level?.rawValue == choice.id)
                     Button {
-                        guard owns(visit), canAct, let target = modelTarget else { return }
+                        guard owns(visit), canAct, let target = modelTarget, target.supportsEffortEditing else { return }
                         store.setActiveThreadModelWithEffort(
                             providerInstanceId: target.providerInstanceId,
                             driver: target.driver,
@@ -535,7 +536,7 @@ private struct WorkspaceSessionPane: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .disabled(!canAct || modelTarget == nil)
+            .disabled(!canAct || modelTarget?.supportsEffortEditing != true)
             .help("Reasoning Effort")
 
             let rMode = ThreadRuntimeMode.resolve(thread.runtimeMode)

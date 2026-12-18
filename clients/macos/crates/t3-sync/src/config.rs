@@ -16,6 +16,7 @@ pub struct ProviderModelView {
     pub name: String,
     pub reasoning_option_id: Option<String>,
     pub reasoning_options: Vec<ProviderModelOptionChoice>,
+    pub excluded_reasoning_option_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,13 +180,17 @@ impl ServerConfigStore {
                                     .and_then(Value::as_str)
                                     .unwrap_or(&slug)
                                     .to_string();
-                                let (reasoning_option_id, reasoning_options) =
-                                    extract_reasoning_descriptor(m);
+                                let (
+                                    reasoning_option_id,
+                                    reasoning_options,
+                                    excluded_reasoning_option_ids,
+                                ) = extract_reasoning_descriptor(m);
                                 Some(ProviderModelView {
                                     slug,
                                     name,
                                     reasoning_option_id,
                                     reasoning_options,
+                                    excluded_reasoning_option_ids,
                                 })
                             })
                             .collect()
@@ -292,14 +297,34 @@ const REASONING_OPTION_IDS: &[&str] = &[
     "thought_level",
 ];
 
-fn extract_reasoning_descriptor(model: &Value) -> (Option<String>, Vec<ProviderModelOptionChoice>) {
+fn descriptor_role(d: &Value) -> Option<&str> {
+    d.get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_reasoning_descriptor(
+    model: &Value,
+) -> (Option<String>, Vec<ProviderModelOptionChoice>, Vec<String>) {
     let Some(descriptors) = model
         .get("capabilities")
         .and_then(|c| c.get("optionDescriptors"))
         .and_then(Value::as_array)
     else {
-        return (None, Vec::new());
+        return (None, Vec::new(), Vec::new());
     };
+    let excluded_ids: Vec<String> = descriptors
+        .iter()
+        .filter_map(|d| {
+            let role = descriptor_role(d)?;
+            if role == "reasoning" {
+                return None;
+            }
+            let id = d.get("id").and_then(Value::as_str)?.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .collect();
     let select_descriptors: Vec<&Value> = descriptors
         .iter()
         .filter(|d| d.get("type").and_then(Value::as_str) == Some("select"))
@@ -307,17 +332,17 @@ fn extract_reasoning_descriptor(model: &Value) -> (Option<String>, Vec<ProviderM
     let chosen = select_descriptors
         .iter()
         .copied()
-        .find(|d| d.get("role").and_then(Value::as_str) == Some("reasoning"))
+        .find(|d| descriptor_role(d) == Some("reasoning"))
         .or_else(|| {
             REASONING_OPTION_IDS.iter().find_map(|candidate_id| {
-                select_descriptors
-                    .iter()
-                    .copied()
-                    .find(|d| d.get("id").and_then(Value::as_str) == Some(*candidate_id))
+                select_descriptors.iter().copied().find(|d| {
+                    descriptor_role(d).is_none()
+                        && d.get("id").and_then(Value::as_str) == Some(*candidate_id)
+                })
             })
         });
     let Some(descriptor) = chosen else {
-        return (None, Vec::new());
+        return (None, Vec::new(), excluded_ids);
     };
     let Some(option_id) = descriptor
         .get("id")
@@ -325,7 +350,7 @@ fn extract_reasoning_descriptor(model: &Value) -> (Option<String>, Vec<ProviderM
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return (None, Vec::new());
+        return (None, Vec::new(), excluded_ids);
     };
     let choices = descriptor
         .get("options")
@@ -351,7 +376,7 @@ fn extract_reasoning_descriptor(model: &Value) -> (Option<String>, Vec<ProviderM
                 .collect()
         })
         .unwrap_or_default();
-    (Some(option_id.to_string()), choices)
+    (Some(option_id.to_string()), choices, excluded_ids)
 }
 
 fn extract_windows(val: &Value) -> Vec<QuotaWindowView> {
@@ -563,6 +588,83 @@ mod tests {
                 ProviderModelOptionChoice { id: "xhigh".into(), label: "Extra High".into() },
             ]
         );
+        assert!(agy_model.excluded_reasoning_option_ids.is_empty());
+        assert!(codex_model.excluded_reasoning_option_ids.is_empty());
+    }
+
+    #[test]
+    fn excludes_mode_role_descriptors_from_reasoning_inference() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [{
+                        "instanceId": "acp-1",
+                        "driver": "acp",
+                        "displayName": "ACP Agent",
+                        "enabled": true,
+                        "status": "ready",
+                        "models": [
+                            {
+                                "slug": "mode-only",
+                                "name": "Mode Only",
+                                "capabilities": {
+                                    "optionDescriptors": [{
+                                        "id": "variant",
+                                        "label": "Mode",
+                                        "type": "select",
+                                        "role": "mode",
+                                        "options": [
+                                            {"id": "ask", "label": "Ask"},
+                                            {"id": "bypassPermissions", "label": "Bypass Permissions"}
+                                        ]
+                                    }]
+                                }
+                            },
+                            {
+                                "slug": "mode-and-reasoning",
+                                "name": "Mode + Reasoning",
+                                "capabilities": {
+                                    "optionDescriptors": [
+                                        {
+                                            "id": "variant",
+                                            "label": "Mode",
+                                            "type": "select",
+                                            "role": "mode",
+                                            "options": [{"id": "ask", "label": "Ask"}]
+                                        },
+                                        {
+                                            "id": "thought_level",
+                                            "label": "Thinking",
+                                            "type": "select",
+                                            "role": "reasoning",
+                                            "options": [{"id": "high", "label": "High"}]
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev = ServerConfigStreamEvent::from_raw(snap_raw).unwrap();
+        assert!(store.apply_event(&ev));
+        let models = &store.providers()[0].models;
+        assert_eq!(models[0].reasoning_option_id, None);
+        assert!(models[0].reasoning_options.is_empty());
+        assert_eq!(models[0].excluded_reasoning_option_ids, vec!["variant".to_string()]);
+        assert_eq!(models[1].reasoning_option_id.as_deref(), Some("thought_level"));
+        assert_eq!(models[1].excluded_reasoning_option_ids, vec!["variant".to_string()]);
     }
 
     #[test]

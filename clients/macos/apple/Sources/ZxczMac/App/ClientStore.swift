@@ -509,8 +509,13 @@ final class ClientStore {
     }
 
     @discardableResult
-    private func edit(_ threadId: String, _ change: FfiThreadEdit, secondary: Bool = false) -> Task<Void, Never>? {
-        dispatch(on: connectionGeneration, threadId: threadId, secondary: secondary) { environment in
+    private func edit(
+        _ threadId: String,
+        _ change: FfiThreadEdit,
+        secondary: Bool = false,
+        sidebarAction: Bool = false
+    ) -> Task<Void, Never>? {
+        dispatch(on: connectionGeneration, threadId: threadId, secondary: secondary, sidebarAction: sidebarAction) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: threadId, edit: change)
         }
     }
@@ -947,6 +952,18 @@ final class ClientStore {
         secondaryError = nil
     }
 
+    private func threadDisplayLabel(for threadId: String) -> String {
+        if let title = sidebar.threads.first(where: { $0.id == threadId })?.title
+            .trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        return threadId
+    }
+
+    private func reportSidebarThreadError(_ message: String, threadId: String) {
+        errorBanner = "\(threadDisplayLabel(for: threadId)): \(message)"
+    }
+
     @discardableResult
     private func finishSubmission(_ submission: ComposerDraftState.Submission, cleared: Bool, secondary: Bool) -> Bool {
         secondary ? secondaryComposer.finish(submission, cleared: cleared) : composer.finish(submission, cleared: cleared)
@@ -1038,6 +1055,7 @@ final class ClientStore {
         completed: (() -> Void)? = nil,
         finished: (() -> Void)? = nil,
         secondary: Bool = false,
+        sidebarAction: Bool = false,
         _ prepare: (String) throws -> PreparedThreadAction
     ) -> Task<Void, Never>? {
         guard connectionGeneration == generation, let environment = activeProfile?.environmentId else {
@@ -1046,6 +1064,15 @@ final class ClientStore {
         }
         let capturedSecondaryVisit = secondaryVisitId
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
+        let reportFailure: (Error) -> Void = { error in
+            if sidebarAction, let threadId {
+                self.reportSidebarThreadError(error.localizedDescription, threadId: threadId)
+            } else if let origin {
+                self.reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
+            } else if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
+                self.showPaneError(error.localizedDescription, secondary: secondary)
+            }
+        }
         do {
             let action = try prepare(environment)
             return perform(
@@ -1060,20 +1087,12 @@ final class ClientStore {
                         completed?()
                     }
                 case .failure(let error):
-                    if let origin {
-                        self.reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
-                    } else if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
-                        self.showPaneError(error.localizedDescription, secondary: secondary)
-                    }
+                    reportFailure(error)
                 }
             }
         } catch {
             finished?()
-            if let origin {
-                reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
-            } else {
-                showPaneError(error.localizedDescription, secondary: secondary)
-            }
+            reportFailure(error)
             return nil
         }
     }
@@ -1153,12 +1172,14 @@ final class ClientStore {
         }
     }
 
-    func setThreadPinned(_ threadId: String, pinned: Bool) {
-        edit(threadId, .pin(pinned: pinned))
+    @discardableResult
+    func setThreadPinned(_ threadId: String, pinned: Bool) -> Task<Void, Never>? {
+        edit(threadId, .pin(pinned: pinned), sidebarAction: true)
     }
 
-    func setThreadSettled(_ threadId: String, settled: Bool) {
-        edit(threadId, .settle(settled: settled))
+    @discardableResult
+    func setThreadSettled(_ threadId: String, settled: Bool) -> Task<Void, Never>? {
+        edit(threadId, .settle(settled: settled), sidebarAction: true)
     }
 
     func openThreadArchive() {
@@ -1175,9 +1196,10 @@ final class ClientStore {
         }
     }
 
-    func setThreadArchived(_ threadId: String, archived: Bool, on generation: UUID) {
-        guard sidebar.threads.contains(where: { $0.id == threadId }) else { return }
-        dispatch(on: generation, threadId: threadId) { environment in
+    @discardableResult
+    func setThreadArchived(_ threadId: String, archived: Bool, on generation: UUID) -> Task<Void, Never>? {
+        guard sidebar.threads.contains(where: { $0.id == threadId }) else { return nil }
+        return dispatch(on: generation, threadId: threadId, sidebarAction: true) { environment in
             try core.prepareThreadArchive(environmentId: environment, threadId: threadId, archived: archived)
         }
     }

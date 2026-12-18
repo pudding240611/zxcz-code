@@ -95,17 +95,20 @@ struct ProviderModelDescriptor: Equatable, Hashable, Sendable {
     let name: String
     let reasoningOptionId: String?
     let reasoningOptions: [ThreadEffortChoice]
+    let excludedReasoningOptionIds: [String]
 
     init(
         slug: String,
         name: String,
         reasoningOptionId: String? = nil,
-        reasoningOptions: [ThreadEffortChoice] = []
+        reasoningOptions: [ThreadEffortChoice] = [],
+        excludedReasoningOptionIds: [String] = []
     ) {
         self.slug = slug
         self.name = name
         self.reasoningOptionId = reasoningOptionId
         self.reasoningOptions = reasoningOptions
+        self.excludedReasoningOptionIds = excludedReasoningOptionIds
     }
 }
 struct ProviderCatalogDescriptor: Equatable, Hashable, Sendable {
@@ -133,8 +136,17 @@ struct ResolvedThreadModelTarget: Equatable, Sendable {
     let providerInstanceId, driver, model: String
     let effortOptionId: String?
     let reasoningOptions: [ThreadEffortChoice]
+    let excludedReasoningOptionIds: [String]
     let preservedOptions: [ThreadModelOptionDescriptor]
     let displayModelName: String
+
+    var supportsEffortEditing: Bool {
+        if let explicit = effortOptionId?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return !excludedReasoningOptionIds.contains(explicit)
+        }
+        let defaultId = driver == "claudeAgent" ? "effort" : "reasoningEffort"
+        return !excludedReasoningOptionIds.contains(defaultId)
+    }
 }
 
 enum ThreadModelSelectionResolver {
@@ -145,14 +157,17 @@ enum ThreadModelSelectionResolver {
     static func effort(
         from selection: ThreadModelSelectionDescriptor?,
         preferredOptionId: String? = nil,
-        knownChoices: [ThreadEffortChoice] = []
+        knownChoices: [ThreadEffortChoice] = [],
+        excludedOptionIds: [String] = []
     ) -> ResolvedThreadEffort {
         guard let selection else { return ResolvedThreadEffort(level: .auto, rawValue: nil, optionId: nil) }
+        let excluded = Set(excludedOptionIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         var candidateIds: [String] = []
-        if let preferred = preferredOptionId?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+        if let preferred = preferredOptionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preferred.isEmpty, !excluded.contains(preferred) {
             candidateIds.append(preferred)
         }
-        for id in reasoningEffortOptionIds where !candidateIds.contains(id) {
+        for id in reasoningEffortOptionIds where !candidateIds.contains(id) && !excluded.contains(id) {
             candidateIds.append(id)
         }
         for id in candidateIds {
@@ -188,15 +203,18 @@ enum ThreadModelSelectionResolver {
         guard !resolvedInstance.isEmpty, !resolvedDriver.isEmpty else { return nil }
         let matchedModel = matched?.models.first(where: { $0.slug == model })
         let displayName = matchedModel?.name ?? model
+        let excludedOptionIds = matchedModel?.excludedReasoningOptionIds ?? []
         let currentEffort = effort(
             from: selection,
             preferredOptionId: matchedModel?.reasoningOptionId,
-            knownChoices: matchedModel?.reasoningOptions ?? []
+            knownChoices: matchedModel?.reasoningOptions ?? [],
+            excludedOptionIds: excludedOptionIds
         )
         return ResolvedThreadModelTarget(
             providerInstanceId: resolvedInstance, driver: resolvedDriver, model: model,
             effortOptionId: currentEffort.optionId ?? matchedModel?.reasoningOptionId,
             reasoningOptions: matchedModel?.reasoningOptions ?? [],
+            excludedReasoningOptionIds: excludedOptionIds,
             preservedOptions: selection.options,
             displayModelName: displayName
         )
