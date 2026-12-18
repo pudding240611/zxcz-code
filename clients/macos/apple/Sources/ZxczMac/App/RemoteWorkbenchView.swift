@@ -112,6 +112,7 @@ private struct WorkspaceSessionPane: View {
     @State private var popupSelectedIndex: Int = 0
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
+    @State private var showTelemetryPopover: Bool = false
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
     @State private var runSpeed = RunSpeedTracker()
@@ -379,25 +380,51 @@ private struct WorkspaceSessionPane: View {
 
     @ViewBuilder
     private var telemetryHudPills: some View {
-        if let tps = runSpeed.liveTps, tps >= 0.5 {
-            HStack(spacing: 4) {
-                Image(systemName: "gauge.with.dots.needle.67percent")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(theme.accent)
-                Text(String(format: "%.0f tok/s", tps))
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                if let dur = runSpeed.lastTurnDurationSec, thread?.activeRunId == nil {
-                    Text(String(format: "· %.1fs", dur))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
+        if let tel = thread?.telemetry, tel.hasData {
+            Button {
+                showTelemetryPopover.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    if let tps = tel.tps {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(theme.doneGreen)
+                                .frame(width: 5.5, height: 5.5)
+                            Text("\(Int(tps.rounded())) tok/s")
+                                .foregroundStyle(theme.doneGreen)
+                        }
+                    }
+                    if let ttft = tel.ttftSeconds {
+                        Text(String(format: "%.1fs", ttft))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let cache = tel.cacheHitPercent {
+                        Text(String(format: "%.0f%%", cache))
+                            .foregroundStyle(cache >= 50 ? theme.doneGreen : .secondary)
+                    }
+                    if tel.turnCostUsd != nil {
+                        Text(tel.formattedCost)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let ctxPct = tel.contextUsedPercent {
+                        Text(String(format: "ctx %.0f%%", ctxPct))
+                            .foregroundStyle(Color(hex: 0x38BDF8))
+                    }
                 }
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(theme.bgSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(theme.bgSubtle, in: Capsule())
-            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
-            .help("Estimated token generation speed")
+            .buttonStyle(.plain)
+            .help("Click for full Live Speed, TTFT, Cache Hit, Turn Cost & Context Window")
+            .popover(isPresented: $showTelemetryPopover, arrowEdge: .bottom) {
+                ThreadTelemetryCard(telemetry: tel, compact: false)
+                    .padding(12)
+                    .frame(width: 300)
+                    .background(theme.bgApp)
+            }
         }
 
         if let tel = store.hostTelemetry {

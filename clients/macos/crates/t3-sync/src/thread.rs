@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use t3_wire::{DomainEvent, ProjectedTurnItem, ThreadProjection, ThreadStreamItem};
 
 use crate::shell::SyncStatus;
+use crate::telemetry::{TurnTelemetry, derive_turn_telemetry};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptRow {
@@ -69,6 +70,8 @@ pub struct ThreadMetadata {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub latest_run_output_chars: u64,
+    #[serde(default)]
+    pub telemetry: TurnTelemetry,
     pub pending_requests: Vec<PendingRequestCard>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
@@ -136,6 +139,8 @@ pub struct ThreadDetailViewModel {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub latest_run_output_chars: u64,
+    #[serde(default)]
+    pub telemetry: TurnTelemetry,
     pub rows: Vec<TranscriptRow>,
     pub pending_requests: Vec<PendingRequestCard>,
     pub has_more_history: bool,
@@ -156,6 +161,7 @@ impl ThreadDetailViewModel {
             branch: self.branch.clone(),
             worktree_path: self.worktree_path.clone(),
             latest_run_output_chars: self.latest_run_output_chars,
+            telemetry: self.telemetry.clone(),
             pending_requests: self.pending_requests.clone(),
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
@@ -180,6 +186,7 @@ impl ThreadDetailViewModel {
             self.branch = meta.branch.clone();
             self.worktree_path = meta.worktree_path.clone();
             self.latest_run_output_chars = meta.latest_run_output_chars;
+            self.telemetry = meta.telemetry.clone();
             self.pending_requests = meta.pending_requests.clone();
             self.has_more_history = meta.has_more_history;
             self.history_cursor = meta.history_cursor.clone();
@@ -949,6 +956,7 @@ impl ThreadStore {
                 branch: None,
                 worktree_path: None,
                 latest_run_output_chars: 0,
+                telemetry: TurnTelemetry::default(),
                 pending_requests: Vec::new(),
                 has_more_history: self.has_more_history,
                 history_cursor: self.history_cursor.clone(),
@@ -1056,6 +1064,8 @@ impl ThreadStore {
             });
         }
 
+        let telemetry = derive_turn_telemetry(proj);
+
         ThreadMetadata {
             title,
             status: self.status.clone(),
@@ -1068,6 +1078,7 @@ impl ThreadStore {
             branch,
             worktree_path,
             latest_run_output_chars,
+            telemetry,
             pending_requests,
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
@@ -1102,6 +1113,7 @@ impl ThreadStore {
             branch: meta.branch,
             worktree_path: meta.worktree_path,
             latest_run_output_chars: meta.latest_run_output_chars,
+            telemetry: meta.telemetry,
             rows,
             pending_requests: meta.pending_requests,
             has_more_history: meta.has_more_history,

@@ -379,7 +379,50 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiTurnTelemetry {
+    pub running_count: u32,
+    pub measured_model: Option<String>,
+    pub tps: Option<f64>,
+    pub ttft_seconds: Option<f64>,
+    pub cache_hit_percent: Option<f64>,
+    pub turn_cost_usd: Option<f64>,
+    pub turn_cost_currency: Option<String>,
+    pub context_used_tokens: Option<u64>,
+    pub context_max_tokens: Option<u64>,
+    pub context_used_percent: Option<f64>,
+    pub context_cached_pct: f64,
+    pub context_cache_write_pct: f64,
+    pub context_uncached_pct: f64,
+    pub context_reasoning_pct: f64,
+    pub context_output_pct: f64,
+    pub context_other_pct: f64,
+}
+
+impl From<t3_sync::TurnTelemetry> for FfiTurnTelemetry {
+    fn from(t: t3_sync::TurnTelemetry) -> Self {
+        Self {
+            running_count: t.running_count,
+            measured_model: t.measured_model,
+            tps: t.tps,
+            ttft_seconds: t.ttft_seconds,
+            cache_hit_percent: t.cache_hit_percent,
+            turn_cost_usd: t.turn_cost_usd,
+            turn_cost_currency: t.turn_cost_currency,
+            context_used_tokens: t.context_used_tokens,
+            context_max_tokens: t.context_max_tokens,
+            context_used_percent: t.context_used_percent,
+            context_cached_pct: t.context_cached_pct,
+            context_cache_write_pct: t.context_cache_write_pct,
+            context_uncached_pct: t.context_uncached_pct,
+            context_reasoning_pct: t.context_reasoning_pct,
+            context_output_pct: t.context_output_pct,
+            context_other_pct: t.context_other_pct,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
     pub visit_id: u64,
     pub thread_id: String,
@@ -394,6 +437,7 @@ pub struct FfiThreadDetailViewModel {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub latest_run_output_chars: u64,
+    pub telemetry: FfiTurnTelemetry,
     pub rows: Vec<FfiTranscriptRow>,
     pub pending_requests: Vec<FfiPendingRequestCard>,
     pub has_more_history: bool,
@@ -416,6 +460,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             branch: vm.branch,
             worktree_path: vm.worktree_path,
             latest_run_output_chars: vm.latest_run_output_chars,
+            telemetry: vm.telemetry.into(),
             rows: vm.rows.into_iter().map(Into::into).collect(),
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
             has_more_history: vm.has_more_history,
@@ -424,7 +469,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadMetadata {
     pub title: String,
     pub status: FfiSyncStatus,
@@ -437,6 +482,7 @@ pub struct FfiThreadMetadata {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub latest_run_output_chars: u64,
+    pub telemetry: FfiTurnTelemetry,
     pub pending_requests: Vec<FfiPendingRequestCard>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
@@ -456,6 +502,7 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             branch: meta.branch,
             worktree_path: meta.worktree_path,
             latest_run_output_chars: meta.latest_run_output_chars,
+            telemetry: meta.telemetry.into(),
             pending_requests: meta.pending_requests.into_iter().map(Into::into).collect(),
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
@@ -488,7 +535,7 @@ impl From<TranscriptRowTextAppend> for FfiTranscriptRowTextAppend {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadDelta {
     pub visit_id: u64,
     pub thread_id: String,
@@ -1998,6 +2045,7 @@ mod tests {
                 active_run_id: Some("run-1".into()), active_run_status: Some("running".into()),
                 model_label: Some("model-a".into()), runtime_mode: None, interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
+                telemetry: t3_sync::TurnTelemetry::default(),
                 pending_requests: Vec::new(), has_more_history: false, history_cursor: None,
             }),
             removed_item_ids: vec!["old-row".into()],

@@ -1193,6 +1193,7 @@ final class ClientStore {
         thread.branch = meta.branch
         thread.worktreePath = meta.worktreePath
         thread.latestRunOutputChars = meta.latestRunOutputChars
+        thread.telemetry = meta.telemetry
         thread.pendingRequests = meta.pendingRequests
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor

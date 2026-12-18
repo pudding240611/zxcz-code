@@ -306,6 +306,14 @@ struct SidebarView: View {
                 .padding(.bottom, 12)
             }
 
+            // 3b. Web-parity Live Telemetry Card (Live speed, First token, Cache hit, Turn cost, Context window)
+            if let activeTelemetry = store.activeThread?.telemetry, activeTelemetry.hasData {
+                ThreadTelemetryCard(telemetry: activeTelemetry, compact: true)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 6)
+                    .padding(.bottom, 4)
+            }
+
             // 4. Bottom Docked Profile / Server Utility Bar
             HStack(spacing: 8) {
                 Button {
