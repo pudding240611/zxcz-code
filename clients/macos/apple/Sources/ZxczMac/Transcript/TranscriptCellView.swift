@@ -5,6 +5,30 @@ final class TranscriptFlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class TranscriptOwnedTextView: NSTextView {
+    // TextKit 1 holds weak/unowned links from NSTextContainer -> NSLayoutManager -> NSTextStorage.
+    private let ownedTextStorage: NSTextStorage
+    private let ownedLayoutManager: NSLayoutManager
+
+    init() {
+        let storage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        storage.addLayoutManager(layoutManager)
+        let container = NSTextContainer()
+        container.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        layoutManager.addTextContainer(container)
+        self.ownedTextStorage = storage
+        self.ownedLayoutManager = layoutManager
+        super.init(frame: .zero, textContainer: container)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+}
+
 final class TranscriptPassthroughScrollView: NSScrollView {
     var allowVerticalScroll = false
 
@@ -122,17 +146,7 @@ class TranscriptBaseCellView: NSTableCellView {
     }
 
     static func makeProseTextView() -> NSTextView {
-        let storage = NSTextStorage()
-        let layoutManager = NSLayoutManager()
-        storage.addLayoutManager(layoutManager)
-        let container = NSTextContainer()
-        container.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        container.lineFragmentPadding = 0
-        container.widthTracksTextView = false
-        container.heightTracksTextView = false
-        layoutManager.addTextContainer(container)
-
-        let tv = NSTextView(frame: .zero, textContainer: container)
+        let tv = TranscriptOwnedTextView()
         tv.isEditable = false; tv.isSelectable = true; tv.isRichText = true
         tv.importsGraphics = false; tv.allowsUndo = false; tv.drawsBackground = false
         tv.isVerticallyResizable = false; tv.isHorizontallyResizable = false

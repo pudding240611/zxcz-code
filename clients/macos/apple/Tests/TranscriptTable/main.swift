@@ -109,14 +109,14 @@ private enum FixtureMarkdown {
         return core.renderMarkdown(itemId: itemId, markdown: text)
     }
 
-    nonisolated static func makeRenderer(core: T3ClientCore) -> TranscriptMarkdownRenderer {
+    nonisolated static func makeRenderer(core: T3ClientCore) -> @Sendable (String, String) -> [FfiRenderedBlock] {
         { [core] id, text in render(core: core, itemId: id, text: text) }
     }
 
     nonisolated static func makeRecordingRenderer(
         recorder: LockedStringList,
-        base: @escaping TranscriptMarkdownRenderer
-    ) -> TranscriptMarkdownRenderer {
+        base: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
+    ) -> @Sendable (String, String) -> [FfiRenderedBlock] {
         { [recorder] id, text in
             recorder.append(id)
             return base(id, text)
@@ -127,9 +127,25 @@ private enum FixtureMarkdown {
 @MainActor
 private func runCacheAndEstimationChecks(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer,
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
     strictBenchmark: Bool
 ) {
+    // 0. TextKit 1 storage & layoutManager ownership under -O (must remain valid after factory return and dealloc cleanly).
+    weak var weakProseTextView: NSTextView?
+    weak var weakProseStorage: NSTextStorage?
+    weak var weakProseLayoutManager: NSLayoutManager?
+    autoreleasepool {
+        let tv = TranscriptBaseCellView.makeProseTextView()
+        weakProseTextView = tv
+        weakProseStorage = tv.textStorage
+        weakProseLayoutManager = tv.layoutManager
+        check(tv.textStorage != nil && tv.layoutManager != nil && tv.textContainer != nil,
+              "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
+        tv.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
+        check(tv.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
+    }
+    check(weakProseTextView == nil && weakProseStorage == nil && weakProseLayoutManager == nil,
+          "Releasing makeProseTextView() must deallocate view, storage, and layoutManager without retain cycles")
     // 1. TranscriptLRUCache weak-prev deallocation + O(1) incremental eviction & invalidation.
     weak var weakFirst: DeallocProbe?
     weak var weakMiddle: DeallocProbe?
@@ -249,7 +265,7 @@ private func runCacheAndEstimationChecks(
 @MainActor
 private func runCoreTableLifecycleChecks(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer,
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
     strictBenchmark: Bool
 ) {
     // 2. Build a realistic 2,000-row conversation (400-line tool logs, real Markdown, CJK prose, fenced code blocks).
@@ -931,7 +947,7 @@ private func runCoreTableLifecycleChecks(
 @MainActor
 private func runCellLayoutAndLegacyScrollerChecks(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
 ) {
     // 11. CRLF line counting & non-wrapping tab+CJK layout + scroll-offset reset on cell reuse.
     check(TranscriptRowRenderer.lineCount(of: "a\r\nb\r\nc") == 3, "CRLF must count as 3 lines")
@@ -1033,7 +1049,7 @@ private func runCellLayoutAndLegacyScrollerChecks(
 @MainActor
 private func runZeroFrameAndInPlaceStreamingChecks(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
 ) {
     // 17. Zero-frame makeNSView lifecycle defers initial measurement until first nonzero width (never measures at fallback 780pt).
     let sixtyRows = (0..<60).map { i in
@@ -1176,7 +1192,7 @@ private func runZeroFrameAndInPlaceStreamingChecks(
 @MainActor
 private func runCrossSessionIsolationCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
 ) {
         let crossHeightCache = TranscriptHeightCache()
         let crossRenderCache = TranscriptRenderCache()
@@ -1243,7 +1259,7 @@ private func runCrossSessionIsolationCheck(
 @MainActor
 private func runHighlightEvictionCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
 ) {
         let evictHeightCache = TranscriptHeightCache()
         let evictRenderCache = TranscriptRenderCache(maxRows: 64, maxCodeBlocks: 32)
@@ -1309,7 +1325,7 @@ private func runHighlightEvictionCheck(
 @MainActor
 private func runColdOpenLargeAssistantCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
 ) {
         let largeAssistantBody = (0..<600).map { "Paragraph \($0): detailed technical analysis of incremental table layout and offscreen estimation." }.joined(separator: "\n")
         check(largeAssistantBody.utf8.count > 40_000, "Expected >40KB assistant fixture body")
@@ -1352,7 +1368,7 @@ private func runColdOpenLargeAssistantCheck(
 @MainActor
 private func runNonQuadraticStreamingCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
 ) {
         let streamRenderCache = TranscriptRenderCache()
         let streamHeightCache = TranscriptHeightCache()
@@ -1422,7 +1438,7 @@ private func runNonQuadraticStreamingCheck(
 @MainActor
 private func runThreadRowStoreDeltaCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
 ) {
         let rowStore = ThreadRowStore<FfiTranscriptRow>()
         var deltaRows: [FfiTranscriptRow] = []
@@ -1488,7 +1504,7 @@ private func runThreadRowStoreDeltaCheck(
 @MainActor
 private func runWorkGroupSubagentAndHighlightCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping TranscriptMarkdownRenderer
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
 ) {
     var rawRows: [FfiTranscriptRow] = [
         makeRow(position: 0, id: "wg-u1", type: "user_message", text: "Run tests and check subagent."),

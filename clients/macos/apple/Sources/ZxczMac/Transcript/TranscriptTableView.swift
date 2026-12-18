@@ -2,13 +2,11 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-typealias TranscriptMarkdownRenderer = @Sendable (String, String) -> [FfiRenderedBlock]
-
 private enum TranscriptCoreMarkdownBridge {
     nonisolated static func make(
         core: T3ClientCore?,
-        custom: TranscriptMarkdownRenderer?
-    ) -> TranscriptMarkdownRenderer {
+        custom: (@Sendable (String, String) -> [FfiRenderedBlock])?
+    ) -> @Sendable (String, String) -> [FfiRenderedBlock] {
         if let custom { return custom }
         if let core {
             return { [core] id, text in core.renderMarkdown(itemId: id, markdown: text) }
@@ -24,7 +22,7 @@ struct TranscriptTableView: View, Equatable {
     private let rowStore: ThreadRowStore<FfiTranscriptRow>?
     private let staticRows: [FfiTranscriptRow]?
     private let core: T3ClientCore?
-    private let customRenderMarkdown: TranscriptMarkdownRenderer?
+    private let customRenderMarkdown: (@Sendable (String, String) -> [FfiRenderedBlock])?
     private let highlightedRowId: ExactItemID?
     private let isSecondary: Bool
     private let isThreadRunLive: Bool
@@ -67,7 +65,7 @@ struct TranscriptTableView: View, Equatable {
 
     init(
         rows: [FfiTranscriptRow],
-        renderMarkdown: @escaping TranscriptMarkdownRenderer,
+        renderMarkdown: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
         highlightedRowId: ExactItemID? = nil,
         isThreadRunLive: Bool = false,
         groupWorkItems: Bool = false
@@ -147,7 +145,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let staticRows: [FfiTranscriptRow]?
     let storeRevision: UInt64
     let style: TranscriptRenderStyle
-    let renderMarkdown: TranscriptMarkdownRenderer
+    let renderMarkdown: @Sendable (String, String) -> [FfiRenderedBlock]
     let scrollToLatestToken: Int
     let highlightedRowId: ExactItemID?
     let isThreadRunLive: Bool
@@ -157,6 +155,38 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let onOpenChildThread: ((String) -> Void)?
     let formatTimestamp: ((String?) -> String?)?
     let onPinnedChange: (Bool) -> Void
+
+    init(
+        rowStore: ThreadRowStore<FfiTranscriptRow>?,
+        staticRows: [FfiTranscriptRow]?,
+        storeRevision: UInt64,
+        style: TranscriptRenderStyle,
+        renderMarkdown: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
+        scrollToLatestToken: Int,
+        highlightedRowId: ExactItemID?,
+        isThreadRunLive: Bool,
+        groupWorkItems: Bool,
+        onReusePrompt: ((String) -> Void)?,
+        onForkResponse: ((String, String?) -> Void)?,
+        onOpenChildThread: ((String) -> Void)?,
+        formatTimestamp: ((String?) -> String?)?,
+        onPinnedChange: @escaping (Bool) -> Void
+    ) {
+        self.rowStore = rowStore
+        self.staticRows = staticRows
+        self.storeRevision = storeRevision
+        self.style = style
+        self.renderMarkdown = renderMarkdown
+        self.scrollToLatestToken = scrollToLatestToken
+        self.highlightedRowId = highlightedRowId
+        self.isThreadRunLive = isThreadRunLive
+        self.groupWorkItems = groupWorkItems
+        self.onReusePrompt = onReusePrompt
+        self.onForkResponse = onForkResponse
+        self.onOpenChildThread = onOpenChildThread
+        self.formatTimestamp = formatTimestamp
+        self.onPinnedChange = onPinnedChange
+    }
 
     func makeCoordinator() -> TranscriptTableCoordinator {
         let coord = TranscriptTableCoordinator(
@@ -360,7 +390,7 @@ private enum TranscriptAsyncPrepRunner {
         isAssistant: Bool,
         highlightLanguage: String?,
         body: String,
-        renderFn: @escaping TranscriptMarkdownRenderer
+        renderFn: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
     ) {
         let work: @Sendable () -> Void = { [weak coordinator] in
             prepState.lock.lock()
@@ -447,7 +477,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     weak var tableView: NSTableView?
     weak var scrollView: NSScrollView?
-    var renderMarkdown: TranscriptMarkdownRenderer
+    var renderMarkdown: @Sendable (String, String) -> [FfiRenderedBlock]
     var onPinnedChange: ((Bool) -> Void)?
     var groupWorkItems: Bool = false
     var isThreadRunLive: Bool = false
@@ -515,7 +545,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     init(
         style: TranscriptRenderStyle,
-        renderMarkdown: @escaping TranscriptMarkdownRenderer,
+        renderMarkdown: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
         heightCache: TranscriptHeightCache? = nil,
         renderCache: TranscriptRenderCache? = nil,
         onPinnedChange: ((Bool) -> Void)? = nil
