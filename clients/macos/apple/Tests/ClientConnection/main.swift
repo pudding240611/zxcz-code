@@ -1414,7 +1414,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     }
     var shell = store.sidebar
     shell.status = .live
-    shell.threads = [row("t1"), row("t2")]
+    shell.threads = [row("t1"), row("t2"), row("t3")]
     observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
     observer.onSidebarUpdated(view: shell)
     await drainObserver()
@@ -1448,8 +1448,11 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     await drainObserver()
     precondition(core.savedDrafts["A:t1"] == "rev 2 latest")
+    // Once all in-flight callbacks and retained drafts settle, persisted version tracking must retire.
+    precondition(store.persistedDraftVersionCount == 0)
 
-    // Reconnect and verify rev 2 is loaded cleanly without stale recovery overwriting it.
+    // Reconnect and verify rev 2 is loaded cleanly without stale recovery overwriting it,
+    // and editing multiple threads retires persisted versions once idle/disconnected.
     store.connectProfile(a)
     let observer2 = core.observers[1]
     observer2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
@@ -1457,7 +1460,15 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await drainObserver()
     await store.selectThread("t1")?.value
     precondition(store.composer.text == "rev 2 latest" && !store.composer.needsSave)
+    await store.selectThread("t2")?.value
+    store.editDraft("t2 draft", on: store.composer.visit!)
+    await store.selectThread("t3")?.value
+    store.editDraft("t3 draft", on: store.composer.visit!)
+    await store.waitForPendingDraftSaves()
+    precondition(store.persistedDraftVersionCount == 0)
     store.disconnect()
+    await store.waitForPendingDraftSaves()
+    precondition(store.persistedDraftVersionCount == 0)
 
     // 2. Commands targeting the primary thread must be gated while selectThread is switching.
     let gateCore = Core(noPointer: .init())
@@ -1545,6 +1556,34 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     gateStore.refreshActiveDiff()
     precondition(gateStore.isLoadingDiff)
     precondition(gateCore.threadEdits.count == 2 && gateCore.threadEdits.allSatisfy { $0.hasPrefix("t2:") })
+
+    // 3. Clicking the existing second session in the sidebar cancels a pending primary selection
+    //    so a late draft load cannot switch a compact window back to Session 1.
+    await gateStore.selectSecondaryThread("t1")?.value
+    precondition(gateStore.selectedThreadId == "t2" && gateStore.secondaryThreadId == "t1")
+    let blockedLoad = Gate()
+    gateCore.setDraftLoadGate(blockedLoad)
+    var compactSession: WorkbenchSession = .primary
+    var selectedSecondCount = 0
+    let pendingPrimaryTask = gateStore.selectSidebarThread("t3", onSelectSecondSession: {
+        compactSession = .secondary
+        selectedSecondCount += 1
+    })!
+    await blockedLoad.waitUntilStarted()
+    precondition(gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t3")
+
+    let secondSelectionTask = gateStore.selectSidebarThread("t1", onSelectSecondSession: {
+        compactSession = .secondary
+        selectedSecondCount += 1
+    })
+    precondition(secondSelectionTask == nil && compactSession == .secondary && selectedSecondCount == 1)
+    precondition(!gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t2")
+
+    blockedLoad.finish()
+    await pendingPrimaryTask.value
+    await drainObserver()
+    precondition(gateStore.selectedThreadId == "t2" && gateStore.secondaryThreadId == "t1")
+    precondition(compactSession == .secondary && !gateStore.isSwitchingPrimaryThread)
     gateStore.disconnect()
 }
 

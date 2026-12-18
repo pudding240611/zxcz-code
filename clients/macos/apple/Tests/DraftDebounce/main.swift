@@ -369,8 +369,69 @@ private func drainQueue(_ queue: DispatchQueue) async {
     precondition(!v1r2.version.isAtLeastAsNew(as: v2r1.version))
 }
 
+@MainActor private func checkDelayedMainActorTaskStillMeetsMaxWaitDeadline() async {
+    let clock = VirtualClock()
+    let queue = DispatchQueue(label: "test.draft.delayed-task", qos: .utility)
+    let box = DraftBox()
+    box.state.open(.init(environment: "server-1", thread: "thread-delayed"), draft: "")
+    let visit = box.state.visit!
+    let recorder = SaveRecorder(now: { clock.now })
+    let debouncer = DraftSaveDebouncer(
+        writerQueue: queue,
+        now: { clock.now },
+        sleep: { try await clock.sleep(nanoseconds: $0) },
+        saveOperation: { try recorder.record($0) }
+    )
+    debouncer.onComplete = { save, error in if error == nil { box.state.markSaved(save) } }
+
+    // First edit at t=0, second at t=150 ms, third at t=250 ms (absolute max-wait deadline is 280 ms).
+    precondition(box.state.edit("at-0", on: visit))
+    debouncer.schedule(box.state.pendingSave()!)
+    await clock.waitUntilActiveWaiter(expectedDeadline: 200_000_000)
+
+    clock.advance(by: 150_000_000)
+    precondition(box.state.edit("at-150", on: visit))
+    debouncer.schedule(box.state.pendingSave()!)
+    await clock.waitUntilActiveWaiter(expectedDeadline: 280_000_000)
+
+    clock.advance(by: 100_000_000) // t = 250 ms
+    precondition(box.state.edit("at-250", on: visit))
+    debouncer.schedule(box.state.pendingSave()!)
+    // Simulate a busy MainActor: advance 25 ms (to t = 275 ms) BEFORE the scheduled Task starts.
+    // Remaining sleep must be recomputed from the absolute 280 ms deadline (5 ms), not 30 ms (305 ms).
+    clock.advance(by: 25_000_000)
+    await clock.waitUntilActiveWaiter(expectedDeadline: 280_000_000)
+    precondition(recorder.entries.isEmpty)
+
+    clock.advance(by: 5_000_000) // exact t = 280 ms
+    await debouncer.waitForIdle()
+    precondition(recorder.entries.count == 1 && recorder.entries[0].text == "at-250")
+    precondition(recorder.entries[0].recordedAt == 280_000_000 && recorder.entries[0].recordedAt <= 300_000_000)
+    precondition(!box.state.needsSave)
+
+    // If the MainActor is delayed past the absolute deadline before the Task starts, dispatch immediately.
+    precondition(box.state.edit("win2-0", on: visit)) // t = 280 ms -> max-wait deadline = 560 ms
+    debouncer.schedule(box.state.pendingSave()!)
+    await clock.waitUntilActiveWaiter(expectedDeadline: 480_000_000)
+
+    clock.advance(by: 150_000_000) // t = 430 ms
+    precondition(box.state.edit("win2-150", on: visit))
+    debouncer.schedule(box.state.pendingSave()!)
+    await clock.waitUntilActiveWaiter(expectedDeadline: 560_000_000)
+
+    clock.advance(by: 100_000_000) // t = 530 ms
+    precondition(box.state.edit("win2-past", on: visit))
+    debouncer.schedule(box.state.pendingSave()!)
+    clock.advance(by: 40_000_000) // t = 570 ms, already past 560 ms before Task starts
+    await debouncer.waitForIdle()
+    precondition(clock.activeWaiterCount == 0)
+    precondition(recorder.entries.count == 2 && recorder.entries[1].text == "win2-past")
+    precondition(recorder.entries[1].recordedAt == 570_000_000 && !box.state.needsSave)
+}
+
 await checkRapidTypingCoalescesAtExactDeadlineWithin300ms()
 await checkContinuousTypingDispatchesAtExactMaxWaitDeadline()
+await checkDelayedMainActorTaskStillMeetsMaxWaitDeadline()
 try await checkInFlightEditAndAsyncFifoFlushOffMain()
 try await checkTerminationDrainAndFailureIsolation()
 print("Draft save debounce and off-main persistence tests passed")

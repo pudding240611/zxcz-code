@@ -90,12 +90,7 @@ struct SidebarView: View {
                 get: { store.mainDestination == .chat ? store.displayedSelectedThreadId : nil },
                 set: { id in
                     guard store.connectionGeneration == generation else { return }
-                    store.mainDestination = .chat
-                    if let id, id == store.secondaryThreadId {
-                        onSelectSecondSession()
-                    } else {
-                        store.selectThread(id)
-                    }
+                    store.selectSidebarThread(id, onSelectSecondSession: onSelectSecondSession)
                 }
             )) {
                 ForEach(store.sidebarSections) { section in

@@ -212,15 +212,20 @@ final class DraftSaveDebouncer {
         timerTask?.cancel()
 
         let start = firstPendingUptime ?? current
-        let elapsed = current >= start ? current - start : 0
-        let remainingMax = maxWaitNanoseconds > elapsed ? maxWaitNanoseconds - elapsed : 0
-        let delay = min(debounceNanoseconds, remainingMax)
+        let (debounceSum, debounceOverflow) = current.addingReportingOverflow(debounceNanoseconds)
+        let debounceDeadline = debounceOverflow ? UInt64.max : debounceSum
+        let (maxSum, maxOverflow) = start.addingReportingOverflow(maxWaitNanoseconds)
+        let maxDeadline = maxOverflow ? UInt64.max : maxSum
+        let deadline = min(debounceDeadline, maxDeadline)
+        let now = self.now
         let sleep = self.sleep
 
         timerTask = Task { @MainActor [weak self] in
-            if delay > 0 {
+            while !Task.isCancelled {
+                let currentNow = now()
+                guard deadline > currentNow else { break }
                 do {
-                    try await sleep(delay)
+                    try await sleep(deadline - currentNow)
                 } catch {
                     return
                 }

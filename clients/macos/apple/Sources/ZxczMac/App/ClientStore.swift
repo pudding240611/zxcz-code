@@ -60,6 +60,10 @@ private final class PersistedDraftVersions: @unchecked Sendable {
     private let lock = NSLock()
     private var latestByOrigin: [ComposerDraftState.Origin: ComposerDraftState.DraftVersion] = [:]
 
+    var count: Int {
+        lock.withLock { latestByOrigin.count }
+    }
+
     func record(_ version: ComposerDraftState.DraftVersion) {
         lock.withLock {
             let origin = version.visit.origin
@@ -74,6 +78,16 @@ private final class PersistedDraftVersions: @unchecked Sendable {
         lock.withLock {
             guard let existing = latestByOrigin[version.visit.origin] else { return false }
             return existing.isAtLeastAsNew(as: version)
+        }
+    }
+
+    func retainOnly(_ origins: Set<ComposerDraftState.Origin>) {
+        lock.withLock {
+            if origins.isEmpty {
+                latestByOrigin.removeAll()
+            } else {
+                latestByOrigin = latestByOrigin.filter { origins.contains($0.key) }
+            }
         }
     }
 }
@@ -115,6 +129,8 @@ final class ClientStore {
     var providers: [FfiProviderEntry] = []
     var quotaAccounts: [FfiQuotaAccount] = []
     var hostTelemetry: FfiHostTelemetry?
+
+    var persistedDraftVersionCount: Int { persistedDraftVersions.count }
 
     var selectedThreadId: String?
     private(set) var pendingSelectedThreadId: String??
@@ -446,6 +462,7 @@ final class ClientStore {
         secondaryDraftDebouncer.cancel()
         secondaryThreadRows.clear()
         secondaryComposer.open(nil)
+        retireIdleDraftVersions()
         secondaryAttachments.reset()
         secondaryDiffState.reset()
         secondaryError = nil
@@ -513,6 +530,23 @@ final class ClientStore {
     func disconnect() {
         enqueuePendingDraftFlushes()
         endConnection()
+    }
+
+    func cancelPendingPrimarySelection() {
+        guard pendingSelectedThreadId != nil else { return }
+        primarySelectionToken &+= 1
+        pendingSelectedThreadId = nil
+    }
+
+    @discardableResult
+    func selectSidebarThread(_ threadId: String?, onSelectSecondSession: () -> Void) -> Task<Void, Never>? {
+        mainDestination = .chat
+        if let threadId, threadId == secondaryThreadId {
+            cancelPendingPrimarySelection()
+            onSelectSecondSession()
+            return nil
+        }
+        return selectThread(threadId)
     }
 
     @discardableResult
@@ -1045,6 +1079,7 @@ final class ClientStore {
         let origin = submission.visit.origin
         if unpersistedDraftsByOrigin[origin]?.text == sentText {
             unpersistedDraftsByOrigin.removeValue(forKey: origin)
+            retireIdleDraftVersions()
         }
         draftClearEpoch &+= 1
         if stillViewingOrigin {
@@ -1093,12 +1128,26 @@ final class ClientStore {
                 }
             }
         }
+        retireIdleDraftVersions()
         return primaryOk && secondaryOk && retainedOk
     }
 
     func waitForPendingDraftSaves() async {
         await primaryDraftDebouncer.waitForIdle()
         await secondaryDraftDebouncer.waitForIdle()
+    }
+
+    private func retireIdleDraftVersions() {
+        guard !primaryDraftDebouncer.hasPendingWork && !secondaryDraftDebouncer.hasPendingWork else {
+            return
+        }
+        let keep = Set(unpersistedDraftsByOrigin.keys)
+        persistedDraftVersions.retainOnly(keep)
+        if keep.isEmpty {
+            latestSavedByOrigin.removeAll()
+        } else {
+            latestSavedByOrigin = latestSavedByOrigin.filter { keep.contains($0.key) }
+        }
     }
 
     private func recordDraftSaved(_ save: ComposerDraftState.PendingSave, secondary: Bool) {
@@ -1122,10 +1171,12 @@ final class ClientStore {
         } else {
             composer.markSaved(save)
         }
+        retireIdleDraftVersions()
     }
 
     private func handleDraftSaveCompleted(_ save: ComposerDraftState.PendingSave, error: Error?, secondary: Bool) {
         if let error {
+            defer { retireIdleDraftVersions() }
             let origin = save.visit.origin
             if let latest = latestSavedByOrigin[origin], latest.isAtLeastAsNew(as: save.version) {
                 return
@@ -1231,6 +1282,7 @@ final class ClientStore {
         draftClearEpoch &+= 1
         if cleared {
             unpersistedDraftsByOrigin.removeValue(forKey: submission.visit.origin)
+            retireIdleDraftVersions()
         }
         return secondary ? secondaryComposer.finish(submission, cleared: cleared) : composer.finish(submission, cleared: cleared)
     }

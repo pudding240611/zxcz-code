@@ -2173,25 +2173,38 @@ mod tests {
             }],
         };
 
-        let seed_projection: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
+        let seed_projection_2: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
             "thread": { "id": "t-1", "projectId": "p-1", "title": "Renamed" },
             "visibleTurnItems": [], "updatedAt": "2026-01-01T00:00:01Z"
         })).unwrap();
+        let seed_projection_3: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
+            "thread": { "id": "t-1", "projectId": "p-1", "title": "Renamed" },
+            "visibleTurnItems": [], "updatedAt": "2026-01-01T00:00:02Z"
+        })).unwrap();
 
-        // Hold cache mutex to prove ThreadDelta delivery does not wait for save_thread either.
+        // Hold cache mutex and attach a persist seed to the nonempty delta to prove
+        // ThreadDelta delivery does not wait for save_thread on the observer thread.
         let cache_guard = core.cache.lock().unwrap();
         ev_tx.blocking_send(SupervisorEvent::ThreadDelta {
-            thread_id: "t-1".into(), delta: delta.clone(), persist: None,
-        }).unwrap();
-        ev_tx.blocking_send(SupervisorEvent::ThreadDelta {
-            thread_id: "t-1".into(), delta: ThreadDelta::empty(7, "t-1"),
+            thread_id: "t-1".into(),
+            delta: delta.clone(),
             persist: Some(CachedThreadSeed {
-                sequence: 2, projection: seed_projection, has_more_history: false,
+                sequence: 2, projection: seed_projection_2, has_more_history: false,
+                history_cursor: None, latest_local_turn_ordinal: None,
+            }),
+        }).unwrap();
+        delta_rx.recv_timeout(Duration::from_millis(500)).expect("nonempty thread delta with persist seed was blocked by cache write");
+
+        // An empty delta with a newer seed still persists without emitting another observer callback.
+        ev_tx.blocking_send(SupervisorEvent::ThreadDelta {
+            thread_id: "t-1".into(),
+            delta: ThreadDelta::empty(7, "t-1"),
+            persist: Some(CachedThreadSeed {
+                sequence: 3, projection: seed_projection_3, has_more_history: false,
                 history_cursor: None, latest_local_turn_ordinal: None,
             }),
         }).unwrap();
 
-        delta_rx.recv_timeout(Duration::from_millis(500)).expect("thread delta was blocked by cache write");
         drop(cache_guard);
         drop(ev_tx);
         observer_thread.join().unwrap();
@@ -2199,6 +2212,6 @@ mod tests {
 
         assert!(recording.snapshots.lock().unwrap().is_empty());
         assert_eq!(*recording.deltas.lock().unwrap(), vec![FfiThreadDelta::from(delta)]);
-        assert_eq!(core.cache.lock().unwrap().load_thread("env-1", "t-1").unwrap().map(|e| e.snapshot_sequence), Some(2));
+        assert_eq!(core.cache.lock().unwrap().load_thread("env-1", "t-1").unwrap().map(|e| e.snapshot_sequence), Some(3));
     }
 }
