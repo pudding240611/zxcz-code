@@ -882,7 +882,7 @@ impl ThreadStore {
                     PendingRowState::Inserted { idx_hint }
                     | PendingRowState::RelocatedOrRewritten { idx_hint } => {
                         if let Some(row) = find_visible_item(proj, &item_id, idx_hint) {
-                            upserts.push(project_transcript_row(row));
+                            upserts.push(project_transcript_row(row, &proj.subagents));
                         }
                     }
                     PendingRowState::InPlace(tracker) => {
@@ -908,7 +908,7 @@ impl ThreadStore {
                                         .map(ToString::to_string),
                                 });
                             } else {
-                                upserts.push(project_transcript_row(row));
+                                upserts.push(project_transcript_row(row, &proj.subagents));
                             }
                         }
                     }
@@ -1099,7 +1099,7 @@ impl ThreadStore {
             .map(|proj| {
                 proj.visible_turn_items
                     .iter()
-                    .map(project_transcript_row)
+                    .map(|row| project_transcript_row(row, &proj.subagents))
                     .collect()
             })
             .unwrap_or_default();
@@ -1890,9 +1890,196 @@ fn projected_streaming(item: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn project_transcript_row(row: &ProjectedTurnItem) -> TranscriptRow {
+fn find_linked_subagent<'a>(item: &Value, subagents: &'a [Value]) -> Option<&'a Value> {
+    let item_type = str_field(item, "type").unwrap_or("");
+    if item_type == "subagent" {
+        if let Some(sid) = str_field(item, "subagentId") {
+            return subagents.iter().find(|a| str_field(a, "id") == Some(sid));
+        }
+        return None;
+    }
+    if item_type == "notification" {
+        let source = item.get("source")?.as_object()?;
+        let kind = source.get("kind").and_then(Value::as_str)?;
+        if kind == "delegated_task" {
+            if let Some(task_ids) = source.get("taskIds").and_then(Value::as_array) {
+                for tid in task_ids.iter().filter_map(Value::as_str) {
+                    if let Some(found) = subagents.iter().find(|a| str_field(a, "id") == Some(tid)) {
+                        return Some(found);
+                    }
+                }
+            }
+            if let Some(cid) = source.get("childThreadId").and_then(Value::as_str) {
+                return subagents.iter().find(|a| str_field(a, "childThreadId") == Some(cid));
+            }
+        } else if kind == "subagent" || kind == "background_task" {
+            if let Some(cid) = source.get("childThreadId").and_then(Value::as_str) {
+                return subagents.iter().find(|a| str_field(a, "childThreadId") == Some(cid));
+            }
+        }
+    }
+    None
+}
+
+fn format_subagent_meta_detail(
+    driver: &str,
+    child_thread_id: &str,
+    outcome: &str,
+    extra: Option<&str>,
+) -> String {
+    let header = format!("__subagent__:{driver}|{child_thread_id}|{outcome}");
+    match extra.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(body) => format!("{header}\n{body}"),
+        None => header,
+    }
+}
+
+fn project_transcript_row(row: &ProjectedTurnItem, subagents: &[Value]) -> TranscriptRow {
     let item = &row.item;
     let item_type = str_field(item, "type").unwrap_or("unknown").to_string();
+    let created_at = str_field(item, "createdAt")
+        .or_else(|| str_field(item, "startedAt"))
+        .map(ToString::to_string);
+    let updated_at = str_field(item, "updatedAt")
+        .or_else(|| str_field(item, "completedAt"))
+        .map(ToString::to_string);
+
+    if item_type == "subagent" {
+        let live = find_linked_subagent(item, subagents);
+        let status = live
+            .and_then(|a| str_field(a, "status"))
+            .or_else(|| str_field(item, "status"))
+            .unwrap_or("running");
+        let driver = live
+            .and_then(|a| str_field(a, "driver"))
+            .or_else(|| str_field(item, "driver"))
+            .unwrap_or("");
+        let child_tid = live
+            .and_then(|a| str_field(a, "childThreadId"))
+            .or_else(|| str_field(item, "childThreadId"))
+            .unwrap_or("");
+        let title = live
+            .and_then(|a| str_field(a, "title"))
+            .or_else(|| str_field(item, "title"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Subagent")
+            .to_string();
+        let result = live
+            .and_then(|a| str_field(a, "result"))
+            .or_else(|| str_field(item, "result"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let progress = live
+            .and_then(|a| str_field(a, "progress"))
+            .or_else(|| str_field(item, "progress"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prompt = live
+            .and_then(|a| str_field(a, "prompt"))
+            .or_else(|| str_field(item, "prompt"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let settled = matches!(status, "completed" | "failed" | "cancelled" | "interrupted");
+        let primary_body = if settled {
+            result.or(progress).or(prompt)
+        } else {
+            progress.or(result).or(prompt)
+        };
+        let extra = match (prompt, result) {
+            (Some(p), Some(r)) if p != r => Some(p),
+            _ => None,
+        };
+        let outcome = match status {
+            "completed" => "completed",
+            "failed" => "failed",
+            "cancelled" | "interrupted" => "cancelled",
+            _ => status,
+        };
+        return TranscriptRow {
+            position: row.position,
+            item_id: row.source_item_id.clone(),
+            item_type,
+            ordinal: item.get("ordinal").and_then(Value::as_i64).unwrap_or(0),
+            run_id: str_field(item, "runId").map(ToString::to_string),
+            status: Some(status.to_string()),
+            streaming: projected_streaming(item),
+            title: Some(title),
+            text: primary_body.map(ToString::to_string),
+            detail: Some(format_subagent_meta_detail(driver, child_tid, outcome, extra)),
+            created_at,
+            updated_at,
+        };
+    }
+
+    if item_type == "notification" {
+        let outcome = str_field(item, "outcome").unwrap_or("completed");
+        let mapped_status = match outcome {
+            "completed" => "completed",
+            "failed" => "failed",
+            "cancelled" => "cancelled",
+            _ => str_field(item, "status").unwrap_or("completed"),
+        };
+        if let Some(agent) = find_linked_subagent(item, subagents) {
+            let driver = str_field(agent, "driver").unwrap_or("");
+            let child_tid = str_field(agent, "childThreadId")
+                .or_else(|| {
+                    item.get("source")
+                        .and_then(|s| str_field(s, "childThreadId"))
+                })
+                .unwrap_or("");
+            let title = str_field(agent, "title")
+                .or_else(|| str_field(item, "summary"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Subagent")
+                .to_string();
+            let result = str_field(agent, "result")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| str_field(item, "detail").map(str::trim).filter(|s| !s.is_empty()))
+                .or_else(|| str_field(agent, "progress").map(str::trim).filter(|s| !s.is_empty()))
+                .or_else(|| str_field(item, "summary").map(str::trim).filter(|s| !s.is_empty()));
+            let extra = str_field(item, "detail")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && Some(*s) != result);
+            return TranscriptRow {
+                position: row.position,
+                item_id: row.source_item_id.clone(),
+                item_type,
+                ordinal: item.get("ordinal").and_then(Value::as_i64).unwrap_or(0),
+                run_id: str_field(item, "runId").map(ToString::to_string),
+                status: Some(mapped_status.to_string()),
+                streaming: false,
+                title: Some(title),
+                text: result.map(ToString::to_string),
+                detail: Some(format_subagent_meta_detail(driver, child_tid, outcome, extra)),
+                created_at,
+                updated_at,
+            };
+        }
+        let summary = str_field(item, "summary")
+            .or_else(|| str_field(item, "title"))
+            .map(ToString::to_string);
+        let detail = str_field(item, "detail")
+            .or_else(|| str_field(item, "message"))
+            .map(ToString::to_string);
+        return TranscriptRow {
+            position: row.position,
+            item_id: row.source_item_id.clone(),
+            item_type,
+            ordinal: item.get("ordinal").and_then(Value::as_i64).unwrap_or(0),
+            run_id: str_field(item, "runId").map(ToString::to_string),
+            status: Some(mapped_status.to_string()),
+            streaming: false,
+            title: summary,
+            text: detail,
+            detail: None,
+            created_at,
+            updated_at,
+        };
+    }
+
     let text = projected_text(item, &item_type).map(Cow::into_owned);
     let detail = projected_detail(item, &item_type).map(Cow::into_owned);
     TranscriptRow {
@@ -1906,8 +2093,8 @@ fn project_transcript_row(row: &ProjectedTurnItem) -> TranscriptRow {
         title: projected_title(item).map(Cow::into_owned),
         text,
         detail,
-        created_at: str_field(item, "createdAt").map(ToString::to_string),
-        updated_at: str_field(item, "updatedAt").map(ToString::to_string),
+        created_at,
+        updated_at,
     }
 }
 
@@ -2088,15 +2275,34 @@ fn apply_domain_event_tracked(
         }
         "subagent.updated" => {
             let mut sub = event.payload.clone();
-            if let Some(sub_id) = str_field(&sub, "id").map(ToString::to_string)
+            let sub_id = str_field(&sub, "id").map(ToString::to_string);
+            let child_tid = str_field(&sub, "childThreadId").map(ToString::to_string);
+            if let Some(ref sid) = sub_id
                 && let Some(prev) = projection
                     .subagents
                     .iter()
-                    .find(|s| str_field(s, "id") == Some(sub_id.as_str()))
+                    .find(|s| str_field(s, "id") == Some(sid.as_str()))
             {
                 restore_subagent_bodies(&mut sub, prev);
             }
             upsert_by_id(&mut projection.subagents, sub);
+            if let Some(tracker) = tracker {
+                for (idx, row) in projection.visible_turn_items.iter().enumerate() {
+                    let t = str_field(&row.item, "type").unwrap_or("");
+                    if t == "subagent" || t == "notification" {
+                        let matches = match (sub_id.as_deref(), child_tid.as_deref()) {
+                            (Some(sid), _) if str_field(&row.item, "subagentId") == Some(sid) => true,
+                            (_, Some(cid)) if str_field(&row.item, "childThreadId") == Some(cid) => true,
+                            _ => find_linked_subagent(&row.item, &projection.subagents)
+                                .and_then(|a| str_field(a, "id"))
+                                == sub_id.as_deref(),
+                        };
+                        if matches {
+                            tracker.record_moved(&row.source_item_id, idx);
+                        }
+                    }
+                }
+            }
             true
         }
         "provider-session.attached" | "provider-session.updated" => {

@@ -376,24 +376,31 @@ private enum TranscriptDisplaySegment: Identifiable {
 
 private func isWorkTranscriptItemType(_ itemType: String) -> Bool {
     switch itemType {
-    case "user_message", "assistant_message", "proposed_plan", "error", "system_notice":
+    case "user_message",
+         "assistant_message",
+         "proposed_plan",
+         "subagent",
+         "notification",
+         "thread_created",
+         "fork",
+         "error",
+         "system_notice":
         return false
     default:
         return true
     }
 }
 
-// MARK: - Antigravity-Style Working / Collapsed Steps Accordion
+// MARK: - Web + Antigravity Style Borderless Working / Worked Accordion
 
 private struct WorkGroupAccordionView: View {
     let rows: [ObservableTranscriptRow<FfiTranscriptRow>]
     let highlightedRowId: ExactItemID?
     let isTrailingSegment: Bool
 
+    @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @State private var userExpanded: Bool = false
-
-    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     private var containsHighlightedRow: Bool {
         guard let highlightedRowId else { return false }
@@ -401,222 +408,280 @@ private struct WorkGroupAccordionView: View {
     }
 
     private var isWorking: Bool {
-        rows.contains { model in
+        let hasLiveRow = rows.contains { model in
             let r = model.row
             if r.streaming { return true }
             let st = (r.status ?? "").lowercased()
             return st == "running" || st == "pending" || st == "in_progress" || st == "inprogress" || st == "waiting"
         }
+        if hasLiveRow { return true }
+        if isTrailingSegment, let runStatus = store.activeThread?.activeRunStatus?.lowercased() {
+            return runStatus == "running" || runStatus == "pending" || runStatus == "waiting"
+        }
+        return false
     }
 
     private var isExpanded: Bool {
         userExpanded || containsHighlightedRow
     }
 
-    private var thoughtCount: Int {
-        rows.filter { $0.row.itemType == "reasoning" }.count
+    private var groupStartDate: Date? {
+        for model in rows {
+            if let iso = model.row.createdAt ?? model.row.updatedAt,
+               let d = parseIsoDate(iso)
+            {
+                return d
+            }
+        }
+        return nil
+    }
+
+    private var groupEndDate: Date? {
+        for model in rows.reversed() {
+            if let iso = model.row.updatedAt ?? model.row.createdAt,
+               let d = parseIsoDate(iso)
+            {
+                return d
+            }
+        }
+        return nil
     }
 
     private var toolRows: [ObservableTranscriptRow<FfiTranscriptRow>] {
         rows.filter { $0.row.itemType != "reasoning" }
     }
 
-    private var failedRows: [ObservableTranscriptRow<FfiTranscriptRow>] {
-        rows.filter {
-            let st = ($0.row.status ?? "").lowercased()
-            return st == "failed" || st == "error" || st == "denied"
+    private var latestReasoningRow: ObservableTranscriptRow<FfiTranscriptRow>? {
+        rows.last(where: {
+            $0.row.itemType == "reasoning"
+                && !combinedBody(for: $0.row).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        })
+    }
+
+    private var latestToolRow: ObservableTranscriptRow<FfiTranscriptRow>? {
+        toolRows.last
+    }
+
+    /// Natural-language Web-parity summary: e.g. "Ran 2 commands, changed 4 files, and performed 18 other actions"
+    /// or "Read 1 file and used 1 tool" or "Worked for 3m".
+    private var completedSummaryText: String {
+        let tools = toolRows
+        if tools.isEmpty {
+            if let start = groupStartDate, let end = groupEndDate {
+                let secs = max(0, Int(end.timeIntervalSince(start)))
+                if secs >= 3 {
+                    return "Thought for \(formatCompactDuration(secs))"
+                }
+            }
+            return "Thought"
         }
-    }
 
-    private var editedFileCount: Int {
-        toolRows.filter {
-            let t = $0.row.itemType
-            let title = ($0.row.title ?? "").lowercased()
-            return t == "file_change" || title.hasPrefix("edited ") || title.hasPrefix("changed ")
-        }.count
-    }
+        var commands = 0
+        var edits = 0
+        var reads = 0
+        var searches = 0
+        var others = 0
 
-    private var commandCount: Int {
-        toolRows.filter {
-            let t = $0.row.itemType
-            let title = ($0.row.title ?? "").lowercased()
-            return t == "command_execution" || title.hasPrefix("ran ")
-        }.count
-    }
-
-    /// Important rows to surface while actively Working (like agy): active steps, edits, commands, failures, and latest thought preview.
-    private var liveImportantRows: [ObservableTranscriptRow<FfiTranscriptRow>] {
-        let activeOrImportant = rows.filter { model in
+        for model in tools {
             let r = model.row
-            let st = (r.status ?? "").lowercased()
-            if r.streaming || st == "running" || st == "pending" || st == "in_progress" || st == "failed" {
-                return true
+            let lower = (r.title ?? "").lowercased()
+            if r.itemType == "command_execution" || lower.hasPrefix("ran ") {
+                commands += 1
+            } else if r.itemType == "file_change" || lower.hasPrefix("edited ") || lower.hasPrefix("changed ") {
+                edits += 1
+            } else if lower.hasPrefix("read ") || lower.hasPrefix("viewed ") {
+                reads += 1
+            } else if r.itemType == "file_search" || r.itemType == "web_search" || lower.hasPrefix("searched ") {
+                searches += 1
+            } else {
+                others += 1
             }
-            if r.itemType == "file_change" || r.itemType == "command_execution" || r.itemType == "subagent" || r.itemType == "todo_list" {
-                return true
+        }
+
+        var clauses: [String] = []
+        if commands > 0 {
+            clauses.append(commands == 1 ? "Ran 1 command" : "Ran \(commands) commands")
+        }
+        if edits > 0 {
+            let verb = clauses.isEmpty ? "Changed" : "changed"
+            clauses.append(edits == 1 ? "\(verb) 1 file" : "\(verb) \(edits) files")
+        }
+        if reads > 0 {
+            let verb = clauses.isEmpty ? "Read" : "read"
+            clauses.append(reads == 1 ? "\(verb) 1 file" : "\(verb) \(reads) files")
+        }
+        if searches > 0 {
+            let verb = clauses.isEmpty ? "Ran" : "ran"
+            clauses.append(searches == 1 ? "\(verb) 1 search" : "\(verb) \(searches) searches")
+        }
+        if others > 0 {
+            if clauses.isEmpty {
+                clauses.append(others == 1 ? "Used 1 tool" : "Used \(others) tools")
+            } else if others == 1 {
+                clauses.append("used 1 tool")
+            } else {
+                clauses.append("performed \(others) other actions")
             }
-            let title = (r.title ?? "").lowercased()
-            return title.hasPrefix("edited ") || title.hasPrefix("ran ")
         }
-        let tail = Array(activeOrImportant.suffix(4))
-        if !tail.isEmpty {
-            return tail
+
+        switch clauses.count {
+        case 0: return "Worked"
+        case 1: return clauses[0]
+        case 2: return "\(clauses[0]) and \(clauses[1])"
+        default:
+            let head = clauses.dropLast().joined(separator: ", ")
+            return "\(head), and \(clauses.last!)"
         }
-        return Array(rows.suffix(2))
     }
 
-    /// Important completed outcomes worth a subtle 1-line highlight even when collapsed (failures or edited files).
-    private var completedHighlights: [ObservableTranscriptRow<FfiTranscriptRow>] {
-        var out: [ObservableTranscriptRow<FfiTranscriptRow>] = []
-        for model in failedRows.prefix(2) {
-            out.append(model)
-        }
-        return out
-    }
-
-    private var summaryTitle: String {
-        if isWorking {
-            if let active = rows.last(where: {
-                $0.row.streaming || ["running", "pending", "in_progress", "inprogress"].contains(($0.row.status ?? "").lowercased())
-            }) {
-                if active.row.itemType == "reasoning" {
-                    return "Thinking…"
-                }
-                if let label = active.row.title, !label.isEmpty {
-                    return "Working · \(label)"
-                }
-            }
-            return "Working…"
-        }
-
-        let tools = toolRows.count
-        let thoughts = thoughtCount
-        if tools == 0 && thoughts > 0 {
-            if thoughts == 1, let preview = firstNonEmptyLine(of: combinedBody(for: rows[0].row)) {
-                return "Thought · \(preview)"
-            }
-            return thoughts == 1 ? "Thought" : "Thought (\(thoughts))"
-        }
-        var parts: [String] = []
-        if thoughts > 0 {
-            parts.append("Thought")
-        }
-        if tools > 0 {
-            parts.append(tools == 1 ? "1 step" : "\(tools) steps")
-        }
-        return parts.joined(separator: " · ")
+    private var completedDurationLabel: String? {
+        guard let start = groupStartDate, let end = groupEndDate else { return nil }
+        let secs = Int(end.timeIntervalSince(start))
+        guard secs >= 10 else { return nil }
+        return formatCompactDuration(secs)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            headerButton
-
-            if isExpanded {
-                expandedStepList
-            } else if isWorking {
-                workingLivePreview
-            } else if !completedHighlights.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(completedHighlights) { model in
-                        WorkStepItemRow(model: model, isHighlighted: highlightedRowId == model.exactId)
-                    }
-                }
-                .padding(.leading, 12)
-            }
-        }
-        .padding(.vertical, isWorking ? 8 : 2)
-        .padding(.horizontal, isWorking ? 10 : 0)
-        .background {
             if isWorking {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(theme.bgSurface.opacity(0.55))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(theme.borderSubtle, lineWidth: 0.7)
-                    )
+                workingSection
+            } else {
+                completedHeaderButton
+                if isExpanded {
+                    expandedStepList
+                }
             }
         }
+        .padding(.vertical, 2)
     }
 
-    private var headerButton: some View {
+    /// Quiet borderless completed header — matches Web ("Ran 2 commands, changed 4 files...") + agy ("Worked for 3m >").
+    private var completedHeaderButton: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(.easeInOut(duration: 0.14)) {
                 userExpanded.toggle()
             }
         } label: {
-            HStack(spacing: 7) {
-                if isWorking {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
-                        .frame(width: 12, height: 12)
-                } else {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 12)
-                }
+            HStack(spacing: 8) {
+                Image(systemName: toolRows.isEmpty ? "brain.head.profile" : "wrench.and.screwdriver")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary.opacity(0.65))
+                    .frame(width: 14)
 
-                Text(summaryTitle)
-                    .font(.system(size: 12, weight: isWorking ? .semibold : .medium))
-                    .foregroundStyle(isWorking ? .primary : .secondary)
+                Text(completedSummaryText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if editedFileCount > 0 {
-                    summaryBadge(
-                        icon: "pencil",
-                        text: editedFileCount == 1 ? "1 file" : "\(editedFileCount) files",
-                        color: Color(red: 0.36, green: 0.72, blue: 0.98)
-                    )
-                }
-                if commandCount > 0 && !isExpanded {
-                    summaryBadge(
-                        icon: "terminal",
-                        text: "\(commandCount)",
-                        color: Color(red: 0.54, green: 0.84, blue: 0.48)
-                    )
-                }
-                if !failedRows.isEmpty {
-                    summaryBadge(
-                        icon: "exclamationmark.triangle.fill",
-                        text: "\(failedRows.count) failed",
-                        color: .red
-                    )
-                }
-
-                Spacer(minLength: 4)
-
-                if isWorking {
-                    Text(isExpanded ? "Collapse" : "\(rows.count) steps")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                if let dur = completedDurationLabel {
+                    Text("· \(dur)")
+                        .font(.system(size: 11.5).monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
+
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+
+                Spacer(minLength: 4)
             }
+            .padding(.horizontal, 4)
             .padding(.vertical, 3)
-            .padding(.horizontal, isWorking ? 2 : 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private var workingLivePreview: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(liveImportantRows) { model in
-                WorkStepItemRow(
-                    model: model,
-                    isHighlighted: highlightedRowId == model.exactId,
-                    compactLiveMode: true
-                )
+    /// Borderless live Working section — matches Web Screenshot 3 ("Working for 55m 48s" + hairline + live thought + latest tool).
+    private var workingSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    userExpanded.toggle()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        if let start = groupStartDate {
+                            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                                let secs = max(0, Int(ctx.date.timeIntervalSince(start)))
+                                Text("Working for \(formatWorkingClock(secs))")
+                                    .font(.system(size: 13).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("Working…")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Text(isExpanded ? "Hide steps" : "\(rows.count) steps")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 4)
+
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor).opacity(0.35))
+                        .frame(height: 0.6)
+                }
+                .contentShape(Rectangle())
             }
-        }
-        .padding(.leading, 14)
-        .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 1)
-                .fill(theme.accent.opacity(0.35))
-                .frame(width: 1.5)
-                .padding(.leading, 5)
-                .padding(.vertical, 2)
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                expandedStepList
+            } else {
+                VStack(alignment: .leading, spacing: 7) {
+                    if let reasoning = latestReasoningRow {
+                        let preview = liveThoughtSummary(combinedBody(for: reasoning.row))
+                        if !preview.isEmpty {
+                            HStack(alignment: .top, spacing: 9) {
+                                Image(systemName: "brain.head.profile")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary.opacity(0.75))
+                                    .frame(width: 16, alignment: .center)
+                                    .padding(.top, 2)
+                                Text(preview)
+                                    .font(.system(size: 13))
+                                    .lineSpacing(4)
+                                    .foregroundStyle(.primary.opacity(0.84))
+                                    .lineLimit(4)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 4)
+                        }
+                    }
+
+                    if let tool = latestToolRow {
+                        let style = toolVisualStyle(for: tool.row)
+                        HStack(alignment: .center, spacing: 9) {
+                            Image(systemName: style.icon)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary.opacity(0.75))
+                                .frame(width: 16, alignment: .center)
+                            Text(style.label)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary.opacity(0.82))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        userExpanded.toggle()
+                    }
+                }
+            }
         }
     }
 
@@ -630,27 +695,14 @@ private struct WorkGroupAccordionView: View {
                 .id(model.exactId)
             }
         }
-        .padding(.leading, 14)
+        .padding(.leading, 10)
         .overlay(alignment: .leading) {
             RoundedRectangle(cornerRadius: 1)
-                .fill(Color(nsColor: .separatorColor).opacity(0.45))
-                .frame(width: 1.5)
-                .padding(.leading, 5)
+                .fill(Color(nsColor: .separatorColor).opacity(0.35))
+                .frame(width: 1)
+                .padding(.leading, 4)
                 .padding(.vertical, 3)
         }
-    }
-
-    private func summaryBadge(icon: String, text: String, color: Color) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: icon)
-                .font(.system(size: 9))
-            Text(text)
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
-        }
-        .foregroundStyle(color.opacity(0.9))
-        .padding(.horizontal, 6)
-        .padding(.vertical, 1.5)
-        .background(color.opacity(0.12), in: Capsule())
     }
 }
 
@@ -867,6 +919,16 @@ private struct TranscriptRowView: View, Equatable {
                 .equatable()
         case "reasoning":
             ThinkingDisclosureView(row: row)
+        case "subagent":
+            SubagentResultCardView(row: row, core: core)
+        case "notification":
+            if (row.detail ?? "").hasPrefix("__subagent__:") {
+                SubagentResultCardView(row: row, core: core)
+            } else {
+                NotificationRowView(row: row)
+            }
+        case "thread_created", "fork":
+            NotificationRowView(row: row)
         case "error":
             ErrorCalloutView(row: row)
         case "system_notice":
@@ -881,6 +943,293 @@ private struct TranscriptRowView: View, Equatable {
                 fileStyle: style.fileStyle,
                 highlightLanguage: style.language
             )
+        }
+    }
+}
+
+// MARK: - Subagent & Notification Cards (Exact Web Parity)
+
+private struct ParsedSubagentMeta {
+    let driver: String
+    let childThreadId: String?
+    let outcome: String
+    let extraBody: String?
+}
+
+private func parseSubagentMeta(_ detail: String?) -> ParsedSubagentMeta {
+    guard let detail, detail.hasPrefix("__subagent__:") else {
+        return ParsedSubagentMeta(driver: "", childThreadId: nil, outcome: "", extraBody: detail)
+    }
+    let lines = detail.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+    let header = String(lines[0].dropFirst("__subagent__:".count))
+    let parts = header.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+    let driver = parts.count > 0 ? parts[0] : ""
+    let childTid = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
+    let outcome = parts.count > 2 ? parts[2] : ""
+    let extra = lines.count > 1 ? String(lines[1]).trimmingCharacters(in: .whitespacesAndNewlines) : nil
+    return ParsedSubagentMeta(
+        driver: driver,
+        childThreadId: childTid,
+        outcome: outcome,
+        extraBody: extra?.isEmpty == false ? extra : nil
+    )
+}
+
+private struct SubagentResultCardView: View {
+    let row: FfiTranscriptRow
+    let core: T3ClientCore
+
+    @Environment(ClientStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var expanded = false
+    @State private var hovered = false
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+    private var meta: ParsedSubagentMeta { parseSubagentMeta(row.detail) }
+    private var titleText: String {
+        let t = (row.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "Subagent" : t
+    }
+    private var primaryResultText: String {
+        (row.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    private var singleLinePreview: String {
+        primaryResultText
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var statusInfo: (label: String, dotColor: Color, isRunning: Bool) {
+        let st = (!meta.outcome.isEmpty ? meta.outcome : (row.status ?? "")).lowercased()
+        switch st {
+        case "completed", "finished":
+            return ("Finished", Color(red: 0.24, green: 0.78, blue: 0.50), false)
+        case "failed", "error":
+            return ("Failed", .red, false)
+        case "cancelled", "interrupted", "stopped":
+            return ("Stopped", .secondary, false)
+        case "running", "pending", "waiting", "in_progress", "inprogress":
+            return ("Running", Color(red: 0.36, green: 0.72, blue: 0.98), true)
+        default:
+            return ("Finished", Color(red: 0.24, green: 0.78, blue: 0.50), false)
+        }
+    }
+
+    private var avatarVisual: (symbol: String, color: Color, bg: Color) {
+        let d = meta.driver.lowercased()
+        let lowerTitle = titleText.lowercased()
+        if d.contains("claude") || lowerTitle.hasPrefix("claude") {
+            return ("asterisk", Color(red: 0.93, green: 0.49, blue: 0.33), Color(red: 0.93, green: 0.49, blue: 0.33).opacity(0.14))
+        }
+        if d.contains("codex") || d.contains("openai") || lowerTitle.hasPrefix("codex") {
+            return ("hurricane", Color.primary.opacity(0.9), Color.primary.opacity(0.08))
+        }
+        if d.contains("antigravity") || d.contains("gemini") || lowerTitle.hasPrefix("gemini") {
+            return ("sparkles", Color(red: 0.56, green: 0.66, blue: 0.99), Color(red: 0.56, green: 0.66, blue: 0.99).opacity(0.14))
+        }
+        return ("cpu", Color.secondary, Color.secondary.opacity(0.12))
+    }
+
+    var body: some View {
+        let st = statusInfo
+        let av = avatarVisual
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(alignment: .center, spacing: 10) {
+                    ZStack(alignment: .topTrailing) {
+                        Circle()
+                            .fill(av.bg)
+                            .frame(width: 26, height: 26)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.7)
+                            )
+                            .overlay(
+                                Image(systemName: av.symbol)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(av.color)
+                            )
+
+                        Circle()
+                            .fill(st.dotColor)
+                            .frame(width: 7.5, height: 7.5)
+                            .overlay(
+                                Circle().strokeBorder(theme.bgApp, lineWidth: 1.5)
+                            )
+                            .offset(x: 1, y: -1)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text(titleText)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if !singleLinePreview.isEmpty {
+                            Text(singleLinePreview)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+
+                    Spacer(minLength: 10)
+
+                    HStack(spacing: 6) {
+                        if st.isRunning {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.7)
+                        }
+                        Text(st.label)
+                            .font(.system(size: 12))
+                            .foregroundStyle(st.label == "Failed" ? .red : .secondary)
+
+                        if let ts = shortRowTimestamp(row.updatedAt ?? row.createdAt) {
+                            Text(ts)
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(hovered || expanded ? Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.035) : Color.clear)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !primaryResultText.isEmpty {
+                        let blocks = core.renderMarkdown(itemId: "\(row.itemId):subagent", markdown: primaryResultText)
+                        if blocks.isEmpty {
+                            Text(primaryResultText)
+                                .font(.system(size: 12.5))
+                                .lineSpacing(4)
+                                .foregroundStyle(.primary.opacity(0.9))
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            MarkdownBlocksView(blocks: blocks)
+                        }
+                    }
+                    if let extra = meta.extraBody {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Task Prompt")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                            Text(extra)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 4)
+                    }
+                    if let childId = meta.childThreadId {
+                        HStack {
+                            Button {
+                                _ = store.selectThread(childId)
+                            } label: {
+                                Label("Open Subagent Thread", systemImage: "arrow.up.right.square")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Spacer()
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(theme.bgSurface.opacity(0.6))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(theme.borderSubtle, lineWidth: 0.7)
+                )
+                .padding(.leading, 34)
+            }
+        }
+    }
+}
+
+private struct NotificationRowView: View {
+    let row: FfiTranscriptRow
+    @State private var expanded = false
+
+    private var titleText: String {
+        let t = (row.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? (firstNonEmptyLine(of: row.text ?? "") ?? "Update") : t
+    }
+    private var bodyText: String {
+        (row.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                guard !bodyText.isEmpty && bodyText != titleText else { return }
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: row.itemType == "fork" ? "arrow.triangle.branch" : "bell")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary.opacity(0.75))
+                        .frame(width: 14)
+                    Text(titleText)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if let ts = shortRowTimestamp(row.updatedAt ?? row.createdAt) {
+                        Text(ts)
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.quaternary)
+                    }
+                    if !bodyText.isEmpty && bodyText != titleText {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded && !bodyText.isEmpty {
+                Text(bodyText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 26)
+                    .padding(.vertical, 2)
+            }
         }
     }
 }
@@ -1533,12 +1882,55 @@ private enum TranscriptDateFormatters {
 }
 
 @MainActor
-private func shortRowTimestamp(_ iso: String?) -> String? {
+private func parseIsoDate(_ iso: String?) -> Date? {
     guard let iso, !iso.isEmpty else { return nil }
-    guard let date = TranscriptDateFormatters.isoFractional.date(from: iso)
+    return TranscriptDateFormatters.isoFractional.date(from: iso)
         ?? TranscriptDateFormatters.isoStandard.date(from: iso)
-    else { return nil }
+}
+
+@MainActor
+private func shortRowTimestamp(_ iso: String?) -> String? {
+    guard let date = parseIsoDate(iso) else { return nil }
     return TranscriptDateFormatters.shortTime.string(from: date)
+}
+
+private func formatWorkingClock(_ totalSeconds: Int) -> String {
+    let clamped = max(0, totalSeconds)
+    let hours = clamped / 3600
+    let mins = (clamped % 3600) / 60
+    let secs = clamped % 60
+    if hours > 0 {
+        return "\(hours)h \(mins)m"
+    }
+    if mins > 0 {
+        return "\(mins)m \(secs)s"
+    }
+    return "\(secs)s"
+}
+
+private func formatCompactDuration(_ totalSeconds: Int) -> String {
+    let clamped = max(0, totalSeconds)
+    let hours = clamped / 3600
+    let mins = (clamped % 3600) / 60
+    let secs = clamped % 60
+    if hours > 0 {
+        return mins > 0 ? "\(hours)h \(mins)m" : "\(hours)h"
+    }
+    if mins > 0 {
+        return "\(mins)m"
+    }
+    return "\(secs)s"
+}
+
+private func liveThoughtSummary(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    let paragraphs = trimmed
+        .components(separatedBy: "\n\n")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    let chosen = paragraphs.last ?? trimmed
+    return chosen.replacingOccurrences(of: "\n", with: " ")
 }
 
 private func combinedBody(for row: FfiTranscriptRow) -> String {
