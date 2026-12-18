@@ -29,13 +29,14 @@ struct ZxczMacApp: App {
                     ProgressView("Opening local cache…")
                 }
             }
-            .frame(minWidth: 920, minHeight: 600)
+            .frame(minWidth: 960, minHeight: 620)
             .preferredColorScheme(prefs.appearanceMode.colorScheme)
             .task {
                 if case .idle = startup.phase { await openLocalCache() }
             }
         }
-        .defaultSize(width: 1320, height: 820)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1360, height: 840)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Thread...") {
@@ -85,6 +86,7 @@ struct ZxczMacApp: App {
                 .disabled(store == nil)
 
                 Button("Find in Conversation...") {
+                    store?.showGridMonitor = false
                     store?.mainDestination = .chat
                     store?.showTranscriptFind.toggle()
                 }
@@ -131,12 +133,12 @@ struct ZxczMacApp: App {
 
                 Divider()
 
-                Button("Chat") { store?.mainDestination = .chat }.keyboardShortcut("1", modifiers: .command)
-                Button("Usage & Quotas") { store?.mainDestination = .usage }.keyboardShortcut("2", modifiers: .command)
-                Button("Pull Requests") { store?.mainDestination = .pullRequests }.keyboardShortcut("3", modifiers: .command)
-                Button("Issues") { store?.mainDestination = .issues }.keyboardShortcut("4", modifiers: .command)
-                Button("Workflows") { store?.mainDestination = .workflows }.keyboardShortcut("5", modifiers: .command)
-                Button("Scheduled Tasks") { store?.mainDestination = .scheduledTasks }.keyboardShortcut("6", modifiers: .command)
+                Button("Chat") { store?.showGridMonitor = false; store?.mainDestination = .chat }.keyboardShortcut("1", modifiers: .command)
+                Button("Usage & Quotas") { store?.showGridMonitor = false; store?.mainDestination = .usage }.keyboardShortcut("2", modifiers: .command)
+                Button("Pull Requests") { store?.showGridMonitor = false; store?.mainDestination = .pullRequests }.keyboardShortcut("3", modifiers: .command)
+                Button("Issues") { store?.showGridMonitor = false; store?.mainDestination = .issues }.keyboardShortcut("4", modifiers: .command)
+                Button("Workflows") { store?.showGridMonitor = false; store?.mainDestination = .workflows }.keyboardShortcut("5", modifiers: .command)
+                Button("Scheduled Tasks") { store?.showGridMonitor = false; store?.mainDestination = .scheduledTasks }.keyboardShortcut("6", modifiers: .command)
             }
         }
 
@@ -180,6 +182,7 @@ struct ZxczMacApp: App {
             .frame(minWidth: 760, minHeight: 520)
             .preferredColorScheme(prefs.appearanceMode.colorScheme)
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1020, height: 740)
     }
 
@@ -191,6 +194,7 @@ struct ZxczMacApp: App {
             }.value
             let created = try ClientStore(core: core)
             AttentionNotifier.shared.configure { threadId in
+                created.showGridMonitor = false
                 created.mainDestination = .chat
                 created.selectThread(threadId)
             }
@@ -201,125 +205,93 @@ struct ZxczMacApp: App {
     }
 }
 
+/// Modern Obsidian Shell + Inset 14pt Floating Rounded Canvas layout.
 private struct MainContentView: View {
     @Environment(ClientStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
     @State private var compactSession: WorkbenchSession = .primary
+    @State private var showSidebar: Bool = true
     @SceneStorage("zxcz.lastSelectedThreadId") private var savedThreadId: String = ""
     @SceneStorage("zxcz.lastMainDestination") private var savedDestinationRaw: String = ""
     @State private var didRestoreScene = false
 
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
     var body: some View {
         @Bindable var bindable = store
-        NavigationSplitView {
-            SidebarView(onSelectSecondSession: { compactSession = .secondary })
-                .navigationSplitViewColumnWidth(min: 210, ideal: 248, max: 330)
-        } detail: {
-            if store.showGridMonitor {
-                MultiPaneGridView()
-            } else {
-                switch store.mainDestination {
-                case .chat:
-                    RemoteWorkbenchView(compactSession: $compactSession)
-                case .usage:
-                    UsageDashboardView()
-                case .pullRequests:
-                    PullRequestsView()
-                case .issues:
-                    IssuesView()
-                case .workflows:
-                    WorkflowsView()
-                case .scheduledTasks:
-                    ScheduledTasksView()
-                }
-            }
-        }
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("Section", selection: $bindable.mainDestination) {
-                    ForEach(MainDestination.allCases) { dest in
-                        Text(dest.rawValue).tag(dest)
+        HStack(spacing: 0) {
+            if showSidebar {
+                SidebarView(
+                    onSelectSecondSession: { compactSession = .secondary },
+                    onToggleSidebar: {
+                        withAnimation(.easeInOut(duration: 0.18)) { showSidebar.toggle() }
                     }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(maxWidth: 420)
+                )
+                .frame(width: 244)
+                .transition(.move(edge: .leading).combined(with: .opacity))
             }
 
-            ToolbarItemGroup(placement: .primaryAction) {
-                let attentionCount = Int(store.sidebar.hud.pendingApprovalCount) + Int(store.sidebar.hud.pendingInputCount)
-                Button {
-                    store.showApprovalsInbox = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: attentionCount > 0 ? "tray.full.fill" : "tray")
-                            .foregroundStyle(attentionCount > 0 ? Color.orange : Color.secondary)
-                        if attentionCount > 0 {
-                            Text("\(attentionCount)")
-                                .font(.caption2.monospacedDigit().weight(.bold))
-                                .foregroundStyle(.orange)
+            // Inset floating rounded workspace canvas
+            ZStack(alignment: .topLeading) {
+                Group {
+                    if store.showGridMonitor {
+                        MultiPaneGridView()
+                    } else {
+                        switch store.mainDestination {
+                        case .chat:
+                            RemoteWorkbenchView(
+                                compactSession: $compactSession,
+                                showSidebarToggle: !showSidebar,
+                                onExpandSidebar: {
+                                    withAnimation(.easeInOut(duration: 0.18)) { showSidebar = true }
+                                }
+                            )
+                        case .usage:
+                            UsageDashboardView()
+                        case .pullRequests:
+                            PullRequestsView()
+                        case .issues:
+                            IssuesView()
+                        case .workflows:
+                            WorkflowsView()
+                        case .scheduledTasks:
+                            ScheduledTasksView()
                         }
                     }
                 }
-                .help("Approvals & Input Inbox (⌘⇧A)")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.bgApp)
 
-                Button {
-                    store.showNewThreadSheet = true
-                } label: {
-                    Label("New Thread", systemImage: "square.and.pencil")
-                }
-                .help("New Thread (⌘N)")
-
-                Button {
-                    store.showMultiModelSheet = true
-                } label: {
-                    Label("Multi-Model", systemImage: "sparkles.rectangle.stack")
-                }
-                .help("Multi-Model Broadcast (⌘⇧M)")
-
-                Button {
-                    store.showGridMonitor.toggle()
-                } label: {
-                    Label("Grid Monitor", systemImage: store.showGridMonitor ? "square.grid.2x2.fill" : "square.grid.2x2")
-                }
-                .help("Toggle 2×2 Multi-Pane Grid Monitor (⌘⇧G)")
-
-                Button {
-                    store.showCommandPalette = true
-                } label: {
-                    Label("Command Palette", systemImage: "command")
-                }
-                .help("Command Palette (⌘K)")
-
-                Button {
-                    store.openControlCenter(.quota)
-                } label: {
-                    Label("Command Center", systemImage: "gauge.with.dots.needle.50percent")
-                }
-                .help("Quota & Dispatch (⌘⇧D)")
-
-                Button {
-                    store.showDiffInspector = true
-                } label: {
-                    Label("Primary Diff", systemImage: "doc.text.magnifyingglass")
-                }
-                .disabled(store.selectedThreadId == nil)
-                .help("Inspect primary thread diff (⌘D)")
-
-                Button {
-                    store.openSelectedThreadInBrowser()
-                } label: {
-                    Label("Open in Browser", systemImage: "safari")
-                }
-                .help("Open current thread in Web browser (⌘⇧O)")
-
-                Button {
-                    store.showPairingSheet = true
-                } label: {
-                    Label("Server Connection", systemImage: "link.badge.plus")
+                if !showSidebar && (store.showGridMonitor || store.mainDestination != .chat) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { showSidebar = true }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(theme.bgSurface.opacity(0.9), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 12)
+                    .padding(.top, 10)
+                    .help("Show Sidebar")
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(theme.canvasBorder, lineWidth: 0.9)
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.06), radius: 14, y: 4)
+            .padding(.top, 8)
+            .padding(.trailing, 8)
+            .padding(.bottom, 8)
+            .padding(.leading, showSidebar ? 0 : 8)
         }
+        .background(theme.bgShell)
+        .ignoresSafeArea(.container, edges: .top)
         .sheet(isPresented: $bindable.showPairingSheet) {
             if let presentation = store.pairingPresentation {
                 PairingSheet(presentation: presentation).id(presentation).environment(store)
@@ -386,14 +358,22 @@ private struct MainContentView: View {
 /// Standalone window / native macOS tab view for a specific thread (#282).
 private struct DedicatedThreadWindowView: View {
     @Environment(ClientStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
     let ref: ThreadWindowRef
     @State private var compactSession: WorkbenchSession = .primary
 
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
     var body: some View {
         RemoteWorkbenchView(compactSession: $compactSession)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.canvasBorder, lineWidth: 0.9))
+            .padding(8)
+            .background(theme.bgShell)
             .navigationTitle(ref.title)
             .onAppear {
                 if store.selectedThreadId != ref.threadId {
+                    store.showGridMonitor = false
                     store.mainDestination = .chat
                     store.selectThread(ref.threadId)
                 }
@@ -417,6 +397,7 @@ private struct MenuBarHudView: View {
             ForEach(pendingThreads.prefix(6), id: \.id) { thread in
                 Button("⚠ \(thread.title)") {
                     NSApp.activate(ignoringOtherApps: true)
+                    store.showGridMonitor = false
                     store.mainDestination = .chat
                     store.selectThread(thread.id)
                 }

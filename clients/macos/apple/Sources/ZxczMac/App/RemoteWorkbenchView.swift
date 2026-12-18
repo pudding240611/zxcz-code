@@ -21,6 +21,8 @@ private enum SessionSurface: String, CaseIterable, Identifiable {
 struct RemoteWorkbenchView: View {
     @Environment(ClientStore.self) private var store
     @Binding var compactSession: WorkbenchSession
+    var showSidebarToggle: Bool = false
+    var onExpandSidebar: (() -> Void)? = nil
     @State private var primarySurface: SessionSurface = .conversation
     @State private var secondarySurface: SessionSurface = .conversation
     @State private var primaryFileID: DiffFileID?
@@ -81,7 +83,9 @@ struct RemoteWorkbenchView: View {
         WorkspaceSessionPane(
             lane: lane,
             surface: lane == .primary ? $primarySurface : $secondarySurface,
-            selectedFileID: lane == .primary ? $primaryFileID : $secondaryFileID
+            selectedFileID: lane == .primary ? $primaryFileID : $secondaryFileID,
+            showSidebarToggle: lane == .primary && showSidebarToggle,
+            onExpandSidebar: lane == .primary ? onExpandSidebar : nil
         )
             .id(lane)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -94,6 +98,8 @@ private struct WorkspaceSessionPane: View {
     let lane: WorkbenchSession
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
+    var showSidebarToggle: Bool = false
+    var onExpandSidebar: (() -> Void)? = nil
     @State private var composerHeight: CGFloat = 28
     @State private var reasoningEffort: ReasoningEffortLevel = .auto
     @State private var isDropTargeted: Bool = false
@@ -208,52 +214,52 @@ private struct WorkspaceSessionPane: View {
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    if let title = thread?.title, !title.isEmpty {
-                        Text(verbatim: title)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .lineLimit(1)
-                            .accessibilityAddTraits(.isHeader)
-                    } else {
-                        Text("Conversation")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .accessibilityAddTraits(.isHeader)
-                    }
-                    statusPill
-                    telemetryHudPills
+        HStack(spacing: 10) {
+            if showSidebarToggle, let onExpandSidebar {
+                Button(action: onExpandSidebar) {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
                 }
+                .buttonStyle(.plain)
+                .help("Show Sidebar")
+            }
+
+            HStack(spacing: 8) {
+                Circle()
+                    .trim(from: 0, to: thread?.activeRunId != nil ? 0.72 : 1.0)
+                    .stroke(
+                        thread?.activeRunId != nil ? theme.doneGreen : theme.accent.opacity(0.75),
+                        style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                    )
+                    .frame(width: 11, height: 11)
+
+                if let title = thread?.title, !title.isEmpty {
+                    Text(verbatim: title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.95))
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                } else {
+                    Text("Conversation")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                }
+
                 if !isPrimary {
-                    HStack(spacing: 5) {
-                        Text(lane.label)
-                        Text("·")
-                        Text(verbatim: store.activeProfile?.label ?? "—")
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+                    Text(lane.label)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.bgSubtle, in: Capsule())
                 }
+
+                telemetryHudPills
             }
 
             Spacer(minLength: 8)
-
-            if thread != nil, store.workspaceRoot(for: threadId) != nil {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showTerminalDrawer.toggle()
-                    }
-                } label: {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(showTerminalDrawer ? theme.accent : Color.secondary)
-                        .frame(width: 24, height: 22)
-                        .background(showTerminalDrawer ? theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut("j", modifiers: [.command])
-                .help("Toggle Remote Terminal (⌘J)")
-            }
 
             if thread != nil, let checkoutCwd = store.workspaceRoot(for: threadId) {
                 let row = store.sidebar.threads.first(where: { $0.id == threadId })
@@ -274,22 +280,56 @@ private struct WorkspaceSessionPane: View {
                     Image(systemName: "person.2")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 22)
+                        .frame(width: 26, height: 24)
+                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
                 .help("Subagents & Thread Family")
             }
 
-            Picker("Session view", selection: $surface) {
+            // Custom sleek pill segmented switcher (Chat | Changes | Files)
+            HStack(spacing: 2) {
                 ForEach(SessionSurface.allCases) { item in
-                    Text(item.label).tag(item)
+                    let active = surface == item
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) { surface = item }
+                    } label: {
+                        Text(item == .conversation ? "Chat" : item.label)
+                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? Color.primary : Color.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(active ? theme.bgSubtle : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .fixedSize()
+            .padding(2.5)
+            .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
             .disabled(thread == nil)
+
+            if thread != nil, store.workspaceRoot(for: threadId) != nil {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showTerminalDrawer.toggle()
+                    }
+                } label: {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(showTerminalDrawer ? theme.accent : Color.secondary)
+                        .frame(width: 26, height: 24)
+                        .background(showTerminalDrawer ? theme.accent.opacity(0.14) : theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(showTerminalDrawer ? theme.accent.opacity(0.35) : theme.borderSubtle, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("j", modifiers: [.command])
+                .help("Toggle Remote Terminal (⌘J)")
+            }
 
             if !isPrimary {
                 let generation = store.connectionGeneration
@@ -300,10 +340,11 @@ private struct WorkspaceSessionPane: View {
                     store.selectSecondaryThread(nil)
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                        .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+                        .frame(width: 24, height: 24)
+                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
                 .help("Close Second Session")
@@ -933,9 +974,9 @@ private struct WorkspaceSessionPane: View {
                 .help(runId == nil ? "Send message" : "Steer active run")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 14)
+        .padding(.top, 11)
+        .padding(.bottom, 10)
         .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -951,7 +992,7 @@ private struct WorkspaceSessionPane: View {
                     Task {
                         let loaded = await PendingImageAttachment.loadFromFileURLs([url])
                         guard !loaded.isEmpty else { return }
-                        await MainActor.run {
+                        _ = await MainActor.run {
                             targetStore.appendAttachments(loaded, on: dropVisit, secondary: secondaryPane)
                         }
                     }
@@ -959,11 +1000,31 @@ private struct WorkspaceSessionPane: View {
             }
             return true
         }
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.08), radius: 12, y: 4)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.06), radius: 14, y: 4)
+        .overlay(alignment: .bottom) {
+            let row = store.sidebar.threads.first(where: { $0.id == threadId })
+            HStack(spacing: 8) {
+                if let branch = row?.branch, !branch.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10))
+                        Text(branch)
+                            .font(.system(size: 11, design: .monospaced))
+                    }
+                    .foregroundStyle(.tertiary)
+                }
+                Spacer()
+                Text(prefs.sendWithCommandEnter ? "⌘↩ Send · ↩ New line" : "↩ Send · ⇧↩ New line")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 6)
+            .offset(y: 22)
+        }
         .frame(maxWidth: 780)
         .padding(.horizontal, 24)
-        .padding(.top, 2)
-        .padding(.bottom, 14)
+        .padding(.top, 4)
+        .padding(.bottom, 30)
         .frame(maxWidth: .infinity)
     }
 
