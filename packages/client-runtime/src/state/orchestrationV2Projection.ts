@@ -355,7 +355,14 @@ export function applyOrchestrationV2ProjectionEvent(
         ...base,
         thread: {
           ...base.thread,
-          remoteStopStatus: event.payload,
+          remoteStopStatus:
+            event.payload.state === "remote_terminal_confirmed" &&
+            base.thread.remoteStopStatus != null &&
+            base.thread.remoteStopStatus.state !== "remote_terminal_confirmed" &&
+            base.thread.remoteStopStatus.runId != null &&
+            base.thread.remoteStopStatus.runId !== event.payload.runId
+              ? base.thread.remoteStopStatus
+              : event.payload,
           updatedAt: event.occurredAt,
         },
       };

@@ -2890,47 +2890,105 @@ const make = Effect.gen(function* () {
           (remoteStop.attempted || remoteStopUnconfirmed || priorRemoteStopBelongsToTarget));
       let remoteStopStatus: OrchestrationV2RemoteStopStatus | undefined;
       if (shouldReportRemoteStop) {
-        const now = yield* DateTime.now;
-        const writerLockHolderThreadId =
-          remoteRoutes?.getWriterLockHolder(input.threadId) ??
-          (stillRemoteUnconfirmed && priorRemoteStopBelongsToTarget
-            ? (priorRemoteStop?.writerLockHolderThreadId ?? null)
-            : null);
-        remoteStopStatus = stillRemoteUnconfirmed
-          ? {
-              state: "remote_state_unknown",
-              needsAttention: true,
-              runId:
-                (priorRemoteStopBelongsToTarget ? priorRemoteStop?.runId : undefined) ??
-                target?.id ??
-                null,
-              writerLockHolderThreadId,
-              detail:
-                (remoteStop !== undefined && !remoteStop.confirmed
-                  ? remoteStop.detail
-                  : undefined) ??
-                (priorRemoteStopBelongsToTarget ? priorRemoteStop?.detail : undefined) ??
-                "Remote stop confirmation could not be recovered because the remote route is no longer active.",
-              updatedAt: DateTime.formatIso(now),
+        const expectedRunId =
+          (priorRemoteStopBelongsToTarget ? priorRemoteStop?.runId : undefined) ??
+          target?.id ??
+          null;
+        remoteStopStatus = yield* threadDispatch.withLock(
+          input.threadId,
+          Effect.gen(function* () {
+            const current = yield* orchestrator.getThreadRecords(input.threadId, ["runs"]);
+            const currentRemoteStop = current.thread.remoteStopStatus ?? null;
+            const currentRemoteStopRun =
+              currentRemoteStop?.runId != null
+                ? current.runs.find((run) => run.id === currentRemoteStop.runId)
+                : undefined;
+            const hasNewerRun = current.runs.some(
+              (run) =>
+                run.ordinal > throughRunOrdinal &&
+                (run.startedAt !== null || (run.status !== "queued" && run.status !== "cancelled")),
+            );
+            const currentBelongsToNewerRun =
+              currentRemoteStop !== null &&
+              ((currentRemoteStopRun !== undefined &&
+                currentRemoteStopRun.ordinal > throughRunOrdinal) ||
+                (currentRemoteStop.runId != null &&
+                  currentRemoteStop.runId !== expectedRunId &&
+                  currentRemoteStopRun === undefined));
+            const currentUnresolvedForOtherRun =
+              currentRemoteStop !== null &&
+              currentRemoteStop.runId != null &&
+              currentRemoteStop.runId !== expectedRunId &&
+              currentRemoteStop.state !== "remote_terminal_confirmed";
+            const currentChangedSinceSnapshot =
+              currentRemoteStop !== null &&
+              (priorRemoteStop == null ||
+                currentRemoteStop.updatedAt !== priorRemoteStop.updatedAt ||
+                currentRemoteStop.state !== priorRemoteStop.state ||
+                currentRemoteStop.needsAttention !== priorRemoteStop.needsAttention ||
+                currentRemoteStop.runId !== priorRemoteStop.runId);
+            const supersededByNewerStop =
+              currentBelongsToNewerRun ||
+              (currentRemoteStop !== null &&
+                currentRemoteStop.runId == null &&
+                currentChangedSinceSnapshot) ||
+              (stillRemoteUnconfirmed &&
+                currentRemoteStop !== null &&
+                currentRemoteStop.state === "remote_terminal_confirmed" &&
+                currentRemoteStop.runId === expectedRunId &&
+                currentChangedSinceSnapshot) ||
+              (!stillRemoteUnconfirmed &&
+                (currentUnresolvedForOtherRun ||
+                  (hasNewerRun &&
+                    !(
+                      expectedRunId !== null &&
+                      currentRemoteStop?.runId === expectedRunId &&
+                      currentRemoteStop.state !== "remote_terminal_confirmed"
+                    ))));
+
+            const now = yield* DateTime.now;
+            const writerLockHolderThreadId =
+              remoteRoutes?.getWriterLockHolder(input.threadId) ??
+              (stillRemoteUnconfirmed && priorRemoteStopBelongsToTarget
+                ? (priorRemoteStop?.writerLockHolderThreadId ?? null)
+                : null);
+            const status: OrchestrationV2RemoteStopStatus = stillRemoteUnconfirmed
+              ? {
+                  state: "remote_state_unknown",
+                  needsAttention: true,
+                  runId: expectedRunId,
+                  writerLockHolderThreadId,
+                  detail:
+                    (remoteStop !== undefined && !remoteStop.confirmed
+                      ? remoteStop.detail
+                      : undefined) ??
+                    (priorRemoteStopBelongsToTarget ? priorRemoteStop?.detail : undefined) ??
+                    "Remote stop confirmation could not be recovered because the remote route is no longer active.",
+                  updatedAt: DateTime.formatIso(now),
+                }
+              : {
+                  state: "remote_terminal_confirmed",
+                  needsAttention: false,
+                  runId: expectedRunId,
+                  writerLockHolderThreadId: supersededByNewerStop ? null : writerLockHolderThreadId,
+                  detail: null,
+                  updatedAt: DateTime.formatIso(now),
+                };
+
+            if (
+              !supersededByNewerStop &&
+              Object.prototype.hasOwnProperty.call(orchestrator, "recordRemoteStopStatus") &&
+              orchestrator.recordRemoteStopStatus !== undefined
+            ) {
+              yield* orchestrator.recordRemoteStopStatus({
+                threadId: input.threadId,
+                runId: status.runId ?? target?.id,
+                status,
+              });
             }
-          : {
-              state: "remote_terminal_confirmed",
-              needsAttention: false,
-              runId: target?.id ?? null,
-              writerLockHolderThreadId,
-              detail: null,
-              updatedAt: DateTime.formatIso(now),
-            };
-        if (
-          Object.prototype.hasOwnProperty.call(orchestrator, "recordRemoteStopStatus") &&
-          orchestrator.recordRemoteStopStatus !== undefined
-        ) {
-          yield* orchestrator.recordRemoteStopStatus({
-            threadId: input.threadId,
-            runId: remoteStopStatus.runId ?? target?.id,
-            status: remoteStopStatus,
-          });
-        }
+            return status;
+          }),
+        );
       }
       return {
         outcome: stillRemoteUnconfirmed

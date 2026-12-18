@@ -57,6 +57,8 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     steerDeclined: Schema.optional(Schema.Boolean),
     /** The provider never confirmed the stop; Force stop is the way out. */
     unresponsive: Schema.optional(Schema.Boolean),
+    /** Persisting an unconfirmed remote stop failed and must be retried. */
+    remoteStopPersistenceFailed: Schema.optional(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
@@ -696,14 +698,23 @@ export const layer: Layer.Layer<
             remoteRoutes !== undefined
               ? yield* RemoteBinding.prepareRemoteStopEffect(remoteRoutes, input.threadId)
               : undefined;
+          let remoteStopPersistenceError: unknown;
           const recordUnconfirmedRemoteStop = Effect.fn(
             "ProviderTurnControlService.recordUnconfirmedRemoteStop",
           )(
             function* (detail: string) {
-              const records = yield* projections.getThreadRecords(input.threadId, [
-                "runs",
-                "turnItems",
-              ]);
+              const recordsOpt = yield* Effect.suspend(() =>
+                projections.getThreadRecords(input.threadId, ["runs", "turnItems"]),
+              ).pipe(
+                Effect.asSome,
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () => Effect.succeedNone,
+                }),
+              );
+              if (Option.isNone(recordsOpt)) {
+                return;
+              }
+              const records = recordsOpt.value;
               const targetRun =
                 records.runs.find(
                   (run) =>
@@ -756,13 +767,20 @@ export const layer: Layer.Layer<
               yield* eventSink.write({ events });
             },
             (effect) =>
-              Effect.catchCause(effect, (cause) =>
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.failCause(cause as Cause.Cause<never>)
-                  : Effect.logWarning("Failed to record unconfirmed remote stop", {
-                      threadId: input.threadId,
-                      cause: Cause.pretty(cause),
-                    }),
+              Effect.catchCauseIf(
+                effect,
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.sync(() => {
+                    remoteStopPersistenceError = Cause.squash(cause);
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.logWarning("Failed to record unconfirmed remote stop", {
+                        threadId: input.threadId,
+                        cause: Cause.pretty(cause),
+                      }),
+                    ),
+                  ),
               ),
           );
           const unconfirmedDetail =
@@ -779,16 +797,18 @@ export const layer: Layer.Layer<
             remoteStop.attempted
           ) {
             const now = yield* DateTime.now;
+            const confirmedRunId = loaded.context.run?.id ?? null;
             yield* eventSink
               .write({
                 events: [
                   buildRemoteStopUpdatedEvent({
                     threadId: input.threadId,
+                    runId: confirmedRunId ?? undefined,
                     now,
                     status: {
                       state: "remote_terminal_confirmed",
                       needsAttention: false,
-                      runId: null,
+                      runId: confirmedRunId,
                       writerLockHolderThreadId: remoteRoutes.getWriterLockHolder(input.threadId),
                       detail: null,
                       updatedAt: DateTime.formatIso(now),
@@ -807,6 +827,16 @@ export const layer: Layer.Layer<
                 ),
               );
           }
+          const failUnconfirmedRemoteStop = (detail: string) =>
+            new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "interrupt",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+              ...(remoteStopPersistenceError === undefined
+                ? { cause: new Error(detail) }
+                : { remoteStopPersistenceFailed: true, cause: remoteStopPersistenceError }),
+            });
           if (Option.isNone(session)) {
             if (input.subagent !== undefined) {
               return yield* new ProviderTurnControlError({
@@ -817,13 +847,7 @@ export const layer: Layer.Layer<
               });
             }
             if (unconfirmedDetail !== undefined) {
-              return yield* new ProviderTurnControlError({
-                threadId: input.threadId,
-                operation: "interrupt",
-                providerTurnId: input.providerTurnId,
-                unresponsive: true,
-                cause: new Error(unconfirmedDetail),
-              });
+              return yield* failUnconfirmedRemoteStop(unconfirmedDetail);
             }
             return;
           }
@@ -864,6 +888,18 @@ export const layer: Layer.Layer<
                     }),
                   ),
               }),
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause) && unconfirmedDetail !== undefined,
+                (cause) =>
+                  Effect.logWarning(
+                    "Provider interrupt failed after unconfirmed remote stop; keeping interrupt unresponsive",
+                    {
+                      threadId: input.threadId,
+                      providerTurnId: input.providerTurnId,
+                      cause: Cause.pretty(cause),
+                    },
+                  ),
+              ),
             );
           if (loaded.providerTurn.status === "running") {
             // Let native terminal ingestion finalize the attempt before the Stop follow-up repairs it.
@@ -875,13 +911,7 @@ export const layer: Layer.Layer<
             }).pipe(Effect.timeoutOption("2 seconds"));
           }
           if (unconfirmedDetail !== undefined) {
-            return yield* new ProviderTurnControlError({
-              threadId: input.threadId,
-              operation: "interrupt",
-              providerTurnId: input.providerTurnId,
-              unresponsive: true,
-              cause: new Error(unconfirmedDetail),
-            });
+            return yield* failUnconfirmedRemoteStop(unconfirmedDetail);
           }
         },
         (effect, input) =>

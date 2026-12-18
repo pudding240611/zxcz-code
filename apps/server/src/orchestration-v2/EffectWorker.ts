@@ -98,12 +98,23 @@ const hasDurableRemoteWorkspaceStopFailure = (cause: Cause.Cause<unknown>) =>
     ),
   );
 
+const hasUnpersistedRemoteStopInterruptFailure = (cause: Cause.Cause<unknown>) =>
+  Cause.findErrorOption(cause).pipe(
+    Option.exists(
+      (error) =>
+        isOrchestrationEffectExecutionError(error) &&
+        isProviderTurnControlError(error.cause) &&
+        error.cause.remoteStopPersistenceFailed === true,
+    ),
+  );
+
 const mustRetryUntilSettled = (
   request: EffectOutbox.OrchestrationEffectV2["request"],
   cause: Cause.Cause<unknown>,
 ) =>
   (ownsStartingRun(request) && !cannotSettleRun(cause)) ||
-  (request.type === "remote-workspace.stop" && !hasDurableRemoteWorkspaceStopFailure(cause));
+  (request.type === "remote-workspace.stop" && !hasDurableRemoteWorkspaceStopFailure(cause)) ||
+  (request.type === "provider-turn.interrupt" && hasUnpersistedRemoteStopInterruptFailure(cause));
 
 export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
@@ -368,12 +379,16 @@ export const layerExecutor: Layer.Layer<
                 // Settling here would end the run while the agent may still be running; the
                 // user decides with Force stop instead.
                 Effect.catchIf(
-                  (cause) => request.subagent === undefined && cause.unresponsive === true,
+                  (cause) =>
+                    request.subagent === undefined &&
+                    cause.unresponsive === true &&
+                    cause.remoteStopPersistenceFailed !== true,
                   () => Effect.succeed({ unresponsive: true, outcome: undefined } as const),
                 ),
                 Effect.catchIf(
                   (cause) =>
                     request.subagent === undefined &&
+                    cause.remoteStopPersistenceFailed !== true &&
                     isNonRetryableProviderTurnControlFailure(
                       request.type,
                       Cause.pretty(Cause.fail(cause)),
@@ -1182,7 +1197,9 @@ export const layerWithOptions = (
           const terminalFailure =
             isOrchestrationEffectExecutionError(executionFailure) &&
             executionFailure.terminalFailure === true;
-          const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
+          const nonRetryable =
+            !hasUnpersistedRemoteStopInterruptFailure(exit.cause) &&
+            isNonRetryableProviderTurnControlFailure(effect.request.type, error);
           yield* Effect.logWarning("Orchestration effect execution failed", {
             effectId: effect.id,
             effectType: effect.request.type,

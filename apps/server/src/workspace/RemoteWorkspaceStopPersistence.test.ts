@@ -8,6 +8,9 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -20,12 +23,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CheckpointRollbackService from "../orchestration-v2/CheckpointRollbackService.ts";
@@ -111,6 +115,7 @@ function makeOrchestratorTestLayer(
     readonly shouldFailGetThreadRecords?: () => boolean;
     readonly shouldFailRemoteStopWrite?: () => boolean;
   },
+  sessionOverrides?: Partial<ProviderSessionManager.ProviderSessionManagerV2Shape>,
 ) {
   const instanceId = ProviderInstanceId.make("codex");
   const adapter = {
@@ -186,6 +191,7 @@ function makeOrchestratorTestLayer(
     remoteRoutes: routes,
     get: () => Effect.succeedNone,
     isLive: () => Effect.succeed(false),
+    ...sessionOverrides,
   });
   const settingsLayer = ServerSettings.layerTest();
   const orchestratorLayer = Orchestrator.layer.pipe(
@@ -1643,6 +1649,488 @@ effectIt.effect(
           yield* receipts.getByCommandId(confirmCmdId),
         );
         expect(receiptAfterConfirm?.status).toBe("accepted");
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "keeps live provider-turn.interrupt retryable until unconfirmed remote stop status is durably persisted",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const sessionId = ProviderSessionId.make("session:live-remote-interrupt");
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+      let remainingReadFailures = 0;
+      let failRemoteStopWrite = false;
+      let interruptTurnCalls = 0;
+
+      const liveRuntime = {
+        providerSession: {
+          id: sessionId,
+          providerInstanceId: instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          status: "ready",
+          capabilities: CodexProviderCapabilitiesV2,
+          cwd: "/tmp/remote-stop-persist-test",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          startedAt: DateTime.makeUnsafe("2026-04-01T00:00:00.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-04-01T00:00:00.000Z"),
+        },
+        interruptTurn: (interruptInput: {
+          readonly providerThread: { readonly id: ProviderThreadId };
+          readonly providerTurnId: ProviderTurnId;
+        }) =>
+          Effect.suspend(() => {
+            interruptTurnCalls += 1;
+            if (interruptTurnCalls > 1) {
+              return Effect.fail(
+                new ProviderAdapter.ProviderAdapterInterruptError({
+                  driver: ProviderDriverKind.make("codex"),
+                  providerThreadId: interruptInput.providerThread.id,
+                  providerTurnId: interruptInput.providerTurnId,
+                  cause: "Provider turn is not active.",
+                }),
+              );
+            }
+            return Effect.void;
+          }),
+        steerTurn: () => Effect.void,
+        respondToRuntimeRequest: () => Effect.void,
+        readThreadSnapshot: () => Effect.die("unused"),
+        rollbackThread: () => Effect.die("unused"),
+        forkThread: () => Effect.die("unused"),
+        startTurn: () => Effect.die("unused"),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+
+      const testLayer = makeOrchestratorTestLayer(
+        routes,
+        SqlitePersistence.layerMemory,
+        {
+          shouldFailGetThreadRecords: () => {
+            if (remainingReadFailures > 0) {
+              remainingReadFailures -= 1;
+              return true;
+            }
+            return false;
+          },
+          shouldFailRemoteStopWrite: () => failRemoteStopWrite,
+        },
+        {
+          get: (requestedSessionId) =>
+            Effect.succeed(
+              requestedSessionId === sessionId ? Option.some(liveRuntime) : Option.none(),
+            ),
+          isLive: (requestedSessionId) => Effect.succeed(requestedSessionId === sessionId),
+        },
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("project:live-interrupt-persist");
+        const threadId = ThreadId.make("thread:live-interrupt-persist");
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:live-interrupt"),
+          threadId,
+          projectId,
+          title: "Live interrupt persistence",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:live-interrupt"),
+          threadId,
+          messageId: MessageId.make("msg:send:live-interrupt"),
+          text: "run live remote job",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const initialProjection = yield* orchestrator.getThreadProjection(threadId);
+        const run = initialProjection.runs.at(-1)!;
+        const providerThread = initialProjection.providerThreads.find(
+          (candidate) => candidate.id === run.providerThreadId,
+        )!;
+        const providerTurnId = ProviderTurnId.make("provider-turn:live-interrupt");
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:live-interrupt:run-running"),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status: "running",
+                startedAt: now,
+              },
+            },
+            {
+              id: EventId.make("event:live-interrupt:session-bind"),
+              type: "provider-thread.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...providerThread,
+                providerSessionId: sessionId,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("event:live-interrupt:turn-running"),
+              type: "provider-turn.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: providerTurnId,
+                providerThreadId: providerThread.id,
+                nodeId: run.rootNodeId!,
+                runAttemptId: run.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "simulated live turn already running",
+        });
+
+        const proxyState = { confirmed: false, pending: true, stopCalls: 0 };
+        const release = routes.bind(threadId, binding, makeStubProxy(proxyState), run.id);
+
+        const interruptCmdId = CommandId.make("cmd:interrupt:live-interrupt");
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: interruptCmdId,
+          threadId,
+          runId: run.id,
+        });
+
+        const interruptEffectId = `effect:${interruptCmdId}:provider-turn.interrupt:${providerTurnId}`;
+        expect(Option.getOrUndefined(yield* outbox.get(interruptEffectId))?.status).toBe("pending");
+        expect(
+          Option.isNone(yield* outbox.get(`effect:${interruptCmdId}:remote-workspace.stop`)),
+        ).toBe(true);
+
+        const runWorkerStep = Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(worker.runOnce());
+          yield* TestClock.adjust("3 seconds");
+          return yield* Fiber.join(fiber);
+        });
+
+        // Attempt 1 fails on projection read; attempts 2-5 fail on eventSink write (through maxAttempts).
+        remainingReadFailures = 1;
+        expect(yield* runWorkerStep).toBe(true);
+        expect(remainingReadFailures).toBe(0);
+
+        const afterAttempt1 = Option.getOrUndefined(yield* outbox.get(interruptEffectId));
+        expect(afterAttempt1?.status).toBe("pending");
+        expect(afterAttempt1?.attemptCount).toBe(1);
+        expect(interruptTurnCalls).toBe(1);
+        expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
+        const projAfterAttempt1 = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterAttempt1.thread.remoteStopStatus).toBeUndefined();
+        expect(
+          projAfterAttempt1.turnItems.some(
+            (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
+          ),
+        ).toBe(false);
+
+        failRemoteStopWrite = true;
+        for (let attempt = 2; attempt <= 5; attempt += 1) {
+          yield* TestClock.adjust("1 minute");
+          expect(yield* runWorkerStep).toBe(true);
+          const row = Option.getOrUndefined(yield* outbox.get(interruptEffectId));
+          expect(row?.status).toBe("pending");
+          expect(row?.attemptCount).toBe(attempt);
+          expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
+          const proj = yield* orchestrator.getThreadProjection(threadId);
+          expect(proj.thread.remoteStopStatus).toBeUndefined();
+          expect(
+            proj.turnItems.some(
+              (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
+            ),
+          ).toBe(false);
+        }
+
+        // Once persistence recovers on attempt 6 while the runner still times out, the worker
+        // durably persists remote_state_unknown (needsAttention: true), keeps the interrupt
+        // unresponsive even if the turn is already inactive, and succeeds the outbox effect.
+        failRemoteStopWrite = false;
+        yield* TestClock.adjust("1 minute");
+        expect(yield* runWorkerStep).toBe(true);
+
+        const afterRecovery = Option.getOrUndefined(yield* outbox.get(interruptEffectId));
+        expect(afterRecovery?.status).toBe("succeeded");
+        expect(afterRecovery?.attemptCount).toBe(6);
+        expect(interruptTurnCalls).toBe(6);
+        expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
+
+        const projAfterRecovery = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterRecovery.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterRecovery.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterRecovery.thread.remoteStopStatus?.runId).toBe(run.id);
+        expect(projAfterRecovery.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
+        expect(
+          projAfterRecovery.turnItems.some(
+            (item) => item.type === "error" && item.title === "Remote job stop unconfirmed",
+          ),
+        ).toBe(true);
+        expect(
+          projAfterRecovery.turnItems.some(
+            (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
+          ),
+        ).toBe(true);
+
+        release();
+      }).pipe(Effect.provide(testLayer));
+    }),
+);
+
+effectIt.effect(
+  "does not let a delayed forceStopThread teardown overwrite a promoted run's unconfirmed remote stop",
+  () =>
+    Effect.gen(function* () {
+      const routes = new RemoteRoutes();
+      const sessionId = ProviderSessionId.make("session:delayed-teardown");
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+      const teardownStarted = yield* Deferred.make<void>();
+      const allowTeardown = yield* Deferred.make<boolean>();
+      let releaseCallCount = 0;
+
+      const testLayer = makeOrchestratorTestLayer(
+        routes,
+        SqlitePersistence.layerMemory,
+        undefined,
+        {
+          isLive: (requestedSessionId) => Effect.succeed(requestedSessionId === sessionId),
+          otherWorkingThreads: () => Effect.succeed([]),
+          releaseUnlessBusy: () => {
+            releaseCallCount += 1;
+            if (releaseCallCount === 1) {
+              return Deferred.succeed(teardownStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(allowTeardown)),
+              );
+            }
+            return Effect.succeed(true);
+          },
+          detach: () => Effect.void,
+        },
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const eventStore = yield* EventStore.EventStoreV2;
+        const projectId = ProjectId.make("project:force-stop-delayed-teardown");
+        const threadId = ThreadId.make("thread:force-stop-delayed-teardown");
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:create:delayed-teardown"),
+          threadId,
+          projectId,
+          title: "Delayed force stop teardown",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:run-a"),
+          threadId,
+          messageId: MessageId.make("msg:send:run-a"),
+          text: "run A",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const projA = yield* orchestrator.getThreadProjection(threadId);
+        const runA = projA.runs.at(-1)!;
+        const attemptA = projA.attempts.find((candidate) => candidate.id === runA.activeAttemptId)!;
+        const providerThreadA = projA.providerThreads.find(
+          (candidate) => candidate.id === runA.providerThreadId,
+        )!;
+        const providerTurnAId = ProviderTurnId.make("provider-turn:run-a");
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:delayed-teardown:attempt-a-running"),
+              type: "run-attempt.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...attemptA,
+                status: "running",
+                startedAt: now,
+              },
+            },
+            {
+              id: EventId.make("event:delayed-teardown:run-a-running"),
+              type: "run.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...runA,
+                status: "running",
+                startedAt: now,
+              },
+            },
+            {
+              id: EventId.make("event:delayed-teardown:session-a"),
+              type: "provider-thread.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...providerThreadA,
+                providerSessionId: sessionId,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("event:delayed-teardown:turn-a"),
+              type: "provider-turn.updated",
+              threadId,
+              runId: runA.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: providerTurnAId,
+                providerThreadId: providerThreadA.id,
+                nodeId: runA.rootNodeId!,
+                runAttemptId: runA.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+
+        // Queue run B behind active run A so settling run A promotes run B.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:send:run-b"),
+          threadId,
+          messageId: MessageId.make("msg:send:run-b"),
+          text: "run B",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const runB = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id !== runA.id,
+        )!;
+        expect(runB.status).toBe("queued");
+
+        // Bind run A's remote route (which will confirm cleanly on force stop).
+        const proxyAState = { confirmed: true, pending: true, stopCalls: 0 };
+        const releaseA = routes.bind(threadId, binding, makeStubProxy(proxyAState), runA.id);
+
+        // Start forceStopThread for run A; it settles run A (promoting run B) then blocks in teardown.
+        const forceStopAFiber = yield* Effect.forkChild(
+          threads.forceStopThread({ threadId, runId: runA.id }),
+        );
+        yield* Deferred.await(teardownStarted);
+        releaseA();
+        expect(proxyAState.stopCalls).toBe(1);
+
+        const projDuringTeardown = yield* orchestrator.getThreadProjection(threadId);
+        const promotedRunB = projDuringTeardown.runs.find((run) => run.id === runB.id);
+        expect(promotedRunB?.status).not.toBe("queued");
+
+        // Run B binds its own remote route and its stop times out while run A waits for teardown.
+        const proxyBState = { confirmed: false, pending: true, stopCalls: 0 };
+        const releaseB = routes.bind(threadId, binding, makeStubProxy(proxyBState), runB.id);
+        releaseB();
+
+        const forceStopBResult = yield* threads.forceStopThread({ threadId, runId: runB.id });
+        expect(forceStopBResult.outcome).toBe("remote_state_unknown");
+        expect(forceStopBResult.remoteStop?.runId).toBe(runB.id);
+        expect(forceStopBResult.remoteStop?.needsAttention).toBe(true);
+
+        const projAfterStopB = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterStopB.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterStopB.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterStopB.thread.remoteStopStatus?.runId).toBe(runB.id);
+
+        // Now run A's delayed teardown completes; its late confirmation must not replace run B's status.
+        yield* Deferred.succeed(allowTeardown, true);
+        yield* Fiber.join(forceStopAFiber);
+
+        const projAfterTeardown = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterTeardown.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
+        expect(projAfterTeardown.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterTeardown.thread.remoteStopStatus?.runId).toBe(runB.id);
+        expect(projAfterTeardown.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
+
+        const storedEvents = yield* Stream.runCollect(
+          eventStore.read({
+            threadId,
+            eventType: "thread.remote-stop-updated",
+          }),
+        );
+        const remoteStopEvents = [...storedEvents]
+          .map((record) => record.event)
+          .filter(
+            (
+              event,
+            ): event is Extract<typeof event, { readonly type: "thread.remote-stop-updated" }> =>
+              event.type === "thread.remote-stop-updated",
+          );
+        expect(remoteStopEvents.length).toBeGreaterThanOrEqual(1);
+        expect(remoteStopEvents.every((event) => event.payload.runId === runB.id)).toBe(true);
+        expect(
+          remoteStopEvents.some((event) => event.payload.state === "remote_terminal_confirmed"),
+        ).toBe(false);
+        expect(remoteStopEvents.at(-1)?.payload.state).toBe("remote_state_unknown");
+        expect(remoteStopEvents.at(-1)?.payload.needsAttention).toBe(true);
+        expect(remoteStopEvents.at(-1)?.payload.runId).toBe(runB.id);
       }).pipe(Effect.provide(testLayer));
     }),
 );

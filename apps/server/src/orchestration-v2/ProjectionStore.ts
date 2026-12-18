@@ -41,6 +41,7 @@ import type {
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
+  OrchestrationV2RemoteStopStatus,
   OrchestrationV2Run,
   OrchestrationV2QuotaContinuation,
   OrchestrationV2RuntimeRequest,
@@ -1093,6 +1094,22 @@ export function emptyProjection(
   };
 }
 
+function applyRemoteStopStatusUpdate(
+  current: OrchestrationV2RemoteStopStatus | null | undefined,
+  next: OrchestrationV2RemoteStopStatus,
+): OrchestrationV2RemoteStopStatus {
+  if (
+    next.state === "remote_terminal_confirmed" &&
+    current != null &&
+    current.state !== "remote_terminal_confirmed" &&
+    current.runId != null &&
+    current.runId !== next.runId
+  ) {
+    return current;
+  }
+  return next;
+}
+
 export function applyToProjection(
   projection: OrchestrationV2ThreadProjection,
   event: OrchestrationV2DomainEvent,
@@ -1161,7 +1178,10 @@ export function applyToProjection(
         ...base,
         thread: {
           ...base.thread,
-          remoteStopStatus: event.payload,
+          remoteStopStatus: applyRemoteStopStatusUpdate(
+            base.thread.remoteStopStatus,
+            event.payload,
+          ),
           updatedAt: event.occurredAt,
         },
       };
@@ -2614,7 +2634,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 type: "thread.metadata-updated",
                 payload: {
                   ...thread,
-                  remoteStopStatus: event.payload,
+                  remoteStopStatus: applyRemoteStopStatusUpdate(
+                    thread.remoteStopStatus,
+                    event.payload,
+                  ),
                   updatedAt: event.occurredAt,
                 },
               });
