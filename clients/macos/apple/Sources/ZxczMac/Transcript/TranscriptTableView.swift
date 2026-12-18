@@ -10,6 +10,7 @@ struct TranscriptTableView: View, Equatable {
     let rowStore: ThreadRowStore<FfiTranscriptRow>
     let core: T3ClientCore
     var highlightedRowId: ExactItemID? = nil
+    var isSecondary: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var pinnedToBottom = true
@@ -20,6 +21,7 @@ struct TranscriptTableView: View, Equatable {
         lhs.rowStore === rhs.rowStore
             && lhs.core === rhs.core
             && lhs.highlightedRowId == rhs.highlightedRowId
+            && lhs.isSecondary == rhs.isSecondary
     }
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
@@ -101,7 +103,7 @@ struct TranscriptTableView: View, Equatable {
                                 switch segment {
                                 case .single(let model):
                                     let isHighlighted = highlightedRowId == model.exactId
-                                    TranscriptRowView(model: model, core: core)
+                                    TranscriptRowView(model: model, core: core, isSecondary: isSecondary)
                                         .equatable()
                                         .padding(isHighlighted ? 4 : 0)
                                         .background(
@@ -126,7 +128,8 @@ struct TranscriptTableView: View, Equatable {
                                     WorkGroupAccordionView(
                                         rows: rows,
                                         highlightedRowId: highlightedRowId,
-                                        isTrailingSegment: segment.id == segments.last?.id
+                                        isTrailingSegment: segment.id == segments.last?.id,
+                                        isSecondary: isSecondary
                                     )
                                     .id(groupId)
                                 }
@@ -397,6 +400,7 @@ private struct WorkGroupAccordionView: View {
     let rows: [ObservableTranscriptRow<FfiTranscriptRow>]
     let highlightedRowId: ExactItemID?
     let isTrailingSegment: Bool
+    let isSecondary: Bool
 
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
@@ -415,7 +419,8 @@ private struct WorkGroupAccordionView: View {
             return st == "running" || st == "pending" || st == "in_progress" || st == "inprogress" || st == "waiting"
         }
         if hasLiveRow { return true }
-        if isTrailingSegment, let runStatus = store.activeThread?.activeRunStatus?.lowercased() {
+        let thread = isSecondary ? store.secondaryThread : store.activeThread
+        if isTrailingSegment, let runStatus = thread?.activeRunStatus?.lowercased() {
             return runStatus == "running" || runStatus == "pending" || runStatus == "waiting"
         }
         return false
@@ -903,19 +908,20 @@ private func toolVisualStyle(for row: FfiTranscriptRow) -> ToolVisualStyle {
 private struct TranscriptRowView: View, Equatable {
     let model: ObservableTranscriptRow<FfiTranscriptRow>
     let core: T3ClientCore
+    let isSecondary: Bool
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model && lhs.core === rhs.core
+        lhs.model === rhs.model && lhs.core === rhs.core && lhs.isSecondary == rhs.isSecondary
     }
 
     var body: some View {
         let row = model.row
         switch row.itemType {
         case "user_message":
-            UserMessageBubble(row: row)
+            UserMessageBubble(row: row, isSecondary: isSecondary)
                 .padding(.top, 6)
         case "assistant_message", "proposed_plan":
-            AssistantMessageView(row: row, core: core)
+            AssistantMessageView(row: row, core: core, isSecondary: isSecondary)
                 .equatable()
         case "reasoning":
             ThinkingDisclosureView(row: row)
@@ -1145,6 +1151,8 @@ private struct SubagentResultCardView: View {
                     if let childId = meta.childThreadId {
                         HStack {
                             Button {
+                                store.showGridMonitor = false
+                                store.mainDestination = .chat
                                 _ = store.selectThread(childId)
                             } label: {
                                 Label("Open Subagent Thread", systemImage: "arrow.up.right.square")
@@ -1262,6 +1270,7 @@ private struct SystemNoticeBannerView: View {
 
 private struct UserMessageBubble: View {
     let row: FfiTranscriptRow
+    let isSecondary: Bool
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovered = false
@@ -1277,7 +1286,7 @@ private struct UserMessageBubble: View {
             if hovered || copied {
                 HStack(spacing: 4) {
                     Button {
-                        store.reusePromptInActiveComposer(content)
+                        store.reusePromptInActiveComposer(content, secondary: isSecondary)
                     } label: {
                         Image(systemName: "arrow.uturn.left")
                             .font(.system(size: 10.5, weight: .medium))
@@ -1318,12 +1327,13 @@ private struct UserMessageBubble: View {
 private struct AssistantMessageView: View, Equatable {
     let row: FfiTranscriptRow
     let core: T3ClientCore
+    let isSecondary: Bool
     @Environment(ClientStore.self) private var store
     @State private var hovered = false
     @State private var copied = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.row == rhs.row && lhs.core === rhs.core
+        lhs.row == rhs.row && lhs.core === rhs.core && lhs.isSecondary == rhs.isSecondary
     }
 
     private var content: String { combinedBody(for: row) }
@@ -1381,7 +1391,7 @@ private struct AssistantMessageView: View, Equatable {
                     .help(copied ? "Copied" : "Copy response")
 
                     Button {
-                        store.forkThreadFromResponse(content)
+                        store.forkThreadFromResponse(content, secondary: isSecondary)
                     } label: {
                         Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 11.5, weight: .regular))
