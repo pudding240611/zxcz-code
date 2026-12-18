@@ -1,5 +1,6 @@
-use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -455,8 +456,8 @@ impl InPlaceTracker {
         let prev_type = str_field(prev, "type").unwrap_or("unknown");
         let mut tracker = Self {
             idx_hint,
-            text: AppendBase::from_prev(projected_text(prev, prev_type)),
-            detail: AppendBase::from_prev(projected_detail(prev, prev_type)),
+            text: AppendBase::from_prev(projected_text(prev, prev_type).as_deref()),
+            detail: AppendBase::from_prev(projected_detail(prev, prev_type).as_deref()),
             immutable_changed: false,
             projected_changed: false,
         };
@@ -479,12 +480,14 @@ impl InPlaceTracker {
             self.immutable_changed = true;
             self.projected_changed = true;
         }
-        self.projected_changed |= self
-            .text
-            .record(projected_text(prev, prev_type), projected_text(next, next_type));
-        self.projected_changed |= self
-            .detail
-            .record(projected_detail(prev, prev_type), projected_detail(next, next_type));
+        self.projected_changed |= self.text.record(
+            projected_text(prev, prev_type).as_deref(),
+            projected_text(next, next_type).as_deref(),
+        );
+        self.projected_changed |= self.detail.record(
+            projected_detail(prev, prev_type).as_deref(),
+            projected_detail(next, next_type).as_deref(),
+        );
         self.projected_changed |= str_field(prev, "status") != str_field(next, "status")
             || projected_streaming(prev) != projected_streaming(next)
             || str_field(prev, "updatedAt") != str_field(next, "updatedAt");
@@ -893,10 +896,12 @@ impl ThreadStore {
                                 text_appends.push(TranscriptRowTextAppend {
                                     position: row.position,
                                     item_id,
-                                    text_append: tracker.text.suffix(projected_text(item, item_type)),
+                                    text_append: tracker
+                                        .text
+                                        .suffix(projected_text(item, item_type).as_deref()),
                                     detail_append: tracker
                                         .detail
-                                        .suffix(projected_detail(item, item_type)),
+                                        .suffix(projected_detail(item, item_type).as_deref()),
                                     status: str_field(item, "status").map(ToString::to_string),
                                     streaming: projected_streaming(item),
                                     updated_at: str_field(item, "updatedAt")
@@ -1192,32 +1197,691 @@ fn find_visible_item<'a>(
         .find(|r| r.source_item_id == item_id)
 }
 
-fn projected_text<'a>(item: &'a Value, item_type: &str) -> Option<&'a str> {
-    match item_type {
-        "user_message" | "assistant_message" | "reasoning" => str_field(item, "text"),
-        "proposed_plan" => str_field(item, "markdown"),
-        "command_execution" => str_field(item, "input"),
-        "system_notice" | "run_interrupt_request" | "run_interrupt_result" => {
-            str_field(item, "message")
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn format_json_preview(value: &Value, max_chars: usize) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(trimmed, max_chars))
+            }
         }
-        "error" => item.get("failure").and_then(|f| str_field(f, "message")),
-        "subagent" => str_field(item, "prompt"),
+        Value::Array(arr) if arr.is_empty() => None,
+        Value::Object(map) if map.is_empty() => None,
+        other => serde_json::to_string_pretty(other)
+            .ok()
+            .map(|rendered| truncate_chars(&rendered, max_chars)),
+    }
+}
+
+fn format_tokens_compact(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let v = tokens as f64 / 1_000_000.0;
+        let s = format!("{v:.1}");
+        format!("{}m", s.trim_end_matches(".0"))
+    } else if tokens >= 1_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn collect_tool_paths(value: &Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 4 || out.len() >= 8 {
+        return;
+    }
+    const PATH_KEYS: &[&str] = &[
+        "path",
+        "filePath",
+        "file_path",
+        "relativePath",
+        "filename",
+        "fileName",
+        "newPath",
+        "oldPath",
+        "target_file",
+        "targetFile",
+    ];
+    match value {
+        Value::Array(entries) => {
+            for entry in entries {
+                collect_tool_paths(entry, out, depth + 1);
+                if out.len() >= 8 {
+                    return;
+                }
+            }
+        }
+        Value::Object(map) => {
+            for key in PATH_KEYS {
+                if let Some(s) = map.get(*key).and_then(Value::as_str).map(str::trim)
+                    && !s.is_empty()
+                    && !out.iter().any(|existing| existing == s)
+                {
+                    out.push(s.to_string());
+                    if out.len() >= 8 {
+                        return;
+                    }
+                }
+            }
+            for nested in [
+                "files",
+                "items",
+                "edits",
+                "locations",
+                "item",
+                "input",
+                "arguments",
+                "rawInput",
+                "changes",
+            ] {
+                if let Some(child) = map.get(nested) {
+                    collect_tool_paths(child, out, depth + 1);
+                    if out.len() >= 8 {
+                        return;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn first_string_by_keys<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = map.get(*key).and_then(Value::as_str).map(str::trim)
+            && !s.is_empty()
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn search_target_basename(raw: &str) -> Option<&str> {
+    raw.rsplit(['/', '\\']).find(|part| !part.is_empty() && *part != ".")
+}
+
+fn format_search_input_label(input: &Value) -> Option<String> {
+    let map = input.as_object()?;
+    let query = first_string_by_keys(
+        map,
+        &["pattern", "query", "searchTerm", "regex", "grep", "needle", "text"],
+    );
+    let glob = first_string_by_keys(
+        map,
+        &["glob", "globPattern", "glob_pattern", "include", "filePattern", "file_pattern"],
+    );
+    let target = first_string_by_keys(
+        map,
+        &["path", "target_directory", "targetDirectory", "directory", "cwd", "root"],
+    )
+    .and_then(search_target_basename);
+
+    match (query, glob, target) {
+        (Some(q), _, Some(t)) => Some(format!("Searched {} in {}", truncate_chars(q, 48), t)),
+        (None, Some(g), Some(t)) => Some(format!("Searched files {} in {}", truncate_chars(g, 48), t)),
+        (None, Some(g), None) => Some(format!("Searched files {}", truncate_chars(g, 48))),
+        (Some(q), _, None) => Some(format!("Searched {}", truncate_chars(q, 56))),
+        (None, None, Some(t)) => Some(format!("Searched in {t}")),
+        (None, None, None) => None,
+    }
+}
+
+fn strip_mcp_tool_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((_, rest)) = trimmed.rsplit_once("__")
+        && !rest.is_empty()
+    {
+        return rest;
+    }
+    if let Some((_, rest)) = trimmed.rsplit_once('.')
+        && !rest.is_empty()
+    {
+        return rest;
+    }
+    for prefix in [
+        "mcp_workspace_",
+        "mcp_t3_code_",
+        "mcp_t3code_",
+        "workspace_",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+    }
+    trimmed
+}
+
+fn resolve_t3_mcp_tool_title(
+    tool_name: &str,
+    status: Option<&str>,
+    input: Option<&Value>,
+) -> Option<String> {
+    let bare = strip_mcp_tool_prefix(tool_name).to_ascii_lowercase();
+    let in_progress = matches!(status, Some("running" | "pending" | "waiting" | "inProgress"));
+    let failed = matches!(status, Some("failed"));
+    let stopped = matches!(status, Some("cancelled" | "interrupted" | "stopped"));
+
+    // Mirrors `packages/shared/src/t3McpToolPresentation.ts`
+    let (action, running, completed, detail): (&str, &str, &str, &str) = match bare.as_str() {
+        "pull_request_read" | "read_pull_request" | "get_pull_request" => {
+            ("Read", "Reading", "Read", "a pull request")
+        }
+        "pull_request_list" | "list_pull_requests" => ("List", "Listing", "Listed", "pull requests"),
+        "pull_request_create" | "create_pull_request" => {
+            ("Open", "Opening", "Opened", "a pull request")
+        }
+        "pull_request_update" | "update_pull_request" => {
+            ("Update", "Updating", "Updated", "a pull request")
+        }
+        "pull_request_respond" => ("Respond", "Responding", "Responded", "on a pull request"),
+        "pull_request_review" => ("Review", "Reviewing", "Reviewed", "a pull request"),
+        "pull_request_merge" => ("Merge", "Merging", "Merged", "a pull request"),
+        "link_pull_request" => ("Link", "Linking", "Linked", "a pull request"),
+        "link_pull_requests" => ("Link", "Linking", "Linked", "pull requests"),
+        "unlink_pull_request" => ("Unlink", "Unlinking", "Unlinked", "a pull request"),
+        "list_thread_pull_requests" => ("Check", "Checking", "Checked", "linked pull requests"),
+        "watch_pull_request" => ("Watch", "Watching", "Watching", "a pull request"),
+        "unwatch_pull_request" => ("Stop watching", "Unwatching", "Stopped watching", "a pull request"),
+        "write_pull_request_guides" => ("Write", "Writing", "Started writing", "review guides"),
+        "read_pull_request_guide" => ("Read", "Reading", "Read", "a review guide"),
+        "ci_logs" => ("Read", "Reading", "Read", "CI logs"),
+        "ci_rerun" => ("Re-run", "Re-running", "Re-ran", "CI"),
+        "list_issues" => ("List", "Listing", "Listed", "issues"),
+        "read_issue" => ("Read", "Reading", "Read", "an issue"),
+        "create_issue" => ("File", "Filing", "Filed", "an issue"),
+        "comment_on_issue" => ("Comment on", "Commenting on", "Commented on", "an issue"),
+        "set_issue_state" => ("Change", "Changing", "Changed", "an issue's state"),
+        "link_issue" => ("Link", "Linking", "Linked", "an issue"),
+        "unlink_issue" => ("Unlink", "Unlinking", "Unlinked", "an issue"),
+        "list_thread_issues" => ("Check", "Checking", "Checked", "linked issues"),
+        "delegate_task" => ("Delegate", "Delegating", "Delegated", "a child task"),
+        "task_status" => ("Get", "Getting", "Got", "delegated task status"),
+        "task_cancel" => ("Cancel", "Canceling", "Requested cancellation of", "a delegated task"),
+        "schedule_task" => ("Schedule", "Scheduling", "Scheduled", "a task"),
+        "list_scheduled_tasks" => ("List", "Listing", "Listed", "scheduled tasks"),
+        "update_scheduled_task" => ("Update", "Updating", "Updated", "a scheduled task"),
+        "delete_scheduled_task" => ("Delete", "Deleting", "Deleted", "a scheduled task"),
+        "run_scheduled_task_now" => ("Run", "Running", "Ran", "a scheduled task"),
+        "create_threads" => ("Create", "Creating", "Created", "zxcz Code threads"),
+        "t3_thread_start" => ("Start", "Starting", "Started", "a zxcz Code thread"),
+        "t3_thread_list" => ("List", "Listing", "Listed", "zxcz Code threads"),
+        "t3_thread_read" => ("Read", "Reading", "Read", "a zxcz Code thread"),
+        "t3_thread_send" => ("Send", "Sending", "Sent", "to a zxcz Code thread"),
+        "t3_thread_wait" => ("Wait", "Waiting", "Waited", "for a zxcz Code thread"),
+        "t3_thread_watch" => ("Watch", "Watching", "Watching", "a zxcz Code thread"),
+        "t3_thread_unwatch" => ("Stop watching", "Unwatching", "Stopped watching", "a zxcz Code thread"),
+        "t3_thread_interrupt" => ("Interrupt", "Interrupting", "Interrupted", "a zxcz Code thread"),
+        "t3_thread_search" => ("Search", "Searching", "Searched", "thread content"),
+        "t3_thread_fork" => ("Fork", "Forking", "Forked", "this thread"),
+        "t3_thread_update" => ("Update", "Updating", "Updated", "thread metadata"),
+        "t3_thread_organize" => ("Organize", "Organizing", "Organized", "a thread"),
+        "t3_thread_configuration" => ("Read", "Reading", "Read", "thread configuration"),
+        "t3_thread_configure" => ("Configure", "Configuring", "Configured", "thread settings"),
+        "t3_worktree_handoff" => ("Hand off", "Handing off", "Handed off", "thread to a git worktree"),
+        "t3_worktree_status" => ("Get", "Getting", "Got", "worktree status"),
+        "preview_open" => ("Open", "Opening", "Opened", "a page in preview browser"),
+        "preview_navigate" => ("Navigate", "Navigating", "Navigated", "the preview browser"),
+        "preview_snapshot" => ("Snapshot", "Snapshotting", "Snapshotted", "the preview page"),
+        "preview_click" => ("Click", "Clicking", "Clicked", "in the preview browser"),
+        "preview_type" => ("Type", "Typing", "Typed", "in the preview browser"),
+        "preview_evaluate" => ("Evaluate", "Evaluating", "Evaluated", "script in preview browser"),
+        "device_list" => ("List", "Listing", "Listed", "simulators and emulators"),
+        "device_open" => ("Open", "Opening", "Opened", "a device"),
+        "device_screenshot" => ("Screenshot", "Screenshotting", "Screenshotted", "the device"),
+        "orchestrator_capabilities" => ("Get", "Getting", "Got", "orchestration capabilities"),
+        _ => return None,
+    };
+
+    let pr_number = input
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("number").and_then(Value::as_u64))
+        .filter(|n| *n > 0);
+    let target_text = if bare.contains("pull_request") && detail.contains("a pull request") {
+        if let Some(num) = pr_number {
+            format!("PR #{num}")
+        } else {
+            detail.to_string()
+        }
+    } else {
+        detail.to_string()
+    };
+
+    let verb = if in_progress {
+        running.to_string()
+    } else if failed {
+        format!("Failed to {}", action.to_ascii_lowercase())
+    } else if stopped {
+        format!("Stopped {}", running.to_ascii_lowercase())
+    } else {
+        completed.to_string()
+    };
+
+    Some(format!("{verb} {target_text}"))
+}
+
+fn dynamic_tool_title(item: &Value) -> String {
+    let raw_title = str_field(item, "title")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("dynamic_tool"));
+    let tool_name = str_field(item, "toolName").map(str::trim).filter(|s| !s.is_empty());
+    let status = str_field(item, "status");
+    let input = item.get("input");
+
+    if let Some(name) = tool_name {
+        // 1. Known zxcz / T3 MCP tools (matches Web's human-readable labels)
+        if let Some(human) = resolve_t3_mcp_tool_title(name, status, input) {
+            return human;
+        }
+        // 2. Skill & JS REPL tools
+        if name == "Skill" {
+            if let Some(skill) = input
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("skill").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return format!("Skill: {skill}");
+            }
+        }
+        if matches!(name, "js" | "cua_repl.js" | "node_repl.js") {
+            if let Some(t) = input
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("title").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return t.to_string();
+            }
+            if let Some(t) = raw_title
+                && !t.eq_ignore_ascii_case("js")
+                && !t.eq_ignore_ascii_case(name)
+            {
+                return t.to_string();
+            }
+            return if name == "cua_repl.js" {
+                "Computer use".to_string()
+            } else {
+                "Run JavaScript".to_string()
+            };
+        }
+
+        // 3. File Read / Search / Edit / Shell tools (WebCodex / MCP / Claude / Codex)
+        let bare = strip_mcp_tool_prefix(name).to_ascii_lowercase();
+        let compact_token = bare.replace(['_', '-', ' '], "");
+        if matches!(
+            compact_token.as_str(),
+            "read" | "readfile" | "readfiles" | "viewfile" | "openfile" | "cat"
+        ) {
+            let mut paths = Vec::new();
+            if let Some(inp) = input {
+                collect_tool_paths(inp, &mut paths, 0);
+            }
+            if let Some(first) = paths.first() {
+                return if paths.len() > 1 {
+                    format!("Read {first} +{} more", paths.len() - 1)
+                } else {
+                    format!("Read {first}")
+                };
+            }
+            return "Read file".to_string();
+        }
+        if matches!(
+            compact_token.as_str(),
+            "grep"
+                | "glob"
+                | "find"
+                | "rg"
+                | "ls"
+                | "searchprojecttexts"
+                | "grepsearch"
+                | "findbyname"
+                | "listdir"
+                | "searchfiles"
+        ) {
+            if let Some(inp) = input
+                && let Some(label) = format_search_input_label(inp)
+            {
+                return label;
+            }
+        }
+        if matches!(
+            compact_token.as_str(),
+            "editfile"
+                | "editprojectfiles"
+                | "writefile"
+                | "applypatch"
+                | "replacefilecontent"
+                | "multireplacefilecontent"
+        ) {
+            let mut paths = Vec::new();
+            if let Some(inp) = input {
+                collect_tool_paths(inp, &mut paths, 0);
+            }
+            if let Some(first) = paths.first() {
+                return if paths.len() > 1 {
+                    format!("Edited {first} +{} more", paths.len() - 1)
+                } else {
+                    format!("Edited {first}")
+                };
+            }
+        }
+        if matches!(
+            compact_token.as_str(),
+            "runshell" | "runcommand" | "bash" | "shell" | "terminal" | "execcommand"
+        ) {
+            if let Some(cmd) = input
+                .and_then(Value::as_object)
+                .and_then(|m| first_string_by_keys(m, &["command", "cmd", "commandLine"]))
+            {
+                return format!("Ran {}", truncate_chars(cmd, 72));
+            }
+        }
+    }
+
+    if let Some(t) = raw_title {
+        return t.to_string();
+    }
+    if let Some(img) = str_field(item, "viewedImagePath").map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("Viewed {img}");
+    }
+    if let Some(name) = tool_name {
+        return format!("Run {name}");
+    }
+    "Tool call".to_string()
+}
+
+fn projected_text<'a>(item: &'a Value, item_type: &str) -> Option<Cow<'a, str>> {
+    match item_type {
+        "user_message" | "assistant_message" | "reasoning" => {
+            str_field(item, "text").map(Cow::Borrowed)
+        }
+        "proposed_plan" => str_field(item, "markdown").map(Cow::Borrowed),
+        "command_execution" => str_field(item, "input").map(Cow::Borrowed),
+        "system_notice" | "run_interrupt_request" | "run_interrupt_result" => {
+            str_field(item, "message").map(Cow::Borrowed)
+        }
+        "error" => item
+            .get("failure")
+            .and_then(|f| str_field(f, "message"))
+            .map(Cow::Borrowed),
+        "subagent" => str_field(item, "prompt").map(Cow::Borrowed),
+        "dynamic_tool" => item
+            .get("input")
+            .and_then(|v| format_json_preview(v, 8_192))
+            .map(Cow::Owned)
+            .or_else(|| str_field(item, "viewedImagePath").map(Cow::Borrowed)),
+        "file_change" => {
+            if let Some(diff) = str_field(item, "diffStr").filter(|s| !s.trim().is_empty()) {
+                return Some(Cow::Borrowed(diff));
+            }
+            if let Some(changes) = item.get("changes").and_then(Value::as_array)
+                && !changes.is_empty()
+            {
+                let lines: Vec<String> = changes
+                    .iter()
+                    .filter_map(|c| {
+                        let path = str_field(c, "path")?;
+                        let add = c.get("additions").and_then(Value::as_u64);
+                        let del = c.get("deletions").and_then(Value::as_u64);
+                        match (add, del) {
+                            (Some(a), Some(d)) => Some(format!("{path} (+{a} -{d})")),
+                            _ => Some(path.to_string()),
+                        }
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    return Some(Cow::Owned(lines.join("\n")));
+                }
+            }
+            str_field(item, "fileName").map(Cow::Borrowed)
+        }
+        "file_search" => str_field(item, "pattern").map(Cow::Borrowed),
+        "web_search" => item
+            .get("patterns")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .map(Cow::Owned),
+        "todo_list" => item
+            .get("steps")
+            .and_then(Value::as_array)
+            .map(|steps| {
+                steps
+                    .iter()
+                    .filter_map(|s| {
+                        let text = str_field(s, "text")?;
+                        let mark = match str_field(s, "status") {
+                            Some("completed") => "[x]",
+                            Some("running") => "[~]",
+                            _ => "[ ]",
+                        };
+                        Some(format!("{mark} {text}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|s| !s.is_empty())
+            .map(Cow::Owned),
+        "approval_request" => str_field(item, "prompt")
+            .or_else(|| str_field(item, "requestKind"))
+            .map(Cow::Borrowed),
+        "user_input_request" => item
+            .get("questions")
+            .and_then(Value::as_array)
+            .map(|qs| {
+                qs.iter()
+                    .filter_map(|q| str_field(q, "question"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|s| !s.is_empty())
+            .map(Cow::Owned),
+        "compaction" | "handoff" => str_field(item, "summary").map(Cow::Borrowed),
+        "notification" => str_field(item, "message")
+            .or_else(|| str_field(item, "body"))
+            .map(Cow::Borrowed),
         _ => str_field(item, "summary")
             .or_else(|| str_field(item, "text"))
-            .or_else(|| str_field(item, "message")),
+            .or_else(|| str_field(item, "message"))
+            .map(Cow::Borrowed),
     }
 }
 
-fn projected_detail<'a>(item: &'a Value, item_type: &str) -> Option<&'a str> {
+fn projected_detail<'a>(item: &'a Value, item_type: &str) -> Option<Cow<'a, str>> {
     match item_type {
-        "command_execution" => str_field(item, "output"),
-        "subagent" => str_field(item, "result").or_else(|| str_field(item, "progress")),
-        _ => str_field(item, "detail"),
+        "command_execution" => str_field(item, "output").map(Cow::Borrowed),
+        "subagent" => str_field(item, "result")
+            .or_else(|| str_field(item, "progress"))
+            .map(Cow::Borrowed),
+        "dynamic_tool" => item
+            .get("output")
+            .and_then(|v| format_json_preview(v, 16_384))
+            .map(Cow::Owned),
+        "file_search" => item
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|res| {
+                res.iter()
+                    .take(40)
+                    .filter_map(|r| {
+                        let path = str_field(r, "path").or_else(|| str_field(r, "filePath"))?;
+                        let line = r.get("line").and_then(Value::as_u64);
+                        Some(match line {
+                            Some(l) => format!("{path}:{l}"),
+                            None => path.to_string(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|s| !s.is_empty())
+            .map(Cow::Owned),
+        "web_search" => item
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|res| {
+                res.iter()
+                    .take(20)
+                    .filter_map(|r| {
+                        let title = str_field(r, "title").unwrap_or("");
+                        let url = str_field(r, "url").unwrap_or("");
+                        if title.is_empty() && url.is_empty() {
+                            None
+                        } else if title.is_empty() {
+                            Some(url.to_string())
+                        } else if url.is_empty() {
+                            Some(title.to_string())
+                        } else {
+                            Some(format!("{title} — {url}"))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|s| !s.is_empty())
+            .map(Cow::Owned),
+        "approval_request" => str_field(item, "reason").map(Cow::Borrowed),
+        _ => str_field(item, "detail").map(Cow::Borrowed),
     }
 }
 
-fn projected_title(item: &Value) -> Option<&str> {
-    str_field(item, "title").or_else(|| str_field(item, "fileName"))
+fn projected_title<'a>(item: &'a Value) -> Option<Cow<'a, str>> {
+    let item_type = str_field(item, "type").unwrap_or("");
+    match item_type {
+        "dynamic_tool" => Some(Cow::Owned(dynamic_tool_title(item))),
+        "file_change" => {
+            if let Some(t) = str_field(item, "title").filter(|s| !s.trim().is_empty()) {
+                return Some(Cow::Borrowed(t));
+            }
+            if let Some(changes) = item.get("changes").and_then(Value::as_array)
+                && changes.len() > 1
+            {
+                return Some(Cow::Owned(format!("Changed {} files", changes.len())));
+            }
+            str_field(item, "fileName").map(Cow::Borrowed)
+        }
+        "file_search" => str_field(item, "title")
+            .filter(|s| !s.trim().is_empty())
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                str_field(item, "pattern")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|p| Cow::Owned(format!("Searched {}", truncate_chars(p, 56))))
+            })
+            .or(Some(Cow::Borrowed("Searched files"))),
+        "web_search" => str_field(item, "title")
+            .filter(|s| !s.trim().is_empty())
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                item.get("patterns")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|p| Cow::Owned(format!("Searched the web: {}", truncate_chars(p, 56))))
+            })
+            .or(Some(Cow::Borrowed("Searched the web"))),
+        "todo_list" => {
+            if let Some(steps) = item.get("steps").and_then(Value::as_array) {
+                let done = steps
+                    .iter()
+                    .filter(|s| str_field(s, "status") == Some("completed"))
+                    .count();
+                let current = steps
+                    .iter()
+                    .find(|s| str_field(s, "status") == Some("running"))
+                    .or_else(|| steps.iter().find(|s| str_field(s, "status") == Some("pending")))
+                    .and_then(|s| str_field(s, "text"));
+                let label = match current {
+                    Some(cur) => format!("Tasks {done}/{} · {}", steps.len(), truncate_chars(cur, 48)),
+                    None => format!("Tasks {done}/{}", steps.len()),
+                };
+                return Some(Cow::Owned(label));
+            }
+            Some(Cow::Borrowed("Tasks"))
+        }
+        "compaction" => {
+            let status = str_field(item, "status");
+            let label = match status {
+                Some("failed") => "Context compaction failed".to_string(),
+                Some("cancelled" | "interrupted") => "Context compaction stopped".to_string(),
+                Some("running" | "pending") => "Compacting context".to_string(),
+                _ => match (
+                    item.get("beforeTokenCount").and_then(Value::as_u64),
+                    item.get("afterTokenCount").and_then(Value::as_u64),
+                ) {
+                    (Some(before), Some(after)) => format!(
+                        "Context compacted {} → {} tokens",
+                        format_tokens_compact(before),
+                        format_tokens_compact(after)
+                    ),
+                    _ => "Context compacted".to_string(),
+                },
+            };
+            Some(Cow::Owned(label))
+        }
+        "thread_created" => {
+            if let Some(model) = str_field(item, "targetModel") {
+                Some(Cow::Owned(format!("Created thread ({model})")))
+            } else {
+                Some(Cow::Borrowed("Created thread"))
+            }
+        }
+        "handoff" => Some(Cow::Borrowed("Context handoff")),
+        "checkpoint" => str_field(item, "title")
+            .filter(|s| !s.trim().is_empty())
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                item.get("files")
+                    .and_then(Value::as_array)
+                    .filter(|f| !f.is_empty())
+                    .map(|f| {
+                        Cow::Owned(if f.len() == 1 {
+                            "Checkpoint · 1 file".to_string()
+                        } else {
+                            format!("Checkpoint · {} files", f.len())
+                        })
+                    })
+            }),
+        "approval_request" => str_field(item, "title")
+            .filter(|s| !s.trim().is_empty())
+            .map(Cow::Borrowed)
+            .or(Some(Cow::Borrowed("Approval requested"))),
+        "user_input_request" => str_field(item, "title")
+            .filter(|s| !s.trim().is_empty())
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                item.get("questions")
+                    .and_then(Value::as_array)
+                    .and_then(|qs| qs.first())
+                    .and_then(|q| str_field(q, "header").or_else(|| str_field(q, "question")))
+                    .map(Cow::Borrowed)
+            })
+            .or(Some(Cow::Borrowed("Question"))),
+        _ => str_field(item, "title")
+            .or_else(|| str_field(item, "fileName"))
+            .map(Cow::Borrowed),
+    }
 }
 
 fn projected_streaming(item: &Value) -> bool {
@@ -1229,8 +1893,8 @@ fn projected_streaming(item: &Value) -> bool {
 fn project_transcript_row(row: &ProjectedTurnItem) -> TranscriptRow {
     let item = &row.item;
     let item_type = str_field(item, "type").unwrap_or("unknown").to_string();
-    let text = projected_text(item, &item_type).map(ToString::to_string);
-    let detail = projected_detail(item, &item_type).map(ToString::to_string);
+    let text = projected_text(item, &item_type).map(Cow::into_owned);
+    let detail = projected_detail(item, &item_type).map(Cow::into_owned);
     TranscriptRow {
         position: row.position,
         item_id: row.source_item_id.clone(),
@@ -1239,7 +1903,7 @@ fn project_transcript_row(row: &ProjectedTurnItem) -> TranscriptRow {
         run_id: str_field(item, "runId").map(ToString::to_string),
         status: str_field(item, "status").map(ToString::to_string),
         streaming: projected_streaming(item),
-        title: projected_title(item).map(ToString::to_string),
+        title: projected_title(item).map(Cow::into_owned),
         text,
         detail,
         created_at: str_field(item, "createdAt").map(ToString::to_string),
@@ -2474,5 +3138,67 @@ mod tests {
             sequence: 1, projection: cached_proj, has_more_history: false, history_cursor: None, latest_local_turn_ordinal: None,
         });
         assert_eq!(cached_store.view_model().latest_run_output_chars, 7);
+    }
+
+    #[test]
+    fn dynamic_tool_projection_matches_web_labels_and_payloads() {
+        let proj: ThreadProjection = serde_json::from_value(json!({
+            "thread": { "id": "t-dyn", "title": "Tools" },
+            "runs": [{ "id": "r-1", "status": "completed" }],
+            "visibleTurnItems": [
+                {
+                    "position": 0, "visibility": "local", "sourceThreadId": "t-dyn", "sourceItemId": "d-1",
+                    "item": {
+                        "id": "d-1", "threadId": "t-dyn", "type": "dynamic_tool", "runId": "r-1", "ordinal": 1,
+                        "status": "completed", "toolName": "workspace.pull_request_read",
+                        "input": { "number": 309 }, "output": { "title": "Native macOS client" }
+                    }
+                },
+                {
+                    "position": 1, "visibility": "local", "sourceThreadId": "t-dyn", "sourceItemId": "d-2",
+                    "item": {
+                        "id": "d-2", "threadId": "t-dyn", "type": "dynamic_tool", "runId": "r-1", "ordinal": 2,
+                        "status": "completed", "toolName": "t3-code.t3_thread_list",
+                        "input": { "limit": 20 }
+                    }
+                },
+                {
+                    "position": 2, "visibility": "local", "sourceThreadId": "t-dyn", "sourceItemId": "d-3",
+                    "item": {
+                        "id": "d-3", "threadId": "t-dyn", "type": "dynamic_tool", "runId": "r-1", "ordinal": 3,
+                        "status": "completed", "toolName": "workspace.read_files",
+                        "input": { "files": [{ "path": "/home/dev/app.ts" }] }
+                    }
+                },
+                {
+                    "position": 3, "visibility": "local", "sourceThreadId": "t-dyn", "sourceItemId": "d-4",
+                    "item": {
+                        "id": "d-4", "threadId": "t-dyn", "type": "dynamic_tool", "runId": "r-1", "ordinal": 4,
+                        "status": "completed", "toolName": "mcp_workspace_tool_search",
+                        "input": { "query": "threads" }
+                    }
+                }
+            ],
+            "updatedAt": "2026-12-09T00:00:01Z"
+        }))
+        .unwrap();
+        let store = ThreadStore::from_cached(
+            "t-dyn",
+            CachedThreadSeed {
+                sequence: 1,
+                projection: proj,
+                has_more_history: false,
+                history_cursor: None,
+                latest_local_turn_ordinal: None,
+            },
+        );
+        let rows = store.view_model().rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].title.as_deref(), Some("Read PR #309"));
+        assert!(rows[0].text.as_deref().unwrap_or("").contains("309"));
+        assert!(rows[0].detail.as_deref().unwrap_or("").contains("Native macOS client"));
+        assert_eq!(rows[1].title.as_deref(), Some("Listed zxcz Code threads"));
+        assert_eq!(rows[2].title.as_deref(), Some("Read /home/dev/app.ts"));
+        assert_eq!(rows[3].title.as_deref(), Some("Run mcp_workspace_tool_search"));
     }
 }

@@ -58,36 +58,78 @@ struct TranscriptTableView: View, Equatable {
         return entries
     }
 
+    private var displaySegments: [TranscriptDisplaySegment] {
+        var segments: [TranscriptDisplaySegment] = []
+        var workBuffer: [ObservableTranscriptRow<FfiTranscriptRow>] = []
+        let hideTools = MacPreferences.shared.toolCallVisibility == .hidden
+
+        func flushWorkBuffer() {
+            guard !workBuffer.isEmpty else { return }
+            let filtered = workBuffer.filter { model in
+                let t = model.row.itemType
+                if t == "checkpoint" { return false }
+                if hideTools && t != "reasoning" { return false }
+                return true
+            }
+            if !filtered.isEmpty, let first = filtered.first {
+                segments.append(.workGroup(id: first.exactId, rows: filtered))
+            }
+            workBuffer.removeAll(keepingCapacity: true)
+        }
+
+        for model in rowStore.rows {
+            if isWorkTranscriptItemType(model.row.itemType) {
+                workBuffer.append(model)
+            } else {
+                flushWorkBuffer()
+                segments.append(.single(model))
+            }
+        }
+        flushWorkBuffer()
+        return segments
+    }
+
     var body: some View {
         let turns = turnSummaries
+        let segments = displaySegments
         ScrollViewReader { proxy in
             ZStack(alignment: .leading) {
                 ZStack(alignment: .bottomTrailing) {
                     ScrollView(.vertical) {
                         LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(rowStore.rows) { model in
-                                let isHighlighted = highlightedRowId == model.exactId
-                                TranscriptRowView(model: model, core: core)
-                                    .equatable()
-                                    .padding(isHighlighted ? 4 : 0)
-                                    .background(
-                                        isHighlighted
-                                            ? RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .fill(Color.accentColor.opacity(0.10))
-                                            : nil
-                                    )
-                                    .overlay(
-                                        isHighlighted
-                                            ? RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.2)
-                                            : nil
-                                    )
-                                    .id(model.exactId)
-                                    .onAppear {
-                                        if model.row.itemType == "user_message" {
-                                            activeTurnId = model.exactId
+                            ForEach(segments) { segment in
+                                switch segment {
+                                case .single(let model):
+                                    let isHighlighted = highlightedRowId == model.exactId
+                                    TranscriptRowView(model: model, core: core)
+                                        .equatable()
+                                        .padding(isHighlighted ? 4 : 0)
+                                        .background(
+                                            isHighlighted
+                                                ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .fill(Color.accentColor.opacity(0.10))
+                                                : nil
+                                        )
+                                        .overlay(
+                                            isHighlighted
+                                                ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.2)
+                                                : nil
+                                        )
+                                        .id(model.exactId)
+                                        .onAppear {
+                                            if model.row.itemType == "user_message" {
+                                                activeTurnId = model.exactId
+                                            }
                                         }
-                                    }
+                                case .workGroup(let groupId, let rows):
+                                    WorkGroupAccordionView(
+                                        rows: rows,
+                                        highlightedRowId: highlightedRowId,
+                                        isTrailingSegment: segment.id == segments.last?.id
+                                    )
+                                    .id(groupId)
+                                }
                             }
                             TailScrollObserver(lastRow: rowStore.rows.last) {
                                 if pinnedToBottom {
@@ -320,6 +362,492 @@ private struct TailScrollObserver: View {
     }
 }
 
+private enum TranscriptDisplaySegment: Identifiable {
+    case single(ObservableTranscriptRow<FfiTranscriptRow>)
+    case workGroup(id: ExactItemID, rows: [ObservableTranscriptRow<FfiTranscriptRow>])
+
+    var id: ExactItemID {
+        switch self {
+        case .single(let model): return model.exactId
+        case .workGroup(let id, _): return id
+        }
+    }
+}
+
+private func isWorkTranscriptItemType(_ itemType: String) -> Bool {
+    switch itemType {
+    case "user_message", "assistant_message", "proposed_plan", "error", "system_notice":
+        return false
+    default:
+        return true
+    }
+}
+
+// MARK: - Antigravity-Style Working / Collapsed Steps Accordion
+
+private struct WorkGroupAccordionView: View {
+    let rows: [ObservableTranscriptRow<FfiTranscriptRow>]
+    let highlightedRowId: ExactItemID?
+    let isTrailingSegment: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var userExpanded: Bool = false
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    private var containsHighlightedRow: Bool {
+        guard let highlightedRowId else { return false }
+        return rows.contains(where: { $0.exactId == highlightedRowId })
+    }
+
+    private var isWorking: Bool {
+        rows.contains { model in
+            let r = model.row
+            if r.streaming { return true }
+            let st = (r.status ?? "").lowercased()
+            return st == "running" || st == "pending" || st == "in_progress" || st == "inprogress" || st == "waiting"
+        }
+    }
+
+    private var isExpanded: Bool {
+        userExpanded || containsHighlightedRow
+    }
+
+    private var thoughtCount: Int {
+        rows.filter { $0.row.itemType == "reasoning" }.count
+    }
+
+    private var toolRows: [ObservableTranscriptRow<FfiTranscriptRow>] {
+        rows.filter { $0.row.itemType != "reasoning" }
+    }
+
+    private var failedRows: [ObservableTranscriptRow<FfiTranscriptRow>] {
+        rows.filter {
+            let st = ($0.row.status ?? "").lowercased()
+            return st == "failed" || st == "error" || st == "denied"
+        }
+    }
+
+    private var editedFileCount: Int {
+        toolRows.filter {
+            let t = $0.row.itemType
+            let title = ($0.row.title ?? "").lowercased()
+            return t == "file_change" || title.hasPrefix("edited ") || title.hasPrefix("changed ")
+        }.count
+    }
+
+    private var commandCount: Int {
+        toolRows.filter {
+            let t = $0.row.itemType
+            let title = ($0.row.title ?? "").lowercased()
+            return t == "command_execution" || title.hasPrefix("ran ")
+        }.count
+    }
+
+    /// Important rows to surface while actively Working (like agy): active steps, edits, commands, failures, and latest thought preview.
+    private var liveImportantRows: [ObservableTranscriptRow<FfiTranscriptRow>] {
+        let activeOrImportant = rows.filter { model in
+            let r = model.row
+            let st = (r.status ?? "").lowercased()
+            if r.streaming || st == "running" || st == "pending" || st == "in_progress" || st == "failed" {
+                return true
+            }
+            if r.itemType == "file_change" || r.itemType == "command_execution" || r.itemType == "subagent" || r.itemType == "todo_list" {
+                return true
+            }
+            let title = (r.title ?? "").lowercased()
+            return title.hasPrefix("edited ") || title.hasPrefix("ran ")
+        }
+        let tail = Array(activeOrImportant.suffix(4))
+        if !tail.isEmpty {
+            return tail
+        }
+        return Array(rows.suffix(2))
+    }
+
+    /// Important completed outcomes worth a subtle 1-line highlight even when collapsed (failures or edited files).
+    private var completedHighlights: [ObservableTranscriptRow<FfiTranscriptRow>] {
+        var out: [ObservableTranscriptRow<FfiTranscriptRow>] = []
+        for model in failedRows.prefix(2) {
+            out.append(model)
+        }
+        return out
+    }
+
+    private var summaryTitle: String {
+        if isWorking {
+            if let active = rows.last(where: {
+                $0.row.streaming || ["running", "pending", "in_progress", "inprogress"].contains(($0.row.status ?? "").lowercased())
+            }) {
+                if active.row.itemType == "reasoning" {
+                    return "Thinking…"
+                }
+                if let label = active.row.title, !label.isEmpty {
+                    return "Working · \(label)"
+                }
+            }
+            return "Working…"
+        }
+
+        let tools = toolRows.count
+        let thoughts = thoughtCount
+        if tools == 0 && thoughts > 0 {
+            if thoughts == 1, let preview = firstNonEmptyLine(of: combinedBody(for: rows[0].row)) {
+                return "Thought · \(preview)"
+            }
+            return thoughts == 1 ? "Thought" : "Thought (\(thoughts))"
+        }
+        var parts: [String] = []
+        if thoughts > 0 {
+            parts.append("Thought")
+        }
+        if tools > 0 {
+            parts.append(tools == 1 ? "1 step" : "\(tools) steps")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerButton
+
+            if isExpanded {
+                expandedStepList
+            } else if isWorking {
+                workingLivePreview
+            } else if !completedHighlights.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(completedHighlights) { model in
+                        WorkStepItemRow(model: model, isHighlighted: highlightedRowId == model.exactId)
+                    }
+                }
+                .padding(.leading, 12)
+            }
+        }
+        .padding(.vertical, isWorking ? 8 : 2)
+        .padding(.horizontal, isWorking ? 10 : 0)
+        .background {
+            if isWorking {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(theme.bgSurface.opacity(0.55))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(theme.borderSubtle, lineWidth: 0.7)
+                    )
+            }
+        }
+    }
+
+    private var headerButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                userExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 7) {
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                        .frame(width: 12, height: 12)
+                } else {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 12)
+                }
+
+                Text(summaryTitle)
+                    .font(.system(size: 12, weight: isWorking ? .semibold : .medium))
+                    .foregroundStyle(isWorking ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if editedFileCount > 0 {
+                    summaryBadge(
+                        icon: "pencil",
+                        text: editedFileCount == 1 ? "1 file" : "\(editedFileCount) files",
+                        color: Color(red: 0.36, green: 0.72, blue: 0.98)
+                    )
+                }
+                if commandCount > 0 && !isExpanded {
+                    summaryBadge(
+                        icon: "terminal",
+                        text: "\(commandCount)",
+                        color: Color(red: 0.54, green: 0.84, blue: 0.48)
+                    )
+                }
+                if !failedRows.isEmpty {
+                    summaryBadge(
+                        icon: "exclamationmark.triangle.fill",
+                        text: "\(failedRows.count) failed",
+                        color: .red
+                    )
+                }
+
+                Spacer(minLength: 4)
+
+                if isWorking {
+                    Text(isExpanded ? "Collapse" : "\(rows.count) steps")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.vertical, 3)
+            .padding(.horizontal, isWorking ? 2 : 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var workingLivePreview: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(liveImportantRows) { model in
+                WorkStepItemRow(
+                    model: model,
+                    isHighlighted: highlightedRowId == model.exactId,
+                    compactLiveMode: true
+                )
+            }
+        }
+        .padding(.leading, 14)
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(theme.accent.opacity(0.35))
+                .frame(width: 1.5)
+                .padding(.leading, 5)
+                .padding(.vertical, 2)
+        }
+    }
+
+    private var expandedStepList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(rows) { model in
+                WorkStepItemRow(
+                    model: model,
+                    isHighlighted: highlightedRowId == model.exactId
+                )
+                .id(model.exactId)
+            }
+        }
+        .padding(.leading, 14)
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(Color(nsColor: .separatorColor).opacity(0.45))
+                .frame(width: 1.5)
+                .padding(.leading, 5)
+                .padding(.vertical, 3)
+        }
+    }
+
+    private func summaryBadge(icon: String, text: String, color: Color) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9))
+            Text(text)
+                .font(.system(size: 10, weight: .medium).monospacedDigit())
+        }
+        .foregroundStyle(color.opacity(0.9))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1.5)
+        .background(color.opacity(0.12), in: Capsule())
+    }
+}
+
+private struct WorkStepItemRow: View {
+    let model: ObservableTranscriptRow<FfiTranscriptRow>
+    var isHighlighted: Bool = false
+    var compactLiveMode: Bool = false
+
+    var body: some View {
+        let row = model.row
+        Group {
+            if row.itemType == "reasoning" {
+                ThinkingDisclosureView(row: row, compactOneLine: true)
+            } else {
+                let style = toolVisualStyle(for: row)
+                ToolTimelineRow(
+                    row: row,
+                    icon: style.icon,
+                    iconColor: style.color,
+                    label: style.label,
+                    fileStyle: style.fileStyle,
+                    highlightLanguage: style.language
+                )
+            }
+        }
+        .padding(isHighlighted ? 3 : 0)
+        .background(
+            isHighlighted
+                ? RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.10))
+                : nil
+        )
+        .overlay(
+            isHighlighted
+                ? RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.1)
+                : nil
+        )
+    }
+}
+
+private struct ToolVisualStyle {
+    let icon: String
+    let color: Color
+    let label: String
+    let fileStyle: FileTypeStyle?
+    let language: String?
+}
+
+private func toolVisualStyle(for row: FfiTranscriptRow) -> ToolVisualStyle {
+    let title = (row.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = title.lowercased()
+
+    switch row.itemType {
+    case "command_execution":
+        let fallbackCmd = firstNonEmptyLine(of: row.text ?? "") ?? "Shell"
+        let label = !title.isEmpty ? title : fallbackCmd
+        return ToolVisualStyle(
+            icon: "terminal",
+            color: Color(red: 0.54, green: 0.84, blue: 0.48),
+            label: label,
+            fileStyle: nil,
+            language: "bash"
+        )
+    case "file_change":
+        let path = !title.isEmpty ? title : "File edit"
+        let fStyle = FileTypeStyle.forPath(path)
+        return ToolVisualStyle(
+            icon: fStyle.symbol,
+            color: fStyle.color,
+            label: path,
+            fileStyle: fStyle,
+            language: "diff"
+        )
+    case "file_search":
+        return ToolVisualStyle(
+            icon: "magnifyingglass",
+            color: Color(red: 0.94, green: 0.74, blue: 0.36),
+            label: !title.isEmpty ? title : "Searched files",
+            fileStyle: nil,
+            language: nil
+        )
+    case "web_search":
+        return ToolVisualStyle(
+            icon: "globe",
+            color: Color(red: 0.42, green: 0.76, blue: 0.98),
+            label: !title.isEmpty ? title : "Searched the web",
+            fileStyle: nil,
+            language: nil
+        )
+    case "subagent", "thread_created":
+        return ToolVisualStyle(
+            icon: "person.2",
+            color: Color(red: 0.75, green: 0.58, blue: 0.97),
+            label: !title.isEmpty ? title : "Subagent",
+            fileStyle: nil,
+            language: nil
+        )
+    case "todo_list":
+        return ToolVisualStyle(
+            icon: "checklist",
+            color: Color(red: 0.46, green: 0.82, blue: 0.68),
+            label: !title.isEmpty ? title : "Tasks",
+            fileStyle: nil,
+            language: nil
+        )
+    case "compaction", "handoff":
+        return ToolVisualStyle(
+            icon: "arrow.triangle.2.circlepath",
+            color: .secondary,
+            label: !title.isEmpty ? title : "Context compacted",
+            fileStyle: nil,
+            language: nil
+        )
+    case "dynamic_tool":
+        let label = !title.isEmpty ? title : "Tool call"
+        if lower.contains("pull request") || lower.contains("pr #") || lower.contains("ci ") || lower.hasSuffix(" ci") {
+            return ToolVisualStyle(
+                icon: "arrow.triangle.pull",
+                color: Color(red: 0.58, green: 0.74, blue: 0.98),
+                label: label,
+                fileStyle: nil,
+                language: "json"
+            )
+        }
+        if lower.hasPrefix("read ") || lower.hasPrefix("viewed ") {
+            return ToolVisualStyle(
+                icon: "eye",
+                color: Color(red: 0.52, green: 0.78, blue: 0.96),
+                label: label,
+                fileStyle: nil,
+                language: nil
+            )
+        }
+        if lower.hasPrefix("searched ") {
+            return ToolVisualStyle(
+                icon: "magnifyingglass",
+                color: Color(red: 0.94, green: 0.74, blue: 0.36),
+                label: label,
+                fileStyle: nil,
+                language: nil
+            )
+        }
+        if lower.hasPrefix("edited ") || lower.hasPrefix("changed ") {
+            return ToolVisualStyle(
+                icon: "pencil.line",
+                color: Color(red: 0.95, green: 0.68, blue: 0.38),
+                label: label,
+                fileStyle: nil,
+                language: "diff"
+            )
+        }
+        if lower.hasPrefix("ran ") {
+            return ToolVisualStyle(
+                icon: "terminal",
+                color: Color(red: 0.54, green: 0.84, blue: 0.48),
+                label: label,
+                fileStyle: nil,
+                language: "bash"
+            )
+        }
+        if lower.contains("zxcz code thread") || lower.contains("child task") || lower.contains("delegated") {
+            return ToolVisualStyle(
+                icon: "sparkles",
+                color: Color(red: 0.75, green: 0.58, blue: 0.97),
+                label: label,
+                fileStyle: nil,
+                language: "json"
+            )
+        }
+        if lower.contains("preview browser") || lower.contains("preview page") {
+            return ToolVisualStyle(
+                icon: "globe",
+                color: Color(red: 0.42, green: 0.76, blue: 0.98),
+                label: label,
+                fileStyle: nil,
+                language: "json"
+            )
+        }
+        return ToolVisualStyle(
+            icon: "wrench.and.screwdriver",
+            color: .secondary,
+            label: label,
+            fileStyle: nil,
+            language: "json"
+        )
+    default:
+        return ToolVisualStyle(
+            icon: "wrench.and.screwdriver",
+            color: .secondary,
+            label: !title.isEmpty ? title : row.itemType,
+            fileStyle: nil,
+            language: nil
+        )
+    }
+}
+
 private struct TranscriptRowView: View, Equatable {
     let model: ObservableTranscriptRow<FfiTranscriptRow>
     let core: T3ClientCore
@@ -339,58 +867,44 @@ private struct TranscriptRowView: View, Equatable {
                 .equatable()
         case "reasoning":
             ThinkingDisclosureView(row: row)
-        case "command_execution":
-            if MacPreferences.shared.toolCallVisibility != .hidden {
-                ToolTimelineRow(
-                    row: row,
-                    icon: "terminal",
-                    iconColor: Color(red: 0.54, green: 0.84, blue: 0.48),
-                    label: row.title?.isEmpty == false ? row.title! : "Shell",
-                    fileStyle: nil,
-                    highlightLanguage: "bash"
-                )
-            }
-        case "file_change":
-            if MacPreferences.shared.toolCallVisibility != .hidden {
-                let path = row.title?.isEmpty == false ? row.title! : "File edit"
-                let fStyle = FileTypeStyle.forPath(path)
-                ToolTimelineRow(
-                    row: row,
-                    icon: fStyle.symbol,
-                    iconColor: fStyle.color,
-                    label: path,
-                    fileStyle: fStyle,
-                    highlightLanguage: "diff"
-                )
-            }
-        case "subagent":
-            if MacPreferences.shared.toolCallVisibility != .hidden {
-                ToolTimelineRow(
-                    row: row,
-                    icon: "person.2",
-                    iconColor: Color(red: 0.75, green: 0.58, blue: 0.97),
-                    label: row.title?.isEmpty == false ? row.title! : "Subagent",
-                    fileStyle: nil,
-                    highlightLanguage: nil
-                )
-            }
-        case "checkpoint":
-            CheckpointDividerView(title: row.title)
         case "error":
             ErrorCalloutView(row: row)
+        case "system_notice":
+            SystemNoticeBannerView(row: row)
         default:
-            if combinedBody(for: row).isEmpty {
-                CheckpointDividerView(title: row.title ?? row.itemType)
-            } else {
-                ToolTimelineRow(
-                    row: row,
-                    icon: "wrench.and.screwdriver",
-                    iconColor: .secondary,
-                    label: row.title?.isEmpty == false ? row.title! : row.itemType,
-                    fileStyle: nil,
-                    highlightLanguage: nil
-                )
+            let style = toolVisualStyle(for: row)
+            ToolTimelineRow(
+                row: row,
+                icon: style.icon,
+                iconColor: style.color,
+                label: style.label,
+                fileStyle: style.fileStyle,
+                highlightLanguage: style.language
+            )
+        }
+    }
+}
+
+private struct SystemNoticeBannerView: View {
+    let row: FfiTranscriptRow
+
+    var body: some View {
+        let text = combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Text(text)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 }
@@ -549,15 +1063,17 @@ private struct AssistantMessageView: View, Equatable {
     }
 }
 
-// MARK: - Thinking (Quiet Borderless Disclosure with Word-Wrapped Left Rail)
+// MARK: - Thinking (Collapsed by Default, Quiet One-Line Summary Like Web & agy)
 
 private struct ThinkingDisclosureView: View {
     let row: FfiTranscriptRow
+    var compactOneLine: Bool = false
     @State private var expanded: Bool
 
-    init(row: FfiTranscriptRow) {
+    init(row: FfiTranscriptRow, compactOneLine: Bool = false) {
         self.row = row
-        self._expanded = State(initialValue: row.streaming || MacPreferences.shared.expandThinkingByDefault)
+        self.compactOneLine = compactOneLine
+        self._expanded = State(initialValue: MacPreferences.shared.expandThinkingByDefault)
     }
 
     private var content: String { combinedBody(for: row).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -566,32 +1082,46 @@ private struct ThinkingDisclosureView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
+                guard !content.isEmpty else { return }
                 withAnimation(.easeInOut(duration: 0.14)) {
                     expanded.toggle()
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     if row.streaming {
-                        ProgressView().controlSize(.mini)
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.72)
+                            .frame(width: 12, height: 12)
                     } else {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 10)
+                        Image(systemName: "brain.head.profile")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary.opacity(0.75))
+                            .frame(width: 12)
                     }
-                    Text(row.streaming ? "Thinking…" : "Thought")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    if !expanded, let firstLine = firstNonEmptyLine(of: content) {
+
+                    if let firstLine = firstNonEmptyLine(of: content) {
                         Text(firstLine)
                             .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(expanded ? .primary : .secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                    } else {
+                        Text(row.streaming ? "Thinking…" : "Thought")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
                     }
-                    Spacer(minLength: 0)
+
+                    Spacer(minLength: 4)
+
+                    if !content.isEmpty {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
-                .padding(.vertical, 2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -601,7 +1131,7 @@ private struct ThinkingDisclosureView: View {
                     RoundedRectangle(cornerRadius: 1)
                         .fill(Color(nsColor: .separatorColor).opacity(0.75))
                         .frame(width: 2)
-                        .padding(.leading, 4)
+                        .padding(.leading, 12)
 
                     Text(content)
                         .font(.system(size: max(prefs.proseFontSize - 1, 11)))
@@ -689,7 +1219,12 @@ private struct ToolTimelineRow: View {
                             .truncationMode(.middle)
                     }
 
-                    if !expanded, let preview = firstNonEmptyLine(of: content), preview != label {
+                    if !expanded,
+                       row.itemType != "dynamic_tool",
+                       let preview = firstNonEmptyLine(of: content),
+                       preview != label,
+                       !preview.hasPrefix("{") && !preview.hasPrefix("[")
+                    {
                         Text(preview)
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.tertiary)
@@ -698,6 +1233,12 @@ private struct ToolTimelineRow: View {
                     }
 
                     Spacer(minLength: 4)
+
+                    if let ts = shortRowTimestamp(row.createdAt ?? row.updatedAt) {
+                        Text(ts)
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.quaternary)
+                    }
 
                     if hasBody {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
@@ -969,6 +1510,35 @@ private struct CopyIconButton: View {
         .buttonStyle(.plain)
         .help(copied ? "Copied" : "Copy")
     }
+}
+
+@MainActor
+private enum TranscriptDateFormatters {
+    static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    static let isoStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    static let shortTime: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return f
+    }()
+}
+
+@MainActor
+private func shortRowTimestamp(_ iso: String?) -> String? {
+    guard let iso, !iso.isEmpty else { return nil }
+    guard let date = TranscriptDateFormatters.isoFractional.date(from: iso)
+        ?? TranscriptDateFormatters.isoStandard.date(from: iso)
+    else { return nil }
+    return TranscriptDateFormatters.shortTime.string(from: date)
 }
 
 private func combinedBody(for row: FfiTranscriptRow) -> String {
