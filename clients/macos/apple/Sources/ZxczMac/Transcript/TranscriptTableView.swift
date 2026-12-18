@@ -2,6 +2,21 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+typealias TranscriptMarkdownRenderer = @Sendable (String, String) -> [FfiRenderedBlock]
+
+private enum TranscriptCoreMarkdownBridge {
+    nonisolated static func make(
+        core: T3ClientCore?,
+        custom: TranscriptMarkdownRenderer?
+    ) -> TranscriptMarkdownRenderer {
+        if let custom { return custom }
+        if let core {
+            return { [core] id, text in core.renderMarkdown(itemId: id, markdown: text) }
+        }
+        return { _, _ in [] }
+    }
+}
+
 /// Native AppKit `NSTableView` transcript view with incremental diffable row updates,
 /// persistent O(1) height/render caching, offscreen height estimation, tail-follow pinning,
 /// and a floating jump-to-latest control.
@@ -9,7 +24,7 @@ struct TranscriptTableView: View, Equatable {
     private let rowStore: ThreadRowStore<FfiTranscriptRow>?
     private let staticRows: [FfiTranscriptRow]?
     private let core: T3ClientCore?
-    private let customRenderMarkdown: ((String, String) -> [FfiRenderedBlock])?
+    private let customRenderMarkdown: TranscriptMarkdownRenderer?
     private let highlightedRowId: ExactItemID?
     private let isSecondary: Bool
     private let isThreadRunLive: Bool
@@ -52,7 +67,7 @@ struct TranscriptTableView: View, Equatable {
 
     init(
         rows: [FfiTranscriptRow],
-        renderMarkdown: @escaping (String, String) -> [FfiRenderedBlock],
+        renderMarkdown: @escaping TranscriptMarkdownRenderer,
         highlightedRowId: ExactItemID? = nil,
         isThreadRunLive: Bool = false,
         groupWorkItems: Bool = false
@@ -82,16 +97,10 @@ struct TranscriptTableView: View, Equatable {
         return lhs.rowStore == nil && rhs.rowStore == nil && lhs.staticRows == rhs.staticRows
     }
 
-    private func makeRenderMarkdown() -> (String, String) -> [FfiRenderedBlock] {
-        if let customRenderMarkdown { return customRenderMarkdown }
-        if let core { return { id, text in core.renderMarkdown(itemId: id, markdown: text) } }
-        return { _, _ in [] }
-    }
-
     var body: some View {
         let storeRevision = rowStore?.mutationRevision ?? 0
         let isEmpty = rowStore?.rows.isEmpty ?? (staticRows?.isEmpty ?? true)
-        let renderFn = makeRenderMarkdown()
+        let renderFn = TranscriptCoreMarkdownBridge.make(core: core, custom: customRenderMarkdown)
 
         ZStack(alignment: .bottomTrailing) {
             TranscriptTableRepresentable(
@@ -138,7 +147,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let staticRows: [FfiTranscriptRow]?
     let storeRevision: UInt64
     let style: TranscriptRenderStyle
-    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
+    let renderMarkdown: TranscriptMarkdownRenderer
     let scrollToLatestToken: Int
     let highlightedRowId: ExactItemID?
     let isThreadRunLive: Bool
@@ -336,6 +345,101 @@ private final class TranscriptAsyncPrepState: @unchecked Sendable {
     }
 }
 
+private enum TranscriptAsyncPrepRunner {
+    nonisolated static func enqueue(
+        on prepQueue: DispatchQueue,
+        coordinator: TranscriptTableCoordinator,
+        prepState: TranscriptAsyncPrepState,
+        markdownLock: NSLock,
+        rawHighlights: TranscriptRawHighlightStore,
+        gen: UInt64,
+        flightKey: TranscriptAsyncPrepState.InFlightKey,
+        itemId: String,
+        contentHash: UInt64,
+        isDark: Bool,
+        isAssistant: Bool,
+        highlightLanguage: String?,
+        body: String,
+        renderFn: @escaping TranscriptMarkdownRenderer
+    ) {
+        let work: @Sendable () -> Void = { [weak coordinator] in
+            prepState.lock.lock()
+            let gate = prepState.testGate
+            prepState.lock.unlock()
+            if let gate {
+                gate.wait()
+                gate.signal()
+            }
+
+            let isStillCurrent: @Sendable () -> Bool = {
+                prepState.lock.lock()
+                defer { prepState.lock.unlock() }
+                return prepState.generation == gen && prepState.latestHashByItemId[itemId] == contentHash
+            }
+            let abortAsStale: @Sendable () -> Void = {
+                prepState.lock.lock()
+                prepState.inFlightKeys.remove(flightKey)
+                prepState.staleDiscardCount += 1
+                prepState.lock.unlock()
+            }
+
+            guard isStillCurrent() else { abortAsStale(); return }
+
+            var parsedBlocks: [FfiRenderedBlock]?
+            var highlights: [TranscriptCodeHighlightKey: AttributedString] = [:]
+            let scheme: ColorScheme = isDark ? .dark : .light
+
+            if isAssistant {
+                markdownLock.lock()
+                let blocks = renderFn(itemId, body)
+                markdownLock.unlock()
+                guard isStillCurrent() else { abortAsStale(); return }
+                parsedBlocks = blocks
+                for block in blocks {
+                    if case .codeBlock(let lang, let rawCode) = block {
+                        guard isStillCurrent() else { abortAsStale(); return }
+                        let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(rawCode)
+                        let hk = TranscriptCodeHighlightKey(
+                            language: lang, codeHash: TranscriptRowDiff.hashString(normalized), isDark: isDark
+                        )
+                        if highlights[hk] == nil && rawHighlights.peek(for: hk) == nil {
+                            highlights[hk] = CodeSyntaxHighlighter.highlight(normalized, language: lang, colorScheme: scheme)
+                        }
+                    }
+                }
+            } else {
+                let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(body)
+                let hk = TranscriptCodeHighlightKey(
+                    language: highlightLanguage, codeHash: TranscriptRowDiff.hashString(normalized), isDark: isDark
+                )
+                if rawHighlights.peek(for: hk) == nil {
+                    highlights[hk] = CodeSyntaxHighlighter.highlight(normalized, language: highlightLanguage, colorScheme: scheme)
+                }
+            }
+
+            guard isStillCurrent() else { abortAsStale(); return }
+
+            let payload = TranscriptAsyncPrepState.CompletedPayload(
+                generation: gen, itemId: itemId, contentHash: contentHash, isDark: isDark,
+                blocks: parsedBlocks, highlights: highlights
+            )
+            prepState.lock.lock()
+            prepState.inFlightKeys.remove(flightKey)
+            prepState.completedPayloads.append(payload)
+            let shouldScheduleFlush = !prepState.flushScheduled
+            prepState.flushScheduled = true
+            prepState.lock.unlock()
+
+            if shouldScheduleFlush {
+                DispatchQueue.main.async { [weak coordinator] in
+                    MainActor.assumeIsolated { coordinator?.flushCompletedPreparations() }
+                }
+            }
+        }
+        prepQueue.async(execute: work)
+    }
+}
+
 @MainActor
 final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private static let exactTailWindow = 30
@@ -343,7 +447,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     weak var tableView: NSTableView?
     weak var scrollView: NSScrollView?
-    var renderMarkdown: (String, String) -> [FfiRenderedBlock]
+    var renderMarkdown: TranscriptMarkdownRenderer
     var onPinnedChange: ((Bool) -> Void)?
     var groupWorkItems: Bool = false
     var isThreadRunLive: Bool = false
@@ -411,7 +515,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     init(
         style: TranscriptRenderStyle,
-        renderMarkdown: @escaping (String, String) -> [FfiRenderedBlock],
+        renderMarkdown: @escaping TranscriptMarkdownRenderer,
         heightCache: TranscriptHeightCache? = nil,
         renderCache: TranscriptRenderCache? = nil,
         onPinnedChange: ((Bool) -> Void)? = nil
@@ -1422,82 +1526,22 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         prepState.lock.unlock()
         guard inserted else { return }
 
-        let renderFn = renderMarkdown
-        let rawHighlights = renderCache.rawHighlights
-        prepQueue.async { [weak self, prepState, markdownLock, rawHighlights] in
-            prepState.lock.lock()
-            let gate = prepState.testGate
-            prepState.lock.unlock()
-            if let gate {
-                gate.wait()
-                gate.signal()
-            }
-
-            let isStillCurrent: () -> Bool = {
-                prepState.lock.lock()
-                defer { prepState.lock.unlock() }
-                return prepState.generation == gen && prepState.latestHashByItemId[itemId] == contentHash
-            }
-            let abortAsStale: () -> Void = {
-                prepState.lock.lock()
-                prepState.inFlightKeys.remove(flightKey)
-                prepState.staleDiscardCount += 1
-                prepState.lock.unlock()
-            }
-
-            guard isStillCurrent() else { abortAsStale(); return }
-
-            var parsedBlocks: [FfiRenderedBlock]?
-            var highlights: [TranscriptCodeHighlightKey: AttributedString] = [:]
-            let scheme: ColorScheme = isDark ? .dark : .light
-
-            if isAssistant {
-                markdownLock.lock()
-                let blocks = renderFn(itemId, body)
-                markdownLock.unlock()
-                guard isStillCurrent() else { abortAsStale(); return }
-                parsedBlocks = blocks
-                for block in blocks {
-                    if case .codeBlock(let lang, let rawCode) = block {
-                        guard isStillCurrent() else { abortAsStale(); return }
-                        let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(rawCode)
-                        let hk = TranscriptCodeHighlightKey(
-                            language: lang, codeHash: TranscriptRowDiff.hashString(normalized), isDark: isDark
-                        )
-                        if highlights[hk] == nil && rawHighlights.peek(for: hk) == nil {
-                            highlights[hk] = CodeSyntaxHighlighter.highlight(normalized, language: lang, colorScheme: scheme)
-                        }
-                    }
-                }
-            } else {
-                let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(body)
-                let hk = TranscriptCodeHighlightKey(
-                    language: highlightLanguage, codeHash: TranscriptRowDiff.hashString(normalized), isDark: isDark
-                )
-                if rawHighlights.peek(for: hk) == nil {
-                    highlights[hk] = CodeSyntaxHighlighter.highlight(normalized, language: highlightLanguage, colorScheme: scheme)
-                }
-            }
-
-            guard isStillCurrent() else { abortAsStale(); return }
-
-            let payload = TranscriptAsyncPrepState.CompletedPayload(
-                generation: gen, itemId: itemId, contentHash: contentHash, isDark: isDark,
-                blocks: parsedBlocks, highlights: highlights
-            )
-            prepState.lock.lock()
-            prepState.inFlightKeys.remove(flightKey)
-            prepState.completedPayloads.append(payload)
-            let shouldScheduleFlush = !prepState.flushScheduled
-            prepState.flushScheduled = true
-            prepState.lock.unlock()
-
-            if shouldScheduleFlush {
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated { self?.flushCompletedPreparations() }
-                }
-            }
-        }
+        TranscriptAsyncPrepRunner.enqueue(
+            on: prepQueue,
+            coordinator: self,
+            prepState: prepState,
+            markdownLock: markdownLock,
+            rawHighlights: renderCache.rawHighlights,
+            gen: gen,
+            flightKey: flightKey,
+            itemId: itemId,
+            contentHash: contentHash,
+            isDark: isDark,
+            isAssistant: isAssistant,
+            highlightLanguage: highlightLanguage,
+            body: body,
+            renderFn: renderMarkdown
+        )
     }
 
     func flushCompletedPreparations() {

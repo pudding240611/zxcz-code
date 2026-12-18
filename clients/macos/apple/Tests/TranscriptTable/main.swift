@@ -94,24 +94,40 @@ private func makeRow(
     )
 }
 
-private func fixtureRenderMarkdown(core: T3ClientCore, itemId: String, text: String) -> [FfiRenderedBlock] {
-    if text.hasPrefix("```stream:") {
-        return [.codeBlock(language: "swift", code: String(text.dropFirst(10)))]
+private enum FixtureMarkdown {
+    nonisolated static func render(core: T3ClientCore, itemId: String, text: String) -> [FfiRenderedBlock] {
+        if text.hasPrefix("```stream:") {
+            return [.codeBlock(language: "swift", code: String(text.dropFirst(10)))]
+        }
+        if text.hasPrefix("```crlf") {
+            return [.codeBlock(language: "swift", code: "let a = 1\r\nlet b = 2\r\nlet c = 3")]
+        }
+        if text.contains("```tabcjk") {
+            let code = "\t\t\tfunc\t中文代码测试函数名称很长很长() -> String\n\t\t\treturn \"🚀中文测试宽字符对齐验证\"\n// LAST_LINE_VISIBLE"
+            return [.codeBlock(language: "swift", code: code)]
+        }
+        return core.renderMarkdown(itemId: itemId, markdown: text)
     }
-    if text.hasPrefix("```crlf") {
-        return [.codeBlock(language: "swift", code: "let a = 1\r\nlet b = 2\r\nlet c = 3")]
+
+    nonisolated static func makeRenderer(core: T3ClientCore) -> TranscriptMarkdownRenderer {
+        { [core] id, text in render(core: core, itemId: id, text: text) }
     }
-    if text.contains("```tabcjk") {
-        let code = "\t\t\tfunc\t中文代码测试函数名称很长很长() -> String\n\t\t\treturn \"🚀中文测试宽字符对齐验证\"\n// LAST_LINE_VISIBLE"
-        return [.codeBlock(language: "swift", code: code)]
+
+    nonisolated static func makeRecordingRenderer(
+        recorder: LockedStringList,
+        base: @escaping TranscriptMarkdownRenderer
+    ) -> TranscriptMarkdownRenderer {
+        { [recorder] id, text in
+            recorder.append(id)
+            return base(id, text)
+        }
     }
-    return core.renderMarkdown(itemId: itemId, markdown: text)
 }
 
 @MainActor
 private func runCacheAndEstimationChecks(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock],
+    renderMd: @escaping TranscriptMarkdownRenderer,
     strictBenchmark: Bool
 ) {
     // 1. TranscriptLRUCache weak-prev deallocation + O(1) incremental eviction & invalidation.
@@ -191,7 +207,7 @@ private func runCacheAndEstimationChecks(
         _ = TranscriptRowRenderer.firstNonEmptyLine(of: largeCommandLog)
     }
     let previewElapsedMs = (CFAbsoluteTimeGetCurrent() - previewStart) * 1_000.0
-    log(String(format: "firstNonEmptyLine x1,000 on 8,000-line log: %.2fms (%d chars scanned)", previewElapsedMs, TranscriptRowRenderer.lastPreviewScanChars))
+    log("firstNonEmptyLine x1,000 on 8,000-line log: \(String(format: "%.2f", previewElapsedMs))ms (\(TranscriptRowRenderer.lastPreviewScanChars) chars scanned)")
     if strictBenchmark {
         check(previewElapsedMs < 50.0, "Strict benchmark: preview scan took \(previewElapsedMs)ms")
     }
@@ -233,7 +249,7 @@ private func runCacheAndEstimationChecks(
 @MainActor
 private func runCoreTableLifecycleChecks(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock],
+    renderMd: @escaping TranscriptMarkdownRenderer,
     strictBenchmark: Bool
 ) {
     // 2. Build a realistic 2,000-row conversation (400-line tool logs, real Markdown, CJK prose, fenced code blocks).
@@ -315,7 +331,7 @@ private func runCoreTableLifecycleChecks(
     let markdownRenderedIds = LockedStringList()
     let coordinator = TranscriptTableCoordinator(
         style: baseStyle,
-        renderMarkdown: { id, text in markdownRenderedIds.append(id); return renderMd(id, text) },
+        renderMarkdown: FixtureMarkdown.makeRecordingRenderer(recorder: markdownRenderedIds, base: renderMd),
         heightCache: sharedHeightCache,
         renderCache: sharedRenderCache
     )
@@ -372,7 +388,7 @@ private func runCoreTableLifecycleChecks(
     let revisitRenderedIds = LockedStringList()
     let revisitCoordinator = TranscriptTableCoordinator(
         style: baseStyle,
-        renderMarkdown: { id, text in revisitRenderedIds.append(id); return renderMd(id, text) },
+        renderMarkdown: FixtureMarkdown.makeRecordingRenderer(recorder: revisitRenderedIds, base: renderMd),
         heightCache: sharedHeightCache,
         renderCache: sharedRenderCache
     )
@@ -712,10 +728,13 @@ private func runCoreTableLifecycleChecks(
             check(regionWarmMedian < 16.67 && regionWarmP95 < 16.67,
                   "Strict benchmark: warm 2,000-row scroll at y=\(Int(regionStart)) median (\(String(format: "%.2f", regionWarmMedian))ms) and p95 (\(String(format: "%.2f", regionWarmP95))ms) must stay <16.67ms")
         }
-        log(String(
-            format: "2,000-row scroll region y=%.0f (-O, display=%@): cold median=%.2fms p95=%.2fms avg=%.2fms (%d off-main parses), warm median=%.2fms p95=%.2fms avg=%.2fms (0 parses)",
-            regionStart, hasDisplay ? "window" : "headless", regionColdMedian, regionColdP95, regionColdAvg, regionColdParses, regionWarmMedian, regionWarmP95, regionWarmAvg
-        ))
+        log(
+            "2,000-row scroll region y=\(Int(regionStart)) (-O, display=\(hasDisplay ? "window" : "headless")): " +
+            "cold median=\(String(format: "%.2f", regionColdMedian))ms p95=\(String(format: "%.2f", regionColdP95))ms " +
+            "avg=\(String(format: "%.2f", regionColdAvg))ms (\(regionColdParses) off-main parses), " +
+            "warm median=\(String(format: "%.2f", regionWarmMedian))ms p95=\(String(format: "%.2f", regionWarmP95))ms " +
+            "avg=\(String(format: "%.2f", regionWarmAvg))ms (0 parses)"
+        )
     }
 
     // 14. Disjoint thread switch resets tail-follow and clears expandedOverrides & stickyExpandedThinkingIds.
@@ -818,7 +837,7 @@ private func runCoreTableLifecycleChecks(
     }
     check(TranscriptRowDiff.visualFallbackCompareCount == fallbackComparesBeforeDiff,
           "Main-actor apply on 2,000 digest-tagged rows must perform 0 full-string fallback comparisons, got \(TranscriptRowDiff.visualFallbackCompareCount - fallbackComparesBeforeDiff)")
-    log(String(format: "2,000-row decoded snapshot apply via contentDigest: best=%.3fms (0 fallback string compares)", bestDiffMs))
+    log("2,000-row decoded snapshot apply via contentDigest: best=\(String(format: "%.3f", bestDiffMs))ms (0 fallback string compares)")
     if strictBenchmark {
         check(bestDiffMs < 15.0, "Strict benchmark: main-actor apply took \(bestDiffMs)ms")
     }
@@ -912,7 +931,7 @@ private func runCoreTableLifecycleChecks(
 @MainActor
 private func runCellLayoutAndLegacyScrollerChecks(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+    renderMd: @escaping TranscriptMarkdownRenderer
 ) {
     // 11. CRLF line counting & non-wrapping tab+CJK layout + scroll-offset reset on cell reuse.
     check(TranscriptRowRenderer.lineCount(of: "a\r\nb\r\nc") == 3, "CRLF must count as 3 lines")
@@ -1014,7 +1033,7 @@ private func runCellLayoutAndLegacyScrollerChecks(
 @MainActor
 private func runZeroFrameAndInPlaceStreamingChecks(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+    renderMd: @escaping TranscriptMarkdownRenderer
 ) {
     // 17. Zero-frame makeNSView lifecycle defers initial measurement until first nonzero width (never measures at fallback 780pt).
     let sixtyRows = (0..<60).map { i in
@@ -1033,7 +1052,7 @@ private func runZeroFrameAndInPlaceStreamingChecks(
     zeroScroll.documentView = zeroTable
     let zeroCoordinator = TranscriptTableCoordinator(
         style: baseStyle,
-        renderMarkdown: { id, text in zeroFrameRenderedIds.append(id); return renderMd(id, text) },
+        renderMarkdown: FixtureMarkdown.makeRecordingRenderer(recorder: zeroFrameRenderedIds, base: renderMd),
         heightCache: zeroFrameHeightCache,
         renderCache: zeroFrameRenderCache
     )
@@ -1157,7 +1176,7 @@ private func runZeroFrameAndInPlaceStreamingChecks(
 @MainActor
 private func runCrossSessionIsolationCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+    renderMd: @escaping TranscriptMarkdownRenderer
 ) {
         let crossHeightCache = TranscriptHeightCache()
         let crossRenderCache = TranscriptRenderCache()
@@ -1224,7 +1243,7 @@ private func runCrossSessionIsolationCheck(
 @MainActor
 private func runHighlightEvictionCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+    renderMd: @escaping TranscriptMarkdownRenderer
 ) {
         let evictHeightCache = TranscriptHeightCache()
         let evictRenderCache = TranscriptRenderCache(maxRows: 64, maxCodeBlocks: 32)
@@ -1290,7 +1309,7 @@ private func runHighlightEvictionCheck(
 @MainActor
 private func runColdOpenLargeAssistantCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+    renderMd: @escaping TranscriptMarkdownRenderer
 ) {
         let largeAssistantBody = (0..<600).map { "Paragraph \($0): detailed technical analysis of incremental table layout and offscreen estimation." }.joined(separator: "\n")
         check(largeAssistantBody.utf8.count > 40_000, "Expected >40KB assistant fixture body")
@@ -1333,7 +1352,7 @@ private func runColdOpenLargeAssistantCheck(
 @MainActor
 private func runNonQuadraticStreamingCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+    renderMd: @escaping TranscriptMarkdownRenderer
 ) {
         let streamRenderCache = TranscriptRenderCache()
         let streamHeightCache = TranscriptHeightCache()
@@ -1403,7 +1422,7 @@ private func runNonQuadraticStreamingCheck(
 @MainActor
 private func runThreadRowStoreDeltaCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+    renderMd: @escaping TranscriptMarkdownRenderer
 ) {
         let rowStore = ThreadRowStore<FfiTranscriptRow>()
         var deltaRows: [FfiTranscriptRow] = []
@@ -1469,7 +1488,7 @@ private func runThreadRowStoreDeltaCheck(
 @MainActor
 private func runWorkGroupSubagentAndHighlightCheck(
     baseStyle: TranscriptRenderStyle,
-    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+    renderMd: @escaping TranscriptMarkdownRenderer
 ) {
     var rawRows: [FfiTranscriptRow] = [
         makeRow(position: 0, id: "wg-u1", type: "user_message", text: "Run tests and check subagent."),
@@ -1584,9 +1603,7 @@ MainActor.assumeIsolated {
         isDark: true, accentPreset: .fox, proseFontSize: 13.5, codeFontSize: 12.0,
         expandThinkingByDefault: false, showCodeLineNumbers: true
     )
-    let renderMd: (String, String) -> [FfiRenderedBlock] = { id, text in
-        fixtureRenderMarkdown(core: core, itemId: id, text: text)
-    }
+    let renderMd = FixtureMarkdown.makeRenderer(core: core)
 
     runCacheAndEstimationChecks(baseStyle: baseStyle, renderMd: renderMd, strictBenchmark: strictBenchmark)
     runCoreTableLifecycleChecks(baseStyle: baseStyle, renderMd: renderMd, strictBenchmark: strictBenchmark)

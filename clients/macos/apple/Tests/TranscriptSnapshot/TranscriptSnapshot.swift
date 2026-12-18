@@ -40,7 +40,7 @@ private enum TranscriptSnapshot: ComponentSnapshot {
 
         let view = TranscriptTableView(
             rows: rows,
-            renderMarkdown: { id, md in core.renderMarkdown(itemId: id, markdown: md) }
+            renderMarkdown: Self.makeMarkdownRenderer(core: core)
         )
         let (window, hostView) = host(view, size: NSSize(width: 860, height: 680))
         defer { window.close() }
@@ -53,6 +53,10 @@ private enum TranscriptSnapshot: ComponentSnapshot {
             return expectedWords.allSatisfy { text.contains($0) } ? result : nil
         }
         try writePNG(image, to: outputPath)
+    }
+
+    nonisolated private static func makeMarkdownRenderer(core: T3ClientCore) -> @Sendable (String, String) -> [FfiRenderedBlock] {
+        { [core] id, md in core.renderMarkdown(itemId: id, markdown: md) }
     }
 
     private static func row(
