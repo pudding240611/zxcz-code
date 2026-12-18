@@ -72,6 +72,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var recordedDiffRequests: [String] = []
     private var recordedRuntimeModeEdits: [(threadId: String, mode: String)] = []
     private var recordedModelEffortEdits: [(threadId: String, model: String)] = []
+    private var recordedDeletedThreads: [String] = []
     var savedDrafts: [String: String] { recordsLock.withLock { storedDrafts } }
     var draftSaveCount: Int { recordsLock.withLock { recordedDraftSaveCount } }
     var draftSavesOnMain: Int { recordsLock.withLock { recordedDraftSavesOnMain } }
@@ -81,6 +82,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var diffRequests: [String] { recordsLock.withLock { recordedDiffRequests } }
     var runtimeModeEdits: [(threadId: String, mode: String)] { recordsLock.withLock { recordedRuntimeModeEdits } }
     var modelEffortEdits: [(threadId: String, model: String)] { recordsLock.withLock { recordedModelEffortEdits } }
+    var deletedThreads: [String] { recordsLock.withLock { recordedDeletedThreads } }
     func setDraftSaveGate(_ gate: Gate?) { recordsLock.withLock { draftSaveGate = gate } }
     func enqueueDraftSaveStep(gate: Gate?, fail: Bool) {
         recordsLock.withLock { scriptedDraftSaves.append((gate: gate, fail: fail)) }
@@ -205,6 +207,9 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         reasoningEffort: String?
     ) throws {
         recordsLock.withLock { recordedModelEffortEdits.append((threadId: threadId, model: model)) }
+    }
+    override func deleteThread(environmentId: String, threadId: String) throws {
+        recordsLock.withLock { recordedDeletedThreads.append("\(environmentId):\(threadId)") }
     }
     override func prepareThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
         reserved.append(threadId)
@@ -1584,6 +1589,56 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await drainObserver()
     precondition(gateStore.selectedThreadId == "t2" && gateStore.secondaryThreadId == "t1")
     precondition(compactSession == .secondary && !gateStore.isSwitchingPrimaryThread)
+
+    // 4. Clicking the current second session in the sidebar also cancels an in-flight
+    //    secondary thread switch so the pending secondary thread cannot replace it.
+    let secLoadGate = Gate()
+    gateCore.setDraftLoadGate(secLoadGate)
+    let pendingSecondaryTask = gateStore.selectSecondaryThread("t3")!
+    await secLoadGate.waitUntilStarted()
+    precondition(gateStore.isSwitchingSecondaryThread && gateStore.displayedSecondaryThreadId == "t3")
+    precondition(gateStore.secondaryThreadId == "t1")
+
+    let refocusSecondTask = gateStore.selectSidebarThread("t1", onSelectSecondSession: {
+        compactSession = .secondary
+        selectedSecondCount += 1
+    })
+    precondition(refocusSecondTask == nil && selectedSecondCount == 2)
+    precondition(!gateStore.isSwitchingSecondaryThread && gateStore.displayedSecondaryThreadId == "t1")
+
+    secLoadGate.finish()
+    await pendingSecondaryTask.value
+    await drainObserver()
+    precondition(gateStore.secondaryThreadId == "t1" && !gateStore.isSwitchingSecondaryThread)
+
+    // 5. Deleting the old thread while switching to a distinct thread preserves the pending destination,
+    //    whereas deleting the pending destination cancels the switch without clearing the current thread.
+    let deleteRaceLoadGate = Gate()
+    gateCore.setDraftLoadGate(deleteRaceLoadGate)
+    let switchToT3 = gateStore.selectThread("t3")!
+    await deleteRaceLoadGate.waitUntilStarted()
+    precondition(gateStore.selectedThreadId == "t2" && gateStore.displayedSelectedThreadId == "t3")
+
+    try await gateStore.deleteThread("t2")
+    precondition(gateCore.deletedThreads == ["A:t2"])
+    precondition(gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t3")
+
+    deleteRaceLoadGate.finish()
+    await switchToT3.value
+    precondition(gateStore.selectedThreadId == "t3" && !gateStore.isSwitchingPrimaryThread)
+
+    await gateStore.selectSecondaryThread(nil)?.value
+    let deleteDestLoadGate = Gate()
+    gateCore.setDraftLoadGate(deleteDestLoadGate)
+    let switchToDeletedT1 = gateStore.selectThread("t1")!
+    await deleteDestLoadGate.waitUntilStarted()
+    precondition(gateStore.selectedThreadId == "t3" && gateStore.displayedSelectedThreadId == "t1")
+
+    try await gateStore.deleteThread("t1")
+    precondition(!gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t3")
+    deleteDestLoadGate.finish()
+    await switchToDeletedT1.value
+    precondition(gateStore.selectedThreadId == "t3" && !gateStore.isSwitchingPrimaryThread)
     gateStore.disconnect()
 }
 

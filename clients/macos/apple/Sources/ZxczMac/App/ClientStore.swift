@@ -149,6 +149,12 @@ final class ClientStore {
     private(set) var composer = ComposerDraftState()
     private(set) var primaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryThreadId: String?
+    private(set) var pendingSecondaryThreadId: String??
+    var isSwitchingSecondaryThread: Bool { pendingSecondaryThreadId != nil }
+    var displayedSecondaryThreadId: String? {
+        if let pending = pendingSecondaryThreadId { return pending }
+        return secondaryThreadId
+    }
     private(set) var secondaryThread: FfiThreadDetailViewModel?
     let secondaryThreadRows = ThreadRowStore<FfiTranscriptRow>()
     var secondaryThreadRowIndexCount: Int { secondaryThreadRows.indexCount }
@@ -458,6 +464,7 @@ final class ClientStore {
         primaryAttachments.reset()
         secondaryVisitId = nil
         secondaryThreadId = nil
+        pendingSecondaryThreadId = nil
         secondaryThread = nil
         secondaryDraftDebouncer.cancel()
         secondaryThreadRows.clear()
@@ -538,11 +545,18 @@ final class ClientStore {
         pendingSelectedThreadId = nil
     }
 
+    func cancelPendingSecondarySelection() {
+        guard pendingSecondaryThreadId != nil else { return }
+        secondarySelectionToken &+= 1
+        pendingSecondaryThreadId = nil
+    }
+
     @discardableResult
     func selectSidebarThread(_ threadId: String?, onSelectSecondSession: () -> Void) -> Task<Void, Never>? {
         mainDestination = .chat
         if let threadId, threadId == secondaryThreadId {
             cancelPendingPrimarySelection()
+            cancelPendingSecondarySelection()
             onSelectSecondSession()
             return nil
         }
@@ -656,6 +670,7 @@ final class ClientStore {
         guard let environment = activeProfile?.environmentId else { return nil }
         if secondaryThreadId == threadId {
             secondarySelectionToken &+= 1
+            pendingSecondaryThreadId = nil
             return nil
         }
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
@@ -669,7 +684,13 @@ final class ClientStore {
         let generation = connectionGeneration
         secondarySelectionToken &+= 1
         let token = secondarySelectionToken
+        pendingSecondaryThreadId = .some(threadId)
         return Task { @MainActor in
+            defer {
+                if self.connectionGeneration == generation, self.secondarySelectionToken == token {
+                    self.pendingSecondaryThreadId = nil
+                }
+            }
             @MainActor func canStillSelect() -> Bool {
                 guard self.connectionGeneration == generation,
                       self.secondarySelectionToken == token,
@@ -721,6 +742,7 @@ final class ClientStore {
                 let visit = open.visitId()
                 self.secondaryVisitId = visit
                 self.secondaryThreadId = threadId
+                self.pendingSecondaryThreadId = nil
                 self.secondaryThread = nil
                 self.secondaryThreadRows.clear()
                 if let origin, let recovered = self.unpersistedDraftsByOrigin[origin] {

@@ -171,15 +171,25 @@ extension ClientStore {
 
     func deleteThread(_ threadId: String) async throws {
         guard let env = activeProfile?.environmentId else { return }
+        let generation = connectionGeneration
         let core = self.core
         try await Task.detached(priority: .userInitiated) {
             try core.deleteThread(environmentId: env, threadId: threadId)
         }.value
-        if selectedThreadId == threadId || displayedSelectedThreadId == threadId {
-            selectThread(nil)
+        guard connectionGeneration == generation, activeProfile?.environmentId == env else { return }
+        if displayedSelectedThreadId == threadId {
+            if selectedThreadId == threadId {
+                selectThread(nil)
+            } else {
+                cancelPendingPrimarySelection()
+            }
         }
-        if secondaryThreadId == threadId {
-            selectSecondaryThread(nil)
+        if displayedSecondaryThreadId == threadId {
+            if secondaryThreadId == threadId {
+                selectSecondaryThread(nil)
+            } else {
+                cancelPendingSecondarySelection()
+            }
         }
     }
 
