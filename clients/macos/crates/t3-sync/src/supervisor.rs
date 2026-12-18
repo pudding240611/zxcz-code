@@ -28,6 +28,11 @@ const CACHE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const RENEW_BEFORE_EXPIRY_SECS: i64 = 300;
 const INITIAL_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
+const HANDSHAKE_TRANSIENT_RETRY_DELAYS: [Duration; 2] = [
+    Duration::from_millis(250),
+    Duration::from_millis(600),
+];
+const SHORT_SESSION_THRESHOLD: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -426,12 +431,30 @@ async fn establish_connection(
         }
     };
 
-    let gateway_headers = auth.ws_gateway_headers(&ws_url);
-    let mut cfg = ConnectConfig::new(ws_url.to_string());
-    cfg.extra_headers = gateway_headers;
-
     set_conn_state(state, ev_tx, ConnectionState::Handshaking).await;
-    let conn = RpcConnection::connect(cfg).await?;
+    let mut current_ws_url = ws_url;
+    let mut retry_idx = 0usize;
+    let conn = loop {
+        let mut cfg = ConnectConfig::new(current_ws_url.to_string());
+        cfg.extra_headers = auth.ws_gateway_headers(&current_ws_url);
+        match RpcConnection::connect(cfg).await {
+            Ok(conn) => break conn,
+            Err(err)
+                if err.is_transient_transport()
+                    && retry_idx < HANDSHAKE_TRANSIENT_RETRY_DELAYS.len() =>
+            {
+                // Fake-IP TUN proxies and Cloudflare edge hops occasionally reset the initial TCP/TLS
+                // handshake with EPIPE (Broken pipe) or ECONNRESET. Retry briefly with a fresh WS
+                // ticket before surfacing a reconnect backoff to the UI.
+                let delay = HANDSHAKE_TRANSIENT_RETRY_DELAYS[retry_idx];
+                retry_idx += 1;
+                tracing::info!(attempt = retry_idx, error = %err, "transient websocket handshake error; retrying");
+                tokio::time::sleep(delay).await;
+                current_ws_url = auth.resolve_ws_url(&creds.access_token, signer_ref).await?;
+            }
+            Err(err) => return Err(SyncError::Proto(err)),
+        }
+    };
 
     let mut cfg_stream = conn
         .subscribe_raw(
@@ -444,27 +467,31 @@ async fn establish_connection(
         .await?;
 
     let mut config_store = ServerConfigStore::default();
-    let (env_id, server_version) = loop {
-        let Some(item) = cfg_stream.next().await else {
-            return Err(SyncError::Proto(ProtoError::Closed));
-        };
-        let ev = ServerConfigStreamEvent::from_raw(item?)?;
-        config_store.apply_event(&ev);
-        if let ServerConfigStreamEvent::Snapshot { config, .. } = ev {
-            if !creds.expected_environment_id.is_empty()
-                && config.environment.environment_id != creds.expected_environment_id
-            {
-                return Err(SyncError::Auth(AuthError::InvalidResponse(format!(
-                    "environmentId mismatch: expected {}, got {}",
-                    creds.expected_environment_id, config.environment.environment_id
-                ))));
+    let (env_id, server_version) = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let Some(item) = cfg_stream.next().await else {
+                return Err(SyncError::Proto(ProtoError::Closed));
+            };
+            let ev = ServerConfigStreamEvent::from_raw(item?)?;
+            config_store.apply_event(&ev);
+            if let ServerConfigStreamEvent::Snapshot { config, .. } = ev {
+                if !creds.expected_environment_id.is_empty()
+                    && config.environment.environment_id != creds.expected_environment_id
+                {
+                    return Err(SyncError::Auth(AuthError::InvalidResponse(format!(
+                        "environmentId mismatch: expected {}, got {}",
+                        creds.expected_environment_id, config.environment.environment_id
+                    ))));
+                }
+                return Ok((
+                    config.environment.environment_id,
+                    config.environment.server_version,
+                ));
             }
-            break (
-                config.environment.environment_id,
-                config.environment.server_version,
-            );
         }
-    };
+    })
+    .await
+    .map_err(|_| SyncError::Proto(ProtoError::Transport("server config handshake timed out after 20s".to_string())))??;
 
     Ok(EstablishedConnection {
         conn,
@@ -591,6 +618,7 @@ async fn run_supervisor(
                 });
 
                 // Run the active session until socket drop, reconnect request, or shutdown.
+                let session_started = Instant::now();
                 let outcome = run_connected_session(
                     &conn,
                     &mut ctrl_rx,
@@ -600,6 +628,7 @@ async fn run_supervisor(
                     &threads,
                 )
                 .await;
+                let session_duration = session_started.elapsed();
 
                 cfg_task.abort();
                 telemetry_task.abort();
@@ -621,17 +650,45 @@ async fn run_supervisor(
                         break 'outer;
                     }
                     SessionEnd::Reconnect(reason) => {
-                        attempt = 1;
+                        let is_manual = reason == "manual reconnect";
+                        attempt = 0;
                         set_conn_state(
                             &state,
                             &ev_tx,
                             ConnectionState::Reconnecting {
-                                attempt,
+                                attempt: 1,
                                 backoff_ms: INITIAL_BACKOFF_MS,
                                 reason,
                             },
                         )
                         .await;
+                        if !is_manual && session_duration < SHORT_SESSION_THRESHOLD {
+                            let sleep = tokio::time::sleep(Duration::from_millis(INITIAL_BACKOFF_MS));
+                            tokio::pin!(sleep);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut sleep => break,
+                                    msg = next_control(&mut ctrl_rx, &mut shutdown_rx) => {
+                                        match msg {
+                                            Some(ControlMsg::Shutdown) | None => {
+                                                set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
+                                                break 'outer;
+                                            }
+                                            Some(ControlMsg::ReconnectNow) => break,
+                                            Some(ControlMsg::SelectThread { slot, visit, target }) => {
+                                                apply_selection(&threads[slot], &ev_tx, &visit, target, || ()).await;
+                                            }
+                                            Some(ControlMsg::CallRpc { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
+                                            }
+                                            Some(ControlMsg::OpenStream { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -934,7 +991,12 @@ impl<'a> ThreadSubscription<'a> {
         }
     }
 
-    async fn apply(&mut self, conn: &RpcConnection, ev_tx: &mpsc::Sender<SupervisorEvent>, next: Option<Result<Box<RawValue>, ProtoError>>) {
+    async fn apply(
+        &mut self,
+        conn: &RpcConnection,
+        ev_tx: &mpsc::Sender<SupervisorEvent>,
+        next: Option<Result<Box<RawValue>, ProtoError>>,
+    ) -> Option<String> {
         match next {
             Some(Ok(raw)) => {
                 match ThreadStreamItem::from_raw(raw) {
@@ -965,14 +1027,21 @@ impl<'a> ThreadSubscription<'a> {
                         self.subscribe(conn, ev_tx, true).await;
                     }
                 }
+                None
+            }
+            Some(Err(err)) if err.is_transient_transport() => {
+                self.stream = None;
+                Some(format!("thread stream transport error: {err}"))
             }
             Some(Err(err)) => {
                 self.stream = None;
                 self.mark_error(err.to_string()).await;
+                None
             }
             None => {
                 self.stream = None;
                 self.mark_error("Conversation stream closed.".into()).await;
+                None
             }
         }
     }
@@ -1090,8 +1159,16 @@ async fn run_connected_session(
                 }
             }
 
-            item = primary.next() => primary.apply(conn, ev_tx, item).await,
-            item = secondary.next() => secondary.apply(conn, ev_tx, item).await,
+            item = primary.next() => {
+                if let Some(reason) = primary.apply(conn, ev_tx, item).await {
+                    return SessionEnd::Reconnect(reason);
+                }
+            }
+            item = secondary.next() => {
+                if let Some(reason) = secondary.apply(conn, ev_tx, item).await {
+                    return SessionEnd::Reconnect(reason);
+                }
+            }
 
             ctrl = next_control(ctrl_rx, shutdown_rx) => {
                 match ctrl {

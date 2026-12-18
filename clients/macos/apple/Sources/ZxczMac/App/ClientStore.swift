@@ -63,6 +63,10 @@ final class ClientStore {
     private(set) var connectionGeneration = UUID()
     private var credentialWarning: String?
 
+    var onSidebarUpdated: (@MainActor (FfiSidebarViewModel) -> Void)?
+    var onLiveEnvironmentConnected: (@MainActor (String) -> Void)?
+    var onServerTimeZoneUpdated: (@MainActor (String?) -> Void)?
+    var serverTimeZone: String?
     var profiles: [FfiServerProfile] = []
     var activeProfile: FfiServerProfile?
     var connectionState: FfiConnectionState = .disconnected
@@ -107,6 +111,11 @@ final class ClientStore {
     var newThreadDefaultProjectId: String? = nil
     var showNewProjectSheet: Bool = false
     var showCommandPalette: Bool = false
+    var showQuickSwitcher: Bool = false
+    var showApprovalsInbox: Bool = false
+    var showMultiModelSheet: Bool = false
+    var showGridMonitor: Bool = false
+    var showTranscriptFind: Bool = false
     var showDiffInspector: Bool = false
     var showControlCenter: Bool = false
     var controlCenterTab: ControlCenterTab = .quota
@@ -163,12 +172,27 @@ final class ClientStore {
         return serverSettingsEnvironmentId == environmentId && serverSettingsJson != nil
     }
 
+    var preferredDefaultRuntimeMode: String {
+        guard hasLoadedServerSettingsForActiveProfile else { return "approval-required" }
+        let mode = decodedServerSettings.string("defaultRuntimeMode", fallback: "approval-required")
+        switch mode {
+        case "approval-required", "auto-accept-edits", "auto", "full-access":
+            return mode
+        default:
+            return "approval-required"
+        }
+    }
+
     var canWriteServerSettings: Bool {
         sessionPermissions?.contains("settings:write") == true
     }
 
     var canEditServerSettings: Bool {
         isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && canWriteServerSettings
+    }
+
+    var canManageServerProviders: Bool {
+        isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && (sessionPermissions?.contains("providers:manage") == true)
     }
 
     var serverSettingsWriteDisabledReason: String? {
@@ -202,17 +226,21 @@ final class ClientStore {
     }
 
     #if canImport(Security)
-    convenience init(core: T3ClientCore) throws { try self.init(core: core, credentials: .system) }
+    convenience init(core: T3ClientCore, autoConnectFirstProfile: Bool = true) throws {
+        try self.init(core: core, credentials: .system, autoConnectFirstProfile: autoConnectFirstProfile)
+    }
     #endif
 
-    init(core: T3ClientCore, credentials: LoginKeychainStore) throws {
+    init(core: T3ClientCore, credentials: LoginKeychainStore, autoConnectFirstProfile: Bool = true) throws {
         self.core = core
         self.credentials = credentials
         profiles = try core.listProfiles()
-        if let first = profiles.first {
-            connectProfile(first)
-        } else {
-            showPairingSheet = true
+        if autoConnectFirstProfile {
+            if let first = profiles.first {
+                connectProfile(first)
+            } else {
+                showPairingSheet = true
+            }
         }
     }
 
@@ -350,6 +378,8 @@ final class ClientStore {
         proposalsRequest = nil
         threadArchive = nil
         showNewThreadSheet = false
+        showMultiModelSheet = false
+        showGridMonitor = false
         showCommandPalette = false
         showControlCenter = false
         showDiffInspector = false
@@ -368,6 +398,8 @@ final class ClientStore {
         serverSettingsError = nil
         isRefreshingProviders = false
         sessionPermissions = nil
+        serverTimeZone = nil
+        onServerTimeZoneUpdated?(nil)
         core.disconnect()
     }
 
@@ -409,6 +441,25 @@ final class ClientStore {
         endConnection()
     }
 
+    func shutdownDedicatedStore() {
+        endConnection()
+    }
+
+    func removeProfile(_ profile: FfiServerProfile) {
+        if activeProfile?.environmentId == profile.environmentId {
+            endConnection()
+        }
+        do {
+            try core.deleteProfile(environmentId: profile.environmentId)
+            profiles = try core.listProfiles()
+            if let slot = profile.credentialSlot {
+                credentials.remove(slot)
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
     @discardableResult
     func selectThread(_ threadId: String?) -> Task<Void, Never>? {
         guard let environment = activeProfile?.environmentId else { return nil }
@@ -434,23 +485,23 @@ final class ClientStore {
                 try core.openPreparedThread(open: open)
                 if let seen { try core.dispatchPreparedThreadAction(action: seen) }
             }) { result in
-                if self.selectedVisitId == visit, case .failure(let error) = result { self.errorBanner = error.localizedDescription }
+                if self.selectedVisitId == visit, case .failure(let error) = result { self.errorBanner = Self.friendlyError(error) }
             }
         } catch {
-            errorBanner = error.localizedDescription
+            errorBanner = Self.friendlyError(error)
             return nil
         }
     }
 
     @discardableResult
-    func selectSecondaryThread(_ threadId: String?) -> Task<Void, Never>? {
+    func selectSecondaryThread(_ threadId: String?, allowUnlisted: Bool = false) -> Task<Void, Never>? {
         guard let environment = activeProfile?.environmentId, secondaryThreadId != threadId,
               saveEditedDraft(secondary: true) else { return nil }
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
         if let origin {
             guard canActInSecondary, sidebar.status == .live, selectedThreadId != origin.thread,
                   !composer.hasPendingSubmission(for: origin),
-                  sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived }) else { return nil }
+                  (allowUnlisted || sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived })) else { return nil }
         }
         do {
             let draft = try threadId.flatMap { try core.loadDraft(environmentId: environment, threadId: $0) } ?? ""
@@ -466,11 +517,11 @@ final class ClientStore {
             secondaryError = nil
             return perform(on: connectionGeneration, { [core] in try core.openPreparedThread(open: open) }) { result in
                 if self.secondaryVisitId == visit, case .failure(let error) = result {
-                    self.secondaryError = error.localizedDescription
+                    self.secondaryError = Self.friendlyError(error)
                 }
             }
         } catch {
-            secondaryError = error.localizedDescription
+            secondaryError = Self.friendlyError(error)
             return nil
         }
     }
@@ -514,9 +565,13 @@ final class ClientStore {
         edit(thread, .setModel(providerInstanceId: providerInstanceId, driver: driver, model: model))
     }
 
-    func setActiveThreadInteractionMode(_ mode: String) {
-        guard let thread = selectedThreadId else { return }
+    func setThreadInteractionMode(_ mode: String, secondary: Bool = false) {
+        guard let thread = secondary ? secondaryThreadId : selectedThreadId else { return }
         edit(thread, .setInteractionMode(mode: mode))
+    }
+
+    func setActiveThreadInteractionMode(_ mode: String) {
+        setThreadInteractionMode(mode, secondary: false)
     }
 
     func refreshActiveDiff() {
@@ -682,14 +737,75 @@ final class ClientStore {
         return ThreadCheckoutResolver.normalizedPath(row.branch)
     }
 
+    static func friendlyTransportSummary(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("broken pipe") || lower.contains("os error 32") {
+            return "Connection interrupted (Broken pipe). Reconnecting automatically…"
+        }
+        if lower.contains("connection reset") || lower.contains("os error 54") {
+            return "Connection reset by network/proxy. Reconnecting automatically…"
+        }
+        if lower.contains("unexpected eof") || lower.contains("connection closed normally") || lower.contains("rpc session closed") || lower.contains("shell stream ended") {
+            return "Connection closed by remote server. Reconnecting automatically…"
+        }
+        if lower.contains("liveness timeout") {
+            return "Connection timed out after inactivity or sleep. Reconnecting automatically…"
+        }
+        if lower.contains("websocket connect timed out") || lower.contains("handshake timed out") {
+            return "Server handshake timed out. Retrying…"
+        }
+        if lower.contains("error sending request for url") || lower.contains("http request failed") {
+            return "Network request interrupted by proxy or network. Retrying automatically…"
+        }
+        return raw
+    }
+
+    static func friendlyError(_ error: Error) -> String {
+        if let coreError = error as? CoreError {
+            switch coreError {
+            case .Sync(let message):
+                return friendlyTransportSummary(message)
+            case .Auth(let message):
+                return message
+            case .CfAccessBlocked(let status):
+                return "Cloudflare Access blocked the request (HTTP \(status))."
+            case .Cache(let message):
+                return message
+            case .InvalidArgument(let message):
+                return message
+            case .NotConnected:
+                return "Not connected to server. Waiting for connection to recover…"
+            case .Internal(let message):
+                return message
+            }
+        }
+        return friendlyTransportSummary(error.localizedDescription)
+    }
+
+    private static func isTransientTransportMessage(_ message: String?) -> Bool {
+        guard let lower = message?.lowercased() else { return false }
+        return lower.contains("broken pipe")
+            || lower.contains("connection interrupted")
+            || lower.contains("connection reset")
+            || lower.contains("connection closed")
+            || lower.contains("connection timed out")
+            || lower.contains("not connected")
+            || lower.contains("websocket transport error")
+            || lower.contains("liveness timeout")
+            || lower.contains("rpc session closed")
+            || lower.contains("error sending request for url")
+            || lower.contains("network request interrupted")
+    }
+
     private static func friendlyDiffError(_ raw: String) -> String {
         if raw.contains("OrchestrationGetFullThreadDiffError") || raw.contains("VcsProcessExitError") || raw.contains("diffCheck") {
             return "Git checkpoint diff is unavailable for this conversation (the checkpoint ref may not exist or this is a remote workspace)."
         }
-        if raw.count > 180 {
-            return String(raw.prefix(180)) + "…"
+        let friendly = friendlyTransportSummary(raw)
+        if friendly.count > 180 {
+            return String(friendly.prefix(180)) + "…"
         }
-        return raw
+        return friendly
     }
 
     @discardableResult
@@ -877,7 +993,7 @@ final class ClientStore {
                 self.showPaneError("Message sent. The saved draft could not be cleared safely; check the conversation before sending again.", secondary: secondary)
             case .failure(let error):
                 if self.finishSubmission(submission, cleared: false, secondary: secondary) {
-                    self.showPaneError(error.localizedDescription, secondary: secondary)
+                    self.showPaneError(Self.friendlyError(error), secondary: secondary)
                 }
             }
         }
@@ -920,12 +1036,12 @@ final class ClientStore {
                 guard !secondary || self.secondaryVisitId == capturedSecondaryVisit else { return }
                 switch result {
                 case .success: completed?()
-                case .failure(let error): self.showPaneError(error.localizedDescription, secondary: secondary)
+                case .failure(let error): self.showPaneError(Self.friendlyError(error), secondary: secondary)
                 }
             }
         } catch {
             finished?()
-            showPaneError(error.localizedDescription, secondary: secondary)
+            showPaneError(Self.friendlyError(error), secondary: secondary)
         }
     }
 
@@ -1066,8 +1182,16 @@ final class ClientStore {
             errorBanner = "Cloudflare Access blocked the connection (HTTP \(status)). Check your Service Token."
         case .authRequired(let reason):
             errorBanner = "Authentication expired: \(reason). Please re-pair."
-        case .live:
+        case .live(let environment, _):
             errorBanner = credentialWarning
+            if Self.isTransientTransportMessage(secondaryError) { secondaryError = nil }
+            if Self.isTransientTransportMessage(serverSettingsError) { serverSettingsError = nil }
+            if activeProfile?.environmentId == environment {
+                if !hasLoadedServerSettingsForActiveProfile, !isLoadingServerSettings {
+                    loadServerSettings()
+                }
+                onLiveEnvironmentConnected?(environment)
+            }
         default:
             break
         }
@@ -1120,6 +1244,7 @@ final class ClientStore {
             sidebarSnapshotVersion &+= 1
             refreshSidebarSections()
         }
+        onSidebarUpdated?(view)
     }
 
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
@@ -1164,13 +1289,16 @@ final class ClientStore {
         thread.sequence = meta.sequence
         thread.activeRunId = meta.activeRunId
         thread.activeRunStatus = meta.activeRunStatus
+        thread.providerInstanceId = meta.providerInstanceId
         thread.modelLabel = meta.modelLabel
         thread.runtimeMode = meta.runtimeMode
         thread.interactionMode = meta.interactionMode
         thread.branch = meta.branch
         thread.worktreePath = meta.worktreePath
         thread.latestRunOutputChars = meta.latestRunOutputChars
+        thread.telemetry = meta.telemetry
         thread.pendingRequests = meta.pendingRequests
+        thread.subagents = meta.subagents
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor
     }
