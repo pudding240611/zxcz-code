@@ -527,7 +527,8 @@ private struct TerminalOutputTextView: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = NSColor(red: 0.055, green: 0.058, blue: 0.068, alpha: 1)
 
-        let textView = NSTextView(frame: .zero)
+        let textView = NSTextView(usingTextLayoutManager: false)
+        textView.frame = .zero
         textView.isEditable = false
         textView.isSelectable = true
         textView.usesFindBar = true

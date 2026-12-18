@@ -614,7 +614,8 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
 
-        let textView = NSTextView()
+        let textView = NSTextView(usingTextLayoutManager: false)
+        textView.frame = .zero
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = false

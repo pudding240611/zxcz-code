@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ObjectiveC
 import QuartzCore
 import SwiftUI
 
@@ -124,23 +125,29 @@ private enum FixtureMarkdown {
     }
 }
 
+private final class AssocToken {}
+@MainActor private let proseAssocKey = UnsafeRawPointer(Unmanaged.passRetained(AssocToken()).toOpaque())
+
 @MainActor
 @inline(never)
 private func exerciseProseTextViewLifetime() -> (
-    view: WeakBox<NSTextView>,
-    storage: WeakBox<NSTextStorage>,
-    layoutManager: WeakBox<NSLayoutManager>
+    view: WeakBox<DeallocProbe>,
+    storage: WeakBox<DeallocProbe>,
+    layoutManager: WeakBox<DeallocProbe>
 ) {
     autoreleasepool {
         let tv = TranscriptBaseCellView.makeProseTextView()
-        let viewRef = WeakBox(tv)
-        let storageRef = WeakBox(tv.textStorage)
-        let layoutRef = WeakBox(tv.layoutManager)
         check(tv.textStorage != nil && tv.layoutManager != nil && tv.textContainer != nil,
               "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
+        let viewProbe = DeallocProbe("tv")
+        let storageProbe = DeallocProbe("storage")
+        let layoutProbe = DeallocProbe("layoutManager")
+        objc_setAssociatedObject(tv, proseAssocKey, viewProbe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        objc_setAssociatedObject(tv.textStorage!, proseAssocKey, storageProbe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        objc_setAssociatedObject(tv.layoutManager!, proseAssocKey, layoutProbe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         tv.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
         check(tv.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
-        return (viewRef, storageRef, layoutRef)
+        return (WeakBox(viewProbe), WeakBox(storageProbe), WeakBox(layoutProbe))
     }
 }
 
