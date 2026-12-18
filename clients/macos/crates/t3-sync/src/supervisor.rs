@@ -33,6 +33,22 @@ const HANDSHAKE_TRANSIENT_RETRY_DELAYS: [Duration; 2] = [
     Duration::from_millis(600),
 ];
 const SHORT_SESSION_THRESHOLD: Duration = Duration::from_secs(2);
+const HEAVY_RPC_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn rpc_timeout_for(method: &str) -> Duration {
+    match method {
+        "projects.mutate" | "server.runStorageCleanup" => HEAVY_RPC_TIMEOUT,
+        _ => DEFAULT_RPC_TIMEOUT,
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -224,7 +240,7 @@ impl SupervisorHandle {
     }
 
     pub async fn call_rpc(&self, method: &str, payload: Value) -> Result<Value, SyncError> {
-        let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+        let deadline = Instant::now() + rpc_timeout_for(method);
         let mut shutdown = self.shutdown_signal();
         let response = async {
             let (reply, received) = oneshot::channel();
@@ -237,7 +253,13 @@ impl SupervisorHandle {
                 })
                 .await
                 .map_err(|_| SyncError::Shutdown)?;
-            received.await.map_err(|_| SyncError::Shutdown)?
+            received.await.map_err(|_| {
+                if *self.shutdown_tx.borrow() {
+                    SyncError::Shutdown
+                } else {
+                    SyncError::Proto(ProtoError::Closed)
+                }
+            })?
         };
         tokio::select! {
             biased;
@@ -1073,6 +1095,30 @@ async fn run_connected_session(
     let mut persist_tick = tokio::time::interval(CACHE_PERSIST_INTERVAL);
     persist_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Run unary RPCs sequentially on a dedicated per-session task instead of awaiting
+    // them inline inside the `select!` loop. Otherwise, a long mutation (such as
+    // `projects.mutate` deleting a project with many threads) blocks draining
+    // `shell_stream`/`primary`/`secondary`; once a stream's 128-slot channel fills,
+    // the single WebSocket reader task deadlocks on `tx.send().await` and can never
+    // read the unary `Exit` reply frame before the RPC deadline elapses.
+    let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel::<(
+        Instant,
+        String,
+        Value,
+        oneshot::Sender<Result<Value, SyncError>>,
+    )>();
+    let rpc_conn = conn.clone();
+    let mut rpc_shutdown = shutdown_rx.clone();
+    let _rpc_worker = AbortOnDrop(tokio::spawn(async move {
+        while let Some((deadline, method, payload, reply)) = rpc_rx.recv().await {
+            complete_rpc(&mut rpc_shutdown, reply, async {
+                let raw = rpc_conn.call_raw_until(&method, payload, deadline).await?;
+                Ok(serde_json::from_str(raw.get())?)
+            })
+            .await;
+        }
+    }));
+
     loop {
         tokio::select! {
             _ = persist_tick.tick(), if shell_needs_persist || primary.needs_persist || secondary.needs_persist => {
@@ -1199,10 +1245,9 @@ async fn run_connected_session(
                         thread.select(conn, ev_tx, &visit, target).await;
                     }
                     Some(ControlMsg::CallRpc { deadline, method, payload, reply }) => {
-                        complete_rpc(shutdown_rx, reply, async {
-                            let raw = conn.call_raw_until(&method, payload, deadline).await?;
-                            Ok(serde_json::from_str(raw.get())?)
-                        }).await;
+                        if let Err(err) = rpc_tx.send((deadline, method, payload, reply)) {
+                            let _ = err.0.3.send(Err(SyncError::Proto(ProtoError::Closed)));
+                        }
                     }
                     Some(ControlMsg::OpenStream { method, payload, reply }) => {
                         let res = conn.subscribe_raw(&method, payload).await.map_err(SyncError::from);
@@ -1560,5 +1605,135 @@ mod shutdown_tests {
         // Switching primary retires old primary visit while keeping secondary visit current.
         let next_primary = handle.reserve_thread_visit();
         assert!(!tracker.is_current(visit.id()) && tracker.is_current(next_primary.id()) && tracker.is_current(secondary.id()));
+    }
+
+    #[test]
+    fn heavy_mutations_get_extended_rpc_timeout() {
+        assert_eq!(rpc_timeout_for("projects.mutate"), Duration::from_secs(180));
+        assert_eq!(rpc_timeout_for("server.runStorageCleanup"), Duration::from_secs(180));
+        assert_eq!(rpc_timeout_for("orchestration.dispatchCommand"), DEFAULT_RPC_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn unary_rpc_does_not_deadlock_when_shell_stream_exceeds_channel_capacity() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (server_done_tx, mut server_done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut shell_req_id: Option<String> = None;
+
+            loop {
+                tokio::select! {
+                    _ = &mut server_done_rx => break,
+                    maybe_msg = ws.next() => {
+                        let Some(Ok(msg)) = maybe_msg else { break };
+                        let Message::Text(text) = msg else { continue };
+                        let parsed: Value = serde_json::from_str(&text).unwrap();
+                        if parsed.get("_tag").and_then(Value::as_str) != Some("Request") {
+                            continue;
+                        }
+                        let req_id = parsed["id"].as_str().unwrap().to_string();
+                        let tag = parsed["tag"].as_str().unwrap();
+
+                        if tag == methods::SUBSCRIBE_SHELL {
+                            shell_req_id = Some(req_id.clone());
+                            let snap = json!({
+                                "_tag": "Chunk",
+                                "requestId": req_id,
+                                "values": [{
+                                    "kind": "snapshot",
+                                    "snapshot": {
+                                        "snapshotSequence": 1,
+                                        "projects": [{
+                                            "id": "p1",
+                                            "title": "ToDelete",
+                                            "workspaceRoot": "/tmp/to-delete",
+                                            "deletedAt": null
+                                        }],
+                                        "threads": []
+                                    }
+                                }]
+                            });
+                            ws.send(Message::Text(snap.to_string().into())).await.unwrap();
+                        } else if tag == "projects.mutate" {
+                            let shell_id = shell_req_id.clone().expect("shell stream must be open");
+                            // Emit 200 shell events (> t3-proto's 128-slot stream channel) BEFORE
+                            // replying to the unary RPC. Previously, awaiting CallRpc inline inside
+                            // run_connected_session caused a circular deadlock until RPC timeout.
+                            for seq in 2..=201u64 {
+                                let ev = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": shell_id,
+                                    "values": [{
+                                        "kind": "event",
+                                        "event": {
+                                            "sequence": seq,
+                                            "type": "thread.deleted",
+                                            "payload": { "threadId": format!("t-{seq}") }
+                                        }
+                                    }]
+                                });
+                                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+                            }
+                            let reply = json!({
+                                "_tag": "Exit",
+                                "requestId": req_id,
+                                "exit": { "_tag": "Success", "value": { "deleted": true } }
+                            });
+                            ws.send(Message::Text(reply.to_string().into())).await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+
+        let conn = RpcConnection::connect(ConnectConfig::new(format!("ws://{addr}"))).await.unwrap();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let shell = Arc::new(RwLock::new(ShellStore::new()));
+        let threads: ThreadSlots = Default::default();
+
+        let session = tokio::spawn({
+            let conn = conn.clone();
+            let shell = shell.clone();
+            let threads = threads.clone();
+            async move {
+                run_connected_session(&conn, &mut ctrl_rx, &mut shutdown_rx, &ev_tx, &shell, &threads).await
+            }
+        });
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        ctrl_tx
+            .send(ControlMsg::CallRpc {
+                deadline: Instant::now() + Duration::from_secs(5),
+                method: "projects.mutate".to_string(),
+                payload: json!({ "type": "project.delete", "projectId": "p1" }),
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            .await
+            .expect("RPC must not deadlock when >128 shell events precede the Exit frame")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["deleted"], true);
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_done_tx.send(());
+        let _ = session.await;
+        let _ = server.await;
+        // Drain ev_rx just to avoid unused warning.
+        let _ = ev_rx.try_recv();
     }
 }
