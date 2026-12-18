@@ -1195,7 +1195,7 @@ const SettledWorktreeRetentionDays = Schema.NullOr(
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3650 })),
 );
 
-export const DEFAULT_WORKTREE_MAX_COUNT = 20;
+const DEFAULT_WORKTREE_MAX_COUNT = 20;
 const WorktreeMaxCount = Schema.NullOr(
   Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1000 })),
 );

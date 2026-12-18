@@ -50,7 +50,7 @@ export function managedWorktreesDirectories(
 }
 
 /** Match Git's symlink-following location: nearest real ancestor plus missing path components. */
-export function resolveRealPathOrAncestor(
+function resolveRealPathOrAncestor(
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
   target: string,
