@@ -306,14 +306,19 @@ struct SidebarView: View {
                                         Task { try? await store.updateProject(projectId: project.id, archived: true) }
                                     }
                                     Button("Delete Project…", role: .destructive) {
+                                        guard let snapshotSequence = store.sidebar.snapshotSequence else {
+                                            store.errorBanner = "Waiting for live project snapshot before deleting."
+                                            return
+                                        }
                                         projectToDelete = DeleteProjectTarget(
                                             project: project,
                                             expectedThreadIds: store.sidebar.threads.filter { $0.projectId == project.id }.map(\.id),
-                                            snapshotSequence: store.sidebar.snapshotSequence,
+                                            snapshotSequence: snapshotSequence,
                                             environmentId: store.activeProfile?.environmentId,
                                             connectionGeneration: store.connectionGeneration
                                         )
                                     }
+                                    .disabled(store.sidebar.snapshotSequence == nil)
                                 }
 
                                 if !isCollapsed {

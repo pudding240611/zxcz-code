@@ -1197,15 +1197,7 @@ private struct SubagentResultCardView: View {
                     if let childId = meta.childThreadId {
                         HStack {
                             Button {
-                                store.showGridMonitor = false
-                                store.mainDestination = .chat
-                                if isSecondary {
-                                    if store.selectSecondaryThread(childId, allowUnlisted: true) == nil {
-                                        _ = store.selectThread(childId)
-                                    }
-                                } else {
-                                    _ = store.selectThread(childId)
-                                }
+                                store.openRelatedThread(childId, secondary: isSecondary)
                             } label: {
                                 Label("Open Subagent Thread", systemImage: "arrow.up.right.square")
                                     .font(.system(size: 11.5, weight: .medium))

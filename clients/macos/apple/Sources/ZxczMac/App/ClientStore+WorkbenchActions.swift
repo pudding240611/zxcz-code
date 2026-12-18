@@ -370,15 +370,41 @@ extension ClientStore {
                 showGridMonitor = false
                 mainDestination = .chat
                 if secondary {
-                    if selectSecondaryThread(newThreadId, allowUnlisted: true) == nil, selectedThreadId == nil {
-                        selectThread(newThreadId)
+                    if selectSecondaryThread(newThreadId, allowUnlisted: true) == nil {
+                        if selectedThreadId == nil {
+                            _ = selectThread(newThreadId)
+                        } else if secondaryError == nil || secondaryError?.isEmpty == true {
+                            showPaneError("Forked thread created, but split pane could not switch while disconnected or saving draft.", secondary: true)
+                        }
                     }
                 } else {
-                    selectThread(newThreadId)
+                    _ = selectThread(newThreadId)
                 }
             } catch {
                 showPaneError(error.localizedDescription, secondary: secondary)
             }
+        }
+    }
+
+    func openRelatedThread(_ targetThreadId: String, secondary: Bool) {
+        showGridMonitor = false
+        mainDestination = .chat
+        if secondary {
+            if selectedThreadId == targetThreadId {
+                showPaneError("That thread is already open in the primary pane.", secondary: true)
+                return
+            }
+            if selectSecondaryThread(targetThreadId, allowUnlisted: true) == nil, secondaryThreadId != targetThreadId {
+                if secondaryError == nil || secondaryError?.isEmpty == true {
+                    showPaneError("Unable to open thread in split pane while disconnected or saving draft.", secondary: true)
+                }
+            }
+        } else {
+            if secondaryThreadId == targetThreadId {
+                showPaneError("That thread is already open in the split pane.", secondary: false)
+                return
+            }
+            _ = selectThread(targetThreadId)
         }
     }
 

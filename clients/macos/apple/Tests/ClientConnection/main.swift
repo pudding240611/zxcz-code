@@ -608,10 +608,15 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.serverSettingsJson == nil && !store.hasLoadedServerSettingsForActiveProfile)
 
     // Writes to B are blocked until B is live, permitted, and has loaded its own settings.
+    let slowB = Gate()
+    core.settingsGate = slowB
     obsB.onConnectionChanged(state: .live(environmentId: "B", serverVersion: "1.0"))
     obsB.onSessionPermissionsUpdated(permissions: ["orchestration:read", "settings:write"])
     await drainObserver()
+    await slowB.waitUntilStarted()
     precondition(store.updateServerSettings(patch: ["defaultAutoPull": true]) == nil)
+    core.settingsGate = nil
+    slowB.finish()
     await store.loadServerSettings()?.value
     precondition(store.hasLoadedServerSettingsForActiveProfile)
     precondition(store.serverSettingsJson == #"{"defaultAutoPull":false}"#)

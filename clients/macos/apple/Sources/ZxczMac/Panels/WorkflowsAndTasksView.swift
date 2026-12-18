@@ -518,6 +518,10 @@ private struct ScheduledTaskEditorSheet: View {
         self._title = State(initialValue: existing?.name ?? "")
         self._prompt = State(initialValue: existing?.prompt ?? "")
         self._projectId = State(initialValue: existing?.projectId ?? "")
+        let savedModel = Self.decodeJsonDict(existing?.rawModelSelectionJson)
+        self._providerInstanceId = State(initialValue: (savedModel?["instanceId"] as? String) ?? "")
+        self._modelSlug = State(initialValue: (savedModel?["model"] as? String) ?? "")
+        self._preservedProviderDriver = State(initialValue: (savedModel?["provider"] as? String) ?? "")
         self._intervalMinutes = State(initialValue: existing?.intervalMinutes ?? 60)
         self._overrideScheduleWithInterval = State(initialValue: existing == nil || existing?.scheduleType == "interval")
         self._runtimeMode = State(initialValue: existing?.runtimeMode ?? "")
@@ -544,7 +548,7 @@ private struct ScheduledTaskEditorSheet: View {
     }
 
     private var hasValidProviderSelection: Bool {
-        selectedProvider != nil || (existing != nil && !providerInstanceId.isEmpty && !preservedProviderDriver.isEmpty)
+        selectedProvider != nil || (existing != nil && !providerInstanceId.isEmpty)
     }
 
     var body: some View {
@@ -586,8 +590,11 @@ private struct ScheduledTaskEditorSheet: View {
                 }
                 Picker("Provider", selection: $providerInstanceId) {
                     if !providerInstanceId.isEmpty && !enabledProviders.contains(where: { $0.instanceId == providerInstanceId }) {
-                        Text(preservedProviderDriver.isEmpty ? "\(providerInstanceId) (unavailable)" : "\(preservedProviderDriver) (\(providerInstanceId))")
-                            .tag(providerInstanceId)
+                        let knownDisplay = store.providers.first(where: { $0.instanceId == providerInstanceId })?.displayName ?? ""
+                        let label = !knownDisplay.isEmpty
+                            ? "\(knownDisplay) (unavailable)"
+                            : (preservedProviderDriver.isEmpty ? "\(providerInstanceId) (unavailable)" : "\(preservedProviderDriver) (\(providerInstanceId))")
+                        Text(label).tag(providerInstanceId)
                     }
                     ForEach(enabledProviders, id: \.instanceId) { p in
                         Text(p.displayName).tag(p.instanceId)
@@ -655,13 +662,7 @@ private struct ScheduledTaskEditorSheet: View {
                 runtimeMode = existing?.runtimeMode ?? store.preferredDefaultRuntimeMode
             }
             if providerInstanceId.isEmpty {
-                if let savedModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
-                   let savedInst = savedModel["instanceId"] as? String,
-                   !savedInst.isEmpty {
-                    providerInstanceId = savedInst
-                    modelSlug = (savedModel["model"] as? String) ?? ""
-                    preservedProviderDriver = (savedModel["provider"] as? String) ?? ""
-                } else if let first = enabledProviders.first {
+                if let first = enabledProviders.first {
                     providerInstanceId = first.instanceId
                     modelSlug = first.models.first?.slug ?? ""
                 }
@@ -689,7 +690,11 @@ private struct ScheduledTaskEditorSheet: View {
         } else if let existingModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
                   (existingModel["instanceId"] as? String) == providerInstanceId {
             var preserved = existingModel
+            preserved["instanceId"] = providerInstanceId
             preserved["model"] = modelSlug
+            if (existingModel["model"] as? String) != modelSlug {
+                preserved.removeValue(forKey: "options")
+            }
             modelPayload = preserved
         } else {
             return

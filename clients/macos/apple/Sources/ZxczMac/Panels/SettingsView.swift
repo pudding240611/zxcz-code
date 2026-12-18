@@ -1356,10 +1356,14 @@ struct SettingsView: View {
                                     .help("Copy Workspace Path")
 
                                     Button(role: .destructive) {
+                                        guard let snapshotSequence = store.sidebar.snapshotSequence else {
+                                            projectActionError = "Waiting for live project snapshot before deleting."
+                                            return
+                                        }
                                         projectToDelete = PendingProjectDeletion(
                                             project: project,
                                             expectedThreadIds: store.sidebar.threads.filter { $0.projectId == project.id }.map(\.id),
-                                            snapshotSequence: store.sidebar.snapshotSequence,
+                                            snapshotSequence: snapshotSequence,
                                             environmentId: store.activeProfile?.environmentId,
                                             connectionGeneration: store.connectionGeneration
                                         )
@@ -1368,6 +1372,7 @@ struct SettingsView: View {
                                             .foregroundStyle(.red.opacity(0.85))
                                     }
                                     .buttonStyle(.borderless)
+                                    .disabled(store.sidebar.snapshotSequence == nil)
                                     .help("Remove Project")
                                 }
                                 .font(.system(size: 11.5))

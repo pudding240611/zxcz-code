@@ -449,11 +449,7 @@ private struct WorkspaceSessionPane: View {
                     compact: false,
                     onOpenChildThread: { childId in
                         showTelemetryPopover = false
-                        if isPrimary {
-                            _ = store.selectThread(childId)
-                        } else if store.selectSecondaryThread(childId, allowUnlisted: true) == nil {
-                            _ = store.selectThread(childId)
-                        }
+                        store.openRelatedThread(childId, secondary: !isPrimary)
                     },
                     onOpenFamilySheet: {
                         showTelemetryPopover = false
@@ -769,11 +765,7 @@ private struct WorkspaceSessionPane: View {
                 LiveSubagentStripView(
                     subagents: thread.subagents,
                     onOpenChildThread: { childId in
-                        if isPrimary {
-                            _ = store.selectThread(childId)
-                        } else if store.selectSecondaryThread(childId, allowUnlisted: true) == nil {
-                            _ = store.selectThread(childId)
-                        }
+                        store.openRelatedThread(childId, secondary: !isPrimary)
                     },
                     onOpenFamilySheet: {
                         showThreadFamilySheet = true
@@ -800,7 +792,7 @@ private struct WorkspaceSessionPane: View {
         }
         .sheet(isPresented: $showThreadFamilySheet) {
             if let tid = threadId {
-                ThreadFamilySheet(threadId: tid).environment(store)
+                ThreadFamilySheet(threadId: tid, isSecondary: !isPrimary).environment(store)
             }
         }
     }
