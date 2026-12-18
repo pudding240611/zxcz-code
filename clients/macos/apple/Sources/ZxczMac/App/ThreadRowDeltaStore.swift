@@ -73,6 +73,8 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
 final class ThreadRowStore<Row: TranscriptRowPatchable> {
     private(set) var rows: [ObservableTranscriptRow<Row>] = []
     @ObservationIgnored private var indexByItemId: [ExactItemID: Int] = [:]
+    /// Monotonically incremented only when `rows` membership or ordering changes (not on in-place streaming appends).
+    @ObservationIgnored private(set) var structureVersion: UInt64 = 0
 
     var count: Int { rows.count }
     var indexCount: Int { indexByItemId.count }
@@ -87,7 +89,10 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
 
     func clear() {
         indexByItemId.removeAll(keepingCapacity: false)
-        if !rows.isEmpty { rows = [] }
+        if !rows.isEmpty {
+            rows = []
+            structureVersion &+= 1
+        }
     }
 
     func replaceAll(with newRows: [Row]) {
@@ -101,6 +106,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
             indexByItemId[model.exactId] = i
         }
         rows = next
+        structureVersion &+= 1
     }
 
     func apply<Append: TranscriptRowTextAppendable>(
@@ -154,15 +160,18 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
             indexByItemId.removeValue(forKey: key)
             if idx == rows.count - 1 {
                 rows.removeLast()
+                structureVersion &+= 1
                 return
             }
             rows.remove(at: idx)
             reindex(from: idx)
+            structureVersion &+= 1
             return
         }
         let removed = Set(removedItemIds.map(ExactItemID.init))
         guard let start = earliestExistingIndex(for: removed) else { return }
         compact(from: start, removing: removed, updatePositions: true)
+        structureVersion &+= 1
     }
 
     private func applyUpserts(_ upserts: [Row]) {
@@ -179,6 +188,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
             } else if pos == rows.count {
                 rows.append(ObservableTranscriptRow(row))
                 indexByItemId[key] = pos
+                structureVersion &+= 1
                 return
             }
             applyGeneralUpserts(upserts)
@@ -203,7 +213,10 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
             }
         }
         if canApplyInPlace {
-            if simulatedCount > initialCount { rows.reserveCapacity(simulatedCount) }
+            if simulatedCount > initialCount {
+                rows.reserveCapacity(simulatedCount)
+                structureVersion &+= 1
+            }
             for row in upserts {
                 let pos = Int(clamping: row.position)
                 if pos < initialCount {
@@ -244,6 +257,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
             earliestShifted = earliestShifted.map { min($0, pos) } ?? pos
         }
         if let start = earliestShifted { reindex(from: start) }
+        structureVersion &+= 1
     }
 
     private func applyTextAppends<Append: TranscriptRowTextAppendable>(_ textAppends: [Append]) {

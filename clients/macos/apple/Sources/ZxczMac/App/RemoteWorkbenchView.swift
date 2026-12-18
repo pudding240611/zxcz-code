@@ -717,11 +717,16 @@ private struct WorkspaceSessionPane: View {
                 let activeMatchId: ExactItemID? = (isPrimary && store.showTranscriptFind && !matchingIds.isEmpty)
                     ? matchingIds[min(max(findMatchIndex, 0), matchingIds.count - 1)]
                     : nil
+                let isRunLive: Bool = {
+                    guard let st = thread.activeRunStatus?.lowercased() else { return false }
+                    return st == "running" || st == "pending" || st == "waiting" || st == "starting" || st == "preparing" || st == "queued"
+                }()
                 TranscriptTableView(
                     rowStore: isPrimary ? store.activeThreadRows : store.secondaryThreadRows,
                     core: store.core,
                     highlightedRowId: activeMatchId,
-                    isSecondary: !isPrimary
+                    isSecondary: !isPrimary,
+                    isThreadRunLive: isRunLive
                 )
                 .equatable()
                 .id(visit)
@@ -1385,6 +1390,7 @@ private struct WorkspaceSessionPane: View {
     }
 
     private var transcriptFindMatches: [ExactItemID] {
+        guard isPrimary, store.showTranscriptFind else { return [] }
         let raw = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return [] }
         let options: String.CompareOptions = findCaseSensitive ? [] : [.caseInsensitive]

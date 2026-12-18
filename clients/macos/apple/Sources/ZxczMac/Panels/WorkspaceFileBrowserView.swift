@@ -42,9 +42,14 @@ struct WorkspaceFileBrowserView: View {
     @State private var selectedFilePath: String?
     @State private var fileContents: String?
     @State private var fileByteLength: Int = 0
+    @State private var fileLineCount: Int = 1
+    @State private var fileGutterText: String = ""
     @State private var isLoadingFile = false
     @State private var fileError: String?
     @State private var copied = false
+    @State private var loadDirTask: Task<Void, Never>?
+    @State private var openFileTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var prefs: MacPreferences { MacPreferences.shared }
@@ -58,10 +63,17 @@ struct WorkspaceFileBrowserView: View {
         }
         .background(theme.bgApp)
         .onAppear { loadDirectory("") }
+        .onDisappear {
+            loadDirTask?.cancel()
+            openFileTask?.cancel()
+            searchTask?.cancel()
+        }
         .onChange(of: cwd) { _, _ in
             currentDir = ""
             selectedFilePath = nil
             fileContents = nil
+            fileLineCount = 1
+            fileGutterText = ""
             loadDirectory("")
         }
     }
@@ -297,12 +309,11 @@ struct WorkspaceFileBrowserView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let contents = fileContents {
                     let ext = (path as NSString).pathExtension
-                    let lineCount = max(1, contents.split(separator: "\n", omittingEmptySubsequences: false).count)
+                    let previewSlice = contents.count > 120_000 ? String(contents.prefix(120_000)) + "\n\n… (truncated preview)" : contents
                     ScrollView([.vertical, .horizontal]) {
                         HStack(alignment: .top, spacing: 0) {
-                            if prefs.showCodeLineNumbers && lineCount > 1 {
-                                let gutter = (1...min(lineCount, 4000)).map(String.init).joined(separator: "\n")
-                                Text(gutter)
+                            if prefs.showCodeLineNumbers && fileLineCount > 1 {
+                                Text(fileGutterText)
                                     .font(.system(size: max(prefs.codeFontSize - 0.5, 10), design: .monospaced))
                                     .lineSpacing(3.5)
                                     .foregroundStyle(.quaternary)
@@ -314,7 +325,6 @@ struct WorkspaceFileBrowserView: View {
                                     .fill(Color(nsColor: .separatorColor).opacity(0.28))
                                     .frame(width: 0.7)
                             }
-                            let previewSlice = contents.count > 120_000 ? String(contents.prefix(120_000)) + "\n\n… (truncated preview)" : contents
                             Text(CodeSyntaxHighlighter.highlight(previewSlice, language: ext.isEmpty ? nil : ext, colorScheme: colorScheme))
                                 .font(.system(size: prefs.codeFontSize, design: .monospaced))
                                 .lineSpacing(3.5)
@@ -323,6 +333,7 @@ struct WorkspaceFileBrowserView: View {
                                 .padding(.vertical, 10)
                         }
                     }
+                    .borderlessOverlayScrollbars()
                     .background(theme.bgCodeBlock)
                 }
             } else {
@@ -333,17 +344,29 @@ struct WorkspaceFileBrowserView: View {
     }
 
     private func loadDirectory(_ dir: String) {
+        loadDirTask?.cancel()
         currentDir = dir
         isLoadingEntries = true
         entriesError = nil
-        var payload: [String: Any] = ["cwd": cwd]
-        if !dir.isEmpty { payload["directoryPath"] = dir }
-        Task {
+        // Always include `directoryPath` (even "" for root!): on the server, omitting
+        // `directoryPath` triggers a full recursive index dump of the entire repository,
+        // which causes severe lag and duplicate folder names at root level.
+        let payload: [String: Any] = [
+            "cwd": cwd,
+            "directoryPath": dir,
+        ]
+        let envId = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        loadDirTask = Task {
             do {
-                let res = try await store.callRpc("projects.listEntries", payload: payload)
+                let res = try await store.callRpc("projects.listEntries", payload: payload, environmentId: envId, on: gen)
+                guard !Task.isCancelled else { return }
                 let raw = res["entries"] as? [[String: Any]] ?? []
+                var seenPaths = Set<String>()
+                seenPaths.reserveCapacity(raw.count)
                 let mapped: [EntryItem] = raw.compactMap { item in
-                    guard let path = item["path"] as? String else { return nil }
+                    guard let path = item["path"] as? String, !path.isEmpty else { return nil }
+                    guard seenPaths.insert(path).inserted else { return nil }
                     let kind = (item["kind"] as? String) ?? "file"
                     let name = (path as NSString).lastPathComponent
                     return EntryItem(path: path, name: name, isDirectory: kind == "directory")
@@ -352,48 +375,86 @@ struct WorkspaceFileBrowserView: View {
                     if a.isDirectory != b.isDirectory { return a.isDirectory }
                     return a.name.localizedStandardCompare(b.name) == .orderedAscending
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 entries = []
-                entriesError = error.localizedDescription
+                entriesError = ClientStore.friendlyError(error)
             }
-            isLoadingEntries = false
+            if !Task.isCancelled {
+                isLoadingEntries = false
+            }
         }
     }
 
     private func openFile(_ relativePath: String) {
+        openFileTask?.cancel()
         selectedFilePath = relativePath
         isLoadingFile = true
         fileError = nil
         fileContents = nil
-        Task {
+        fileLineCount = 1
+        fileGutterText = ""
+        let envId = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        openFileTask = Task {
             do {
-                let res = try await store.callRpc("projects.readFile", payload: [
-                    "cwd": cwd,
-                    "relativePath": relativePath,
-                ])
-                fileContents = (res["contents"] as? String) ?? ""
-                fileByteLength = (res["byteLength"] as? NSNumber)?.intValue ?? (fileContents?.utf8.count ?? 0)
+                let res = try await store.callRpc(
+                    "projects.readFile",
+                    payload: [
+                        "cwd": cwd,
+                        "relativePath": relativePath,
+                    ],
+                    environmentId: envId,
+                    on: gen
+                )
+                guard !Task.isCancelled else { return }
+                let text = (res["contents"] as? String) ?? ""
+                fileContents = text
+                fileByteLength = (res["byteLength"] as? NSNumber)?.intValue ?? text.utf8.count
+                let previewSlice = text.count > 120_000 ? String(text.prefix(120_000)) : text
+                var lines = 1
+                for byte in previewSlice.utf8 where byte == 0x0A {
+                    lines += 1
+                }
+                fileLineCount = lines
+                fileGutterText = lines > 1 ? (1...min(lines, 4000)).map(String.init).joined(separator: "\n") : ""
+            } catch is CancellationError {
+                return
             } catch {
-                fileError = error.localizedDescription
+                guard !Task.isCancelled else { return }
+                fileError = ClientStore.friendlyError(error)
             }
-            isLoadingFile = false
+            if !Task.isCancelled {
+                isLoadingFile = false
+            }
         }
     }
 
     private func runContentSearch() {
+        searchTask?.cancel()
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         isSearching = true
-        Task {
+        let envId = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        searchTask = Task {
             do {
-                let res = try await store.callRpc("projects.searchContents", payload: [
-                    "cwd": cwd,
-                    "query": q,
-                    "limit": 60,
-                    "caseSensitive": false,
-                    "wholeWord": false,
-                    "useRegex": false,
-                ])
+                let res = try await store.callRpc(
+                    "projects.searchContents",
+                    payload: [
+                        "cwd": cwd,
+                        "query": q,
+                        "limit": 60,
+                        "caseSensitive": false,
+                        "wholeWord": false,
+                        "useRegex": false,
+                    ],
+                    environmentId: envId,
+                    on: gen
+                )
+                guard !Task.isCancelled else { return }
                 let raw = (res["matches"] as? [[String: Any]]) ?? (res["results"] as? [[String: Any]]) ?? []
                 searchHits = raw.compactMap { item in
                     guard let path = (item["path"] as? String) ?? (item["relativePath"] as? String) else { return nil }
@@ -401,10 +462,15 @@ struct WorkspaceFileBrowserView: View {
                     let preview = (item["lineContent"] as? String) ?? (item["text"] as? String) ?? (item["preview"] as? String) ?? (item["lineText"] as? String) ?? ""
                     return SearchHit(path: path, line: line, preview: preview.trimmingCharacters(in: .whitespaces))
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 searchHits = []
             }
-            isSearching = false
+            if !Task.isCancelled {
+                isSearching = false
+            }
         }
     }
 }

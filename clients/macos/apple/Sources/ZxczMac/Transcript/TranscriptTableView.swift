@@ -13,63 +13,32 @@ private final class TranscriptScrollChromeState {
     var activeTurnId: ExactItemID? = nil
 }
 
-struct TranscriptTableView: View, Equatable {
-    let rowStore: ThreadRowStore<FfiTranscriptRow>
-    let core: T3ClientCore
-    var highlightedRowId: ExactItemID? = nil
-    var isSecondary: Bool = false
+/// Caches derived transcript segments and minimap turn summaries across SwiftUI body passes,
+/// recomputing only when `rowStore.structureVersion` or tool visibility preference changes.
+@MainActor
+private final class TranscriptDerivedLayoutCache {
+    private var cachedStructureVersion: UInt64 = .max
+    private var cachedHideTools: Bool = false
+    private(set) var segments: [TranscriptDisplaySegment] = []
+    private(set) var turns: [TurnMinimapEntry] = []
 
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var scrollChrome = TranscriptScrollChromeState()
-    @State private var lastScrolledRowId: ExactItemID?
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.rowStore === rhs.rowStore
-            && lhs.core === rhs.core
-            && lhs.highlightedRowId == rhs.highlightedRowId
-            && lhs.isSecondary == rhs.isSecondary
-    }
-
-    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
-
-    private var turnSummaries: [TurnMinimapEntry] {
-        var entries: [TurnMinimapEntry] = []
+    func resolve(
+        rowStore: ThreadRowStore<FfiTranscriptRow>,
+        hideTools: Bool
+    ) -> (segments: [TranscriptDisplaySegment], turns: [TurnMinimapEntry]) {
+        // Touch `rows` once so SwiftUI observes structural row array replacements/appends.
         let rows = rowStore.rows
-        var idx = 0
-        while idx < rows.count {
-            let model = rows[idx]
-            if model.row.itemType == "user_message" {
-                let promptText = combinedBody(for: model.row)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                var replyPreview = ""
-                var scan = idx + 1
-                while scan < rows.count && rows[scan].row.itemType != "user_message" {
-                    if rows[scan].row.itemType == "assistant_message" || rows[scan].row.itemType == "proposed_plan" {
-                        let body = combinedBody(for: rows[scan].row).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !body.isEmpty {
-                            replyPreview = body
-                        }
-                    }
-                    scan += 1
-                }
-                entries.append(
-                    TurnMinimapEntry(
-                        id: model.exactId,
-                        index: entries.count + 1,
-                        promptTitle: firstNonEmptyLine(of: promptText) ?? "Message",
-                        replySnippet: replyPreview.replacingOccurrences(of: "\n", with: " ")
-                    )
-                )
-            }
-            idx += 1
+        let version = rowStore.structureVersion
+        if cachedStructureVersion == version && cachedHideTools == hideTools {
+            return (segments, turns)
         }
-        return entries
-    }
+        cachedStructureVersion = version
+        cachedHideTools = hideTools
 
-    private var displaySegments: [TranscriptDisplaySegment] {
-        var segments: [TranscriptDisplaySegment] = []
+        // 1. Build display segments in a single linear pass
+        var nextSegments: [TranscriptDisplaySegment] = []
+        nextSegments.reserveCapacity(rows.count)
         var workBuffer: [ObservableTranscriptRow<FfiTranscriptRow>] = []
-        let hideTools = MacPreferences.shared.toolCallVisibility == .hidden
 
         func flushWorkBuffer() {
             guard !workBuffer.isEmpty else { return }
@@ -80,26 +49,124 @@ struct TranscriptTableView: View, Equatable {
                 return true
             }
             if !filtered.isEmpty, let first = filtered.first {
-                segments.append(.workGroup(id: first.exactId, rows: filtered))
+                nextSegments.append(.workGroup(id: first.exactId, rows: filtered))
             }
             workBuffer.removeAll(keepingCapacity: true)
         }
 
-        for model in rowStore.rows {
-            if isWorkTranscriptItemType(model.row.itemType) {
+        // 2. Build turn minimap entries in the same pass, capping snippet allocation to 200 chars
+        var nextTurns: [TurnMinimapEntry] = []
+        var activeTurnIndex: Int? = nil
+
+        for model in rows {
+            let itemType = model.row.itemType
+            if isWorkTranscriptItemType(itemType) {
                 workBuffer.append(model)
             } else {
                 flushWorkBuffer()
-                segments.append(.single(model))
+                nextSegments.append(.single(model))
+                if itemType == "user_message" {
+                    let promptText = combinedBody(for: model.row)
+                    let title = firstNonEmptyLine(of: promptText) ?? "Message"
+                    activeTurnIndex = nextTurns.count
+                    nextTurns.append(
+                        TurnMinimapEntry(
+                            id: model.exactId,
+                            index: nextTurns.count + 1,
+                            promptTitle: title,
+                            replySnippet: ""
+                        )
+                    )
+                } else if let idx = activeTurnIndex,
+                          (itemType == "assistant_message" || itemType == "proposed_plan")
+                {
+                    let raw = combinedBody(for: model.row)
+                    if !raw.isEmpty {
+                        let snippetPrefix = String(raw.prefix(200))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .replacingOccurrences(of: "\n", with: " ")
+                        if !snippetPrefix.isEmpty {
+                            let existing = nextTurns[idx]
+                            nextTurns[idx] = TurnMinimapEntry(
+                                id: existing.id,
+                                index: existing.index,
+                                promptTitle: existing.promptTitle,
+                                replySnippet: snippetPrefix
+                            )
+                        }
+                    }
+                }
             }
         }
         flushWorkBuffer()
-        return segments
+
+        segments = nextSegments
+        turns = nextTurns
+        return (nextSegments, nextTurns)
+    }
+}
+
+/// Swift-side LRU cache for UniFFI `core.renderMarkdown(...)` calls so scrolling back/forth
+/// and hovering over messages never cross the Rust FFI boundary repeatedly.
+@MainActor
+private enum RenderedMarkdownBlockCache {
+    private struct Key: Hashable {
+        let itemId: String
+        let utf8Count: Int
+        let textHash: Int
     }
 
+    private static var storage: [Key: [FfiRenderedBlock]] = [:]
+    private static var order: [Key] = []
+    private static let maxEntries = 256
+
+    static func blocks(core: T3ClientCore, itemId: String, markdown: String) -> [FfiRenderedBlock] {
+        var hasher = Hasher()
+        hasher.combine(markdown)
+        let key = Key(itemId: itemId, utf8Count: markdown.utf8.count, textHash: hasher.finalize())
+        if let hit = storage[key] {
+            return hit
+        }
+        let rendered = core.renderMarkdown(itemId: itemId, markdown: markdown)
+        if storage.count >= maxEntries, let oldest = order.first {
+            order.removeFirst()
+            storage.removeValue(forKey: oldest)
+        }
+        storage[key] = rendered
+        order.append(key)
+        return rendered
+    }
+}
+
+struct TranscriptTableView: View, Equatable {
+    let rowStore: ThreadRowStore<FfiTranscriptRow>
+    let core: T3ClientCore
+    var highlightedRowId: ExactItemID? = nil
+    var isSecondary: Bool = false
+    var isThreadRunLive: Bool = false
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var scrollChrome = TranscriptScrollChromeState()
+    @State private var layoutCache = TranscriptDerivedLayoutCache()
+    @State private var lastScrolledRowId: ExactItemID?
+    @State private var didInitialBottomSettle: Bool = false
+    @State private var initialSettleTask: Task<Void, Never>?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rowStore === rhs.rowStore
+            && lhs.core === rhs.core
+            && lhs.highlightedRowId == rhs.highlightedRowId
+            && lhs.isSecondary == rhs.isSecondary
+            && lhs.isThreadRunLive == rhs.isThreadRunLive
+    }
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
     var body: some View {
-        let turns = turnSummaries
-        let segments = displaySegments
+        let hideTools = MacPreferences.shared.toolCallVisibility == .hidden
+        let resolved = layoutCache.resolve(rowStore: rowStore, hideTools: hideTools)
+        let turns = resolved.turns
+        let segments = resolved.segments
         ScrollViewReader { proxy in
             ZStack(alignment: .leading) {
                 ZStack(alignment: .bottomTrailing) {
@@ -133,10 +200,11 @@ struct TranscriptTableView: View, Equatable {
                                             }
                                         }
                                 case .workGroup(let groupId, let rows):
+                                    let isTrailing = segment.id == segments.last?.id
                                     WorkGroupAccordionView(
                                         rows: rows,
                                         highlightedRowId: highlightedRowId,
-                                        isTrailingSegment: segment.id == segments.last?.id,
+                                        isTrailingLiveRun: isTrailing && isThreadRunLive,
                                         isSecondary: isSecondary
                                     )
                                     .equatable()
@@ -160,7 +228,8 @@ struct TranscriptTableView: View, Equatable {
                                     }
                                 }
                                 .onDisappear {
-                                    if scrollChrome.pinnedToBottom {
+                                    // Do not unpin while the initial thread snapshot is still settling at the bottom.
+                                    if didInitialBottomSettle && scrollChrome.pinnedToBottom {
                                         scrollChrome.pinnedToBottom = false
                                     }
                                 }
@@ -172,13 +241,26 @@ struct TranscriptTableView: View, Equatable {
                         .padding(.bottom, 18)
                         .frame(maxWidth: .infinity)
                     }
+                    .defaultScrollAnchor(.bottom)
                     .scrollIndicators(.automatic)
                     .borderlessOverlayScrollbars()
                     .onAppear {
-                        scrollToBottom(proxy: proxy, animated: false)
+                        if !rowStore.rows.isEmpty {
+                            triggerInitialScrollToBottom(proxy: proxy)
+                        }
+                    }
+                    .onDisappear {
+                        initialSettleTask?.cancel()
+                        initialSettleTask = nil
                     }
                     .onChange(of: rowStore.rows.last?.exactId) { _, newLastId in
-                        guard let newLastId, newLastId != lastScrolledRowId else { return }
+                        guard let newLastId else { return }
+                        if !didInitialBottomSettle {
+                            lastScrolledRowId = newLastId
+                            triggerInitialScrollToBottom(proxy: proxy)
+                            return
+                        }
+                        guard newLastId != lastScrolledRowId else { return }
                         lastScrolledRowId = newLastId
                         if scrollChrome.pinnedToBottom {
                             scrollToBottom(proxy: proxy, animated: true)
@@ -186,6 +268,7 @@ struct TranscriptTableView: View, Equatable {
                     }
                     .onChange(of: highlightedRowId) { _, targetId in
                         if let targetId {
+                            didInitialBottomSettle = true
                             scrollChrome.pinnedToBottom = false
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 proxy.scrollTo(targetId, anchor: .center)
@@ -209,6 +292,7 @@ struct TranscriptTableView: View, Equatable {
                         turns: turns,
                         chrome: scrollChrome,
                         onJumpToTurn: { targetId in
+                            didInitialBottomSettle = true
                             scrollChrome.pinnedToBottom = false
                             scrollChrome.activeTurnId = targetId
                             withAnimation(.easeInOut(duration: 0.22)) {
@@ -220,6 +304,21 @@ struct TranscriptTableView: View, Equatable {
                     .padding(.vertical, 16)
                 }
             }
+        }
+    }
+
+    private func triggerInitialScrollToBottom(proxy: ScrollViewProxy) {
+        scrollChrome.pinnedToBottom = true
+        scrollToBottom(proxy: proxy, animated: false)
+        initialSettleTask?.cancel()
+        initialSettleTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            scrollToBottom(proxy: proxy, animated: false)
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
+            scrollToBottom(proxy: proxy, animated: false)
+            didInitialBottomSettle = true
         }
     }
 
@@ -443,18 +542,17 @@ private func isWorkTranscriptItemType(_ itemType: String) -> Bool {
 private struct WorkGroupAccordionView: View, Equatable {
     let rows: [ObservableTranscriptRow<FfiTranscriptRow>]
     let highlightedRowId: ExactItemID?
-    let isTrailingSegment: Bool
+    let isTrailingLiveRun: Bool
     let isSecondary: Bool
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.rows.count == rhs.rows.count
             && lhs.highlightedRowId == rhs.highlightedRowId
-            && lhs.isTrailingSegment == rhs.isTrailingSegment
+            && lhs.isTrailingLiveRun == rhs.isTrailingLiveRun
             && lhs.isSecondary == rhs.isSecondary
             && zip(lhs.rows, rhs.rows).allSatisfy { $0 === $1 }
     }
 
-    @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @State private var userExpanded: Bool = false
 
@@ -464,18 +562,13 @@ private struct WorkGroupAccordionView: View, Equatable {
     }
 
     private var isWorking: Bool {
-        let hasLiveRow = rows.contains { model in
+        if isTrailingLiveRun { return true }
+        return rows.contains { model in
             let r = model.row
             if r.streaming { return true }
             let st = (r.status ?? "").lowercased()
             return st == "running" || st == "pending" || st == "in_progress" || st == "inprogress" || st == "waiting"
         }
-        if hasLiveRow { return true }
-        let thread = isSecondary ? store.secondaryThread : store.activeThread
-        if isTrailingSegment, let runStatus = thread?.activeRunStatus?.lowercased() {
-            return runStatus == "running" || runStatus == "pending" || runStatus == "waiting"
-        }
-        return false
     }
 
     private var isExpanded: Bool {
@@ -1210,7 +1303,11 @@ private struct SubagentResultCardView: View {
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {
                     if !primaryResultText.isEmpty {
-                        let blocks = core.renderMarkdown(itemId: "\(row.itemId):subagent", markdown: primaryResultText)
+                        let blocks = RenderedMarkdownBlockCache.blocks(
+                            core: core,
+                            itemId: "\(row.itemId):subagent",
+                            markdown: primaryResultText
+                        )
                         if blocks.isEmpty {
                             Text(primaryResultText)
                                 .font(.system(size: 12.5))
@@ -1414,9 +1511,6 @@ private struct AssistantMessageView: View, Equatable {
     let row: FfiTranscriptRow
     let core: T3ClientCore
     let isSecondary: Bool
-    @Environment(ClientStore.self) private var store
-    @State private var hovered = false
-    @State private var copied = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.core === rhs.core && lhs.isSecondary == rhs.isSecondary
@@ -1446,7 +1540,7 @@ private struct AssistantMessageView: View, Equatable {
             }
 
             if !content.isEmpty {
-                let blocks = core.renderMarkdown(itemId: row.itemId, markdown: content)
+                let blocks = RenderedMarkdownBlockCache.blocks(core: core, itemId: row.itemId, markdown: content)
                 if blocks.isEmpty {
                     Text(content)
                         .font(.system(size: prefs.proseFontSize))
@@ -1459,37 +1553,13 @@ private struct AssistantMessageView: View, Equatable {
                 }
             }
 
-            // Quiet Antigravity-style bottom action bar (Copy & Fork) directly beneath completed response
+            // Quiet Antigravity-style bottom action bar (Copy & Fork) isolated so hover never re-renders markdown
             if !content.isEmpty && !row.streaming {
-                HStack(spacing: 10) {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(content, forType: .string)
-                        copied = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                            copied = false
-                        }
-                    } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(copied ? Color.green : Color.secondary.opacity(hovered ? 0.95 : 0.55))
-                    }
-                    .buttonStyle(.plain)
-                    .help(copied ? "Copied" : "Copy response")
-
-                    Button {
-                        store.forkThreadFromResponse(content, runId: row.runId, secondary: isSecondary)
-                    } label: {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(Color.secondary.opacity(hovered ? 0.95 : 0.55))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Fork new thread from this response")
-
-                    Spacer()
-                }
-                .padding(.top, 2)
+                AssistantResponseActionBar(
+                    content: content,
+                    runId: row.runId,
+                    isSecondary: isSecondary
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1505,6 +1575,48 @@ private struct AssistantMessageView: View, Equatable {
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+private struct AssistantResponseActionBar: View {
+    let content: String
+    let runId: String?
+    let isSecondary: Bool
+    @Environment(ClientStore.self) private var store
+    @State private var hovered = false
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(content, forType: .string)
+                copied = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                    copied = false
+                }
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(copied ? Color.green : Color.secondary.opacity(hovered ? 0.95 : 0.55))
+            }
+            .buttonStyle(.plain)
+            .help(copied ? "Copied" : "Copy response")
+
+            Button {
+                store.forkThreadFromResponse(content, runId: runId, secondary: isSecondary)
+            } label: {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(Color.secondary.opacity(hovered ? 0.95 : 0.55))
+            }
+            .buttonStyle(.plain)
+            .help("Fork new thread from this response")
+
+            Spacer()
+        }
+        .padding(.top, 2)
+        .contentShape(Rectangle())
         .onHover { hovered = $0 }
     }
 }
