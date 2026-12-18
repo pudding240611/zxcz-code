@@ -124,7 +124,9 @@ class TranscriptBaseCellView: NSTableCellView {
     static func makeProseTextView() -> NSTextView {
         // Opt into TextKit 1 with NSTextView-owned storage so layoutManager/textStorage stay valid under -O without retain cycles.
         let tv = NSTextView(frame: .zero)
-        _ = tv.layoutManager
+        if let layoutManager = tv.layoutManager {
+            layoutManager.backgroundLayoutEnabled = false
+        }
         if let container = tv.textContainer {
             container.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
             container.lineFragmentPadding = 0

@@ -125,29 +125,47 @@ private enum FixtureMarkdown {
 }
 
 @MainActor
+@inline(never)
+private func exerciseProseTextViewLifetime() -> (
+    view: WeakBox<NSTextView>,
+    storage: WeakBox<NSTextStorage>,
+    layoutManager: WeakBox<NSLayoutManager>
+) {
+    autoreleasepool {
+        let tv = TranscriptBaseCellView.makeProseTextView()
+        let viewRef = WeakBox(tv)
+        let storageRef = WeakBox(tv.textStorage)
+        let layoutRef = WeakBox(tv.layoutManager)
+        check(tv.textStorage != nil && tv.layoutManager != nil && tv.textContainer != nil,
+              "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
+        tv.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
+        check(tv.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
+        return (viewRef, storageRef, layoutRef)
+    }
+}
+
+private final class WeakBox<T: AnyObject> {
+    weak var value: T?
+    init(_ value: T?) {
+        self.value = value
+    }
+}
+
+@MainActor
 private func runCacheAndEstimationChecks(
     baseStyle: TranscriptRenderStyle,
     renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
     strictBenchmark: Bool
 ) {
     // 0. TextKit 1 storage & layoutManager ownership under -O (must remain valid after factory return and dealloc cleanly).
-    weak var weakProseTextView: NSTextView?
-    weak var weakProseStorage: NSTextStorage?
-    weak var weakProseLayoutManager: NSLayoutManager?
-    autoreleasepool {
-        autoreleasepool {
-            let tv = TranscriptBaseCellView.makeProseTextView()
-            weakProseTextView = tv
-            weakProseStorage = tv.textStorage
-            weakProseLayoutManager = tv.layoutManager
-            check(tv.textStorage != nil && tv.layoutManager != nil && tv.textContainer != nil,
-                  "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
-            tv.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
-            check(tv.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
-        }
+    let refs = autoreleasepool {
+        exerciseProseTextViewLifetime()
     }
-    check(weakProseTextView == nil && weakProseStorage == nil && weakProseLayoutManager == nil,
-          "Releasing makeProseTextView() must deallocate view, storage, and layoutManager without retain cycles")
+    autoreleasepool {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    }
+    check(refs.view.value == nil && refs.storage.value == nil && refs.layoutManager.value == nil,
+          "Releasing makeProseTextView() must deallocate view (\(refs.view.value == nil)), storage (\(refs.storage.value == nil)), and layoutManager (\(refs.layoutManager.value == nil)) without retain cycles")
     // 1. TranscriptLRUCache weak-prev deallocation + O(1) incremental eviction & invalidation.
     weak var weakFirst: DeallocProbe?
     weak var weakMiddle: DeallocProbe?
