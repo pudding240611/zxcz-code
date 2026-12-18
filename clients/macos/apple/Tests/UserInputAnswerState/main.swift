@@ -76,4 +76,69 @@ let thirdAnswers = UserInputAnswerBuilder.buildAnswers(questions: questions, dra
 precondition(thirdAnswers["features"] == .text("all modules"))
 precondition(!UserInputAnswerBuilder.isOptionSelected("Metrics", for: featuresQuestion, in: drafts["features"]))
 
+// Parity with buildPendingUserInputAnswers: all-optional single-choice prompts return `{}` when unselected
+// and preserve explicit empty-string option values, optional free text, cleared initialAnswer, and required multiSelect.
+let optionalBool = UserInputQuestionSpec(
+    id: "extras", header: "Extras", question: "Enable extras?",
+    options: [.init(label: "true", description: "", value: "true"), .init(label: "false", description: "", value: "false")],
+    multiSelect: false, allowCustomAnswer: false, initialAnswer: nil, required: false
+)
+let optionalMode = UserInputQuestionSpec(
+    id: "mode", header: "Mode", question: "Select mode",
+    options: [.init(label: "\"\"", description: "", value: ""), .init(label: "fast", description: "", value: "fast")],
+    multiSelect: false, allowCustomAnswer: false, initialAnswer: nil, required: false
+)
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [optionalBool, optionalMode], drafts: [:]) == [:])
+let emptyOptionSelected = UserInputAnswerBuilder.toggleOption("", for: optionalMode, in: nil)
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [optionalBool, optionalMode], drafts: ["mode": emptyOptionSelected]) == ["mode": .text("")])
+
+let optionalFreeText = UserInputQuestionSpec(
+    id: "comment", header: "Comment", question: "Any notes?",
+    options: [], multiSelect: false, allowCustomAnswer: true, initialAnswer: nil, required: false
+)
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [optionalFreeText], drafts: [:]) == ["comment": .text("")])
+
+var clearedNotesDrafts = UserInputAnswerBuilder.initialDrafts(for: [notesQuestion])
+clearedNotesDrafts["notes"] = UserInputAnswerBuilder.setCustomAnswer("", for: notesQuestion, in: clearedNotesDrafts["notes"])
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [notesQuestion], drafts: clearedNotesDrafts) == ["notes": .text("")])
+
+let requiredMulti = UserInputQuestionSpec(
+    id: "targets", header: "Targets", question: "Pick targets",
+    options: [.init(label: "macOS", description: "", value: "macos"), .init(label: "iOS", description: "", value: "ios")],
+    multiSelect: true, allowCustomAnswer: false, initialAnswer: nil, required: true
+)
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [requiredMulti], drafts: [:]) == nil)
+
+// Multi-question form navigation (Next / Previous), draft preservation, and capability checks.
+precondition(UserInputFormState.canRespond(responseCapability: "live"))
+precondition(UserInputFormState.canRespond(responseCapability: "message"))
+precondition(!UserInputFormState.canRespond(responseCapability: "not_resumable"))
+
+var form = UserInputFormState(questions: questions)
+precondition(form.normalizedIndex == 0 && form.isFirstQuestion && !form.isLastQuestion && !form.canGoPrevious && !form.canGoNext && !form.canSubmit)
+form.goNext()
+precondition(form.normalizedIndex == 0)
+
+form.toggleOption("eu-west-1", for: "region")
+precondition(form.canGoNext && form.canSubmit)
+form.goNext()
+precondition(form.normalizedIndex == 1 && form.activeQuestion?.id == "features" && form.canGoPrevious && form.canGoNext)
+
+form.toggleOption("Metrics", for: "features")
+form.goNext()
+precondition(form.normalizedIndex == 2 && form.activeQuestion?.id == "notes" && form.isLastQuestion && !form.canGoNext && form.canGoPrevious)
+
+form.setCustomAnswer("ship it", for: "notes")
+form.goPrevious()
+precondition(form.normalizedIndex == 1 && form.activeQuestion?.id == "features")
+form.goPrevious()
+precondition(form.normalizedIndex == 0 && form.activeQuestion?.id == "region")
+
+let steppedAnswers = form.builtAnswers!
+precondition(steppedAnswers["region"] == .text("eu-west-1") && steppedAnswers["features"] == .choices(["Metrics"]) && steppedAnswers["notes"] == .text("ship it"))
+
+form.selectQuestion(at: 2)
+form.syncQuestions([regionQuestion, featuresQuestion])
+precondition(form.normalizedIndex == 1 && form.drafts["region"]?.selectedValues == ["eu-west-1"] && form.drafts["features"]?.selectedValues == ["Metrics"])
+
 print("User input answer state tests passed.")

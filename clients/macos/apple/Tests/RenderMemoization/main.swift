@@ -1,0 +1,139 @@
+import Foundation
+
+private struct FixtureProject: Equatable {
+    let id: String
+    let title: String
+    let archived: Bool
+}
+
+private struct FixtureThread: Equatable {
+    let id: String
+    let projectId: String
+    let title: String
+    let branch: String?
+    let settled: Bool
+    let archived: Bool
+}
+
+private func checkSidebarGroupingCache() {
+    var cache = SidebarGroupCache<FixtureProject, FixtureThread>()
+    let projects = [
+        FixtureProject(id: "p1", title: "Alpha", archived: false),
+        FixtureProject(id: "p2", title: "Empty", archived: false),
+        FixtureProject(id: "p3", title: "Archived", archived: true),
+    ]
+    let threads = [
+        FixtureThread(id: "t1", projectId: "p1", title: "Fix sidebar", branch: "feat/sidebar", settled: false, archived: false),
+        FixtureThread(id: "t2", projectId: "p1", title: "Done task", branch: "main", settled: true, archived: false),
+        FixtureThread(id: "t3", projectId: "p1", title: "Old task", branch: "old", settled: false, archived: true),
+        FixtureThread(id: "t4", projectId: "p3", title: "Hidden", branch: nil, settled: false, archived: false),
+    ]
+
+    func sync(version: UInt64, query: String, showSettled: Bool, projects p: [FixtureProject] = projects, threads t: [FixtureThread] = threads) -> Bool {
+        cache.update(
+            snapshotVersion: version,
+            projects: p,
+            threads: t,
+            searchQuery: query,
+            showSettledThreads: showSettled,
+            projectId: \.id,
+            isProjectArchived: \.archived,
+            threadProjectId: \.projectId,
+            isThreadArchived: \.archived,
+            isThreadSettled: \.settled,
+            threadTitle: \.title,
+            threadBranch: \.branch
+        )
+    }
+
+    // 1. Initial build groups active threads, hides archived project/thread and settled thread, keeps empty project when not searching.
+    precondition(sync(version: 1, query: "", showSettled: false))
+    precondition(cache.rebuildCount == 1)
+    precondition(cache.sections.map(\.id) == ["p1", "p2"])
+    precondition(cache.sections[0].threads.map(\.id) == ["t1"])
+    precondition(cache.sections[1].threads.isEmpty)
+
+    // 2. Repeated reads for the same snapshot/filter do not rebuild.
+    precondition(!sync(version: 1, query: "", showSettled: false))
+    precondition(!sync(version: 1, query: "   ", showSettled: false))
+    precondition(cache.rebuildCount == 1)
+
+    // 3. Search matches title or branch and hides projects with zero matching threads.
+    precondition(sync(version: 1, query: "SIDEBAR", showSettled: false))
+    precondition(cache.rebuildCount == 2)
+    precondition(cache.sections.map(\.id) == ["p1"])
+    precondition(cache.sections[0].threads.map(\.id) == ["t1"])
+    // Case/whitespace-equivalent search query hits cache without rebuilding.
+    precondition(!sync(version: 1, query: "  sidebar  ", showSettled: false))
+    precondition(cache.rebuildCount == 2)
+
+    // 4. Toggling showSettledThreads rebuilds once and includes settled threads.
+    precondition(sync(version: 1, query: "", showSettled: true))
+    precondition(cache.rebuildCount == 3)
+    precondition(cache.sections[0].threads.map(\.id) == ["t1", "t2"])
+
+    // 5. New snapshot version invalidates cache and rebuilds once.
+    let nextThreads = threads + [
+        FixtureThread(id: "t5", projectId: "p2", title: "New thread", branch: "feat/new", settled: false, archived: false),
+    ]
+    precondition(sync(version: 2, query: "", showSettled: true, threads: nextThreads))
+    precondition(cache.rebuildCount == 4)
+    precondition(cache.sections[1].threads.map(\.id) == ["t5"])
+
+    // 6. Reset clears sections and forces rebuild on next snapshot.
+    cache.reset()
+    precondition(cache.sections.isEmpty && cache.cachedKey == nil)
+    precondition(sync(version: 2, query: "", showSettled: true, threads: nextThreads))
+    precondition(cache.rebuildCount == 5)
+}
+
+private func checkServerSettingsCache() {
+    let raw = #"{"defaultAutoPull":true,"autoUpdateServer":false,"numericFlag":1,"responseStreamingMode":"character","worktreesDirectory":"/tmp/wt","modelOrchestration":{"enabled":true,"autoAdaptEffort":false,"maxAgents":4}}"#
+    var cache = ServerSettingsCache()
+    precondition(cache.decodeCount == 0 && cache.decoded == .empty)
+
+    // 1. First load decodes once and extracts typed bools, strings, and nested bools while rejecting numeric 0/1 as Bool.
+    precondition(cache.store(json: raw))
+    precondition(cache.decodeCount == 1)
+    precondition(cache.decoded.bool("defaultAutoPull", fallback: false) == true)
+    precondition(cache.decoded.bool("autoUpdateServer", fallback: true) == false)
+    precondition(cache.decoded.bool("numericFlag", fallback: false) == false)
+    precondition(cache.decoded.bool("missingFlag", fallback: true) == true)
+    precondition(cache.decoded.string("responseStreamingMode", fallback: "paragraph") == "character")
+    precondition(cache.decoded.optionalString("worktreesDirectory") == "/tmp/wt")
+    precondition(cache.decoded.nestedBool("modelOrchestration", key: "enabled", fallback: false) == true)
+    precondition(cache.decoded.nestedBool("modelOrchestration", key: "autoAdaptEffort", fallback: true) == false)
+    precondition(cache.decoded.nestedBool("modelOrchestration", key: "maxAgents", fallback: false) == false)
+
+    // 2. Re-storing identical JSON performs zero additional decodes.
+    precondition(!cache.store(json: raw))
+    precondition(cache.decodeCount == 1)
+
+    // 3. Storing a predecoded snapshot (off-main decode path) updates once.
+    let updatedRaw = #"{"defaultAutoPull":false}"#
+    let predecoded = DecodedServerSettings.decode(json: updatedRaw)
+    precondition(cache.store(json: updatedRaw, predecoded: predecoded))
+    precondition(cache.decodeCount == 2)
+    precondition(cache.decoded.bool("defaultAutoPull", fallback: true) == false)
+    precondition(cache.decoded.optionalString("worktreesDirectory") == nil)
+
+    // 4. Malformed JSON decodes safely to .empty and clear resets state.
+    precondition(DecodedServerSettings.decode(json: "{invalid") == .empty)
+    cache.clear()
+    precondition(cache.rawJson == nil && cache.decoded == .empty)
+}
+
+private func checkRunSpeedBaselineOnExistingRun() {
+    var tracker = RunSpeedTracker()
+    let t0 = Date(timeIntervalSince1970: 2_000)
+    // Attaching to an already-running thread records the initial counter without scanning rows.
+    tracker.observe(threadId: "thread-existing", activeRunId: "run-9", latestRunOutputChars: 200, now: t0)
+    precondition(tracker.liveTps == nil)
+    tracker.observe(threadId: "thread-existing", activeRunId: "run-9", latestRunOutputChars: 580, now: t0.addingTimeInterval(1.0))
+    precondition(tracker.liveTps != nil && abs(tracker.liveTps! - 100.0) < 0.01)
+}
+
+checkSidebarGroupingCache()
+checkServerSettingsCache()
+checkRunSpeedBaselineOnExistingRun()
+print("Render memoization tests (sidebar grouping, settings decode cache, run speed baseline) passed.")

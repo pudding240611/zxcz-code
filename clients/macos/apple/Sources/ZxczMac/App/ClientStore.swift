@@ -70,16 +70,24 @@ final class ClientStore {
         projects: [], threads: [], hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0,
         pendingInputCount: 0, unreadThreadCount: 0))
     var sidebar = ClientStore.emptySidebar
+    @ObservationIgnored private var sidebarSnapshotVersion: UInt64 = 0
+    @ObservationIgnored private var sidebarGroupCache = SidebarGroupCache<FfiProjectRow, FfiThreadRow>()
+    private(set) var sidebarSections: [SidebarProjectSection<FfiProjectRow, FfiThreadRow>] = []
+    var sidebarGroupRebuildCount: UInt64 { sidebarGroupCache.rebuildCount }
     var providers: [FfiProviderEntry] = []
     var quotaAccounts: [FfiQuotaAccount] = []
     var hostTelemetry: FfiHostTelemetry?
 
     var selectedThreadId: String?
     var activeThread: FfiThreadDetailViewModel?
+    let activeThreadRows = ThreadRowStore<FfiTranscriptRow>()
+    var activeThreadRowIndexCount: Int { activeThreadRows.indexCount }
     private(set) var composer = ComposerDraftState()
     private(set) var primaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryThreadId: String?
     private(set) var secondaryThread: FfiThreadDetailViewModel?
+    let secondaryThreadRows = ThreadRowStore<FfiTranscriptRow>()
+    var secondaryThreadRowIndexCount: Int { secondaryThreadRows.indexCount }
     private(set) var secondaryComposer = ComposerDraftState()
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var secondaryError: String?
@@ -117,12 +125,25 @@ final class ClientStore {
     var threadArchive: ThreadArchiveBrowser<FfiArchivedThread>? {
         willSet { threadArchive?.close() }
     }
-    var showSettledThreads: Bool = false
-    var searchQuery: String = ""
+    var showSettledThreads: Bool = false {
+        didSet {
+            guard showSettledThreads != oldValue else { return }
+            refreshSidebarSections()
+        }
+    }
+    var searchQuery: String = "" {
+        didSet {
+            guard searchQuery != oldValue else { return }
+            refreshSidebarSections()
+        }
+    }
     var errorBanner: String?
     var diffError: String?
     var secondaryDiffError: String?
-    var serverSettingsJson: String?
+    private(set) var serverSettingsCache = ServerSettingsCache()
+    var serverSettingsJson: String? { serverSettingsCache.rawJson }
+    var decodedServerSettings: DecodedServerSettings { serverSettingsCache.decoded }
+    var serverSettingsDecodeCount: UInt64 { serverSettingsCache.decodeCount }
     private(set) var serverSettingsEnvironmentId: String?
     private var serverSettingsRequestId: UUID?
     var isLoadingServerSettings: Bool = false
@@ -200,6 +221,9 @@ final class ClientStore {
             NSWorkspace.shared.open(url)
         }
     }
+
+    func activeThreadRowIndex(for itemId: String) -> Int? { activeThreadRows.index(for: itemId) }
+    func secondaryThreadRowIndex(for itemId: String) -> Int? { secondaryThreadRows.index(for: itemId) }
 
     func renderMarkdown(itemId: String, text: String) -> [FfiRenderedBlock] {
         core.renderMarkdown(itemId: itemId, markdown: text)
@@ -298,16 +322,23 @@ final class ClientStore {
         activeProfile = nil
         connectionState = .disconnected
         sidebar = Self.emptySidebar
+        sidebarSnapshotVersion &+= 1
+        sidebarGroupCache.reset()
+        if !sidebarSections.isEmpty {
+            sidebarSections = []
+        }
         providers = []
         quotaAccounts = []
         hostTelemetry = nil
         selectedThreadId = nil
         activeThread = nil
+        activeThreadRows.clear()
         composer.open(nil)
         primaryAttachments.reset()
         secondaryVisitId = nil
         secondaryThreadId = nil
         secondaryThread = nil
+        secondaryThreadRows.clear()
         secondaryComposer.open(nil)
         secondaryAttachments.reset()
         secondaryDiffState.reset()
@@ -328,7 +359,9 @@ final class ClientStore {
         errorBanner = nil
         diffError = nil
         secondaryDiffError = nil
-        serverSettingsJson = nil
+        if serverSettingsCache.rawJson != nil || serverSettingsCache.decoded != .empty {
+            serverSettingsCache.clear()
+        }
         serverSettingsEnvironmentId = nil
         serverSettingsRequestId = nil
         isLoadingServerSettings = false
@@ -395,6 +428,7 @@ final class ClientStore {
             primaryAttachments.open(composer.visit)
             selectedThreadId = threadId
             activeThread = nil
+            activeThreadRows.clear()
             diff.reset()
             return perform(on: connectionGeneration, { [core] in
                 try core.openPreparedThread(open: open)
@@ -425,6 +459,7 @@ final class ClientStore {
             secondaryVisitId = visit
             secondaryThreadId = threadId
             secondaryThread = nil
+            secondaryThreadRows.clear()
             secondaryComposer.open(origin, draft: draft)
             secondaryAttachments.open(secondaryComposer.visit)
             secondaryDiffState.reset()
@@ -514,6 +549,20 @@ final class ClientStore {
         }
     }
 
+    private struct LoadedServerSettings: Sendable {
+        let json: String
+        let decoded: DecodedServerSettings
+    }
+
+    private func applyServerSettings(json: String, decoded: DecodedServerSettings, environmentId: String) {
+        if serverSettingsCache.rawJson != json {
+            serverSettingsCache.store(json: json, predecoded: decoded)
+        }
+        if serverSettingsEnvironmentId != environmentId {
+            serverSettingsEnvironmentId = environmentId
+        }
+    }
+
     @discardableResult
     func loadServerSettings() -> Task<Void, Never>? {
         guard let environmentId = activeProfile?.environmentId else { return nil }
@@ -522,15 +571,15 @@ final class ClientStore {
         isLoadingServerSettings = true
         serverSettingsError = nil
         return perform(on: connectionGeneration, { [core] in
-            try core.getServerSettingsJson(environmentId: environmentId)
+            let json = try core.getServerSettingsJson(environmentId: environmentId)
+            return LoadedServerSettings(json: json, decoded: DecodedServerSettings.decode(json: json))
         }) { result in
             guard self.serverSettingsRequestId == requestId,
                   self.activeProfile?.environmentId == environmentId else { return }
             self.isLoadingServerSettings = false
             switch result {
-            case .success(let json):
-                self.serverSettingsJson = json
-                self.serverSettingsEnvironmentId = environmentId
+            case .success(let payload):
+                self.applyServerSettings(json: payload.json, decoded: payload.decoded, environmentId: environmentId)
             case .failure(let err):
                 self.serverSettingsError = err.localizedDescription
             }
@@ -552,13 +601,13 @@ final class ClientStore {
               let patchJson = String(data: data, encoding: .utf8) else { return nil }
         serverSettingsError = nil
         return perform(on: connectionGeneration, { [core] in
-            try core.updateServerSettingsJson(environmentId: environmentId, patchJson: patchJson)
+            let json = try core.updateServerSettingsJson(environmentId: environmentId, patchJson: patchJson)
+            return LoadedServerSettings(json: json, decoded: DecodedServerSettings.decode(json: json))
         }) { result in
             guard self.activeProfile?.environmentId == environmentId else { return }
             switch result {
-            case .success(let json):
-                self.serverSettingsJson = json
-                self.serverSettingsEnvironmentId = environmentId
+            case .success(let payload):
+                self.applyServerSettings(json: payload.json, decoded: payload.decoded, environmentId: environmentId)
             case .failure(let err):
                 self.serverSettingsError = err.localizedDescription
             }
@@ -848,19 +897,36 @@ final class ClientStore {
         }
     }
 
-    private func dispatch(on generation: UUID, completed: (() -> Void)? = nil, secondary: Bool = false, _ prepare: (String) throws -> PreparedThreadAction) {
-        guard connectionGeneration == generation, let environment = activeProfile?.environmentId else { return }
+    private func dispatch(
+        on generation: UUID,
+        completed: (() -> Void)? = nil,
+        finished: (() -> Void)? = nil,
+        secondary: Bool = false,
+        _ prepare: (String) throws -> PreparedThreadAction
+    ) {
+        guard connectionGeneration == generation, let environment = activeProfile?.environmentId else {
+            finished?()
+            return
+        }
         let capturedSecondaryVisit = secondaryVisitId
         do {
             let action = try prepare(environment)
-            perform(on: generation, { [core] in try core.dispatchPreparedThreadAction(action: action) }) { result in
+            perform(
+                on: generation,
+                { [core] in try core.dispatchPreparedThreadAction(action: action) },
+                ifStale: { finished?() }
+            ) { result in
+                finished?()
                 guard !secondary || self.secondaryVisitId == capturedSecondaryVisit else { return }
                 switch result {
                 case .success: completed?()
                 case .failure(let error): self.showPaneError(error.localizedDescription, secondary: secondary)
                 }
             }
-        } catch { showPaneError(error.localizedDescription, secondary: secondary) }
+        } catch {
+            finished?()
+            showPaneError(error.localizedDescription, secondary: secondary)
+        }
     }
 
     func respondApproval(threadId: String, requestId: String, decision: String, feedback: String? = nil, on generation: UUID) {
@@ -879,6 +945,62 @@ final class ClientStore {
         dispatch(on: generation, secondary: true) { environment in
             try core.prepareApproval(environmentId: environment, threadId: threadId, requestId: requestId,
                                      decision: decision, feedback: feedback)
+        }
+    }
+
+    func respondUserInput(threadId: String, requestId: String, answers: [String: UserInputAnswerValue],
+                          on generation: UUID, finished: (() -> Void)? = nil) {
+        submitUserInput(threadId: threadId, requestId: requestId, answers: answers, on: generation, secondary: false, finished: finished)
+    }
+
+    func respondSecondaryUserInput(threadId: String, requestId: String, answers: [String: UserInputAnswerValue],
+                                   on generation: UUID, finished: (() -> Void)? = nil) {
+        submitUserInput(threadId: threadId, requestId: requestId, answers: answers, on: generation, secondary: true, finished: finished)
+    }
+
+    func dismissUserInput(threadId: String, requestId: String, on generation: UUID, finished: (() -> Void)? = nil) {
+        submitUserInputDismiss(threadId: threadId, requestId: requestId, on: generation, secondary: false, finished: finished)
+    }
+
+    func dismissSecondaryUserInput(threadId: String, requestId: String, on generation: UUID, finished: (() -> Void)? = nil) {
+        submitUserInputDismiss(threadId: threadId, requestId: requestId, on: generation, secondary: true, finished: finished)
+    }
+
+    private func matchingPendingRequest(threadId: String, requestId: String, secondary: Bool) -> FfiPendingRequestCard? {
+        let thread: FfiThreadDetailViewModel?
+        if secondary {
+            guard canActInSecondary, secondaryThreadId == threadId, secondaryThread?.status == .live else { return nil }
+            thread = secondaryThread
+        } else {
+            guard selectedThreadId == threadId else { return nil }
+            thread = activeThread
+        }
+        return thread?.pendingRequests.first { $0.threadId == threadId && $0.requestId == requestId }
+    }
+
+    private func submitUserInput(threadId: String, requestId: String, answers: [String: UserInputAnswerValue],
+                                 on generation: UUID, secondary: Bool, finished: (() -> Void)?) {
+        guard let request = matchingPendingRequest(threadId: threadId, requestId: requestId, secondary: secondary),
+              UserInputFormState.canRespond(responseCapability: request.responseCapability) else {
+            finished?()
+            return
+        }
+        dispatch(on: generation, finished: finished, secondary: secondary) { environment in
+            let answersJson = try UserInputAnswerBuilder.encodeAnswersJson(answers)
+            return try core.prepareUserInputResponse(environmentId: environment, threadId: threadId,
+                                                     requestId: requestId, answersJson: answersJson)
+        }
+    }
+
+    private func submitUserInputDismiss(threadId: String, requestId: String,
+                                        on generation: UUID, secondary: Bool, finished: (() -> Void)?) {
+        guard let request = matchingPendingRequest(threadId: threadId, requestId: requestId, secondary: secondary),
+              request.dismissible else {
+            finished?()
+            return
+        }
+        dispatch(on: generation, finished: finished, secondary: secondary) { environment in
+            try core.prepareUserInputDismiss(environmentId: environment, threadId: threadId, requestId: requestId)
         }
     }
 
@@ -965,17 +1087,92 @@ final class ClientStore {
         }
     }
 
+    private func refreshSidebarSections() {
+        let rebuilt = sidebarGroupCache.update(
+            snapshotVersion: sidebarSnapshotVersion,
+            projects: sidebar.projects,
+            threads: sidebar.threads,
+            searchQuery: searchQuery,
+            showSettledThreads: showSettledThreads,
+            projectId: \.id,
+            isProjectArchived: \.archived,
+            threadProjectId: \.projectId,
+            isThreadArchived: \.archived,
+            isThreadSettled: \.settled,
+            threadTitle: \.title,
+            threadBranch: \.branch
+        )
+        if rebuilt && !(sidebarSections.isEmpty && sidebarGroupCache.sections.isEmpty) {
+            sidebarSections = sidebarGroupCache.sections
+        }
+    }
+
     fileprivate func handleSidebarUpdated(_ view: FfiSidebarViewModel) {
+        let contentChanged =
+            sidebar.generation != view.generation
+            || sidebar.snapshotSequence != view.snapshotSequence
+            || sidebar.projects.count != view.projects.count
+            || sidebar.threads.count != view.threads.count
+            || sidebar.projects != view.projects
+            || sidebar.threads != view.threads
         sidebar = view
+        if contentChanged {
+            sidebarSnapshotVersion &+= 1
+            refreshSidebarSections()
+        }
     }
 
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
         guard activeProfile?.environmentId == environmentId else { return }
+        var metadataOnly = view
+        metadataOnly.rows = []
         if view.threadId == selectedThreadId, view.visitId == selectedVisitId {
-            activeThread = view
+            activeThread = metadataOnly
+            activeThreadRows.replaceAll(with: view.rows)
         } else if view.threadId == secondaryThreadId, view.visitId == secondaryVisitId {
-            secondaryThread = view
+            secondaryThread = metadataOnly
+            secondaryThreadRows.replaceAll(with: view.rows)
         }
+    }
+
+    fileprivate func handleThreadDelta(_ delta: FfiThreadDelta, environmentId: String) {
+        guard activeProfile?.environmentId == environmentId, !delta.isEmpty else { return }
+        if delta.threadId == selectedThreadId, delta.visitId == selectedVisitId {
+            guard activeThread?.visitId == delta.visitId,
+                  activeThread?.threadId == delta.threadId else { return }
+            if let meta = delta.metadata { Self.applyMetadata(meta, to: &activeThread!) }
+            activeThreadRows.apply(
+                removedItemIds: delta.removedItemIds,
+                upserts: delta.upserts,
+                textAppends: delta.textAppends
+            )
+        } else if delta.threadId == secondaryThreadId, delta.visitId == secondaryVisitId {
+            guard secondaryThread?.visitId == delta.visitId,
+                  secondaryThread?.threadId == delta.threadId else { return }
+            if let meta = delta.metadata { Self.applyMetadata(meta, to: &secondaryThread!) }
+            secondaryThreadRows.apply(
+                removedItemIds: delta.removedItemIds,
+                upserts: delta.upserts,
+                textAppends: delta.textAppends
+            )
+        }
+    }
+
+    private static func applyMetadata(_ meta: FfiThreadMetadata, to thread: inout FfiThreadDetailViewModel) {
+        thread.title = meta.title
+        thread.status = meta.status
+        thread.sequence = meta.sequence
+        thread.activeRunId = meta.activeRunId
+        thread.activeRunStatus = meta.activeRunStatus
+        thread.modelLabel = meta.modelLabel
+        thread.runtimeMode = meta.runtimeMode
+        thread.interactionMode = meta.interactionMode
+        thread.branch = meta.branch
+        thread.worktreePath = meta.worktreePath
+        thread.latestRunOutputChars = meta.latestRunOutputChars
+        thread.pendingRequests = meta.pendingRequests
+        thread.hasMoreHistory = meta.hasMoreHistory
+        thread.historyCursor = meta.historyCursor
     }
 
     fileprivate func handleConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
@@ -995,6 +1192,12 @@ final class ClientStore {
 private extension FfiServerProfile {
     var credentialBinding: CredentialBinding? {
         CredentialBinding(environmentId: environmentId, url: url, slot: credentialSlot)
+    }
+}
+
+private extension FfiThreadDelta {
+    var isEmpty: Bool {
+        metadata == nil && removedItemIds.isEmpty && upserts.isEmpty && textAppends.isEmpty
     }
 }
 
@@ -1030,6 +1233,9 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     func onSidebarUpdated(view: FfiSidebarViewModel) { deliver { $0.handleSidebarUpdated(view) } }
     func onThreadUpdated(view: FfiThreadDetailViewModel) {
         deliver { [environmentId] in $0.handleThreadUpdated(view, environmentId: environmentId) }
+    }
+    func onThreadDelta(delta: FfiThreadDelta) {
+        deliver { [environmentId] in $0.handleThreadDelta(delta, environmentId: environmentId) }
     }
     func onConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
         deliver { $0.handleConfigUpdated(providers: providers, quotaAccounts: quotaAccounts) }

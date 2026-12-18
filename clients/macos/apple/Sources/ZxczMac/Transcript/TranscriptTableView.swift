@@ -5,26 +5,62 @@ import SwiftUI
 /// Native AppKit `NSTableView` transcript view with incremental diffable row updates,
 /// persistent O(1) height/render caching, offscreen height estimation, tail-follow pinning,
 /// and a floating jump-to-latest control.
-struct TranscriptTableView: View {
-    let rows: [FfiTranscriptRow]
-    let renderMarkdown: (String, String) -> [FfiRenderedBlock]
+struct TranscriptTableView: View, Equatable {
+    private let rowStore: ThreadRowStore<FfiTranscriptRow>?
+    private let staticRows: [FfiTranscriptRow]?
+    private let core: T3ClientCore?
+    private let customRenderMarkdown: ((String, String) -> [FfiRenderedBlock])?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var prefs = MacPreferences.shared
     @State private var isPinnedToBottom = true
     @State private var scrollToLatestToken = 0
 
+    init(rowStore: ThreadRowStore<FfiTranscriptRow>, core: T3ClientCore) {
+        self.rowStore = rowStore
+        self.staticRows = nil
+        self.core = core
+        self.customRenderMarkdown = nil
+    }
+
+    init(rows: [FfiTranscriptRow], renderMarkdown: @escaping (String, String) -> [FfiRenderedBlock]) {
+        self.rowStore = nil
+        self.staticRows = rows
+        self.core = nil
+        self.customRenderMarkdown = renderMarkdown
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        if let lStore = lhs.rowStore, let rStore = rhs.rowStore {
+            return lStore === rStore && lhs.core === rhs.core
+        }
+        return lhs.rowStore == nil && rhs.rowStore == nil && lhs.staticRows == rhs.staticRows
+    }
+
     var body: some View {
+        let storeRevision = rowStore?.mutationRevision ?? 0
+        let isEmpty = rowStore?.rows.isEmpty ?? (staticRows?.isEmpty ?? true)
+        let renderFn: (String, String) -> [FfiRenderedBlock]
+        if let customRenderMarkdown {
+            renderFn = customRenderMarkdown
+        } else if let core {
+            renderFn = { id, text in core.renderMarkdown(itemId: id, markdown: text) }
+        } else {
+            renderFn = { _, _ in [] }
+        }
+
         ZStack(alignment: .bottomTrailing) {
             TranscriptTableRepresentable(
-                rows: rows,
+                rowStore: rowStore,
+                staticRows: staticRows,
+                storeRevision: storeRevision,
                 style: TranscriptRenderStyle.current(colorScheme: colorScheme, prefs: prefs),
-                renderMarkdown: renderMarkdown,
+                renderMarkdown: renderFn,
                 scrollToLatestToken: scrollToLatestToken,
                 onPinnedChange: { isPinnedToBottom = $0 }
             )
 
-            if !isPinnedToBottom && !rows.isEmpty {
+            if !isPinnedToBottom && !isEmpty {
                 Button {
                     isPinnedToBottom = true
                     scrollToLatestToken &+= 1
@@ -47,7 +83,9 @@ struct TranscriptTableView: View {
 }
 
 private struct TranscriptTableRepresentable: NSViewRepresentable {
-    let rows: [FfiTranscriptRow]
+    let rowStore: ThreadRowStore<FfiTranscriptRow>?
+    let staticRows: [FfiTranscriptRow]?
+    let storeRevision: UInt64
     let style: TranscriptRenderStyle
     let renderMarkdown: (String, String) -> [FfiRenderedBlock]
     let scrollToLatestToken: Int
@@ -83,15 +121,24 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
 
         scrollView.documentView = tableView
         context.coordinator.attach(tableView: tableView, scrollView: scrollView)
-        context.coordinator.apply(rows: rows, style: style)
+        applyCurrentSource(to: context.coordinator)
         return scrollView
     }
 
     func updateNSView(_ scrollView: TranscriptScrollView, context: Context) {
+        _ = storeRevision
         context.coordinator.renderMarkdown = renderMarkdown
         context.coordinator.onPinnedChange = onPinnedChange
-        context.coordinator.apply(rows: rows, style: style)
+        applyCurrentSource(to: context.coordinator)
         context.coordinator.handleScrollToLatestRequest(scrollToLatestToken)
+    }
+
+    private func applyCurrentSource(to coordinator: TranscriptTableCoordinator) {
+        if let rowStore {
+            coordinator.apply(models: rowStore.rows, style: style)
+        } else {
+            coordinator.apply(rows: staticRows ?? [], style: style)
+        }
     }
 }
 
@@ -252,10 +299,17 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         defer { prepState.lock.unlock() }
         return prepState.staleDiscardCount
     }
+    private enum PendingApplySource {
+        case rows([FfiTranscriptRow])
+        case models([ObservableTranscriptRow<FfiTranscriptRow>])
+    }
+
+    private var sessionGeneration: UInt64 = 1
+    private var sessionFallbackSegments: [String: (style: TranscriptRenderStyle, segments: [TranscriptAssistantSegment])] = [:]
     private var lastExactHeightByItemId: [String: CGFloat] = [:]
     private var expandedOverrides: [String: Bool] = [:]
     private var stickyExpandedThinkingIds: Set<String> = []
-    private var pendingInitialApply: (rows: [FfiTranscriptRow], style: TranscriptRenderStyle)?
+    private var pendingInitialApply: (source: PendingApplySource, style: TranscriptRenderStyle)?
     private var pendingRefinementItemIds: Set<String> = []
     private var refinementScheduled = false
     private(set) var lastRefinedRowCount = 0
@@ -352,7 +406,10 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         lastLiveReflowWidth = cw
         if let pending = pendingInitialApply {
             pendingInitialApply = nil
-            apply(rows: pending.rows, style: pending.style)
+            switch pending.source {
+            case .rows(let rows): apply(rows: rows, style: pending.style)
+            case .models(let models): apply(models: models, style: pending.style)
+            }
         }
     }
 
@@ -384,9 +441,50 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         return TranscriptLayoutMetrics.contentWidth(forTableWidth: sw > 1 ? sw : tw)
     }
 
+    func apply(models next: [ObservableTranscriptRow<FfiTranscriptRow>], style nextStyle: TranscriptRenderStyle) {
+        if tableView != nil && !hasResolvedWidth {
+            let lookChanged = style.isDark != nextStyle.isDark || style.accentPreset != nextStyle.accentPreset
+            if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
+            pendingInitialApply = (source: .models(next), style: nextStyle)
+            return
+        }
+        pendingInitialApply = nil
+        let (nextEntries, changes) = TranscriptRowDiff.diff(from: entries, to: next)
+        applyDiff(nextEntries: nextEntries, changes: changes, style: nextStyle)
+    }
+
     func apply(rows next: [FfiTranscriptRow], style nextStyle: TranscriptRenderStyle) {
-        for row in next where row.itemType == "reasoning" && row.streaming {
-            stickyExpandedThinkingIds.insert(row.itemId)
+        if tableView != nil && !hasResolvedWidth {
+            let lookChanged = style.isDark != nextStyle.isDark || style.accentPreset != nextStyle.accentPreset
+            if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
+            pendingInitialApply = (source: .rows(next), style: nextStyle)
+            return
+        }
+        pendingInitialApply = nil
+        let (nextEntries, changes) = TranscriptRowDiff.diff(from: entries, to: next)
+        applyDiff(nextEntries: nextEntries, changes: changes, style: nextStyle)
+    }
+
+    private func fallbackSegmentsForSession(itemId: String) -> [TranscriptAssistantSegment]? {
+        guard let saved = sessionFallbackSegments[itemId], saved.style == style else { return nil }
+        return saved.segments
+    }
+
+    private func recordSessionFallbackSegments(_ segments: [TranscriptAssistantSegment], forItemId itemId: String) {
+        guard !segments.isEmpty else { return }
+        if sessionFallbackSegments.count >= 64 && sessionFallbackSegments[itemId] == nil {
+            sessionFallbackSegments.removeAll(keepingCapacity: true)
+        }
+        sessionFallbackSegments[itemId] = (style: style, segments: segments)
+    }
+
+    private func applyDiff(
+        nextEntries: [TranscriptRowEntry],
+        changes: TranscriptRowChangeSet,
+        style nextStyle: TranscriptRenderStyle
+    ) {
+        for entry in nextEntries where entry.row.itemType == "reasoning" && entry.row.streaming {
+            stickyExpandedThinkingIds.insert(entry.itemId)
         }
 
         let prevStyle = style
@@ -395,20 +493,15 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         let thinkingChanged = prevStyle.expandThinkingByDefault != nextStyle.expandThinkingByDefault
         let styleChanged = fontChanged || lookChanged || thinkingChanged
 
-        if tableView != nil && !hasResolvedWidth {
-            if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
-            pendingInitialApply = (rows: next, style: nextStyle)
-            return
-        }
-        pendingInitialApply = nil
-
         style = nextStyle
         if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
 
         let prevEntries = entries
-        let (nextEntries, changes) = TranscriptRowDiff.diff(from: prevEntries, to: next)
         guard let tableView else { entries = nextEntries; return }
 
+        if fontChanged || lookChanged {
+            sessionFallbackSegments.removeAll(keepingCapacity: true)
+        }
         if fontChanged || thinkingChanged {
             lastExactHeightByItemId.removeAll(keepingCapacity: true)
         }
@@ -443,12 +536,14 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                         tailFollow.resetForThreadSwitch()
                         expandedOverrides.removeAll(keepingCapacity: true)
                         stickyExpandedThinkingIds.removeAll(keepingCapacity: true)
-                        for row in next where row.itemType == "reasoning" && row.streaming {
-                            stickyExpandedThinkingIds.insert(row.itemId)
+                        for entry in nextEntries where entry.row.itemType == "reasoning" && entry.row.streaming {
+                            stickyExpandedThinkingIds.insert(entry.itemId)
                         }
                         reportPinnedIfNeeded(true)
                     }
                 }
+                sessionGeneration &+= 1
+                sessionFallbackSegments.removeAll(keepingCapacity: true)
                 pendingRefinementItemIds.removeAll()
                 transientLiveHeights.removeAll(keepingCapacity: true)
                 lastExactHeightByItemId.removeAll(keepingCapacity: true)
@@ -476,6 +571,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     removedIds.append(id)
                     heightCache.invalidate(itemId: id)
                     renderCache.invalidate(itemId: id)
+                    sessionFallbackSegments.removeValue(forKey: id)
                     pendingRefinementItemIds.remove(id)
                     transientLiveHeights.removeValue(forKey: id)
                     lastExactHeightByItemId.removeValue(forKey: id)
@@ -866,9 +962,26 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         case .assistant:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptAssistantCellView) ?? TranscriptAssistantCellView(identifier: id)
             if prepared {
-                cell.configure(entry: entry, style: style, renderMarkdown: guardedRenderMarkdown, renderCache: renderCache)
+                cell.configure(
+                    entry: entry,
+                    style: style,
+                    renderMarkdown: guardedRenderMarkdown,
+                    renderCache: renderCache,
+                    ownerGeneration: sessionGeneration,
+                    allowSyncHighlight: false
+                )
+                recordSessionFallbackSegments(cell.segments, forItemId: entry.itemId)
+                if cell.hasPlaceholderCodeCard {
+                    scheduleAsyncPreparation(for: entry, expanded: expanded)
+                }
             } else {
-                cell.configurePending(entry: entry, style: style, renderCache: renderCache, fallbackSegments: renderCache.previousSegments(forItemId: entry.itemId, style: style))
+                cell.configurePending(
+                    entry: entry,
+                    style: style,
+                    renderCache: renderCache,
+                    ownerGeneration: sessionGeneration,
+                    fallbackSegments: fallbackSegmentsForSession(itemId: entry.itemId)
+                )
             }
             return cell
         case .thinking:
@@ -876,7 +989,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             cell.configure(entry: entry, style: style, expanded: expanded, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
         case .tool:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptToolCellView) ?? TranscriptToolCellView(identifier: id)
-            cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, allowSyncHighlight: prepared, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
+            cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, allowSyncHighlight: false, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }); return cell
         case .checkpoint:
             let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TranscriptCheckpointCellView) ?? TranscriptCheckpointCellView(identifier: id)
             cell.configure(row: item, style: style); return cell
@@ -1267,11 +1380,25 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         case .assistant:
             guard let cell = view as? TranscriptAssistantCellView else { return false }
             if prepared {
-                cell.configure(entry: entry, style: style, renderMarkdown: guardedRenderMarkdown, renderCache: renderCache)
+                cell.configure(
+                    entry: entry,
+                    style: style,
+                    renderMarkdown: guardedRenderMarkdown,
+                    renderCache: renderCache,
+                    ownerGeneration: sessionGeneration,
+                    allowSyncHighlight: false
+                )
+                recordSessionFallbackSegments(cell.segments, forItemId: entry.itemId)
+                if cell.hasPlaceholderCodeCard {
+                    scheduleAsyncPreparation(for: entry, expanded: expanded)
+                }
             } else {
                 cell.configurePending(
-                    entry: entry, style: style, renderCache: renderCache,
-                    fallbackSegments: renderCache.previousSegments(forItemId: entry.itemId, style: style)
+                    entry: entry,
+                    style: style,
+                    renderCache: renderCache,
+                    ownerGeneration: sessionGeneration,
+                    fallbackSegments: fallbackSegmentsForSession(itemId: entry.itemId)
                 )
             }
             return true
@@ -1281,7 +1408,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             return true
         case .tool:
             guard let cell = view as? TranscriptToolCellView else { return false }
-            cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, allowSyncHighlight: prepared, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) })
+            cell.configure(entry: entry, style: style, expanded: expanded, renderCache: renderCache, allowSyncHighlight: false, onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) })
             return true
         case .checkpoint:
             guard let cell = view as? TranscriptCheckpointCellView else { return false }
