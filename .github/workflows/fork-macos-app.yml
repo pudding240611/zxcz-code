@@ -57,9 +57,23 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" =~ ^macos-v([0-9]+\.[0-9]+\.[0-9]+)(-b([0-9]+))?$ ]]; then
-            version="${BASH_REMATCH[1]}"
-            build_number="${BASH_REMATCH[3]:-$GITHUB_RUN_NUMBER}"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            raw="${GITHUB_REF_NAME#macos-v}"
+            if [[ "$raw" == "$GITHUB_REF_NAME" ]]; then
+              echo "::error::Tag must start with macos-v (got ${GITHUB_REF_NAME})."
+              exit 1
+            fi
+            if [[ "$raw" =~ ^(.+)-b([0-9]+)$ ]]; then
+              version="${BASH_REMATCH[1]}"
+              build_number="${BASH_REMATCH[2]}"
+            else
+              version="$raw"
+              build_number="$GITHUB_RUN_NUMBER"
+            fi
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag version must match X.Y.Z[-prerelease] (got ${GITHUB_REF_NAME})."
+              exit 1
+            fi
             tag="$GITHUB_REF_NAME"
           else
             version="${INPUT_VERSION:-0.2.0}"

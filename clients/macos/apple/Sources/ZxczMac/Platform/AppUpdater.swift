@@ -50,6 +50,7 @@ final class AppUpdater {
 
     private let lastCheckKey = "mac.updater.lastCheckedEpoch"
     private var activeTask: Task<Void, Never>?
+    private var activeOperationId = UUID()
 
     var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
@@ -109,19 +110,24 @@ final class AppUpdater {
 
         let repo = MacPreferences.shared.updateGitHubRepo
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard repo.contains("/"), !repo.contains(" ") else {
+        guard Self.isValidGitHubRepo(repo) else {
             if interactive {
                 phase = .failed("Invalid GitHub repository format (expected owner/repo).")
             }
             return
         }
 
+        let opId = UUID()
+        activeOperationId = opId
+        let localVersion = currentVersion
+        let localBuild = currentBuildNumber
         phase = .checking
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let release = try await Self.fetchLatestMacRelease(repo: repo)
+                let release = try await Self.fetchLatestMacRelease(repo: repo, localVersion: localVersion)
+                guard self.activeOperationId == opId, !Task.isCancelled else { return }
                 let now = Date()
                 self.lastCheckedAt = now
                 UserDefaults.standard.set(now.timeIntervalSince1970, forKey: self.lastCheckKey)
@@ -133,16 +139,18 @@ final class AppUpdater {
                 if Self.isNewer(
                     remoteVersion: release.version,
                     remoteBuild: release.buildNumber,
-                    thanLocalVersion: self.currentVersion,
-                    localBuild: self.currentBuildNumber
+                    thanLocalVersion: localVersion,
+                    localBuild: localBuild
                 ) {
                     self.phase = .available(release)
                 } else {
                     self.phase = .upToDate
                 }
             } catch is CancellationError {
+                guard self.activeOperationId == opId else { return }
                 self.phase = .idle
             } catch {
+                guard self.activeOperationId == opId else { return }
                 if interactive {
                     self.phase = .failed(error.localizedDescription)
                 } else {
@@ -160,41 +168,61 @@ final class AppUpdater {
             break
         }
 
+        guard Self.isTrustedGitHubHttpsUrl(release.downloadUrl) else {
+            phase = .failed("Update blocked: untrusted download URL.")
+            return
+        }
+        guard let expectedHash = Self.normalizedSha256(release.sha256) else {
+            phase = .failed("Update blocked: release is missing a valid SHA-256 checksum.")
+            return
+        }
+
+        let opId = UUID()
+        activeOperationId = opId
         phase = .downloading(release, progress: 0, receivedBytes: 0, totalBytes: release.sizeBytes ?? 0)
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             guard let self else { return }
+            let stagingDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("zxczCode-update-\(UUID().uuidString)", isDirectory: true)
+            var keepStagingDir = false
+            defer {
+                if !keepStagingDir {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                }
+            }
             do {
-                let stagingDir = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("zxczCode-update-\(UUID().uuidString)", isDirectory: true)
+                guard let verifiedExpectedHash = Self.normalizedSha256(release.sha256),
+                      verifiedExpectedHash == expectedHash else {
+                    self.phase = .failed("Update blocked: release is missing a valid SHA-256 checksum.")
+                    return
+                }
                 try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-                let zipUrl = stagingDir.appendingPathComponent(release.assetName)
+                let zipUrl = stagingDir.appendingPathComponent("update.zip")
 
                 let downloadedUrl = try await Self.downloadFile(
                     from: release.downloadUrl,
                     to: zipUrl
                 ) { [weak self] received, expected in
                     Task { @MainActor in
-                        guard let self else { return }
+                        guard let self, self.activeOperationId == opId else { return }
+                        guard case .downloading = self.phase else { return }
                         let total = expected > 0 ? expected : (release.sizeBytes ?? 0)
                         let frac = total > 0 ? min(max(Double(received) / Double(total), 0), 1) : 0
                         self.phase = .downloading(release, progress: frac, receivedBytes: received, totalBytes: total)
                     }
                 }
 
+                guard self.activeOperationId == opId, !Task.isCancelled else { return }
                 self.phase = .verifying(release)
 
-                if let expectedHash = release.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                   !expectedHash.isEmpty
-                {
-                    let actualHash = try await Task.detached(priority: .userInitiated) {
-                        try Self.sha256Hex(of: downloadedUrl)
-                    }.value
-                    guard actualHash == expectedHash else {
-                        try? FileManager.default.removeItem(at: stagingDir)
-                        self.phase = .failed("SHA-256 verification failed. Expected \(expectedHash.prefix(12))…, got \(actualHash.prefix(12))…")
-                        return
-                    }
+                let actualHash = try await Task.detached(priority: .userInitiated) {
+                    try Self.sha256Hex(of: downloadedUrl)
+                }.value
+                guard self.activeOperationId == opId, !Task.isCancelled else { return }
+                guard actualHash == verifiedExpectedHash else {
+                    self.phase = .failed("SHA-256 verification failed. Expected \(verifiedExpectedHash.prefix(12))…, got \(actualHash.prefix(12))…")
+                    return
                 }
 
                 self.phase = .installing(release)
@@ -204,16 +232,33 @@ final class AppUpdater {
                 try await Task.detached(priority: .userInitiated) {
                     try Self.runProcess("/usr/bin/ditto", args: ["-xk", downloadedUrl.path, extractDir.path])
                 }.value
+                guard self.activeOperationId == opId, !Task.isCancelled else { return }
 
                 let extractedApp = try Self.findExtractedAppBundle(in: extractDir)
+                let symlinkVals = try extractedApp.resourceValues(forKeys: [.isSymbolicLinkKey])
+                guard symlinkVals.isSymbolicLink != true else {
+                    self.phase = .failed("Downloaded archive contains an invalid app bundle symlink.")
+                    return
+                }
+                let expectedBundleId = Bundle.main.bundleIdentifier ?? "dev.zxcz.code.macos"
+                let extractedBundleId = Bundle(url: extractedApp)?.bundleIdentifier
+                guard extractedBundleId == expectedBundleId else {
+                    self.phase = .failed("Downloaded app bundle identifier mismatch.")
+                    return
+                }
+                try await Task.detached(priority: .userInitiated) {
+                    try Self.runProcess("/usr/bin/codesign", args: ["--verify", "--deep", "--strict", extractedApp.path])
+                }.value
+                guard self.activeOperationId == opId, !Task.isCancelled else { return }
+
                 _ = try? await Task.detached(priority: .utility) {
                     try Self.runProcess("/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", extractedApp.path])
                 }.value
+                guard self.activeOperationId == opId, !Task.isCancelled else { return }
 
                 // Verify extracted binary exists and is executable
                 let execUrl = extractedApp.appendingPathComponent("Contents/MacOS/ZxczMac")
                 guard FileManager.default.isExecutableFile(atPath: execUrl.path) else {
-                    try? FileManager.default.removeItem(at: stagingDir)
                     self.phase = .failed("Downloaded archive does not contain a valid zxczCode.app executable.")
                     return
                 }
@@ -223,6 +268,7 @@ final class AppUpdater {
                       !currentBundleUrl.path.contains("/AppTranslocation/"),
                       FileManager.default.isWritableFile(atPath: currentBundleUrl.deletingLastPathComponent().path)
                 else {
+                    keepStagingDir = true
                     self.phase = .readyInFinder(
                         release,
                         extractedAppUrl: extractedApp,
@@ -236,15 +282,19 @@ final class AppUpdater {
                     targetApp: currentBundleUrl,
                     stagingDir: stagingDir
                 )
+                keepStagingDir = true
             } catch is CancellationError {
+                guard self.activeOperationId == opId else { return }
                 self.phase = .available(release)
             } catch {
+                guard self.activeOperationId == opId else { return }
                 self.phase = .failed(error.localizedDescription)
             }
         }
     }
 
     func cancelActiveOperation() {
+        activeOperationId = UUID()
         activeTask?.cancel()
         activeTask = nil
         if case .downloading(let info, _, _, _) = phase {
@@ -298,11 +348,48 @@ final class AppUpdater {
 
     // MARK: - GitHub Releases Discovery
 
+    private nonisolated static func isValidGitHubRepo(_ repo: String) -> Bool {
+        let parts = repo.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let owner = String(parts[0])
+        let name = String(parts[1])
+        guard owner != ".", owner != "..", name != ".", name != ".." else { return false }
+        return repo.range(
+            of: #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    private nonisolated static func isTrustedGitHubHttpsUrl(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              let host = url.host?.lowercased()
+        else { return false }
+        return host == "github.com"
+            || host == "api.github.com"
+            || (host.hasSuffix(".githubusercontent.com") && host.count > ".githubusercontent.com".count)
+    }
+
+    private nonisolated static func normalizedSha256(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              trimmed.count == 64,
+              trimmed.unicodeScalars.allSatisfy({
+                  ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102)
+              })
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
     private struct GitHubReleaseDTO: Decodable {
         let tag_name: String
         let name: String?
         let body: String?
         let draft: Bool?
+        let prerelease: Bool?
         let html_url: String?
         let published_at: String?
         let assets: [GitHubAssetDTO]
@@ -326,8 +413,10 @@ final class AppUpdater {
         let notes: String?
     }
 
-    private static func fetchLatestMacRelease(repo: String) async throws -> MacAppReleaseInfo? {
-        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=25") else {
+    private static func fetchLatestMacRelease(repo: String, localVersion: String) async throws -> MacAppReleaseInfo? {
+        guard isValidGitHubRepo(repo),
+              let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=25"),
+              isTrustedGitHubHttpsUrl(url) else {
             throw NSError(domain: "AppUpdater", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid GitHub API URL"])
         }
         var req = URLRequest(url: url, timeoutInterval: 20)
@@ -344,25 +433,48 @@ final class AppUpdater {
         }
 
         let releases = try JSONDecoder().decode([GitHubReleaseDTO].self, from: data)
-        let macReleases = releases.filter { rel in
-            rel.draft != true && rel.tag_name.lowercased().hasPrefix("macos-v")
+        let localIsPrerelease = localVersion.contains("-")
+        let candidates = releases.filter { rel in
+            guard rel.draft != true, rel.tag_name.lowercased().hasPrefix("macos-v") else {
+                return false
+            }
+            if !localIsPrerelease {
+                if rel.prerelease == true || parseVersionFromTag(rel.tag_name).contains("-") {
+                    return false
+                }
+            }
+            return true
         }
-        guard let latest = macReleases.first else {
+        let sorted = candidates.sorted { lhs, rhs in
+            let lVer = parseVersionFromTag(lhs.tag_name)
+            let lBuild = parseBuildFromTag(lhs.tag_name)
+            let rVer = parseVersionFromTag(rhs.tag_name)
+            let rBuild = parseBuildFromTag(rhs.tag_name)
+            if lVer == rVer && lBuild == rBuild {
+                return (lhs.published_at ?? "") > (rhs.published_at ?? "")
+            }
+            return isNewer(remoteVersion: lVer, remoteBuild: lBuild, thanLocalVersion: rVer, localBuild: rBuild)
+        }
+        guard let latest = sorted.first else {
             return nil
         }
 
-        let releasePageUrl = latest.html_url.flatMap(URL.init(string:))
+        let parsedPageUrl = latest.html_url.flatMap(URL.init(string:))
+        let releasePageUrl = parsedPageUrl.flatMap { isTrustedGitHubHttpsUrl($0) ? $0 : nil }
 
         // Prefer structured `macos-latest.json` manifest attached by `fork-macos-app.yml`
         if let manifestAsset = latest.assets.first(where: { $0.name == "macos-latest.json" }),
-           let manifestUrl = URL(string: manifestAsset.browser_download_url)
+           let manifestUrl = URL(string: manifestAsset.browser_download_url),
+           isTrustedGitHubHttpsUrl(manifestUrl)
         {
             var mReq = URLRequest(url: manifestUrl, timeoutInterval: 15)
             mReq.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
             if let (mData, mResp) = try? await URLSession.shared.data(for: mReq),
                let http = mResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let manifest = try? JSONDecoder().decode(MacLatestManifestDTO.self, from: mData),
-               let dlUrl = URL(string: manifest.downloadUrl)
+               let dlUrl = URL(string: manifest.downloadUrl),
+               isTrustedGitHubHttpsUrl(dlUrl),
+               let verifiedSha256 = normalizedSha256(manifest.sha256)
             {
                 return MacAppReleaseInfo(
                     version: manifest.version,
@@ -370,7 +482,7 @@ final class AppUpdater {
                     tag: manifest.tag ?? latest.tag_name,
                     assetName: manifest.assetName ?? dlUrl.lastPathComponent,
                     downloadUrl: dlUrl,
-                    sha256: manifest.sha256,
+                    sha256: verifiedSha256,
                     sizeBytes: manifest.size,
                     publishedAt: manifest.publishedAt ?? latest.published_at,
                     notes: manifest.notes ?? latest.body ?? "",
@@ -379,23 +491,31 @@ final class AppUpdater {
             }
         }
 
-        // Fallback: pick `*-macos-arm64.zip` + optional `SHA256SUMS` directly from release assets
+        // Fallback: pick `*-macos-arm64.zip` + `SHA256SUMS` directly from release assets
         guard let zipAsset = latest.assets.first(where: {
             $0.name.lowercased().hasSuffix(".zip") && $0.name.lowercased().contains("macos")
-        }), let dlUrl = URL(string: zipAsset.browser_download_url) else {
+        }), let dlUrl = URL(string: zipAsset.browser_download_url),
+              isTrustedGitHubHttpsUrl(dlUrl) else {
             return nil
         }
 
         var sha256: String?
         if let sumAsset = latest.assets.first(where: { $0.name == "SHA256SUMS" }),
            let sumUrl = URL(string: sumAsset.browser_download_url),
-           let (sumData, _) = try? await URLSession.shared.data(from: sumUrl),
+           isTrustedGitHubHttpsUrl(sumUrl),
+           let (sumData, sumResp) = try? await URLSession.shared.data(from: sumUrl),
+           let sumHttp = sumResp as? HTTPURLResponse,
+           (200...299).contains(sumHttp.statusCode),
            let sumText = String(data: sumData, encoding: .utf8)
         {
             for line in sumText.split(whereSeparator: \.isNewline) {
                 let cols = line.split(whereSeparator: \.isWhitespace)
-                if cols.count >= 2, cols[1].hasSuffix(zipAsset.name) {
-                    sha256 = String(cols[0])
+                guard cols.count >= 2 else { continue }
+                let rawName = cols[1].hasPrefix("*") ? String(cols[1].dropFirst()) : String(cols[1])
+                if (rawName as NSString).lastPathComponent == zipAsset.name,
+                   let validHash = normalizedSha256(String(cols[0]))
+                {
+                    sha256 = validHash
                     break
                 }
             }
@@ -436,12 +556,55 @@ final class AppUpdater {
     private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         let destination: URL
         let onProgress: @Sendable (Int64, Int64) -> Void
-        var continuation: CheckedContinuation<URL, Error>?
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<URL, Error>?
         private var finished = false
 
         init(destination: URL, onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
             self.destination = destination
             self.onProgress = onProgress
+        }
+
+        func setContinuation(_ cont: CheckedContinuation<URL, Error>) {
+            lock.withLock {
+                continuation = cont
+            }
+        }
+
+        func failIfNeeded(with error: Error) {
+            let cont: CheckedContinuation<URL, Error>? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(throwing: error)
+        }
+
+        private func finish(returning url: URL) {
+            let cont: CheckedContinuation<URL, Error>? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(returning: url)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            if request.url?.scheme?.lowercased() == "https" {
+                completionHandler(request)
+            } else {
+                completionHandler(nil)
+            }
         }
 
         func urlSession(
@@ -455,25 +618,27 @@ final class AppUpdater {
         }
 
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-            guard !finished else { return }
-            finished = true
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                failIfNeeded(with: NSError(
+                    domain: "AppUpdater",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "Download failed with HTTP \(http.statusCode)."]
+                ))
+                return
+            }
             do {
                 if FileManager.default.fileExists(atPath: destination.path) {
                     try FileManager.default.removeItem(at: destination)
                 }
                 try FileManager.default.moveItem(at: location, to: destination)
-                continuation?.resume(returning: destination)
+                finish(returning: destination)
             } catch {
-                continuation?.resume(throwing: error)
+                failIfNeeded(with: error)
             }
-            continuation = nil
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            guard let error, !finished else { return }
-            finished = true
-            continuation?.resume(throwing: error)
-            continuation = nil
+            failIfNeeded(with: error ?? CancellationError())
         }
     }
 
@@ -486,12 +651,22 @@ final class AppUpdater {
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        return try await withCheckedThrowingContinuation { cont in
-            delegate.continuation = cont
-            var req = URLRequest(url: url, timeoutInterval: 300)
-            req.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
-            let task = session.downloadTask(with: req)
-            task.resume()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                delegate.setContinuation(cont)
+                if Task.isCancelled {
+                    session.invalidateAndCancel()
+                    delegate.failIfNeeded(with: CancellationError())
+                    return
+                }
+                var req = URLRequest(url: url, timeoutInterval: 300)
+                req.setValue("zxczCode-macOS", forHTTPHeaderField: "User-Agent")
+                let task = session.downloadTask(with: req)
+                task.resume()
+            }
+        } onCancel: {
+            session.invalidateAndCancel()
+            delegate.failIfNeeded(with: CancellationError())
         }
     }
 
@@ -511,12 +686,14 @@ final class AppUpdater {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = args
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
         let errPipe = Pipe()
         proc.standardError = errPipe
         try proc.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             let errStr = String(data: errData, encoding: .utf8) ?? "Exit code \(proc.terminationStatus)"
             throw NSError(domain: "AppUpdater", code: Int(proc.terminationStatus), userInfo: [
                 NSLocalizedDescriptionKey: "\(executable) failed: \(errStr.trimmingCharacters(in: .whitespacesAndNewlines))"
@@ -554,12 +731,16 @@ final class AppUpdater {
         STAGING_DIR="$4"
         BACKUP_APP="${TARGET_APP}.backup-$$"
 
-        # Wait up to 15s for the current app process to exit cleanly
+        # Wait up to 30s for the current app process to exit cleanly
         i=0
-        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 150 ]; do
+        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 300 ]; do
           sleep 0.1
           i=$((i + 1))
         done
+        if kill -0 "$PID" 2>/dev/null; then
+          rm -rf "$STAGING_DIR"
+          exit 1
+        fi
 
         # Atomic swap with rollback safety
         if [ -e "$TARGET_APP" ]; then

@@ -28,6 +28,8 @@ struct NewThreadSheet: View {
     @State private var errorMsg: String?
     @State private var isCreating: Bool = false
     @State private var work: Task<Void, Never>?
+    @State private var refsRequestToken = UUID()
+    @State private var refsTask: Task<Void, Never>?
 
     private var enabledProviders: [FfiProviderEntry] {
         store.providers.filter { $0.enabled && !$0.models.isEmpty }
@@ -62,6 +64,9 @@ struct NewThreadSheet: View {
                     }
                 }
                 .onChange(of: projectId) { _, _ in
+                    loadProjectRefs()
+                }
+                .onChange(of: store.connectionGeneration) { _, _ in
                     loadProjectRefs()
                 }
 
@@ -161,7 +166,11 @@ struct NewThreadSheet: View {
         }
         .padding(20)
         .frame(width: 520)
-        .onDisappear { work?.cancel() }
+        .onDisappear {
+            work?.cancel()
+            refsTask?.cancel()
+            refsTask = nil
+        }
         .onAppear {
             runtimeMode = store.preferredDefaultRuntimeMode
             if let preset = store.newThreadDefaultProjectId,
@@ -194,21 +203,50 @@ struct NewThreadSheet: View {
     }
 
     private func loadProjectRefs() {
+        refsTask?.cancel()
+        refsTask = nil
+        let requestToken = UUID()
+        refsRequestToken = requestToken
+        let requestedProjectId = projectId
+        let requestedGeneration = store.connectionGeneration
+        let requestedEnv = store.activeProfile?.environmentId
+
         availableRefs = []
         baseRef = ""
         refsWarning = nil
         existingWorktreePath = projectExistingWorktrees.first ?? ""
         guard let cwd = selectedProject?.workspaceRoot, !cwd.isEmpty else {
+            isLoadingRefs = false
             refsWarning = "This project has no local workspace root for branch/worktree selection."
             return
         }
         isLoadingRefs = true
-        Task {
+        refsTask = Task {
+            defer {
+                if refsRequestToken == requestToken,
+                   projectId == requestedProjectId,
+                   store.connectionGeneration == requestedGeneration,
+                   store.activeProfile?.environmentId == requestedEnv {
+                    isLoadingRefs = false
+                }
+            }
             do {
-                let res = try await store.callRpc("vcs.listRefs", payload: [
-                    "cwd": cwd,
-                    "refKind": "all",
-                ])
+                let res = try await store.callRpc(
+                    "vcs.listRefs",
+                    payload: [
+                        "cwd": cwd,
+                        "refKind": "all",
+                    ],
+                    environmentId: requestedEnv,
+                    on: requestedGeneration
+                )
+                guard !Task.isCancelled,
+                      refsRequestToken == requestToken,
+                      projectId == requestedProjectId,
+                      store.connectionGeneration == requestedGeneration,
+                      store.activeProfile?.environmentId == requestedEnv else {
+                    return
+                }
                 let rawRefs = res["refs"] as? [[String: Any]] ?? []
                 let parsed: [GitRefItem] = rawRefs.compactMap { item in
                     guard let name = item["name"] as? String else { return nil }
@@ -228,9 +266,16 @@ struct NewThreadSheet: View {
                     refsWarning = "No Git branches found in \(cwd). Worktree creation is unavailable."
                 }
             } catch {
+                guard !Task.isCancelled,
+                      refsRequestToken == requestToken,
+                      projectId == requestedProjectId,
+                      store.connectionGeneration == requestedGeneration,
+                      store.activeProfile?.environmentId == requestedEnv,
+                      !(error is CancellationError) else {
+                    return
+                }
                 refsWarning = "Git branch discovery unavailable for this workspace: \(error.localizedDescription)"
             }
-            isLoadingRefs = false
         }
     }
 

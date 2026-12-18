@@ -151,7 +151,21 @@ final class ModernScrollbarsManager {
             )
         }
 
+        tokens.append(
+            nc.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+                guard let window = note.object as? NSWindow else { return }
+                let key = ObjectIdentifier(window)
+                Task { @MainActor in
+                    ModernScrollbarsManager.shared.forget(windowKey: key)
+                }
+            }
+        )
+
         patchAllWindows()
+    }
+
+    private func forget(windowKey: ObjectIdentifier) {
+        lastWindowPatchTime.removeValue(forKey: windowKey)
     }
 
     func patchAllWindows() {
@@ -165,6 +179,9 @@ final class ModernScrollbarsManager {
         let now = CFAbsoluteTimeGetCurrent()
         if !force, let last = lastWindowPatchTime[key], now - last < 0.75 {
             return
+        }
+        if lastWindowPatchTime[key] == nil && lastWindowPatchTime.count >= 64 {
+            lastWindowPatchTime.removeAll(keepingCapacity: true)
         }
         lastWindowPatchTime[key] = now
         guard let root = window.contentView else { return }

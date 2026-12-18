@@ -24,6 +24,9 @@ final class QuickPromptPanelController {
         activePresentationId = presentationId
         let content = QuickPromptPanelView(
             presentationId: presentationId,
+            isActivePresentation: { [weak self] id in
+                self?.activePresentationId == id
+            },
             onClose: { [weak self] id in
                 guard let self, self.activePresentationId == id else { return }
                 self.activePresentationId = UUID()
@@ -73,6 +76,7 @@ private struct QuickPromptPanelView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     let presentationId: UUID
+    let isActivePresentation: (UUID) -> Bool
     let onClose: (UUID) -> Void
 
     @State private var selectedProjectId: String = ""
@@ -255,7 +259,7 @@ private struct QuickPromptPanelView: View {
 
         Task {
             defer {
-                if isMounted, presentationId == submittedPresentationId {
+                if isMounted, isActivePresentation(submittedPresentationId), presentationId == submittedPresentationId {
                     isSubmitting = false
                 }
             }
@@ -286,6 +290,7 @@ private struct QuickPromptPanelView: View {
                     on: generation
                 )
                 guard isMounted,
+                      isActivePresentation(submittedPresentationId),
                       presentationId == submittedPresentationId,
                       store.connectionGeneration == generation,
                       store.activeProfile?.environmentId == env else {
@@ -300,6 +305,7 @@ private struct QuickPromptPanelView: View {
                 onClose(submittedPresentationId)
             } catch {
                 guard isMounted,
+                      isActivePresentation(submittedPresentationId),
                       presentationId == submittedPresentationId,
                       store.connectionGeneration == generation,
                       store.activeProfile?.environmentId == env,

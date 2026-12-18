@@ -17,14 +17,16 @@ struct WorkflowsView: View {
         let status: String
         let workflowName: String
         let updatedAt: String
-        let threadId: String?
+        var threadId: String?
         let currentStep: String?
-        let steps: [WorkflowStepNode]
+        var steps: [WorkflowStepNode]
     }
 
     @State private var items: [WorkflowItem] = []
     @State private var statusFilter: String = "all"
     @State private var streamController = ManagedStreamController()
+    @State private var cachedDetailsByRunId: [String: (updatedAt: String, steps: [WorkflowStepNode], threadId: String?)] = [:]
+    @State private var detailTasks: [String: Task<Void, Never>] = [:]
 
     private var filteredItems: [WorkflowItem] {
         switch statusFilter {
@@ -121,15 +123,24 @@ struct WorkflowsView: View {
                                     Spacer()
                                     if let tid = wf.threadId {
                                         Button("Open Thread") {
-                                            store.selectThread(tid)
+                                            _ = store.selectThread(tid)
                                             store.mainDestination = .chat
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
                                     }
-                                    if wf.status == "running" || wf.status == "waiting" {
+                                    if wf.status == "running" || wf.status == "waiting" || wf.status == "paused" {
                                         Button("Cancel", role: .destructive) {
-                                            Task { _ = try? await store.callRpc("workflows.cancel", payload: ["runId": wf.id]) }
+                                            let env = store.activeProfile?.environmentId
+                                            let gen = store.connectionGeneration
+                                            Task {
+                                                _ = try? await store.callRpc(
+                                                    "workflows.cancel",
+                                                    payload: ["runId": wf.id],
+                                                    environmentId: env,
+                                                    on: gen
+                                                )
+                                            }
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
@@ -187,10 +198,17 @@ struct WorkflowsView: View {
         }
         .background(theme.bgApp)
         .onAppear { startStream() }
-        .onDisappear { streamController.stop() }
+        .onDisappear {
+            cancelDetailFetches(clearCache: true)
+            streamController.stop()
+        }
         .onChange(of: connectionKey) { _, _ in
+            cancelDetailFetches(clearCache: true)
             items = []
             startStream()
+        }
+        .onChange(of: statusFilter) { _, _ in
+            fetchMissingRunDetails()
         }
         .onChange(of: isLive) { _, live in
             streamController.handleConnectionStateChanged(isLive: live)
@@ -235,37 +253,181 @@ struct WorkflowsView: View {
     private func handleEvent(_ raw: String) {
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+
+        if (obj["_tag"] as? String) == "changed" {
+            let changedRuns = (obj["runs"] as? [[String: Any]]) ?? []
+            let removedIds = Set(obj["removed"] as? [String] ?? [])
+            for id in removedIds {
+                cachedDetailsByRunId.removeValue(forKey: id)
+            }
+            var updatesById: [String: WorkflowItem] = [:]
+            var newOrder: [String] = []
+            for r in changedRuns {
+                guard let parsed = parseWorkflowItem(r) else { continue }
+                if updatesById[parsed.id] == nil {
+                    newOrder.append(parsed.id)
+                }
+                updatesById[parsed.id] = parsed
+            }
+            var updatedItems: [WorkflowItem] = []
+            for existing in items {
+                if removedIds.contains(existing.id) {
+                    continue
+                }
+                if let replacement = updatesById.removeValue(forKey: existing.id) {
+                    updatedItems.append(replacement)
+                } else {
+                    updatedItems.append(existing)
+                }
+            }
+            let prepended = newOrder.compactMap { updatesById[$0] }
+            items = prepended + updatedItems
+            fetchMissingRunDetails()
+            return
+        }
+
         let rawRuns = (obj["runs"] as? [[String: Any]]) ?? (obj["items"] as? [[String: Any]])
         guard let rawRuns else { return }
-        items = rawRuns.compactMap { r in
-            guard let id = (r["id"] as? String) ?? (r["runId"] as? String) else { return nil }
-            let wfName = (r["workflow"] as? String) ?? (r["workflowName"] as? String) ?? (r["definitionName"] as? String) ?? ""
-            let title = (r["title"] as? String) ?? (wfName.isEmpty ? "Workflow Run" : wfName)
-            let status = (r["status"] as? String) ?? "unknown"
-            let updatedAt = (r["updatedAt"] as? String) ?? ""
-            let threadId = r["threadId"] as? String
-            let currentStep = (r["currentStep"] as? String)
-                ?? (r["activeStage"] as? String)
-                ?? ((r["waitReason"] as? [String: Any])?["step"] as? String)
-                ?? (r["detail"] as? String)
-            let rawSteps = (r["steps"] as? [[String: Any]]) ?? (r["stages"] as? [[String: Any]]) ?? []
-            let parsedSteps: [WorkflowStepNode] = rawSteps.enumerated().map { idx, st in
-                let sid = (st["id"] as? String) ?? "\(id)-step-\(idx)"
-                let label = (st["name"] as? String) ?? (st["label"] as? String) ?? (st["stepId"] as? String) ?? "Stage \(idx + 1)"
-                let stStatus = (st["status"] as? String) ?? "completed"
-                let detail = (st["duration"] as? String) ?? (st["model"] as? String) ?? (st["summary"] as? String)
-                return WorkflowStepNode(id: sid, label: label, status: stStatus, detail: detail)
+        let parsed = rawRuns.compactMap(parseWorkflowItem)
+        let activeIds = Set(parsed.map(\.id))
+        cachedDetailsByRunId = cachedDetailsByRunId.filter { activeIds.contains($0.key) }
+        items = parsed
+        fetchMissingRunDetails()
+    }
+
+    private func parseWorkflowItem(_ r: [String: Any]) -> WorkflowItem? {
+        guard let id = (r["id"] as? String) ?? (r["runId"] as? String) else { return nil }
+        let wfName = (r["workflow"] as? String) ?? (r["workflowName"] as? String) ?? (r["definitionName"] as? String) ?? ""
+        let rawTitle = (r["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (rawTitle?.isEmpty == false) ? rawTitle! : (wfName.isEmpty ? "Workflow Run" : wfName)
+        let status = (r["status"] as? String) ?? "unknown"
+        let updatedAt = (r["updatedAt"] as? String) ?? ""
+        let directThreadId = (r["threadId"] as? String) ?? subjectThreadId(r["subject"] as? [String: Any])
+        let currentStep = (r["currentStep"] as? String)
+            ?? (r["activeStage"] as? String)
+            ?? ((r["waitReason"] as? [String: Any])?["step"] as? String)
+            ?? (r["detail"] as? String)
+        let rawSteps = (r["steps"] as? [[String: Any]]) ?? (r["stages"] as? [[String: Any]]) ?? []
+        let parsedInlineSteps = parseWorkflowSteps(rawSteps, runId: id)
+        let cached = cachedDetailsByRunId[id]
+        let steps: [WorkflowStepNode]
+        let resolvedThreadId: String?
+        if !parsedInlineSteps.isEmpty {
+            steps = parsedInlineSteps
+            resolvedThreadId = directThreadId ?? cached?.threadId
+        } else if let cached, cached.updatedAt == updatedAt {
+            steps = cached.steps
+            resolvedThreadId = directThreadId ?? cached.threadId
+        } else {
+            steps = []
+            resolvedThreadId = directThreadId
+        }
+        return WorkflowItem(
+            id: id,
+            title: title,
+            status: status,
+            workflowName: wfName,
+            updatedAt: updatedAt,
+            threadId: resolvedThreadId,
+            currentStep: currentStep,
+            steps: steps
+        )
+    }
+
+    private func parseWorkflowSteps(_ rawSteps: [[String: Any]], runId: String) -> [WorkflowStepNode] {
+        rawSteps.enumerated().map { idx, st in
+            let sid = (st["id"] as? String) ?? "\(runId)-step-\(idx)"
+            let label = (st["name"] as? String) ?? (st["label"] as? String) ?? (st["stepId"] as? String) ?? "Stage \(idx + 1)"
+            let stStatus = (st["status"] as? String) ?? "completed"
+            let detail = (st["detail"] as? String)
+                ?? (st["said"] as? String)
+                ?? (st["duration"] as? String)
+                ?? (st["model"] as? String)
+                ?? (st["summary"] as? String)
+            return WorkflowStepNode(id: sid, label: label, status: stStatus, detail: detail)
+        }
+    }
+
+    private func subjectThreadId(_ subject: [String: Any]?) -> String? {
+        guard let subject, (subject["kind"] as? String) == "thread" else { return nil }
+        if let address = subject["address"] as? [String: Any], let tid = address["threadId"] as? String, !tid.isEmpty {
+            return tid
+        }
+        if let key = subject["key"] as? String, !key.isEmpty {
+            return key
+        }
+        return nil
+    }
+
+    private func extractLocalThreadId(from detail: [String: Any]) -> String? {
+        if let steps = detail["steps"] as? [[String: Any]] {
+            for st in steps.reversed() {
+                if let tid = st["threadId"] as? String, !tid.isEmpty, (st["environmentId"] as? String) == nil {
+                    return tid
+                }
             }
-            return WorkflowItem(
-                id: id,
-                title: title,
-                status: status,
-                workflowName: wfName,
-                updatedAt: updatedAt,
-                threadId: threadId,
-                currentStep: currentStep,
-                steps: parsedSteps
-            )
+        }
+        if let run = detail["run"] as? [String: Any] {
+            return subjectThreadId(run["subject"] as? [String: Any])
+        }
+        return nil
+    }
+
+    private func fetchMissingRunDetails() {
+        guard let env = store.activeProfile?.environmentId else { return }
+        let generation = store.connectionGeneration
+        for item in filteredItems.prefix(25) {
+            if !item.steps.isEmpty {
+                continue
+            }
+            if let cached = cachedDetailsByRunId[item.id], cached.updatedAt == item.updatedAt {
+                continue
+            }
+            let fetchKey = "\(env)::\(generation.uuidString)::\(item.id)::\(item.updatedAt)"
+            guard detailTasks[fetchKey] == nil else { continue }
+            let runId = item.id
+            let expectedUpdatedAt = item.updatedAt
+            detailTasks[fetchKey] = Task {
+                defer { detailTasks.removeValue(forKey: fetchKey) }
+                guard !Task.isCancelled,
+                      store.connectionGeneration == generation,
+                      store.activeProfile?.environmentId == env else {
+                    return
+                }
+                guard let detail = try? await store.callRpc(
+                    "workflows.get",
+                    payload: ["runId": runId],
+                    environmentId: env,
+                    on: generation
+                ) else {
+                    return
+                }
+                guard !Task.isCancelled,
+                      store.connectionGeneration == generation,
+                      store.activeProfile?.environmentId == env else {
+                    return
+                }
+                let rawSteps = detail["steps"] as? [[String: Any]] ?? []
+                let parsedSteps = parseWorkflowSteps(rawSteps, runId: runId)
+                let resolvedThreadId = extractLocalThreadId(from: detail)
+                cachedDetailsByRunId[runId] = (updatedAt: expectedUpdatedAt, steps: parsedSteps, threadId: resolvedThreadId)
+                if let idx = items.firstIndex(where: { $0.id == runId && $0.updatedAt == expectedUpdatedAt }) {
+                    items[idx].steps = parsedSteps
+                    if items[idx].threadId == nil {
+                        items[idx].threadId = resolvedThreadId
+                    }
+                }
+            }
+        }
+    }
+
+    private func cancelDetailFetches(clearCache: Bool) {
+        for task in detailTasks.values {
+            task.cancel()
+        }
+        detailTasks.removeAll()
+        if clearCache {
+            cachedDetailsByRunId.removeAll()
         }
     }
 }
@@ -416,10 +578,17 @@ struct ScheduledTasksView: View {
         }
         .background(theme.bgApp)
         .onAppear { startStream() }
-        .onDisappear { streamController.stop() }
+        .onDisappear {
+            cancelDetailFetches(clearCache: true)
+            streamController.stop()
+        }
         .onChange(of: connectionKey) { _, _ in
+            cancelDetailFetches(clearCache: true)
             items = []
             startStream()
+        }
+        .onChange(of: statusFilter) { _, _ in
+            fetchMissingRunDetails()
         }
         .onChange(of: isLive) { _, live in
             streamController.handleConnectionStateChanged(isLive: live)

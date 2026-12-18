@@ -11,6 +11,20 @@ struct TerminalDrawerView: View {
     let worktreePath: String?
     let onClose: () -> Void
 
+    private struct DrawerScopeKey: Hashable {
+        let environmentId: String
+        let threadId: String
+        let cwd: String
+        let worktreePath: String?
+
+        init(environmentId: String?, threadId: String, cwd: String, worktreePath: String?) {
+            self.environmentId = (environmentId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            self.threadId = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.cwd = TerminalSessionController.normalizePath(cwd) ?? cwd
+            self.worktreePath = TerminalSessionController.normalizePath(worktreePath)
+        }
+    }
+
     private struct TerminalTab: Identifiable {
         let id = UUID()
         let title: String
@@ -24,6 +38,7 @@ struct TerminalDrawerView: View {
     ]
     @State private var activeTabIndex: Int = 0
     @State private var nextTabNumber: Int = 2
+    @State private var loadedScopeKey: DrawerScopeKey? = nil
     @State private var commandInput: String = ""
     @State private var isExpanded: Bool = false
     @State private var portNotice: String?
@@ -38,7 +53,17 @@ struct TerminalDrawerView: View {
     }
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
-    private var attachKey: String { "\(store.connectionGeneration.uuidString):\(threadId):\(cwd):\(worktreePath ?? "")" }
+    private var currentScopeKey: DrawerScopeKey {
+        DrawerScopeKey(
+            environmentId: store.activeProfile?.environmentId,
+            threadId: threadId,
+            cwd: cwd,
+            worktreePath: worktreePath
+        )
+    }
+    private var attachKey: String {
+        "\(store.connectionGeneration.uuidString):\(currentScopeKey.environmentId):\(currentScopeKey.threadId):\(currentScopeKey.cwd):\(currentScopeKey.worktreePath ?? "")"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -62,6 +87,7 @@ struct TerminalDrawerView: View {
                         if let newId = controller.openSeparateTerminal(), tabs.indices.contains(safeIdx) {
                             tabs[safeIdx].explicitTerminalId = newId
                             tabs[safeIdx].attachedKey = attachKey
+                            persistCurrentTabs()
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -174,32 +200,29 @@ struct TerminalDrawerView: View {
             .background(theme.bgHeader)
         }
         .frame(height: isExpanded ? 360 : 220)
-        .onAppear { attachActiveTab() }
+        .onAppear { syncScopeAndAttach() }
         .onDisappear {
+            persistCurrentTabs()
             for idx in tabs.indices {
                 tabs[idx].controller.detach()
                 tabs[idx].attachedKey = nil
             }
         }
         .onChange(of: attachKey) { _, _ in
-            for idx in tabs.indices {
-                tabs[idx].attachedKey = nil
-            }
-            attachActiveTab()
+            syncScopeAndAttach()
         }
         .onChange(of: activeTabIndex) { _, newIdx in
+            guard loadedScopeKey == currentScopeKey else { return }
             let safeIdx = min(max(newIdx, 0), max(tabs.count - 1, 0))
             if tabs.indices.contains(safeIdx), tabs[safeIdx].attachedKey != attachKey {
                 attachActiveTab(resume: true)
             }
+            persistCurrentTabs()
         }
         .onChange(of: store.connectionState) { oldState, newState in
             if case .live = newState {
                 if case .live = oldState { return }
-                for idx in tabs.indices {
-                    tabs[idx].attachedKey = nil
-                }
-                attachActiveTab()
+                syncScopeAndAttach()
             } else {
                 for idx in tabs.indices {
                     tabs[idx].controller.detach()
@@ -310,6 +333,7 @@ struct TerminalDrawerView: View {
             .help(isExpanded ? "Compact height" : "Expand height")
 
             Button {
+                persistCurrentTabs()
                 for tab in tabs { tab.controller.detach() }
                 onClose()
             } label: {
@@ -322,6 +346,52 @@ struct TerminalDrawerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(theme.bgHeader)
+    }
+
+    private func syncScopeAndAttach() {
+        let targetScope = currentScopeKey
+        if loadedScopeKey != targetScope {
+            persistCurrentTabs()
+            for idx in tabs.indices {
+                tabs[idx].controller.detach()
+                tabs[idx].attachedKey = nil
+            }
+            let saved = TerminalDrawerTabRegistry.shared.state(for: targetScope)
+            let restoredTabs = saved.tabs.map { entry in
+                TerminalTab(
+                    title: entry.title,
+                    explicitTerminalId: entry.explicitTerminalId,
+                    controller: TerminalSessionController()
+                )
+            }
+            tabs = restoredTabs.isEmpty
+                ? [TerminalTab(title: "Term 1", explicitTerminalId: nil, controller: TerminalSessionController())]
+                : restoredTabs
+            activeTabIndex = min(max(saved.activeTabIndex, 0), max(tabs.count - 1, 0))
+            nextTabNumber = max(saved.nextTabNumber, tabs.count + 1)
+            loadedScopeKey = targetScope
+        } else {
+            for idx in tabs.indices {
+                tabs[idx].attachedKey = nil
+            }
+        }
+        attachActiveTab(resume: true)
+    }
+
+    private func persistCurrentTabs() {
+        guard let scopeKey = loadedScopeKey else { return }
+        let savedTabs = tabs.map {
+            TerminalDrawerTabRegistry.SavedTab(title: $0.title, explicitTerminalId: $0.explicitTerminalId)
+        }
+        let safeIdx = min(max(activeTabIndex, 0), max(savedTabs.count - 1, 0))
+        TerminalDrawerTabRegistry.shared.save(
+            TerminalDrawerTabRegistry.ScopeState(
+                tabs: savedTabs,
+                activeTabIndex: safeIdx,
+                nextTabNumber: max(nextTabNumber, savedTabs.count + 1)
+            ),
+            for: scopeKey
+        )
     }
 
     private func addNewTab() {
@@ -338,6 +408,7 @@ struct TerminalDrawerView: View {
         activeTabIndex = newIdx
         attachTerminal(newCtrl, terminalId: freshId, resume: false)
         tabs[newIdx].attachedKey = attachKey
+        persistCurrentTabs()
     }
 
     private func closeTab(at index: Int) {
@@ -348,6 +419,19 @@ struct TerminalDrawerView: View {
         let generation = store.connectionGeneration
         let targetThreadId = threadId
         removed.controller.detach()
+        if TerminalSelectionStore.shared.terminalId(
+            environmentId: env,
+            threadId: targetThreadId,
+            cwd: cwd,
+            worktreePath: worktreePath
+        ) == closedTerminalId {
+            TerminalSelectionStore.shared.clear(
+                environmentId: env,
+                threadId: targetThreadId,
+                cwd: cwd,
+                worktreePath: worktreePath
+            )
+        }
         tabs.remove(at: index)
         let nextIndex: Int
         if index < activeTabIndex {
@@ -359,6 +443,7 @@ struct TerminalDrawerView: View {
         if tabs.indices.contains(nextIndex), tabs[nextIndex].attachedKey != attachKey {
             attachActiveTab(resume: true)
         }
+        persistCurrentTabs()
         Task {
             _ = try? await store.callRpc(
                 "terminal.close",
@@ -522,5 +607,53 @@ private final class TerminalStreamBridge: StreamEventCallback, @unchecked Sendab
 
     func onClosed(reason: String?) {
         onClosedCallback(reason)
+    }
+}
+
+@MainActor
+private final class TerminalDrawerTabRegistry {
+    static let shared = TerminalDrawerTabRegistry()
+
+    struct SavedTab {
+        let title: String
+        let explicitTerminalId: String?
+    }
+
+    struct ScopeState {
+        var tabs: [SavedTab]
+        var activeTabIndex: Int
+        var nextTabNumber: Int
+    }
+
+    private var entries: [AnyHashable: ScopeState] = [:]
+    private var order: [AnyHashable] = []
+    private let maxEntries = 128
+
+    func state<K: Hashable>(for key: K) -> ScopeState {
+        let boxed = AnyHashable(key)
+        if let existing = entries[boxed] {
+            touch(boxed)
+            return existing
+        }
+        return ScopeState(
+            tabs: [SavedTab(title: "Term 1", explicitTerminalId: nil)],
+            activeTabIndex: 0,
+            nextTabNumber: 2
+        )
+    }
+
+    func save<K: Hashable>(_ state: ScopeState, for key: K) {
+        let boxed = AnyHashable(key)
+        entries[boxed] = state
+        touch(boxed)
+        while order.count > maxEntries, let evicted = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+
+    private func touch(_ key: AnyHashable) {
+        order.removeAll { $0 == key }
+        order.append(key)
     }
 }

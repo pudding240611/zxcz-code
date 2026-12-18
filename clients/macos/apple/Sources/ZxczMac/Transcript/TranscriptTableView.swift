@@ -447,20 +447,11 @@ private struct WorkGroupAccordionView: View, Equatable {
     let isSecondary: Bool
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        guard lhs.rows.count == rhs.rows.count,
-              lhs.highlightedRowId == rhs.highlightedRowId,
-              lhs.isTrailingSegment == rhs.isTrailingSegment,
-              lhs.isSecondary == rhs.isSecondary
-        else { return false }
-        guard let lFirst = lhs.rows.first, let rFirst = rhs.rows.first,
-              let lLast = lhs.rows.last, let rLast = rhs.rows.last
-        else { return true }
-        return lFirst === rFirst
-            && lLast === rLast
-            && lLast.row.status == rLast.row.status
-            && lLast.row.streaming == rLast.row.streaming
-            && lLast.row.updatedAt == rLast.row.updatedAt
-            && lLast.row.text?.count == rLast.row.text?.count
+        lhs.rows.count == rhs.rows.count
+            && lhs.highlightedRowId == rhs.highlightedRowId
+            && lhs.isTrailingSegment == rhs.isTrailingSegment
+            && lhs.isSecondary == rhs.isSecondary
+            && zip(lhs.rows, rhs.rows).allSatisfy { $0 === $1 }
     }
 
     @Environment(ClientStore.self) private var store

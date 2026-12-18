@@ -157,7 +157,14 @@ struct SettingsView: View {
         }
         .onChange(of: store.connectionGeneration) { _, _ in
             didSeedServerDrafts = false
+            acpProviders = []
+            discoveredSkills = []
+            skillsMcpError = nil
+            isLoadingSkillsMcp = false
             loadServerSettingsIfNeeded()
+            if selection == .serverSkillsMcp {
+                loadSkillsAndMcp()
+            }
         }
         .onChange(of: store.isLiveConnection) { _, _ in
             loadServerSettingsIfNeeded()
@@ -1235,38 +1242,93 @@ struct SettingsView: View {
     }
 
     private func loadSkillsAndMcp() {
-        guard store.activeProfile != nil else { return }
+        guard let env = store.activeProfile?.environmentId else { return }
+        let generation = store.connectionGeneration
         isLoadingSkillsMcp = true
         skillsMcpError = nil
 
+        let targetProject: FfiProjectRow? = {
+            if let tid = store.selectedThreadId,
+               let thread = store.sidebar.threads.first(where: { $0.id == tid }),
+               let project = store.sidebar.projects.first(where: { $0.id == thread.projectId }) {
+                return project
+            }
+            return store.sidebar.projects.first(where: { !$0.archived })
+        }()
+        let acpInstances = store.providers.filter { $0.enabled && $0.driver == "acpRegistry" }
+
         Task {
-            defer { isLoadingSkillsMcp = false }
-            // 1. Fetch ACP/MCP registry providers
-            if let res = try? await store.callRpc("server.listAcpRegistryProviders", payload: [:]) {
-                let rawList = (res["providers"] as? [[String: Any]]) ?? (res["entries"] as? [[String: Any]]) ?? []
-                acpProviders = rawList.compactMap { dict in
-                    guard let id = dict["id"] as? String ?? dict["providerId"] as? String else { return nil }
-                    let name = (dict["displayName"] as? String) ?? (dict["name"] as? String) ?? id
-                    let enabled = (dict["enabled"] as? Bool) ?? true
-                    let status = (dict["status"] as? String) ?? (enabled ? "ready" : "disabled")
-                    return (id: id, name: name, enabled: enabled, status: status)
+            defer {
+                if store.connectionGeneration == generation,
+                   store.activeProfile?.environmentId == env {
+                    isLoadingSkillsMcp = false
                 }
             }
 
-            // 2. Scan active project (or first project) for SKILL.md files
-            let targetCwd: String? = {
-                if let tid = store.selectedThreadId,
-                   let thread = store.sidebar.threads.first(where: { $0.id == tid }),
-                   let project = store.sidebar.projects.first(where: { $0.id == thread.projectId }) {
-                    return project.workspaceRoot
+            // 1. Fetch ACP/MCP registry configurable providers for enabled acpRegistry instances
+            var loadedProviders: [(id: String, name: String, enabled: Bool, status: String)] = []
+            var acpErrors: [String] = []
+            if let project = targetProject {
+                for inst in acpInstances {
+                    do {
+                        let res = try await store.callRpc(
+                            "server.listAcpRegistryProviders",
+                            payload: [
+                                "instanceId": inst.instanceId,
+                                "projectId": project.id,
+                            ],
+                            environmentId: env,
+                            on: generation
+                        )
+                        guard store.connectionGeneration == generation,
+                              store.activeProfile?.environmentId == env else {
+                            return
+                        }
+                        let rawList = res["providers"] as? [[String: Any]] ?? []
+                        for dict in rawList {
+                            guard let providerId = (dict["providerId"] as? String) ?? (dict["id"] as? String) else {
+                                continue
+                            }
+                            let current = dict["current"] as? [String: Any]
+                            let required = (dict["required"] as? Bool) ?? false
+                            let enabled = current != nil
+                            let apiType = current?["apiType"] as? String
+                            let status = apiType ?? (required ? "required · unconfigured" : "unconfigured")
+                            let rowId = acpInstances.count > 1 ? "\(inst.instanceId):\(providerId)" : providerId
+                            let displayName = acpInstances.count > 1
+                                ? "\(inst.displayName) · \(providerId)"
+                                : ((dict["displayName"] as? String) ?? (dict["name"] as? String) ?? providerId)
+                            loadedProviders.append((id: rowId, name: displayName, enabled: enabled, status: status))
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        let desc = error.localizedDescription.lowercased()
+                        if !desc.contains("providers_unsupported")
+                            && !desc.contains("does not advertise provider configuration") {
+                            acpErrors.append("\(inst.displayName): \(error.localizedDescription)")
+                        }
+                    }
                 }
-                return store.sidebar.projects.first(where: { !$0.archived })?.workspaceRoot
-            }()
+            }
+            guard store.connectionGeneration == generation,
+                  store.activeProfile?.environmentId == env else {
+                return
+            }
+            acpProviders = loadedProviders
+            if !acpErrors.isEmpty {
+                skillsMcpError = acpErrors.joined(separator: "\n")
+            }
 
-            if let cwd = targetCwd, !cwd.isEmpty {
+            // 2. Scan active project (or first project) for SKILL.md files
+            if let cwd = targetProject?.workspaceRoot, !cwd.isEmpty {
                 var found: [(name: String, path: String)] = []
                 for query in ["SKILL.md"] {
                     let paths = await store.searchProjectFiles(cwd: cwd, query: query)
+                    guard store.connectionGeneration == generation,
+                          store.activeProfile?.environmentId == env else {
+                        return
+                    }
                     for path in paths where path.hasSuffix("SKILL.md") {
                         let parts = path.split(separator: "/")
                         let skillName = parts.count >= 2 ? String(parts[parts.count - 2]) : path
