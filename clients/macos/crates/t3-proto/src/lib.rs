@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use socket2::{SockRef, TcpKeepalive};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -19,9 +21,14 @@ use tokio_tungstenite::WebSocketStream;
 /// Prefix marking non-final parts of a split WebSocket text frame (`frameParts=1`).
 pub const FRAME_PART_PREFIX: char = '\u{001e}';
 pub const MAX_REASSEMBLED_FRAME_BYTES: usize = 64 * 1024 * 1024;
-pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(20);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "freebsd"))]
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -45,6 +52,29 @@ pub enum ProtoError {
     Json(#[from] serde_json::Error),
     #[error("rpc session closed")]
     Closed,
+}
+
+impl ProtoError {
+    /// Returns `true` when the error represents a transient socket/transport failure
+    /// (such as Broken pipe, Connection reset, or liveness timeout) rather than an
+    /// auth/protocol/application rejection.
+    pub fn is_transient_transport(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_) | Self::LivenessTimeout(_) | Self::Closed
+        )
+    }
+
+    /// Clones a connection-termination reason for failing pending unary/stream callers
+    /// without double-wrapping `ProtoError::Transport`.
+    pub(crate) fn clone_for_pending(&self) -> Self {
+        match self {
+            Self::Transport(msg) => Self::Transport(msg.clone()),
+            Self::LivenessTimeout(dur) => Self::LivenessTimeout(*dur),
+            Self::Closed => Self::Closed,
+            other => Self::Transport(other.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -293,31 +323,14 @@ impl RpcConnection {
             req.headers_mut().insert(name, value);
         }
 
-        let (ws_stream, _response) =
-            tokio_tungstenite::connect_async(req).await.map_err(|err| match err {
-                tokio_tungstenite::tungstenite::Error::Http(resp) => {
-                    let status = resp.status().as_u16();
-                    let content_type = resp
-                        .headers()
-                        .get("content-type")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let detail = resp
-                        .body()
-                        .as_deref()
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_default();
-                    if status == 426 {
-                        ProtoError::ProtocolIncompatible { detail }
-                    } else if (300..400).contains(&status) || content_type.contains("text/html") {
-                        ProtoError::CfAccessBlocked { status }
-                    } else {
-                        ProtoError::UpgradeRejected { status, detail }
-                    }
-                }
-                other => ProtoError::Transport(other.to_string()),
-            })?;
+        let (ws_stream, _response) = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, async move {
+            let tcp = connect_tcp_with_keepalive(req.uri()).await?;
+            tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None)
+                .await
+                .map_err(map_tungstenite_connect_error)
+        })
+        .await
+        .map_err(|_| ProtoError::Transport("websocket connect timed out after 15s".to_string()))??;
 
         Ok(Self::from_socket(ws_stream, cfg))
     }
@@ -368,6 +381,10 @@ impl RpcConnection {
         io.spawn(async move {
             let mut joiner = FramePartJoiner::default();
             let mut last_frame = Instant::now();
+            // On macOS, monotonic `Instant` freezes while the system is asleep.
+            // Track wall-clock time alongside `Instant` so waking from sleep immediately
+            // retires a stale TCP/TUN socket instead of writing into a dead Broken pipe.
+            let mut last_frame_wall = SystemTime::now();
             let mut ping_tick = tokio::time::interval(ping_interval);
             ping_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             ping_tick.tick().await; // skip immediate first tick
@@ -378,9 +395,15 @@ impl RpcConnection {
                         break res.unwrap_or(ProtoError::Closed);
                     }
                     _ = ping_tick.tick() => {
-                        if last_frame.elapsed() >= liveness_timeout {
+                        let wall_elapsed = SystemTime::now()
+                            .duration_since(last_frame_wall)
+                            .unwrap_or_default();
+                        if last_frame.elapsed() >= liveness_timeout || wall_elapsed >= liveness_timeout {
                             break ProtoError::LivenessTimeout(liveness_timeout);
                         }
+                        // Send both WebSocket protocol-level Ping (keeps Cloudflare/Nginx/TUN proxies warm)
+                        // and RPC-level JSON Ping (keeps Effect RPC server liveness happy).
+                        let _ = pong_tx.try_send(Message::Ping(Vec::new().into()));
                         if let Ok(ping_json) = serde_json::to_string(&ClientMessage::Ping) {
                             if pong_tx.send(Message::Text(ping_json.into())).await.is_err() {
                                 break ProtoError::Closed;
@@ -391,6 +414,7 @@ impl RpcConnection {
                         match maybe_in {
                             Some(Ok(Message::Text(text))) => {
                                 last_frame = Instant::now();
+                                last_frame_wall = SystemTime::now();
                                 inbound_reader.fetch_add(1, Ordering::Relaxed);
                                 let whole = match joiner.push(text.as_str()) {
                                     Ok(Some(whole)) => whole,
@@ -406,16 +430,19 @@ impl RpcConnection {
                             }
                             Some(Ok(Message::Ping(payload))) => {
                                 last_frame = Instant::now();
+                                last_frame_wall = SystemTime::now();
                                 let _ = pong_tx.try_send(Message::Pong(payload));
                             }
                             Some(Ok(Message::Pong(_))) => {
                                 last_frame = Instant::now();
+                                last_frame_wall = SystemTime::now();
                             }
                             Some(Ok(Message::Close(_))) | None => {
                                 break ProtoError::Closed;
                             }
                             Some(Ok(Message::Binary(_))) | Some(Ok(Message::Frame(_))) => {
                                 last_frame = Instant::now();
+                                last_frame_wall = SystemTime::now();
                             }
                             Some(Err(err)) => {
                                 break ProtoError::Transport(err.to_string());
@@ -432,13 +459,11 @@ impl RpcConnection {
             for (_, req) in closed {
                 match req {
                     PendingRequest::Unary(tx) => {
-                        let _ = tx.send(Err(ProtoError::Transport(close_reason.to_string())));
+                        let _ = tx.send(Err(close_reason.clone_for_pending()));
                     }
                     PendingRequest::Stream(tx) => {
                         let _ = tx
-                            .send(StreamEvent::Error(ProtoError::Transport(
-                                close_reason.to_string(),
-                            )))
+                            .send(StreamEvent::Error(close_reason.clone_for_pending()))
                             .await;
                     }
                 }
@@ -533,6 +558,90 @@ impl RpcConnection {
             outbound: self.outbound.clone(),
             closed: false,
         })
+    }
+}
+
+async fn connect_tcp_with_keepalive(
+    uri: &tokio_tungstenite::tungstenite::http::Uri,
+) -> Result<TcpStream, ProtoError> {
+    let scheme = uri.scheme_str().unwrap_or("ws");
+    let raw_host = uri
+        .host()
+        .ok_or_else(|| ProtoError::Transport("missing host in websocket URL".to_string()))?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let port = uri.port_u16().unwrap_or_else(|| {
+        if scheme.eq_ignore_ascii_case("wss") {
+            443
+        } else {
+            80
+        }
+    });
+
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|err| ProtoError::Transport(format!("IO error: {err}")))?;
+
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(tcp) => {
+                if let Err(err) = tcp.set_nodelay(true) {
+                    tracing::debug!(%err, "failed to enable TCP_NODELAY on websocket socket");
+                }
+                let mut keepalive = TcpKeepalive::new()
+                    .with_time(TCP_KEEPALIVE_TIME)
+                    .with_interval(TCP_KEEPALIVE_INTERVAL);
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "linux",
+                    target_os = "freebsd"
+                ))]
+                {
+                    keepalive = keepalive.with_retries(TCP_KEEPALIVE_RETRIES);
+                }
+                if let Err(err) = SockRef::from(&tcp).set_tcp_keepalive(&keepalive) {
+                    tracing::debug!(%err, "failed to enable TCP keepalive on websocket socket");
+                }
+                return Ok(tcp);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(ProtoError::Transport(match last_err {
+        Some(err) => format!("IO error: {err}"),
+        None => format!("could not resolve host {host}:{port}"),
+    }))
+}
+
+fn map_tungstenite_connect_error(err: tokio_tungstenite::tungstenite::Error) -> ProtoError {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            let status = resp.status().as_u16();
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let detail = resp
+                .body()
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if status == 426 {
+                ProtoError::ProtocolIncompatible { detail }
+            } else if (300..400).contains(&status) || content_type.contains("text/html") {
+                ProtoError::CfAccessBlocked { status }
+            } else {
+                ProtoError::UpgradeRejected { status, detail }
+            }
+        }
+        other => ProtoError::Transport(other.to_string()),
     }
 }
 
@@ -808,5 +917,48 @@ mod tests {
         let parsed_exit: ExitEnvelope = serde_json::from_str(exit.exit.unwrap().get()).unwrap();
         assert_eq!(parsed_exit.tag, "Success");
         assert!(parsed_exit.value.unwrap().get().contains("0.1.14"));
+    }
+
+    #[test]
+    fn clone_for_pending_preserves_transport_without_double_wrapping() {
+        let err = ProtoError::Transport("IO error: Broken pipe (os error 32)".to_string());
+        assert!(err.is_transient_transport());
+        let cloned = err.clone_for_pending();
+        assert_eq!(
+            cloned.to_string(),
+            "websocket transport error: IO error: Broken pipe (os error 32)"
+        );
+        assert!(ProtoError::Closed.is_transient_transport());
+        assert!(ProtoError::LivenessTimeout(Duration::from_secs(45)).is_transient_transport());
+        assert!(!ProtoError::RpcFailure("bad".into()).is_transient_transport());
+        assert!(!ProtoError::CfAccessBlocked { status: 302 }.is_transient_transport());
+    }
+
+    #[tokio::test]
+    async fn connect_sets_keepalive_and_completes_unary_rpc_over_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(req))) = ws.next().await {
+                let parsed: serde_json::Value = serde_json::from_str(req.as_str()).unwrap();
+                let id = parsed["id"].as_str().unwrap();
+                let reply = serde_json::json!({
+                    "_tag": "Exit",
+                    "requestId": id,
+                    "exit": { "_tag": "Success", "value": { "ok": true } }
+                });
+                ws.send(Message::Text(reply.to_string().into())).await.unwrap();
+            }
+        });
+
+        let conn = RpcConnection::connect(ConnectConfig::new(format!("ws://{addr}/ws")))
+            .await
+            .unwrap();
+        let value: serde_json::Value = conn.call("test.ping", serde_json::json!({})).await.unwrap();
+        assert_eq!(value["ok"], true);
+        drop(conn);
+        server.await.unwrap();
     }
 }

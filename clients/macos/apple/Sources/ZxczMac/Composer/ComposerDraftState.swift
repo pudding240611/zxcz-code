@@ -392,6 +392,14 @@ struct ComposerAttachmentStore<Item: Identifiable & Equatable> {
         activeVisit = visit
     }
 
+    mutating func discard(origin: ComposerDraftState.Origin) {
+        byOrigin.removeValue(forKey: origin)
+        sending.removeValue(forKey: origin)
+        if activeVisit?.origin == origin {
+            activeVisit = nil
+        }
+    }
+
     mutating func reset() {
         activeVisit = nil
         byOrigin.removeAll()

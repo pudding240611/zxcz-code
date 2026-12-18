@@ -145,6 +145,18 @@ function layerTestFor(state: {
             : (state.beforeCurrentBranch ?? Effect.void).pipe(
                 Effect.andThen(Effect.sync(() => state.currentLocalStatus.refName)),
               ),
+        branchStatus: () =>
+          (state.branchRead
+            ? state.branchRead()
+            : (state.beforeCurrentBranch ?? Effect.void).pipe(
+                Effect.andThen(Effect.sync(() => state.currentLocalStatus.refName)),
+              )
+          ).pipe(
+            Effect.map((refName) => ({
+              refName,
+              isRepo: refName !== null || state.currentLocalStatus.isRepo,
+            })),
+          ),
         readStatusRefreshRefs: () =>
           Effect.sync(() => (state.refSnapshot === undefined ? "refs" : state.refSnapshot)),
         readStatusPoll: (_cwd, branch) =>
@@ -999,6 +1011,8 @@ describe("VcsStatusBroadcaster", () => {
           Layer.mock(GitWorkflowService.GitWorkflowService)({
             localStatus: () => Effect.succeed(localStatus),
             currentBranch: () => Effect.succeed(localStatus.refName),
+            branchStatus: () =>
+              Effect.succeed({ refName: localStatus.refName, isRepo: localStatus.isRepo }),
             readStatusRefreshRefs: () => Effect.succeed("refs"),
             readStatusPoll: () => Effect.succeed(null),
             readRefSnapshot: () => Effect.succeed("refs"),
@@ -1098,6 +1112,8 @@ describe("VcsStatusBroadcaster", () => {
         Layer.mock(GitWorkflowService.GitWorkflowService)({
           localStatus: () => Effect.succeed(baseLocalStatus),
           currentBranch: () => Effect.succeed(baseLocalStatus.refName),
+          branchStatus: () =>
+            Effect.succeed({ refName: baseLocalStatus.refName, isRepo: baseLocalStatus.isRepo }),
           readStatusRefreshRefs: () => Effect.succeed("refs"),
           readStatusPoll: () => Effect.succeed(null),
           readRefSnapshot: () => Effect.succeed("refs"),
@@ -1147,6 +1163,8 @@ describe("VcsStatusBroadcaster", () => {
         Layer.mock(GitWorkflowService.GitWorkflowService)({
           localStatus: () => Effect.succeed(baseLocalStatus),
           currentBranch: () => Effect.succeed(baseLocalStatus.refName),
+          branchStatus: () =>
+            Effect.succeed({ refName: baseLocalStatus.refName, isRepo: baseLocalStatus.isRepo }),
           readStatusRefreshRefs: () => Effect.succeed("refs"),
           readStatusPoll: () => Effect.succeed(null),
           readRefSnapshot: () => Effect.succeed("refs"),
@@ -1203,6 +1221,11 @@ describe("VcsStatusBroadcaster", () => {
               return state.currentLocalStatus;
             }),
           currentBranch: () => Effect.succeed(state.currentLocalStatus.refName),
+          branchStatus: () =>
+            Effect.succeed({
+              refName: state.currentLocalStatus.refName,
+              isRepo: state.currentLocalStatus.isRepo,
+            }),
           readStatusRefreshRefs: () => Effect.succeed("refs"),
           readStatusPoll: () => Effect.succeed(null),
           readRefSnapshot: () => Effect.succeed("refs"),
@@ -1290,6 +1313,11 @@ describe("VcsStatusBroadcaster", () => {
                 return state.currentLocalStatus;
               }),
             currentBranch: () => Effect.succeed(state.currentLocalStatus.refName),
+            branchStatus: () =>
+              Effect.succeed({
+                refName: state.currentLocalStatus.refName,
+                isRepo: state.currentLocalStatus.isRepo,
+              }),
             remoteStatus: (input) =>
               Effect.sync(() => {
                 seenCwds.push(input.cwd);
@@ -1617,6 +1645,8 @@ describe("VcsStatusBroadcaster", () => {
                 cachedLocal = undefined;
               }),
             currentBranch: () => Effect.succeed(baseLocalStatus.refName),
+            branchStatus: () =>
+              Effect.succeed({ refName: baseLocalStatus.refName, isRepo: baseLocalStatus.isRepo }),
             invalidateRemoteStatus: () => Effect.void,
             readStatusRefreshRefs: () => Effect.sync(() => refSnapshot),
             readRefSnapshot: () => Effect.sync(() => refSnapshot),
@@ -2563,6 +2593,11 @@ describe("VcsStatusBroadcaster", () => {
               return state.currentLocalStatus;
             }),
           currentBranch: () => Effect.succeed(state.currentLocalStatus.refName),
+          branchStatus: () =>
+            Effect.succeed({
+              refName: state.currentLocalStatus.refName,
+              isRepo: state.currentLocalStatus.isRepo,
+            }),
           readStatusPoll: () => Effect.succeed(null),
           remoteStatus: () =>
             Effect.sync(() => {

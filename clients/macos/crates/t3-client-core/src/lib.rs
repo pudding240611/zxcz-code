@@ -22,15 +22,16 @@ use t3_render::RenderCache;
 use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, PendingQuestion, PendingQuestionOption,
     PendingRequestCard, SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel,
-    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
-    ThreadMetadata, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
+    SubagentSummary, SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta,
+    ThreadDetailViewModel, ThreadMetadata, ThreadVisit, TranscriptRow, TranscriptRowTextAppend,
+    spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
     get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
     optimization_proposals_triage_payload, thread_runtime_mode_command, thread_simple_command,
-    thread_snooze_command,
+    thread_snooze_command, thread_unsnooze_command,
 };
 use thiserror::Error;
 
@@ -379,7 +380,81 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiTurnTelemetry {
+    pub running_count: u32,
+    pub measured_model: Option<String>,
+    pub tps: Option<f64>,
+    pub ttft_seconds: Option<f64>,
+    pub cache_hit_percent: Option<f64>,
+    pub turn_cost_usd: Option<f64>,
+    pub turn_cost_currency: Option<String>,
+    pub context_used_tokens: Option<u64>,
+    pub context_max_tokens: Option<u64>,
+    pub context_used_percent: Option<f64>,
+    pub context_cached_pct: f64,
+    pub context_cache_write_pct: f64,
+    pub context_uncached_pct: f64,
+    pub context_reasoning_pct: f64,
+    pub context_output_pct: f64,
+    pub context_other_pct: f64,
+}
+
+impl From<t3_sync::TurnTelemetry> for FfiTurnTelemetry {
+    fn from(t: t3_sync::TurnTelemetry) -> Self {
+        Self {
+            running_count: t.running_count,
+            measured_model: t.measured_model,
+            tps: t.tps,
+            ttft_seconds: t.ttft_seconds,
+            cache_hit_percent: t.cache_hit_percent,
+            turn_cost_usd: t.turn_cost_usd,
+            turn_cost_currency: t.turn_cost_currency,
+            context_used_tokens: t.context_used_tokens,
+            context_max_tokens: t.context_max_tokens,
+            context_used_percent: t.context_used_percent,
+            context_cached_pct: t.context_cached_pct,
+            context_cache_write_pct: t.context_cache_write_pct,
+            context_uncached_pct: t.context_uncached_pct,
+            context_reasoning_pct: t.context_reasoning_pct,
+            context_output_pct: t.context_output_pct,
+            context_other_pct: t.context_other_pct,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSubagentSummary {
+    pub id: String,
+    pub title: String,
+    pub driver: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub child_thread_id: Option<String>,
+    pub progress: Option<String>,
+    pub result: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+impl From<SubagentSummary> for FfiSubagentSummary {
+    fn from(s: SubagentSummary) -> Self {
+        Self {
+            id: s.id,
+            title: s.title,
+            driver: s.driver,
+            model: s.model,
+            status: s.status,
+            child_thread_id: s.child_thread_id,
+            progress: s.progress,
+            result: s.result,
+            started_at: s.started_at,
+            completed_at: s.completed_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
     pub visit_id: u64,
     pub thread_id: String,
@@ -388,14 +463,17 @@ pub struct FfiThreadDetailViewModel {
     pub sequence: Option<u64>,
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
+    pub provider_instance_id: Option<String>,
     pub model_label: Option<String>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub latest_run_output_chars: u64,
+    pub telemetry: FfiTurnTelemetry,
     pub rows: Vec<FfiTranscriptRow>,
     pub pending_requests: Vec<FfiPendingRequestCard>,
+    pub subagents: Vec<FfiSubagentSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -410,34 +488,40 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             sequence: vm.sequence,
             active_run_id: vm.active_run_id,
             active_run_status: vm.active_run_status,
+            provider_instance_id: vm.provider_instance_id,
             model_label: vm.model_label,
             runtime_mode: vm.runtime_mode,
             interaction_mode: vm.interaction_mode,
             branch: vm.branch,
             worktree_path: vm.worktree_path,
             latest_run_output_chars: vm.latest_run_output_chars,
+            telemetry: vm.telemetry.into(),
             rows: vm.rows.into_iter().map(Into::into).collect(),
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
+            subagents: vm.subagents.into_iter().map(Into::into).collect(),
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadMetadata {
     pub title: String,
     pub status: FfiSyncStatus,
     pub sequence: Option<u64>,
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
+    pub provider_instance_id: Option<String>,
     pub model_label: Option<String>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub latest_run_output_chars: u64,
+    pub telemetry: FfiTurnTelemetry,
     pub pending_requests: Vec<FfiPendingRequestCard>,
+    pub subagents: Vec<FfiSubagentSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -450,13 +534,16 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             sequence: meta.sequence,
             active_run_id: meta.active_run_id,
             active_run_status: meta.active_run_status,
+            provider_instance_id: meta.provider_instance_id,
             model_label: meta.model_label,
             runtime_mode: meta.runtime_mode,
             interaction_mode: meta.interaction_mode,
             branch: meta.branch,
             worktree_path: meta.worktree_path,
             latest_run_output_chars: meta.latest_run_output_chars,
+            telemetry: meta.telemetry.into(),
             pending_requests: meta.pending_requests.into_iter().map(Into::into).collect(),
+            subagents: meta.subagents.into_iter().map(Into::into).collect(),
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -488,7 +575,7 @@ impl From<TranscriptRowTextAppend> for FfiTranscriptRowTextAppend {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadDelta {
     pub visit_id: u64,
     pub thread_id: String,
@@ -637,13 +724,19 @@ pub trait StreamEventCallback: Send + Sync {
     fn on_closed(&self, reason: Option<String>);
 }
 
+enum StreamSlot {
+    Pending,
+    Active(tokio::sync::oneshot::Sender<()>),
+    Cancelled,
+}
+
 #[derive(uniffi::Object)]
 pub struct T3ClientCore {
     runtime: tokio::runtime::Runtime,
     cache: Arc<Mutex<CacheStore>>,
     render_cache: Mutex<RenderCache>,
     session: Mutex<Option<ActiveSession>>,
-    streams: Arc<Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>>,
+    streams: Arc<Mutex<std::collections::HashMap<u64, StreamSlot>>>,
     next_stream_id: std::sync::atomic::AtomicU64,
 }
 
@@ -770,8 +863,10 @@ impl T3ClientCore {
 
     pub fn disconnect(&self) {
         if let Ok(mut streams) = self.streams.lock() {
-            for (_, cancel_tx) in streams.drain() {
-                let _ = cancel_tx.send(());
+            for (_, slot) in streams.drain() {
+                if let StreamSlot::Active(cancel_tx) = slot {
+                    let _ = cancel_tx.send(());
+                }
             }
         }
         if let Ok(mut session) = self.session.lock()
@@ -989,7 +1084,7 @@ impl T3ClientCore {
         let handle = self.active_handle()?;
         let payload = match until_iso {
             Some(until) => thread_snooze_command(&thread_id, &until),
-            None => thread_simple_command("thread.unsnooze", &thread_id),
+            None => thread_unsnooze_command(&thread_id),
         };
         self.runtime.block_on(handle.dispatch_command(payload))?;
         Ok(())
@@ -1099,6 +1194,8 @@ impl T3ClientCore {
         }
         let patch: serde_json::Value = serde_json::from_str(&patch_json)
             .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        t3_wire::validate_server_settings_patch(&patch)
+            .map_err(|message| CoreError::InvalidArgument { message })?;
         let res = self.runtime.block_on(handle.call_rpc(
             methods::SERVER_UPDATE_SETTINGS,
             serde_json::json!({ "patch": patch }),
@@ -1244,28 +1341,92 @@ impl T3ClientCore {
         Ok(())
     }
 
-    pub fn open_stream_json(
-        &self,
-        environment_id: String,
-        method: String,
-        payload_json: String,
-        callback: Box<dyn StreamEventCallback>,
-    ) -> Result<u64, CoreError> {
-        let (active_env, handle) = self.active_env_and_handle()?;
-        if active_env != environment_id {
-            return Err(CoreError::NotConnected);
-        }
-        let payload: serde_json::Value = serde_json::from_str(&payload_json)
-            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
-        let mut stream = self.runtime.block_on(handle.open_stream(&method, payload))?;
+    pub fn reserve_stream_id(&self) -> Result<u64, CoreError> {
         let stream_id = self
             .next_stream_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut guard = self.streams.lock().map_err(lock_err)?;
+        guard.insert(stream_id, StreamSlot::Pending);
+        Ok(stream_id)
+    }
+
+    pub fn open_stream_with_id_json(
+        &self,
+        stream_id: u64,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+        callback: Box<dyn StreamEventCallback>,
+    ) -> Result<(), CoreError> {
         {
+            let guard = self.streams.lock().map_err(lock_err)?;
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {}
+                Some(StreamSlot::Cancelled) | None => {
+                    drop(guard);
+                    if let Ok(mut g) = self.streams.lock() {
+                        g.remove(&stream_id);
+                    }
+                    return Ok(());
+                }
+                Some(StreamSlot::Active(_)) => {
+                    return Err(CoreError::InvalidArgument {
+                        message: "Stream ID is already active".to_string(),
+                    });
+                }
+            }
+        }
+        let (active_env, handle) = match self.active_env_and_handle() {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(err);
+            }
+        };
+        if active_env != environment_id {
+            if let Ok(mut g) = self.streams.lock() {
+                g.remove(&stream_id);
+            }
+            return Err(CoreError::NotConnected);
+        }
+        let payload: serde_json::Value = match serde_json::from_str(&payload_json) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(CoreError::InvalidArgument { message: e.to_string() });
+            }
+        };
+        let mut stream = match self.runtime.block_on(handle.open_stream(&method, payload)) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(err.into());
+            }
+        };
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancelled_during_open = {
             let mut guard = self.streams.lock().map_err(lock_err)?;
-            guard.insert(stream_id, cancel_tx);
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {
+                    guard.insert(stream_id, StreamSlot::Active(cancel_tx));
+                    false
+                }
+                _ => {
+                    guard.remove(&stream_id);
+                    true
+                }
+            }
+        };
+        if cancelled_during_open {
+            self.runtime.block_on(stream.interrupt());
+            return Ok(());
         }
         let streams = Arc::clone(&self.streams);
         self.runtime.spawn(async move {
@@ -1296,14 +1457,34 @@ impl T3ClientCore {
             }
             callback.on_closed(reason);
         });
+        Ok(())
+    }
+
+    pub fn open_stream_json(
+        &self,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+        callback: Box<dyn StreamEventCallback>,
+    ) -> Result<u64, CoreError> {
+        let stream_id = self.reserve_stream_id()?;
+        self.open_stream_with_id_json(stream_id, environment_id, method, payload_json, callback)?;
         Ok(stream_id)
     }
 
     pub fn close_stream(&self, stream_id: u64) {
-        if let Ok(mut guard) = self.streams.lock()
-            && let Some(cancel_tx) = guard.remove(&stream_id)
-        {
-            let _ = cancel_tx.send(());
+        if let Ok(mut guard) = self.streams.lock() {
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {
+                    guard.insert(stream_id, StreamSlot::Cancelled);
+                }
+                Some(StreamSlot::Active(_)) => {
+                    if let Some(StreamSlot::Active(cancel_tx)) = guard.remove(&stream_id) {
+                        let _ = cancel_tx.send(());
+                    }
+                }
+                Some(StreamSlot::Cancelled) | None => {}
+            }
         }
     }
 
@@ -1474,11 +1655,19 @@ impl T3ClientCore {
 
 }
 
+const MAX_PENDING_THREAD_SNAPSHOTS: usize = 64;
+
 #[derive(Default)]
 struct PendingCacheWrites {
     shell: Option<(t3_wire::ShellSnapshot, String)>,
-    threads: std::collections::HashMap<String, CachedThreadSeed>,
+    threads: std::collections::HashMap<String, (u64, CachedThreadSeed)>,
+    next_order: u64,
     closed: bool,
+}
+
+enum CacheWriteItem {
+    Shell(t3_wire::ShellSnapshot, String),
+    Thread(String, CachedThreadSeed),
 }
 
 struct CacheWriteQueue {
@@ -1508,7 +1697,21 @@ impl CacheWriteQueue {
         if let Ok(mut pending) = self.pending.lock()
             && !pending.closed
         {
-            pending.threads.insert(thread_id, seed);
+            if !pending.threads.contains_key(&thread_id)
+                && pending.threads.len() >= MAX_PENDING_THREAD_SNAPSHOTS
+            {
+                if let Some(oldest_id) = pending
+                    .threads
+                    .iter()
+                    .min_by_key(|(_, (order, _))| *order)
+                    .map(|(id, _)| id.clone())
+                {
+                    pending.threads.remove(&oldest_id);
+                }
+            }
+            pending.next_order = pending.next_order.wrapping_add(1);
+            let order = pending.next_order;
+            pending.threads.insert(thread_id, (order, seed));
             drop(pending);
             self.notify.notify_one();
         }
@@ -1522,19 +1725,27 @@ impl CacheWriteQueue {
         }
     }
 
-    fn take_batch(
-        &self,
-    ) -> (
-        Option<(t3_wire::ShellSnapshot, String)>,
-        Vec<(String, CachedThreadSeed)>,
-        bool,
-    ) {
+    fn take_next(&self) -> (Option<CacheWriteItem>, bool) {
         let Ok(mut pending) = self.pending.lock() else {
-            return (None, Vec::new(), true);
+            return (None, true);
         };
-        let shell = pending.shell.take();
-        let threads = pending.threads.drain().collect();
-        (shell, threads, pending.closed)
+        if let Some((snap, version)) = pending.shell.take() {
+            return (Some(CacheWriteItem::Shell(snap, version)), pending.closed);
+        }
+        // Pop the oldest pending thread snapshot one at a time so recency order in SQLite
+        // matches enqueue order and at most one snapshot is held outside the bounded queue.
+        if let Some(oldest_id) = pending
+            .threads
+            .iter()
+            .min_by_key(|(_, (order, _))| *order)
+            .map(|(id, _)| id.clone())
+        {
+            let closed = pending.closed;
+            if let Some((_, seed)) = pending.threads.remove(&oldest_id) {
+                return (Some(CacheWriteItem::Thread(oldest_id, seed)), closed);
+            }
+        }
+        (None, pending.closed)
     }
 }
 
@@ -1573,8 +1784,8 @@ where
     let serialize_thread = Arc::new(serialize_thread);
     runtime.spawn(async move {
         loop {
-            let (shell, threads, closed) = queue.take_batch();
-            if shell.is_none() && threads.is_empty() {
+            let (next_item, closed) = queue.take_next();
+            let Some(item) = next_item else {
                 if closed || *shutdown.borrow() {
                     break;
                 }
@@ -1583,7 +1794,7 @@ where
                     _ = shutdown.wait_for(|done| *done) => break,
                     _ = queue.notify.notified() => continue,
                 }
-            }
+            };
             if *shutdown.borrow() {
                 break;
             }
@@ -1595,43 +1806,40 @@ where
             let _ = tokio::task::spawn_blocking(move || {
                 // Serialize snapshot JSON outside the cache mutex so save_draft/load_draft
                 // never contend with transcript or sidebar serialization.
-                if let Some((snap, server_version)) = shell
-                    && !*check_shutdown.borrow()
-                    && let Ok(payload_json) = serialize_shell(&snap)
-                    && !*check_shutdown.borrow()
-                    && let Ok(mut guard) = cache.lock()
-                    && !*check_shutdown.borrow()
-                {
-                    let _ = guard.save_shell_json(
-                        &env,
-                        snap.snapshot_sequence,
-                        &server_version,
-                        None,
-                        &payload_json,
-                    );
-                }
-                for (thread_id, seed) in threads {
-                    if *check_shutdown.borrow() {
-                        break;
+                match item {
+                    CacheWriteItem::Shell(snap, server_version) => {
+                        if !*check_shutdown.borrow()
+                            && let Ok(payload_json) = serialize_shell(&snap)
+                            && !*check_shutdown.borrow()
+                            && let Ok(mut guard) = cache.lock()
+                            && !*check_shutdown.borrow()
+                        {
+                            let _ = guard.save_shell_json(
+                                &env,
+                                snap.snapshot_sequence,
+                                &server_version,
+                                None,
+                                &payload_json,
+                            );
+                        }
                     }
-                    let Ok(payload_json) = serialize_thread(&seed.projection) else {
-                        continue;
-                    };
-                    if *check_shutdown.borrow() {
-                        break;
-                    }
-                    if let Ok(mut guard) = cache.lock()
-                        && !*check_shutdown.borrow()
-                    {
-                        let _ = guard.save_thread_json(
-                            &env,
-                            &thread_id,
-                            seed.sequence,
-                            &payload_json,
-                            seed.has_more_history,
-                            seed.history_cursor.as_deref(),
-                            seed.latest_local_turn_ordinal,
-                        );
+                    CacheWriteItem::Thread(thread_id, seed) => {
+                        if !*check_shutdown.borrow()
+                            && let Ok(payload_json) = serialize_thread(&seed.projection)
+                            && !*check_shutdown.borrow()
+                            && let Ok(mut guard) = cache.lock()
+                            && !*check_shutdown.borrow()
+                        {
+                            let _ = guard.save_thread_json(
+                                &env,
+                                &thread_id,
+                                seed.sequence,
+                                &payload_json,
+                                seed.has_more_history,
+                                seed.history_cursor.as_deref(),
+                                seed.latest_local_turn_ordinal,
+                            );
+                        }
                     }
                 }
             })
@@ -2028,7 +2236,7 @@ mod tests {
     fn disconnect_cancels_active_stream_handles() {
         let core = T3ClientCore::new_in_memory().unwrap();
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-        core.streams.lock().unwrap().insert(99, tx);
+        core.streams.lock().unwrap().insert(99, StreamSlot::Active(tx));
         core.disconnect();
         assert!(core.streams.lock().unwrap().is_empty());
         assert!(rx.try_recv().is_ok());
@@ -2088,9 +2296,12 @@ mod tests {
         };
         let thread_view = ThreadDetailViewModel {
             visit_id: 99, thread_id: "t-1".into(), title: "T1".into(), status: SyncStatus::Live,
-            sequence: Some(11), active_run_id: None, active_run_status: None, model_label: None,
+            sequence: Some(11), active_run_id: None, active_run_status: None,
+            provider_instance_id: None, model_label: None,
             runtime_mode: None, interaction_mode: None, branch: None, worktree_path: None,
-            latest_run_output_chars: 0, rows: vec![], pending_requests: vec![], has_more_history: false, history_cursor: None,
+            latest_run_output_chars: 0, telemetry: t3_sync::TurnTelemetry::default(),
+            rows: vec![], pending_requests: vec![], subagents: vec![],
+            has_more_history: false, history_cursor: None,
         };
         ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
             environment_id: "env-1".into(), server_version: "1.2.3".into(),
@@ -2199,9 +2410,11 @@ mod tests {
             metadata: Some(ThreadMetadata {
                 title: "Renamed".into(), status: SyncStatus::Live, sequence: Some(2),
                 active_run_id: Some("run-1".into()), active_run_status: Some("running".into()),
+                provider_instance_id: None,
                 model_label: Some("model-a".into()), runtime_mode: None, interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
-                pending_requests: Vec::new(), has_more_history: false, history_cursor: None,
+                telemetry: t3_sync::TurnTelemetry::default(),
+                pending_requests: Vec::new(), subagents: Vec::new(), has_more_history: false, history_cursor: None,
             }),
             removed_item_ids: vec!["old-row".into()],
             upserts: vec![TranscriptRow {
@@ -2320,5 +2533,25 @@ mod tests {
             cache.load_draft("env-d", "t-draft").unwrap().map(|d| d.text),
             Some("typed while snapshot stalled".to_string())
         );
+    }
+
+    #[test]
+    fn cache_write_queue_bounds_pending_threads_and_preserves_recency() {
+        let queue = CacheWriteQueue::new();
+        for i in 0..(MAX_PENDING_THREAD_SNAPSHOTS + 20) {
+            queue.enqueue_thread(format!("t-{i}"), test_thread_seed(&format!("t-{i}"), i as u64));
+        }
+        // Refresh the oldest surviving thread (t-20) so t-21 becomes the next LRU eviction candidate.
+        queue.enqueue_thread("t-20".into(), test_thread_seed("t-20", 999));
+        queue.enqueue_thread("t-new".into(), test_thread_seed("t-new", 1000));
+
+        let mut drained = Vec::new();
+        while let (Some(CacheWriteItem::Thread(id, seed)), _) = queue.take_next() {
+            drained.push((id, seed.sequence));
+        }
+        assert_eq!(drained.len(), MAX_PENDING_THREAD_SNAPSHOTS);
+        assert!(!drained.iter().any(|(id, _)| id == "t-0" || id == "t-19" || id == "t-21"));
+        assert!(drained.iter().any(|(id, seq)| id == "t-20" && *seq == 999));
+        assert_eq!(drained.last().map(|(id, _)| id.as_str()), Some("t-new"));
     }
 }

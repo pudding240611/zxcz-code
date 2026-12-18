@@ -69,6 +69,9 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Panels/TerminalSessionController.swift \
             Tests/TerminalSession/main.swift -o "$RUNNER_TEMP/terminal-session-check"
           "$RUNNER_TEMP/terminal-session-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/ManagedStreamController.swift \
+            Tests/ManagedStream/main.swift -o "$RUNNER_TEMP/managed-stream-check"
+          "$RUNNER_TEMP/managed-stream-check"
           swiftc -swift-version 5 Sources/ZxczMac/Composer/PendingImageAttachment.swift \
             Sources/ZxczMac/App/RunSpeedTracker.swift \
             Tests/PendingImageAttachment/main.swift -o "$RUNNER_TEMP/pending-attachment-check"
