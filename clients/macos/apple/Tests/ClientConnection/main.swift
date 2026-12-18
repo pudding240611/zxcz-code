@@ -1,4 +1,10 @@
+import CoreFoundation
 import Foundation
+import Observation
+
+private final class ObservationFlag: @unchecked Sendable {
+    var tripped = false
+}
 
 extension FfiArchivedThread: Identifiable {}
 
@@ -41,6 +47,8 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
+    var recordedUserInputResponses: [(env: String, threadId: String, requestId: String, answersJson: String)] = []
+    var recordedUserInputDismissals: [(env: String, threadId: String, requestId: String)] = []
     var savedDrafts: [String: String] = [:]
     private let recordsLock = NSLock()
     private var dispatchedVisits: [String] = []
@@ -87,6 +95,17 @@ private final class Core: T3ClientCore, @unchecked Sendable {
                                   feedback: String?) throws -> PreparedThreadAction {
         preparedWrites += 1
         recordedApprovalTargets.append("\(environmentId):\(threadId):\(requestId)")
+        return PreparedThreadAction(noPointer: .init())
+    }
+    override func prepareUserInputResponse(environmentId: String, threadId: String, requestId: String,
+                                           answersJson: String) throws -> PreparedThreadAction {
+        preparedWrites += 1
+        recordedUserInputResponses.append((environmentId, threadId, requestId, answersJson))
+        return PreparedThreadAction(noPointer: .init())
+    }
+    override func prepareUserInputDismiss(environmentId: String, threadId: String, requestId: String) throws -> PreparedThreadAction {
+        preparedWrites += 1
+        recordedUserInputDismissals.append((environmentId, threadId, requestId))
         return PreparedThreadAction(noPointer: .init())
     }
     override func prepareThreadArchive(environmentId: String, threadId: String, archived: Bool) throws -> PreparedThreadAction {
@@ -204,7 +223,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
         pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)]
     let request = FfiPendingRequestCard(requestId: "request", threadId: "same", kind: "approval", prompt: nil,
-        reason: nil, responseCapability: "", createdAt: "", options: [], questions: [])
+        reason: nil, responseCapability: "", dismissible: false, createdAt: "", options: [], questions: [])
     await store.selectThread("same")?.value
     var detail = FfiThreadDetailViewModel(visitId: store.selectedVisitId!, threadId: "same", title: "A only", status: .empty, sequence: nil,
         activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
@@ -442,7 +461,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     func detail(_ id: String, visit: UInt64) -> FfiThreadDetailViewModel {
         let request = FfiPendingRequestCard(requestId: "same-request-id", threadId: id,
-            kind: "approval", prompt: nil, reason: nil, responseCapability: "", createdAt: "", options: [], questions: [])
+            kind: "approval", prompt: nil, reason: nil, responseCapability: "", dismissible: false,
+            createdAt: "", options: [], questions: [])
         return .init(visitId: visit, threadId: id, title: id, status: .live, sequence: nil,
             activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
             branch: nil, worktreePath: nil, latestRunOutputChars: 0,
@@ -526,6 +546,11 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await store.loadServerSettings()?.value
     precondition(store.hasLoadedServerSettingsForActiveProfile)
     precondition(store.serverSettingsJson == #"{"defaultAutoPull":true}"#)
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: false) == true)
+    precondition(store.serverSettingsDecodeCount == 1)
+    // Reloading unchanged settings JSON does not re-decode.
+    await store.loadServerSettings()?.value
+    precondition(store.serverSettingsDecodeCount == 1)
     // Read-only session must disable and block settings writes.
     precondition(!store.canWriteServerSettings && !store.canEditServerSettings)
     precondition(store.serverSettingsWriteDisabledReason?.contains("settings:write") == true)
@@ -538,6 +563,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.canWriteServerSettings && store.canEditServerSettings)
     await store.updateServerSettings(patch: ["defaultAutoPull": false])?.value
     precondition(core.settingsWrites.count == 1 && core.settingsWrites[0].0 == "A")
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: true) == false)
+    precondition(store.serverSettingsDecodeCount == 2)
 
     // Start a slow settings load on A, then switch to B before it finishes.
     let slowA = Gate()
@@ -549,6 +576,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     let obsB = core.observers[1]
     // Cache, loading state, and permissions must all clear on server switch.
     precondition(store.serverSettingsJson == nil)
+    precondition(store.decodedServerSettings == .empty)
     precondition(!store.hasLoadedServerSettingsForActiveProfile)
     precondition(!store.isLoadingServerSettings)
     precondition(store.sessionPermissions == nil)
@@ -568,8 +596,12 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     await store.loadServerSettings()?.value
     precondition(store.hasLoadedServerSettingsForActiveProfile)
     precondition(store.serverSettingsJson == #"{"defaultAutoPull":false}"#)
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: true) == false)
+    precondition(store.serverSettingsDecodeCount == 3)
     await store.updateServerSettings(patch: ["defaultAutoPull": true])?.value
     precondition(core.settingsWrites.count == 2 && core.settingsWrites[1].0 == "B")
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: false) == true)
+    precondition(store.serverSettingsDecodeCount == 4)
 
     // Verify worktree path takes precedence over project workspace root for Git/terminal/@search.
     var shell = store.sidebar
@@ -587,6 +619,22 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     ]
     obsB.onSidebarUpdated(view: shell)
     await drainObserver()
+    precondition(store.sidebarSections.count == 1 && store.sidebarSections[0].id == "p1")
+    precondition(store.sidebarSections[0].threads.map(\.id) == ["t-wt", "t-root"])
+    let sidebarRebuildsAfterSnapshot = store.sidebarGroupRebuildCount
+    // Re-delivering the identical sidebar snapshot does not rebuild groups.
+    obsB.onSidebarUpdated(view: shell)
+    await drainObserver()
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot)
+    // Filtering rebuilds once; whitespace-equivalent query hits memoized cache.
+    store.searchQuery = "wt"
+    precondition(store.sidebarSections.count == 1 && store.sidebarSections[0].threads.map(\.id) == ["t-wt"])
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 1)
+    store.searchQuery = "  WT  "
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 1)
+    store.searchQuery = ""
+    precondition(store.sidebarSections[0].threads.map(\.id) == ["t-wt", "t-root"])
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 2)
     precondition(store.workspaceRoot(for: "t-wt") == "/repos/worktrees/feat-wt")
     precondition(store.checkoutTarget(for: "t-wt")?.isWorktree == true)
     precondition(store.workspaceRoot(for: "t-root") == "/repos/main")
@@ -695,9 +743,223 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.pendingAttachments(for: visitB).isEmpty && store.composer.text.isEmpty)
 }
 
+@MainActor private func checkThreadDeltas() async throws {
+    let core = Core(noPointer: .init()), memory = MemoryKeychain(), vault = memory.store
+    let a = try seed("A", in: vault), store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let obs = core.observers[0]
+    func sidebarRow(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "p1", title: id, status: "idle", isLiveRun: false, isUnread: false, pinned: false,
+              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil,
+              latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    func row(_ pos: UInt64, _ id: String, text: String? = nil, detail: String? = nil, streaming: Bool = false) -> FfiTranscriptRow {
+        let status = streaming ? "streaming" : "completed"
+        return FfiTranscriptRow(
+            position: pos, itemId: id, itemType: "assistant_message", ordinal: Int64(pos) + 1, runId: "run-1",
+            status: status, streaming: streaming, title: nil, text: text,
+            detail: detail, createdAt: "t0", updatedAt: "t0"
+        )
+    }
+    func meta(_ title: String, _ status: FfiSyncStatus, _ seq: UInt64?, _ chars: UInt64) -> FfiThreadMetadata {
+        .init(title: title, status: status, sequence: seq, activeRunId: "run-1", activeRunStatus: "running",
+              modelLabel: "model-a", runtimeMode: "full-access", interactionMode: "default", branch: "main",
+              worktreePath: nil, latestRunOutputChars: chars, pendingRequests: [], hasMoreHistory: false, historyCursor: nil)
+    }
+
+    var shell = store.sidebar; shell.status = .live; shell.threads = [sidebarRow("left"), sidebarRow("right")]
+    obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obs.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("left")?.value; await store.selectSecondaryThread("right")?.value
+    let leftVisit = store.selectedVisitId!, rightVisit = UInt64(core.reserved.count)
+
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: meta("Early", .live, 1, 1),
+                                   removedItemIds: [], upserts: [row(0, "early", text: "nope")], textAppends: []))
+    await drainObserver()
+    precondition(store.activeThread == nil && store.activeThreadRowIndexCount == 0)
+
+    let leftSnap = FfiThreadDetailViewModel(visitId: leftVisit, threadId: "left", title: "Left", status: .live, sequence: 1,
+        activeRunId: "run-1", activeRunStatus: "running", modelLabel: "model-a", runtimeMode: "full-access",
+        interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 5,
+        rows: [row(0, "l0", text: "Hello", streaming: true)], pendingRequests: [], hasMoreHistory: false, historyCursor: nil)
+    let rightSnap = FfiThreadDetailViewModel(visitId: rightVisit, threadId: "right", title: "Right", status: .live, sequence: 1,
+        activeRunId: "run-2", activeRunStatus: "running", modelLabel: "model-b", runtimeMode: "full-access",
+        interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 2,
+        rows: [row(0, "r0", text: "Hi", streaming: true)], pendingRequests: [], hasMoreHistory: false, historyCursor: nil)
+    obs.onThreadUpdated(view: leftSnap); obs.onThreadUpdated(view: rightSnap)
+    await drainObserver()
+    precondition(store.activeThread?.rows.isEmpty == true && store.secondaryThread?.rows.isEmpty == true)
+    precondition(store.activeThreadRowIndex(for: "l0") == 0 && store.secondaryThreadRowIndex(for: "r0") == 0)
+    let l0Box = store.activeThreadRows.rows[0]
+
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: meta("Left Updated", .live, 2, 11),
+        removedItemIds: [], upserts: [row(1, "l1", text: "Second")],
+        textAppends: [.init(position: 0, itemId: "l0", textAppend: " world", detailAppend: "d1", status: "completed", streaming: false, updatedAt: "t2")]))
+    obs.onThreadDelta(delta: .init(visitId: rightVisit, threadId: "right", metadata: meta("Right Updated", .live, 2, 6),
+        removedItemIds: [], upserts: [],
+        textAppends: [.init(position: 0, itemId: "r0", textAppend: " there", detailAppend: nil, status: "completed", streaming: false, updatedAt: "t2")]))
+    obs.onThreadDelta(delta: .init(visitId: leftVisit + 999, threadId: "left", metadata: meta("Stale", .live, 99, 999), removedItemIds: ["l0"], upserts: [], textAppends: []))
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "right", metadata: meta("Wrong", .live, 99, 999), removedItemIds: ["l0"], upserts: [], textAppends: []))
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: nil, removedItemIds: [], upserts: [], textAppends: []))
+    await drainObserver()
+    precondition(store.activeThread?.title == "Left Updated" && store.activeThreadRows.count == 2)
+    precondition(store.activeThreadRows.rows[0] === l0Box)
+    precondition(l0Box.row.text == "Hello world" && l0Box.row.detail == "d1")
+    precondition(store.activeThreadRowIndex(for: "l0") == 0 && store.activeThreadRowIndex(for: "l1") == 1)
+    precondition(store.secondaryThread?.title == "Right Updated" && store.secondaryThreadRows.row(for: "r0")?.text == "Hi there")
+
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: nil,
+        removedItemIds: ["l0"], upserts: [row(0, "l-head", text: "Head")], textAppends: []))
+    await drainObserver()
+    precondition(store.activeThreadRows.rows.map(\.itemId) == ["l-head", "l1"])
+    precondition(store.activeThreadRows.rows.map { $0.row.position } == [0, 1])
+    precondition(store.activeThreadRowIndex(for: "l0") == nil && store.activeThreadRowIndex(for: "l-head") == 0 && store.activeThreadRowIndex(for: "l1") == 1)
+
+    obs.onConnectionChanged(state: .connecting); obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+    precondition(store.activeThread?.status == .cached)
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: meta("Left Updated", .live, 3, 11),
+        removedItemIds: [], upserts: [], textAppends: []))
+    await drainObserver()
+    precondition(store.activeThread?.status == .live && store.activeThreadRows.rows.map(\.itemId) == ["l-head", "l1"])
+
+    let rowCount = 2_000, tickCount = 200
+    var largeSnap = leftSnap
+    largeSnap.rows = (0..<rowCount).map { (i: Int) -> FfiTranscriptRow in
+        let isLast = i == rowCount - 1
+        return row(UInt64(i), "row-\(i)", text: "Message \(i)", streaming: isLast)
+    }
+    largeSnap.sequence = 10
+    obs.onThreadUpdated(view: largeSnap)
+    await drainObserver()
+    precondition(store.activeThreadRows.count == rowCount && store.activeThreadRowIndex(for: "row-1999") == 1999)
+
+    let lastPos = UInt64(rowCount - 1)
+    let deltas: [FfiThreadDelta] = (0..<tickCount).map { (tick: Int) -> FfiThreadDelta in
+        let seq = UInt64(11 + tick)
+        let chars = UInt64(100 + tick * 8)
+        let append = FfiTranscriptRowTextAppend(
+            position: lastPos, itemId: "row-1999", textAppend: " tok\(tick)",
+            detailAppend: nil, status: "streaming", streaming: true, updatedAt: "t-\(tick)"
+        )
+        return FfiThreadDelta(
+            visitId: leftVisit, threadId: "left",
+            metadata: meta("Left Updated", .live, seq, chars),
+            removedItemIds: [], upserts: [], textAppends: [append]
+        )
+    }
+    let realCore = try T3ClientCore.newInMemory()
+    let firstBox = store.activeThreadRows.rows[0]
+    let tailBox = store.activeThreadRows.rows[rowCount - 1]
+    var durationsMs: [Double] = []
+    durationsMs.reserveCapacity(tickCount)
+    for delta in deltas {
+        // Retain the previous displayed rows, tail row value, and thread metadata across each tick.
+        let retainedRows = store.activeThreadRows.rows
+        let retainedTailRow = tailBox.row
+        let retainedThread = store.activeThread
+        let rowsListChanged = ObservationFlag(), firstRowChanged = ObservationFlag(), tailRowChanged = ObservationFlag()
+        withObservationTracking { _ = store.activeThreadRows.rows } onChange: { rowsListChanged.tripped = true }
+        withObservationTracking { _ = firstBox.row } onChange: { firstRowChanged.tripped = true }
+        withObservationTracking { _ = tailBox.row } onChange: { tailRowChanged.tripped = true }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        obs.onThreadDelta(delta: delta)
+        await drainObserver()
+        let rendered = realCore.renderMarkdown(itemId: tailBox.itemId, markdown: tailBox.row.text ?? "")
+        durationsMs.append((CFAbsoluteTimeGetCurrent() - start) * 1_000.0)
+
+        precondition(!rendered.isEmpty)
+        precondition(!rowsListChanged.tripped && !firstRowChanged.tripped && tailRowChanged.tripped,
+                     "Streaming delta with metadata must invalidate only the streaming row, not the 2,000-row list")
+        precondition(store.activeThreadRows.rows[rowCount - 1] === tailBox)
+        precondition(retainedRows.count == rowCount && retainedTailRow.itemId == "row-1999" && retainedThread != nil)
+    }
+    let sorted = durationsMs.sorted()
+    let avgMs = durationsMs.reduce(0.0, +) / Double(tickCount)
+    let p95Ms = sorted[Int(Double(tickCount - 1) * 0.95)]
+    let maxMs = sorted.last ?? 0.0
+    print(String(format: "ClientStore 2,000-row retained-view + markdown delta ticks (%d ticks): avg=%.4f ms, p95=%.4f ms, max=%.4f ms", tickCount, avgMs, p95Ms, maxMs))
+    precondition(avgMs < 2.0 && p95Ms < 2.0, "Expected ClientStore main-thread delta tick < 2.0 ms on 2,000 rows, got avg=\(avgMs) p95=\(p95Ms)")
+    precondition(tailBox.row.text?.hasSuffix(" tok199") == true && store.activeThread?.sequence == UInt64(10 + tickCount))
+
+    await store.selectThread(nil)?.value
+    precondition(store.activeThreadRows.count == 0 && store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 1)
+    store.disconnect()
+    precondition(store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 0 && store.secondaryThreadRows.count == 0)
+    precondition(!memory.reads.isEmpty)
+}
+
+@MainActor private func checkUserInputActions() async throws {
+    let core = Core(noPointer: .init()), memory = MemoryKeychain(), vault = memory.store
+    let a = try seed("A", in: vault), store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false, isUnread: false, pinned: false,
+              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil,
+              latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("primary"), row("secondary")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    await store.selectThread("primary")?.value
+    await store.selectSecondaryThread("secondary")?.value
+    let primaryVisit = store.selectedVisitId!, secondaryVisit = UInt64(core.reserved.count)
+    let generation = store.connectionGeneration, staleGeneration = UUID()
+    func card(_ id: String, thread: String, cap: String, dismissible: Bool) -> FfiPendingRequestCard {
+        .init(requestId: id, threadId: thread, kind: "user_input", prompt: nil, reason: nil,
+              responseCapability: cap, dismissible: dismissible, createdAt: "", options: [], questions: [])
+    }
+    func detail(_ id: String, visit: UInt64, requests: [FfiPendingRequestCard]) -> FfiThreadDetailViewModel {
+        .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1, activeRunId: nil, activeRunStatus: nil,
+              modelLabel: nil, runtimeMode: nil, interactionMode: nil, branch: nil, worktreePath: nil,
+              latestRunOutputChars: 0, rows: [], pendingRequests: requests, hasMoreHistory: false, historyCursor: nil)
+    }
+    observer.onThreadUpdated(view: detail("primary", visit: primaryVisit, requests: [
+        card("req-live", thread: "primary", cap: "live", dismissible: false),
+        card("req-msg", thread: "primary", cap: "message", dismissible: true),
+        card("req-dead", thread: "primary", cap: "not_resumable", dismissible: false),
+    ]))
+    observer.onThreadUpdated(view: detail("secondary", visit: secondaryVisit, requests: [
+        card("req-sec", thread: "secondary", cap: "message", dismissible: true),
+    ]))
+    await drainObserver()
+
+    var finishedCount = 0
+    store.respondUserInput(threadId: "primary", requestId: "req-live", answers: ["region": .text("us-east-1")], on: staleGeneration) { finishedCount += 1 }
+    store.respondUserInput(threadId: "primary", requestId: "req-dead", answers: ["region": .text("us-east-1")], on: generation) { finishedCount += 1 }
+    store.dismissUserInput(threadId: "primary", requestId: "req-live", on: generation) { finishedCount += 1 }
+    store.dismissUserInput(threadId: "primary", requestId: "req-msg", on: staleGeneration) { finishedCount += 1 }
+    precondition(core.recordedUserInputResponses.isEmpty && core.recordedUserInputDismissals.isEmpty && finishedCount == 4)
+
+    store.respondUserInput(threadId: "primary", requestId: "req-live",
+                           answers: ["region": .text("us-east-1"), "extras": .choices(["Metrics"])], on: generation)
+    store.respondUserInput(threadId: "primary", requestId: "req-msg", answers: ["confirm": .text("Yes")], on: generation)
+    store.dismissUserInput(threadId: "primary", requestId: "req-msg", on: generation)
+    store.respondSecondaryUserInput(threadId: "secondary", requestId: "req-sec", answers: ["confirm": .text("Proceed")], on: generation)
+    store.dismissSecondaryUserInput(threadId: "secondary", requestId: "req-sec", on: generation)
+    await drainObserver()
+
+    precondition(core.recordedUserInputResponses.count == 3)
+    precondition(core.recordedUserInputResponses[0].requestId == "req-live" && core.recordedUserInputResponses[0].answersJson == #"{"extras":["Metrics"],"region":"us-east-1"}"#)
+    precondition(core.recordedUserInputResponses[1].requestId == "req-msg" && core.recordedUserInputResponses[1].answersJson == #"{"confirm":"Yes"}"#)
+    precondition(core.recordedUserInputResponses[2].threadId == "secondary" && core.recordedUserInputResponses[2].requestId == "req-sec")
+    precondition(core.recordedUserInputDismissals.count == 2)
+    precondition(core.recordedUserInputDismissals[0].threadId == "primary" && core.recordedUserInputDismissals[0].requestId == "req-msg")
+    precondition(core.recordedUserInputDismissals[1].threadId == "secondary" && core.recordedUserInputDismissals[1].requestId == "req-sec")
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
 try await checkSettingsPermissionsAndWorktree()
 try await checkRichSendBoundToOriginatingEnvironment()
-print("Native connection, selection, settings, worktree, rich-send and durable pairing ownership checks passed.")
+try await checkThreadDeltas()
+try await checkUserInputActions()
+print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input and durable pairing ownership checks passed.")

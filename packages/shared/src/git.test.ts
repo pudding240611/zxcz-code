@@ -8,6 +8,7 @@ import {
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
   isBareGitConfig,
+  isSystemCreatedWorktreeBranch,
   isTemporaryWorktreeBranch,
   normalizeGitRemoteUrl,
   parseOriginUrlFromGitConfig,
@@ -298,6 +299,26 @@ describe("isTemporaryWorktreeBranch", () => {
     expect(isTemporaryWorktreeBranch(`${WORKTREE_BRANCH_PREFIX}/feature/demo`)).toBe(false);
     expect(isTemporaryWorktreeBranch("main")).toBe(false);
     expect(isTemporaryWorktreeBranch(`${WORKTREE_BRANCH_PREFIX}/deadbeef-extra`)).toBe(false);
+  });
+});
+
+describe("isSystemCreatedWorktreeBranch", () => {
+  it("matches temporary and system-prefixed worktree branches", () => {
+    expect(isSystemCreatedWorktreeBranch("t3/review-pr-306")).toBe(true);
+    expect(isSystemCreatedWorktreeBranch("t3/deadbeef")).toBe(true);
+    expect(isSystemCreatedWorktreeBranch("t3-deadbeef")).toBe(true);
+    expect(isSystemCreatedWorktreeBranch("wt/review-issue-1")).toBe(true);
+    expect(isSystemCreatedWorktreeBranch("wt-deadbeef")).toBe(true);
+    expect(isSystemCreatedWorktreeBranch("t3code/deadbeef")).toBe(true);
+    expect(isSystemCreatedWorktreeBranch("t3code/review-pr-1")).toBe(true);
+  });
+
+  it("rejects regular user branches", () => {
+    expect(isSystemCreatedWorktreeBranch("main")).toBe(false);
+    expect(isSystemCreatedWorktreeBranch("feature/worktree-cleanup")).toBe(false);
+    expect(isSystemCreatedWorktreeBranch("neon/306-reclaim")).toBe(false);
+    expect(isSystemCreatedWorktreeBranch("t3-feature")).toBe(false);
+    expect(isSystemCreatedWorktreeBranch("")).toBe(false);
   });
 });
 

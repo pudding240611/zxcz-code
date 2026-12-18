@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ProjectId } from "@t3tools/contracts";
 
+import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -52,6 +53,31 @@ function layer(input: {
     ),
     Layer.provide(
       Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () =>
+          projectRoots === "unavailable"
+            ? Effect.fail(
+                new ProjectStore.ProjectStoreV2Error({ operation: "list", cause: "offline" }),
+              )
+            : Effect.succeed(
+                projectRoots.map((workspaceRoot, index) => ({
+                  projectId: ProjectId.make(`project-${index}`),
+                  title: `Project ${index}`,
+                  hasCustomTitle: false,
+                  workspaceRoot,
+                  defaultModelSelection: null,
+                  defaultThreadEnvMode: null,
+                  autoPull: false,
+                  faviconPath: null,
+                  projectIcon: null,
+                  scripts: [],
+                  trackedFolders: [],
+                  pinnedAt: null,
+                  archivedAt: null,
+                  createdAt: "2026-01-01T00:00:00.000Z" as never,
+                  updatedAt: "2026-01-01T00:00:00.000Z" as never,
+                  deletedAt: null,
+                })),
+              ),
         listShells: () =>
           projectRoots === "unavailable"
             ? Effect.fail(
@@ -314,5 +340,66 @@ describe("ReviewService", () => {
       );
       assert.strictEqual(result.cwd, checkout);
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "fails closed with VcsUnsupportedOperationError for remote selected-commit diff previews without touching local VCS",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
+        const baseDir = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-remote-base-" }),
+        );
+        const stateDir = `${baseDir}/userdata`;
+        const secretsDir = `${stateDir}/secrets`;
+        const projectId = "project-0";
+        const placeholder = `${baseDir}/.zxcz-remote/${projectId}`;
+        yield* fs.makeDirectory(secretsDir, { recursive: true });
+        yield* fs.makeDirectory(placeholder, { recursive: true });
+        yield* fs.chmod(placeholder, 0o555);
+        const tokenPath = `${secretsDir}/workspace-${projectId}.token`;
+        yield* fs.writeFileString(tokenPath, "tok-review-remote\n");
+        yield* fs.chmod(tokenPath, 0o600);
+        yield* fs.writeFileString(
+          `${stateDir}/${remoteWorkspaceBindingFile}`,
+          JSON.stringify({
+            projects: {
+              [projectId]: {
+                workspaceKind: "remote",
+                backend: "mcp",
+                mcpEndpoint: "http://127.0.0.1:18480/mcp",
+                remoteProject: "agent:seattle:renewal-radar",
+                runnerId: "seattle",
+                access: "read-only",
+              },
+            },
+          }),
+        );
+
+        const detectCalls: Array<{ readonly cwd: string }> = [];
+        const error = yield* Effect.gen(function* () {
+          const service = yield* ReviewService.ReviewService;
+          return yield* service
+            .getDiffPreview({
+              cwd: placeholder,
+              commitSha: "c62b5df321bfbefc15e8d5f06e4d0b1804782651",
+            })
+            .pipe(Effect.flip);
+        }).pipe(
+          Effect.provide(
+            layer({
+              workspaceRoot,
+              baseDir,
+              detectCalls,
+              projectRoots: [placeholder],
+            }),
+          ),
+        );
+
+        assert.strictEqual(error._tag, "VcsUnsupportedOperationError");
+        assert.match("detail" in error ? error.detail : "", /not supported by this remote runner/);
+        assert.deepStrictEqual(detectCalls, []);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

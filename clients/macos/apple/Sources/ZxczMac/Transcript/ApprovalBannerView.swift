@@ -4,10 +4,27 @@ struct ApprovalBannerView: View {
     let request: FfiPendingRequestCard
     let enabled: Bool
     let respondApproval: (String, String?) -> Void
-    let respondUserInput: ([String: UserInputAnswerValue]) -> Void
+    let respondUserInput: ([String: UserInputAnswerValue], @escaping () -> Void) -> Void
+    let dismissUserInput: (@escaping () -> Void) -> Void
 
     @State private var feedbackText = ""
-    @State private var questionDrafts: [String: UserInputQuestionDraft] = [:]
+    @State private var form: UserInputFormState
+    @State private var isSubmitting = false
+
+    init(
+        request: FfiPendingRequestCard,
+        enabled: Bool,
+        respondApproval: @escaping (String, String?) -> Void,
+        respondUserInput: @escaping ([String: UserInputAnswerValue], @escaping () -> Void) -> Void,
+        dismissUserInput: @escaping (@escaping () -> Void) -> Void
+    ) {
+        self.request = request
+        self.enabled = enabled
+        self.respondApproval = respondApproval
+        self.respondUserInput = respondUserInput
+        self.dismissUserInput = dismissUserInput
+        _form = State(initialValue: UserInputFormState(questions: Self.questionSpecs(for: request)))
+    }
 
     private var isApproval: Bool {
         switch request.kind {
@@ -16,7 +33,7 @@ struct ApprovalBannerView: View {
         }
     }
 
-    private var questionSpecs: [UserInputQuestionSpec] {
+    private static func questionSpecs(for request: FfiPendingRequestCard) -> [UserInputQuestionSpec] {
         request.questions.map { q in
             UserInputQuestionSpec(
                 id: q.id,
@@ -33,19 +50,36 @@ struct ApprovalBannerView: View {
         }
     }
 
-    private var builtAnswers: [String: UserInputAnswerValue]? {
-        UserInputAnswerBuilder.buildAnswers(
-            questions: questionSpecs,
-            drafts: questionDrafts,
-            fallbackFreeText: feedbackText
-        )
+    private var canRespond: Bool {
+        isApproval
+            ? request.responseCapability == "live"
+            : UserInputFormState.canRespond(responseCapability: request.responseCapability)
+    }
+
+    private var controlsEnabled: Bool {
+        enabled && !isSubmitting
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(isApproval ? "Approval Required" : "Input Required", systemImage: isApproval ? "hand.raised.fill" : "questionmark.bubble.fill")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(.orange)
+            HStack(spacing: 8) {
+                Label(isApproval ? "Approval Required" : "Input Required", systemImage: isApproval ? "hand.raised.fill" : "questionmark.bubble.fill")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.orange)
+                if !isApproval && form.questions.count > 1 {
+                    Text("\(form.normalizedIndex + 1) / \(form.questions.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !isApproval && request.dismissible {
+                    Button("Dismiss") { dismiss() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!controlsEnabled)
+                        .help("Dismiss question without answering")
+                }
+            }
 
             if let prompt = request.prompt, !prompt.isEmpty {
                 Text(prompt)
@@ -60,7 +94,7 @@ struct ApprovalBannerView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if request.responseCapability != "live" {
+            if !canRespond {
                 Text("This request is no longer live. Check the conversation before retrying.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -88,47 +122,54 @@ struct ApprovalBannerView: View {
         .padding(10)
         .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.orange.opacity(0.27), lineWidth: 1))
-        .onAppear {
-            seedDraftsIfNeeded()
-        }
         .onChange(of: request.requestId) { _, _ in
             feedbackText = ""
-            questionDrafts = UserInputAnswerBuilder.initialDrafts(for: questionSpecs)
+            isSubmitting = false
+            form.reset(questions: Self.questionSpecs(for: request))
+        }
+        .onChange(of: request.questions) { _, _ in
+            form.syncQuestions(Self.questionSpecs(for: request))
         }
     }
 
     @ViewBuilder
     private var userInputForm: some View {
-        if questionSpecs.isEmpty {
+        if form.questions.isEmpty {
             HStack(spacing: 8) {
-                TextField("Type your answer…", text: $feedbackText)
+                TextField("Type your answer…", text: $form.fallbackFreeText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { submitUserInput() }
-                Button("Submit Answer") { submitUserInput() }
+                Button("Submit") { submitUserInput() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!enabled || builtAnswers == nil)
+                    .disabled(!controlsEnabled || !form.canSubmit)
             }
             .controlSize(.small)
-            .disabled(!enabled)
-        } else {
+            .disabled(!controlsEnabled)
+        } else if let active = form.activeQuestion {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(questionSpecs) { q in
-                    questionSection(q)
-                }
-                HStack {
+                questionSection(active)
+                HStack(spacing: 8) {
+                    if form.questions.count > 1 {
+                        Button("Previous") { form.goPrevious() }
+                            .buttonStyle(.bordered)
+                            .disabled(!controlsEnabled || !form.canGoPrevious)
+                        Button("Next") { form.goNext() }
+                            .buttonStyle(.bordered)
+                            .disabled(!controlsEnabled || !form.canGoNext)
+                    }
                     Spacer()
-                    Button("Submit Answer") { submitUserInput() }
+                    Button("Submit") { submitUserInput() }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(!enabled || builtAnswers == nil)
+                        .disabled(!controlsEnabled || !form.canSubmit)
                 }
+                .controlSize(.small)
             }
-            .disabled(!enabled)
+            .disabled(!controlsEnabled)
         }
     }
 
     private func questionSection(_ q: UserInputQuestionSpec) -> some View {
-        let draft = questionDrafts[q.id]
+        let draft = form.drafts[q.id]
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if !q.header.isEmpty {
@@ -160,7 +201,7 @@ struct ApprovalBannerView: View {
                         let wireValue = opt.wireValue
                         let selected = UserInputAnswerBuilder.isOptionSelected(wireValue, for: q, in: draft)
                         Button {
-                            questionDrafts[q.id] = UserInputAnswerBuilder.toggleOption(wireValue, for: q, in: questionDrafts[q.id])
+                            form.toggleOption(wireValue, for: q.id)
                         } label: {
                             HStack(alignment: .top, spacing: 7) {
                                 Image(systemName: q.multiSelect
@@ -201,22 +242,23 @@ struct ApprovalBannerView: View {
                 TextField(
                     q.options.isEmpty ? "Type your answer…" : "Or type a custom answer…",
                     text: Binding(
-                        get: { questionDrafts[q.id]?.customAnswer ?? "" },
-                        set: { value in
-                            questionDrafts[q.id] = UserInputAnswerBuilder.setCustomAnswer(value, for: q, in: questionDrafts[q.id])
-                        }
+                        get: { form.drafts[q.id]?.customAnswer ?? "" },
+                        set: { value in form.setCustomAnswer(value, for: q.id) }
                     )
                 )
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.small)
-                .onSubmit { submitUserInput() }
+                .onSubmit { handleTextFieldSubmit() }
             }
         }
     }
 
-    private func seedDraftsIfNeeded() {
-        if questionDrafts.isEmpty && !questionSpecs.isEmpty {
-            questionDrafts = UserInputAnswerBuilder.initialDrafts(for: questionSpecs)
+    private func handleTextFieldSubmit() {
+        guard controlsEnabled else { return }
+        if !form.isLastQuestion {
+            form.goNext()
+        } else {
+            submitUserInput()
         }
     }
 
@@ -228,10 +270,14 @@ struct ApprovalBannerView: View {
     }
 
     private func submitUserInput() {
-        guard enabled, !isApproval, request.responseCapability == "live",
-              let answers = builtAnswers else { return }
-        respondUserInput(answers)
-        feedbackText = ""
-        questionDrafts = UserInputAnswerBuilder.initialDrafts(for: questionSpecs)
+        guard controlsEnabled, !isApproval, canRespond, let answers = form.builtAnswers else { return }
+        isSubmitting = true
+        respondUserInput(answers) { isSubmitting = false }
+    }
+
+    private func dismiss() {
+        guard controlsEnabled, !isApproval, request.dismissible else { return }
+        isSubmitting = true
+        dismissUserInput { isSubmitting = false }
     }
 }

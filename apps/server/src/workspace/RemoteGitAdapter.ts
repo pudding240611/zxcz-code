@@ -13,6 +13,7 @@ import {
   type ReviewDiffPreviewResult,
   type ReviewDiffPreviewSource,
   type VcsStatusLocalResult,
+  VcsUnsupportedOperationError,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -2192,7 +2193,10 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
   function* (
     input: ReviewDiffPreviewInput,
     options?: RemoteGitTransportOptions,
-  ): Effect.fn.Return<ReviewDiffPreviewResult | null, GitCommandError> {
+  ): Effect.fn.Return<
+    ReviewDiffPreviewResult | null,
+    GitCommandError | VcsUnsupportedOperationError
+  > {
     const ctx = yield* resolveRemoteContext(
       "RemoteGitAdapter.getDiffPreview",
       "remote review_changes",
@@ -2228,6 +2232,27 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         input.cwd,
         "Review previous file path must be workspace-relative.",
       );
+    }
+    if (input.commitSha !== undefined || input.file?.sourceKind === "commit") {
+      if (
+        !input.commitSha ||
+        !HEX_COMMIT_PATTERN.test(input.commitSha.toLowerCase()) ||
+        (input.file !== undefined && input.file.sourceKind !== "commit")
+      ) {
+        return yield* makeGitCommandError(
+          "RemoteGitAdapter.getDiffPreview",
+          "remote review_changes",
+          input.cwd,
+          "Selected commit request is invalid.",
+        );
+      }
+      // webcodex v0.5.1 omits commit parents / --first-parent from read_git_log and cannot diff
+      // root commits, so diffing against read_git_log[1] can silently produce the wrong diff.
+      return yield* new VcsUnsupportedOperationError({
+        operation: "RemoteGitAdapter.getDiffPreview",
+        kind: "git",
+        detail: "Selected commit diffs are not supported by this remote runner.",
+      });
     }
 
     const pathsFilter = input.file
@@ -2362,47 +2387,6 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               truncated: anyTruncated || synthesized.truncated,
             };
           };
-
-          if (input.commitSha !== undefined || input.file?.sourceKind === "commit") {
-            if (
-              !input.commitSha ||
-              !HEX_COMMIT_PATTERN.test(input.commitSha) ||
-              (input.file !== undefined && input.file.sourceKind !== "commit")
-            ) {
-              throw makeUserGitError("Selected commit request is invalid.");
-            }
-            const logText = await client.callGateway("read_git_log", {
-              head_commit: input.commitSha,
-              limit: 2,
-            });
-            const log = parseReadGitLogOutput(logText);
-            const commit = log.commits[0];
-            const parent = log.commits[1];
-            if (!commit || !parent || commit.sha !== input.commitSha) {
-              throw makeUserGitError("Selected commit parent is unavailable on the remote runner.");
-            }
-            const commitDiff = await readScopeWithPagination({
-              kind: "committed",
-              base_commit: parent.sha,
-              head_commit: commit.sha,
-            });
-            const redactedSubject = client.redactDisplayText(commit.subject).trim();
-            const diffHash = hashReviewSource(commitDiff.diff, commitDiff.fileStats);
-            const source: ReviewDiffPreviewSource = {
-              id: commit.sha,
-              kind: "commit",
-              title: `Commit ${commit.sha.slice(0, 7)}`,
-              ...(redactedSubject ? { commitSubject: redactedSubject } : {}),
-              baseRef: parent.sha,
-              headRef: commit.sha,
-              diff: commitDiff.diff,
-              files: commitDiff.fileStats,
-              diffHash,
-              truncated: commitDiff.truncated,
-              ...(deferPatches ? { patchesDeferred: true } : {}),
-            };
-            return { sources: [source] };
-          }
 
           const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
           const workspaceResult = await readScopeWithPagination({ kind: "workspace" });

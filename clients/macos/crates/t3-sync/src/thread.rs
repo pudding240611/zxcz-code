@@ -50,9 +50,75 @@ pub struct PendingRequestCard {
     pub prompt: Option<String>,
     pub reason: Option<String>,
     pub response_capability: String,
+    pub dismissible: bool,
     pub created_at: String,
     pub options: Vec<String>,
     pub questions: Vec<PendingQuestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMetadata {
+    pub title: String,
+    pub status: SyncStatus,
+    pub sequence: Option<u64>,
+    pub active_run_id: Option<String>,
+    pub active_run_status: Option<String>,
+    pub model_label: Option<String>,
+    pub runtime_mode: Option<String>,
+    pub interaction_mode: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub latest_run_output_chars: u64,
+    pub pending_requests: Vec<PendingRequestCard>,
+    pub has_more_history: bool,
+    pub history_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRowTextAppend {
+    pub position: usize,
+    pub item_id: String,
+    pub text_append: Option<String>,
+    pub detail_append: Option<String>,
+    pub status: Option<String>,
+    pub streaming: bool,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDelta {
+    pub visit_id: u64,
+    pub thread_id: String,
+    pub metadata: Option<ThreadMetadata>,
+    pub removed_item_ids: Vec<String>,
+    pub upserts: Vec<TranscriptRow>,
+    pub text_appends: Vec<TranscriptRowTextAppend>,
+}
+
+impl ThreadDelta {
+    pub fn empty(visit_id: u64, thread_id: impl Into<String>) -> Self {
+        Self {
+            visit_id,
+            thread_id: thread_id.into(),
+            metadata: None,
+            removed_item_ids: Vec::new(),
+            upserts: Vec::new(),
+            text_appends: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.metadata.is_none()
+            && self.removed_item_ids.is_empty()
+            && self.upserts.is_empty()
+            && self.text_appends.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreadUpdate {
+    Snapshot(ThreadDetailViewModel),
+    Delta(ThreadDelta),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +140,139 @@ pub struct ThreadDetailViewModel {
     pub pending_requests: Vec<PendingRequestCard>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
+}
+
+impl ThreadDetailViewModel {
+    pub fn metadata(&self) -> ThreadMetadata {
+        ThreadMetadata {
+            title: self.title.clone(),
+            status: self.status.clone(),
+            sequence: self.sequence,
+            active_run_id: self.active_run_id.clone(),
+            active_run_status: self.active_run_status.clone(),
+            model_label: self.model_label.clone(),
+            runtime_mode: self.runtime_mode.clone(),
+            interaction_mode: self.interaction_mode.clone(),
+            branch: self.branch.clone(),
+            worktree_path: self.worktree_path.clone(),
+            latest_run_output_chars: self.latest_run_output_chars,
+            pending_requests: self.pending_requests.clone(),
+            has_more_history: self.has_more_history,
+            history_cursor: self.history_cursor.clone(),
+        }
+    }
+
+    /// Applies an incremental `ThreadDelta` in place. Returns `false` if `visit_id` or
+    /// `thread_id` does not match this view model, leaving `self` unchanged.
+    pub fn apply_delta(&mut self, delta: &ThreadDelta) -> bool {
+        if self.visit_id != delta.visit_id || self.thread_id != delta.thread_id {
+            return false;
+        }
+        if let Some(meta) = &delta.metadata {
+            self.title = meta.title.clone();
+            self.status = meta.status.clone();
+            self.sequence = meta.sequence;
+            self.active_run_id = meta.active_run_id.clone();
+            self.active_run_status = meta.active_run_status.clone();
+            self.model_label = meta.model_label.clone();
+            self.runtime_mode = meta.runtime_mode.clone();
+            self.interaction_mode = meta.interaction_mode.clone();
+            self.branch = meta.branch.clone();
+            self.worktree_path = meta.worktree_path.clone();
+            self.latest_run_output_chars = meta.latest_run_output_chars;
+            self.pending_requests = meta.pending_requests.clone();
+            self.has_more_history = meta.has_more_history;
+            self.history_cursor = meta.history_cursor.clone();
+        }
+
+        let mut earliest_shifted: Option<usize> = None;
+        let mark_shifted = |earliest: &mut Option<usize>, pos: usize| {
+            *earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+        };
+
+        if !delta.removed_item_ids.is_empty() {
+            let removed: HashSet<&str> = delta.removed_item_ids.iter().map(String::as_str).collect();
+            let mut idx = 0usize;
+            self.rows.retain(|row| {
+                let keep = !removed.contains(row.item_id.as_str());
+                if !keep {
+                    mark_shifted(&mut earliest_shifted, idx);
+                }
+                idx += 1;
+                keep
+            });
+        }
+
+        if !delta.upserts.is_empty() {
+            if earliest_shifted.is_none() && delta.upserts.len() == 1 {
+                let row = &delta.upserts[0];
+                if row.position < self.rows.len() && self.rows[row.position].item_id == row.item_id {
+                    self.rows[row.position] = row.clone();
+                } else if row.position == self.rows.len()
+                    && !self.rows.iter().any(|r| r.item_id == row.item_id)
+                {
+                    self.rows.push(row.clone());
+                } else {
+                    apply_general_upserts(&mut self.rows, &delta.upserts, &mut earliest_shifted);
+                }
+            } else {
+                apply_general_upserts(&mut self.rows, &delta.upserts, &mut earliest_shifted);
+            }
+        }
+
+        if let Some(start) = earliest_shifted {
+            for (offset, row) in self.rows[start..].iter_mut().enumerate() {
+                row.position = start + offset;
+            }
+        }
+
+        for append in &delta.text_appends {
+            let row = if let Some(candidate) = self.rows.get_mut(append.position)
+                && candidate.item_id == append.item_id
+            {
+                Some(candidate)
+            } else {
+                self.rows.iter_mut().rev().find(|r| r.item_id == append.item_id)
+            };
+            if let Some(row) = row {
+                if let Some(suffix) = &append.text_append {
+                    row.text.get_or_insert_with(String::new).push_str(suffix);
+                }
+                if let Some(suffix) = &append.detail_append {
+                    row.detail.get_or_insert_with(String::new).push_str(suffix);
+                }
+                row.status = append.status.clone();
+                row.streaming = append.streaming;
+                row.updated_at = append.updated_at.clone();
+            }
+        }
+
+        true
+    }
+}
+
+fn apply_general_upserts(
+    rows: &mut Vec<TranscriptRow>,
+    upserts: &[TranscriptRow],
+    earliest_shifted: &mut Option<usize>,
+) {
+    let upsert_ids: HashSet<&str> = upserts.iter().map(|r| r.item_id.as_str()).collect();
+    let mut idx = 0usize;
+    rows.retain(|row| {
+        let keep = !upsert_ids.contains(row.item_id.as_str());
+        if !keep {
+            *earliest_shifted = Some(earliest_shifted.map_or(idx, |e| e.min(idx)));
+        }
+        idx += 1;
+        keep
+    });
+    let mut sorted: Vec<&TranscriptRow> = upserts.iter().collect();
+    sorted.sort_by_key(|r| r.position);
+    for row in sorted {
+        let pos = row.position.min(rows.len());
+        *earliest_shifted = Some(earliest_shifted.map_or(pos, |e| e.min(pos)));
+        rows.insert(pos, row.clone());
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +329,262 @@ impl ThreadVisit {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RunOutputCharCounter {
+    by_run: HashMap<String, u64>,
+    by_item: HashMap<String, (String, u64)>,
+    #[cfg(test)]
+    full_rebuilds: u64,
+}
+
+impl RunOutputCharCounter {
+    fn from_visible_items(rows: &[ProjectedTurnItem]) -> Self {
+        let mut counter = Self::default();
+        counter.rebuild(rows);
+        counter
+    }
+
+    fn rebuild(&mut self, rows: &[ProjectedTurnItem]) {
+        self.by_run.clear();
+        self.by_item.clear();
+        for row in rows {
+            self.update_item(&row.source_item_id, &row.item);
+        }
+        #[cfg(test)]
+        {
+            self.full_rebuilds += 1;
+        }
+    }
+
+    fn update_item(&mut self, source_item_id: &str, item: &Value) {
+        self.remove_item(source_item_id);
+        if let Some((run_id, count)) = item_output_chars(item) {
+            let run_id_owned = run_id.to_string();
+            self.by_item
+                .insert(source_item_id.to_string(), (run_id_owned.clone(), count));
+            *self.by_run.entry(run_id_owned).or_insert(0) += count;
+        }
+    }
+
+    fn remove_item(&mut self, source_item_id: &str) {
+        if let Some((prev_run, prev_count)) = self.by_item.remove(source_item_id)
+            && let Some(total) = self.by_run.get_mut(&prev_run)
+        {
+            *total = total.saturating_sub(prev_count);
+            if *total == 0 {
+                self.by_run.remove(&prev_run);
+            }
+        }
+    }
+
+    fn count_for_run(&self, run_id: &str) -> u64 {
+        self.by_run.get(run_id).copied().unwrap_or(0)
+    }
+}
+
+fn item_output_chars(item: &Value) -> Option<(&str, u64)> {
+    let item_type = str_field(item, "type")?;
+    let text = match item_type {
+        "assistant_message" | "reasoning" => str_field(item, "text"),
+        "proposed_plan" => str_field(item, "markdown"),
+        _ => return None,
+    };
+    let run_id = str_field(item, "runId")?;
+    let detail = str_field(item, "detail");
+    let count = text.map_or(0, |s| s.chars().count()) as u64
+        + detail.map_or(0, |s| s.chars().count()) as u64;
+    Some((run_id, count))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AppendBase {
+    Absent,
+    PrefixLen(usize),
+    Rewrite,
+}
+
+impl AppendBase {
+    fn from_prev(prev: Option<&str>) -> Self {
+        prev.map_or(Self::Absent, |s| Self::PrefixLen(s.len()))
+    }
+
+    fn record(&mut self, prev: Option<&str>, next: Option<&str>) -> bool {
+        if prev == next {
+            return false;
+        }
+        let is_append = match (prev, next) {
+            (None, _) => true,
+            (Some(p), Some(n)) => n.starts_with(p),
+            (Some(_), None) => false,
+        };
+        if !matches!(self, Self::Rewrite) && !is_append {
+            *self = Self::Rewrite;
+        }
+        true
+    }
+
+    fn suffix(self, cur: Option<&str>) -> Option<String> {
+        match self {
+            Self::Absent => cur.map(ToString::to_string),
+            Self::PrefixLen(len) => cur
+                .filter(|s| s.len() > len && s.is_char_boundary(len))
+                .map(|s| s[len..].to_string()),
+            Self::Rewrite => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InPlaceTracker {
+    idx_hint: usize,
+    text: AppendBase,
+    detail: AppendBase,
+    immutable_changed: bool,
+    projected_changed: bool,
+}
+
+impl InPlaceTracker {
+    fn from_transition(idx_hint: usize, prev: &Value, next: &Value) -> Self {
+        let prev_type = str_field(prev, "type").unwrap_or("unknown");
+        let mut tracker = Self {
+            idx_hint,
+            text: AppendBase::from_prev(projected_text(prev, prev_type)),
+            detail: AppendBase::from_prev(projected_detail(prev, prev_type)),
+            immutable_changed: false,
+            projected_changed: false,
+        };
+        tracker.record_transition(idx_hint, prev, next);
+        tracker
+    }
+
+    fn record_transition(&mut self, idx_hint: usize, prev: &Value, next: &Value) {
+        self.idx_hint = idx_hint;
+        let prev_type = str_field(prev, "type").unwrap_or("unknown");
+        let next_type = str_field(next, "type").unwrap_or("unknown");
+        if !self.immutable_changed
+            && (prev_type != next_type
+                || prev.get("ordinal").and_then(Value::as_i64).unwrap_or(0)
+                    != next.get("ordinal").and_then(Value::as_i64).unwrap_or(0)
+                || str_field(prev, "runId") != str_field(next, "runId")
+                || projected_title(prev) != projected_title(next)
+                || str_field(prev, "createdAt") != str_field(next, "createdAt"))
+        {
+            self.immutable_changed = true;
+            self.projected_changed = true;
+        }
+        self.projected_changed |= self
+            .text
+            .record(projected_text(prev, prev_type), projected_text(next, next_type));
+        self.projected_changed |= self
+            .detail
+            .record(projected_detail(prev, prev_type), projected_detail(next, next_type));
+        self.projected_changed |= str_field(prev, "status") != str_field(next, "status")
+            || projected_streaming(prev) != projected_streaming(next)
+            || str_field(prev, "updatedAt") != str_field(next, "updatedAt");
+    }
+
+    fn can_delta_encode(&self) -> bool {
+        !self.immutable_changed
+            && !matches!(self.text, AppendBase::Rewrite)
+            && !matches!(self.detail, AppendBase::Rewrite)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PendingRowState {
+    Inserted { idx_hint: usize },
+    InPlace(InPlaceTracker),
+    RelocatedOrRewritten { idx_hint: usize },
+    RemovedFromBaseline,
+}
+
+#[derive(Debug, Clone)]
+struct ThreadDeltaTracker {
+    needs_full_snapshot: bool,
+    rows: HashMap<String, PendingRowState>,
+    last_metadata: Option<ThreadMetadata>,
+    metadata_dirty: bool,
+}
+
+impl ThreadDeltaTracker {
+    fn initial() -> Self {
+        Self { needs_full_snapshot: true, rows: HashMap::new(), last_metadata: None, metadata_dirty: false }
+    }
+
+    fn mark_full_snapshot(&mut self) {
+        self.needs_full_snapshot = true;
+        self.rows.clear();
+        self.metadata_dirty = false;
+    }
+
+    fn reset_from_snapshot(&mut self, metadata: ThreadMetadata) {
+        self.needs_full_snapshot = false;
+        self.rows.clear();
+        self.last_metadata = Some(metadata);
+        self.metadata_dirty = false;
+    }
+
+    fn mark_metadata_dirty(&mut self) {
+        if !self.needs_full_snapshot {
+            self.metadata_dirty = true;
+        }
+    }
+
+    fn record_inserted(&mut self, item_id: &str, idx_hint: usize) {
+        if self.needs_full_snapshot { return; }
+        let next = if self.rows.contains_key(item_id) {
+            PendingRowState::RelocatedOrRewritten { idx_hint }
+        } else {
+            PendingRowState::Inserted { idx_hint }
+        };
+        self.rows.insert(item_id.to_string(), next);
+    }
+
+    fn record_in_place(&mut self, item_id: &str, idx_hint: usize, prev: &Value, next: &Value) {
+        if self.needs_full_snapshot { return; }
+        match self.rows.get_mut(item_id) {
+            None => {
+                self.rows.insert(
+                    item_id.to_string(),
+                    PendingRowState::InPlace(InPlaceTracker::from_transition(idx_hint, prev, next)),
+                );
+            }
+            Some(PendingRowState::InPlace(t)) => t.record_transition(idx_hint, prev, next),
+            Some(PendingRowState::Inserted { idx_hint: h })
+            | Some(PendingRowState::RelocatedOrRewritten { idx_hint: h }) => *h = idx_hint,
+            Some(state @ PendingRowState::RemovedFromBaseline) => {
+                *state = PendingRowState::RelocatedOrRewritten { idx_hint };
+            }
+        }
+    }
+
+    fn record_moved(&mut self, item_id: &str, idx_hint: usize) {
+        if self.needs_full_snapshot { return; }
+        match self.rows.get_mut(item_id) {
+            Some(PendingRowState::Inserted { idx_hint: h }) => *h = idx_hint,
+            _ => {
+                self.rows.insert(item_id.to_string(), PendingRowState::RelocatedOrRewritten { idx_hint });
+            }
+        }
+    }
+
+    fn record_removed(&mut self, item_id: &str) {
+        if self.needs_full_snapshot { return; }
+        if matches!(self.rows.get(item_id), Some(PendingRowState::Inserted { .. })) {
+            self.rows.remove(item_id);
+        } else {
+            self.rows.insert(item_id.to_string(), PendingRowState::RemovedFromBaseline);
+        }
+    }
+}
+
+#[derive(Default)]
+struct VisibleItemsMutations {
+    upserted: Vec<usize>,
+    removed: Vec<String>,
+    rebuilt: bool,
+}
+
 /// Exact Rust port of `packages/client-runtime/src/state/orchestrationV2Projection.ts`
 /// + `orchestrationV2Timeline.ts` + `orchestrationV2DedupedBodies.ts`.
 #[derive(Debug, Clone)]
@@ -137,6 +592,8 @@ pub struct ThreadStore {
     pub(crate) visit: Option<ThreadVisit>,
     thread_id: String,
     projection: Option<ThreadProjection>,
+    run_output_chars: RunOutputCharCounter,
+    delta_tracker: ThreadDeltaTracker,
     last_sequence: Option<u64>,
     status: SyncStatus,
     awaiting_completion: bool,
@@ -151,6 +608,8 @@ impl ThreadStore {
             visit: None,
             thread_id: thread_id.into(),
             projection: None,
+            run_output_chars: RunOutputCharCounter::default(),
+            delta_tracker: ThreadDeltaTracker::initial(),
             last_sequence: None,
             status: SyncStatus::Empty,
             awaiting_completion: false,
@@ -162,10 +621,14 @@ impl ThreadStore {
 
     pub fn from_cached(thread_id: impl Into<String>, mut seed: CachedThreadSeed) -> Self {
         restore_snapshot_bodies(&mut seed.projection);
+        let run_output_chars =
+            RunOutputCharCounter::from_visible_items(&seed.projection.visible_turn_items);
         Self {
             visit: None,
             thread_id: thread_id.into(),
             projection: Some(seed.projection),
+            run_output_chars,
+            delta_tracker: ThreadDeltaTracker::initial(),
             last_sequence: Some(seed.sequence),
             status: SyncStatus::Cached,
             awaiting_completion: false,
@@ -230,6 +693,11 @@ impl ThreadStore {
     pub fn mark_synchronizing(&mut self) {
         self.awaiting_completion = true;
         self.status = SyncStatus::Synchronizing;
+        self.delta_tracker.mark_metadata_dirty();
+    }
+
+    pub fn mark_needs_full_snapshot(&mut self) {
+        self.delta_tracker.mark_full_snapshot();
     }
 
     pub fn mark_disconnected(&mut self) {
@@ -239,11 +707,13 @@ impl ThreadStore {
         } else {
             SyncStatus::Empty
         };
+        self.delta_tracker.mark_metadata_dirty();
     }
 
     pub fn mark_error(&mut self, err: impl Into<String>) {
         self.awaiting_completion = false;
         self.status = SyncStatus::Error(err.into());
+        self.delta_tracker.mark_metadata_dirty();
     }
 
     pub fn apply_stream_item(
@@ -256,6 +726,9 @@ impl ThreadStore {
                 if self.projection.is_some() {
                     let was_live = self.status == SyncStatus::Live;
                     self.status = SyncStatus::Live;
+                    if !was_live {
+                        self.delta_tracker.mark_metadata_dirty();
+                    }
                     return Ok(ThreadApplyOutcome {
                         changed: !was_live,
                         became_live: !was_live,
@@ -277,6 +750,7 @@ impl ThreadStore {
             } => {
                 let mut decoded: ThreadProjection = serde_json::from_str(projection.get())?;
                 restore_snapshot_bodies(&mut decoded);
+                self.run_output_chars.rebuild(&decoded.visible_turn_items);
                 self.projection = Some(decoded);
                 self.last_sequence = Some(snapshot_sequence);
                 self.history_cursor = history_cursor;
@@ -288,6 +762,7 @@ impl ThreadStore {
                 } else {
                     SyncStatus::Live
                 };
+                self.delta_tracker.mark_full_snapshot();
                 Ok(ThreadApplyOutcome {
                     changed: true,
                     became_live: prev != SyncStatus::Live && self.status == SyncStatus::Live,
@@ -308,7 +783,29 @@ impl ThreadStore {
                 let partial_timeline = self.has_more_history;
                 let latest_local = self.latest_local_turn_ordinal;
                 let unknown = if let Some(proj) = self.projection.as_mut() {
-                    !apply_domain_event_with_options(proj, &domain_event, partial_timeline, latest_local)
+                    let tracker = (!self.delta_tracker.needs_full_snapshot)
+                        .then_some(&mut self.delta_tracker);
+                    let (recognized, mutations) = apply_domain_event_tracked(
+                        proj,
+                        &domain_event,
+                        partial_timeline,
+                        latest_local,
+                        tracker,
+                    );
+                    if mutations.rebuilt {
+                        self.run_output_chars.rebuild(&proj.visible_turn_items);
+                    } else {
+                        for item_id in &mutations.removed {
+                            self.run_output_chars.remove_item(item_id);
+                        }
+                        for idx in mutations.upserted {
+                            if let Some(row) = proj.visible_turn_items.get(idx) {
+                                self.run_output_chars
+                                    .update_item(&row.source_item_id, &row.item);
+                            }
+                        }
+                    }
+                    !recognized
                 } else {
                     false
                 };
@@ -316,6 +813,7 @@ impl ThreadStore {
                 if !self.awaiting_completion {
                     self.status = SyncStatus::Live;
                 }
+                self.delta_tracker.mark_metadata_dirty();
                 Ok(ThreadApplyOutcome {
                     changed: true,
                     became_live: false,
@@ -325,6 +823,7 @@ impl ThreadStore {
             ThreadStreamItem::UnknownEvent { sequence, .. } => {
                 if self.last_sequence.is_none_or(|s| sequence > s) {
                     self.last_sequence = Some(sequence);
+                    self.delta_tracker.mark_metadata_dirty();
                 }
                 Ok(ThreadApplyOutcome {
                     changed: false,
@@ -340,12 +839,105 @@ impl ThreadStore {
         }
     }
 
-    pub fn view_model(&self) -> ThreadDetailViewModel {
-        let visit_id = self.visit.as_ref().map_or(0, ThreadVisit::id);
+    pub fn take_snapshot_view(&mut self) -> ThreadDetailViewModel {
+        let view = self.view_model();
+        self.delta_tracker.reset_from_snapshot(view.metadata());
+        view
+    }
+
+    /// Drains accumulated changes since the last emitted snapshot or delta.
+    /// Returns `ThreadUpdate::Snapshot` on open or resync, `ThreadUpdate::Delta` for
+    /// incremental changes, or `None` when nothing in the view model changed.
+    pub fn take_update(&mut self) -> Option<ThreadUpdate> {
+        if self.delta_tracker.needs_full_snapshot {
+            return Some(ThreadUpdate::Snapshot(self.take_snapshot_view()));
+        }
+
+        let pending_rows = std::mem::take(&mut self.delta_tracker.rows);
+        let metadata_dirty = std::mem::take(&mut self.delta_tracker.metadata_dirty);
+        if pending_rows.is_empty() && !metadata_dirty {
+            return None;
+        }
+
+        let mut removed_item_ids = Vec::new();
+        let mut upserts = Vec::new();
+        let mut text_appends = Vec::new();
+
+        if let Some(proj) = &self.projection {
+            for (item_id, state) in pending_rows {
+                match state {
+                    PendingRowState::RemovedFromBaseline => {
+                        removed_item_ids.push(item_id);
+                    }
+                    PendingRowState::Inserted { idx_hint }
+                    | PendingRowState::RelocatedOrRewritten { idx_hint } => {
+                        if let Some(row) = find_visible_item(proj, &item_id, idx_hint) {
+                            upserts.push(project_transcript_row(row));
+                        }
+                    }
+                    PendingRowState::InPlace(tracker) => {
+                        if !tracker.projected_changed {
+                            continue;
+                        }
+                        if let Some(row) = find_visible_item(proj, &item_id, tracker.idx_hint) {
+                            if tracker.can_delta_encode() {
+                                let item = &row.item;
+                                let item_type = str_field(item, "type").unwrap_or("unknown");
+                                text_appends.push(TranscriptRowTextAppend {
+                                    position: row.position,
+                                    item_id,
+                                    text_append: tracker.text.suffix(projected_text(item, item_type)),
+                                    detail_append: tracker
+                                        .detail
+                                        .suffix(projected_detail(item, item_type)),
+                                    status: str_field(item, "status").map(ToString::to_string),
+                                    streaming: projected_streaming(item),
+                                    updated_at: str_field(item, "updatedAt")
+                                        .map(ToString::to_string),
+                                });
+                            } else {
+                                upserts.push(project_transcript_row(row));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        removed_item_ids.sort();
+        upserts.sort_by_key(|r| r.position);
+        text_appends.sort_by_key(|a| a.position);
+
+        let metadata = if metadata_dirty {
+            let next_meta = self.build_metadata();
+            if self.delta_tracker.last_metadata.as_ref() != Some(&next_meta) {
+                self.delta_tracker.last_metadata = Some(next_meta.clone());
+                Some(next_meta)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let delta = ThreadDelta {
+            visit_id: self.visit.as_ref().map_or(0, ThreadVisit::id),
+            thread_id: self.thread_id.clone(),
+            metadata,
+            removed_item_ids,
+            upserts,
+            text_appends,
+        };
+        if delta.is_empty() {
+            None
+        } else {
+            Some(ThreadUpdate::Delta(delta))
+        }
+    }
+
+    fn build_metadata(&self) -> ThreadMetadata {
         let Some(proj) = &self.projection else {
-            return ThreadDetailViewModel {
-                visit_id,
-                thread_id: self.thread_id.clone(),
+            return ThreadMetadata {
                 title: String::new(),
                 status: self.status.clone(),
                 sequence: self.last_sequence,
@@ -357,7 +949,6 @@ impl ThreadStore {
                 branch: None,
                 worktree_path: None,
                 latest_run_output_chars: 0,
-                rows: Vec::new(),
                 pending_requests: Vec::new(),
                 has_more_history: self.has_more_history,
                 history_cursor: self.history_cursor.clone(),
@@ -391,28 +982,24 @@ impl ThreadStore {
         let target_run_id = active_run_id
             .as_deref()
             .or_else(|| proj.runs.last().and_then(|r| str_field(r, "id")));
-        let mut latest_run_output_chars: u64 = 0;
-        let mut rows: Vec<TranscriptRow> = Vec::with_capacity(proj.visible_turn_items.len());
-        for raw_row in &proj.visible_turn_items {
-            let row = project_transcript_row(raw_row);
-            if target_run_id.is_some()
-                && row.run_id.as_deref() == target_run_id
-                && matches!(
-                    row.item_type.as_str(),
-                    "assistant_message" | "reasoning" | "proposed_plan"
-                )
-            {
-                latest_run_output_chars += row.text.as_deref().map_or(0, |s| s.chars().count()) as u64;
-                latest_run_output_chars += row.detail.as_deref().map_or(0, |s| s.chars().count()) as u64;
-            }
-            rows.push(row);
-        }
+        let latest_run_output_chars =
+            target_run_id.map_or(0, |id| self.run_output_chars.count_for_run(id));
 
-        // Build lookup of approval_request / user_input_request items to enrich pending runtimeRequests.
+        // Build lookup of approval_request / user_input_request items only when pending requests exist.
         let mut item_by_req_id: HashMap<&str, &Value> = HashMap::new();
-        for item in &proj.turn_items {
-            if let Some(req_id) = str_field(item, "requestId") {
-                item_by_req_id.insert(req_id, item);
+        if proj
+            .runtime_requests
+            .iter()
+            .any(|req| str_field(req, "status") == Some("pending"))
+        {
+            for item in &proj.turn_items {
+                if matches!(
+                    str_field(item, "type"),
+                    Some("approval_request" | "user_input_request")
+                ) && let Some(req_id) = str_field(item, "requestId")
+                {
+                    item_by_req_id.insert(req_id, item);
+                }
             }
         }
 
@@ -430,6 +1017,7 @@ impl ThreadStore {
                 .and_then(|c| str_field(c, "type"))
                 .unwrap_or("live")
                 .to_string();
+            let dismissible = kind == "user_input" && cap == "message";
             let created_at = str_field(req, "createdAt").unwrap_or("").to_string();
             let item = item_by_req_id.get(req_id).copied();
             let prompt = item
@@ -461,15 +1049,14 @@ impl ThreadStore {
                 prompt,
                 reason,
                 response_capability: cap,
+                dismissible,
                 created_at,
                 options,
                 questions,
             });
         }
 
-        ThreadDetailViewModel {
-            visit_id,
-            thread_id: self.thread_id.clone(),
+        ThreadMetadata {
             title,
             status: self.status.clone(),
             sequence: self.last_sequence,
@@ -481,10 +1068,44 @@ impl ThreadStore {
             branch,
             worktree_path,
             latest_run_output_chars,
-            rows,
             pending_requests,
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
+        }
+    }
+
+    pub fn view_model(&self) -> ThreadDetailViewModel {
+        let visit_id = self.visit.as_ref().map_or(0, ThreadVisit::id);
+        let meta = self.build_metadata();
+        let rows = self
+            .projection
+            .as_ref()
+            .map(|proj| {
+                proj.visible_turn_items
+                    .iter()
+                    .map(project_transcript_row)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        ThreadDetailViewModel {
+            visit_id,
+            thread_id: self.thread_id.clone(),
+            title: meta.title,
+            status: meta.status,
+            sequence: meta.sequence,
+            active_run_id: meta.active_run_id,
+            active_run_status: meta.active_run_status,
+            model_label: meta.model_label,
+            runtime_mode: meta.runtime_mode,
+            interaction_mode: meta.interaction_mode,
+            branch: meta.branch,
+            worktree_path: meta.worktree_path,
+            latest_run_output_chars: meta.latest_run_output_chars,
+            rows,
+            pending_requests: meta.pending_requests,
+            has_more_history: meta.has_more_history,
+            history_cursor: meta.history_cursor,
         }
     }
 }
@@ -524,7 +1145,11 @@ fn parse_pending_questions(raw_questions: &[Value]) -> Vec<PendingQuestion> {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let initial_answer = str_field(q, "initialAnswer").map(ToString::to_string);
-            let required = q.get("required").and_then(Value::as_bool).unwrap_or(true);
+            // Multi-select prompts allow checking nothing (`[]`) unless `required: true`.
+            let required = q
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(!multi_select);
             Some(PendingQuestion {
                 id: id.to_string(),
                 header,
@@ -539,35 +1164,61 @@ fn parse_pending_questions(raw_questions: &[Value]) -> Vec<PendingQuestion> {
         .collect()
 }
 
+fn find_visible_item<'a>(
+    proj: &'a ThreadProjection,
+    item_id: &str,
+    idx_hint: usize,
+) -> Option<&'a ProjectedTurnItem> {
+    if let Some(row) = proj.visible_turn_items.get(idx_hint)
+        && row.source_item_id == item_id
+    {
+        return Some(row);
+    }
+    proj.visible_turn_items
+        .iter()
+        .rev()
+        .find(|r| r.source_item_id == item_id)
+}
+
+fn projected_text<'a>(item: &'a Value, item_type: &str) -> Option<&'a str> {
+    match item_type {
+        "user_message" | "assistant_message" | "reasoning" => str_field(item, "text"),
+        "proposed_plan" => str_field(item, "markdown"),
+        "command_execution" => str_field(item, "input"),
+        "system_notice" | "run_interrupt_request" | "run_interrupt_result" => {
+            str_field(item, "message")
+        }
+        "error" => item.get("failure").and_then(|f| str_field(f, "message")),
+        "subagent" => str_field(item, "prompt"),
+        _ => str_field(item, "summary")
+            .or_else(|| str_field(item, "text"))
+            .or_else(|| str_field(item, "message")),
+    }
+}
+
+fn projected_detail<'a>(item: &'a Value, item_type: &str) -> Option<&'a str> {
+    match item_type {
+        "command_execution" => str_field(item, "output"),
+        "subagent" => str_field(item, "result").or_else(|| str_field(item, "progress")),
+        _ => str_field(item, "detail"),
+    }
+}
+
+fn projected_title(item: &Value) -> Option<&str> {
+    str_field(item, "title").or_else(|| str_field(item, "fileName"))
+}
+
+fn projected_streaming(item: &Value) -> bool {
+    item.get("streaming")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn project_transcript_row(row: &ProjectedTurnItem) -> TranscriptRow {
     let item = &row.item;
     let item_type = str_field(item, "type").unwrap_or("unknown").to_string();
-    let text = match item_type.as_str() {
-        "user_message" | "assistant_message" | "reasoning" => {
-            str_field(item, "text").map(ToString::to_string)
-        }
-        "proposed_plan" => str_field(item, "markdown").map(ToString::to_string),
-        "command_execution" => str_field(item, "input").map(ToString::to_string),
-        "system_notice" | "run_interrupt_request" | "run_interrupt_result" => {
-            str_field(item, "message").map(ToString::to_string)
-        }
-        "error" => item
-            .get("failure")
-            .and_then(|f| str_field(f, "message"))
-            .map(ToString::to_string),
-        "subagent" => str_field(item, "prompt").map(ToString::to_string),
-        _ => str_field(item, "summary")
-            .or_else(|| str_field(item, "text"))
-            .or_else(|| str_field(item, "message"))
-            .map(ToString::to_string),
-    };
-    let detail = match item_type.as_str() {
-        "command_execution" => str_field(item, "output").map(ToString::to_string),
-        "subagent" => str_field(item, "result")
-            .or_else(|| str_field(item, "progress"))
-            .map(ToString::to_string),
-        _ => str_field(item, "detail").map(ToString::to_string),
-    };
+    let text = projected_text(item, &item_type).map(ToString::to_string);
+    let detail = projected_detail(item, &item_type).map(ToString::to_string);
     TranscriptRow {
         position: row.position,
         item_id: row.source_item_id.clone(),
@@ -575,13 +1226,8 @@ fn project_transcript_row(row: &ProjectedTurnItem) -> TranscriptRow {
         ordinal: item.get("ordinal").and_then(Value::as_i64).unwrap_or(0),
         run_id: str_field(item, "runId").map(ToString::to_string),
         status: str_field(item, "status").map(ToString::to_string),
-        streaming: item
-            .get("streaming")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        title: str_field(item, "title")
-            .or_else(|| str_field(item, "fileName"))
-            .map(ToString::to_string),
+        streaming: projected_streaming(item),
+        title: projected_title(item).map(ToString::to_string),
         text,
         detail,
         created_at: str_field(item, "createdAt").map(ToString::to_string),
@@ -602,9 +1248,26 @@ pub fn apply_domain_event_with_options(
     partial_timeline: bool,
     latest_local_turn_ordinal: Option<i64>,
 ) -> bool {
+    apply_domain_event_tracked(
+        projection,
+        event,
+        partial_timeline,
+        latest_local_turn_ordinal,
+        None,
+    )
+    .0
+}
+
+fn apply_domain_event_tracked(
+    projection: &mut ThreadProjection,
+    event: &DomainEvent,
+    partial_timeline: bool,
+    latest_local_turn_ordinal: Option<i64>,
+    mut tracker: Option<&mut ThreadDeltaTracker>,
+) -> (bool, VisibleItemsMutations) {
     let proj_thread_id = str_field(&projection.thread, "id").unwrap_or("");
     if event.thread_id != proj_thread_id {
-        return true;
+        return (true, VisibleItemsMutations::default());
     }
 
     let bump_updated_at = !matches!(
@@ -615,7 +1278,8 @@ pub fn apply_domain_event_with_options(
         projection.updated_at = event.occurred_at.clone();
     }
 
-    match event.event_type.as_str() {
+    let mut mutations = VisibleItemsMutations::default();
+    let recognized = match event.event_type.as_str() {
         "thread.created"
         | "thread.archived"
         | "thread.unarchived"
@@ -684,9 +1348,22 @@ pub fn apply_domain_event_with_options(
             }
             let new_status_not_queued = str_field(&run, "status") != Some("queued");
             upsert_by_id(&mut projection.runs, run);
-            refresh_active_visible_turn_items(projection);
+            let removed = refresh_active_visible_turn_items(projection);
+            if !removed.is_empty() {
+                if let Some(tracker) = tracker.as_deref_mut() {
+                    for id in &removed {
+                        tracker.record_removed(id);
+                    }
+                }
+                mutations.rebuilt = true;
+            }
             if was_queued && new_status_not_queued {
-                restore_queued_user_items(projection, Some(run_id.as_str()));
+                let restored = restore_queued_user_items(
+                    projection,
+                    Some(run_id.as_str()),
+                    tracker.as_deref_mut(),
+                );
+                mutations.upserted.extend(restored);
             }
             true
         }
@@ -718,7 +1395,15 @@ pub fn apply_domain_event_with_options(
         }
         "run-attempt.created" | "run-attempt.updated" => {
             upsert_by_id(&mut projection.attempts, event.payload.clone());
-            refresh_active_visible_turn_items(projection);
+            let removed = refresh_active_visible_turn_items(projection);
+            if !removed.is_empty() {
+                if let Some(tracker) = tracker.as_deref_mut() {
+                    for id in &removed {
+                        tracker.record_removed(id);
+                    }
+                }
+                mutations.rebuilt = true;
+            }
             true
         }
         "node.updated" => {
@@ -811,7 +1496,7 @@ pub fn apply_domain_event_with_options(
                     latest_local_turn_ordinal,
                 )
             {
-                return true;
+                return (true, VisibleItemsMutations::default());
             }
             if let Some(idx) = existing_idx {
                 if let Some(deferred) = projection.turn_items[idx].get("deferredWork").cloned()
@@ -824,7 +1509,15 @@ pub fn apply_domain_event_with_options(
                 projection.turn_items.push(payload.clone());
             }
             if str_field(&payload, "type") == Some("run_interrupt_request") || prev_is_interrupt {
-                refresh_active_visible_turn_items(projection);
+                let removed = refresh_active_visible_turn_items(projection);
+                if !removed.is_empty() {
+                    if let Some(tracker) = tracker.as_deref_mut() {
+                        for id in &removed {
+                            tracker.record_removed(id);
+                        }
+                    }
+                    mutations.rebuilt = true;
+                }
             }
             if is_turn_item_visible(
                 &payload,
@@ -832,14 +1525,20 @@ pub fn apply_domain_event_with_options(
                 &projection.attempts,
                 &projection.turn_items,
             ) {
-                upsert_visible_turn_item(
+                if let Some(idx) = upsert_visible_turn_item(
                     projection,
                     payload,
                     partial_timeline,
                     latest_local_turn_ordinal,
-                );
-            } else {
-                remove_visible_item(&mut projection.visible_turn_items, &item_id);
+                    tracker.as_deref_mut(),
+                ) {
+                    mutations.upserted.push(idx);
+                }
+            } else if remove_visible_item(&mut projection.visible_turn_items, &item_id) {
+                if let Some(tracker) = tracker.as_deref_mut() {
+                    tracker.record_removed(&item_id);
+                }
+                mutations.removed.push(item_id);
             }
             true
         }
@@ -861,7 +1560,8 @@ pub fn apply_domain_event_with_options(
             true
         }
         _ => false,
-    }
+    };
+    (recognized, mutations)
 }
 
 fn str_field<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
@@ -937,7 +1637,7 @@ pub fn is_turn_item_visible(
     true
 }
 
-fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) {
+fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) -> Vec<String> {
     let mut rolled_back_or_held: HashMap<&str, &str> = HashMap::new();
     for run in &projection.runs {
         let Some(rid) = str_field(run, "id") else {
@@ -963,7 +1663,7 @@ fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) {
     }
 
     if rolled_back_or_held.is_empty() && superseded_roots.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let mut interrupt_runs: HashSet<&str> = HashSet::new();
@@ -978,7 +1678,7 @@ fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) {
     }
 
     let mut kept = Vec::with_capacity(projection.visible_turn_items.len());
-    let mut removed_any = false;
+    let mut removed_ids = Vec::new();
     for row in &projection.visible_turn_items {
         let keep = if row.visibility != "local" {
             true
@@ -1007,20 +1707,23 @@ fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) {
         if keep {
             kept.push(row.clone());
         } else {
-            removed_any = true;
+            removed_ids.push(row.source_item_id.clone());
         }
     }
-    if removed_any {
+    if !removed_ids.is_empty() {
         renumber_visible(&mut kept);
         projection.visible_turn_items = kept;
     }
+    removed_ids
 }
 
-fn remove_visible_item(rows: &mut Vec<ProjectedTurnItem>, source_item_id: &str) {
+fn remove_visible_item(rows: &mut Vec<ProjectedTurnItem>, source_item_id: &str) -> bool {
     if let Some(pos) = rows.iter().position(|r| r.source_item_id == source_item_id) {
         rows.remove(pos);
         renumber_visible(rows);
+        return true;
     }
+    false
 }
 
 fn renumber_visible(rows: &mut [ProjectedTurnItem]) {
@@ -1089,7 +1792,8 @@ fn upsert_visible_turn_item(
     item: Value,
     partial_timeline: bool,
     latest_local_turn_ordinal: Option<i64>,
-) {
+    mut tracker: Option<&mut ThreadDeltaTracker>,
+) -> Option<usize> {
     let source_item_id = str_field(&item, "id").unwrap_or("").to_string();
     let source_thread_id = str_field(&item, "threadId").unwrap_or("").to_string();
     let item_ordinal = item.get("ordinal").and_then(Value::as_i64).unwrap_or(0);
@@ -1106,13 +1810,21 @@ fn upsert_visible_turn_item(
             && prev.source_thread_id == source_thread_id
             && prev_ordinal == item_ordinal
         {
+            if let Some(tracker) = tracker.as_deref_mut() {
+                tracker.record_in_place(
+                    &source_item_id,
+                    idx,
+                    &projection.visible_turn_items[idx].item,
+                    &item,
+                );
+            }
             projection.visible_turn_items[idx].item = item;
-            return;
+            return Some(idx);
         }
     } else if partial_timeline
         && should_drop_missing_partial_turn_item(projection, &item, latest_local_turn_ordinal)
     {
-        return;
+        return None;
     }
 
     let next_row = ProjectedTurnItem {
@@ -1143,9 +1855,21 @@ fn upsert_visible_turn_item(
 
     projection.visible_turn_items.insert(insert_pos, next_row);
     renumber_visible(&mut projection.visible_turn_items);
+    if let Some(tracker) = tracker.as_deref_mut() {
+        if existing_idx.is_some() {
+            tracker.record_moved(&source_item_id, insert_pos);
+        } else {
+            tracker.record_inserted(&source_item_id, insert_pos);
+        }
+    }
+    Some(insert_pos)
 }
 
-fn restore_queued_user_items(projection: &mut ThreadProjection, run_id_filter: Option<&str>) {
+fn restore_queued_user_items(
+    projection: &mut ThreadProjection,
+    run_id_filter: Option<&str>,
+    mut tracker: Option<&mut ThreadDeltaTracker>,
+) -> Vec<usize> {
     let candidates: Vec<Value> = projection
         .turn_items
         .iter()
@@ -1163,9 +1887,15 @@ fn restore_queued_user_items(projection: &mut ThreadProjection, run_id_filter: O
         })
         .cloned()
         .collect();
+    let mut restored = Vec::new();
     for item in candidates {
-        upsert_visible_turn_item(projection, item, false, None);
+        if let Some(idx) =
+            upsert_visible_turn_item(projection, item, false, None, tracker.as_deref_mut())
+        {
+            restored.push(idx);
+        }
     }
+    restored
 }
 
 /// Restores blanked deduped bodies (`textOmitted`, `filesOmitted`, `promptOmitted`, `resultOmitted`)
@@ -1625,5 +2355,112 @@ mod tests {
         assert_eq!(req.questions[1].id, "extras");
         assert!(req.questions[1].multi_select);
         assert!(!req.questions[1].required);
+    }
+
+    #[test]
+    fn pending_user_input_defaults_multi_select_to_optional_and_ignores_non_request_items() {
+        let mut store = ThreadStore::new("t-ui");
+        let projection = json!({
+            "thread": { "id": "t-ui", "title": "User Input" },
+            "runtimeRequests": [
+                { "id": "req-live", "status": "pending", "kind": "user_input",
+                  "createdAt": "2026-12-09T00:00:01Z",
+                  "responseCapability": { "type": "live", "providerSessionId": "ps-1" } },
+                { "id": "req-msg", "status": "pending", "kind": "user_input",
+                  "createdAt": "2026-12-09T00:00:02Z",
+                  "responseCapability": { "type": "message" } }
+            ],
+            "turnItems": [
+                { "id": "item-live", "type": "user_input_request", "requestId": "req-live",
+                  "questions": [{ "id": "checks", "header": "Checks", "question": "Which checks?",
+                                  "options": [{ "label": "Lint", "description": "Run linter" }],
+                                  "multiSelect": true }] },
+                { "id": "item-other", "type": "system_notice", "requestId": "req-live",
+                  "summary": "Must not overwrite user_input_request" },
+                { "id": "item-msg", "type": "user_input_request", "requestId": "req-msg",
+                  "responseMode": "message",
+                  "questions": [{ "id": "confirm", "header": "Confirm", "question": "Proceed?",
+                                  "options": [{ "label": "Yes", "description": "Continue" }] }] }
+            ],
+            "visibleTurnItems": [],
+            "updatedAt": "2026-12-09T00:00:02Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(projection.to_string()).unwrap(),
+                history_cursor: None, has_more_history: false, latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        let vm = store.view_model();
+        assert_eq!(vm.pending_requests.len(), 2);
+        let (live, msg) = (&vm.pending_requests[0], &vm.pending_requests[1]);
+        assert_eq!((live.request_id.as_str(), live.response_capability.as_str(), live.dismissible), ("req-live", "live", false));
+        assert_eq!(live.questions.len(), 1);
+        assert_eq!((live.questions[0].id.as_str(), live.questions[0].multi_select, live.questions[0].required), ("checks", true, false));
+        assert_eq!((msg.request_id.as_str(), msg.response_capability.as_str(), msg.dismissible), ("req-msg", "message", true));
+        assert_eq!(msg.questions.len(), 1);
+        assert!(msg.questions[0].required);
+    }
+
+    #[test]
+    fn latest_run_output_chars_updates_incrementally_without_rebuilding_per_delta() {
+        let mut store = ThreadStore::new("t-inc");
+        let projection = json!({
+            "thread": { "id": "t-inc", "title": "Streaming" },
+            "runs": [{ "id": "r-1", "status": "completed" }, { "id": "r-2", "status": "running" }],
+            "visibleTurnItems": [{
+                "position": 0, "visibility": "local", "sourceThreadId": "t-inc", "sourceItemId": "old-a",
+                "item": { "id": "old-a", "threadId": "t-inc", "type": "assistant_message", "runId": "r-1", "ordinal": 1, "text": "Earlier run text" }
+            }],
+            "updatedAt": "2026-12-09T00:00:01Z"
+        });
+        store.apply_stream_item(ThreadStreamItem::Snapshot {
+            snapshot_sequence: 1,
+            projection: serde_json::value::RawValue::from_string(projection.to_string()).unwrap(),
+            history_cursor: None, has_more_history: false, latest_local_turn_ordinal: None,
+        }).unwrap();
+        assert_eq!(store.run_output_chars.full_rebuilds, 1);
+        assert_eq!(store.view_model().latest_run_output_chars, 0);
+
+        let send = |store: &mut ThreadStore, seq: u64, kind: &str, payload: Value| {
+            let ev = json!({ "type": kind, "threadId": "t-inc", "occurredAt": "2026-12-09T00:00:02Z", "payload": payload });
+            store.apply_stream_item(ThreadStreamItem::Event {
+                sequence: seq, event_type: kind.to_string(),
+                event: serde_json::value::RawValue::from_string(ev.to_string()).unwrap(),
+            }).unwrap();
+        };
+
+        send(&mut store, 2, "turn-item.updated", json!({ "id": "r2-reason", "threadId": "t-inc", "type": "reasoning", "runId": "r-2", "ordinal": 2, "text": "Think" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 5);
+        send(&mut store, 3, "turn-item.updated", json!({ "id": "r2-msg", "threadId": "t-inc", "type": "assistant_message", "runId": "r-2", "ordinal": 3, "text": "Hi", "detail": "!" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 8);
+        send(&mut store, 4, "turn-item.updated", json!({ "id": "r2-msg", "threadId": "t-inc", "type": "assistant_message", "runId": "r-2", "ordinal": 3, "text": "Hello 世界", "detail": "" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 13);
+        send(&mut store, 5, "turn-item.updated", json!({ "id": "r2-cmd", "threadId": "t-inc", "type": "command_execution", "runId": "r-2", "ordinal": 4, "input": "ls -la", "output": "ignored output" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 13);
+        send(&mut store, 6, "turn-item.updated", json!({ "id": "r2-plan", "threadId": "t-inc", "type": "proposed_plan", "runId": "r-2", "ordinal": 5, "markdown": "Plan" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 17);
+        assert_eq!(store.run_output_chars.full_rebuilds, 1, "streaming turn-item deltas must update counters incrementally");
+
+        // Rolling back r-2 removes its visible rows and drops its char count to 0.
+        send(&mut store, 7, "run.updated", json!({ "id": "r-2", "status": "rolled_back" }));
+        assert_eq!(store.view_model().latest_run_output_chars, 0);
+        assert_eq!(store.run_output_chars.full_rebuilds, 2);
+
+        // Cached thread seeds initialize the counter without needing a live snapshot.
+        let cached_proj: ThreadProjection = serde_json::from_value(json!({
+            "thread": { "id": "t-cached", "title": "Cached" },
+            "runs": [{ "id": "r-cached", "status": "completed" }],
+            "visibleTurnItems": [{
+                "position": 0, "visibility": "local", "sourceThreadId": "t-cached", "sourceItemId": "c-1",
+                "item": { "id": "c-1", "threadId": "t-cached", "type": "assistant_message", "runId": "r-cached", "ordinal": 1, "text": "Cached!" }
+            }],
+            "updatedAt": "2026-12-09T00:00:01Z"
+        })).unwrap();
+        let cached_store = ThreadStore::from_cached("t-cached", CachedThreadSeed {
+            sequence: 1, projection: cached_proj, has_more_history: false, history_cursor: None, latest_local_turn_ordinal: None,
+        });
+        assert_eq!(cached_store.view_model().latest_run_output_chars, 7);
     }
 }

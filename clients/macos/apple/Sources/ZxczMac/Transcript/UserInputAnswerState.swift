@@ -139,7 +139,7 @@ enum UserInputAnswerBuilder {
     }
 
     /// Builds the server `answers` dictionary keyed by each question's `id`,
-    /// or `nil` while any required question is unanswered or no answer would be sent.
+    /// matching `buildPendingUserInputAnswers` in `packages/client-runtime`.
     static func buildAnswers(
         questions: [UserInputQuestionSpec],
         drafts: [String: UserInputQuestionDraft],
@@ -152,7 +152,6 @@ enum UserInputAnswerBuilder {
         }
 
         var answers: [String: UserInputAnswerValue] = [:]
-        var hasSubstantiveReply = false
         for question in questions {
             let answer = resolveAnswer(for: question, draft: drafts[question.id])
             guard let answer else {
@@ -161,19 +160,8 @@ enum UserInputAnswerBuilder {
                 }
                 return nil
             }
-            switch answer {
-            case .text(let value):
-                if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    hasSubstantiveReply = true
-                }
-            case .choices(let values):
-                if !values.isEmpty || (question.multiSelect && !question.required) {
-                    hasSubstantiveReply = true
-                }
-            }
             answers[question.id] = answer
         }
-        guard !answers.isEmpty, hasSubstantiveReply else { return nil }
         return answers
     }
 
@@ -209,5 +197,106 @@ enum UserInputAnswerBuilder {
             }
         }
         return result
+    }
+}
+
+struct UserInputFormState: Equatable, Sendable {
+    var questions: [UserInputQuestionSpec]
+    var drafts: [String: UserInputQuestionDraft]
+    var activeIndex: Int
+    var fallbackFreeText: String
+
+    init(questions: [UserInputQuestionSpec], fallbackFreeText: String = "") {
+        self.questions = questions
+        self.drafts = UserInputAnswerBuilder.initialDrafts(for: questions)
+        self.activeIndex = 0
+        self.fallbackFreeText = fallbackFreeText
+    }
+
+    static func canRespond(responseCapability: String) -> Bool {
+        responseCapability == "live" || responseCapability == "message"
+    }
+
+    var normalizedIndex: Int {
+        guard !questions.isEmpty else { return 0 }
+        return max(0, min(activeIndex, questions.count - 1))
+    }
+
+    var activeQuestion: UserInputQuestionSpec? {
+        guard !questions.isEmpty else { return nil }
+        return questions[normalizedIndex]
+    }
+
+    var isFirstQuestion: Bool { normalizedIndex <= 0 }
+    var isLastQuestion: Bool { questions.isEmpty || normalizedIndex >= questions.count - 1 }
+    var canGoPrevious: Bool { !questions.isEmpty && normalizedIndex > 0 }
+
+    var canAdvanceActiveQuestion: Bool {
+        guard let active = activeQuestion else { return false }
+        return UserInputAnswerBuilder.buildAnswers(questions: [active], drafts: drafts) != nil
+    }
+
+    var canGoNext: Bool {
+        !isLastQuestion && canAdvanceActiveQuestion
+    }
+
+    var answeredCount: Int {
+        questions.reduce(0) { count, question in
+            UserInputAnswerBuilder.resolveAnswer(for: question, draft: drafts[question.id]) != nil ? count + 1 : count
+        }
+    }
+
+    var builtAnswers: [String: UserInputAnswerValue]? {
+        UserInputAnswerBuilder.buildAnswers(
+            questions: questions,
+            drafts: drafts,
+            fallbackFreeText: fallbackFreeText
+        )
+    }
+
+    var canSubmit: Bool { builtAnswers != nil }
+
+    mutating func goPrevious() {
+        guard canGoPrevious else { return }
+        activeIndex = normalizedIndex - 1
+    }
+
+    mutating func goNext() {
+        guard canGoNext else { return }
+        activeIndex = normalizedIndex + 1
+    }
+
+    mutating func selectQuestion(at index: Int) {
+        guard !questions.isEmpty else { return }
+        activeIndex = max(0, min(index, questions.count - 1))
+    }
+
+    mutating func toggleOption(_ optionValue: String, for questionId: String) {
+        guard let question = questions.first(where: { $0.id == questionId }) else { return }
+        drafts[questionId] = UserInputAnswerBuilder.toggleOption(optionValue, for: question, in: drafts[questionId])
+    }
+
+    mutating func setCustomAnswer(_ text: String, for questionId: String) {
+        guard let question = questions.first(where: { $0.id == questionId }) else { return }
+        drafts[questionId] = UserInputAnswerBuilder.setCustomAnswer(text, for: question, in: drafts[questionId])
+    }
+
+    mutating func syncQuestions(_ nextQuestions: [UserInputQuestionSpec]) {
+        guard nextQuestions != questions else { return }
+        questions = nextQuestions
+        for question in nextQuestions where drafts[question.id] == nil {
+            drafts[question.id] = UserInputQuestionDraft(
+                selectedValues: [],
+                customAnswer: question.initialAnswer ?? ""
+            )
+        }
+        activeIndex = normalizedIndex
+    }
+
+    mutating func reset(questions nextQuestions: [UserInputQuestionSpec]) {
+        questions = nextQuestions
+        drafts = UserInputAnswerBuilder.initialDrafts(for: nextQuestions)
+        activeIndex = 0
+        fallbackFreeText = ""
     }
 }
