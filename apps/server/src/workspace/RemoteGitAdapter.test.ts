@@ -3484,6 +3484,50 @@ it("reconciles unambiguous abbreviated diffstat paths and drops ambiguous abbrev
   expect(wc.deletions).toBe(2);
 });
 
+it("reconciles abbreviated diffstat paths for quoted renames and mid-escape truncations", () => {
+  const longSource =
+    "a_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt";
+  const longQuoteSource =
+    "another_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt";
+  const longSharedDirSource =
+    "dir/sub/a_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt";
+  const longNoQuoteSource =
+    "core_noquote_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt";
+  const midOctalTail = `${"x".repeat(60)}.txt`;
+  const midOctalPath = `${"é".repeat(15)}_${midOctalTail}`;
+  const midOctalEscaped = `${"\\303\\251".repeat(15)}_${midOctalTail}`;
+
+  const wc = parseReadWorkspaceChangesOutput(
+    [
+      "## main",
+      `R  ${longSource} -> "caf\\303\\251.txt"`,
+      `R  ${longQuoteSource} -> "quote\\"name.txt"`,
+      'R  "caf\\303\\251_very_long_source_filename_beyond_the_usual_display_limit_for_git_diffstat.txt" -> plain-dest.txt',
+      `R  ${longSharedDirSource} -> "dir/sub/caf\\303\\251-nested.txt"`,
+      `R  ${longNoQuoteSource} -> résumé.txt`,
+      ` M "${midOctalEscaped}"`,
+      ' ...ond_the_usual_display_limit_for_git_diffstat.txt => "caf\\303\\251.txt" | 1 +',
+      ' ...ond_the_usual_display_limit_for_git_diffstat.txt => "quote\\"name.txt" | 2 +-',
+      ' ...name_beyond_the_usual_display_limit_for_git_diffstat.txt" => plain-dest.txt | 3 +++',
+      ' .../sub/caf\\303\\251-nested.txt" | 4 ++++',
+      " ...ond_the_usual_display_limit_for_git_diffstat.txt => résumé.txt | 1 +",
+      ` ...251_${midOctalTail}" | 2 ++`,
+      " 6 files changed, 12 insertions(+), 1 deletion(-)",
+    ].join("\n"),
+  );
+
+  expect(wc.files).toEqual([
+    { path: "café.txt", insertions: 1, deletions: 0 },
+    { path: 'quote"name.txt', insertions: 1, deletions: 1 },
+    { path: "plain-dest.txt", insertions: 3, deletions: 0 },
+    { path: "dir/sub/café-nested.txt", insertions: 4, deletions: 0 },
+    { path: "résumé.txt", insertions: 1, deletions: 0 },
+    { path: midOctalPath, insertions: 2, deletions: 0 },
+  ]);
+  expect(wc.insertions).toBe(12);
+  expect(wc.deletions).toBe(1);
+});
+
 effectIt.effect(
   "parses Git-quoted review_changes paths and synthesizes Git-standard patch headers for spaces, quotes, non-ASCII, and renames",
   () =>

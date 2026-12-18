@@ -251,6 +251,56 @@ function renderGitRenameStat(oldPath: string, newPath: string): string {
   return `${prefix}{${oldMid} => ${newMid}}${suffix}`;
 }
 
+const GIT_QUOTE_ESCAPES_BY_BYTE: Readonly<Record<number, string>> = {
+  0x07: "\\a",
+  0x08: "\\b",
+  0x09: "\\t",
+  0x0a: "\\n",
+  0x0b: "\\v",
+  0x0c: "\\f",
+  0x0d: "\\r",
+  0x22: '\\"',
+  0x5c: "\\\\",
+};
+
+function quoteGitDiffStatPath(path: string): string {
+  const bytes = Buffer.from(path, "utf8");
+  let needsQuote = false;
+  for (const byte of bytes) {
+    if (byte < 0x20 || byte === 0x22 || byte === 0x5c || byte >= 0x7f) {
+      needsQuote = true;
+      break;
+    }
+  }
+  if (!needsQuote) return path;
+  let body = "";
+  for (const byte of bytes) {
+    const named = GIT_QUOTE_ESCAPES_BY_BYTE[byte];
+    if (named !== undefined) {
+      body += named;
+    } else if (byte < 0x20 || byte >= 0x7f) {
+      body += `\\${byte.toString(8).padStart(3, "0")}`;
+    } else {
+      body += String.fromCharCode(byte);
+    }
+  }
+  return `"${body}"`;
+}
+
+function renderGitRenameStatForQuoteMode(
+  oldPath: string,
+  newPath: string,
+  quoteNonAscii: boolean,
+): string {
+  const quotedOld = quoteNonAscii ? quoteGitDiffStatPath(oldPath) : quoteGitPatchPath(oldPath);
+  const quotedNew = quoteNonAscii ? quoteGitDiffStatPath(newPath) : quoteGitPatchPath(newPath);
+  // Git's pprint_rename skips brace compression whenever either side requires C-quoting.
+  if (quotedOld !== oldPath || quotedNew !== newPath) {
+    return `${quotedOld} => ${quotedNew}`;
+  }
+  return renderGitRenameStat(oldPath, newPath);
+}
+
 interface KnownTrackedRename {
   readonly oldPath: string;
   readonly newPath: string;
@@ -261,6 +311,10 @@ function compareGitPathsUtf8(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left), Buffer.from(right));
 }
 
+function matchesAbbreviatedLabel(rendered: string, field: string, rawSuffix: string): boolean {
+  return rendered.length > field.length && rendered.endsWith(rawSuffix);
+}
+
 function matchAbbreviatedStatPath(
   field: string,
   knownStatusPaths: ReadonlySet<string>,
@@ -269,26 +323,31 @@ function matchAbbreviatedStatPath(
 ): string | null {
   const rawSuffix = field.slice(3);
   if (rawSuffix.length === 0) return null;
-  const unquotedSuffix = rawSuffix.endsWith('"')
-    ? unquoteGitPatchPath(rawSuffix.slice(0, -1))
-    : null;
   const matches = new Set<string>();
   for (const statusPath of knownStatusPaths) {
     if (excludedPaths.has(statusPath)) continue;
     if (
-      (statusPath.length > field.length && statusPath.endsWith(rawSuffix)) ||
-      (unquotedSuffix !== null &&
-        unquotedSuffix.length > 0 &&
-        statusPath.length > unquotedSuffix.length &&
-        statusPath.endsWith(unquotedSuffix))
+      matchesAbbreviatedLabel(statusPath, field, rawSuffix) ||
+      matchesAbbreviatedLabel(quoteGitPatchPath(statusPath), field, rawSuffix) ||
+      matchesAbbreviatedLabel(quoteGitDiffStatPath(statusPath), field, rawSuffix)
     ) {
       matches.add(statusPath);
     }
   }
   for (const rename of knownRenames) {
     if (excludedPaths.has(rename.newPath)) continue;
-    const rendered = renderGitRenameStat(rename.oldPath, rename.newPath);
-    if (rendered.length > field.length && rendered.endsWith(rawSuffix)) {
+    if (
+      matchesAbbreviatedLabel(
+        renderGitRenameStatForQuoteMode(rename.oldPath, rename.newPath, false),
+        field,
+        rawSuffix,
+      ) ||
+      matchesAbbreviatedLabel(
+        renderGitRenameStatForQuoteMode(rename.oldPath, rename.newPath, true),
+        field,
+        rawSuffix,
+      )
+    ) {
       matches.add(rename.newPath);
     }
   }
@@ -822,6 +881,12 @@ export function parseReadWorkspaceChangesOutput(text: string): {
             rejectedRightTrimmedRenameLabels.add(
               renderGitRenameStat(parsedStatus.oldPath, rightTrimmed),
             );
+            rejectedRightTrimmedRenameLabels.add(
+              renderGitRenameStatForQuoteMode(parsedStatus.oldPath, rightTrimmed, false),
+            );
+            rejectedRightTrimmedRenameLabels.add(
+              renderGitRenameStatForQuoteMode(parsedStatus.oldPath, rightTrimmed, true),
+            );
             rejectedRightTrimmedRenameLabels.add(`${parsedStatus.oldPath} => ${rightTrimmed}`);
           }
         }
@@ -900,12 +965,10 @@ export function parseReadWorkspaceChangesOutput(text: string): {
         resolvedTargetsByLabel.set(rawPath, aligned);
       }
     } else if (rawPath.startsWith("...") && hasKnownStatusContext) {
-      const matched = matchAbbreviatedStatPath(
-        rawPath,
-        knownDiffStatPaths,
-        knownRenames,
-        exactMatchedPaths,
-      );
+      const matched =
+        rowCount === 1
+          ? matchAbbreviatedStatPath(rawPath, knownDiffStatPaths, knownRenames, exactMatchedPaths)
+          : null;
       resolvedTargetsByLabel.set(
         rawPath,
         Array.from({ length: rowCount }, () => matched),
