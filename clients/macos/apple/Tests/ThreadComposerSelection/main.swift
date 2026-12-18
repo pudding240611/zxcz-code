@@ -90,6 +90,40 @@ private func checkModelSelectionAndEffort() {
     let customEffort = ThreadModelSelectionResolver.effort(from: customSel)
     precondition(customEffort.level == nil && customEffort.label == "minimal" && customEffort.isExplicit)
 
+    // Canonical selection (lacking a provider hint) preserves an explicit instanceId when missing from the catalog
+    // instead of switching writes to another instance with the same driver.
+    let singleCodexCatalog: [ProviderCatalogDescriptor] = [
+        .init(instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true, models: [
+            .init(slug: "gpt-5", name: "GPT-5"),
+        ]),
+    ]
+    let canonicalMissing = ThreadModelSelectionDescriptor(
+        instanceId: "codex", provider: nil, model: "gpt-5", options: []
+    )
+    let canonicalMissingTarget = ThreadModelSelectionResolver.resolveTarget(
+        selection: canonicalMissing, providers: singleCodexCatalog
+    )!
+    precondition(canonicalMissingTarget.providerInstanceId == "codex")
+    precondition(canonicalMissingTarget.driver == "codex" && canonicalMissingTarget.model == "gpt-5")
+    precondition(canonicalMissingTarget.displayModelName == "gpt-5")
+    precondition(!ThreadModelSelectionResolver.isSelected(
+        providerInstanceId: "codex-personal", driver: "codex", modelSlug: "gpt-5", in: canonicalMissing
+    ))
+    let explicitMissingWithHint = ThreadModelSelectionDescriptor(
+        instanceId: "codex-work", provider: "codex", model: "gpt-5", options: []
+    )
+    let explicitMissingTarget = ThreadModelSelectionResolver.resolveTarget(
+        selection: explicitMissingWithHint, providers: singleCodexCatalog
+    )!
+    precondition(explicitMissingTarget.providerInstanceId == "codex-work" && explicitMissingTarget.driver == "codex")
+    let canonicalExact = ThreadModelSelectionDescriptor(
+        instanceId: "codex-personal", provider: nil, model: "gpt-5", options: []
+    )
+    let canonicalExactTarget = ThreadModelSelectionResolver.resolveTarget(
+        selection: canonicalExact, providers: singleCodexCatalog
+    )!
+    precondition(canonicalExactTarget.providerInstanceId == "codex-personal" && canonicalExactTarget.driver == "codex" && canonicalExactTarget.displayModelName == "GPT-5")
+
     precondition(ThreadModelSelectionResolver.resolveTarget(selection: nil, providers: providers) == nil)
     let noneEffort = ThreadModelSelectionResolver.effort(from: nil)
     precondition(noneEffort.level == .auto && !noneEffort.isExplicit)

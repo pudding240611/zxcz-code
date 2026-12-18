@@ -241,9 +241,10 @@ enum ThreadModelSelectionResolver {
     private static func matchingProvider(
         instanceId: String, providerHint: String?, model: String, providers: [ProviderCatalogDescriptor]
     ) -> ProviderCatalogDescriptor? {
-        if !instanceId.isEmpty, let exact = providers.first(where: { $0.instanceId == instanceId }) { return exact }
-        let driver = (providerHint?.isEmpty == false ? providerHint : nil) ?? (!instanceId.isEmpty ? instanceId : nil)
-        guard let driver else { return nil }
+        if !instanceId.isEmpty {
+            return providers.first(where: { $0.instanceId == instanceId })
+        }
+        guard let driver = providerHint, !driver.isEmpty else { return nil }
         return providers.first(where: { $0.driver == driver && $0.models.contains(where: { $0.slug == model }) })
             ?? providers.first(where: { $0.driver == driver })
     }

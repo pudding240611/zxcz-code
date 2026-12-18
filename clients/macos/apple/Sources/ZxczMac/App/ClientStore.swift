@@ -892,9 +892,7 @@ final class ClientStore {
         let origin = session.draft.visit.origin
         let cleared = dispatched && draftCleared
         let stillViewingOrigin = finishSubmission(session.draft, cleared: cleared, secondary: secondary)
-        if cleared {
-            pendingThreadErrors.removeValue(forKey: origin)
-        } else if dispatched && !draftCleared {
+        if dispatched && !draftCleared {
             if stillViewingOrigin {
                 do {
                     let saved = try core.loadDraft(environmentId: origin.environment, threadId: origin.thread)
@@ -950,23 +948,26 @@ final class ClientStore {
         secondary ? secondaryComposer.finish(submission, cleared: cleared) : composer.finish(submission, cleared: cleared)
     }
 
-    func sendCurrentMessage(on visit: ComposerDraftState.Visit?) {
+    @discardableResult
+    func sendCurrentMessage(on visit: ComposerDraftState.Visit?) -> Task<Void, Never>? {
         sendMessage(on: visit, secondary: false)
     }
 
-    func sendSecondaryMessage(on visit: ComposerDraftState.Visit?) {
+    @discardableResult
+    func sendSecondaryMessage(on visit: ComposerDraftState.Visit?) -> Task<Void, Never>? {
         sendMessage(on: visit, secondary: true)
     }
 
-    private func sendMessage(on visit: ComposerDraftState.Visit?, secondary: Bool) {
+    @discardableResult
+    private func sendMessage(on visit: ComposerDraftState.Visit?, secondary: Bool) -> Task<Void, Never>? {
         guard let visit,
               (secondary ? secondaryComposer.visit : composer.visit) == visit,
               activeProfile?.environmentId == visit.origin.environment,
               let thread = secondary ? secondaryThread : activeThread, thread.threadId == visit.origin.thread,
               !secondary || (canActInSecondary && thread.status == .live),
-              saveEditedDraft(secondary: secondary) else { return }
+              saveEditedDraft(secondary: secondary) else { return nil }
         let submission = secondary ? secondaryComposer.begin(on: visit) : composer.begin(on: visit)
-        guard let submission else { return }
+        guard let submission else { return nil }
         let prepared: PreparedMessage
         do {
             prepared = try core.prepareMessage(
@@ -976,18 +977,15 @@ final class ClientStore {
         } catch {
             finishSubmission(submission, cleared: false, secondary: secondary)
             showPaneError(error.localizedDescription, secondary: secondary)
-            return
+            return nil
         }
-        perform(on: connectionGeneration, { [core] in try core.sendPreparedMessage(prepared: prepared) }, ifStale: {
+        return perform(on: connectionGeneration, { [core] in try core.sendPreparedMessage(prepared: prepared) }, ifStale: {
             self.finishSubmission(submission, cleared: false, secondary: secondary)
         }) { result in
             switch result {
             case .success(let cleared):
                 let stillViewing = self.finishSubmission(submission, cleared: cleared, secondary: secondary)
-                if cleared {
-                    self.pendingThreadErrors.removeValue(forKey: visit.origin)
-                    return
-                }
+                if cleared { return }
                 if stillViewing {
                     do {
                         let saved = try self.core.loadDraft(environmentId: visit.origin.environment, threadId: visit.origin.thread)
