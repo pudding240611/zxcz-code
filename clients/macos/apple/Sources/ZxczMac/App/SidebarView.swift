@@ -3,6 +3,7 @@ import SwiftUI
 struct SidebarView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     let onSelectSecondSession: () -> Void
 
     private enum RenameTarget: Identifiable {
@@ -120,6 +121,9 @@ struct SidebarView: View {
                                                 if store.secondaryThreadId == thread.id { onSelectSecondSession() }
                                             }
                                             .disabled(store.selectedThreadId == thread.id)
+                                        }
+                                        Button("Open in New Window") {
+                                            openWindow(id: "thread-window", value: ThreadWindowRef(threadId: thread.id, title: thread.title))
                                         }
                                         Divider()
                                         Button("Rename…") {

@@ -109,6 +109,7 @@ final class ClientStore {
     var showCommandPalette: Bool = false
     var showQuickSwitcher: Bool = false
     var showApprovalsInbox: Bool = false
+    var showMultiModelSheet: Bool = false
     var showTranscriptFind: Bool = false
     var showDiffInspector: Bool = false
     var showControlCenter: Bool = false
@@ -353,6 +354,7 @@ final class ClientStore {
         proposalsRequest = nil
         threadArchive = nil
         showNewThreadSheet = false
+        showMultiModelSheet = false
         showCommandPalette = false
         showControlCenter = false
         showDiffInspector = false

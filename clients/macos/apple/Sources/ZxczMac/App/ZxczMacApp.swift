@@ -1,5 +1,10 @@
 import SwiftUI
 
+struct ThreadWindowRef: Codable, Hashable {
+    let threadId: String
+    let title: String
+}
+
 @main
 struct ZxczMacApp: App {
     @State private var startup = CacheStartup<ClientStore>()
@@ -37,6 +42,20 @@ struct ZxczMacApp: App {
                     store?.showNewThreadSheet = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(store == nil)
+
+                Button("Multi-Model Broadcast...") {
+                    store?.showMultiModelSheet = true
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(store == nil)
+
+                Button("Quick Prompt Panel...") {
+                    if let store {
+                        QuickPromptPanelController.shared.toggle(store: store)
+                    }
+                }
+                .keyboardShortcut("j", modifiers: [.command, .shift])
                 .disabled(store == nil)
             }
             CommandGroup(after: .appSettings) {
@@ -143,6 +162,19 @@ struct ZxczMacApp: App {
                     .frame(width: 480, height: 320)
             }
         }
+
+        WindowGroup("Thread", id: "thread-window", for: ThreadWindowRef.self) { $ref in
+            Group {
+                if let store, let ref {
+                    DedicatedThreadWindowView(ref: ref).environment(store)
+                } else {
+                    ContentUnavailableView("Thread Window", systemImage: "macwindow", description: Text("Select a thread from the sidebar to open it in a dedicated window."))
+                }
+            }
+            .frame(minWidth: 760, minHeight: 520)
+            .preferredColorScheme(prefs.appearanceMode.colorScheme)
+        }
+        .defaultSize(width: 1020, height: 740)
     }
 
     @MainActor private func openLocalCache() async {
@@ -166,6 +198,9 @@ struct ZxczMacApp: App {
 private struct MainContentView: View {
     @Environment(ClientStore.self) private var store
     @State private var compactSession: WorkbenchSession = .primary
+    @SceneStorage("zxcz.lastSelectedThreadId") private var savedThreadId: String = ""
+    @SceneStorage("zxcz.lastMainDestination") private var savedDestinationRaw: String = ""
+    @State private var didRestoreScene = false
 
     var body: some View {
         @Bindable var bindable = store
@@ -224,6 +259,13 @@ private struct MainContentView: View {
                     Label("New Thread", systemImage: "square.and.pencil")
                 }
                 .help("New Thread (⌘N)")
+
+                Button {
+                    store.showMultiModelSheet = true
+                } label: {
+                    Label("Multi-Model", systemImage: "sparkles.rectangle.stack")
+                }
+                .help("Multi-Model Broadcast (⌘⇧M)")
 
                 Button {
                     store.showCommandPalette = true
@@ -287,7 +329,58 @@ private struct MainContentView: View {
         .sheet(isPresented: $bindable.showControlCenter) {
             ControlCenterSheet().environment(store)
         }
+        .sheet(isPresented: $bindable.showMultiModelSheet) {
+            MultiModelSendSheet().environment(store)
+        }
+        .onAppear {
+            restoreSceneStateIfNeeded()
+        }
+        .onChange(of: store.sidebar.threads.count) { _, _ in
+            restoreSceneStateIfNeeded()
+        }
+        .onChange(of: store.selectedThreadId) { _, newValue in
+            if let newValue {
+                savedThreadId = newValue
+            }
+        }
+        .onChange(of: store.mainDestination) { _, newDest in
+            savedDestinationRaw = newDest.rawValue
+        }
         .id(store.connectionGeneration)
+    }
+
+    private func restoreSceneStateIfNeeded() {
+        guard !didRestoreScene else { return }
+        if !savedDestinationRaw.isEmpty,
+           let dest = MainDestination(rawValue: savedDestinationRaw) {
+            store.mainDestination = dest
+        }
+        if store.selectedThreadId == nil,
+           !savedThreadId.isEmpty,
+           store.sidebar.threads.contains(where: { $0.id == savedThreadId && !$0.archived }) {
+            didRestoreScene = true
+            store.selectThread(savedThreadId)
+        } else if store.selectedThreadId != nil {
+            didRestoreScene = true
+        }
+    }
+}
+
+/// Standalone window / native macOS tab view for a specific thread (#282).
+private struct DedicatedThreadWindowView: View {
+    @Environment(ClientStore.self) private var store
+    let ref: ThreadWindowRef
+    @State private var compactSession: WorkbenchSession = .primary
+
+    var body: some View {
+        RemoteWorkbenchView(compactSession: $compactSession)
+            .navigationTitle(ref.title)
+            .onAppear {
+                if store.selectedThreadId != ref.threadId {
+                    store.mainDestination = .chat
+                    store.selectThread(ref.threadId)
+                }
+            }
     }
 }
 
@@ -324,6 +417,13 @@ private struct MenuBarHudView: View {
         }
 
         Divider()
+        Button("Quick Prompt… (⌘⇧J)") {
+            QuickPromptPanelController.shared.show(store: store)
+        }
+        Button("Multi-Model Broadcast… (⌘⇧M)") {
+            NSApp.activate(ignoringOtherApps: true)
+            store.showMultiModelSheet = true
+        }
         Button("Approvals Inbox (⌘⇧A)") {
             NSApp.activate(ignoringOtherApps: true)
             store.showApprovalsInbox = true
