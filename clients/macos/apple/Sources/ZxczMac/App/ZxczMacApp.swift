@@ -431,12 +431,23 @@ private struct DedicatedThreadWindowView: View {
             let core = try await Task.detached(priority: .userInitiated) {
                 try ClientStore.openLocalCore()
             }.value
-            let created = try ClientStore(core: core)
-            if let targetEnv = ref.environmentId,
-               !targetEnv.isEmpty,
-               created.activeProfile?.environmentId != targetEnv,
-               let matchingProfile = created.profiles.first(where: { $0.environmentId == targetEnv }) {
+            let created = try ClientStore(core: core, autoConnectFirstProfile: false)
+            if let targetEnv = ref.environmentId, !targetEnv.isEmpty {
+                guard let matchingProfile = created.profiles.first(where: { $0.environmentId == targetEnv }) else {
+                    created.shutdownDedicatedStore()
+                    loadError = "The server profile for this thread (\(targetEnv)) is no longer saved on this Mac."
+                    return
+                }
                 created.connectProfile(matchingProfile)
+            } else {
+                guard created.profiles.count == 1, let soleProfile = created.profiles.first else {
+                    created.shutdownDedicatedStore()
+                    loadError = created.profiles.isEmpty
+                        ? "No paired server profile is available to open this thread window."
+                        : "This restored window has no server environment binding; open the thread again from the main window."
+                    return
+                }
+                created.connectProfile(soleProfile)
             }
             created.showGridMonitor = false
             created.mainDestination = .chat

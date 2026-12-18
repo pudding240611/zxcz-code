@@ -30,23 +30,27 @@ struct SidebarView: View {
     }
 
     private enum DeleteTarget: Identifiable {
-        case project(id: String, title: String)
+        case project(id: String, title: String, expectedThreadIds: [String], snapshotSequence: UInt64, environmentId: String?, connectionGeneration: UUID)
         case thread(id: String, title: String)
         var id: String {
             switch self {
-            case .project(let id, _): return "proj:\(id)"
+            case .project(let id, _, _, _, _, _): return "proj:\(id)"
             case .thread(let id, _): return "thread:\(id)"
             }
         }
         var title: String {
             switch self {
-            case .project(_, let t), .thread(_, let t): return t
+            case .project(_, let t, _, _, _, _), .thread(_, let t): return t
             }
         }
     }
 
     private struct DeleteProjectTarget: Identifiable {
         let project: FfiProjectRow
+        let expectedThreadIds: [String]
+        let snapshotSequence: UInt64
+        let environmentId: String?
+        let connectionGeneration: UUID
         var id: String { project.id }
     }
 
@@ -302,7 +306,13 @@ struct SidebarView: View {
                                         Task { try? await store.updateProject(projectId: project.id, archived: true) }
                                     }
                                     Button("Delete Project…", role: .destructive) {
-                                        projectToDelete = DeleteProjectTarget(project: project)
+                                        projectToDelete = DeleteProjectTarget(
+                                            project: project,
+                                            expectedThreadIds: store.sidebar.threads.filter { $0.projectId == project.id }.map(\.id),
+                                            snapshotSequence: store.sidebar.snapshotSequence,
+                                            environmentId: store.activeProfile?.environmentId,
+                                            connectionGeneration: store.connectionGeneration
+                                        )
                                     }
                                 }
 
@@ -410,18 +420,14 @@ struct SidebarView: View {
         .tint(theme.accent)
         .sheet(item: $projectToDelete) { wrapper in
             let proj = wrapper.project
-            let expectedThreadIds = store.sidebar.threads.filter { $0.projectId == proj.id }.map(\.id)
-            let snapshotSequence = store.sidebar.snapshotSequence
-            let capturedEnvId = store.activeProfile?.environmentId
-            let capturedGen = store.connectionGeneration
-            DeleteProjectSheet(project: proj, threadCount: expectedThreadIds.count) { runCleanup in
+            DeleteProjectSheet(project: proj, threadCount: wrapper.expectedThreadIds.count) { runCleanup in
                 try await store.deleteProjectCompletely(
                     project: proj,
                     runStorageCleanup: runCleanup,
-                    expectedThreadIds: expectedThreadIds,
-                    snapshotSequence: snapshotSequence,
-                    environmentId: capturedEnvId,
-                    on: capturedGen
+                    expectedThreadIds: wrapper.expectedThreadIds,
+                    snapshotSequence: wrapper.snapshotSequence,
+                    environmentId: wrapper.environmentId,
+                    on: wrapper.connectionGeneration
                 )
             }
         }
@@ -438,7 +444,7 @@ struct SidebarView: View {
         .alert(
             deleteTarget.map {
                 switch $0 {
-                case .project(_, let title): return "Delete project \"\(title)\"?"
+                case .project(_, let title, _, _, _, _): return "Delete project \"\(title)\"?"
                 case .thread(_, let title): return "Delete thread \"\(title)\"?"
                 }
             } ?? "Delete?",
@@ -454,15 +460,14 @@ struct SidebarView: View {
                 Task {
                     do {
                         switch target {
-                        case .project(let id, _):
-                            let expectedThreadIds = store.sidebar.threads.filter { $0.projectId == id }.map(\.id)
+                        case .project(let id, _, let expectedThreadIds, let snapshotSequence, let envId, let gen):
                             try await store.deleteProject(
                                 projectId: id,
                                 force: true,
                                 expectedThreadIds: expectedThreadIds,
-                                snapshotSequence: store.sidebar.snapshotSequence,
-                                environmentId: store.activeProfile?.environmentId,
-                                on: store.connectionGeneration
+                                snapshotSequence: snapshotSequence,
+                                environmentId: envId,
+                                on: gen
                             )
                         case .thread(let id, _):
                             try await store.deleteThread(id)

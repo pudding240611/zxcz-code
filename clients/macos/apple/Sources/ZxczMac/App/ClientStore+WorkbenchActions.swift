@@ -326,7 +326,7 @@ extension ClientStore {
         }
     }
 
-    func forkThreadFromResponse(_ responseExcerpt: String, secondary: Bool = false) {
+    func forkThreadFromResponse(_ responseExcerpt: String, runId: String? = nil, secondary: Bool = false) {
         let sourceTid = secondary ? secondaryThreadId : selectedThreadId
         guard let tid = sourceTid,
               let targetEnv = activeProfile?.environmentId else {
@@ -340,6 +340,10 @@ extension ClientStore {
         let seedPrompt = excerpt.isEmpty
             ? ""
             : "Continuing in a forked thread from \"\(sourceTitle)\":\n\n> \(excerpt.replacingOccurrences(of: "\n", with: "\n> "))\n\n"
+        let trimmedRunId = runId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sourcePoint: [String: Any] = trimmedRunId.isEmpty
+            ? ["type": "latest_stable"]
+            : ["type": "run", "runId": trimmedRunId]
         let newThreadId = UUID().uuidString.lowercased()
         let generation = connectionGeneration
         Task {
@@ -353,7 +357,7 @@ extension ClientStore {
                         "commandId": "cmd:\(UUID().uuidString.lowercased())",
                         "sourceThreadId": tid,
                         "targetThreadId": newThreadId,
-                        "sourcePoint": ["type": "latest_stable"],
+                        "sourcePoint": sourcePoint,
                         "title": "Fork: \(sourceTitle)",
                     ],
                     environmentId: targetEnv,
@@ -365,8 +369,10 @@ extension ClientStore {
                 }
                 showGridMonitor = false
                 mainDestination = .chat
-                if secondary, sidebar.threads.contains(where: { $0.id == newThreadId && !$0.archived }) {
-                    selectSecondaryThread(newThreadId)
+                if secondary {
+                    if selectSecondaryThread(newThreadId, allowUnlisted: true) == nil, selectedThreadId == nil {
+                        selectThread(newThreadId)
+                    }
                 } else {
                     selectThread(newThreadId)
                 }
@@ -376,12 +382,16 @@ extension ClientStore {
         }
     }
 
-    func setActiveThreadRuntimeMode(_ mode: String) {
-        guard let tid = selectedThreadId else { return }
+    func setThreadRuntimeMode(_ mode: String, secondary: Bool = false) {
+        guard let tid = secondary ? secondaryThreadId : selectedThreadId else { return }
         let core = self.core
         Task.detached(priority: .userInitiated) {
             try? core.setThreadRuntimeMode(threadId: tid, runtimeMode: mode)
         }
+    }
+
+    func setActiveThreadRuntimeMode(_ mode: String) {
+        setThreadRuntimeMode(mode, secondary: false)
     }
 
     func setActiveThreadModelWithEffort(

@@ -967,10 +967,10 @@ private struct TranscriptRowView: View, Equatable {
         case "reasoning":
             ThinkingDisclosureView(row: row)
         case "subagent":
-            SubagentResultCardView(row: row, core: core)
+            SubagentResultCardView(row: row, core: core, isSecondary: isSecondary)
         case "notification":
             if (row.detail ?? "").hasPrefix("__subagent__:") {
-                SubagentResultCardView(row: row, core: core)
+                SubagentResultCardView(row: row, core: core, isSecondary: isSecondary)
             } else {
                 NotificationRowView(row: row)
             }
@@ -1025,6 +1025,7 @@ private func parseSubagentMeta(_ detail: String?) -> ParsedSubagentMeta {
 private struct SubagentResultCardView: View {
     let row: FfiTranscriptRow
     let core: T3ClientCore
+    let isSecondary: Bool
 
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
@@ -1058,6 +1059,10 @@ private struct SubagentResultCardView: View {
             return ("Stopped", .secondary, false)
         case "running", "pending", "waiting", "in_progress", "inprogress":
             return ("Running", Color(red: 0.36, green: 0.72, blue: 0.98), true)
+        case "updated":
+            return ("Updated", .orange, false)
+        case "unknown":
+            return ("Updated", .secondary, false)
         default:
             return ("Finished", Color(red: 0.24, green: 0.78, blue: 0.50), false)
         }
@@ -1194,7 +1199,13 @@ private struct SubagentResultCardView: View {
                             Button {
                                 store.showGridMonitor = false
                                 store.mainDestination = .chat
-                                _ = store.selectThread(childId)
+                                if isSecondary {
+                                    if store.selectSecondaryThread(childId, allowUnlisted: true) == nil {
+                                        _ = store.selectThread(childId)
+                                    }
+                                } else {
+                                    _ = store.selectThread(childId)
+                                }
                             } label: {
                                 Label("Open Subagent Thread", systemImage: "arrow.up.right.square")
                                     .font(.system(size: 11.5, weight: .medium))
@@ -1432,7 +1443,7 @@ private struct AssistantMessageView: View, Equatable {
                     .help(copied ? "Copied" : "Copy response")
 
                     Button {
-                        store.forkThreadFromResponse(content, secondary: isSecondary)
+                        store.forkThreadFromResponse(content, runId: row.runId, secondary: isSecondary)
                     } label: {
                         Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 11.5, weight: .regular))

@@ -489,6 +489,15 @@ impl InPlaceTracker {
         self.idx_hint = idx_hint;
         let prev_type = str_field(prev, "type").unwrap_or("unknown");
         let next_type = str_field(next, "type").unwrap_or("unknown");
+        if matches!(prev_type, "subagent" | "notification")
+            || matches!(next_type, "subagent" | "notification")
+        {
+            if prev != next {
+                self.immutable_changed = true;
+                self.projected_changed = true;
+            }
+            return;
+        }
         if !self.immutable_changed
             && (prev_type != next_type
                 || prev.get("ordinal").and_then(Value::as_i64).unwrap_or(0)
@@ -1979,21 +1988,29 @@ fn find_linked_subagent<'a>(item: &Value, subagents: &'a [Value]) -> Option<&'a 
     if item_type == "notification" {
         let source = item.get("source")?.as_object()?;
         let kind = source.get("kind").and_then(Value::as_str)?;
+        let cid = source
+            .get("childThreadId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
         if kind == "delegated_task" {
             if let Some(task_ids) = source.get("taskIds").and_then(Value::as_array) {
-                for tid in task_ids.iter().filter_map(Value::as_str) {
-                    if let Some(found) = subagents.iter().find(|a| str_field(a, "id") == Some(tid)) {
-                        return Some(found);
-                    }
+                if task_ids.len() > 1 {
+                    return None;
+                }
+                if let Some(tid) = task_ids.first().and_then(Value::as_str)
+                    && let Some(found) = subagents.iter().find(|a| str_field(a, "id") == Some(tid))
+                {
+                    return Some(found);
                 }
             }
-            if let Some(cid) = source.get("childThreadId").and_then(Value::as_str) {
-                return subagents.iter().find(|a| str_field(a, "childThreadId") == Some(cid));
-            }
+            return subagents
+                .iter()
+                .find(|a| str_field(a, "childThreadId") == Some(cid));
         } else if kind == "subagent" || kind == "background_task" {
-            if let Some(cid) = source.get("childThreadId").and_then(Value::as_str) {
-                return subagents.iter().find(|a| str_field(a, "childThreadId") == Some(cid));
-            }
+            return subagents
+                .iter()
+                .find(|a| str_field(a, "childThreadId") == Some(cid));
         }
     }
     None
@@ -2096,6 +2113,8 @@ fn project_transcript_row(row: &ProjectedTurnItem, subagents: &[Value]) -> Trans
             "completed" => "completed",
             "failed" => "failed",
             "cancelled" => "cancelled",
+            "updated" => "in_progress",
+            "unknown" => "unknown",
             _ => str_field(item, "status").unwrap_or("completed"),
         };
         if let Some(agent) = find_linked_subagent(item, subagents) {
@@ -2112,15 +2131,23 @@ fn project_transcript_row(row: &ProjectedTurnItem, subagents: &[Value]) -> Trans
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Subagent")
                 .to_string();
-            let result = str_field(agent, "result")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| str_field(item, "detail").map(str::trim).filter(|s| !s.is_empty()))
-                .or_else(|| str_field(agent, "progress").map(str::trim).filter(|s| !s.is_empty()))
-                .or_else(|| str_field(item, "summary").map(str::trim).filter(|s| !s.is_empty()));
+            let primary_text = if outcome == "updated" {
+                str_field(item, "summary")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| str_field(item, "detail").map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| str_field(agent, "progress").map(str::trim).filter(|s| !s.is_empty()))
+            } else {
+                str_field(agent, "result")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| str_field(item, "detail").map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| str_field(agent, "progress").map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| str_field(item, "summary").map(str::trim).filter(|s| !s.is_empty()))
+            };
             let extra = str_field(item, "detail")
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && Some(*s) != result);
+                .filter(|s| !s.is_empty() && Some(*s) != primary_text);
             return TranscriptRow {
                 position: row.position,
                 item_id: row.source_item_id.clone(),
@@ -2130,7 +2157,7 @@ fn project_transcript_row(row: &ProjectedTurnItem, subagents: &[Value]) -> Trans
                 status: Some(mapped_status.to_string()),
                 streaming: false,
                 title: Some(title),
-                text: result.map(ToString::to_string),
+                text: primary_text.map(ToString::to_string),
                 detail: Some(format_subagent_meta_detail(driver, child_tid, outcome, extra)),
                 created_at,
                 updated_at,
@@ -2371,9 +2398,17 @@ fn apply_domain_event_tracked(
                         let matches = match (sub_id.as_deref(), child_tid.as_deref()) {
                             (Some(sid), _) if str_field(&row.item, "subagentId") == Some(sid) => true,
                             (_, Some(cid)) if str_field(&row.item, "childThreadId") == Some(cid) => true,
-                            _ => find_linked_subagent(&row.item, &projection.subagents)
-                                .and_then(|a| str_field(a, "id"))
-                                == sub_id.as_deref(),
+                            (Some(sid), _) => {
+                                find_linked_subagent(&row.item, &projection.subagents)
+                                    .and_then(|a| str_field(a, "id"))
+                                    == Some(sid)
+                            }
+                            (None, Some(cid)) => {
+                                find_linked_subagent(&row.item, &projection.subagents)
+                                    .and_then(|a| str_field(a, "childThreadId"))
+                                    == Some(cid)
+                            }
+                            (None, None) => false,
                         };
                         if matches {
                             tracker.record_moved(&row.source_item_id, idx);
@@ -3484,5 +3519,137 @@ mod tests {
         assert_eq!(rows[1].title.as_deref(), Some("Listed zxcz Code threads"));
         assert_eq!(rows[2].title.as_deref(), Some("Read /home/dev/app.ts"));
         assert_eq!(rows[3].title.as_deref(), Some("Run mcp_workspace_tool_search"));
+    }
+
+    #[test]
+    fn subagent_notifications_and_in_place_deltas_preserve_questions_multi_task_and_meta() {
+        let proj: ThreadProjection = serde_json::from_value(json!({
+            "thread": { "id": "t-sub", "title": "Delegation" },
+            "runs": [{ "id": "r-1", "status": "running" }],
+            "subagents": [
+                {
+                    "id": "sub-1",
+                    "threadId": "t-sub",
+                    "childThreadId": "child-1",
+                    "driver": "codex",
+                    "title": "Worker 1",
+                    "status": "completed",
+                    "result": "Earlier result",
+                    "progress": "Checking API"
+                },
+                {
+                    "id": "sub-2",
+                    "threadId": "t-sub",
+                    "childThreadId": "child-2",
+                    "driver": "claude",
+                    "title": "Worker 2",
+                    "status": "completed",
+                    "result": "Done 2"
+                }
+            ],
+            "visibleTurnItems": [
+                {
+                    "position": 0, "visibility": "local", "sourceThreadId": "t-sub", "sourceItemId": "n-q",
+                    "item": {
+                        "id": "n-q", "threadId": "t-sub", "type": "notification", "runId": "r-1", "ordinal": 1,
+                        "source": { "kind": "delegated_task", "taskIds": ["sub-1"], "childThreadId": "child-1" },
+                        "outcome": "updated",
+                        "summary": "Delegated task \"Worker 1\" has a question"
+                    }
+                },
+                {
+                    "position": 1, "visibility": "local", "sourceThreadId": "t-sub", "sourceItemId": "n-multi",
+                    "item": {
+                        "id": "n-multi", "threadId": "t-sub", "type": "notification", "runId": "r-1", "ordinal": 2,
+                        "source": { "kind": "delegated_task", "taskIds": ["sub-1", "sub-2"] },
+                        "outcome": "completed",
+                        "summary": "2 tasks completed",
+                        "detail": "Worker 1 and Worker 2 finished"
+                    }
+                },
+                {
+                    "position": 2, "visibility": "local", "sourceThreadId": "t-sub", "sourceItemId": "sub-card",
+                    "item": {
+                        "id": "sub-card", "threadId": "t-sub", "type": "subagent", "runId": "r-1", "ordinal": 3,
+                        "subagentId": "sub-local",
+                        "driver": "codex",
+                        "childThreadId": "child-1",
+                        "title": "Worker 1",
+                        "status": "running",
+                        "prompt": "Check",
+                        "progress": "Checking API"
+                    }
+                }
+            ],
+            "updatedAt": "2026-12-09T00:00:01Z"
+        }))
+        .unwrap();
+
+        let mut store = ThreadStore::new("t-sub");
+        let snapshot_raw = serde_json::value::RawValue::from_string(serde_json::to_string(&proj).unwrap()).unwrap();
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: snapshot_raw,
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        let view = store.take_snapshot_view();
+        assert_eq!(view.rows.len(), 3);
+
+        // 1. Delegated question ("updated") preserves question summary, in_progress status, and updated meta.
+        assert_eq!(view.rows[0].status.as_deref(), Some("in_progress"));
+        assert_eq!(
+            view.rows[0].text.as_deref(),
+            Some("Delegated task \"Worker 1\" has a question")
+        );
+        assert_eq!(
+            view.rows[0].detail.as_deref(),
+            Some("__subagent__:codex|child-1|updated")
+        );
+
+        // 2. Multi-task completion without a single childThreadId remains a plain notification row.
+        assert_eq!(view.rows[1].title.as_deref(), Some("2 tasks completed"));
+        assert_eq!(view.rows[1].text.as_deref(), Some("Worker 1 and Worker 2 finished"));
+        assert_eq!(view.rows[1].detail, None);
+
+        // 3. In-place subagent turn-item update emits a full upsert with __subagent__: metadata (no text_append).
+        let ev = json!({
+            "type": "turn-item.updated",
+            "threadId": "t-sub",
+            "occurredAt": "2026-12-09T00:00:02Z",
+            "payload": {
+                "id": "sub-card", "threadId": "t-sub", "type": "subagent", "runId": "r-1", "ordinal": 3,
+                "subagentId": "sub-local",
+                "driver": "codex",
+                "childThreadId": "child-1",
+                "title": "Worker 1",
+                "status": "running",
+                "prompt": "Check\n2",
+                "progress": "Checking API\nStep 2"
+            }
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 2,
+                event_type: "turn-item.updated".to_string(),
+                event: serde_json::value::RawValue::from_string(ev.to_string()).unwrap(),
+            })
+            .unwrap();
+        let update = store.take_update().expect("expected delta update");
+        let delta = match update {
+            ThreadUpdate::Delta(d) => d,
+            other => panic!("expected Delta, got {other:?}"),
+        };
+        assert!(delta.text_appends.is_empty(), "subagent rows must not delta-append raw item text");
+        assert_eq!(delta.upserts.len(), 1);
+        assert_eq!(delta.upserts[0].item_id, "sub-card");
+        assert_eq!(delta.upserts[0].text.as_deref(), Some("Checking API\nStep 2"));
+        assert_eq!(
+            delta.upserts[0].detail.as_deref(),
+            Some("__subagent__:codex|child-1|running")
+        );
     }
 }

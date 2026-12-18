@@ -504,6 +504,7 @@ private struct ScheduledTaskEditorSheet: View {
     @State private var prompt: String
     @State private var projectId: String
     @State private var providerInstanceId: String = ""
+    @State private var preservedProviderDriver: String = ""
     @State private var modelSlug: String = ""
     @State private var intervalMinutes: Int
     @State private var overrideScheduleWithInterval: Bool
@@ -539,7 +540,11 @@ private struct ScheduledTaskEditorSheet: View {
     }
 
     private var selectedProvider: FfiProviderEntry? {
-        enabledProviders.first(where: { $0.instanceId == providerInstanceId }) ?? enabledProviders.first
+        enabledProviders.first(where: { $0.instanceId == providerInstanceId })
+    }
+
+    private var hasValidProviderSelection: Bool {
+        selectedProvider != nil || (existing != nil && !providerInstanceId.isEmpty && !preservedProviderDriver.isEmpty)
     }
 
     var body: some View {
@@ -580,14 +585,24 @@ private struct ScheduledTaskEditorSheet: View {
                     }
                 }
                 Picker("Provider", selection: $providerInstanceId) {
+                    if !providerInstanceId.isEmpty && !enabledProviders.contains(where: { $0.instanceId == providerInstanceId }) {
+                        Text(preservedProviderDriver.isEmpty ? "\(providerInstanceId) (unavailable)" : "\(preservedProviderDriver) (\(providerInstanceId))")
+                            .tag(providerInstanceId)
+                    }
                     ForEach(enabledProviders, id: \.instanceId) { p in
                         Text(p.displayName).tag(p.instanceId)
                     }
                 }
                 .onChange(of: providerInstanceId) { _, newValue in
-                    let models = enabledProviders.first(where: { $0.instanceId == newValue })?.models ?? []
-                    if !models.contains(where: { $0.slug == modelSlug }) {
-                        modelSlug = models.first?.slug ?? ""
+                    if let models = enabledProviders.first(where: { $0.instanceId == newValue })?.models {
+                        if !models.contains(where: { $0.slug == modelSlug }) {
+                            modelSlug = models.first?.slug ?? ""
+                        }
+                    } else if let existingModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
+                              (existingModel["instanceId"] as? String) == newValue,
+                              let savedSlug = existingModel["model"] as? String,
+                              !savedSlug.isEmpty {
+                        modelSlug = savedSlug
                     }
                 }
                 if let p = selectedProvider {
@@ -598,6 +613,10 @@ private struct ScheduledTaskEditorSheet: View {
                         ForEach(p.models, id: \.slug) { m in
                             Text(m.name).tag(m.slug)
                         }
+                    }
+                } else if !modelSlug.isEmpty {
+                    Picker("Model", selection: $modelSlug) {
+                        Text(modelSlug).tag(modelSlug)
                     }
                 }
                 Picker("Runtime Mode", selection: $runtimeMode) {
@@ -623,7 +642,7 @@ private struct ScheduledTaskEditorSheet: View {
                 Button("Save Task") { save() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || projectId.isEmpty || selectedProvider == nil || modelSlug.isEmpty)
+                    .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || projectId.isEmpty || !hasValidProviderSelection || modelSlug.isEmpty)
             }
         }
         .padding(20)
@@ -638,10 +657,10 @@ private struct ScheduledTaskEditorSheet: View {
             if providerInstanceId.isEmpty {
                 if let savedModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
                    let savedInst = savedModel["instanceId"] as? String,
-                   !savedInst.isEmpty,
-                   enabledProviders.contains(where: { $0.instanceId == savedInst }) {
+                   !savedInst.isEmpty {
                     providerInstanceId = savedInst
                     modelSlug = (savedModel["model"] as? String) ?? ""
+                    preservedProviderDriver = (savedModel["provider"] as? String) ?? ""
                 } else if let first = enabledProviders.first {
                     providerInstanceId = first.instanceId
                     modelSlug = first.models.first?.slug ?? ""
@@ -654,7 +673,27 @@ private struct ScheduledTaskEditorSheet: View {
     }
 
     private func save() {
-        guard let provider = selectedProvider else { return }
+        var modelPayload: [String: Any]
+        if let provider = selectedProvider {
+            modelPayload = [
+                "provider": provider.driver,
+                "instanceId": provider.instanceId,
+                "model": modelSlug,
+            ]
+            if let existingModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
+               (existingModel["instanceId"] as? String) == provider.instanceId,
+               (existingModel["model"] as? String) == modelSlug,
+               let options = existingModel["options"] {
+                modelPayload["options"] = options
+            }
+        } else if let existingModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
+                  (existingModel["instanceId"] as? String) == providerInstanceId {
+            var preserved = existingModel
+            preserved["model"] = modelSlug
+            modelPayload = preserved
+        } else {
+            return
+        }
         let env = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
         isSaving = true
@@ -677,17 +716,6 @@ private struct ScheduledTaskEditorSheet: View {
         }
 
         let strategyPayload = Self.decodeJsonDict(existing?.rawWorkspaceStrategyJson) ?? ["type": "root"]
-        var modelPayload: [String: Any] = [
-            "provider": provider.driver,
-            "instanceId": provider.instanceId,
-            "model": modelSlug,
-        ]
-        if let existingModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
-           (existingModel["instanceId"] as? String) == provider.instanceId,
-           (existingModel["model"] as? String) == modelSlug,
-           let options = existingModel["options"] {
-            modelPayload["options"] = options
-        }
 
         var payload: [String: Any] = [
             "commandId": "cmd:\(UUID().uuidString.lowercased())",

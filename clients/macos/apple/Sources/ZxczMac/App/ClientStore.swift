@@ -219,17 +219,21 @@ final class ClientStore {
     }
 
     #if canImport(Security)
-    convenience init(core: T3ClientCore) throws { try self.init(core: core, credentials: .system) }
+    convenience init(core: T3ClientCore, autoConnectFirstProfile: Bool = true) throws {
+        try self.init(core: core, credentials: .system, autoConnectFirstProfile: autoConnectFirstProfile)
+    }
     #endif
 
-    init(core: T3ClientCore, credentials: LoginKeychainStore) throws {
+    init(core: T3ClientCore, credentials: LoginKeychainStore, autoConnectFirstProfile: Bool = true) throws {
         self.core = core
         self.credentials = credentials
         profiles = try core.listProfiles()
-        if let first = profiles.first {
-            connectProfile(first)
-        } else {
-            showPairingSheet = true
+        if autoConnectFirstProfile {
+            if let first = profiles.first {
+                connectProfile(first)
+            } else {
+                showPairingSheet = true
+            }
         }
     }
 
@@ -481,14 +485,14 @@ final class ClientStore {
     }
 
     @discardableResult
-    func selectSecondaryThread(_ threadId: String?) -> Task<Void, Never>? {
+    func selectSecondaryThread(_ threadId: String?, allowUnlisted: Bool = false) -> Task<Void, Never>? {
         guard let environment = activeProfile?.environmentId, secondaryThreadId != threadId,
               saveEditedDraft(secondary: true) else { return nil }
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
         if let origin {
             guard canActInSecondary, sidebar.status == .live, selectedThreadId != origin.thread,
                   !composer.hasPendingSubmission(for: origin),
-                  sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived }) else { return nil }
+                  (allowUnlisted || sidebar.threads.contains(where: { $0.id == origin.thread && !$0.archived })) else { return nil }
         }
         do {
             let draft = try threadId.flatMap { try core.loadDraft(environmentId: environment, threadId: $0) } ?? ""
@@ -552,9 +556,13 @@ final class ClientStore {
         edit(thread, .setModel(providerInstanceId: providerInstanceId, driver: driver, model: model))
     }
 
-    func setActiveThreadInteractionMode(_ mode: String) {
-        guard let thread = selectedThreadId else { return }
+    func setThreadInteractionMode(_ mode: String, secondary: Bool = false) {
+        guard let thread = secondary ? secondaryThreadId : selectedThreadId else { return }
         edit(thread, .setInteractionMode(mode: mode))
+    }
+
+    func setActiveThreadInteractionMode(_ mode: String) {
+        setThreadInteractionMode(mode, secondary: false)
     }
 
     func refreshActiveDiff() {

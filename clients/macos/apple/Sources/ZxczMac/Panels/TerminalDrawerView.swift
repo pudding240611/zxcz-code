@@ -14,7 +14,7 @@ struct TerminalDrawerView: View {
     private struct TerminalTab: Identifiable {
         let id = UUID()
         let title: String
-        let explicitTerminalId: String?
+        var explicitTerminalId: String?
         let controller: TerminalSessionController
         var attachedKey: String? = nil
     }
@@ -58,7 +58,11 @@ struct TerminalDrawerView: View {
                         .textSelection(.enabled)
                     Spacer(minLength: 8)
                     Button("Open Separate Terminal") {
-                        controller.openSeparateTerminal()
+                        let safeIdx = min(max(activeTabIndex, 0), max(tabs.count - 1, 0))
+                        if let newId = controller.openSeparateTerminal(), tabs.indices.contains(safeIdx) {
+                            tabs[safeIdx].explicitTerminalId = newId
+                            tabs[safeIdx].attachedKey = attachKey
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
@@ -186,7 +190,7 @@ struct TerminalDrawerView: View {
         .onChange(of: activeTabIndex) { _, newIdx in
             let safeIdx = min(max(newIdx, 0), max(tabs.count - 1, 0))
             if tabs.indices.contains(safeIdx), tabs[safeIdx].attachedKey != attachKey {
-                attachActiveTab(resume: tabs[safeIdx].attachedKey != nil || safeIdx == 0)
+                attachActiveTab(resume: true)
             }
         }
         .onChange(of: store.connectionState) { oldState, newState in
@@ -345,7 +349,16 @@ struct TerminalDrawerView: View {
         let targetThreadId = threadId
         removed.controller.detach()
         tabs.remove(at: index)
-        activeTabIndex = min(activeTabIndex, tabs.count - 1)
+        let nextIndex: Int
+        if index < activeTabIndex {
+            nextIndex = activeTabIndex - 1
+        } else {
+            nextIndex = min(activeTabIndex, tabs.count - 1)
+        }
+        activeTabIndex = nextIndex
+        if tabs.indices.contains(nextIndex), tabs[nextIndex].attachedKey != attachKey {
+            attachActiveTab(resume: true)
+        }
         Task {
             _ = try? await store.callRpc(
                 "terminal.close",

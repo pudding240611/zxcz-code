@@ -451,8 +451,8 @@ private struct WorkspaceSessionPane: View {
                         showTelemetryPopover = false
                         if isPrimary {
                             _ = store.selectThread(childId)
-                        } else {
-                            _ = store.selectSecondaryThread(childId)
+                        } else if store.selectSecondaryThread(childId, allowUnlisted: true) == nil {
+                            _ = store.selectThread(childId)
                         }
                     },
                     onOpenFamilySheet: {
@@ -607,23 +607,26 @@ private struct WorkspaceSessionPane: View {
             .disabled(!canAct)
             .help("Reasoning Effort")
 
-            let rMode = thread.runtimeMode ?? "full-access"
+            let rMode = thread.runtimeMode ?? store.preferredDefaultRuntimeMode
             Menu {
-                Button { store.setActiveThreadRuntimeMode("full-access") } label: {
+                Button { store.setThreadRuntimeMode("full-access", secondary: !isPrimary) } label: {
                     rMode == "full-access" ? Label("Full Access", systemImage: "checkmark") : Label("Full Access", systemImage: "lock.open")
                 }
-                Button { store.setActiveThreadRuntimeMode("auto-accept-edits") } label: {
+                Button { store.setThreadRuntimeMode("auto", secondary: !isPrimary) } label: {
+                    rMode == "auto" ? Label("Auto", systemImage: "checkmark") : Label("Auto", systemImage: "bolt.shield")
+                }
+                Button { store.setThreadRuntimeMode("auto-accept-edits", secondary: !isPrimary) } label: {
                     rMode == "auto-accept-edits" ? Label("Auto-Accept Edits", systemImage: "checkmark") : Label("Auto-Accept Edits", systemImage: "pencil.and.outline")
                 }
-                Button { store.setActiveThreadRuntimeMode("approval-required") } label: {
+                Button { store.setThreadRuntimeMode("approval-required", secondary: !isPrimary) } label: {
                     rMode == "approval-required" ? Label("Approval Required", systemImage: "checkmark") : Label("Approval Required", systemImage: "hand.raised")
                 }
             } label: {
                 HStack(spacing: 3) {
-                    Image(systemName: rMode == "full-access" ? "shield.lefthalf.filled" : "hand.raised")
+                    Image(systemName: Self.runtimeModeIcon(rMode))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                    Text(rMode == "full-access" ? "Full" : (rMode == "auto-accept-edits" ? "Auto" : "Ask"))
+                    Text(Self.runtimeModeLabel(rMode))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -636,6 +639,24 @@ private struct WorkspaceSessionPane: View {
             .fixedSize()
             .disabled(!canAct)
             .help("Runtime Permission Mode")
+        }
+    }
+
+    private static func runtimeModeLabel(_ mode: String) -> String {
+        switch mode {
+        case "full-access": return "Full"
+        case "auto": return "Auto"
+        case "auto-accept-edits": return "Edits"
+        default: return "Ask"
+        }
+    }
+
+    private static func runtimeModeIcon(_ mode: String) -> String {
+        switch mode {
+        case "full-access": return "shield.lefthalf.filled"
+        case "auto": return "bolt.shield"
+        case "auto-accept-edits": return "pencil.and.outline"
+        default: return "hand.raised"
         }
     }
 
@@ -750,8 +771,8 @@ private struct WorkspaceSessionPane: View {
                     onOpenChildThread: { childId in
                         if isPrimary {
                             _ = store.selectThread(childId)
-                        } else {
-                            _ = store.selectSecondaryThread(childId)
+                        } else if store.selectSecondaryThread(childId, allowUnlisted: true) == nil {
+                            _ = store.selectThread(childId)
                         }
                     },
                     onOpenFamilySheet: {
@@ -1252,11 +1273,11 @@ private struct WorkspaceSessionPane: View {
         let current = draft.text
         if current.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
             if item.command == "plan" {
-                store.setActiveThreadInteractionMode("plan")
+                store.setThreadInteractionMode("plan", secondary: !isPrimary)
                 if isPrimary { store.editDraft("", on: visit) } else { store.editSecondaryDraft("", on: visit) }
                 return
             } else if item.command == "build" {
-                store.setActiveThreadInteractionMode("default")
+                store.setThreadInteractionMode("default", secondary: !isPrimary)
                 if isPrimary { store.editDraft("", on: visit) } else { store.editSecondaryDraft("", on: visit) }
                 return
             }

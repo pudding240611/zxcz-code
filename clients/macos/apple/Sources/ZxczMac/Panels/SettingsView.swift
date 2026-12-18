@@ -110,8 +110,16 @@ struct SettingsView: View {
     @State private var providerActionError: String?
     @State private var renamingProjectId: String?
     @State private var renamingProjectTitle = ""
+    private struct PendingProjectDeletion {
+        let project: FfiProjectRow
+        let expectedThreadIds: [String]
+        let snapshotSequence: UInt64
+        let environmentId: String?
+        let connectionGeneration: UUID
+    }
+
     @State private var projectActionError: String?
-    @State private var projectToDelete: FfiProjectRow?
+    @State private var projectToDelete: PendingProjectDeletion?
     @State private var isRunningStorageCleanup = false
     @State private var storageCleanupMessage: String?
     @State private var profileToRemove: FfiServerProfile?
@@ -163,18 +171,17 @@ struct SettingsView: View {
         )) {
             Button("Cancel", role: .cancel) { projectToDelete = nil }
             Button("Delete", role: .destructive) {
-                if let p = projectToDelete {
+                if let pending = projectToDelete {
                     projectToDelete = nil
                     Task {
                         do {
-                            let expectedThreadIds = store.sidebar.threads.filter { $0.projectId == p.id }.map(\.id)
                             try await store.deleteProject(
-                                projectId: p.id,
+                                projectId: pending.project.id,
                                 force: true,
-                                expectedThreadIds: expectedThreadIds,
-                                snapshotSequence: store.sidebar.snapshotSequence,
-                                environmentId: store.activeProfile?.environmentId,
-                                on: store.connectionGeneration
+                                expectedThreadIds: pending.expectedThreadIds,
+                                snapshotSequence: pending.snapshotSequence,
+                                environmentId: pending.environmentId,
+                                on: pending.connectionGeneration
                             )
                         } catch {
                             projectActionError = error.localizedDescription
@@ -183,8 +190,8 @@ struct SettingsView: View {
                 }
             }
         } message: {
-            if let p = projectToDelete {
-                Text("Remove project \"\(p.title)\" and its threads from zxcz Code? Files on disk will remain untouched.")
+            if let pending = projectToDelete {
+                Text("Remove project \"\(pending.project.title)\" and its threads from zxcz Code? Files on disk will remain untouched.")
             }
         }
         .alert("Remove Saved Server?", isPresented: Binding(
@@ -1349,7 +1356,13 @@ struct SettingsView: View {
                                     .help("Copy Workspace Path")
 
                                     Button(role: .destructive) {
-                                        projectToDelete = project
+                                        projectToDelete = PendingProjectDeletion(
+                                            project: project,
+                                            expectedThreadIds: store.sidebar.threads.filter { $0.projectId == project.id }.map(\.id),
+                                            snapshotSequence: store.sidebar.snapshotSequence,
+                                            environmentId: store.activeProfile?.environmentId,
+                                            connectionGeneration: store.connectionGeneration
+                                        )
                                     } label: {
                                         Image(systemName: "trash")
                                             .foregroundStyle(.red.opacity(0.85))
