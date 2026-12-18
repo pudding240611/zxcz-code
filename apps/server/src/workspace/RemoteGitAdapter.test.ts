@@ -254,7 +254,7 @@ it("parses webcodex review_changes, read_git_log, and read_workspace_changes out
 });
 
 effectIt.effect(
-  "reads remote localStatus, commits, diffPreview (including untracked, metadataOnly, and commit), and new-file expansion with irreversible redaction",
+  "reads remote localStatus, commits, diffPreview (including untracked and metadataOnly), fails closed on selected commit diffs, and handles new-file expansion with irreversible redaction",
   () =>
     Effect.gen(function* () {
       const seenCalls: Array<{ tool: string; scope?: unknown }> = [];
@@ -461,11 +461,14 @@ effectIt.effect(
         expect(deferred?.sources[0]?.patchesDeferred).toBe(true);
         expect(deferred?.sources[0]?.files).toHaveLength(2);
 
-        const commitPreview = yield* readRemoteDiffPreviewIfRemote(
-          { cwd: fixture.placeholder, commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
-          { transport },
+        const commitErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder, commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+            { transport },
+          ),
         );
-        expect(commitPreview?.sources[0]?.kind).toBe("commit");
+        expect(commitErr._tag).toBe("VcsUnsupportedOperationError");
+        expect(commitErr.detail).toContain("not supported by this remote runner");
 
         const expandedNew = yield* readRemoteDiffFileContentsIfRemote(
           {
@@ -3736,5 +3739,120 @@ effectIt.effect(
         }).pipe(Effect.provide(fixture.layer)),
       );
       expect(err._tag).toBe("GitCommandError");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "fails closed for selected-commit diffs on remote runners (merge, root, single-parent, uppercase SHA, and per-file commit requests) without calling read_git_log or review_changes",
+  () =>
+    Effect.gen(function* () {
+      const mergeSha = "c62b5df321bfbefc15e8d5f06e4d0b1804782651";
+      const secondParentSha = "cda81fd6d9800000000000000000000000000000";
+      const rootSha = "1111111111111111111111111111111111111111";
+      const regularSha = "2222222222222222222222222222222222222222";
+      const seenTools: string[] = [];
+      const transport = makeMcpFetch((tool, args) => {
+        seenTools.push(tool);
+        if (tool === "read_git_log") {
+          const head = typeof args.head_commit === "string" ? args.head_commit : "";
+          if (head === mergeSha) {
+            // Reproduces webcodex v0.5.1 log order where log[1] is the second parent rather than first parent.
+            return {
+              text: [
+                "commits:",
+                "  [0]",
+                "    author_date: 2026-12-05T08:42:12Z",
+                `    hash: ${mergeSha}`,
+                "    subject: Merge branch 'feature'",
+                "  [1]",
+                "    author_date: 2026-12-05T08:41:00Z",
+                `    hash: ${secondParentSha}`,
+                "    subject: Feature commit",
+                "count: 2",
+                "truncated: false",
+              ].join("\n"),
+            };
+          }
+          if (head === rootSha) {
+            return {
+              text: [
+                "commits:",
+                "  [0]",
+                "    author_date: 2026-12-01T00:00:00Z",
+                `    hash: ${rootSha}`,
+                "    subject: Initial commit",
+                "count: 1",
+                "truncated: false",
+              ].join("\n"),
+            };
+          }
+          return {
+            text: [
+              "commits:",
+              "  [0]",
+              "    author_date: 2026-12-05T08:00:00Z",
+              `    hash: ${head}`,
+              "    subject: Regular commit",
+              "  [1]",
+              "    author_date: 2026-12-04T08:00:00Z",
+              `    hash: ${rootSha}`,
+              "    subject: Initial commit",
+              "count: 2",
+              "truncated: false",
+            ].join("\n"),
+          };
+        }
+        return {
+          text: [
+            "continuation: null",
+            "diff:",
+            "  has_more: false",
+            "  truncated: false",
+            "files:",
+          ].join("\n"),
+        };
+      });
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        for (const request of [
+          { cwd: fixture.placeholder, commitSha: mergeSha },
+          { cwd: fixture.placeholder, commitSha: rootSha },
+          { cwd: fixture.placeholder, commitSha: regularSha },
+          { cwd: fixture.placeholder, commitSha: mergeSha.toUpperCase() },
+          {
+            cwd: fixture.placeholder,
+            commitSha: mergeSha,
+            file: { path: "README.md", previousPath: null, sourceKind: "commit" as const },
+          },
+        ]) {
+          const err = yield* Effect.flip(readRemoteDiffPreviewIfRemote(request, { transport }));
+          expect(err._tag).toBe("VcsUnsupportedOperationError");
+          expect(err.detail).toBe("Selected commit diffs are not supported by this remote runner.");
+          expect(err.message).toContain("not supported by this remote runner");
+          expect(err.message).not.toContain(fixture.placeholder);
+        }
+
+        for (const invalidRequest of [
+          { cwd: fixture.placeholder, commitSha: "HEAD~1" },
+          {
+            cwd: fixture.placeholder,
+            file: { path: "README.md", previousPath: null, sourceKind: "commit" as const },
+          },
+          {
+            cwd: fixture.placeholder,
+            commitSha: mergeSha,
+            file: { path: "README.md", previousPath: null, sourceKind: "working-tree" as const },
+          },
+        ]) {
+          const err = yield* Effect.flip(
+            readRemoteDiffPreviewIfRemote(invalidRequest, { transport }),
+          );
+          expect(err._tag).toBe("GitCommandError");
+          expect(err.detail).toBe("Selected commit request is invalid.");
+        }
+
+        expect(seenTools).toEqual([]);
+      }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

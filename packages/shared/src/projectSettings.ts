@@ -258,6 +258,7 @@ export function resolveWorktreeCleanup(
       worktreeOnMerge: false,
       worktreeOnDelete: false,
       worktreeUnchanged: false,
+      worktreeMaxCount: null,
     };
   const {
     worktreeKeepWhen,
@@ -266,6 +267,7 @@ export function resolveWorktreeCleanup(
     worktreeOnMerge,
     worktreeOnDelete,
     worktreeUnchanged,
+    worktreeMaxCount,
   } = settings.storageCleanup;
   return {
     worktreeKeepWhen,
@@ -274,5 +276,6 @@ export function resolveWorktreeCleanup(
     worktreeOnMerge,
     worktreeOnDelete,
     worktreeUnchanged,
+    worktreeMaxCount,
   };
 }

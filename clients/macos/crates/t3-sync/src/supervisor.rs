@@ -19,7 +19,9 @@ use crate::config::{
     parse_resource_telemetry,
 };
 use crate::shell::{ShellStore, SidebarViewModel};
-use crate::thread::{CachedThreadSeed, ThreadDetailViewModel, ThreadStore, ThreadVisit};
+use crate::thread::{
+    CachedThreadSeed, ThreadDelta, ThreadDetailViewModel, ThreadStore, ThreadUpdate, ThreadVisit,
+};
 
 const COALESCE_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz UI push cap
 const CACHE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
@@ -89,6 +91,11 @@ pub enum SupervisorEvent {
         view: ThreadDetailViewModel,
         persist: Option<CachedThreadSeed>,
     },
+    ThreadDelta {
+        thread_id: String,
+        delta: ThreadDelta,
+        persist: Option<CachedThreadSeed>,
+    },
     ConfigUpdated {
         providers: Vec<ProviderCatalogEntry>,
         quota_accounts: Vec<QuotaAccountView>,
@@ -124,6 +131,21 @@ enum ControlMsg {
 }
 
 #[derive(Clone)]
+pub struct VisitTracker {
+    visits: [Arc<Mutex<u64>>; 2],
+}
+
+impl VisitTracker {
+    pub fn is_current(&self, visit_id: u64) -> bool {
+        visit_id != 0
+            && self
+                .visits
+                .iter()
+                .any(|clock| *clock.lock().unwrap_or_else(|e| e.into_inner()) == visit_id)
+    }
+}
+
+#[derive(Clone)]
 pub struct SupervisorHandle {
     tx: mpsc::Sender<ControlMsg>,
     visits: [Arc<Mutex<u64>>; 2],
@@ -134,6 +156,11 @@ pub struct SupervisorHandle {
 }
 
 impl SupervisorHandle {
+    pub fn visit_tracker(&self) -> VisitTracker {
+        VisitTracker {
+            visits: self.visits.clone(),
+        }
+    }
     pub async fn connection_state(&self) -> ConnectionState {
         self.state.read().await.clone()
     }
@@ -584,7 +611,7 @@ async fn run_supervisor(
                         if let Some(t) = slot.write().await.as_mut() {
                             t.mark_disconnected();
                         }
-                        publish_thread_view(slot, &ev_tx, false).await;
+                        publish_thread_update(slot, &ev_tx, false).await;
                     }
                 }
 
@@ -703,7 +730,7 @@ async fn apply_selection<S>(
     take_subscription: impl FnOnce() -> S,
 ) -> Option<S> {
     if !visit.is_current() { return None; }
-    let store = target.map(|(id, seed)| {
+    let mut store = target.map(|(id, seed)| {
         let mut store = match seed {
             Some(seed) => ThreadStore::from_cached(id, seed),
             None => ThreadStore::new(id),
@@ -711,7 +738,7 @@ async fn apply_selection<S>(
         store.visit = Some(visit.clone());
         store
     });
-    let view = store.as_ref().map(ThreadStore::view_model);
+    let view = store.as_mut().map(ThreadStore::take_snapshot_view);
     let mut slot = active_thread.write().await;
     let (previous, subscription) = visit.commit(|| {
         (std::mem::replace(&mut *slot, store), take_subscription())
@@ -757,15 +784,38 @@ async fn subscribe_shell_stream(
     Ok(stream)
 }
 
-async fn publish_thread_view(slot: &ThreadSlot, ev_tx: &mpsc::Sender<SupervisorEvent>, persist: bool) {
+async fn publish_thread_update(
+    slot: &ThreadSlot,
+    ev_tx: &mpsc::Sender<SupervisorEvent>,
+    persist: bool,
+) {
     let payload = {
-        let guard = slot.read().await;
-        guard.as_ref()
+        let mut guard = slot.write().await;
+        guard
+            .as_mut()
             .filter(|t| t.visit.as_ref().is_some_and(ThreadVisit::is_current))
-            .map(|t| SupervisorEvent::ThreadUpdated {
-                thread_id: t.thread_id().to_string(),
-                view: t.view_model(),
-                persist: if persist { build_cached_seed(t) } else { None },
+            .and_then(|t| {
+                let seed = if persist { build_cached_seed(t) } else { None };
+                match t.take_update() {
+                    Some(ThreadUpdate::Snapshot(view)) => Some(SupervisorEvent::ThreadUpdated {
+                        thread_id: t.thread_id().to_string(),
+                        view,
+                        persist: seed,
+                    }),
+                    Some(ThreadUpdate::Delta(delta)) => Some(SupervisorEvent::ThreadDelta {
+                        thread_id: t.thread_id().to_string(),
+                        delta,
+                        persist: seed,
+                    }),
+                    None => seed.map(|seed| SupervisorEvent::ThreadDelta {
+                        thread_id: t.thread_id().to_string(),
+                        delta: ThreadDelta::empty(
+                            t.visit.as_ref().map_or(0, ThreadVisit::id),
+                            t.thread_id().to_string(),
+                        ),
+                        persist: Some(seed),
+                    }),
+                }
             })
     };
     if let Some(payload) = payload {
@@ -789,6 +839,9 @@ async fn subscribe_thread_stream(
             return Ok(());
         };
         store.mark_synchronizing();
+        if force_full {
+            store.mark_needs_full_snapshot();
+        }
         let after_sequence = if force_full {
             None
         } else {
@@ -796,7 +849,7 @@ async fn subscribe_thread_stream(
         };
         (store.thread_id().to_string(), after_sequence, visit)
     };
-    publish_thread_view(active_thread, ev_tx, false).await;
+    publish_thread_update(active_thread, ev_tx, false).await;
     if !visit.is_current() {
         return Ok(());
     }
@@ -832,7 +885,7 @@ impl<'a> ThreadSubscription<'a> {
     }
 
     async fn flush(&self, ev_tx: &mpsc::Sender<SupervisorEvent>, persist: bool) {
-        publish_thread_view(self.slot, ev_tx, persist).await;
+        publish_thread_update(self.slot, ev_tx, persist).await;
     }
 
     async fn interrupt(&mut self) {
@@ -965,6 +1018,8 @@ async fn run_connected_session(
                 for thread in [&mut primary, &mut secondary] {
                     if thread.needs_persist {
                         thread.needs_persist = false;
+                        thread.dirty = false;
+                        thread.persist_now = false;
                         thread.flush(ev_tx, true).await;
                     }
                 }
@@ -1327,5 +1382,106 @@ mod shutdown_tests {
         let (reply, received) = oneshot::channel();
         drop(received);
         complete_rpc(&mut shutdown, reply, async { panic!("cancelled work started") }).await;
+    }
+
+    #[tokio::test]
+    async fn thread_subscription_flush_emits_snapshots_on_open_and_resync_and_deltas_on_stream() {
+        use serde_json::json;
+
+        let (tx, _rx) = mpsc::channel(4);
+        let (shutdown_tx, _keep) = watch::channel(false);
+        let handle = SupervisorHandle {
+            tx, visits: Default::default(), shutdown_tx,
+            state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
+            shell: Arc::new(RwLock::new(ShellStore::new())),
+            threads: Default::default(),
+        };
+        let tracker = handle.visit_tracker();
+        let (events, mut out) = mpsc::channel(8);
+        let visit = handle.reserve_thread_visit();
+        let secondary = handle.reserve_secondary_visit();
+        assert!(tracker.is_current(visit.id()) && tracker.is_current(secondary.id()));
+
+        apply_selection(&handle.threads[PRIMARY], &events, &visit, Some(("t1".into(), None)), || ()).await.unwrap();
+        let Some(SupervisorEvent::ThreadUpdated { mut view, persist, .. }) = out.recv().await else {
+            panic!("expected full snapshot on open");
+        };
+        assert!(persist.is_none());
+        assert_eq!(view, handle.active_thread_view().await.unwrap());
+
+        let sub = ThreadSubscription::new(&handle.threads[PRIMARY]);
+        let apply_raw = |store: &mut ThreadStore, frame: Value| {
+            let raw = RawValue::from_string(frame.to_string()).unwrap();
+            store.apply_stream_item(ThreadStreamItem::from_raw(raw).unwrap()).unwrap();
+        };
+        let ev = |seq: u64, kind: &str, payload: Value| json!({
+            "kind": "event", "sequence": seq,
+            "event": { "type": kind, "threadId": "t1", "occurredAt": "2026-12-09T00:00:01Z", "payload": payload }
+        });
+        let initial_proj = json!({
+            "thread": { "id": "t1", "title": "Flush Test" },
+            "runs": [{ "id": "r1", "status": "running" }],
+            "visibleTurnItems": [],
+            "updatedAt": "2026-12-09T00:00:00Z"
+        });
+
+        // Initial server snapshot flushes as a full snapshot.
+        apply_raw(handle.threads[PRIMARY].write().await.as_mut().unwrap(),
+            json!({ "kind": "snapshot", "snapshotSequence": 1, "projection": initial_proj, "hasMoreHistory": false }));
+        sub.flush(&events, false).await;
+        let Some(SupervisorEvent::ThreadUpdated { view: snap_view, .. }) = out.recv().await else {
+            panic!("expected full snapshot after initial server snapshot");
+        };
+        view = snap_view;
+        assert_eq!(view, handle.active_thread_view().await.unwrap());
+
+        // New row flushes as a delta upsert.
+        apply_raw(handle.threads[PRIMARY].write().await.as_mut().unwrap(),
+            ev(2, "turn-item.updated", json!({ "id": "m1", "threadId": "t1", "runId": "r1", "ordinal": 1, "type": "assistant_message", "text": "Hel", "streaming": true, "updatedAt": "t1" })));
+        sub.flush(&events, false).await;
+        let Some(SupervisorEvent::ThreadDelta { delta, persist, .. }) = out.recv().await else { panic!("expected delta") };
+        assert!(persist.is_none() && delta.upserts.len() == 1 && view.apply_delta(&delta));
+        assert_eq!(view, handle.active_thread_view().await.unwrap());
+
+        // Coalesced text appends flush as a single delta-encoded text_append.
+        {
+            let mut guard = handle.threads[PRIMARY].write().await;
+            let store = guard.as_mut().unwrap();
+            apply_raw(store, ev(3, "turn-item.updated", json!({ "id": "m1", "threadId": "t1", "runId": "r1", "ordinal": 1, "type": "assistant_message", "text": "Hello", "streaming": true, "updatedAt": "t2" })));
+            apply_raw(store, ev(4, "turn-item.updated", json!({ "id": "m1", "threadId": "t1", "runId": "r1", "ordinal": 1, "type": "assistant_message", "text": "Hello!", "streaming": false, "updatedAt": "t3" })));
+        }
+        sub.flush(&events, false).await;
+        let Some(SupervisorEvent::ThreadDelta { delta, .. }) = out.recv().await else { panic!("expected delta") };
+        assert!(delta.upserts.is_empty() && delta.text_appends.len() == 1);
+        assert_eq!(delta.text_appends[0].text_append.as_deref(), Some("lo!"));
+        assert_eq!(delta.metadata.as_ref().unwrap().latest_run_output_chars, 6);
+        assert!(view.apply_delta(&delta) && view == handle.active_thread_view().await.unwrap());
+
+        // Persist-only flush emits an empty delta carrying the cached seed.
+        sub.flush(&events, true).await;
+        let Some(SupervisorEvent::ThreadDelta { delta, persist, .. }) = out.recv().await else { panic!("expected persist delta") };
+        assert!(delta.is_empty() && persist.unwrap().sequence == 4);
+
+        // Rollback emits a removal delta.
+        apply_raw(handle.threads[PRIMARY].write().await.as_mut().unwrap(),
+            ev(5, "run.updated", json!({ "id": "r1", "status": "rolled_back" })));
+        sub.flush(&events, false).await;
+        let Some(SupervisorEvent::ThreadDelta { delta, .. }) = out.recv().await else { panic!("expected removal delta") };
+        assert_eq!(delta.removed_item_ids, vec!["m1".to_string()]);
+        assert!(view.apply_delta(&delta) && view == handle.active_thread_view().await.unwrap());
+
+        // Resync snapshot emits a full snapshot again.
+        apply_raw(handle.threads[PRIMARY].write().await.as_mut().unwrap(),
+            json!({ "kind": "snapshot", "snapshotSequence": 10, "projection": initial_proj, "hasMoreHistory": false }));
+        sub.flush(&events, true).await;
+        let Some(SupervisorEvent::ThreadUpdated { view: resync_view, persist, .. }) = out.recv().await else {
+            panic!("expected full snapshot on resync");
+        };
+        assert_eq!(persist.unwrap().sequence, 10);
+        assert_eq!(resync_view, handle.active_thread_view().await.unwrap());
+
+        // Switching primary retires old primary visit while keeping secondary visit current.
+        let next_primary = handle.reserve_thread_visit();
+        assert!(!tracker.is_current(visit.id()) && tracker.is_current(next_primary.id()) && tracker.is_current(secondary.id()));
     }
 }

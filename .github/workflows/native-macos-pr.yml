@@ -70,6 +70,16 @@ jobs:
             Sources/ZxczMac/App/RunSpeedTracker.swift \
             Tests/PendingImageAttachment/main.swift -o "$RUNNER_TEMP/pending-attachment-check"
           "$RUNNER_TEMP/pending-attachment-check"
+          swiftc -swift-version 5 Sources/ZxczMac/App/SidebarGrouping.swift \
+            Sources/ZxczMac/Panels/ServerSettingsSnapshot.swift \
+            Sources/ZxczMac/App/RunSpeedTracker.swift \
+            Tests/RenderMemoization/main.swift -framework CoreFoundation \
+            -o "$RUNNER_TEMP/render-memoization-check"
+          "$RUNNER_TEMP/render-memoization-check"
+          swiftc -swift-version 5 Sources/ZxczMac/App/ThreadRowDeltaStore.swift \
+            Tests/ThreadDelta/main.swift -framework CoreFoundation \
+            -o "$RUNNER_TEMP/thread-delta-check"
+          "$RUNNER_TEMP/thread-delta-check"
 
       - name: Test AppKit command palette keyboard handling
         working-directory: clients/macos/apple
@@ -121,10 +131,12 @@ jobs:
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -liconv -lz \
             "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
-            "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/WorkbenchSession.swift" \
+            "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/SidebarGrouping.swift" \
+            "$s/App/ThreadRowDeltaStore.swift" "$s/App/WorkbenchSession.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
             "$s/Composer/PendingImageAttachment.swift" "$s/Diff/ThreadCheckoutResolver.swift" \
-            "$s/Diff/ThreadDiffState.swift" "$s/Platform/LoginKeychainStore.swift" \
+            "$s/Diff/ThreadDiffState.swift" "$s/Panels/ServerSettingsSnapshot.swift" \
+            "$s/Platform/LoginKeychainStore.swift" \
             "$s/Transcript/UserInputAnswerState.swift" \
             Tests/Support/MemoryKeychain.swift Tests/ClientConnection/main.swift \
             -o "$RUNNER_TEMP/native-connection-check"

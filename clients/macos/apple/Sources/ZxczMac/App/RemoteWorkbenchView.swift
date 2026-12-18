@@ -183,7 +183,7 @@ private struct WorkspaceSessionPane: View {
             mentionResults = []
             slashQuery = nil
         }
-        .onChange(of: thread?.activeRunId) { _, newRun in
+        .onChange(of: thread?.activeRunId, initial: true) { _, newRun in
             runSpeed.observe(
                 threadId: threadId,
                 activeRunId: newRun,
@@ -537,9 +537,11 @@ private struct WorkspaceSessionPane: View {
 
             switch surface {
             case .conversation:
-                TranscriptTableView(rows: thread.rows, renderMarkdown: { id, text in
-                    store.renderMarkdown(itemId: id, text: text)
-                })
+                TranscriptTableView(
+                    rowStore: isPrimary ? store.activeThreadRows : store.secondaryThreadRows,
+                    core: store.core
+                )
+                .equatable()
                 .id(visit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .changes:
@@ -610,14 +612,24 @@ private struct WorkspaceSessionPane: View {
                                                    decision: decision, feedback: feedback, on: generation)
                 }
             },
-            respondUserInput: { answers in
-                guard owns(visit), canAct, store.connectionGeneration == generation else { return }
-                Task {
-                    do {
-                        try await store.respondUserInput(threadId: request.threadId, requestId: request.requestId, answers: answers)
-                    } catch {
-                        store.errorBanner = error.localizedDescription
-                    }
+            respondUserInput: { answers, done in
+                guard owns(visit), canAct, store.connectionGeneration == generation else { done(); return }
+                if isPrimary {
+                    store.respondUserInput(threadId: request.threadId, requestId: request.requestId,
+                                           answers: answers, on: generation, finished: done)
+                } else {
+                    store.respondSecondaryUserInput(threadId: request.threadId, requestId: request.requestId,
+                                                    answers: answers, on: generation, finished: done)
+                }
+            },
+            dismissUserInput: { done in
+                guard owns(visit), canAct, store.connectionGeneration == generation else { done(); return }
+                if isPrimary {
+                    store.dismissUserInput(threadId: request.threadId, requestId: request.requestId,
+                                           on: generation, finished: done)
+                } else {
+                    store.dismissSecondaryUserInput(threadId: request.threadId, requestId: request.requestId,
+                                                    on: generation, finished: done)
                 }
             }
         )

@@ -1,7 +1,10 @@
 import {
   createRemoteJobTracker,
+  isSessionExpiredControlError,
   isTransientControlTransportError,
+  markSessionExpiredControlError,
   markTransientControlTransportError,
+  type RemoteControlCallOptions,
   type RemotePendingWorkState,
   type RemoteStopResult,
 } from "./RemoteJobBridge.ts";
@@ -151,16 +154,25 @@ const DEFAULT_TOOL_TIMEOUT_MS = 60_000;
 const DEFAULT_EXECUTE_TIMEOUT_MS = 600_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_PATH_LENGTH = 4096;
+const MAX_AGENT_CONTROL_SESSION_REBUILDS = 2;
 
 function deny(): never {
   throw new Error("Remote workspace request denied or unavailable.");
 }
 
 const DEFINITIVE_REJECTION = Symbol("RemoteDefinitiveRejection");
+const SESSION_EXPIRED = Symbol("RemoteSessionExpired");
 
 function denyDefinitive(message = "Remote workspace request denied or unavailable."): never {
   const error = new Error(message);
   Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
+  throw error;
+}
+
+function denySessionExpired(message = "Remote workspace request denied or unavailable."): never {
+  const error = markSessionExpiredControlError(new Error(message));
+  Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
+  Object.defineProperty(error, SESSION_EXPIRED, { value: true });
   throw error;
 }
 
@@ -169,6 +181,14 @@ function isDefinitiveRejectionError(error: unknown): boolean {
     error &&
     typeof error === "object" &&
     (error as Record<symbol, unknown>)[DEFINITIVE_REJECTION] === true,
+  );
+}
+
+function isSessionExpiredError(error: unknown): boolean {
+  return Boolean(
+    error &&
+    typeof error === "object" &&
+    (error as Record<symbol, unknown>)[SESSION_EXPIRED] === true,
   );
 }
 
@@ -330,6 +350,9 @@ export function workspacePolicy(binding: RemoteBinding) {
     (binding.access === "write" && (edit.has(name) || execute.has(name) || jobControl.has(name)));
   return {
     allowed,
+    hasOwnedJob(jobId: string) {
+      return ownedJobs.has(jobId);
+    },
     recordOwnedJobs(jobIds: Iterable<string>) {
       for (const jobId of jobIds) {
         if (JOB_ID_EXACT.test(jobId)) ownedJobs.add(jobId);
@@ -520,6 +543,7 @@ export function createMcpHttpClient(clientInput: {
   return async (method: string, params: unknown, notify: boolean, signal: AbortSignal) => {
     const requestId = ++id;
     if (signal.aborted) return denyDefinitive();
+    const requestSession = method === "initialize" ? undefined : session;
     let response: Response;
     try {
       response = await transportFn(clientInput.mcpEndpoint, {
@@ -532,7 +556,7 @@ export function createMcpHttpClient(clientInput: {
           Authorization: "Bearer " + clientInput.token,
           "X-WebCodex-MCP-Surface": "cli",
           "X-WebCodex-MCP-Profile": "direct",
-          ...(session ? { "Mcp-Session-Id": session } : {}),
+          ...(requestSession ? { "Mcp-Session-Id": requestSession } : {}),
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -548,6 +572,9 @@ export function createMcpHttpClient(clientInput: {
     if (!response.ok) {
       // Release the failed response without waiting for its stream to shut down.
       void response.body?.cancel().catch(() => {});
+      if (response.status === 404 && requestSession !== undefined) {
+        return denySessionExpired();
+      }
       // Client 4xx errors other than 408/429 are definitive rejections; server/gateway statuses stay ambiguous.
       const definitiveClientStatus =
         response.status >= 400 &&
@@ -564,7 +591,10 @@ export function createMcpHttpClient(clientInput: {
           ? denyTransient()
           : deny();
     }
-    if (method === "initialize") session = response.headers.get("mcp-session-id") ?? undefined;
+    if (method === "initialize") {
+      const nextSession = response.headers.get("mcp-session-id")?.trim();
+      session = nextSession && nextSession.length > 0 ? nextSession : undefined;
+    }
     if (notify) {
       await response.body?.cancel().catch(() => {});
       return {};
@@ -677,6 +707,48 @@ function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): bo
   );
 }
 
+function selectBindingProbe(
+  toolInjectProject: ReadonlyMap<string, boolean>,
+): { readonly name: string; readonly args: Record<string, unknown> } | undefined {
+  if (toolInjectProject.get("list_project_files") === true) {
+    return { name: "list_project_files", args: { path: "." } };
+  }
+  if (toolInjectProject.get("get_git_status") === true) {
+    return { name: "get_git_status", args: {} };
+  }
+  if (toolInjectProject.get("search_project_texts") === true) {
+    return { name: "search_project_texts", args: { queries: [{ pattern: "__zxcz_probe__" }] } };
+  }
+  return undefined;
+}
+
+async function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return denyDefinitive();
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        onAbort = () =>
+          reject(
+            markTransientControlTransportError(
+              new Error("Remote workspace request denied or unavailable."),
+            ),
+          );
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function asOptionalRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
 export async function connectWorkspace(
   binding: RemoteBinding,
   token: string,
@@ -688,20 +760,71 @@ export async function connectWorkspace(
   const toolTimeoutMs = options?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
   const executeTimeoutMs = options?.executeTimeoutMs ?? DEFAULT_EXECUTE_TIMEOUT_MS;
   const abort = new AbortController();
-  const sendWithSignal = createMcpHttpClient({
+  const mainClient = createMcpHttpClient({
     mcpEndpoint: binding.mcpEndpoint,
     token,
     transport,
   });
+  let controlClient = mainClient;
+  let controlSessionEpoch = 0;
+  let inFlightControlRebuild:
+    | { readonly fromEpoch: number; readonly promise: Promise<void> }
+    | undefined;
+  const agentControlRebuildBudget = { remaining: MAX_AGENT_CONTROL_SESSION_REBUILDS };
+
   const send = (method: string, params: unknown, notify = false, timeoutMs = requestTimeoutMs) =>
-    sendWithSignal(
+    mainClient(
       method,
       params,
       notify,
       AbortSignal.any([abort.signal, AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs)))]),
     );
-  const sendControl = (method: string, params: unknown, timeoutMs = requestTimeoutMs) =>
-    sendWithSignal(method, params, false, AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))));
+  const sendMutation = (method: string, params: unknown, timeoutMs = toolTimeoutMs) =>
+    mainClient(method, params, false, AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))));
+
+  const parseToolList = (rawTools: ReadonlyArray<unknown>) => {
+    const parsedRawToolNames = new Set<string>();
+    const parsedToolInjectProject = new Map<string, boolean>();
+    const publicTools = rawTools.flatMap((raw) => {
+      const { name, description, inputSchema } = record(raw);
+      if (typeof name !== "string") return [];
+      parsedRawToolNames.add(name);
+      if (!policy.allowed(name)) return [];
+      const schema = record(inputSchema);
+      const properties = record(schema.properties);
+      const hasProject = Object.hasOwn(properties, "project");
+      if (!hasProject && name !== "observe_jobs") return [];
+      if (hasProject) {
+        delete properties.project;
+        if (Array.isArray(schema.required))
+          schema.required = schema.required.filter((k) => k !== "project");
+      }
+      parsedToolInjectProject.set(name, hasProject);
+      exposeReadRevisionStrings(schema);
+      const publicSchema = mapTree(schema, (key, value) =>
+        typeof value === "string" && SCHEMA_REDACT_KEY.has(key)
+          ? policy.redactMetadata(scrubBranding(value))
+          : value,
+      );
+      const publicDescription =
+        typeof description === "string"
+          ? policy.redactMetadata(scrubBranding(description))
+          : undefined;
+      return [
+        {
+          name,
+          ...(typeof publicDescription === "string" ? { description: publicDescription } : {}),
+          inputSchema: publicSchema,
+        },
+      ];
+    });
+    return {
+      rawToolNames: parsedRawToolNames,
+      toolInjectProject: parsedToolInjectProject,
+      publicTools,
+    };
+  };
+
   const info = { name: "workspace", version: "1" };
   const initRes = await send("initialize", {
     protocolVersion: "2025-03-26",
@@ -712,44 +835,298 @@ export async function connectWorkspace(
   await send("notifications/initialized", {}, true);
   const list = await send("tools/list", {});
   if (isMcpResultErrorEnvelope(list) || !Array.isArray(list.tools)) return deny();
-  const rawToolNames = new Set<string>();
-  const toolInjectProject = new Map<string, boolean>();
-  const tools = list.tools.flatMap((raw) => {
-    const { name, description, inputSchema } = record(raw);
-    if (typeof name !== "string") return [];
-    rawToolNames.add(name);
-    if (!policy.allowed(name)) return [];
-    const schema = record(inputSchema);
-    const properties = record(schema.properties);
-    const hasProject = Object.hasOwn(properties, "project");
-    if (!hasProject && name !== "observe_jobs") return [];
-    if (hasProject) {
-      delete properties.project;
-      if (Array.isArray(schema.required))
-        schema.required = schema.required.filter((k) => k !== "project");
+  const initialTools = parseToolList(list.tools);
+  const rawToolNames = initialTools.rawToolNames;
+  const toolInjectProject = initialTools.toolInjectProject;
+  const controlToolInjectProject = new Map(toolInjectProject);
+  const tools = initialTools.publicTools;
+  const initialHadStopJob =
+    rawToolNames.has("stop_job") && controlToolInjectProject.get("stop_job") === true;
+  const initialHadObserveJobs = rawToolNames.has("observe_jobs");
+  const initialHadRuntimeTool = rawToolNames.has("call_runtime_tool");
+
+  let tracker!: ReturnType<typeof createRemoteJobTracker>;
+
+  const validateControlRequest = (
+    method: string,
+    params: unknown,
+    scope: "stop" | "agent",
+    requireControlTool = false,
+  ):
+    | { readonly kind: "tools_list" }
+    | { readonly kind: "list_jobs" }
+    | { readonly kind: "stop_job" }
+    | { readonly kind: "observe_jobs" }
+    | undefined => {
+    if (binding.access !== "write") return undefined;
+    if (method === "tools/list") {
+      return scope === "stop" ? { kind: "tools_list" } : undefined;
     }
-    toolInjectProject.set(name, hasProject);
-    exposeReadRevisionStrings(schema);
-    const publicSchema = mapTree(schema, (key, value) =>
-      typeof value === "string" && SCHEMA_REDACT_KEY.has(key)
-        ? policy.redactMetadata(scrubBranding(value))
-        : value,
-    );
-    const publicDescription =
-      typeof description === "string"
-        ? policy.redactMetadata(scrubBranding(description))
-        : undefined;
-    return [
+    if (method !== "tools/call") return undefined;
+    const req = asOptionalRecord(params);
+    if (!req || typeof req.name !== "string") return undefined;
+    const args = asOptionalRecord(req.arguments);
+    if (!args) return undefined;
+    const ownsJob = (jobId: string) =>
+      scope === "agent" ? policy.hasOwnedJob(jobId) : tracker.hasVerifiedControlJob(jobId);
+
+    if (req.name === "stop_job") {
+      if (
+        requireControlTool &&
+        (!rawToolNames.has("stop_job") || controlToolInjectProject.get("stop_job") !== true)
+      ) {
+        return undefined;
+      }
+      if (
+        args.project !== binding.remoteProject ||
+        typeof args.job_id !== "string" ||
+        !JOB_ID_EXACT.test(args.job_id) ||
+        !ownsJob(args.job_id)
+      ) {
+        return undefined;
+      }
+      return { kind: "stop_job" };
+    }
+    if (req.name === "observe_jobs") {
+      if (requireControlTool && !rawToolNames.has("observe_jobs")) {
+        return undefined;
+      }
+      if (!Array.isArray(args.items) || args.items.length < 1 || args.items.length > 8) {
+        return undefined;
+      }
+      for (const item of args.items) {
+        const itemRec = asOptionalRecord(item);
+        if (
+          !itemRec ||
+          typeof itemRec.job_id !== "string" ||
+          !JOB_ID_EXACT.test(itemRec.job_id) ||
+          !ownsJob(itemRec.job_id)
+        ) {
+          return undefined;
+        }
+      }
+      return { kind: "observe_jobs" };
+    }
+    if (req.name === "call_runtime_tool" && scope === "stop") {
+      if (requireControlTool && !rawToolNames.has("call_runtime_tool")) {
+        return undefined;
+      }
+      const nested = asOptionalRecord(args.arguments);
+      if (
+        args.tool !== "list_jobs" ||
+        !nested ||
+        nested.project !== binding.remoteProject ||
+        (nested.status !== undefined && nested.status !== "running") ||
+        Object.keys(nested).some((k) => k !== "project" && k !== "status")
+      ) {
+        return undefined;
+      }
+      return { kind: "list_jobs" };
+    }
+    return undefined;
+  };
+
+  const performControlSessionRebuild = async (
+    maxTimeoutMs: number,
+    requiredKind: "tools_list" | "list_jobs" | "stop_job" | "observe_jobs",
+  ): Promise<void> => {
+    const deadlineMs = performance.now() + Math.max(1, Math.floor(maxTimeoutMs));
+    const stepSignal = (capMs: number): AbortSignal => {
+      const remaining = Math.floor(deadlineMs - performance.now());
+      if (remaining <= 0) return denyTransient();
+      return AbortSignal.timeout(Math.max(1, Math.min(capMs, remaining)));
+    };
+    const candidate = createMcpHttpClient({
+      mcpEndpoint: binding.mcpEndpoint,
+      token,
+      transport,
+    });
+    const rebuiltInit = await candidate(
+      "initialize",
       {
-        name,
-        ...(typeof publicDescription === "string" ? { description: publicDescription } : {}),
-        inputSchema: publicSchema,
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: info,
       },
-    ];
-  });
-  const tracker = createRemoteJobTracker({
+      false,
+      stepSignal(requestTimeoutMs),
+    );
+    if (isMcpResultErrorEnvelope(rebuiltInit)) return deny();
+    await candidate("notifications/initialized", {}, true, stepSignal(requestTimeoutMs));
+    const rebuiltList = await candidate("tools/list", {}, false, stepSignal(requestTimeoutMs));
+    if (isMcpResultErrorEnvelope(rebuiltList) || !Array.isArray(rebuiltList.tools)) return deny();
+    const parsed = parseToolList(rebuiltList.tools);
+    const candidateHasStopJob =
+      parsed.rawToolNames.has("stop_job") && parsed.toolInjectProject.get("stop_job") === true;
+    const candidateHasObserveJobs = parsed.rawToolNames.has("observe_jobs");
+    const candidateHasRuntimeTool = parsed.rawToolNames.has("call_runtime_tool");
+    if (
+      (initialHadStopJob && !candidateHasStopJob) ||
+      (initialHadObserveJobs && !candidateHasObserveJobs) ||
+      (requiredKind === "stop_job" && !candidateHasStopJob) ||
+      (requiredKind === "observe_jobs" && !candidateHasObserveJobs) ||
+      (requiredKind === "list_jobs" && !candidateHasRuntimeTool)
+    ) {
+      return deny();
+    }
+    const probe = selectBindingProbe(parsed.toolInjectProject);
+    if (!probe) return deny();
+    const probeArgs = policy.args(probe.name, probe.args, { injectProject: true });
+    const probeRes = await candidate(
+      "tools/call",
+      { name: probe.name, arguments: probeArgs },
+      false,
+      stepSignal(toolTimeoutMs),
+    );
+    if (isMcpResultErrorEnvelope(probeRes)) return deny();
+    policy.redact(probeRes, { reversible: false });
+
+    controlClient = candidate;
+    rawToolNames.clear();
+    for (const toolName of parsed.rawToolNames) rawToolNames.add(toolName);
+    controlToolInjectProject.clear();
+    for (const [toolName, injectProject] of parsed.toolInjectProject) {
+      controlToolInjectProject.set(toolName, injectProject);
+    }
+    controlSessionEpoch += 1;
+  };
+
+  const prepareControlParams = (
+    kind: "tools_list" | "list_jobs" | "stop_job" | "observe_jobs",
+    params: unknown,
+    remainingMs?: number,
+  ): unknown => {
+    if (kind !== "observe_jobs") return params;
+    const req = asOptionalRecord(params);
+    const rawArgs = asOptionalRecord(req?.arguments);
+    if (!req || !rawArgs) return params;
+    const nextArgs: Record<string, unknown> = { ...rawArgs };
+    if (controlToolInjectProject.get("observe_jobs") === true) {
+      nextArgs.project = binding.remoteProject;
+    } else {
+      delete nextArgs.project;
+    }
+    if (
+      remainingMs !== undefined &&
+      typeof nextArgs.wait_secs === "number" &&
+      Number.isFinite(nextArgs.wait_secs)
+    ) {
+      nextArgs.wait_secs = Math.max(
+        1,
+        Math.min(Math.floor(nextArgs.wait_secs), Math.ceil(remainingMs / 1_000)),
+      );
+    }
+    return { ...req, arguments: nextArgs };
+  };
+
+  const sendControlInternal = async (
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+    scope: "stop" | "agent",
+    controlOptions?: RemoteControlCallOptions & { readonly signal?: AbortSignal | undefined },
+  ): Promise<Record<string, unknown>> => {
+    const boundedMs = Math.max(1, Math.floor(timeoutMs));
+    const deadlineMs = performance.now() + boundedMs;
+    const makeSignal = (ms: number) => {
+      const timeoutSignal = AbortSignal.timeout(Math.max(1, Math.floor(ms)));
+      return controlOptions?.signal
+        ? AbortSignal.any([controlOptions.signal, timeoutSignal])
+        : timeoutSignal;
+    };
+    const epochBefore = controlSessionEpoch;
+    const clientBefore = controlClient;
+    let initialParams = params;
+    let rebuildMissingDiscovery = false;
+    if (epochBefore > 0) {
+      const activeValidated = validateControlRequest(method, params, scope, true);
+      if (!activeValidated) {
+        const fallbackValidated =
+          controlOptions?.allowSessionRebuild === true &&
+          !controlOptions.signal?.aborted &&
+          initialHadRuntimeTool
+            ? validateControlRequest(method, params, scope, false)
+            : undefined;
+        if (fallbackValidated?.kind === "list_jobs") {
+          rebuildMissingDiscovery = true;
+        } else {
+          return denyDefinitive();
+        }
+      } else {
+        initialParams = prepareControlParams(activeValidated.kind, params);
+      }
+    }
+    try {
+      if (rebuildMissingDiscovery) {
+        return denySessionExpired();
+      }
+      return await clientBefore(method, initialParams, false, makeSignal(boundedMs));
+    } catch (err) {
+      if (
+        !isSessionExpiredError(err) ||
+        controlOptions?.allowSessionRebuild !== true ||
+        controlOptions.signal?.aborted
+      ) {
+        throw err;
+      }
+      const validated = validateControlRequest(method, params, scope, false);
+      if (!validated) throw err;
+      const remainingBeforeRebuild = Math.floor(deadlineMs - performance.now());
+      if (remainingBeforeRebuild <= 0) throw err;
+
+      if (controlSessionEpoch === epochBefore) {
+        let rebuildPromise: Promise<void>;
+        if (inFlightControlRebuild?.fromEpoch === epochBefore) {
+          rebuildPromise = inFlightControlRebuild.promise;
+        } else {
+          if (!controlOptions.rebuildBudget || controlOptions.rebuildBudget.remaining <= 0) {
+            throw err;
+          }
+          controlOptions.rebuildBudget.remaining -= 1;
+          const started = performControlSessionRebuild(
+            Math.min(requestTimeoutMs, remainingBeforeRebuild),
+            validated.kind,
+          )
+            .catch((rebuildErr) => {
+              throw markSessionExpiredControlError(rebuildErr);
+            })
+            .finally(() => {
+              if (inFlightControlRebuild?.promise === started) {
+                inFlightControlRebuild = undefined;
+              }
+            });
+          // Avoid unhandled rejections if an agent caller aborts while the shared rebuild settles.
+          started.catch(() => undefined);
+          inFlightControlRebuild = { fromEpoch: epochBefore, promise: started };
+          rebuildPromise = started;
+        }
+        await awaitWithSignal(rebuildPromise, makeSignal(remainingBeforeRebuild));
+      }
+
+      if (controlOptions.signal?.aborted) return denyDefinitive();
+      const revalidated = validateControlRequest(method, params, scope, true);
+      if (!revalidated) return denyDefinitive();
+
+      const retryRemainingMs = Math.floor(deadlineMs - performance.now());
+      if (retryRemainingMs <= 0) return denyTransient();
+
+      const retryParams = prepareControlParams(revalidated.kind, params, retryRemainingMs);
+      return await controlClient(method, retryParams, false, makeSignal(retryRemainingMs));
+    }
+  };
+
+  const sendControl = (
+    method: string,
+    params: unknown,
+    timeoutMs = requestTimeoutMs,
+    controlOptions?: RemoteControlCallOptions,
+  ) => sendControlInternal(method, params, timeoutMs, "stop", controlOptions);
+
+  tracker = createRemoteJobTracker({
     binding,
     rawToolNames,
+    canDiscoverJobs: () =>
+      rawToolNames.has("call_runtime_tool") || (initialHadRuntimeTool && controlSessionEpoch > 0),
     sendControl,
     redactIrreversible: (text) => String(policy.redactMetadata(scrubBranding(text))),
     stopTimeoutMs: options?.stopTimeoutMs,
@@ -758,7 +1135,9 @@ export async function connectWorkspace(
       options?.executeRecoveryGraceMs ?? options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
   });
   const call = async (name: string, args: unknown, failOnToolError = false) => {
-    const injectProject = toolInjectProject.get(name);
+    const injectProject = jobControl.has(name)
+      ? controlToolInjectProject.get(name)
+      : toolInjectProject.get(name);
     if (injectProject === undefined) return deny();
     if (abort.signal.aborted || tracker.isFenced()) return denyDefinitive();
     const timeoutMs = execute.has(name) ? executeTimeoutMs : toolTimeoutMs;
@@ -802,12 +1181,29 @@ export async function connectWorkspace(
     let result: Record<string, unknown>;
     try {
       result = isEditTool
-        ? await sendControl("tools/call", { name, arguments: preparedArgs }, effectiveTimeoutMs)
-        : await send("tools/call", { name, arguments: preparedArgs }, false, effectiveTimeoutMs);
+        ? await sendMutation("tools/call", { name, arguments: preparedArgs }, effectiveTimeoutMs)
+        : jobControl.has(name)
+          ? await sendControlInternal(
+              "tools/call",
+              { name, arguments: preparedArgs },
+              effectiveTimeoutMs,
+              "agent",
+              {
+                signal: abort.signal,
+                allowSessionRebuild: true,
+                rebuildBudget: agentControlRebuildBudget,
+              },
+            )
+          : await send("tools/call", { name, arguments: preparedArgs }, false, effectiveTimeoutMs);
       receivedResponse = true;
     } catch (err) {
       definitiveRejection = isDefinitiveRejectionError(err);
-      if (jobControl.has(name) && !isTransientControlTransportError(err) && !abort.signal.aborted) {
+      if (
+        jobControl.has(name) &&
+        !isTransientControlTransportError(err) &&
+        !isSessionExpiredControlError(err) &&
+        !abort.signal.aborted
+      ) {
         tracker.noteCorruptedJobControlCall(requestedJobControlIds, name);
       }
       throw err;
@@ -834,12 +1230,9 @@ export async function connectWorkspace(
     }
     return policy.redact(result, { reversible: sourceRead.has(name) });
   };
-  if (tools.some((t) => t.name === "list_project_files"))
-    await call("list_project_files", { path: "." }, true);
-  else if (tools.some((t) => t.name === "get_git_status")) await call("get_git_status", {}, true);
-  else if (tools.some((t) => t.name === "search_project_texts"))
-    await call("search_project_texts", { queries: [{ pattern: "__zxcz_probe__" }] }, true);
-  else return deny();
+  const initialProbe = selectBindingProbe(toolInjectProject);
+  if (!initialProbe) return deny();
+  await call(initialProbe.name, initialProbe.args, true);
   return {
     close: () => abort.abort(),
     fenceStop: () => {

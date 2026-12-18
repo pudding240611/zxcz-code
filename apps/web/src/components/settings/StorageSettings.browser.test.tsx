@@ -111,6 +111,7 @@ function setup() {
       worktreeOnMerge: false,
       worktreeOnDelete: false,
       worktreeUnchanged: false,
+      worktreeMaxCount: null,
       browserArtifactsAfterDays: null,
       logsAfterDays: null,
     },
