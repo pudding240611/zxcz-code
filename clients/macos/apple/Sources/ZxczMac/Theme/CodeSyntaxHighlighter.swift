@@ -28,6 +28,15 @@ enum CodeSyntaxHighlighter {
     }
 
     private struct Palette {
+        struct RGB {
+            let r: Double
+            let g: Double
+            let b: Double
+            init(_ r: Double, _ g: Double, _ b: Double) { self.r = r; self.g = g; self.b = b }
+            var color: Color { Color(red: r, green: g, blue: b) }
+            var nsColor: NSColor { NSColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1.0) }
+        }
+
         let plain: Color
         let keyword: Color
         let string: Color
@@ -55,17 +64,17 @@ enum CodeSyntaxHighlighter {
         let nsDiffHunk: NSColor
 
         init(
-            plain: Color, keyword: Color, string: Color, comment: Color, number: Color,
-            type: Color, function: Color, property: Color, flag: Color,
-            diffAdd: Color, diffRemove: Color, diffHunk: Color
+            plain: RGB, keyword: RGB, string: RGB, comment: RGB, number: RGB,
+            type: RGB, function: RGB, property: RGB, flag: RGB,
+            diffAdd: RGB, diffRemove: RGB, diffHunk: RGB
         ) {
-            self.plain = plain; self.keyword = keyword; self.string = string; self.comment = comment
-            self.number = number; self.type = type; self.function = function; self.property = property
-            self.flag = flag; self.diffAdd = diffAdd; self.diffRemove = diffRemove; self.diffHunk = diffHunk
-            self.nsPlain = NSColor(plain); self.nsKeyword = NSColor(keyword); self.nsString = NSColor(string)
-            self.nsComment = NSColor(comment); self.nsNumber = NSColor(number); self.nsType = NSColor(type)
-            self.nsFunction = NSColor(function); self.nsProperty = NSColor(property); self.nsFlag = NSColor(flag)
-            self.nsDiffAdd = NSColor(diffAdd); self.nsDiffRemove = NSColor(diffRemove); self.nsDiffHunk = NSColor(diffHunk)
+            self.plain = plain.color; self.keyword = keyword.color; self.string = string.color; self.comment = comment.color
+            self.number = number.color; self.type = type.color; self.function = function.color; self.property = property.color
+            self.flag = flag.color; self.diffAdd = diffAdd.color; self.diffRemove = diffRemove.color; self.diffHunk = diffHunk.color
+            self.nsPlain = plain.nsColor; self.nsKeyword = keyword.nsColor; self.nsString = string.nsColor
+            self.nsComment = comment.nsColor; self.nsNumber = number.nsColor; self.nsType = type.nsColor
+            self.nsFunction = function.nsColor; self.nsProperty = property.nsColor; self.nsFlag = flag.nsColor
+            self.nsDiffAdd = diffAdd.nsColor; self.nsDiffRemove = diffRemove.nsColor; self.nsDiffHunk = diffHunk.nsColor
         }
 
         func color(for role: TokenRole) -> Color {
@@ -103,33 +112,33 @@ enum CodeSyntaxHighlighter {
         }
 
         static let light = Palette(
-            plain: Color(red: 0.14, green: 0.16, blue: 0.20),
-            keyword: Color(red: 0.62, green: 0.14, blue: 0.68),
-            string: Color(red: 0.12, green: 0.50, blue: 0.22),
-            comment: Color(red: 0.45, green: 0.49, blue: 0.55),
-            number: Color(red: 0.72, green: 0.36, blue: 0.06),
-            type: Color(red: 0.06, green: 0.46, blue: 0.58),
-            function: Color(red: 0.14, green: 0.38, blue: 0.78),
-            property: Color(red: 0.10, green: 0.46, blue: 0.56),
-            flag: Color(red: 0.74, green: 0.22, blue: 0.26),
-            diffAdd: Color(red: 0.10, green: 0.52, blue: 0.24),
-            diffRemove: Color(red: 0.76, green: 0.18, blue: 0.22),
-            diffHunk: Color(red: 0.52, green: 0.26, blue: 0.76)
+            plain: RGB(0.14, 0.16, 0.20),
+            keyword: RGB(0.62, 0.14, 0.68),
+            string: RGB(0.12, 0.50, 0.22),
+            comment: RGB(0.45, 0.49, 0.55),
+            number: RGB(0.72, 0.36, 0.06),
+            type: RGB(0.06, 0.46, 0.58),
+            function: RGB(0.14, 0.38, 0.78),
+            property: RGB(0.10, 0.46, 0.56),
+            flag: RGB(0.74, 0.22, 0.26),
+            diffAdd: RGB(0.10, 0.52, 0.24),
+            diffRemove: RGB(0.76, 0.18, 0.22),
+            diffHunk: RGB(0.52, 0.26, 0.76)
         )
 
         static let dark = Palette(
-            plain: Color(red: 0.85, green: 0.87, blue: 0.92),
-            keyword: Color(red: 0.75, green: 0.58, blue: 0.97),
-            string: Color(red: 0.62, green: 0.81, blue: 0.42),
-            comment: Color(red: 0.47, green: 0.51, blue: 0.60),
-            number: Color(red: 0.96, green: 0.63, blue: 0.38),
-            type: Color(red: 0.45, green: 0.82, blue: 0.92),
-            function: Color(red: 0.48, green: 0.66, blue: 0.97),
-            property: Color(red: 0.52, green: 0.82, blue: 0.96),
-            flag: Color(red: 0.92, green: 0.46, blue: 0.50),
-            diffAdd: Color(red: 0.54, green: 0.85, blue: 0.48),
-            diffRemove: Color(red: 0.94, green: 0.45, blue: 0.48),
-            diffHunk: Color(red: 0.75, green: 0.58, blue: 0.97)
+            plain: RGB(0.85, 0.87, 0.92),
+            keyword: RGB(0.75, 0.58, 0.97),
+            string: RGB(0.62, 0.81, 0.42),
+            comment: RGB(0.47, 0.51, 0.60),
+            number: RGB(0.96, 0.63, 0.38),
+            type: RGB(0.45, 0.82, 0.92),
+            function: RGB(0.48, 0.66, 0.97),
+            property: RGB(0.52, 0.82, 0.96),
+            flag: RGB(0.92, 0.46, 0.50),
+            diffAdd: RGB(0.54, 0.85, 0.48),
+            diffRemove: RGB(0.94, 0.45, 0.48),
+            diffHunk: RGB(0.75, 0.58, 0.97)
         )
 
         static func forScheme(_ scheme: ColorScheme) -> Palette {
@@ -384,7 +393,9 @@ enum CodeSyntaxHighlighter {
             baseAttrs[.paragraphStyle] = para
         }
         let out = NSMutableAttributedString(string: code, attributes: baseAttrs)
-        guard !code.isEmpty else { return out }
+        guard !code.isEmpty else {
+            return (out.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: out)
+        }
 
         var copy = code
         copy.makeContiguousUTF8()
@@ -400,7 +411,7 @@ enum CodeSyntaxHighlighter {
         }
         out.endEditing()
         _ = cacheable
-        return out
+        return (out.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: out)
     }
 
     private static func computeAttributedString(

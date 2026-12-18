@@ -1,12 +1,21 @@
+import AppKit
 import SwiftUI
 
 /// IDE-style file type classification: SF Symbol icon, signature brand color,
 /// display badge, and syntax language identifier derived from file paths or language tags.
-struct FileTypeStyle {
+struct FileTypeStyle: Sendable {
     let symbol: String
-    let color: Color
+    let rgb: (Double, Double, Double)?
     let badge: String
     let language: String?
+
+    var color: Color {
+        rgb.map { Color(red: $0.0, green: $0.1, blue: $0.2) } ?? .secondary
+    }
+
+    nonisolated var nsColor: NSColor {
+        rgb.map { NSColor(srgbRed: CGFloat($0.0), green: CGFloat($0.1), blue: CGFloat($0.2), alpha: 1.0) } ?? .secondaryLabelColor
+    }
 
     static func forPath(_ path: String) -> FileTypeStyle {
         let filename = (path as NSString).lastPathComponent
@@ -15,21 +24,21 @@ struct FileTypeStyle {
 
         switch lowerName {
         case "dockerfile", "containerfile":
-            return FileTypeStyle(symbol: "shippingbox", color: Color(red: 0.22, green: 0.62, blue: 0.96), badge: "Docker", language: "bash")
+            return FileTypeStyle(symbol: "shippingbox", rgb: (0.22, 0.62, 0.96), badge: "Docker", language: "bash")
         case "makefile", "gnumakefile":
-            return FileTypeStyle(symbol: "hammer", color: Color(red: 0.88, green: 0.56, blue: 0.34), badge: "Make", language: "bash")
+            return FileTypeStyle(symbol: "hammer", rgb: (0.88, 0.56, 0.34), badge: "Make", language: "bash")
         case "cargo.toml", "cargo.lock":
-            return FileTypeStyle(symbol: "shippingbox.fill", color: Color(red: 0.87, green: 0.56, blue: 0.42), badge: "Cargo", language: "toml")
+            return FileTypeStyle(symbol: "shippingbox.fill", rgb: (0.87, 0.56, 0.42), badge: "Cargo", language: "toml")
         case "package.json", "tsconfig.json":
-            return FileTypeStyle(symbol: "curlybraces", color: Color(red: 0.90, green: 0.75, blue: 0.48), badge: "JSON", language: "json")
+            return FileTypeStyle(symbol: "curlybraces", rgb: (0.90, 0.75, 0.48), badge: "JSON", language: "json")
         case ".env", ".env.example", ".env.local", ".env.production":
-            return FileTypeStyle(symbol: "key.horizontal", color: Color(red: 0.90, green: 0.75, blue: 0.48), badge: "ENV", language: "bash")
+            return FileTypeStyle(symbol: "key.horizontal", rgb: (0.90, 0.75, 0.48), badge: "ENV", language: "bash")
         default:
             break
         }
 
         if lowerName.hasPrefix(".env.") {
-            return FileTypeStyle(symbol: "key.horizontal", color: Color(red: 0.90, green: 0.75, blue: 0.48), badge: "ENV", language: "bash")
+            return FileTypeStyle(symbol: "key.horizontal", rgb: (0.90, 0.75, 0.48), badge: "ENV", language: "bash")
         }
 
         return forExtension(ext)
@@ -38,7 +47,7 @@ struct FileTypeStyle {
     static func forLanguage(_ language: String?) -> FileTypeStyle {
         let normalized = (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalized.isEmpty {
-            return FileTypeStyle(symbol: "doc.plaintext", color: .secondary, badge: "text", language: nil)
+            return FileTypeStyle(symbol: "doc.plaintext", rgb: nil, badge: "text", language: nil)
         }
         return forExtension(normalized)
     }
@@ -46,48 +55,48 @@ struct FileTypeStyle {
     static func forExtension(_ ext: String) -> FileTypeStyle {
         switch ext {
         case "swift":
-            return FileTypeStyle(symbol: "swift", color: Color(red: 0.96, green: 0.42, blue: 0.28), badge: "Swift", language: "swift")
+            return FileTypeStyle(symbol: "swift", rgb: (0.96, 0.42, 0.28), badge: "Swift", language: "swift")
         case "rs", "rust":
-            return FileTypeStyle(symbol: "gearshape.2", color: Color(red: 0.88, green: 0.58, blue: 0.44), badge: "Rust", language: "rust")
+            return FileTypeStyle(symbol: "gearshape.2", rgb: (0.88, 0.58, 0.44), badge: "Rust", language: "rust")
         case "ts", "mts", "cts", "typescript":
-            return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", color: Color(red: 0.33, green: 0.62, blue: 0.96), badge: "TS", language: "ts")
+            return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", rgb: (0.33, 0.62, 0.96), badge: "TS", language: "ts")
         case "tsx":
-            return FileTypeStyle(symbol: "atom", color: Color(red: 0.38, green: 0.74, blue: 0.98), badge: "TSX", language: "tsx")
+            return FileTypeStyle(symbol: "atom", rgb: (0.38, 0.74, 0.98), badge: "TSX", language: "tsx")
         case "js", "mjs", "cjs", "javascript":
-            return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", color: Color(red: 0.94, green: 0.80, blue: 0.34), badge: "JS", language: "js")
+            return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", rgb: (0.94, 0.80, 0.34), badge: "JS", language: "js")
         case "jsx":
-            return FileTypeStyle(symbol: "atom", color: Color(red: 0.94, green: 0.80, blue: 0.34), badge: "JSX", language: "jsx")
+            return FileTypeStyle(symbol: "atom", rgb: (0.94, 0.80, 0.34), badge: "JSX", language: "jsx")
         case "py", "python":
-            return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", color: Color(red: 0.36, green: 0.66, blue: 0.92), badge: "Python", language: "python")
+            return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", rgb: (0.36, 0.66, 0.92), badge: "Python", language: "python")
         case "go", "golang":
-            return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", color: Color(red: 0.25, green: 0.78, blue: 0.88), badge: "Go", language: "go")
+            return FileTypeStyle(symbol: "chevron.left.forwardslash.chevron.right", rgb: (0.25, 0.78, 0.88), badge: "Go", language: "go")
         case "sh", "bash", "zsh", "shell", "fish":
-            return FileTypeStyle(symbol: "terminal", color: Color(red: 0.54, green: 0.84, blue: 0.48), badge: ext == "shell" ? "Shell" : ext.uppercased(), language: "bash")
+            return FileTypeStyle(symbol: "terminal", rgb: (0.54, 0.84, 0.48), badge: ext == "shell" ? "Shell" : ext.uppercased(), language: "bash")
         case "json", "jsonc", "jsonl":
-            return FileTypeStyle(symbol: "curlybraces", color: Color(red: 0.90, green: 0.75, blue: 0.48), badge: "JSON", language: "json")
+            return FileTypeStyle(symbol: "curlybraces", rgb: (0.90, 0.75, 0.48), badge: "JSON", language: "json")
         case "yaml", "yml":
-            return FileTypeStyle(symbol: "list.bullet.indent", color: Color(red: 0.88, green: 0.46, blue: 0.50), badge: "YAML", language: "yaml")
+            return FileTypeStyle(symbol: "list.bullet.indent", rgb: (0.88, 0.46, 0.50), badge: "YAML", language: "yaml")
         case "toml":
-            return FileTypeStyle(symbol: "slider.horizontal.3", color: Color(red: 0.74, green: 0.58, blue: 0.96), badge: "TOML", language: "toml")
+            return FileTypeStyle(symbol: "slider.horizontal.3", rgb: (0.74, 0.58, 0.96), badge: "TOML", language: "toml")
         case "md", "markdown", "mdx":
-            return FileTypeStyle(symbol: "doc.richtext", color: Color(red: 0.56, green: 0.78, blue: 0.96), badge: "Markdown", language: "markdown")
+            return FileTypeStyle(symbol: "doc.richtext", rgb: (0.56, 0.78, 0.96), badge: "Markdown", language: "markdown")
         case "sql":
-            return FileTypeStyle(symbol: "cylinder.split.1x2", color: Color(red: 0.48, green: 0.80, blue: 0.86), badge: "SQL", language: "sql")
+            return FileTypeStyle(symbol: "cylinder.split.1x2", rgb: (0.48, 0.80, 0.86), badge: "SQL", language: "sql")
         case "html", "htm", "xml", "svg":
-            return FileTypeStyle(symbol: "chevron.left.slash.chevron.right", color: Color(red: 0.92, green: 0.52, blue: 0.32), badge: ext.uppercased(), language: "html")
+            return FileTypeStyle(symbol: "chevron.left.slash.chevron.right", rgb: (0.92, 0.52, 0.32), badge: ext.uppercased(), language: "html")
         case "css", "scss", "less":
-            return FileTypeStyle(symbol: "paintbrush", color: Color(red: 0.42, green: 0.68, blue: 0.96), badge: ext.uppercased(), language: "css")
+            return FileTypeStyle(symbol: "paintbrush", rgb: (0.42, 0.68, 0.96), badge: ext.uppercased(), language: "css")
         case "diff", "patch":
-            return FileTypeStyle(symbol: "plus.forwardslash.minus", color: Color(red: 0.62, green: 0.84, blue: 0.56), badge: "Diff", language: "diff")
+            return FileTypeStyle(symbol: "plus.forwardslash.minus", rgb: (0.62, 0.84, 0.56), badge: "Diff", language: "diff")
         case "c", "h", "cpp", "hpp", "cc", "mm", "m":
-            return FileTypeStyle(symbol: "cpu", color: Color(red: 0.48, green: 0.64, blue: 0.94), badge: ext.uppercased(), language: "c")
+            return FileTypeStyle(symbol: "cpu", rgb: (0.48, 0.64, 0.94), badge: ext.uppercased(), language: "c")
         case "png", "jpg", "jpeg", "gif", "webp", "ico":
-            return FileTypeStyle(symbol: "photo", color: Color(red: 0.78, green: 0.56, blue: 0.94), badge: ext.uppercased(), language: nil)
+            return FileTypeStyle(symbol: "photo", rgb: (0.78, 0.56, 0.94), badge: ext.uppercased(), language: nil)
         case "lock":
-            return FileTypeStyle(symbol: "lock.doc", color: .secondary, badge: "Lock", language: nil)
+            return FileTypeStyle(symbol: "lock.doc", rgb: nil, badge: "Lock", language: nil)
         default:
             let label = ext.isEmpty ? "text" : ext.uppercased()
-            return FileTypeStyle(symbol: "doc.text", color: .secondary, badge: label, language: ext.isEmpty ? nil : ext)
+            return FileTypeStyle(symbol: "doc.text", rgb: nil, badge: label, language: ext.isEmpty ? nil : ext)
         }
     }
 

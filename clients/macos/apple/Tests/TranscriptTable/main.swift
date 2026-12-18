@@ -546,10 +546,16 @@ private func runCoreTableLifecycleChecks(
     check(sharedHeightCache.count == cacheCountBeforeDrag,
           "Live resize must not pollute persistent heightCache (before=\(cacheCountBeforeDrag), after=\(sharedHeightCache.count))")
 
-    let streamIdxDuringDrag = rows.firstIndex(where: { $0.itemId == "item-1999" })!
+    guard let streamIdxDuringDrag = rows.firstIndex(where: { $0.itemId == "item-1999" }) else {
+        check(false, "Expected item-1999 before live resize drag")
+        return
+    }
     let dragHeightBefore = coordinator.tableView(tableView, heightOfRow: streamIdxDuringDrag)
     rows.remove(at: 10)
-    let shiftedStreamIdx = rows.firstIndex(where: { $0.itemId == "item-1999" })!
+    guard let shiftedStreamIdx = rows.firstIndex(where: { $0.itemId == "item-1999" }) else {
+        check(false, "Expected item-1999 after row removal during live resize")
+        return
+    }
     rows[shiftedStreamIdx] = makeRow(position: 1_999, id: "item-1999", type: "assistant_message", streaming: true, text: String(repeating: "Much longer streaming reply during drag. ", count: 25))
     coordinator.apply(rows: rows, style: baseStyle)
     let dragHeightAfter = coordinator.tableView(tableView, heightOfRow: shiftedStreamIdx)
@@ -565,7 +571,10 @@ private func runCoreTableLifecycleChecks(
     coordinator.handleWidthChange(960)
 
     // 8. Font scale cache invalidation.
-    let wrapIdx = rows.firstIndex(where: { $0.itemId == "item-1999" })!
+    guard let wrapIdx = rows.firstIndex(where: { $0.itemId == "item-1999" }) else {
+        check(false, "Expected item-1999 before font scale check")
+        return
+    }
     let normalFontH = coordinator.tableView(tableView, heightOfRow: wrapIdx)
     let largerStyle = TranscriptRenderStyle(isDark: true, accentPreset: .fox, proseFontSize: 18.0, codeFontSize: 15.0, expandThinkingByDefault: false, showCodeLineNumbers: true)
     coordinator.apply(rows: rows, style: largerStyle)
@@ -596,13 +605,17 @@ private func runCoreTableLifecycleChecks(
           "User scroll after animated jump-to-latest finishes must unpin tail-follow")
 
     // 9b. Interleaved incremental removal above a pending height-refinement row before flushPendingHeightRefinements().
-    coordinator.flushPendingHeightRefinements()
+    coordinator.drainPreparations()
     let currentWidth = coordinator.currentContentWidth()
-    let targetInterleaveIdx = (100..<1_800).first { idx in
+    guard let targetInterleaveIdx = (100..<1_800).first(where: { idx in
         guard rows[idx].itemType == "assistant_message", rows[idx].text?.contains("```swift") == true else { return false }
-        let k = TranscriptRowRenderer.cacheKey(for: coordinator.entries[idx], contentWidth: currentWidth, style: baseStyle, expanded: false)
-        return sharedHeightCache.peek(for: k) == nil
-    }!
+        let entry = coordinator.entries[idx]
+        let k = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: currentWidth, style: baseStyle, expanded: false)
+        return sharedHeightCache.peek(for: k) == nil && !sharedRenderCache.hasPreparedContent(for: entry, style: baseStyle, expanded: false)
+    }) else {
+        check(false, "Expected an uncached code-heavy assistant row in 100..<1800")
+        return
+    }
     let targetInterleaveId = rows[targetInterleaveIdx].itemId
     let targetKey = TranscriptRowRenderer.cacheKey(
         for: coordinator.entries[targetInterleaveIdx],
@@ -616,13 +629,19 @@ private func runCoreTableLifecycleChecks(
           "viewFor on an uncached code-heavy row must return immediately without main-thread parsing or syntax highlighting")
     coordinator.waitForOffMainQueueForTesting()
     coordinator.flushCompletedPreparations()
-    let exactInterleaveH = sharedHeightCache.peek(for: targetKey)!
+    guard let exactInterleaveH = sharedHeightCache.peek(for: targetKey) else {
+        check(false, "Expected exact height cached for \(targetInterleaveId) after off-main preparation flush")
+        return
+    }
     check(coordinator.pendingRefinementCount > 0, "Completed off-main preparation must queue deferred height refinement")
 
     // Remove 3 rows above targetInterleaveIdx BEFORE the deferred main-queue flush runs.
     rows.removeSubrange(0..<3)
     coordinator.apply(rows: rows, style: baseStyle)
-    let shiftedTargetIdx = rows.firstIndex(where: { $0.itemId == targetInterleaveId })!
+    guard let shiftedTargetIdx = rows.firstIndex(where: { $0.itemId == targetInterleaveId }) else {
+        check(false, "Expected shifted target row \(targetInterleaveId) after removing 3 preceding rows")
+        return
+    }
     check(shiftedTargetIdx == targetInterleaveIdx - 3, "Target row index must shift by -3 after removing 3 preceding rows")
     coordinator.flushPendingHeightRefinements()
     tableView.tile()
@@ -632,7 +651,10 @@ private func runCoreTableLifecycleChecks(
 
     // Also verify intercellSpacing is subtracted in viewFor so exact-matching rows schedule 0 redundant refinements.
     coordinator.flushPendingHeightRefinements()
-    let checkpointIdx = rows.firstIndex(where: { $0.itemType == "checkpoint" })!
+    guard let checkpointIdx = rows.firstIndex(where: { $0.itemType == "checkpoint" }) else {
+        check(false, "Expected a checkpoint row in fixture")
+        return
+    }
     sharedHeightCache.invalidate(itemId: rows[checkpointIdx].itemId)
     _ = coordinator.tableView(tableView, viewFor: column, row: checkpointIdx)
     check(coordinator.pendingRefinementCount == 0,

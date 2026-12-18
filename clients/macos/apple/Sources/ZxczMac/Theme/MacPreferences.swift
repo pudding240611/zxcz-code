@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum MacAppearanceMode: String, CaseIterable, Identifiable {
@@ -39,6 +40,21 @@ enum MacAccentPreset: String, CaseIterable, Identifiable, Sendable {
         case .violet:  scheme == .dark ? Color(hex: 0xA78BFA) : Color(hex: 0x7C3AED)
         case .rose:    scheme == .dark ? Color(hex: 0xFB7185) : Color(hex: 0xE11D48)
         }
+    }
+
+    nonisolated func nsColor(isDark: Bool) -> NSColor {
+        let hex: UInt32
+        switch self {
+        case .fox:     hex = isDark ? 0xFF6A2B : 0xF2581B
+        case .blue:    hex = isDark ? 0x4C9BFF : 0x2F6FE4
+        case .emerald: hex = isDark ? 0x34D399 : 0x1F9D63
+        case .violet:  hex = isDark ? 0xA78BFA : 0x7C3AED
+        case .rose:    hex = isDark ? 0xFB7185 : 0xE11D48
+        }
+        let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+        let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+        let b = CGFloat(hex & 0xFF) / 255.0
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
     }
 }
 

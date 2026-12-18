@@ -181,9 +181,10 @@ jobs:
           status=0
           "$RUNNER_TEMP/transcript-table-check" || status=$?
           if [[ "$status" -ne 0 ]]; then
-            for report in "$HOME"/Library/Logs/DiagnosticReports/transcript-table-check*; do
+            sleep 2
+            for report in "$HOME"/Library/Logs/DiagnosticReports/transcript-table-check* /Library/Logs/DiagnosticReports/transcript-table-check*; do
               if [[ -f "$report" ]]; then
-                head -n 160 "$report" >&2
+                head -n 220 "$report" >&2
               fi
             done
             exit "$status"

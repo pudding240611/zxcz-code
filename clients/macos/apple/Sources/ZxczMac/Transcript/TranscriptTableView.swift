@@ -394,7 +394,7 @@ private enum TranscriptAsyncPrepRunner {
         coordinator: TranscriptTableCoordinator,
         prepState: TranscriptAsyncPrepState,
         markdownLock: NSLock,
-        rawHighlights: TranscriptRawHighlightStore,
+        preformattedCodeStore: TranscriptPreformattedCodeStore,
         segmentStore: TranscriptSegmentAttributedStore,
         gen: UInt64,
         flightKey: TranscriptAsyncPrepState.InFlightKey,
@@ -433,9 +433,7 @@ private enum TranscriptAsyncPrepRunner {
 
             var parsedBlocks: [FfiRenderedBlock]?
             var preparedSegments: [TranscriptAssistantSegment]?
-            var highlights: [TranscriptCodeHighlightKey: AttributedString] = [:]
             var preformattedCode: [TranscriptCodeBlockKey: NSAttributedString] = [:]
-            let scheme: ColorScheme = style.isDark ? .dark : .light
 
             if isAssistant {
                 let blocks: [FfiRenderedBlock]
@@ -455,20 +453,13 @@ private enum TranscriptAsyncPrepRunner {
                         guard isStillCurrent() else { abortAsStale(); return }
                         let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(rawCode)
                         let codeHash = TranscriptRowDiff.hashString(normalized)
-                        let hk = TranscriptCodeHighlightKey(language: lang, codeHash: codeHash, isDark: style.isDark)
                         let ck = TranscriptCodeBlockKey(language: lang, codeHash: codeHash, fontTenths: codeTenths, isDark: style.isDark)
-                        let rawAttr = highlights[hk] ?? rawHighlights.peek(for: hk) ?? {
-                            let h = CodeSyntaxHighlighter.highlight(normalized, language: lang, colorScheme: scheme)
-                            highlights[hk] = h
-                            return h
-                        }()
-                        if preformattedCode[ck] == nil {
+                        if preformattedCode[ck] == nil && preformattedCodeStore.peek(for: ck) == nil {
                             preformattedCode[ck] = TranscriptRowRenderer.buildHighlightedCode(
                                 normalized,
                                 language: lang,
                                 fontSize: codeFontSize,
-                                style: style,
-                                preHighlighted: rawAttr
+                                style: style
                             )
                         }
                     }
@@ -483,12 +474,6 @@ private enum TranscriptAsyncPrepRunner {
             } else {
                 let normalized = TranscriptRowRenderer.normalizeCodeLineEndings(body)
                 let codeHash = TranscriptRowDiff.hashString(normalized)
-                let hk = TranscriptCodeHighlightKey(language: highlightLanguage, codeHash: codeHash, isDark: style.isDark)
-                let rawAttr = rawHighlights.peek(for: hk) ?? {
-                    let h = CodeSyntaxHighlighter.highlight(normalized, language: highlightLanguage, colorScheme: scheme)
-                    highlights[hk] = h
-                    return h
-                }()
                 let drawerFontSize = max(CGFloat(style.codeFontSize) - 0.5, 10)
                 let ck = TranscriptCodeBlockKey(
                     language: highlightLanguage,
@@ -496,13 +481,14 @@ private enum TranscriptAsyncPrepRunner {
                     fontTenths: Int((drawerFontSize * 10).rounded()),
                     isDark: style.isDark
                 )
-                preformattedCode[ck] = TranscriptRowRenderer.buildHighlightedCode(
-                    normalized,
-                    language: highlightLanguage,
-                    fontSize: drawerFontSize,
-                    style: style,
-                    preHighlighted: rawAttr
-                )
+                if preformattedCodeStore.peek(for: ck) == nil {
+                    preformattedCode[ck] = TranscriptRowRenderer.buildHighlightedCode(
+                        normalized,
+                        language: highlightLanguage,
+                        fontSize: drawerFontSize,
+                        style: style
+                    )
+                }
             }
 
             guard isStillCurrent() else { abortAsStale(); return }
@@ -510,7 +496,7 @@ private enum TranscriptAsyncPrepRunner {
             let payload = TranscriptAsyncPrepState.CompletedPayload(
                 generation: gen, itemId: itemId, contentHash: contentHash, style: style,
                 isStreaming: isStreaming, blocks: parsedBlocks, segments: preparedSegments,
-                highlights: highlights, preformattedCode: preformattedCode
+                highlights: [:], preformattedCode: preformattedCode
             )
             prepState.lock.lock()
             prepState.inFlightKeys.remove(flightKey)
@@ -1621,7 +1607,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             coordinator: self,
             prepState: prepState,
             markdownLock: markdownLock,
-            rawHighlights: renderCache.rawHighlights,
+            preformattedCodeStore: renderCache.preformattedCodeStore,
             segmentStore: renderCache.segmentAttributedStore,
             gen: gen,
             flightKey: flightKey,

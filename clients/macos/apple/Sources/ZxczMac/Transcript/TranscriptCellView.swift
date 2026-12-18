@@ -285,6 +285,10 @@ private final class TranscriptQuoteView: NSView {
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
+    func resetForReuse() {
+        textView.textStorage?.setAttributedString(NSAttributedString())
+    }
+
     func configure(_ attr: NSAttributedString, isDark: Bool) {
         textView.textStorage?.setAttributedString(attr)
         TranscriptBaseCellView.styleLayer(rail, bg: NSColor.secondaryLabelColor.withAlphaComponent(0.45), radius: 1.25, isDark: isDark)
@@ -388,7 +392,7 @@ final class TranscriptCodeCardView: NSView {
         measuredCodeWidth = prepared.measuredWidth
 
         let langStyle = FileTypeStyle.forLanguage(language)
-        TranscriptBaseCellView.setSymbol(langIcon, name: langStyle.symbol, size: 10.5, color: NSColor(langStyle.color))
+        TranscriptBaseCellView.setSymbol(langIcon, name: langStyle.symbol, size: 10.5, color: langStyle.nsColor)
         langBadge.stringValue = langStyle.badge
         lineCountLabel.stringValue = self.lineCount > 1 ? "· \(self.lineCount) lines" : ""
         lineCountLabel.isHidden = self.lineCount <= 1
@@ -689,6 +693,7 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
             cv.resetForReuse()
             if spareCodeViews.count < 4 { spareCodeViews.append(cv) }
         } else if let qv = view as? TranscriptQuoteView {
+            qv.resetForReuse()
             if spareQuoteViews.count < 4 { spareQuoteViews.append(qv) }
         }
     }
