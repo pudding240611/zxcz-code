@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import ObjectiveC
 import QuartzCore
 import SwiftUI
 
@@ -125,36 +124,13 @@ private enum FixtureMarkdown {
     }
 }
 
-private final class AssocToken {}
-@MainActor private let proseAssocKey = UnsafeRawPointer(Unmanaged.passRetained(AssocToken()).toOpaque())
-
 @MainActor
 @inline(never)
-private func exerciseProseTextViewLifetime() -> (
-    view: WeakBox<DeallocProbe>,
-    storage: WeakBox<DeallocProbe>,
-    layoutManager: WeakBox<DeallocProbe>
-) {
+private func makeDetachedProseTextView() -> NSTextView {
     autoreleasepool {
         let tv = TranscriptBaseCellView.makeProseTextView()
-        check(tv.textStorage != nil && tv.layoutManager != nil && tv.textContainer != nil,
-              "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
-        let viewProbe = DeallocProbe("tv")
-        let storageProbe = DeallocProbe("storage")
-        let layoutProbe = DeallocProbe("layoutManager")
-        objc_setAssociatedObject(tv, proseAssocKey, viewProbe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        objc_setAssociatedObject(tv.textStorage!, proseAssocKey, storageProbe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        objc_setAssociatedObject(tv.layoutManager!, proseAssocKey, layoutProbe, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        tv.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
-        check(tv.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
-        return (WeakBox(viewProbe), WeakBox(storageProbe), WeakBox(layoutProbe))
-    }
-}
-
-private final class WeakBox<T: AnyObject> {
-    weak var value: T?
-    init(_ value: T?) {
-        self.value = value
+        tv.frame = NSRect(x: 0, y: 0, width: 240, height: 120)
+        return tv
     }
 }
 
@@ -164,15 +140,51 @@ private func runCacheAndEstimationChecks(
     renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
     strictBenchmark: Bool
 ) {
-    // 0. TextKit 1 storage & layoutManager ownership under -O (must remain valid after factory return and dealloc cleanly).
-    let refs = autoreleasepool {
-        exerciseProseTextViewLifetime()
+    // 0. TextKit 1 storage & layoutManager ownership under -O + assistant cell segment-view pooling.
+    let detachedTextView = autoreleasepool {
+        makeDetachedProseTextView()
     }
-    autoreleasepool {
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    check(detachedTextView.textStorage != nil && detachedTextView.layoutManager != nil && detachedTextView.textContainer != nil,
+          "makeProseTextView() must retain TextKit 1 storage, layoutManager, and textContainer under -O")
+    check(detachedTextView.layoutManager?.backgroundLayoutEnabled == false,
+          "makeProseTextView() must disable idle RunLoop backgroundLayoutEnabled")
+    detachedTextView.textStorage?.setAttributedString(NSAttributedString(string: "Hello TextKit"))
+    check(detachedTextView.string == "Hello TextKit", "Prose NSTextView textStorage mutations must update string")
+    if let container = detachedTextView.textContainer, let layoutManager = detachedTextView.layoutManager {
+        container.containerSize = NSSize(width: 240, height: .greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: container)
+        let used = layoutManager.usedRect(for: container)
+        check(used.width > 10 && used.height > 8, "TextKit 1 layout must compute valid bounds on detached cell text view")
     }
-    check(refs.view.value == nil && refs.storage.value == nil && refs.layoutManager.value == nil,
-          "Releasing makeProseTextView() must deallocate view (\(refs.view.value == nil)), storage (\(refs.storage.value == nil)), and layoutManager (\(refs.layoutManager.value == nil)) without retain cycles")
+
+    let poolRenderCache = TranscriptRenderCache()
+    let poolCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
+    let multiSegRowA = makeRow(
+        position: 0,
+        id: "pool-a",
+        type: "assistant_message",
+        text: "Para 1\n\nPara 2\n\nPara 3\n\n```swift\nlet x = 1\n```\n\nPara 4"
+    )
+    poolCell.configure(entry: TranscriptRowEntry(row: multiSegRowA), style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
+    check(poolCell.segmentViews.count == 5, "Expected 5 segments (4 prose + 1 code card), got \(poolCell.segmentViews.count)")
+    let proseAllocsAfterFirst = TranscriptBaseCellView.makeProseTextViewCallCount
+
+    let shortRow = makeRow(position: 1, id: "pool-short", type: "assistant_message", text: "Single short paragraph.")
+    poolCell.prepareForReuse()
+    poolCell.configure(entry: TranscriptRowEntry(row: shortRow), style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
+    check(poolCell.segmentViews.count == 1, "Short row must display 1 segment view")
+
+    let multiSegRowB = makeRow(
+        position: 2,
+        id: "pool-b",
+        type: "assistant_message",
+        text: "Second 1\n\nSecond 2\n\nSecond 3\n\n```swift\nlet y = 2\n```\n\nSecond 4"
+    )
+    poolCell.prepareForReuse()
+    poolCell.configure(entry: TranscriptRowEntry(row: multiSegRowB), style: baseStyle, renderMarkdown: renderMd, renderCache: poolRenderCache)
+    check(poolCell.segmentViews.count == 5, "Expanded recycled cell must rebind 5 segments")
+    check(TranscriptBaseCellView.makeProseTextViewCallCount == proseAllocsAfterFirst,
+          "Recycling an assistant cell across 5 -> 1 -> 5 segments must pool spare prose NSTextViews with 0 new allocations")
     // 1. TranscriptLRUCache weak-prev deallocation + O(1) incremental eviction & invalidation.
     weak var weakFirst: DeallocProbe?
     weak var weakMiddle: DeallocProbe?

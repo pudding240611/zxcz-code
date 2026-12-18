@@ -121,7 +121,10 @@ class TranscriptBaseCellView: NSTableCellView {
         view.layer?.borderColor = border.map { TranscriptRowRenderer.resolvedCGColor($0, isDark: isDark) }
     }
 
+    static var makeProseTextViewCallCount = 0
+
     static func makeProseTextView() -> NSTextView {
+        makeProseTextViewCallCount += 1
         // Initialize directly as pure TextKit 1 (usingTextLayoutManager: false) so AppKit owns
         // NSTextStorage/NSLayoutManager without allocating and downgrading a TextKit 2 stack.
         let tv = NSTextView(usingTextLayoutManager: false)
@@ -468,6 +471,9 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
     private(set) var segmentViews: [NSView] = []
     private(set) var segmentConfigureCount = 0
     private(set) var segments: [TranscriptAssistantSegment] = []
+    private var spareProseViews: [NSTextView] = []
+    private var spareQuoteViews: [TranscriptQuoteView] = []
+    private var spareCodeViews: [TranscriptCodeCardView] = []
     private var appliedSegmentDigests: [UInt64] = []
     private var appliedSegmentStyle: TranscriptRenderStyle?
     private var appliedOwnerItemId: String?
@@ -673,6 +679,20 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         headerIcon.isHidden = !showHeader; headerLabel.isHidden = !showHeader
     }
 
+    private func recycleSegmentView(_ view: NSView?) {
+        guard let view else { return }
+        view.removeFromSuperview()
+        if let tv = view as? NSTextView {
+            tv.textStorage?.setAttributedString(NSAttributedString())
+            if spareProseViews.count < 8 { spareProseViews.append(tv) }
+        } else if let cv = view as? TranscriptCodeCardView {
+            cv.resetForReuse()
+            if spareCodeViews.count < 4 { spareCodeViews.append(cv) }
+        } else if let qv = view as? TranscriptQuoteView {
+            if spareQuoteViews.count < 4 { spareQuoteViews.append(qv) }
+        }
+    }
+
     private func rebuildSegmentViews(
         style: TranscriptRenderStyle,
         renderCache: TranscriptRenderCache,
@@ -681,6 +701,11 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
         allowSyncHighlight: Bool
     ) {
         let sameOwnerAndStyle = appliedOwnerGeneration == ownerGeneration && appliedOwnerItemId == ownerItemId && appliedSegmentStyle == style
+        if segmentViews.count > segments.count {
+            for idx in segments.count..<segmentViews.count {
+                recycleSegmentView(segmentViews[idx])
+            }
+        }
         var next: [NSView] = []
         next.reserveCapacity(segments.count)
         for (i, seg) in segments.enumerated() {
@@ -691,9 +716,15 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
                 if unchanged, let tv = cur as? NSTextView, tv.superview === cardView {
                     next.append(tv)
                 } else {
-                    let tv = (cur as? NSTextView) ?? Self.makeProseTextView()
+                    let tv: NSTextView
+                    if let existing = cur as? NSTextView {
+                        tv = existing
+                    } else {
+                        if cur != nil { recycleSegmentView(cur) }
+                        tv = spareProseViews.popLast() ?? Self.makeProseTextView()
+                    }
                     tv.textStorage?.setAttributedString(attr)
-                    if tv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(tv) }
+                    if tv.superview !== cardView { cardView.addSubview(tv) }
                     segmentConfigureCount += 1
                     next.append(tv)
                 }
@@ -701,9 +732,15 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
                 if unchanged, let qv = cur as? TranscriptQuoteView, qv.superview === cardView {
                     next.append(qv)
                 } else {
-                    let qv = (cur as? TranscriptQuoteView) ?? TranscriptQuoteView(frame: .zero)
+                    let qv: TranscriptQuoteView
+                    if let existing = cur as? TranscriptQuoteView {
+                        qv = existing
+                    } else {
+                        if cur != nil { recycleSegmentView(cur) }
+                        qv = spareQuoteViews.popLast() ?? TranscriptQuoteView(frame: .zero)
+                    }
                     qv.configure(attr, isDark: style.isDark)
-                    if qv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(qv) }
+                    if qv.superview !== cardView { cardView.addSubview(qv) }
                     segmentConfigureCount += 1
                     next.append(qv)
                 }
@@ -711,7 +748,13 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
                 if unchanged, let cv = cur as? TranscriptCodeCardView, cv.superview === cardView, !cv.isShowingPlainPlaceholder {
                     next.append(cv)
                 } else {
-                    let cv = (cur as? TranscriptCodeCardView) ?? TranscriptCodeCardView(frame: .zero)
+                    let cv: TranscriptCodeCardView
+                    if let existing = cur as? TranscriptCodeCardView {
+                        cv = existing
+                    } else {
+                        if cur != nil { recycleSegmentView(cur) }
+                        cv = spareCodeViews.popLast() ?? TranscriptCodeCardView(frame: .zero)
+                    }
                     cv.configure(
                         language: lang,
                         code: code,
@@ -721,7 +764,7 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
                         ownerItemId: ownerItemId,
                         allowSyncHighlight: allowSyncHighlight
                     )
-                    if cv.superview !== cardView { cur?.removeFromSuperview(); cardView.addSubview(cv) }
+                    if cv.superview !== cardView { cardView.addSubview(cv) }
                     segmentConfigureCount += 1
                     next.append(cv)
                 }
@@ -731,15 +774,17 @@ final class TranscriptAssistantCellView: TranscriptHoverCopyCellView {
                 } else {
                     let line: NSView
                     if let cur, type(of: cur) == NSView.self { line = cur }
-                    else { cur?.removeFromSuperview(); let v = NSView(); cardView.addSubview(v); line = v }
+                    else {
+                        if cur != nil { recycleSegmentView(cur) }
+                        let v = NSView()
+                        cardView.addSubview(v)
+                        line = v
+                    }
                     Self.styleLayer(line, bg: NSColor.separatorColor.withAlphaComponent(0.5), isDark: style.isDark)
                     segmentConfigureCount += 1
                     next.append(line)
                 }
             }
-        }
-        if segmentViews.count > segments.count {
-            for idx in segments.count..<segmentViews.count { segmentViews[idx].removeFromSuperview() }
         }
         segmentViews = next
         appliedSegmentDigests = segments.map(\.digest)
