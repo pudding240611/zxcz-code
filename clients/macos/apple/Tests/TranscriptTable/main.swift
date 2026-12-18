@@ -108,22 +108,12 @@ private func fixtureRenderMarkdown(core: T3ClientCore, itemId: String, text: Str
     return core.renderMarkdown(itemId: itemId, markdown: text)
 }
 
-MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-
-    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("transcript-table-check-\(UUID().uuidString)")
-    try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: tempDir) }
-    let core = try! T3ClientCore(cacheDbPath: tempDir.appendingPathComponent("cache.sqlite").path)
-
-    let strictBenchmark = ProcessInfo.processInfo.environment["STRICT_BENCHMARK"] == "1"
-
-    let baseStyle = TranscriptRenderStyle(
-        isDark: true, accentPreset: .fox, proseFontSize: 13.5, codeFontSize: 12.0,
-        expandThinkingByDefault: false, showCodeLineNumbers: true
-    )
-
+@MainActor
+private func runCacheAndEstimationChecks(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock],
+    strictBenchmark: Bool
+) {
     // 1. TranscriptLRUCache weak-prev deallocation + O(1) incremental eviction & invalidation.
     weak var weakFirst: DeallocProbe?
     weak var weakMiddle: DeallocProbe?
@@ -167,9 +157,6 @@ MainActor.assumeIsolated {
           "Repeated invalidation below capacity must keep 1 live entry, got count=\(streamCache.count)")
 
     // 1b. Render cache deduplicates streaming revisions and bounds streaming metadata on row eviction.
-    let renderMd: (String, String) -> [FfiRenderedBlock] = { id, text in
-        fixtureRenderMarkdown(core: core, itemId: id, text: text)
-    }
     let streamRenderCache = TranscriptRenderCache(maxRows: 64, maxCodeBlocks: 64)
     for i in 0..<40 {
         let r = makeRow(position: UInt64(i), id: "static-\(i)", type: "assistant_message", text: "Static row \(i)")
@@ -241,7 +228,14 @@ MainActor.assumeIsolated {
     check(TranscriptRowRenderer.estimateHeight(entry: fencedCodeEntry, contentWidth: 680, style: baseStyle, expanded: false)
             >= TranscriptRowRenderer.estimateHeight(entry: unfencedEntry, contentWidth: 680, style: baseStyle, expanded: false) + 40,
           "Assistant estimateHeight must account for fenced code-card header/padding chrome")
+}
 
+@MainActor
+private func runCoreTableLifecycleChecks(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock],
+    strictBenchmark: Bool
+) {
     // 2. Build a realistic 2,000-row conversation (400-line tool logs, real Markdown, CJK prose, fenced code blocks).
     let realisticToolLog = "running 128 workspace tests\n"
         + (1...400).map { "  [\($0)/400] crate::module_\($0 % 17)::test_incremental_diff_case_\($0) ... ok" }.joined(separator: "\n")
@@ -610,75 +604,6 @@ MainActor.assumeIsolated {
     check(totalUpwardRefinements >= 5,
           "Upward scroll test must exercise real height refinements on uncached rows, refined=\(totalUpwardRefinements)")
 
-    // 11. CRLF line counting & non-wrapping tab+CJK layout + scroll-offset reset on cell reuse.
-    check(TranscriptRowRenderer.lineCount(of: "a\r\nb\r\nc") == 3, "CRLF must count as 3 lines")
-
-    let crlfRow = makeRow(position: 0, id: "crlf-code", type: "assistant_message", text: "```crlf")
-    let crlfEntry = TranscriptRowEntry(row: crlfRow)
-    let crlfH = TranscriptRowRenderer.measureHeight(for: crlfEntry, contentWidth: 380, style: baseStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
-    let expectedCrlfCardH = TranscriptLayoutMetrics.codeCardHeight(lineCount: 3, codeFontSize: 12.0)
-    check(crlfH >= expectedCrlfCardH, "CRLF code card height must fit all 3 lines")
-
-    let tabCjkRow = makeRow(position: 1, id: "tab-cjk-code", type: "assistant_message", text: "```tabcjk")
-    let tabCjkEntry = TranscriptRowEntry(row: tabCjkRow)
-    let codeCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
-    let codeCellH = TranscriptRowRenderer.measureHeight(for: tabCjkEntry, contentWidth: 380, style: baseStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
-    codeCell.configure(entry: tabCjkEntry, style: baseStyle, renderMarkdown: renderMd, renderCache: TranscriptRenderCache())
-    codeCell.frame = NSRect(x: 0, y: 0, width: 436, height: codeCellH)
-    codeCell.layoutSubtreeIfNeeded()
-    let codeCard = codeCell.segmentViews.compactMap { $0 as? TranscriptCodeCardView }.first!
-    codeCard.codeView.layoutManager?.ensureLayout(for: codeCard.codeView.textContainer!)
-    let usedRect = codeCard.codeView.layoutManager!.usedRect(for: codeCard.codeView.textContainer!)
-    check(usedRect.height <= CGFloat(3) * TranscriptLayoutMetrics.codeLineHeight(fontSize: 12.0) + 2,
-          "Tab+CJK code card must not wrap across extra lines, height=\(usedRect.height)")
-    check(codeCard.documentFrame.width >= usedRect.width,
-          "Code card document width (\(codeCard.documentFrame.width)) must fit text (\(usedRect.width))")
-
-    codeCard.scrollContent(to: NSPoint(x: 80, y: 0))
-    check(codeCard.scrollOrigin.x > 0, "Expected non-zero horizontal scroll offset before reuse")
-    codeCell.configure(entry: crlfEntry, style: baseStyle, renderMarkdown: renderMd, renderCache: TranscriptRenderCache())
-    check(codeCard.scrollOrigin == .zero, "Recycled code card must reset horizontal scroll offset")
-
-    // 12. Tool cell wide-to-narrow reuse, CRLF drawer height, tab+CJK non-wrapping, and drawer scroll reset.
-    let toolCell = TranscriptToolCellView(identifier: TranscriptRowKind.tool.identifier)
-    let fileRow = makeRow(position: 0, id: "tool-wide", type: "file_change", title: "clients/macos/apple/Sources/ZxczMac/Transcript/TranscriptTableView.swift", text: "diff line")
-    toolCell.configure(row: fileRow, style: baseStyle, expanded: false, renderCache: sharedRenderCache, onToggleExpand: { _ in })
-    toolCell.frame = NSRect(x: 0, y: 0, width: 900, height: TranscriptLayoutMetrics.toolHeaderHeight)
-    toolCell.layoutSubtreeIfNeeded()
-    check(toolCell.secondaryLabelFrame.width > 0, "Wide file tool row must show secondary directory label")
-
-    let longFileRow = makeRow(position: 1, id: "tool-narrow", type: "file_change", title: "a/b/c/VeryLongFilenameThatConsumesEntireHeaderWidthSwift.swift", text: "preview that must not overlap")
-    toolCell.configure(row: longFileRow, style: baseStyle, expanded: false, renderCache: sharedRenderCache, onToggleExpand: { _ in })
-    toolCell.frame = NSRect(x: 0, y: 0, width: 280, height: TranscriptLayoutMetrics.toolHeaderHeight)
-    toolCell.layoutSubtreeIfNeeded()
-    check(!toolCell.primaryLabelFrame.intersects(toolCell.secondaryLabelFrame) && !toolCell.primaryLabelFrame.intersects(toolCell.previewLabelFrame),
-          "Recycled narrow tool row labels must never overlap primary label")
-
-    let crlfToolRow = makeRow(position: 2, id: "tool-crlf", type: "command_execution", title: "make", text: "\t\t\techo\t中文测试\r\nline2\r\n// TOOL_LAST_LINE")
-    let crlfToolH = TranscriptRowRenderer.measureHeight(for: TranscriptRowEntry(row: crlfToolRow), contentWidth: 360, style: baseStyle, expanded: true, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
-    check(crlfToolH >= TranscriptLayoutMetrics.toolHeaderHeight + TranscriptLayoutMetrics.toolDrawerGap + TranscriptLayoutMetrics.toolDrawerHeight(lineCount: 3, codeFontSize: 12.0),
-          "Expanded CRLF tool row height must include 3-line drawer")
-    toolCell.configure(row: crlfToolRow, style: baseStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
-    toolCell.frame = NSRect(x: 0, y: 0, width: 416, height: crlfToolH)
-    toolCell.layoutSubtreeIfNeeded()
-    toolCell.drawerTextView.layoutManager?.ensureLayout(for: toolCell.drawerTextView.textContainer!)
-    let drawerUsed = toolCell.drawerTextView.layoutManager!.usedRect(for: toolCell.drawerTextView.textContainer!)
-    check(drawerUsed.height <= CGFloat(3) * TranscriptLayoutMetrics.codeLineHeight(fontSize: 11.5) + 2,
-          "Expanded tab+CJK tool drawer must not wrap lines")
-    check(toolCell.drawerTextView.frame.width >= drawerUsed.width,
-          "Expanded tool drawer width must fit rendered line width")
-
-    let longDrawerRow = makeRow(position: 3, id: "tool-long-a", type: "command_execution", title: "seq", text: (1...40).map { "output line \($0)" }.joined(separator: "\n"))
-    let longDrawerRowB = makeRow(position: 4, id: "tool-long-b", type: "command_execution", title: "seq", text: (1...40).map { "other line \($0)" }.joined(separator: "\n"))
-    let longDrawerH = TranscriptRowRenderer.measureHeight(for: TranscriptRowEntry(row: longDrawerRow), contentWidth: 400, style: baseStyle, expanded: true, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
-    toolCell.configure(row: longDrawerRow, style: baseStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
-    toolCell.frame = NSRect(x: 0, y: 0, width: 456, height: longDrawerH)
-    toolCell.layoutSubtreeIfNeeded()
-    toolCell.scrollDrawer(to: NSPoint(x: 0, y: 60))
-    check(toolCell.drawerScrollOrigin.y > 0, "Expected non-zero vertical drawer scroll offset before reuse")
-    toolCell.configure(row: longDrawerRowB, style: baseStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
-    check(toolCell.drawerScrollOrigin == .zero, "Recycled tool drawer must reset vertical scroll offset")
-
     // 13. Per-region displayed 2,000-row cold + warm 60-frame scroll check.
     // Asserts deterministic scroll-work invariants unconditionally (0 full reloads, 0 main-thread parses/highlights,
     // bounded off-main parses, 0 warm parses) and logs frame-time telemetry; strict <16.67ms wall-clock gating is opt-in via STRICT_BENCHMARK=1.
@@ -944,6 +869,150 @@ MainActor.assumeIsolated {
     scrollView.layoutSubtreeIfNeeded()
     coordinator.handleWidthChange(scrollView.contentSize.width)
 
+    // 20. Collapsing a long expanded thought while unpinned so the transcript fits re-pins tail-follow and follows subsequent streaming.
+    let longThoughtBody = (1...90).map { "Thought step \($0): checking edge cases when collapsing a tall disclosure." }.joined(separator: "\n")
+    var collapseThread = [
+        makeRow(position: 0, id: "short-u", type: "user_message", text: "Explain the collapse transition."),
+        makeRow(position: 1, id: "long-thought", type: "reasoning", streaming: true, text: longThoughtBody),
+        makeRow(position: 2, id: "short-a", type: "assistant_message", streaming: true, text: "Initial short reply."),
+    ]
+    coordinator.apply(rows: collapseThread, style: baseStyle)
+    coordinator.drainPreparations()
+    check(coordinator.isExpanded(for: collapseThread[1]) && tableView.frame.height > 900,
+          "Expanded 90-line thought must exceed viewport height, got \(tableView.frame.height)")
+    scrollView.contentView.scroll(to: NSPoint(x: 0, y: 40))
+    scrollView.reflectScrolledClipView(scrollView.contentView)
+    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+    check(!coordinator.tailFollow.isPinnedToBottom, "Scrolling up >48pt in expanded thought must unpin")
+
+    collapseThread[1] = makeRow(position: 1, id: "long-thought", type: "reasoning", streaming: false, text: longThoughtBody)
+    coordinator.apply(rows: collapseThread, style: baseStyle)
+    coordinator.toggleExpanded(itemId: "long-thought")
+    check(!coordinator.isExpanded(for: collapseThread[1]), "Thought must collapse on toggle")
+    check(coordinator.tailFollow.isPinnedToBottom,
+          "Collapsing expanded thought so transcript fits in viewport must re-pin tail-follow")
+
+    collapseThread[2] = makeRow(
+        position: 2,
+        id: "short-a",
+        type: "assistant_message",
+        streaming: true,
+        text: (1...60).map { "Streaming line \($0) after re-pinning must stay visible at the bottom." }.joined(separator: "\n")
+    )
+    coordinator.apply(rows: collapseThread, style: baseStyle)
+    coordinator.drainPreparations()
+    let expectedPostCollapseBottom = tableView.frame.height + scrollView.contentInsets.bottom
+    check(coordinator.tailFollow.isPinnedToBottom && abs(scrollView.contentView.bounds.maxY - expectedPostCollapseBottom) <= 2.0,
+          "Subsequent streaming growth after collapse re-pin must follow tail: maxY=\(scrollView.contentView.bounds.maxY) expected=\(expectedPostCollapseBottom)")
+}
+
+@MainActor
+private func runCellLayoutAndLegacyScrollerChecks(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+) {
+    // 11. CRLF line counting & non-wrapping tab+CJK layout + scroll-offset reset on cell reuse.
+    check(TranscriptRowRenderer.lineCount(of: "a\r\nb\r\nc") == 3, "CRLF must count as 3 lines")
+
+    let crlfRow = makeRow(position: 0, id: "crlf-code", type: "assistant_message", text: "```crlf")
+    let crlfEntry = TranscriptRowEntry(row: crlfRow)
+    let crlfH = TranscriptRowRenderer.measureHeight(for: crlfEntry, contentWidth: 380, style: baseStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    let expectedCrlfCardH = TranscriptLayoutMetrics.codeCardHeight(lineCount: 3, codeFontSize: 12.0)
+    check(crlfH >= expectedCrlfCardH, "CRLF code card height must fit all 3 lines")
+
+    let tabCjkRow = makeRow(position: 1, id: "tab-cjk-code", type: "assistant_message", text: "```tabcjk")
+    let tabCjkEntry = TranscriptRowEntry(row: tabCjkRow)
+    let codeCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
+    let codeCellH = TranscriptRowRenderer.measureHeight(for: tabCjkEntry, contentWidth: 380, style: baseStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    codeCell.configure(entry: tabCjkEntry, style: baseStyle, renderMarkdown: renderMd, renderCache: TranscriptRenderCache())
+    codeCell.frame = NSRect(x: 0, y: 0, width: 436, height: codeCellH)
+    codeCell.layoutSubtreeIfNeeded()
+    let codeCard = codeCell.segmentViews.compactMap { $0 as? TranscriptCodeCardView }.first!
+    codeCard.codeView.layoutManager?.ensureLayout(for: codeCard.codeView.textContainer!)
+    let usedRect = codeCard.codeView.layoutManager!.usedRect(for: codeCard.codeView.textContainer!)
+    check(usedRect.height <= CGFloat(3) * TranscriptLayoutMetrics.codeLineHeight(fontSize: 12.0) + 2,
+          "Tab+CJK code card must not wrap across extra lines, height=\(usedRect.height)")
+    check(codeCard.documentFrame.width >= usedRect.width,
+          "Code card document width (\(codeCard.documentFrame.width)) must fit text (\(usedRect.width))")
+
+    codeCard.scrollContent(to: NSPoint(x: 80, y: 0))
+    check(codeCard.scrollOrigin.x > 0, "Expected non-zero horizontal scroll offset before reuse")
+    codeCell.configure(entry: crlfEntry, style: baseStyle, renderMarkdown: renderMd, renderCache: TranscriptRenderCache())
+    check(codeCard.scrollOrigin == .zero, "Recycled code card must reset horizontal scroll offset")
+
+    // 12. Tool cell wide-to-narrow reuse, CRLF drawer height, tab+CJK non-wrapping, and drawer scroll reset.
+    let toolRenderCache = TranscriptRenderCache()
+    let toolCell = TranscriptToolCellView(identifier: TranscriptRowKind.tool.identifier)
+    let fileRow = makeRow(position: 0, id: "tool-wide", type: "file_change", title: "clients/macos/apple/Sources/ZxczMac/Transcript/TranscriptTableView.swift", text: "diff line")
+    toolCell.configure(row: fileRow, style: baseStyle, expanded: false, renderCache: toolRenderCache, onToggleExpand: { _ in })
+    toolCell.frame = NSRect(x: 0, y: 0, width: 900, height: TranscriptLayoutMetrics.toolHeaderHeight)
+    toolCell.layoutSubtreeIfNeeded()
+    check(toolCell.secondaryLabelFrame.width > 0, "Wide file tool row must show secondary directory label")
+
+    let longFileRow = makeRow(position: 1, id: "tool-narrow", type: "file_change", title: "a/b/c/VeryLongFilenameThatConsumesEntireHeaderWidthSwift.swift", text: "preview that must not overlap")
+    toolCell.configure(row: longFileRow, style: baseStyle, expanded: false, renderCache: toolRenderCache, onToggleExpand: { _ in })
+    toolCell.frame = NSRect(x: 0, y: 0, width: 280, height: TranscriptLayoutMetrics.toolHeaderHeight)
+    toolCell.layoutSubtreeIfNeeded()
+    check(!toolCell.primaryLabelFrame.intersects(toolCell.secondaryLabelFrame) && !toolCell.primaryLabelFrame.intersects(toolCell.previewLabelFrame),
+          "Recycled narrow tool row labels must never overlap primary label")
+
+    let crlfToolRow = makeRow(position: 2, id: "tool-crlf", type: "command_execution", title: "make", text: "\t\t\techo\t中文测试\r\nline2\r\n// TOOL_LAST_LINE")
+    let crlfToolH = TranscriptRowRenderer.measureHeight(for: TranscriptRowEntry(row: crlfToolRow), contentWidth: 360, style: baseStyle, expanded: true, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    check(crlfToolH >= TranscriptLayoutMetrics.toolHeaderHeight + TranscriptLayoutMetrics.toolDrawerGap + TranscriptLayoutMetrics.toolDrawerHeight(lineCount: 3, codeFontSize: 12.0),
+          "Expanded CRLF tool row height must include 3-line drawer")
+    toolCell.configure(row: crlfToolRow, style: baseStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
+    toolCell.frame = NSRect(x: 0, y: 0, width: 416, height: crlfToolH)
+    toolCell.layoutSubtreeIfNeeded()
+    toolCell.drawerTextView.layoutManager?.ensureLayout(for: toolCell.drawerTextView.textContainer!)
+    let drawerUsed = toolCell.drawerTextView.layoutManager!.usedRect(for: toolCell.drawerTextView.textContainer!)
+    check(drawerUsed.height <= CGFloat(3) * TranscriptLayoutMetrics.codeLineHeight(fontSize: 11.5) + 2,
+          "Expanded tab+CJK tool drawer must not wrap lines")
+    check(toolCell.drawerTextView.frame.width >= drawerUsed.width,
+          "Expanded tool drawer width must fit rendered line width")
+
+    let longDrawerRow = makeRow(position: 3, id: "tool-long-a", type: "command_execution", title: "seq", text: (1...40).map { "output line \($0)" }.joined(separator: "\n"))
+    let longDrawerRowB = makeRow(position: 4, id: "tool-long-b", type: "command_execution", title: "seq", text: (1...40).map { "other line \($0)" }.joined(separator: "\n"))
+    let longDrawerH = TranscriptRowRenderer.measureHeight(for: TranscriptRowEntry(row: longDrawerRow), contentWidth: 400, style: baseStyle, expanded: true, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    toolCell.configure(row: longDrawerRow, style: baseStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
+    toolCell.frame = NSRect(x: 0, y: 0, width: 456, height: longDrawerH)
+    toolCell.layoutSubtreeIfNeeded()
+    toolCell.scrollDrawer(to: NSPoint(x: 0, y: 60))
+    check(toolCell.drawerScrollOrigin.y > 0, "Expected non-zero vertical drawer scroll offset before reuse")
+    toolCell.configure(row: longDrawerRowB, style: baseStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
+    check(toolCell.drawerScrollOrigin == .zero, "Recycled tool drawer must reset vertical scroll offset")
+
+    // 19. Legacy horizontal scrollers do not clip the last line of TranscriptCodeCardView or TranscriptToolCellView.
+    let legacyStyle = TranscriptRenderStyle(
+        isDark: true, accentPreset: .fox, proseFontSize: 13.5, codeFontSize: 12.0,
+        expandThinkingByDefault: false, showCodeLineNumbers: true, legacyScrollers: true
+    )
+    let legacyCodeH = TranscriptRowRenderer.measureHeight(for: tabCjkEntry, contentWidth: 320, style: legacyStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    let legacyCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
+    legacyCell.configure(entry: tabCjkEntry, style: legacyStyle, renderMarkdown: renderMd, renderCache: TranscriptRenderCache())
+    legacyCell.frame = NSRect(x: 0, y: 0, width: 376, height: legacyCodeH)
+    legacyCell.layoutSubtreeIfNeeded()
+    let legacyCard = legacyCell.segmentViews.compactMap { $0 as? TranscriptCodeCardView }.first!
+    check(legacyCard.scrollerStyle == .legacy, "Expected legacy scroller style on code card")
+    check(legacyCard.visibleClipHeight >= legacyCard.codeView.frame.maxY - 0.5,
+          "Legacy horizontal scroller must not clip bottom code line: clipH=\(legacyCard.visibleClipHeight) codeMaxY=\(legacyCard.codeView.frame.maxY)")
+
+    let legacyToolH = TranscriptRowRenderer.measureHeight(for: TranscriptRowEntry(row: crlfToolRow), contentWidth: 320, style: legacyStyle, expanded: true, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
+    let legacyToolCell = TranscriptToolCellView(identifier: TranscriptRowKind.tool.identifier)
+    legacyToolCell.configure(row: crlfToolRow, style: legacyStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
+    legacyToolCell.frame = NSRect(x: 0, y: 0, width: 376, height: legacyToolH)
+    legacyToolCell.layoutSubtreeIfNeeded()
+    legacyToolCell.drawerTextView.layoutManager?.ensureLayout(for: legacyToolCell.drawerTextView.textContainer!)
+    let legacyDrawerUsed = legacyToolCell.drawerTextView.layoutManager!.usedRect(for: legacyToolCell.drawerTextView.textContainer!)
+    check(legacyToolCell.drawerScrollerStyle == .legacy, "Expected legacy scroller style on tool drawer")
+    check(legacyToolCell.visibleDrawerClipHeight >= legacyDrawerUsed.height + TranscriptLayoutMetrics.codePaddingV - 0.5,
+          "Legacy horizontal scroller must not clip bottom tool drawer line: clipH=\(legacyToolCell.visibleDrawerClipHeight) textBottom=\(legacyDrawerUsed.height + TranscriptLayoutMetrics.codePaddingV)")
+}
+
+@MainActor
+private func runZeroFrameAndInPlaceStreamingChecks(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+) {
     // 17. Zero-frame makeNSView lifecycle defers initial measurement until first nonzero width (never measures at fallback 780pt).
     let sixtyRows = (0..<60).map { i in
         makeRow(position: UInt64(i), id: "zero-open-\(i)", type: i % 3 == 0 ? "user_message" : "assistant_message", text: "Initial open row \(i) with wrapping prose to verify single-pass width measurement.")
@@ -1079,71 +1148,14 @@ MainActor.assumeIsolated {
     let expectedFinalExactH = inPlaceCoordinator.tableView(inPlaceTable, heightOfRow: 1)
     check(initialSegConfigures >= 4 && mountedCell.bounds.height > initialMountedCellHeight && abs(mountedCell.bounds.height - expectedFinalExactH) <= 1.5,
           "In-place updated cell height (\(mountedCell.bounds.height)) must grow to match exact row height (\(expectedFinalExactH))")
+}
 
-    // 19. Legacy horizontal scrollers do not clip the last line of TranscriptCodeCardView or TranscriptToolCellView.
-    let legacyStyle = TranscriptRenderStyle(
-        isDark: true, accentPreset: .fox, proseFontSize: 13.5, codeFontSize: 12.0,
-        expandThinkingByDefault: false, showCodeLineNumbers: true, legacyScrollers: true
-    )
-    let legacyCodeH = TranscriptRowRenderer.measureHeight(for: tabCjkEntry, contentWidth: 320, style: legacyStyle, expanded: false, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
-    let legacyCell = TranscriptAssistantCellView(identifier: TranscriptRowKind.assistant.identifier)
-    legacyCell.configure(entry: tabCjkEntry, style: legacyStyle, renderMarkdown: renderMd, renderCache: TranscriptRenderCache())
-    legacyCell.frame = NSRect(x: 0, y: 0, width: 376, height: legacyCodeH)
-    legacyCell.layoutSubtreeIfNeeded()
-    let legacyCard = legacyCell.segmentViews.compactMap { $0 as? TranscriptCodeCardView }.first!
-    check(legacyCard.scrollerStyle == .legacy, "Expected legacy scroller style on code card")
-    check(legacyCard.visibleClipHeight >= legacyCard.codeView.frame.maxY - 0.5,
-          "Legacy horizontal scroller must not clip bottom code line: clipH=\(legacyCard.visibleClipHeight) codeMaxY=\(legacyCard.codeView.frame.maxY)")
-
-    let legacyToolH = TranscriptRowRenderer.measureHeight(for: TranscriptRowEntry(row: crlfToolRow), contentWidth: 320, style: legacyStyle, expanded: true, renderMarkdown: renderMd, heightCache: TranscriptHeightCache(), renderCache: TranscriptRenderCache())
-    let legacyToolCell = TranscriptToolCellView(identifier: TranscriptRowKind.tool.identifier)
-    legacyToolCell.configure(row: crlfToolRow, style: legacyStyle, expanded: true, renderCache: TranscriptRenderCache(), onToggleExpand: { _ in })
-    legacyToolCell.frame = NSRect(x: 0, y: 0, width: 376, height: legacyToolH)
-    legacyToolCell.layoutSubtreeIfNeeded()
-    legacyToolCell.drawerTextView.layoutManager?.ensureLayout(for: legacyToolCell.drawerTextView.textContainer!)
-    let legacyDrawerUsed = legacyToolCell.drawerTextView.layoutManager!.usedRect(for: legacyToolCell.drawerTextView.textContainer!)
-    check(legacyToolCell.drawerScrollerStyle == .legacy, "Expected legacy scroller style on tool drawer")
-    check(legacyToolCell.visibleDrawerClipHeight >= legacyDrawerUsed.height + TranscriptLayoutMetrics.codePaddingV - 0.5,
-          "Legacy horizontal scroller must not clip bottom tool drawer line: clipH=\(legacyToolCell.visibleDrawerClipHeight) textBottom=\(legacyDrawerUsed.height + TranscriptLayoutMetrics.codePaddingV)")
-
-    // 20. Collapsing a long expanded thought while unpinned so the transcript fits re-pins tail-follow and follows subsequent streaming.
-    let longThoughtBody = (1...90).map { "Thought step \($0): checking edge cases when collapsing a tall disclosure." }.joined(separator: "\n")
-    var collapseThread = [
-        makeRow(position: 0, id: "short-u", type: "user_message", text: "Explain the collapse transition."),
-        makeRow(position: 1, id: "long-thought", type: "reasoning", streaming: true, text: longThoughtBody),
-        makeRow(position: 2, id: "short-a", type: "assistant_message", streaming: true, text: "Initial short reply."),
-    ]
-    coordinator.apply(rows: collapseThread, style: baseStyle)
-    coordinator.drainPreparations()
-    check(coordinator.isExpanded(for: collapseThread[1]) && tableView.frame.height > 900,
-          "Expanded 90-line thought must exceed viewport height, got \(tableView.frame.height)")
-    scrollView.contentView.scroll(to: NSPoint(x: 0, y: 40))
-    scrollView.reflectScrolledClipView(scrollView.contentView)
-    NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
-    check(!coordinator.tailFollow.isPinnedToBottom, "Scrolling up >48pt in expanded thought must unpin")
-
-    collapseThread[1] = makeRow(position: 1, id: "long-thought", type: "reasoning", streaming: false, text: longThoughtBody)
-    coordinator.apply(rows: collapseThread, style: baseStyle)
-    coordinator.toggleExpanded(itemId: "long-thought")
-    check(!coordinator.isExpanded(for: collapseThread[1]), "Thought must collapse on toggle")
-    check(coordinator.tailFollow.isPinnedToBottom,
-          "Collapsing expanded thought so transcript fits in viewport must re-pin tail-follow")
-
-    collapseThread[2] = makeRow(
-        position: 2,
-        id: "short-a",
-        type: "assistant_message",
-        streaming: true,
-        text: (1...60).map { "Streaming line \($0) after re-pinning must stay visible at the bottom." }.joined(separator: "\n")
-    )
-    coordinator.apply(rows: collapseThread, style: baseStyle)
-    coordinator.drainPreparations()
-    let expectedPostCollapseBottom = tableView.frame.height + scrollView.contentInsets.bottom
-    check(coordinator.tailFollow.isPinnedToBottom && abs(scrollView.contentView.bounds.maxY - expectedPostCollapseBottom) <= 2.0,
-          "Subsequent streaming growth after collapse re-pin must follow tail: maxY=\(scrollView.contentView.bounds.maxY) expected=\(expectedPostCollapseBottom)")
-
-    // 21. Two-coordinator isolation: shared renderCache must never display Server A's fallback prose/code in Server B for a colliding itemId.
-    do {
+// 21. Two-coordinator isolation: shared renderCache must never display Server A's fallback prose/code in Server B for a colliding itemId.
+@MainActor
+private func runCrossSessionIsolationCheck(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+) {
         let crossHeightCache = TranscriptHeightCache()
         let crossRenderCache = TranscriptRenderCache()
 
@@ -1205,8 +1217,12 @@ MainActor.assumeIsolated {
               "Prepared cell in Coordinator B must render Server B content only")
     }
 
-    // 22. Highlight cache eviction while row stays cached must render plain placeholder with 0 main-thread syntax highlights, then upgrade off-main.
-    do {
+// 22. Highlight cache eviction while row stays cached must render plain placeholder with 0 main-thread syntax highlights, then upgrade off-main.
+@MainActor
+private func runHighlightEvictionCheck(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+) {
         let evictHeightCache = TranscriptHeightCache()
         let evictRenderCache = TranscriptRenderCache(maxRows: 64, maxCodeBlocks: 32)
         let evictScroll = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 760, height: 500))
@@ -1267,8 +1283,12 @@ MainActor.assumeIsolated {
               "Code cards must upgrade from plain placeholder to syntax highlights after off-main prep completes")
     }
 
-    // 23. Cold opening a thread with large (40KB) offscreen assistant bodies must sample at most O(1) bounded prefix bytes per row.
-    do {
+// 23. Cold opening a thread with large (40KB) offscreen assistant bodies must sample at most O(1) bounded prefix bytes per row.
+@MainActor
+private func runColdOpenLargeAssistantCheck(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+) {
         let largeAssistantBody = (0..<600).map { "Paragraph \($0): detailed technical analysis of incremental table layout and offscreen estimation." }.joined(separator: "\n")
         check(largeAssistantBody.utf8.count > 40_000, "Expected >40KB assistant fixture body")
         let coldLargeRows = (0..<240).map { i -> FfiTranscriptRow in
@@ -1306,8 +1326,12 @@ MainActor.assumeIsolated {
         check(coldCoord.mainThreadParseCount == 0, "Cold open must perform 0 main-thread Markdown parses")
     }
 
-    // 24. Non-quadratic streaming: multi-paragraph assistant prose and streaming reasoning rows update incrementally (O(delta) per tick).
-    do {
+// 24. Non-quadratic streaming: multi-paragraph assistant prose and streaming reasoning rows update incrementally (O(delta) per tick).
+@MainActor
+private func runNonQuadraticStreamingCheck(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+) {
         let streamRenderCache = TranscriptRenderCache()
         let streamHeightCache = TranscriptHeightCache()
         let sScroll = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 760, height: 1_000))
@@ -1372,8 +1396,12 @@ MainActor.assumeIsolated {
               "Streaming reasoning height measurement must append deltas incrementally, got \(streamRenderCache.incrementalThinkingMeasureAppendCount)")
     }
 
-    // 25. ThreadRowStore delta integration (`apply(models:style:)`) updates only the appended streaming row with 0 full reloads and 0 fallback compares.
-    do {
+// 25. ThreadRowStore delta integration (`apply(models:style:)`) updates only the appended streaming row with 0 full reloads and 0 fallback compares.
+@MainActor
+private func runThreadRowStoreDeltaCheck(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping (String, String) -> [FfiRenderedBlock]
+) {
         let rowStore = ThreadRowStore<FfiTranscriptRow>()
         let deltaRows = (0..<200).map { i in
             makeRow(position: UInt64(i), id: "delta-\(i)", type: i == 199 ? "assistant_message" : "user_message", streaming: i == 199, text: "Row \(i)")
@@ -1423,6 +1451,34 @@ MainActor.assumeIsolated {
         check(TranscriptRowDiff.visualFallbackCompareCount - comparesBefore <= 1,
               "apply(models:) must skip unchanged ObservableTranscriptRow boxes via reference+version check without comparing their strings")
     }
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("transcript-table-check-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let core = try! T3ClientCore(cacheDbPath: tempDir.appendingPathComponent("cache.sqlite").path)
+
+    let strictBenchmark = ProcessInfo.processInfo.environment["STRICT_BENCHMARK"] == "1"
+    let baseStyle = TranscriptRenderStyle(
+        isDark: true, accentPreset: .fox, proseFontSize: 13.5, codeFontSize: 12.0,
+        expandThinkingByDefault: false, showCodeLineNumbers: true
+    )
+    let renderMd: (String, String) -> [FfiRenderedBlock] = { id, text in
+        fixtureRenderMarkdown(core: core, itemId: id, text: text)
+    }
+
+    runCacheAndEstimationChecks(baseStyle: baseStyle, renderMd: renderMd, strictBenchmark: strictBenchmark)
+    runCoreTableLifecycleChecks(baseStyle: baseStyle, renderMd: renderMd, strictBenchmark: strictBenchmark)
+    runCellLayoutAndLegacyScrollerChecks(baseStyle: baseStyle, renderMd: renderMd)
+    runZeroFrameAndInPlaceStreamingChecks(baseStyle: baseStyle, renderMd: renderMd)
+    runCrossSessionIsolationCheck(baseStyle: baseStyle, renderMd: renderMd)
+    runHighlightEvictionCheck(baseStyle: baseStyle, renderMd: renderMd)
+    runColdOpenLargeAssistantCheck(baseStyle: baseStyle, renderMd: renderMd)
+    runNonQuadraticStreamingCheck(baseStyle: baseStyle, renderMd: renderMd)
+    runThreadRowStoreDeltaCheck(baseStyle: baseStyle, renderMd: renderMd)
 
     log("TranscriptTable checks passed")
 }
