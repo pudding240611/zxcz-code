@@ -67,6 +67,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var sendDispatchGate: Gate?
     private var nextSendClearsDraft = true
     private var nextDraftSaveFails = false
+    private var nextDraftLoadFails = false
     private var recordedSentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] = []
     private var recordedThreadEdits: [String] = []
     private var recordedDiffRequests: [String] = []
@@ -92,6 +93,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     func setSendDispatchGate(_ gate: Gate?) { recordsLock.withLock { sendDispatchGate = gate } }
     func setNextSendClearsDraft(_ clears: Bool) { recordsLock.withLock { nextSendClearsDraft = clears } }
     func setNextDraftSaveFails(_ fails: Bool) { recordsLock.withLock { nextDraftSaveFails = fails } }
+    func setNextDraftLoadFails(_ fails: Bool) { recordsLock.withLock { nextDraftLoadFails = fails } }
     private let recordsLock = NSLock()
     private var dispatchedVisits: [String] = []
     private var startedExchanges = 0
@@ -109,12 +111,15 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     }
     override func disconnect() {}
     override func loadDraft(environmentId: String, threadId: String) throws -> String? {
-        let gate = recordsLock.withLock { () -> Gate? in
+        let (gate, shouldFail) = recordsLock.withLock { () -> (Gate?, Bool) in
             let current = draftLoadGate
             draftLoadGate = nil
-            return current
+            let fail = nextDraftLoadFails
+            nextDraftLoadFails = false
+            return (current, fail)
         }
         gate?.hold()
+        if shouldFail { throw CocoaError(.fileReadUnknown) }
         return recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
     }
     override func saveDraft(environmentId: String, threadId: String, text: String) throws {
@@ -1639,6 +1644,69 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     deleteDestLoadGate.finish()
     await switchToDeletedT1.value
     precondition(gateStore.selectedThreadId == "t3" && !gateStore.isSwitchingPrimaryThread)
+
+    // 6. Deleting the current thread during a pending switch invalidates the deleted selection
+    //    immediately so a failed or cancelled switch can never restore the deleted thread (both panes).
+    let failSwitchGate = Gate()
+    gateCore.setDraftLoadGate(failSwitchGate)
+    gateCore.setNextDraftLoadFails(true)
+    let failingPrimarySwitch = gateStore.selectThread("t1")!
+    await failSwitchGate.waitUntilStarted()
+    precondition(gateStore.selectedThreadId == "t3" && gateStore.displayedSelectedThreadId == "t1")
+
+    try await gateStore.deleteThread("t3")
+    precondition(gateStore.selectedThreadId == nil && gateStore.activeThread == nil && gateStore.composer.visit == nil)
+    precondition(gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t1")
+
+    failSwitchGate.finish()
+    await failingPrimarySwitch.value
+    precondition(gateStore.errorBanner != nil && !gateStore.isSwitchingPrimaryThread)
+    precondition(gateStore.selectedThreadId == nil && gateStore.displayedSelectedThreadId == nil && gateStore.actionableSelectedThreadId == nil)
+    gateStore.errorBanner = nil
+
+    // Cancelled primary switch after deleting the old thread also stays empty.
+    await gateStore.selectThread("t1")?.value
+    let cancelSwitchGate = Gate()
+    gateCore.setDraftLoadGate(cancelSwitchGate)
+    let cancelledPrimarySwitch = gateStore.selectThread("t2")!
+    await cancelSwitchGate.waitUntilStarted()
+    try await gateStore.deleteThread("t1")
+    precondition(gateStore.selectedThreadId == nil && gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t2")
+    gateStore.cancelPendingPrimarySelection()
+    cancelSwitchGate.finish()
+    await cancelledPrimarySwitch.value
+    precondition(gateStore.selectedThreadId == nil && gateStore.displayedSelectedThreadId == nil && gateStore.actionableSelectedThreadId == nil)
+
+    // Secondary pane: failed switch after deleting the old secondary thread must never restore it.
+    await gateStore.selectThread("t1")?.value
+    await gateStore.selectSecondaryThread("t2")?.value
+    precondition(gateStore.secondaryThreadId == "t2")
+    let failSecSwitchGate = Gate()
+    gateCore.setDraftLoadGate(failSecSwitchGate)
+    gateCore.setNextDraftLoadFails(true)
+    let failingSecSwitch = gateStore.selectSecondaryThread("t3")!
+    await failSecSwitchGate.waitUntilStarted()
+    try await gateStore.deleteThread("t2")
+    precondition(gateStore.secondaryThreadId == nil && gateStore.secondaryThread == nil && gateStore.secondaryComposer.visit == nil)
+    precondition(gateStore.isSwitchingSecondaryThread && gateStore.displayedSecondaryThreadId == "t3")
+
+    failSecSwitchGate.finish()
+    await failingSecSwitch.value
+    precondition(gateStore.secondaryError != nil && !gateStore.isSwitchingSecondaryThread)
+    precondition(gateStore.secondaryThreadId == nil && gateStore.displayedSecondaryThreadId == nil)
+
+    // Secondary pane: cancelled switch after deleting the old secondary thread also stays empty.
+    await gateStore.selectSecondaryThread("t2")?.value
+    let cancelSecSwitchGate = Gate()
+    gateCore.setDraftLoadGate(cancelSecSwitchGate)
+    let cancelledSecSwitch = gateStore.selectSecondaryThread("t3")!
+    await cancelSecSwitchGate.waitUntilStarted()
+    try await gateStore.deleteThread("t2")
+    precondition(gateStore.secondaryThreadId == nil && gateStore.isSwitchingSecondaryThread && gateStore.displayedSecondaryThreadId == "t3")
+    gateStore.cancelPendingSecondarySelection()
+    cancelSecSwitchGate.finish()
+    await cancelledSecSwitch.value
+    precondition(gateStore.secondaryThreadId == nil && gateStore.displayedSecondaryThreadId == nil && gateStore.secondaryComposer.visit == nil)
     gateStore.disconnect()
 }
 

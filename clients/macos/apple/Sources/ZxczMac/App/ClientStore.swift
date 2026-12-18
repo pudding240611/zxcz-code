@@ -551,6 +551,71 @@ final class ClientStore {
         pendingSecondaryThreadId = nil
     }
 
+    func clearDeletedPrimarySelection(_ threadId: String) {
+        if case .some(let pending) = pendingSelectedThreadId, pending == threadId {
+            cancelPendingPrimarySelection()
+        }
+        guard selectedThreadId == threadId else { return }
+        let environment = activeProfile?.environmentId
+        if let environment {
+            let deletedOrigin = ComposerDraftState.Origin(environment: environment, thread: threadId)
+            unpersistedDraftsByOrigin.removeValue(forKey: deletedOrigin)
+        }
+        primaryDraftDebouncer.cancel()
+        composer.open(nil)
+        primaryAttachments.reset()
+        selectedThreadId = nil
+        activeThread = nil
+        activeThreadRows.clear()
+        diff.reset()
+        diffError = nil
+        retireIdleDraftVersions()
+        if let environment,
+           let open = try? core.prepareThreadOpen(environmentId: environment, threadId: nil) {
+            let visit = open.visitId()
+            selectedVisitId = visit
+            let core = self.core
+            perform(on: connectionGeneration, {
+                try core.openPreparedThread(open: open)
+            }) { _ in }
+        } else {
+            selectedVisitId = nil
+        }
+    }
+
+    func clearDeletedSecondarySelection(_ threadId: String) {
+        if case .some(let pending) = pendingSecondaryThreadId, pending == threadId {
+            cancelPendingSecondarySelection()
+        }
+        guard secondaryThreadId == threadId else { return }
+        let environment = activeProfile?.environmentId
+        if let environment {
+            let deletedOrigin = ComposerDraftState.Origin(environment: environment, thread: threadId)
+            unpersistedDraftsByOrigin.removeValue(forKey: deletedOrigin)
+        }
+        secondaryDraftDebouncer.cancel()
+        secondaryComposer.open(nil)
+        secondaryAttachments.reset()
+        secondaryThreadId = nil
+        secondaryThread = nil
+        secondaryThreadRows.clear()
+        secondaryDiffState.reset()
+        secondaryError = nil
+        secondaryDiffError = nil
+        retireIdleDraftVersions()
+        if let environment,
+           let open = try? core.prepareSecondaryThreadOpen(environmentId: environment, threadId: nil) {
+            let visit = open.visitId()
+            secondaryVisitId = visit
+            let core = self.core
+            perform(on: connectionGeneration, {
+                try core.openPreparedThread(open: open)
+            }) { _ in }
+        } else {
+            secondaryVisitId = nil
+        }
+    }
+
     @discardableResult
     func selectSidebarThread(_ threadId: String?, onSelectSecondSession: () -> Void) -> Task<Void, Never>? {
         mainDestination = .chat

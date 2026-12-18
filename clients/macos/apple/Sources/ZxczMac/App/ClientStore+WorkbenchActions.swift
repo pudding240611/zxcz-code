@@ -177,20 +177,8 @@ extension ClientStore {
             try core.deleteThread(environmentId: env, threadId: threadId)
         }.value
         guard connectionGeneration == generation, activeProfile?.environmentId == env else { return }
-        if displayedSelectedThreadId == threadId {
-            if selectedThreadId == threadId {
-                selectThread(nil)
-            } else {
-                cancelPendingPrimarySelection()
-            }
-        }
-        if displayedSecondaryThreadId == threadId {
-            if secondaryThreadId == threadId {
-                selectSecondaryThread(nil)
-            } else {
-                cancelPendingSecondarySelection()
-            }
-        }
+        clearDeletedPrimarySelection(threadId)
+        clearDeletedSecondarySelection(threadId)
     }
 
     func setActiveThreadRuntimeMode(_ mode: String) {

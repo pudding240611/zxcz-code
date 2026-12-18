@@ -1543,8 +1543,34 @@ fn spawn_cache_writer(
     cache: Arc<Mutex<CacheStore>>,
     environment_id: String,
     queue: Arc<CacheWriteQueue>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_cache_writer_with(
+        runtime,
+        cache,
+        environment_id,
+        queue,
+        shutdown,
+        |snap| serde_json::to_string(snap),
+        |projection| serde_json::to_string(projection),
+    )
+}
+
+fn spawn_cache_writer_with<FS, FT>(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    queue: Arc<CacheWriteQueue>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    serialize_shell: FS,
+    serialize_thread: FT,
+) -> tokio::task::JoinHandle<()>
+where
+    FS: Fn(&t3_wire::ShellSnapshot) -> Result<String, serde_json::Error> + Send + Sync + 'static,
+    FT: Fn(&t3_wire::ThreadProjection) -> Result<String, serde_json::Error> + Send + Sync + 'static,
+{
+    let serialize_shell = Arc::new(serialize_shell);
+    let serialize_thread = Arc::new(serialize_thread);
     runtime.spawn(async move {
         loop {
             let (shell, threads, closed) = queue.take_batch();
@@ -1564,26 +1590,44 @@ fn spawn_cache_writer(
             let cache = Arc::clone(&cache);
             let env = environment_id.clone();
             let check_shutdown = shutdown.clone();
+            let serialize_shell = Arc::clone(&serialize_shell);
+            let serialize_thread = Arc::clone(&serialize_thread);
             let _ = tokio::task::spawn_blocking(move || {
+                // Serialize snapshot JSON outside the cache mutex so save_draft/load_draft
+                // never contend with transcript or sidebar serialization.
                 if let Some((snap, server_version)) = shell
+                    && !*check_shutdown.borrow()
+                    && let Ok(payload_json) = serialize_shell(&snap)
                     && !*check_shutdown.borrow()
                     && let Ok(mut guard) = cache.lock()
                     && !*check_shutdown.borrow()
                 {
-                    let _ = guard.save_shell(&env, &snap, &server_version, None);
+                    let _ = guard.save_shell_json(
+                        &env,
+                        snap.snapshot_sequence,
+                        &server_version,
+                        None,
+                        &payload_json,
+                    );
                 }
                 for (thread_id, seed) in threads {
+                    if *check_shutdown.borrow() {
+                        break;
+                    }
+                    let Ok(payload_json) = serialize_thread(&seed.projection) else {
+                        continue;
+                    };
                     if *check_shutdown.borrow() {
                         break;
                     }
                     if let Ok(mut guard) = cache.lock()
                         && !*check_shutdown.borrow()
                     {
-                        let _ = guard.save_thread(
+                        let _ = guard.save_thread_json(
                             &env,
                             &thread_id,
                             seed.sequence,
-                            &seed.projection,
+                            &payload_json,
                             seed.has_more_history,
                             seed.history_cursor.as_deref(),
                             seed.latest_local_turn_ordinal,
@@ -2213,5 +2257,68 @@ mod tests {
         assert!(recording.snapshots.lock().unwrap().is_empty());
         assert_eq!(*recording.deltas.lock().unwrap(), vec![FfiThreadDelta::from(delta)]);
         assert_eq!(core.cache.lock().unwrap().load_thread("env-1", "t-1").unwrap().map(|e| e.snapshot_sequence), Some(3));
+    }
+
+    #[test]
+    fn draft_save_persists_while_snapshot_writer_is_stalled_in_serialization() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let core = Arc::new(T3ClientCore::new_in_memory().unwrap());
+        let queue = CacheWriteQueue::new();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+
+        let writer_task = spawn_cache_writer_with(
+            core.runtime.handle(),
+            Arc::clone(&core.cache),
+            "env-d".into(),
+            Arc::clone(&queue),
+            shutdown_rx,
+            |snap| serde_json::to_string(snap),
+            move |projection| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                serde_json::to_string(projection)
+            },
+        );
+
+        queue.enqueue_thread("t-big".into(), test_thread_seed("t-big", 42));
+        entered_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("snapshot serializer did not start");
+
+        // Save and load a draft on another thread while transcript serialization is stalled;
+        // must complete promptly without waiting for the snapshot writer.
+        let (draft_done_tx, draft_done_rx) = mpsc::channel();
+        let core_for_draft = Arc::clone(&core);
+        std::thread::spawn(move || {
+            let saved = core_for_draft
+                .save_draft("env-d".into(), "t-draft".into(), "typed while snapshot stalled".into())
+                .and_then(|()| core_for_draft.load_draft("env-d".into(), "t-draft".into()));
+            let _ = draft_done_tx.send(saved);
+        });
+
+        let loaded = draft_done_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("draft save/load was blocked by stalled snapshot serialization")
+            .expect("draft save/load failed");
+        assert_eq!(loaded.as_deref(), Some("typed while snapshot stalled"));
+
+        let _ = release_tx.send(());
+        queue.close();
+        core.runtime.block_on(writer_task).unwrap();
+
+        let mut cache = core.cache.lock().unwrap();
+        assert_eq!(
+            cache.load_thread("env-d", "t-big").unwrap().map(|e| e.snapshot_sequence),
+            Some(42)
+        );
+        assert_eq!(
+            cache.load_draft("env-d", "t-draft").unwrap().map(|d| d.text),
+            Some("typed while snapshot stalled".to_string())
+        );
     }
 }
