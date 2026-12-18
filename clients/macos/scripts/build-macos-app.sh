@@ -9,8 +9,8 @@ MACOS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APPLE_DIR="$MACOS_ROOT/apple"
 DIST_DIR="$MACOS_ROOT/dist"
 APP_BUNDLE="$DIST_DIR/zxczCode.app"
-APP_VERSION="${APP_VERSION:-0.1.0-alpha.2}"
-APP_BUILD="${APP_BUILD:-2}"
+APP_VERSION="${APP_VERSION:-0.1.0-alpha.3}"
+APP_BUILD="${APP_BUILD:-3}"
 
 build_only=false
 if [[ "$#" -eq 1 && "$1" == "--build-only" ]]; then

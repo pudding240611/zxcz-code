@@ -579,16 +579,11 @@ struct ScheduledTasksView: View {
         .background(theme.bgApp)
         .onAppear { startStream() }
         .onDisappear {
-            cancelDetailFetches(clearCache: true)
             streamController.stop()
         }
         .onChange(of: connectionKey) { _, _ in
-            cancelDetailFetches(clearCache: true)
             items = []
             startStream()
-        }
-        .onChange(of: statusFilter) { _, _ in
-            fetchMissingRunDetails()
         }
         .onChange(of: isLive) { _, live in
             streamController.handleConnectionStateChanged(isLive: live)

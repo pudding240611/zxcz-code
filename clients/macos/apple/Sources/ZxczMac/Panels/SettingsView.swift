@@ -1026,17 +1026,54 @@ struct SettingsView: View {
                             .padding(.vertical, 3)
 
                             if isExpanded {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ForEach(provider.models, id: \.slug) { model in
-                                        HStack(spacing: 6) {
-                                            Text(model.name)
-                                                .font(.system(size: 11.5, weight: .medium))
-                                            Text(model.slug)
-                                                .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundStyle(.tertiary)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    let quotaModes = supportedQuotaModes(for: provider.driver)
+                                    if quotaModes.count >= 2 {
+                                        HStack(spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text("Quota Mode")
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                if provider.driver == "antigravity" {
+                                                    Text("Enable Official CLI (`agy usage`) to display Google account 5h & weekly limits.")
+                                                        .font(.system(size: 10.5))
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
                                             Spacer()
+                                            Picker(
+                                                "Quota Mode",
+                                                selection: Binding(
+                                                    get: { resolvedQuotaMode(for: provider) },
+                                                    set: { newMode in
+                                                        updateProviderQuotaMode(provider: provider, quotaMode: newMode)
+                                                    }
+                                                )
+                                            ) {
+                                                ForEach(quotaModes, id: \.self) { mode in
+                                                    Text(quotaModeDisplayLabel(mode, driver: provider.driver)).tag(mode)
+                                                }
+                                            }
+                                            .labelsHidden()
+                                            .pickerStyle(.menu)
+                                            .frame(width: 190)
+                                            .disabled(!store.canEditServerSettings)
                                         }
                                         .padding(.leading, 18)
+                                        .padding(.vertical, 2)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ForEach(provider.models, id: \.slug) { model in
+                                            HStack(spacing: 6) {
+                                                Text(model.name)
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                Text(model.slug)
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .foregroundStyle(.tertiary)
+                                                Spacer()
+                                            }
+                                            .padding(.leading, 18)
+                                        }
                                     }
                                 }
                                 .padding(.bottom, 4)
@@ -1052,22 +1089,35 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                         ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { idx, account in
                             if idx > 0 { Divider().opacity(0.5) }
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(account.sourceLabel)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                    Text("\(account.driver) · \(account.email ?? account.accountId)")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.tertiary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(account.sourceLabel)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                        Text("\(account.driver) · \(account.email ?? account.accountId)")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    Spacer()
+                                    if let plan = account.plan, !plan.isEmpty {
+                                        Text(plan)
+                                            .font(.caption2)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(theme.bgSubtle, in: Capsule())
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
-                                Spacer()
-                                if let plan = account.plan, !plan.isEmpty {
-                                    Text(plan)
-                                        .font(.caption2)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(theme.bgSubtle, in: Capsule())
-                                        .foregroundStyle(.secondary)
+                                ForEach(Array(account.windows.enumerated()), id: \.offset) { _, w in
+                                    HStack(spacing: 8) {
+                                        Text(w.label)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text("\(Int(w.usedPercent.rounded()))% used")
+                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(w.usedPercent >= 90 ? .red : (w.usedPercent >= 70 ? .orange : theme.doneGreen))
+                                    }
                                 }
                             }
                         }
@@ -1083,6 +1133,88 @@ struct SettingsView: View {
         if s == "ready" || s == "ok" || s == "available" { return theme.doneGreen }
         if s == "warning" || s == "degraded" { return .orange }
         return .red
+    }
+
+    private func supportedQuotaModes(for driver: String) -> [String] {
+        switch driver {
+        case "antigravity":
+            return ["off", "provider_reported", "local_estimate"]
+        case "codex", "claudeAgent":
+            return ["off", "provider_reported", "linked_source"]
+        case "cursor", "grok", "muse", "opencode":
+            return ["off", "provider_reported"]
+        default:
+            return ["off"]
+        }
+    }
+
+    private func quotaModeDisplayLabel(_ mode: String, driver: String) -> String {
+        switch mode {
+        case "off": return "Off"
+        case "provider_reported":
+            return driver == "antigravity" ? "Official CLI (agy usage)" : "Provider Reported"
+        case "local_estimate": return "Local Estimate"
+        case "linked_source": return "Linked Source (CPA)"
+        default: return mode
+        }
+    }
+
+    private func resolvedQuotaMode(for provider: FfiProviderEntry) -> String {
+        let supported = supportedQuotaModes(for: provider.driver)
+        if let rawJson = store.serverSettingsJson,
+           let data = rawJson.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let instances = root["providerInstances"] as? [String: Any],
+           let inst = instances[provider.instanceId] as? [String: Any],
+           let mode = inst["quotaMode"] as? String,
+           supported.contains(mode)
+        {
+            return mode
+        }
+        if provider.driver == "antigravity" {
+            return "off"
+        }
+        return supported.contains("provider_reported") ? "provider_reported" : "off"
+    }
+
+    private func updateProviderQuotaMode(provider: FfiProviderEntry, quotaMode: String) {
+        providerActionError = nil
+        let targetEnv = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        Task {
+            do {
+                let rawSettings = try await store.callRpc(
+                    "server.getSettings",
+                    payload: [:],
+                    environmentId: targetEnv,
+                    on: gen
+                )
+                let existingInstances = rawSettings["providerInstances"] as? [String: Any] ?? [:]
+                var instance = existingInstances[provider.instanceId] as? [String: Any] ?? [:]
+                if (instance["driver"] as? String)?.isEmpty ?? true {
+                    instance["driver"] = provider.driver
+                }
+                instance["quotaMode"] = quotaMode
+                _ = try await store.callRpc(
+                    "server.updateSettings",
+                    payload: [
+                        "patch": [:] as [String: Any],
+                        "providerInstanceMutation": [
+                            "operation": "upsert",
+                            "instanceId": provider.instanceId,
+                            "instance": instance,
+                        ],
+                    ],
+                    environmentId: targetEnv,
+                    on: gen
+                )
+                guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
+                store.loadServerSettings()
+                store.refreshServerProviders()
+            } catch {
+                providerActionError = ClientStore.friendlyError(error)
+            }
+        }
     }
 
     private func toggleProviderEnabled(provider: FfiProviderEntry, enabled: Bool) {
