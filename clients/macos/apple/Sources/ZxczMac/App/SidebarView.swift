@@ -49,6 +49,7 @@ struct SidebarView: View {
     @State private var deleteTarget: DeleteTarget?
     @State private var collapsedProjectIds: Set<String> = []
     @State private var showInlineFilter: Bool = false
+    @State private var showEnvironmentPopover: Bool = false
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -332,7 +333,7 @@ struct SidebarView: View {
             // 4. Bottom Docked Profile / Server Utility Bar
             HStack(spacing: 8) {
                 Button {
-                    store.showPairingSheet = true
+                    showEnvironmentPopover.toggle()
                 } label: {
                     HStack(spacing: 8) {
                         ZStack {
@@ -344,7 +345,7 @@ struct SidebarView: View {
                                 .foregroundStyle(.secondary)
                         }
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: store.activeProfile?.label ?? "Connect Server")
+                            Text(verbatim: store.activeProfile?.label ?? "No Environment")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.primary.opacity(0.9))
                                 .lineLimit(1)
@@ -360,7 +361,10 @@ struct SidebarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Manage Server Connection")
+                .help("Environment Status & Reconnect")
+                .popover(isPresented: $showEnvironmentPopover, arrowEdge: .top) {
+                    environmentPopover
+                }
 
                 Spacer(minLength: 4)
 
@@ -611,6 +615,144 @@ struct SidebarView: View {
             Button("Delete…", role: .destructive) {
                 deleteTarget = .thread(id: thread.id, title: thread.title)
             }
+        }
+    }
+
+    private var environmentPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                ConnectionDotView(state: store.connectionState)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(store.activeProfile?.label ?? "Not Connected")
+                        .font(.system(size: 13, weight: .semibold))
+                    if let url = store.activeProfile?.url {
+                        Text(url)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 6)
+                Text(connectionLabel)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(theme.bgSubtle, in: Capsule())
+            }
+
+            if let detail = connectionDiagnosticDetail {
+                Text(detail)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.orange)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    store.reconnectNow()
+                    showEnvironmentPopover = false
+                } label: {
+                    Label("Reconnect Now", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(store.activeProfile == nil)
+
+                if store.activeProfile != nil {
+                    Button("Disconnect") {
+                        store.disconnect()
+                        showEnvironmentPopover = false
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if store.profiles.count > 1 {
+                Divider().opacity(0.5)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Switch Environment")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    ForEach(store.profiles, id: \.environmentId) { profile in
+                        let isCurrent = profile.environmentId == store.activeProfile?.environmentId
+                        Button {
+                            if !isCurrent {
+                                store.connectProfile(profile)
+                            }
+                            showEnvironmentPopover = false
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(isCurrent ? theme.doneGreen : .secondary)
+                                Text(profile.label)
+                                    .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider().opacity(0.5)
+
+            HStack(spacing: 10) {
+                SettingsLink {
+                    Label("Environments…", systemImage: "network")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .simultaneousGesture(TapGesture().onEnded {
+                    showEnvironmentPopover = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        NotificationCenter.default.post(
+                            name: Notification.Name("zxcz.openSettingsSection"),
+                            object: SettingsSection.serverEnvironments.rawValue
+                        )
+                    }
+                })
+
+                Spacer()
+
+                Button {
+                    showEnvironmentPopover = false
+                    store.showPairingSheet = true
+                } label: {
+                    Label("Pair New…", systemImage: "plus")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.accent)
+            }
+        }
+        .padding(14)
+        .frame(width: 290)
+        .background(theme.bgApp)
+    }
+
+    private var connectionDiagnosticDetail: String? {
+        switch store.connectionState {
+        case .reconnecting(_, _, let reason) where !reason.isEmpty:
+            return reason
+        case .authRequired(let reason) where !reason.isEmpty:
+            return reason
+        case .cfAccessBlocked(let status):
+            return "Cloudflare Access blocked WebSocket upgrade (HTTP \(status)). Check CF Access token or re-pair."
+        default:
+            return nil
         }
     }
 

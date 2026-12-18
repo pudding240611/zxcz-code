@@ -19,8 +19,9 @@ use tokio_tungstenite::WebSocketStream;
 /// Prefix marking non-final parts of a split WebSocket text frame (`frameParts=1`).
 pub const FRAME_PART_PREFIX: char = '\u{001e}';
 pub const MAX_REASSEMBLED_FRAME_BYTES: usize = 64 * 1024 * 1024;
-pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
@@ -293,8 +294,13 @@ impl RpcConnection {
             req.headers_mut().insert(name, value);
         }
 
-        let (ws_stream, _response) =
-            tokio_tungstenite::connect_async(req).await.map_err(|err| match err {
+        let (ws_stream, _response) = tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(req, None, true),
+        )
+        .await
+        .map_err(|_| ProtoError::Transport("websocket connect timed out after 15s".to_string()))?
+        .map_err(|err| match err {
                 tokio_tungstenite::tungstenite::Error::Http(resp) => {
                     let status = resp.status().as_u16();
                     let content_type = resp
@@ -381,6 +387,9 @@ impl RpcConnection {
                         if last_frame.elapsed() >= liveness_timeout {
                             break ProtoError::LivenessTimeout(liveness_timeout);
                         }
+                        // Send both WebSocket protocol-level Ping (keeps Cloudflare/Nginx/TUN proxies warm)
+                        // and RPC-level JSON Ping (keeps Effect RPC server liveness happy).
+                        let _ = pong_tx.try_send(Message::Ping(Vec::new().into()));
                         if let Ok(ping_json) = serde_json::to_string(&ClientMessage::Ping) {
                             if pong_tx.send(Message::Text(ping_json.into())).await.is_err() {
                                 break ProtoError::Closed;

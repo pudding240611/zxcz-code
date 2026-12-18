@@ -444,27 +444,31 @@ async fn establish_connection(
         .await?;
 
     let mut config_store = ServerConfigStore::default();
-    let (env_id, server_version) = loop {
-        let Some(item) = cfg_stream.next().await else {
-            return Err(SyncError::Proto(ProtoError::Closed));
-        };
-        let ev = ServerConfigStreamEvent::from_raw(item?)?;
-        config_store.apply_event(&ev);
-        if let ServerConfigStreamEvent::Snapshot { config, .. } = ev {
-            if !creds.expected_environment_id.is_empty()
-                && config.environment.environment_id != creds.expected_environment_id
-            {
-                return Err(SyncError::Auth(AuthError::InvalidResponse(format!(
-                    "environmentId mismatch: expected {}, got {}",
-                    creds.expected_environment_id, config.environment.environment_id
-                ))));
+    let (env_id, server_version) = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let Some(item) = cfg_stream.next().await else {
+                return Err(SyncError::Proto(ProtoError::Closed));
+            };
+            let ev = ServerConfigStreamEvent::from_raw(item?)?;
+            config_store.apply_event(&ev);
+            if let ServerConfigStreamEvent::Snapshot { config, .. } = ev {
+                if !creds.expected_environment_id.is_empty()
+                    && config.environment.environment_id != creds.expected_environment_id
+                {
+                    return Err(SyncError::Auth(AuthError::InvalidResponse(format!(
+                        "environmentId mismatch: expected {}, got {}",
+                        creds.expected_environment_id, config.environment.environment_id
+                    ))));
+                }
+                return Ok((
+                    config.environment.environment_id,
+                    config.environment.server_version,
+                ));
             }
-            break (
-                config.environment.environment_id,
-                config.environment.server_version,
-            );
         }
-    };
+    })
+    .await
+    .map_err(|_| SyncError::Proto(ProtoError::Transport("server config handshake timed out after 20s".to_string())))??;
 
     Ok(EstablishedConnection {
         conn,

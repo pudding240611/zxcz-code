@@ -142,6 +142,11 @@ struct SettingsView: View {
             loadServerSettingsIfNeeded()
             seedServerDraftsIfNeeded(force: false)
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("zxcz.openSettingsSection"))) { note in
+            if let raw = note.object as? String, let sec = SettingsSection(rawValue: raw) {
+                selection = sec
+            }
+        }
         .onChange(of: store.connectionGeneration) { _, _ in
             didSeedServerDrafts = false
             loadServerSettingsIfNeeded()

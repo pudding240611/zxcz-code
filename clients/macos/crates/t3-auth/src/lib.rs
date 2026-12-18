@@ -339,6 +339,8 @@ impl AuthClient {
         // Policy::none() is mandatory so CF Access secrets are never leaked across 3xx redirects.
         let http = reqwest::Client::builder()
             .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(20))
             .timeout(Duration::from_secs(20))
             .build()?;
         Ok(Self {
