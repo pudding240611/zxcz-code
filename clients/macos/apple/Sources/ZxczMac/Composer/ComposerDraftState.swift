@@ -39,9 +39,11 @@ struct ComposerDraftState {
 
     mutating func saved() { needsSave = false }
 
-    mutating func begin(on expected: Visit) -> Submission? {
-        guard visit == expected, !needsSave, !isSending,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    mutating func begin(on expected: Visit, allowEmptyText: Bool = false) -> Submission? {
+        guard visit == expected, !needsSave, !isSending else { return nil }
+        guard allowEmptyText || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
         let submission = Submission(visit: expected, text: text)
         sending[expected.origin] = submission
         return submission

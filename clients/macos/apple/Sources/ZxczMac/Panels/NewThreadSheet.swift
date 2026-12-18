@@ -137,10 +137,9 @@ struct NewThreadSheet: View {
                 }
 
                 Picker("Runtime Mode", selection: $runtimeMode) {
-                    Text("Approval Required").tag("approval-required")
-                    Text("Auto-Accept Edits").tag("auto-accept-edits")
-                    Text("Auto").tag("auto")
-                    Text("Full Access").tag("full-access")
+                    ForEach(ThreadRuntimeMode.allCases) { mode in
+                        Text(mode.menuLabel).tag(mode.rawValue)
+                    }
                 }
 
                 TextField("Initial message (optional)", text: $initialPrompt, axis: .vertical)

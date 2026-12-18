@@ -1496,7 +1496,12 @@ struct SettingsView: View {
             if let cwd = targetProject?.workspaceRoot, !cwd.isEmpty {
                 var found: [(name: String, path: String)] = []
                 for query in ["SKILL.md"] {
-                    let paths = await store.searchProjectFiles(cwd: cwd, query: query)
+                    let paths = (try? await store.searchProjectFiles(
+                        cwd: cwd,
+                        query: query,
+                        environmentId: env,
+                        on: generation
+                    )) ?? []
                     guard store.connectionGeneration == generation,
                           store.activeProfile?.environmentId == env else {
                         return

@@ -12,26 +12,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use phase2::{
     FfiDiffFile, FfiDiffHunk, FfiDiffLine, FfiDiffLineKind, FfiDiffRepository, FfiHostTelemetry,
-    FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel, FfiQuotaAccount,
-    FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan,
+    FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel,
+    FfiProviderModelOptionChoice, FfiQuotaAccount, FfiQuotaWindow, FfiRenderedBlock,
+    FfiStyledSpan,
 };
 use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::RenderCache;
 use t3_sync::{
-    CachedThreadSeed, ConnectionState, HudSummary, PendingQuestion, PendingQuestionOption,
-    PendingRequestCard, SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel,
-    SubagentSummary, SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta,
-    ThreadDetailViewModel, ThreadMetadata, ThreadVisit, TranscriptRow, TranscriptRowTextAppend,
-    spawn_supervisor,
+    CachedThreadSeed, ConnectionState, HudSummary, ModelSelectionOption, ModelSelectionOptionValue,
+    PendingQuestion, PendingQuestionOption, PendingRequestCard, SessionCredentials,
+    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary, SupervisorEvent,
+    SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel, ThreadMetadata,
+    ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
     get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
-    optimization_proposals_triage_payload, thread_runtime_mode_command, thread_simple_command,
-    thread_snooze_command, thread_unsnooze_command,
+    optimization_proposals_triage_payload, thread_simple_command, thread_snooze_command,
+    thread_unsnooze_command,
 };
 use thiserror::Error;
 
@@ -380,6 +381,55 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiModelSelectionOptionValue {
+    Text { value: String },
+    Bool { value: bool },
+}
+
+impl From<ModelSelectionOptionValue> for FfiModelSelectionOptionValue {
+    fn from(v: ModelSelectionOptionValue) -> Self {
+        match v {
+            ModelSelectionOptionValue::Text(value) => Self::Text { value },
+            ModelSelectionOptionValue::Bool(value) => Self::Bool { value },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiModelSelectionOption {
+    pub id: String,
+    pub value: FfiModelSelectionOptionValue,
+}
+
+impl From<ModelSelectionOption> for FfiModelSelectionOption {
+    fn from(o: ModelSelectionOption) -> Self {
+        Self {
+            id: o.id,
+            value: o.value.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiThreadModelSelection {
+    pub instance_id: String,
+    pub provider: Option<String>,
+    pub model: String,
+    pub options: Vec<FfiModelSelectionOption>,
+}
+
+impl From<ThreadModelSelection> for FfiThreadModelSelection {
+    fn from(ms: ThreadModelSelection) -> Self {
+        Self {
+            instance_id: ms.instance_id,
+            provider: ms.provider,
+            model: ms.model,
+            options: ms.options.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiTurnTelemetry {
     pub running_count: u32,
@@ -465,6 +515,7 @@ pub struct FfiThreadDetailViewModel {
     pub active_run_status: Option<String>,
     pub provider_instance_id: Option<String>,
     pub model_label: Option<String>,
+    pub model_selection: Option<FfiThreadModelSelection>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
     pub branch: Option<String>,
@@ -490,6 +541,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             active_run_status: vm.active_run_status,
             provider_instance_id: vm.provider_instance_id,
             model_label: vm.model_label,
+            model_selection: vm.model_selection.map(Into::into),
             runtime_mode: vm.runtime_mode,
             interaction_mode: vm.interaction_mode,
             branch: vm.branch,
@@ -514,6 +566,7 @@ pub struct FfiThreadMetadata {
     pub active_run_status: Option<String>,
     pub provider_instance_id: Option<String>,
     pub model_label: Option<String>,
+    pub model_selection: Option<FfiThreadModelSelection>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
     pub branch: Option<String>,
@@ -536,6 +589,7 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             active_run_status: meta.active_run_status,
             provider_instance_id: meta.provider_instance_id,
             model_label: meta.model_label,
+            model_selection: meta.model_selection.map(Into::into),
             runtime_mode: meta.runtime_mode,
             interaction_mode: meta.interaction_mode,
             branch: meta.branch,
@@ -675,6 +729,35 @@ struct DraftDispatch {
 
 #[derive(uniffi::Object)]
 pub struct PreparedMessage(Mutex<Option<DraftDispatch>>);
+
+struct RichDraftDispatch {
+    environment_id: String,
+    thread_id: String,
+    text: String,
+    revision: Option<DraftRevision>,
+    cache: Arc<Mutex<CacheStore>>,
+}
+
+impl RichDraftDispatch {
+    fn clear_draft(self) -> bool {
+        match self.revision {
+            Some(revision) => self
+                .cache
+                .lock()
+                .ok()
+                .and_then(|mut cache| {
+                    cache
+                        .clear_sent_draft(&self.environment_id, &self.thread_id, &self.text, revision)
+                        .ok()
+                })
+                .unwrap_or(false),
+            None => true,
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct PreparedRichMessage(BoundOperation<RichDraftDispatch>);
 
 struct SessionTicket<T> {
     origin: Arc<()>,
@@ -1221,17 +1304,6 @@ impl T3ClientCore {
         Ok(thread_id.to_string())
     }
 
-    pub fn set_thread_runtime_mode(
-        &self,
-        thread_id: String,
-        runtime_mode: String,
-    ) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
-        let payload = thread_runtime_mode_command(&thread_id, &runtime_mode);
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        Ok(())
-    }
-
     pub fn get_full_thread_diff(
         &self,
         environment_id: String,
@@ -1352,47 +1424,50 @@ impl T3ClientCore {
         Ok(())
     }
 
-    pub fn set_thread_model_with_effort(
+    pub fn prepare_rich_message(
         &self,
         environment_id: String,
         thread_id: String,
-        provider_instance_id: String,
-        driver: String,
-        model: String,
-        reasoning_effort: Option<String>,
-    ) -> Result<(), CoreError> {
-        let (active_env, handle) = self.active_env_and_handle()?;
-        if active_env != environment_id {
-            return Err(CoreError::NotConnected);
-        }
-        let cmd = t3_wire::thread_model_selection_with_options_command(
-            &thread_id,
-            &provider_instance_id,
-            &driver,
-            &model,
-            reasoning_effort.as_deref(),
-        );
-        let _ = self
-            .runtime
-            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
-        Ok(())
+        text: String,
+    ) -> Result<Arc<PreparedRichMessage>, CoreError> {
+        let (origin, handle) = self.bound_handle(&environment_id)?;
+        let revision = if text.is_empty() {
+            None
+        } else {
+            let rev = self
+                .cache
+                .lock()
+                .map_err(lock_err)?
+                .draft_revision(&environment_id, &thread_id, &text)?
+                .ok_or_else(|| CoreError::InvalidArgument {
+                    message: "The saved draft changed. Reopen the thread before sending.".into(),
+                })?;
+            Some(rev)
+        };
+        let dispatch = RichDraftDispatch {
+            environment_id,
+            thread_id,
+            text,
+            revision,
+            cache: self.cache.clone(),
+        };
+        Ok(Arc::new(PreparedRichMessage(SessionTicket {
+            origin,
+            payload: Mutex::new(Some((handle, dispatch))),
+        })))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_message_json(
+    /// Dispatches a prepared rich message and clears its saved draft transactionally via
+    /// `clear_sent_draft`. Returns `false` after server ACK if the saved draft had to be kept.
+    pub fn dispatch_prepared_rich_message(
         &self,
-        environment_id: String,
-        thread_id: String,
+        prepared: Arc<PreparedRichMessage>,
         message_id: String,
-        text: String,
         attachments_json: String,
         dispatch_mode: String,
         target_run_id: Option<String>,
-    ) -> Result<(), CoreError> {
-        let (active_env, handle) = self.active_env_and_handle()?;
-        if active_env != environment_id {
-            return Err(CoreError::NotConnected);
-        }
+    ) -> Result<bool, CoreError> {
+        let (handle, send) = self.claim(&prepared.0)?;
         let attachments: Vec<serde_json::Value> = serde_json::from_str(&attachments_json)
             .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
         let mode = match dispatch_mode.as_str() {
@@ -1406,9 +1481,9 @@ impl T3ClientCore {
             _ => t3_wire::DispatchMode::StartImmediately,
         };
         let cmd = t3_wire::DispatchMessageCommand::with_details(
-            thread_id,
+            send.thread_id.clone(),
             message_id,
-            text,
+            send.text.clone(),
             attachments,
             mode,
         );
@@ -1417,7 +1492,7 @@ impl T3ClientCore {
         let _ = self
             .runtime
             .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, payload))?;
-        Ok(())
+        Ok(send.clear_draft())
     }
 
     pub fn reserve_stream_id(&self) -> Result<u64, CoreError> {
@@ -2083,8 +2158,24 @@ mod tests {
             metadata: Some(ThreadMetadata {
                 title: "Renamed".into(), status: SyncStatus::Live, sequence: Some(2),
                 active_run_id: Some("run-1".into()), active_run_status: Some("running".into()),
-                provider_instance_id: None,
-                model_label: Some("model-a".into()), runtime_mode: None, interaction_mode: None,
+                provider_instance_id: Some("codex".into()),
+                model_label: Some("model-a".into()),
+                model_selection: Some(ThreadModelSelection {
+                    instance_id: "codex".into(),
+                    provider: Some("codex".into()),
+                    model: "model-a".into(),
+                    options: vec![
+                        ModelSelectionOption {
+                            id: "reasoningEffort".into(),
+                            value: ModelSelectionOptionValue::Text("high".into()),
+                        },
+                        ModelSelectionOption {
+                            id: "fastMode".into(),
+                            value: ModelSelectionOptionValue::Bool(true),
+                        },
+                    ],
+                }),
+                runtime_mode: Some("auto".into()), interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
                 telemetry: t3_sync::TurnTelemetry::default(),
                 pending_requests: Vec::new(), subagents: Vec::new(), has_more_history: false, history_cursor: None,
