@@ -384,39 +384,60 @@ struct PullRequestsView: View {
             actionNotice = "No enabled provider or workspace root for this PR's project."
             return
         }
+        let env = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        let runtimeMode = store.preferredDefaultRuntimeMode
         isRunningAction = true
         actionNotice = "Checking out PR #\(pr.number) into a worktree…"
         Task {
             do {
-                let prep = try await store.callRpc("git.preparePullRequestThread", payload: [
-                    "cwd": project.workspaceRoot,
-                    "reference": pr.url,
-                    "mode": "worktree",
-                ])
-                let wtPath = prep["worktreePath"] as? String
-                let branch = (prep["branch"] as? String) ?? pr.headBranch
-                var strategy: [String: Any]
-                if let wtPath, !wtPath.isEmpty {
-                    strategy = ["type": "existing_worktree", "worktreePath": wtPath, "branch": branch]
-                } else {
-                    strategy = ["type": "root", "branch": branch]
-                }
-                let launched = try await store.callRpc("orchestration.launchThread", payload: [
-                    "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                    "creationSource": "web",
-                    "projectId": pr.projectId,
-                    "title": "PR #\(pr.number): \(pr.title)",
-                    "generateTitle": false,
-                    "modelSelection": [
-                        "provider": provider.driver,
-                        "instanceId": provider.instanceId,
-                        "model": model.slug,
+                let prep = try await store.callRpc(
+                    "git.preparePullRequestThread",
+                    payload: [
+                        "cwd": project.workspaceRoot,
+                        "reference": pr.url,
+                        "mode": "worktree",
                     ],
-                    "runtimeMode": "full-access",
-                    "interactionMode": "default",
-                    "workspaceStrategy": strategy,
-                ])
-                if let newTid = (launched["threadId"] as? String) ?? ((launched["thread"] as? [String: Any])?["id"] as? String) {
+                    environmentId: env,
+                    on: generation
+                )
+                let isOnPrHead = (prep["isOnPullRequestHead"] as? Bool) ?? true
+                guard isOnPrHead else {
+                    actionNotice = "Checkout aborted: existing worktree has unmerged local commits/changes and is not on PR #\(pr.number) head."
+                    isRunningAction = false
+                    return
+                }
+                guard let wtPath = prep["worktreePath"] as? String, !wtPath.isEmpty else {
+                    actionNotice = "Checkout failed: server did not return a worktree path for PR #\(pr.number)."
+                    isRunningAction = false
+                    return
+                }
+                let branch = (prep["branch"] as? String) ?? pr.headBranch
+                let strategy: [String: Any] = ["type": "existing_worktree", "worktreePath": wtPath, "branch": branch]
+                let launched = try await store.callRpc(
+                    "orchestration.launchThread",
+                    payload: [
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "creationSource": "web",
+                        "projectId": pr.projectId,
+                        "title": "PR #\(pr.number): \(pr.title)",
+                        "generateTitle": false,
+                        "modelSelection": [
+                            "provider": provider.driver,
+                            "instanceId": provider.instanceId,
+                            "model": model.slug,
+                        ],
+                        "runtimeMode": runtimeMode,
+                        "interactionMode": "default",
+                        "workspaceStrategy": strategy,
+                    ],
+                    environmentId: env,
+                    on: generation
+                )
+                if let newTid = (launched["threadId"] as? String) ?? ((launched["thread"] as? [String: Any])?["id"] as? String),
+                   store.connectionGeneration == generation,
+                   store.activeProfile?.environmentId == env {
+                    store.showGridMonitor = false
                     store.mainDestination = .chat
                     store.selectThread(newTid)
                 }
@@ -435,20 +456,23 @@ struct PullRequestsView: View {
             actionNotice = "No enabled provider or project available."
             return
         }
+        let generation = store.connectionGeneration
+        let runtimeMode = store.preferredDefaultRuntimeMode
         isRunningAction = true
         Task {
             do {
                 try await store.launchNewThread(
-                    on: store.connectionGeneration,
+                    on: generation,
                     projectId: pr.projectId,
                     title: "Review PR #\(pr.number): \(pr.title)",
                     providerInstanceId: provider.instanceId,
                     driver: provider.driver,
                     model: model.slug,
-                    runtimeMode: "full-access",
+                    runtimeMode: runtimeMode,
                     interactionMode: "default",
                     initialMessage: "Please review PR #\(pr.number) (\(pr.url)): \(pr.title) [\(pr.headBranch) -> \(pr.baseBranch)]."
                 )
+                store.showGridMonitor = false
                 store.mainDestination = .chat
             } catch {
                 actionNotice = "Failed: \(error.localizedDescription)"
@@ -751,19 +775,22 @@ struct IssuesView: View {
         }
         let bodySnippet = (detailBody ?? "").prefix(2000)
         let prompt = "Work on issue \(issue.displayKey): \(issue.title)\nURL: \(issue.url)\n\n\(bodySnippet)"
+        let generation = store.connectionGeneration
+        let runtimeMode = store.preferredDefaultRuntimeMode
         Task {
             do {
                 try await store.launchNewThread(
-                    on: store.connectionGeneration,
+                    on: generation,
                     projectId: issue.projectId,
                     title: "\(issue.displayKey) \(issue.title)",
                     providerInstanceId: provider.instanceId,
                     driver: provider.driver,
                     model: model.slug,
-                    runtimeMode: "full-access",
+                    runtimeMode: runtimeMode,
                     interactionMode: "default",
                     initialMessage: prompt
                 )
+                store.showGridMonitor = false
                 store.mainDestination = .chat
             } catch {
                 actionNotice = "Failed: \(error.localizedDescription)"

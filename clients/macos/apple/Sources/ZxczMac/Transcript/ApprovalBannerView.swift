@@ -117,8 +117,7 @@ struct ApprovalBannerView: View {
                         Label("Deny", systemImage: "xmark")
                     }
                     .buttonStyle(.bordered)
-                    .keyboardShortcut(.delete, modifiers: .command)
-                    .help("Deny request (⌘⌫)")
+                    .help("Deny request")
 
                     Button("Session") {
                         reply("acceptForSession")
@@ -132,8 +131,7 @@ struct ApprovalBannerView: View {
                         Label("Approve", systemImage: "checkmark")
                     }
                     .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("y", modifiers: .command)
-                    .help("Approve once (⌘Y)")
+                    .help("Approve once")
                 }
                 .controlSize(.small)
                 .disabled(!enabled)
@@ -377,6 +375,13 @@ private struct InlineApprovalDiffPreview: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 1)
                                 .background(bg)
+                        }
+                        if lines.count > 200 {
+                            Text("Showing first 200 of \(lines.count) lines — open full Diff Inspector to view all.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
                         }
                     }
                     .textSelection(.enabled)

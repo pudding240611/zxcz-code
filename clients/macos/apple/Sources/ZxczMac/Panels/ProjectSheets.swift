@@ -302,28 +302,19 @@ struct NewProjectSheet: View {
     }
 }
 
-/// Safe project deletion confirmation sheet with optional server storage cleanup & disk removal.
+/// Safe project deletion confirmation sheet with optional server storage cleanup.
 struct DeleteProjectSheet: View {
     let project: FfiProjectRow
     let threadCount: Int
-    let onConfirm: @MainActor (_ runStorageCleanup: Bool, _ deleteFilesOnDisk: Bool) async throws -> Void
+    let onConfirm: @MainActor (_ runStorageCleanup: Bool) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var runStorageCleanup = true
-    @State private var deleteFilesOnDisk = false
     @State private var isDeleting = false
     @State private var errorMsg: String?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
-
-    /// Refuse dangerous root/home paths from disk deletion.
-    private var canSafelyDeleteDiskPath: Bool {
-        let p = project.workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard p.hasPrefix("/"), !p.contains("..") else { return false }
-        let comps = p.split(separator: "/")
-        return comps.count >= 3 // e.g. /home/dev/code/foo (never /, /home, /home/dev)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -334,7 +325,7 @@ struct DeleteProjectSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Delete Project \"\(project.title)\"?")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("\(threadCount) thread\(threadCount == 1 ? "" : "s") in this project will also be removed.")
+                    Text("\(threadCount) thread\(threadCount == 1 ? "" : "s") (including any archived) will be removed from zxcz Code. Files on disk remain untouched.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -352,18 +343,6 @@ struct DeleteProjectSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Clean up stale worktrees & server storage cache", isOn: $runStorageCleanup)
                     .font(.system(size: 12))
-
-                if canSafelyDeleteDiskPath {
-                    Toggle("Also permanently delete project folder & files on server", isOn: $deleteFilesOnDisk)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(deleteFilesOnDisk ? .red : .primary)
-                    if deleteFilesOnDisk {
-                        Text("Warning: This permanently removes `\(project.workspaceRoot)` and all uncommitted files on the server. Cannot be undone.")
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                            .padding(.leading, 20)
-                    }
-                }
             }
 
             if let errorMsg {
@@ -382,7 +361,7 @@ struct DeleteProjectSheet: View {
                     errorMsg = nil
                     Task {
                         do {
-                            try await onConfirm(runStorageCleanup, deleteFilesOnDisk)
+                            try await onConfirm(runStorageCleanup)
                             dismiss()
                         } catch {
                             errorMsg = error.localizedDescription
@@ -393,7 +372,7 @@ struct DeleteProjectSheet: View {
                     if isDeleting {
                         ProgressView().controlSize(.small)
                     } else {
-                        Text(deleteFilesOnDisk ? "Delete Project & Files" : "Delete Project")
+                        Text("Delete Project")
                     }
                 }
                 .buttonStyle(.borderedProminent)

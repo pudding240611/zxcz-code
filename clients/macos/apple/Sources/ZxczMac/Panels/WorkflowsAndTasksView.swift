@@ -245,23 +245,12 @@ struct WorkflowsView: View {
             let threadId = r["threadId"] as? String
             let currentStep = (r["currentStep"] as? String) ?? (r["activeStage"] as? String)
             let rawSteps = (r["steps"] as? [[String: Any]]) ?? (r["stages"] as? [[String: Any]]) ?? []
-            var parsedSteps: [WorkflowStepNode] = rawSteps.enumerated().map { idx, st in
+            let parsedSteps: [WorkflowStepNode] = rawSteps.enumerated().map { idx, st in
                 let sid = (st["id"] as? String) ?? "\(id)-step-\(idx)"
                 let label = (st["name"] as? String) ?? (st["label"] as? String) ?? (st["stepId"] as? String) ?? "Stage \(idx + 1)"
                 let stStatus = (st["status"] as? String) ?? "completed"
                 let detail = (st["duration"] as? String) ?? (st["model"] as? String) ?? (st["summary"] as? String)
                 return WorkflowStepNode(id: sid, label: label, status: stStatus, detail: detail)
-            }
-            if parsedSteps.isEmpty {
-                // Synthesize a clean 3-stage summary timeline when server emits coarse run state
-                let s = status.lowercased()
-                let isDone = ["completed", "succeeded", "done"].contains(s)
-                let isFailed = ["failed", "error", "cancelled"].contains(s)
-                parsedSteps = [
-                    WorkflowStepNode(id: "\(id)-init", label: "Trigger", status: "completed", detail: wfName.isEmpty ? nil : wfName),
-                    WorkflowStepNode(id: "\(id)-exec", label: currentStep ?? "Execute", status: isDone ? "completed" : (isFailed ? "failed" : "running"), detail: nil),
-                    WorkflowStepNode(id: "\(id)-done", label: isFailed ? "Failed" : "Finish", status: isDone ? "completed" : (isFailed ? "failed" : "waiting"), detail: nil),
-                ]
             }
             return WorkflowItem(
                 id: id,
@@ -287,7 +276,13 @@ struct ScheduledTasksView: View {
         let prompt: String
         let projectId: String
         let schedule: String
+        let scheduleType: String
         let intervalMinutes: Int
+        let rawScheduleJson: String?
+        let rawWorkspaceStrategyJson: String?
+        let rawModelSelectionJson: String?
+        let runtimeMode: String
+        let interactionMode: String
         let enabled: Bool
         let lastStatus: String?
         let nextRunAt: String?
@@ -459,17 +454,21 @@ struct ScheduledTasksView: View {
             let prompt = (t["prompt"] as? String) ?? ""
             let projectId = (t["projectId"] as? String) ?? ""
             let schedObj = t["schedule"] as? [String: Any]
-            let everyMs = (schedObj?["everyMs"] as? NSNumber)?.intValue ?? 3_600_000
-            let intervalMins = max(everyMs / 60_000, 1)
+            let schedType = (schedObj?["type"] as? String) ?? "interval"
+            let intervalMins: Int
             let schedLabel: String
-            if let type = schedObj?["type"] as? String {
-                if type == "interval" {
-                    schedLabel = intervalMins >= 60 ? "Every \(intervalMins / 60)h" : "Every \(intervalMins)m"
-                } else {
-                    schedLabel = type.capitalized
-                }
+            if schedType == "interval", let everyMs = (schedObj?["everyMs"] as? NSNumber)?.intValue {
+                intervalMins = max(everyMs / 60_000, 1)
+                schedLabel = intervalMins >= 60 ? "Every \(intervalMins / 60)h" : "Every \(intervalMins)m"
             } else {
-                schedLabel = (t["cron"] as? String) ?? (t["scheduleLabel"] as? String) ?? "Custom"
+                intervalMins = 60
+                schedLabel = (t["cron"] as? String) ?? (t["scheduleLabel"] as? String) ?? schedType.replacingOccurrences(of: "_", with: " ").capitalized
+            }
+            let encodeJson: (Any?) -> String? = { val in
+                guard let val,
+                      JSONSerialization.isValidJSONObject(val),
+                      let d = try? JSONSerialization.data(withJSONObject: val) else { return nil }
+                return String(data: d, encoding: .utf8)
             }
             let enabled = (t["enabled"] as? Bool) ?? true
             let lastStatus = t["lastRunStatus"] as? String
@@ -480,7 +479,13 @@ struct ScheduledTasksView: View {
                 prompt: prompt,
                 projectId: projectId,
                 schedule: schedLabel,
+                scheduleType: schedType,
                 intervalMinutes: intervalMins,
+                rawScheduleJson: encodeJson(schedObj),
+                rawWorkspaceStrategyJson: encodeJson(t["workspaceStrategy"]),
+                rawModelSelectionJson: encodeJson(t["modelSelection"]),
+                runtimeMode: (t["runtimeMode"] as? String) ?? "approval-required",
+                interactionMode: (t["interactionMode"] as? String) ?? "default",
                 enabled: enabled,
                 lastStatus: lastStatus,
                 nextRunAt: nextRunAt
@@ -501,7 +506,8 @@ private struct ScheduledTaskEditorSheet: View {
     @State private var providerInstanceId: String = ""
     @State private var modelSlug: String = ""
     @State private var intervalMinutes: Int
-    @State private var runtimeMode: String = "full-access"
+    @State private var overrideScheduleWithInterval: Bool
+    @State private var runtimeMode: String
     @State private var enabled: Bool
     @State private var isSaving = false
     @State private var errorMsg: String?
@@ -512,8 +518,21 @@ private struct ScheduledTaskEditorSheet: View {
         self._prompt = State(initialValue: existing?.prompt ?? "")
         self._projectId = State(initialValue: existing?.projectId ?? "")
         self._intervalMinutes = State(initialValue: existing?.intervalMinutes ?? 60)
+        self._overrideScheduleWithInterval = State(initialValue: existing == nil || existing?.scheduleType == "interval")
+        self._runtimeMode = State(initialValue: existing?.runtimeMode ?? "")
         self._enabled = State(initialValue: existing?.enabled ?? true)
     }
+
+    private static func decodeJsonDict(_ json: String?) -> [String: Any]? {
+        guard let json,
+              let data = json.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return dict
+    }
+
+    private var presetIntervals: [Int] { [15, 30, 60, 360, 720, 1440] }
 
     private var enabledProviders: [FfiProviderEntry] {
         store.providers.filter { $0.enabled && !$0.models.isEmpty }
@@ -535,33 +554,57 @@ private struct ScheduledTaskEditorSheet: View {
                         Text(p.title).tag(p.id)
                     }
                 }
-                Picker("Interval", selection: $intervalMinutes) {
-                    Text("Every 15 minutes").tag(15)
-                    Text("Every 30 minutes").tag(30)
-                    Text("Every 1 hour").tag(60)
-                    Text("Every 6 hours").tag(360)
-                    Text("Every 12 hours").tag(720)
-                    Text("Every 24 hours").tag(1440)
+                if let existing, !overrideScheduleWithInterval {
+                    LabeledContent("Schedule") {
+                        HStack(spacing: 8) {
+                            Text(existing.schedule)
+                                .foregroundStyle(.secondary)
+                            Button("Switch to Interval…") {
+                                overrideScheduleWithInterval = true
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
+                        }
+                    }
+                } else {
+                    Picker("Interval", selection: $intervalMinutes) {
+                        if !presetIntervals.contains(intervalMinutes) {
+                            Text("Every \(intervalMinutes) minutes").tag(intervalMinutes)
+                        }
+                        Text("Every 15 minutes").tag(15)
+                        Text("Every 30 minutes").tag(30)
+                        Text("Every 1 hour").tag(60)
+                        Text("Every 6 hours").tag(360)
+                        Text("Every 12 hours").tag(720)
+                        Text("Every 24 hours").tag(1440)
+                    }
                 }
                 Picker("Provider", selection: $providerInstanceId) {
                     ForEach(enabledProviders, id: \.instanceId) { p in
                         Text(p.displayName).tag(p.instanceId)
                     }
                 }
-                .onChange(of: providerInstanceId) { _, _ in
-                    modelSlug = selectedProvider?.models.first?.slug ?? ""
+                .onChange(of: providerInstanceId) { _, newValue in
+                    let models = enabledProviders.first(where: { $0.instanceId == newValue })?.models ?? []
+                    if !models.contains(where: { $0.slug == modelSlug }) {
+                        modelSlug = models.first?.slug ?? ""
+                    }
                 }
                 if let p = selectedProvider {
                     Picker("Model", selection: $modelSlug) {
+                        if !modelSlug.isEmpty, !p.models.contains(where: { $0.slug == modelSlug }) {
+                            Text(modelSlug).tag(modelSlug)
+                        }
                         ForEach(p.models, id: \.slug) { m in
                             Text(m.name).tag(m.slug)
                         }
                     }
                 }
                 Picker("Runtime Mode", selection: $runtimeMode) {
-                    Text("Full Access").tag("full-access")
-                    Text("Auto-Accept Edits").tag("auto-accept-edits")
                     Text("Approval Required").tag("approval-required")
+                    Text("Auto-Accept Edits").tag("auto-accept-edits")
+                    Text("Auto").tag("auto")
+                    Text("Full Access").tag("full-access")
                 }
                 Toggle("Enabled", isOn: $enabled)
                 TextField("Prompt", text: $prompt, axis: .vertical)
@@ -589,35 +632,74 @@ private struct ScheduledTaskEditorSheet: View {
             if projectId.isEmpty {
                 projectId = store.sidebar.projects.first(where: { !$0.archived })?.id ?? ""
             }
-            if let first = enabledProviders.first {
-                providerInstanceId = first.instanceId
-                modelSlug = first.models.first?.slug ?? ""
+            if runtimeMode.isEmpty {
+                runtimeMode = existing?.runtimeMode ?? store.preferredDefaultRuntimeMode
+            }
+            if providerInstanceId.isEmpty {
+                if let savedModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
+                   let savedInst = savedModel["instanceId"] as? String,
+                   !savedInst.isEmpty,
+                   enabledProviders.contains(where: { $0.instanceId == savedInst }) {
+                    providerInstanceId = savedInst
+                    modelSlug = (savedModel["model"] as? String) ?? ""
+                } else if let first = enabledProviders.first {
+                    providerInstanceId = first.instanceId
+                    modelSlug = first.models.first?.slug ?? ""
+                }
+            }
+            if modelSlug.isEmpty, let firstSlug = selectedProvider?.models.first?.slug {
+                modelSlug = firstSlug
             }
         }
     }
 
     private func save() {
         guard let provider = selectedProvider else { return }
+        let env = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
         isSaving = true
         errorMsg = nil
+
+        let schedulePayload: [String: Any]
+        if let existing, !overrideScheduleWithInterval,
+           let preservedSchedule = Self.decodeJsonDict(existing.rawScheduleJson) {
+            schedulePayload = preservedSchedule
+        } else if let existing,
+                  existing.scheduleType == "interval",
+                  intervalMinutes == existing.intervalMinutes,
+                  let preservedSchedule = Self.decodeJsonDict(existing.rawScheduleJson) {
+            schedulePayload = preservedSchedule
+        } else {
+            schedulePayload = [
+                "type": "interval",
+                "everyMs": max(intervalMinutes, 1) * 60_000,
+            ]
+        }
+
+        let strategyPayload = Self.decodeJsonDict(existing?.rawWorkspaceStrategyJson) ?? ["type": "root"]
+        var modelPayload: [String: Any] = [
+            "provider": provider.driver,
+            "instanceId": provider.instanceId,
+            "model": modelSlug,
+        ]
+        if let existingModel = Self.decodeJsonDict(existing?.rawModelSelectionJson),
+           (existingModel["instanceId"] as? String) == provider.instanceId,
+           (existingModel["model"] as? String) == modelSlug,
+           let options = existingModel["options"] {
+            modelPayload["options"] = options
+        }
+
         var payload: [String: Any] = [
             "commandId": "cmd:\(UUID().uuidString.lowercased())",
             "title": title.trimmingCharacters(in: .whitespacesAndNewlines),
             "prompt": prompt.trimmingCharacters(in: .whitespacesAndNewlines),
             "enabled": enabled,
-            "schedule": [
-                "type": "interval",
-                "everyMs": max(intervalMinutes, 1) * 60_000,
-            ],
+            "schedule": schedulePayload,
             "projectId": projectId,
-            "workspaceStrategy": ["type": "root"],
-            "modelSelection": [
-                "provider": provider.driver,
-                "instanceId": provider.instanceId,
-                "model": modelSlug,
-            ],
-            "runtimeMode": runtimeMode,
-            "interactionMode": "default",
+            "workspaceStrategy": strategyPayload,
+            "modelSelection": modelPayload,
+            "runtimeMode": runtimeMode.isEmpty ? store.preferredDefaultRuntimeMode : runtimeMode,
+            "interactionMode": existing?.interactionMode ?? "default",
         ]
         if let existing {
             payload["id"] = existing.id
@@ -625,7 +707,7 @@ private struct ScheduledTaskEditorSheet: View {
         }
         Task {
             do {
-                _ = try await store.callRpc("scheduledTasks.upsert", payload: payload)
+                _ = try await store.callRpc("scheduledTasks.upsert", payload: payload, environmentId: env, on: generation)
                 dismiss()
             } catch {
                 errorMsg = error.localizedDescription

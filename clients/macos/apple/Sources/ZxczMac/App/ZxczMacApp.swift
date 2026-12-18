@@ -3,6 +3,13 @@ import SwiftUI
 struct ThreadWindowRef: Codable, Hashable {
     let threadId: String
     let title: String
+    let environmentId: String?
+
+    init(threadId: String, title: String, environmentId: String? = nil) {
+        self.threadId = threadId
+        self.title = title
+        self.environmentId = environmentId
+    }
 }
 
 @main
@@ -179,8 +186,8 @@ struct ZxczMacApp: App {
 
         WindowGroup("Thread", id: "thread-window", for: ThreadWindowRef.self) { $ref in
             Group {
-                if let store, let ref {
-                    DedicatedThreadWindowView(ref: ref).environment(store)
+                if let ref {
+                    DedicatedThreadWindowView(ref: ref)
                 } else {
                     ContentUnavailableView("Thread Window", systemImage: "macwindow", description: Text("Select a thread from the sidebar to open it in a dedicated window."))
                 }
@@ -199,13 +206,19 @@ struct ZxczMacApp: App {
                 try ClientStore.openLocalCore()
             }.value
             let created = try ClientStore(core: core)
-            AttentionNotifier.shared.configure { threadId in
+            AttentionNotifier.shared.configure { threadId, envId in
+                if let envId, !envId.isEmpty {
+                    guard created.activeProfile?.environmentId == envId else { return }
+                }
                 created.showGridMonitor = false
                 created.mainDestination = .chat
                 created.selectThread(threadId)
             }
-            created.onSidebarUpdated = { sidebar in
-                AttentionNotifier.shared.update(from: sidebar)
+            created.onSidebarUpdated = { [weak created] sidebar in
+                AttentionNotifier.shared.update(
+                    from: sidebar,
+                    environmentId: created?.activeProfile?.environmentId ?? "default"
+                )
             }
             startup.finish(created)
         } catch {
@@ -271,7 +284,7 @@ private struct MainContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(theme.bgApp)
 
-                if !showSidebar && (store.showGridMonitor || store.mainDestination != .chat) {
+                if !showSidebar && (store.showGridMonitor || store.mainDestination != .chat || store.selectedThreadId == nil) {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) { showSidebar = true }
                     } label: {
@@ -367,27 +380,67 @@ private struct MainContentView: View {
 
 /// Standalone window / native macOS tab view for a specific thread (#282).
 private struct DedicatedThreadWindowView: View {
-    @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     let ref: ThreadWindowRef
     @State private var compactSession: WorkbenchSession = .primary
+    @State private var windowStore: ClientStore?
+    @State private var loadError: String?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     var body: some View {
-        RemoteWorkbenchView(compactSession: $compactSession)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.canvasBorder, lineWidth: 0.9))
-            .padding(8)
-            .background(theme.bgShell)
-            .navigationTitle(ref.title)
-            .onAppear {
-                if store.selectedThreadId != ref.threadId {
-                    store.showGridMonitor = false
-                    store.mainDestination = .chat
-                    store.selectThread(ref.threadId)
-                }
+        Group {
+            if let windowStore {
+                RemoteWorkbenchView(compactSession: $compactSession)
+                    .environment(windowStore)
+            } else if let loadError {
+                ContentUnavailableView(
+                    "Unable to Open Thread Window",
+                    systemImage: "exclamationmark.triangle",
+                    description: Text(loadError)
+                )
+            } else {
+                ProgressView("Opening \(ref.title)…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.canvasBorder, lineWidth: 0.9))
+        .padding(8)
+        .background(theme.bgShell)
+        .navigationTitle(ref.title)
+        .task(id: "\(ref.environmentId ?? ""):\(ref.threadId)") {
+            await openIsolatedStore()
+        }
+        .onDisappear {
+            windowStore?.shutdownDedicatedStore()
+            windowStore = nil
+        }
+    }
+
+    @MainActor
+    private func openIsolatedStore() async {
+        windowStore?.shutdownDedicatedStore()
+        windowStore = nil
+        loadError = nil
+        do {
+            let core = try await Task.detached(priority: .userInitiated) {
+                try ClientStore.openLocalCore()
+            }.value
+            let created = try ClientStore(core: core)
+            if let targetEnv = ref.environmentId,
+               !targetEnv.isEmpty,
+               created.activeProfile?.environmentId != targetEnv,
+               let matchingProfile = created.profiles.first(where: { $0.environmentId == targetEnv }) {
+                created.connectProfile(matchingProfile)
+            }
+            created.showGridMonitor = false
+            created.mainDestination = .chat
+            created.selectThread(ref.threadId)
+            windowStore = created
+        } catch {
+            loadError = error.localizedDescription
+        }
     }
 }
 

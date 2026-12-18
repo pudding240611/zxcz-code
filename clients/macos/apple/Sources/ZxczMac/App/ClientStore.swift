@@ -169,6 +169,17 @@ final class ClientStore {
         return serverSettingsEnvironmentId == environmentId && serverSettingsJson != nil
     }
 
+    var preferredDefaultRuntimeMode: String {
+        guard hasLoadedServerSettingsForActiveProfile else { return "approval-required" }
+        let mode = decodedServerSettings.string("defaultRuntimeMode", fallback: "approval-required")
+        switch mode {
+        case "approval-required", "auto-accept-edits", "auto", "full-access":
+            return mode
+        default:
+            return "approval-required"
+        }
+    }
+
     var canWriteServerSettings: Bool {
         sessionPermissions?.contains("settings:write") == true
     }
@@ -417,16 +428,20 @@ final class ClientStore {
         endConnection()
     }
 
+    func shutdownDedicatedStore() {
+        endConnection()
+    }
+
     func removeProfile(_ profile: FfiServerProfile) {
         if activeProfile?.environmentId == profile.environmentId {
             endConnection()
         }
-        if let slot = profile.credentialSlot {
-            credentials.remove(slot)
-        }
         do {
             try core.deleteProfile(environmentId: profile.environmentId)
             profiles = try core.listProfiles()
+            if let slot = profile.credentialSlot {
+                credentials.remove(slot)
+            }
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -1089,8 +1104,13 @@ final class ClientStore {
             errorBanner = "Cloudflare Access blocked the connection (HTTP \(status)). Check your Service Token."
         case .authRequired(let reason):
             errorBanner = "Authentication expired: \(reason). Please re-pair."
-        case .live:
+        case .live(let environment, _):
             errorBanner = credentialWarning
+            if activeProfile?.environmentId == environment,
+               !hasLoadedServerSettingsForActiveProfile,
+               !isLoadingServerSettings {
+                loadServerSettings()
+            }
         default:
             break
         }

@@ -184,33 +184,44 @@ private struct QuickPromptPanelView: View {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let choice = modelOptions.first(where: { $0.key == selectedModelKey }) else { return }
+        let generation = store.connectionGeneration
+        let env = store.activeProfile?.environmentId
+        let runtimeMode = store.preferredDefaultRuntimeMode
         isSubmitting = true
         errorMessage = nil
 
         Task {
             defer { isSubmitting = false }
             do {
-                let res = try await store.callRpc("orchestration.launchThread", payload: [
-                    "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                    "creationSource": "web",
-                    "projectId": selectedProjectId,
-                    "title": String(trimmed.prefix(52)),
-                    "generateTitle": true,
-                    "modelSelection": [
-                        "provider": choice.driver,
-                        "instanceId": choice.instanceId,
-                        "model": choice.slug,
+                let res = try await store.callRpc(
+                    "orchestration.launchThread",
+                    payload: [
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "creationSource": "web",
+                        "projectId": selectedProjectId,
+                        "title": String(trimmed.prefix(52)),
+                        "generateTitle": true,
+                        "modelSelection": [
+                            "provider": choice.driver,
+                            "instanceId": choice.instanceId,
+                            "model": choice.slug,
+                        ],
+                        "runtimeMode": runtimeMode,
+                        "interactionMode": "default",
+                        "workspaceStrategy": ["type": "root"],
+                        "initialMessage": [
+                            "messageId": "msg:\(UUID().uuidString.lowercased())",
+                            "text": trimmed,
+                            "attachments": [],
+                        ],
                     ],
-                    "runtimeMode": "full-access",
-                    "interactionMode": "default",
-                    "workspaceStrategy": ["type": "root"],
-                    "initialMessage": [
-                        "messageId": "msg:\(UUID().uuidString.lowercased())",
-                        "text": trimmed,
-                        "attachments": [],
-                    ],
-                ])
-                if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
+                    environmentId: env,
+                    on: generation
+                )
+                if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String),
+                   store.connectionGeneration == generation,
+                   store.activeProfile?.environmentId == env {
+                    store.showGridMonitor = false
                     store.mainDestination = .chat
                     store.selectThread(newTid)
                 }

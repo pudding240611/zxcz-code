@@ -58,7 +58,7 @@ struct ApprovalsInboxSheet: View {
                 ScrollView {
                     LazyVStack(spacing: 8) {
                         ForEach(pendingThreads, id: \.id) { thread in
-                            let isInput = thread.pendingRequestKind == "user-input" || thread.pendingRequestKind == "question"
+                            let isInput = ["user_input", "user-input", "question"].contains(thread.pendingRequestKind ?? "")
                             HStack(alignment: .top, spacing: 12) {
                                 Image(systemName: isInput ? "questionmark.bubble.fill" : "hand.raised.fill")
                                     .font(.system(size: 14))
@@ -101,6 +101,7 @@ struct ApprovalsInboxSheet: View {
 
                                 HStack(spacing: 6) {
                                     Button("Split") {
+                                        store.showGridMonitor = false
                                         store.mainDestination = .chat
                                         store.selectSecondaryThread(thread.id)
                                         dismiss()
@@ -108,6 +109,7 @@ struct ApprovalsInboxSheet: View {
                                     .controlSize(.small)
 
                                     Button("Jump & Resolve") {
+                                        store.showGridMonitor = false
                                         store.mainDestination = .chat
                                         store.selectThread(thread.id)
                                         dismiss()

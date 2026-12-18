@@ -110,9 +110,17 @@ struct MultiPaneGridView: View {
                                 store.selectThread(tid)
                             },
                             onOpenWindow: { t in
-                                openWindow(id: "thread-window", value: ThreadWindowRef(threadId: t.id, title: t.title))
+                                openWindow(
+                                    id: "thread-window",
+                                    value: ThreadWindowRef(
+                                        threadId: t.id,
+                                        title: t.title,
+                                        environmentId: store.activeProfile?.environmentId
+                                    )
+                                )
                             }
                         )
+                        .id(resolvedThread(for: slot)?.id ?? "empty-\(slot)")
                     }
                 }
                 .padding(14)
@@ -209,15 +217,18 @@ private struct GridThreadCard: View {
 
                 // Pending approval / input alert bar
                 if let reqId = thread.pendingRequestId {
+                    let kind = thread.pendingRequestKind ?? ""
+                    let isInput = ["user_input", "user-input", "question"].contains(kind)
+                    let canQuickApprove = ["command", "file-read", "file-change", "permission"].contains(kind)
                     HStack(spacing: 8) {
-                        Image(systemName: "hand.raised.fill")
+                        Image(systemName: isInput ? "questionmark.bubble.fill" : "hand.raised.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(.orange)
-                        Text(thread.pendingRequestKind == "user-input" ? "Waiting for input" : "Approval required")
+                        Text(isInput ? "Waiting for input" : "Approval required")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.orange)
                         Spacer()
-                        if thread.pendingRequestKind != "user-input" {
+                        if canQuickApprove {
                             Button("Approve") {
                                 quickApprove(threadId: thread.id, requestId: reqId)
                             }
@@ -329,13 +340,22 @@ private struct GridThreadCard: View {
     }
 
     private func quickApprove(threadId: String, requestId: String) {
+        let env = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
         Task {
             do {
-                _ = try await store.callRpc("orchestration.respondToApproval", payload: [
-                    "threadId": threadId,
-                    "requestId": requestId,
-                    "decision": "accept",
-                ])
+                _ = try await store.callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: [
+                        "type": "runtime-request.respond",
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "threadId": threadId,
+                        "requestId": requestId,
+                        "decision": "accept",
+                    ],
+                    environmentId: env,
+                    on: generation
+                )
                 statusNote = "Approved."
             } catch {
                 statusNote = error.localizedDescription
@@ -346,20 +366,32 @@ private struct GridThreadCard: View {
     private func sendQuickFollowUp(thread: FfiThreadRow) {
         let trimmed = quickInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let env = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        let dispatchMode: [String: Any] = thread.activeRunId != nil
+            ? ["type": "queue_after_active"]
+            : ["type": "start_immediately"]
         isSending = true
         statusNote = nil
         Task {
             defer { isSending = false }
             do {
-                _ = try await store.callRpc("orchestration.sendTurn", payload: [
-                    "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                    "threadId": thread.id,
-                    "message": [
+                _ = try await store.callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: [
+                        "type": "message.dispatch",
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "threadId": thread.id,
                         "messageId": "msg:\(UUID().uuidString.lowercased())",
                         "text": trimmed,
                         "attachments": [],
+                        "dispatchMode": dispatchMode,
                     ],
-                ])
+                    environmentId: env,
+                    on: generation
+                )
                 quickInput = ""
                 statusNote = "Sent."
             } catch {

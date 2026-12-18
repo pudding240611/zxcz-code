@@ -265,12 +265,11 @@ private struct WorkspaceSessionPane: View {
 
             if thread != nil, let checkoutCwd = store.workspaceRoot(for: threadId) {
                 let row = store.sidebar.threads.first(where: { $0.id == threadId })
-                let effectiveCwd = row?.worktreePath.flatMap { $0.isEmpty ? nil : $0 } ?? checkoutCwd
                 GitActionsMenu(
-                    cwd: effectiveCwd,
+                    cwd: checkoutCwd,
                     threadId: threadId,
                     projectId: row?.projectId,
-                    initialBranch: row?.branch,
+                    initialBranch: store.threadBranch(for: threadId) ?? row?.branch,
                     onMutated: { refreshDiff() }
                 )
             }
@@ -645,7 +644,8 @@ private struct WorkspaceSessionPane: View {
                 TranscriptTableView(
                     rowStore: isPrimary ? store.activeThreadRows : store.secondaryThreadRows,
                     core: store.core,
-                    highlightedRowId: activeMatchId
+                    highlightedRowId: activeMatchId,
+                    isSecondary: !isPrimary
                 )
                 .equatable()
                 .id(visit)
@@ -672,9 +672,7 @@ private struct WorkspaceSessionPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .files:
                 if let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId) {
-                    let row = store.sidebar.threads.first(where: { $0.id == threadId })
-                    let effectiveCwd = row?.worktreePath.flatMap { $0.isEmpty ? nil : $0 } ?? resolvedWorkspaceRoot
-                    WorkspaceFileBrowserView(cwd: effectiveCwd) { path in
+                    WorkspaceFileBrowserView(cwd: resolvedWorkspaceRoot) { path in
                         let current = owns(visit) ? draft.text : ""
                         let sep = current.isEmpty || current.hasSuffix(" ") || current.hasSuffix("\n") ? "" : " "
                         let updated = "\(current)\(sep)@\(path) "
@@ -682,7 +680,7 @@ private struct WorkspaceSessionPane: View {
                         else { store.editSecondaryDraft(updated, on: visit) }
                         surface = .conversation
                     }
-                    .id("\(visit.id.uuidString):files:\(effectiveCwd)")
+                    .id("\(visit.id.uuidString):files:\(resolvedWorkspaceRoot)")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ContentUnavailableView("Files Unavailable", systemImage: "folder", description: Text("This thread's project has no local workspace root."))

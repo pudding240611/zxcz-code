@@ -14,14 +14,19 @@ struct TerminalDrawerView: View {
     private struct TerminalTab: Identifiable {
         let id = UUID()
         let title: String
+        let explicitTerminalId: String?
         let controller: TerminalSessionController
+        var attachedKey: String? = nil
     }
 
-    @State private var tabs: [TerminalTab] = [TerminalTab(title: "Term 1", controller: TerminalSessionController())]
+    @State private var tabs: [TerminalTab] = [
+        TerminalTab(title: "Term 1", explicitTerminalId: nil, controller: TerminalSessionController())
+    ]
     @State private var activeTabIndex: Int = 0
     @State private var nextTabNumber: Int = 2
     @State private var commandInput: String = ""
     @State private var isExpanded: Bool = false
+    @State private var portNotice: String?
 
     private var controller: TerminalSessionController {
         let safeIdx = min(max(activeTabIndex, 0), max(tabs.count - 1, 0))
@@ -61,6 +66,31 @@ struct TerminalDrawerView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(Color.orange.opacity(0.14))
+                Divider().opacity(0.45)
+            }
+
+            if let portNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.accent)
+                    Text(portNotice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Button {
+                        self.portNotice = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(theme.accent.opacity(0.10))
                 Divider().opacity(0.45)
             }
 
@@ -140,19 +170,37 @@ struct TerminalDrawerView: View {
             .background(theme.bgHeader)
         }
         .frame(height: isExpanded ? 360 : 220)
-        .onAppear { attachTerminal(controller) }
+        .onAppear { attachActiveTab() }
         .onDisappear {
-            for tab in tabs { tab.controller.detach() }
+            for idx in tabs.indices {
+                tabs[idx].controller.detach()
+                tabs[idx].attachedKey = nil
+            }
         }
         .onChange(of: attachKey) { _, _ in
-            attachTerminal(controller)
+            for idx in tabs.indices {
+                tabs[idx].attachedKey = nil
+            }
+            attachActiveTab()
+        }
+        .onChange(of: activeTabIndex) { _, newIdx in
+            let safeIdx = min(max(newIdx, 0), max(tabs.count - 1, 0))
+            if tabs.indices.contains(safeIdx), tabs[safeIdx].attachedKey != attachKey {
+                attachActiveTab(resume: tabs[safeIdx].attachedKey != nil || safeIdx == 0)
+            }
         }
         .onChange(of: store.connectionState) { oldState, newState in
             if case .live = newState {
                 if case .live = oldState { return }
-                attachTerminal(controller)
+                for idx in tabs.indices {
+                    tabs[idx].attachedKey = nil
+                }
+                attachActiveTab()
             } else {
-                for tab in tabs { tab.controller.detach() }
+                for idx in tabs.indices {
+                    tabs[idx].controller.detach()
+                    tabs[idx].attachedKey = nil
+                }
             }
         }
     }
@@ -273,25 +321,65 @@ struct TerminalDrawerView: View {
     }
 
     private func addNewTab() {
+        let existingIds = Set(tabs.map { $0.explicitTerminalId ?? $0.controller.terminalId })
+        var freshId = TerminalSessionController.makeFreshTerminalId(excluding: controller.terminalId)
+        while existingIds.contains(freshId) {
+            freshId = TerminalSessionController.makeFreshTerminalId(excluding: controller.terminalId)
+        }
         let newCtrl = TerminalSessionController()
-        let tab = TerminalTab(title: "Term \(nextTabNumber)", controller: newCtrl)
+        let tab = TerminalTab(title: "Term \(nextTabNumber)", explicitTerminalId: freshId, controller: newCtrl)
         nextTabNumber += 1
         tabs.append(tab)
-        activeTabIndex = tabs.count - 1
-        attachTerminal(newCtrl, resume: false)
+        let newIdx = tabs.count - 1
+        activeTabIndex = newIdx
+        attachTerminal(newCtrl, terminalId: freshId, resume: false)
+        tabs[newIdx].attachedKey = attachKey
     }
 
     private func closeTab(at index: Int) {
         guard tabs.count > 1, tabs.indices.contains(index) else { return }
-        tabs[index].controller.detach()
+        let removed = tabs[index]
+        let closedTerminalId = removed.explicitTerminalId ?? removed.controller.terminalId
+        let env = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        let targetThreadId = threadId
+        removed.controller.detach()
         tabs.remove(at: index)
         activeTabIndex = min(activeTabIndex, tabs.count - 1)
+        Task {
+            _ = try? await store.callRpc(
+                "terminal.close",
+                payload: [
+                    "threadId": targetThreadId,
+                    "terminalId": closedTerminalId,
+                    "deleteHistory": true,
+                ],
+                environmentId: env,
+                on: generation
+            )
+        }
     }
 
-    private func attachTerminal(_ target: TerminalSessionController, resume: Bool = true) {
+    private func attachActiveTab(resume: Bool = true) {
+        let safeIdx = min(max(activeTabIndex, 0), max(tabs.count - 1, 0))
+        guard tabs.indices.contains(safeIdx) else { return }
+        attachTerminal(
+            tabs[safeIdx].controller,
+            terminalId: tabs[safeIdx].explicitTerminalId,
+            resume: resume
+        )
+        tabs[safeIdx].attachedKey = attachKey
+    }
+
+    private func attachTerminal(
+        _ target: TerminalSessionController,
+        terminalId: String? = nil,
+        resume: Bool = true
+    ) {
         target.attach(
             environmentId: store.activeProfile?.environmentId,
             threadId: threadId,
+            terminalId: terminalId,
             cwd: cwd,
             worktreePath: worktreePath,
             resume: resume,
@@ -304,15 +392,17 @@ struct TerminalDrawerView: View {
     }
 
     private func openPreviewTunnel(port: Int) {
-        guard let rawBase = store.activeProfile?.url,
-              var comps = URLComponents(string: rawBase) else { return }
-        if comps.scheme == "wss" { comps.scheme = "https" }
-        if comps.scheme == "ws" { comps.scheme = "http" }
-        comps.path = "/api/preview/tunnel/http/127.0.0.1:\(port)/"
-        comps.query = nil
-        if let url = comps.url {
+        portNotice = nil
+        let host = store.activeProfile.flatMap { URLComponents(string: $0.url)?.host?.lowercased() }
+        let isLocalHost = host == "localhost" || host == "127.0.0.1" || host == "::1"
+        let localUrlString = "http://localhost:\(port)/"
+        if isLocalHost, let url = URL(string: localUrlString) {
             NSWorkspace.shared.open(url)
+            return
         }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(localUrlString, forType: .string)
+        portNotice = "Copied \(localUrlString) — forward port \(port) from this remote server to open it locally."
     }
 
     private static func extractListeningPorts(from output: String) -> [Int] {

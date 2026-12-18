@@ -865,7 +865,16 @@ pub fn thread_snooze_command(thread_id: &str, until_iso: &str) -> Value {
         "type": "thread.snooze",
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
         "threadId": thread_id,
-        "until": until_iso,
+        "snoozedUntil": until_iso,
+    })
+}
+
+pub fn thread_unsnooze_command(thread_id: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.unsnooze",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "reason": "user",
     })
 }
 
@@ -1049,13 +1058,19 @@ pub fn validate_server_settings_patch(patch: &Value) -> Result<(), String> {
             ));
         }
     }
-    if let Some(v) = obj.get("agentFeedbackMode") {
+    if let Some(af) = obj.get("agentFeedback") {
+        let Some(af_obj) = af.as_object() else {
+            return Err("agentFeedback must be an object.".to_string());
+        };
+        let Some(v) = af_obj.get("mode") else {
+            return Err("agentFeedback.mode is required.".to_string());
+        };
         let Some(s) = v.as_str() else {
-            return Err("agentFeedbackMode must be a string.".to_string());
+            return Err("agentFeedback.mode must be a string.".to_string());
         };
         if !AGENT_FEEDBACK_MODES.contains(&s) {
             return Err(format!(
-                "Invalid agentFeedbackMode '{s}'; expected one of: {}",
+                "Invalid agentFeedback.mode '{s}'; expected one of: {}",
                 AGENT_FEEDBACK_MODES.join(", ")
             ));
         }
@@ -1218,7 +1233,7 @@ mod tests {
         assert!(validate_server_settings_patch(&serde_json::json!({
             "responseStreamingMode": "turn",
             "defaultRuntimeMode": "full-access",
-            "agentFeedbackMode": "on-request"
+            "agentFeedback": { "mode": "on-request" }
         })).is_ok());
         assert!(validate_server_settings_patch(&serde_json::json!({
             "responseStreamingMode": "paragraph"
@@ -1229,5 +1244,22 @@ mod tests {
         assert!(validate_server_settings_patch(&serde_json::json!({
             "defaultRuntimeMode": "invalid-mode"
         })).is_err());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "agentFeedback": { "mode": "transcript" }
+        })).is_err());
+    }
+
+    #[test]
+    fn builds_valid_snooze_and_unsnooze_commands() {
+        let snooze = thread_snooze_command("t-1", "2026-12-18T09:00:00.000Z");
+        assert_eq!(snooze["type"], "thread.snooze");
+        assert_eq!(snooze["threadId"], "t-1");
+        assert_eq!(snooze["snoozedUntil"], "2026-12-18T09:00:00.000Z");
+        assert!(snooze.get("until").is_none());
+
+        let unsnooze = thread_unsnooze_command("t-1");
+        assert_eq!(unsnooze["type"], "thread.unsnooze");
+        assert_eq!(unsnooze["threadId"], "t-1");
+        assert_eq!(unsnooze["reason"], "user");
     }
 }

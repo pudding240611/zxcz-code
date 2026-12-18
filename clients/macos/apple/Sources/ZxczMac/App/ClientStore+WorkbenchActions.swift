@@ -150,56 +150,59 @@ extension ClientStore {
         _ = try await callRpc("projects.mutate", payload: payload)
     }
 
-    func deleteProject(projectId: String, force: Bool = true) async throws {
-        _ = try await callRpc("projects.mutate", payload: [
+    func deleteProject(
+        projectId: String,
+        force: Bool = true,
+        expectedThreadIds: [String]? = nil,
+        snapshotSequence: UInt64? = nil,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws {
+        var payload: [String: Any] = [
             "type": "project.delete",
             "commandId": "cmd:\(UUID().uuidString.lowercased())",
             "projectId": projectId,
             "force": force,
-        ])
+        ]
+        if let expectedThreadIds {
+            payload["expectedThreadIds"] = expectedThreadIds
+        }
+        if let snapshotSequence {
+            payload["snapshotSequence"] = NSNumber(value: snapshotSequence)
+        }
+        _ = try await callRpc(
+            "projects.mutate",
+            payload: payload,
+            environmentId: explicitEnvironmentId,
+            on: expectedGeneration
+        )
     }
 
     func deleteProjectCompletely(
         project: FfiProjectRow,
         runStorageCleanup: Bool,
-        deleteFilesOnDisk: Bool
+        expectedThreadIds: [String]? = nil,
+        snapshotSequence: UInt64? = nil,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
     ) async throws {
-        try await deleteProject(projectId: project.id, force: true)
+        let targetEnv = explicitEnvironmentId ?? activeProfile?.environmentId
+        let generation = expectedGeneration ?? connectionGeneration
+        try await deleteProject(
+            projectId: project.id,
+            force: true,
+            expectedThreadIds: expectedThreadIds,
+            snapshotSequence: snapshotSequence,
+            environmentId: targetEnv,
+            on: generation
+        )
         if runStorageCleanup {
-            _ = try? await callRpc("server.runStorageCleanup", payload: [:])
-        }
-        if deleteFilesOnDisk {
-            let trimmed = project.workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines)
-            let comps = trimmed.split(separator: "/")
-            guard trimmed.hasPrefix("/"), !trimmed.contains(".."), comps.count >= 3 else {
-                throw NSError(
-                    domain: "ZxczMac",
-                    code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "Refused to delete unsafe path: \(trimmed)"]
-                )
-            }
-            let parentDir = (trimmed as NSString).deletingLastPathComponent
-            let escaped = trimmed.replacingOccurrences(of: "'", with: "'\\''")
-            let termId = "cleanup-\(UUID().uuidString.prefix(8).lowercased())"
-            let threadScope = "project-cleanup:\(project.id)"
-            _ = try await callRpc("terminal.open", payload: [
-                "threadId": threadScope,
-                "terminalId": termId,
-                "cwd": parentDir.isEmpty ? "/" : parentDir,
-                "cols": 80,
-                "rows": 24,
-            ])
-            _ = try await callRpc("terminal.write", payload: [
-                "threadId": threadScope,
-                "terminalId": termId,
-                "data": "rm -rf '\(escaped)' && exit\n",
-            ])
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            _ = try? await callRpc("terminal.close", payload: [
-                "threadId": threadScope,
-                "terminalId": termId,
-                "deleteHistory": true,
-            ])
+            _ = try? await callRpc(
+                "server.runStorageCleanup",
+                payload: [:],
+                environmentId: targetEnv,
+                on: generation
+            )
         }
     }
 
@@ -234,7 +237,7 @@ extension ClientStore {
             "type": "thread.snooze",
             "commandId": "cmd:\(UUID().uuidString.lowercased())",
             "threadId": threadId,
-            "until": iso.string(from: date),
+            "snoozedUntil": iso.string(from: date),
         ])
     }
 
@@ -243,6 +246,7 @@ extension ClientStore {
             "type": "thread.unsnooze",
             "commandId": "cmd:\(UUID().uuidString.lowercased())",
             "threadId": threadId,
+            "reason": "user",
         ])
     }
 
@@ -288,9 +292,7 @@ extension ClientStore {
             return
         }
 
-        let defaultRuntime = hasLoadedServerSettingsForActiveProfile
-            ? decodedServerSettings.string("defaultRuntimeMode", fallback: "full-access")
-            : "full-access"
+        let defaultRuntime = preferredDefaultRuntimeMode
         let generation = connectionGeneration
 
         Task {
@@ -314,40 +316,62 @@ extension ClientStore {
         }
     }
 
-    func reusePromptInActiveComposer(_ text: String) {
-        guard let visit = composer.visit else { return }
-        editDraft(text, on: visit)
+    func reusePromptInActiveComposer(_ text: String, secondary: Bool = false) {
+        if secondary {
+            guard let visit = secondaryComposer.visit else { return }
+            editSecondaryDraft(text, on: visit)
+        } else {
+            guard let visit = composer.visit else { return }
+            editDraft(text, on: visit)
+        }
     }
 
-    func forkThreadFromResponse(_ responseExcerpt: String) {
-        guard let tid = selectedThreadId,
-              let row = sidebar.threads.first(where: { $0.id == tid }),
-              let provider = providers.first(where: { $0.enabled && !$0.models.isEmpty }),
-              let model = provider.models.first else {
+    func forkThreadFromResponse(_ responseExcerpt: String, secondary: Bool = false) {
+        let sourceTid = secondary ? secondaryThreadId : selectedThreadId
+        guard let tid = sourceTid,
+              let targetEnv = activeProfile?.environmentId else {
             return
         }
-        let excerpt = String(responseExcerpt.prefix(2400))
-        let seedPrompt = "Continuing in a forked thread from \"\(row.title)\":\n\n> \(excerpt.replacingOccurrences(of: "\n", with: "\n> "))\n\n"
+        let sourceTitle = sidebar.threads.first(where: { $0.id == tid })?.title
+            ?? (secondary ? secondaryThread?.title : activeThread?.title)
+            ?? "Thread"
+        let trimmed = responseExcerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpt = String(trimmed.prefix(2400))
+        let seedPrompt = excerpt.isEmpty
+            ? ""
+            : "Continuing in a forked thread from \"\(sourceTitle)\":\n\n> \(excerpt.replacingOccurrences(of: "\n", with: "\n> "))\n\n"
+        let newThreadId = UUID().uuidString.lowercased()
         let generation = connectionGeneration
         Task {
             do {
-                try await launchNewThread(
-                    on: generation,
-                    projectId: row.projectId,
-                    title: "Fork: \(row.title)",
-                    providerInstanceId: provider.instanceId,
-                    driver: provider.driver,
-                    model: model.slug,
-                    runtimeMode: activeThread?.runtimeMode ?? "full-access",
-                    interactionMode: activeThread?.interactionMode ?? "default",
-                    initialMessage: nil
+                _ = try await callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: [
+                        "type": "thread.fork",
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "sourceThreadId": tid,
+                        "targetThreadId": newThreadId,
+                        "sourcePoint": ["type": "latest_stable"],
+                        "title": "Fork: \(sourceTitle)",
+                    ],
+                    environmentId: targetEnv,
+                    on: generation
                 )
+                guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                if !seedPrompt.isEmpty {
+                    try? core.saveDraft(environmentId: targetEnv, threadId: newThreadId, text: seedPrompt)
+                }
+                showGridMonitor = false
                 mainDestination = .chat
-                if let visit = composer.visit {
-                    editDraft(seedPrompt, on: visit)
+                if secondary, sidebar.threads.contains(where: { $0.id == newThreadId && !$0.archived }) {
+                    selectSecondaryThread(newThreadId)
+                } else {
+                    selectThread(newThreadId)
                 }
             } catch {
-                errorBanner = error.localizedDescription
+                showPaneError(error.localizedDescription, secondary: secondary)
             }
         }
     }

@@ -29,21 +29,28 @@ final class ManagedStreamController {
     private var activeToken: UUID?
     private var activeTransport: (any ManagedStreamTransport)?
     private var lastConfig: (environmentId: String, method: String, payloadJson: String)?
+    private var reconnectOnLive = true
     private var wasLive = false
     private var onEventHandler: (@MainActor (String) -> Void)?
+    private var onClosedHandler: (@MainActor (String?) -> Void)?
 
     func start(
         transport: any ManagedStreamTransport,
         environmentId: String?,
         method: String,
         payloadJson: String = "{}",
+        reconnectOnLive: Bool = true,
+        onClosed: (@MainActor (String?) -> Void)? = nil,
         onEvent: @escaping @MainActor (String) -> Void
     ) {
-        stop()
+        suspendActiveStream()
+        self.reconnectOnLive = reconnectOnLive
         onEventHandler = onEvent
+        onClosedHandler = onClosed
         guard let env = environmentId else {
             isLoading = false
             lastConfig = nil
+            onClosed?(nil)
             return
         }
         lastConfig = (env, method, payloadJson)
@@ -57,6 +64,7 @@ final class ManagedStreamController {
         } catch {
             isLoading = false
             errorMsg = error.localizedDescription
+            onClosed?(error.localizedDescription)
             return
         }
 
@@ -65,24 +73,23 @@ final class ManagedStreamController {
         activeStreamId = reservedId
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            let weakSelf = self
             do {
                 try transport.openStreamWithId(
                     streamId: reservedId,
                     environmentId: env,
                     method: method,
                     payloadJson: payloadJson,
-                    onEvent: { [weak weakSelf] json in
+                    onEvent: { [weak self] json in
                         Task { @MainActor in
-                            guard let controller = weakSelf, controller.activeToken == token else { return }
+                            guard let controller = self, controller.activeToken == token else { return }
                             controller.isLoading = false
                             controller.errorMsg = nil
                             controller.onEventHandler?(json)
                         }
                     },
-                    onClosed: { [weak weakSelf] reason in
+                    onClosed: { [weak self] reason in
                         Task { @MainActor in
-                            guard let controller = weakSelf, controller.activeToken == token else { return }
+                            guard let controller = self, controller.activeToken == token else { return }
                             controller.isLoading = false
                             if controller.activeStreamId == reservedId {
                                 controller.activeStreamId = nil
@@ -90,23 +97,37 @@ final class ManagedStreamController {
                             if let reason {
                                 controller.errorMsg = reason
                             }
+                            let closedHandler = controller.onClosedHandler
+                            if !controller.reconnectOnLive {
+                                controller.lastConfig = nil
+                                controller.onEventHandler = nil
+                                controller.onClosedHandler = nil
+                            }
+                            closedHandler?(reason)
                         }
                     }
                 )
             } catch {
-                await MainActor.run {
-                    guard let controller = weakSelf, controller.activeToken == token else { return }
+                await MainActor.run { [weak self] in
+                    guard let controller = self, controller.activeToken == token else { return }
                     controller.isLoading = false
                     if controller.activeStreamId == reservedId {
                         controller.activeStreamId = nil
                     }
                     controller.errorMsg = error.localizedDescription
+                    let closedHandler = controller.onClosedHandler
+                    if !controller.reconnectOnLive {
+                        controller.lastConfig = nil
+                        controller.onEventHandler = nil
+                        controller.onClosedHandler = nil
+                    }
+                    closedHandler?(error.localizedDescription)
                 }
             }
         }
     }
 
-    func stop() {
+    private func suspendActiveStream() {
         activeToken = nil
         if let id = activeStreamId, let transport = activeTransport {
             activeStreamId = nil
@@ -115,19 +136,30 @@ final class ManagedStreamController {
         isLoading = false
     }
 
+    func stop() {
+        suspendActiveStream()
+        lastConfig = nil
+        onEventHandler = nil
+        onClosedHandler = nil
+        reconnectOnLive = true
+    }
+
     func handleConnectionStateChanged(isLive: Bool) {
         let becameLive = isLive && !wasLive
         wasLive = isLive
         if !isLive {
-            stop()
+            suspendActiveStream()
             return
         }
-        if becameLive, let transport = activeTransport, let cfg = lastConfig, let handler = onEventHandler, activeStreamId == nil {
+        if becameLive, reconnectOnLive, let transport = activeTransport, let cfg = lastConfig,
+           let handler = onEventHandler, activeStreamId == nil {
             start(
                 transport: transport,
                 environmentId: cfg.environmentId,
                 method: cfg.method,
                 payloadJson: cfg.payloadJson,
+                reconnectOnLive: reconnectOnLive,
+                onClosed: onClosedHandler,
                 onEvent: handler
             )
         }

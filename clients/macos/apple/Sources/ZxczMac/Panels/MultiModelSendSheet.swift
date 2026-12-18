@@ -216,16 +216,33 @@ struct MultiModelSendSheet: View {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !selectedProjectId.isEmpty, !selectedTargets.isEmpty else { return }
         let targets = Array(selectedTargets)
+        let generation = store.connectionGeneration
+        let env = store.activeProfile?.environmentId
+        let runtimeMode = store.preferredDefaultRuntimeMode
+        let projectRoot = activeProjects.first(where: { $0.id == selectedProjectId })?.workspaceRoot ?? ""
         isLaunching = true
         errorMessage = nil
 
         Task {
             defer { isLaunching = false }
+            var baseRef = "HEAD"
+            if isolateWorktreePerModel, !projectRoot.isEmpty {
+                let refs = await store.fetchGitRefs(cwd: projectRoot, environmentId: env, on: generation)
+                if let branch = refs.first(where: { !$0.isRemote && $0.isDefault })?.name
+                    ?? refs.first(where: { !$0.isRemote && $0.current })?.name
+                    ?? refs.first(where: { !$0.isRemote })?.name {
+                    baseRef = branch
+                }
+            }
+            let strategy: [String: Any] = isolateWorktreePerModel
+                ? ["type": "worktree", "baseRef": baseRef]
+                : ["type": "root"]
+
             var createdIds: [String] = []
+            var failedTargets: Set<MultiModelTarget> = []
+            var failures: [String] = []
+
             for target in targets {
-                let strategy: [String: Any] = isolateWorktreePerModel
-                    ? ["type": "new_worktree"]
-                    : ["type": "root"]
                 let payload: [String: Any] = [
                     "commandId": "cmd:\(UUID().uuidString.lowercased())",
                     "creationSource": "web",
@@ -237,7 +254,7 @@ struct MultiModelSendSheet: View {
                         "instanceId": target.instanceId,
                         "model": target.modelSlug,
                     ],
-                    "runtimeMode": "full-access",
+                    "runtimeMode": runtimeMode,
                     "interactionMode": "default",
                     "workspaceStrategy": strategy,
                     "initialMessage": [
@@ -247,22 +264,37 @@ struct MultiModelSendSheet: View {
                     ],
                 ]
                 do {
-                    let res = try await store.callRpc("orchestration.launchThread", payload: payload)
+                    let res = try await store.callRpc(
+                        "orchestration.launchThread",
+                        payload: payload,
+                        environmentId: env,
+                        on: generation
+                    )
                     if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
                         createdIds.append(newTid)
                     }
                 } catch {
-                    errorMessage = "Failed for \(target.modelName): \(error.localizedDescription)"
+                    failedTargets.insert(target)
+                    failures.append("\(target.modelName): \(error.localizedDescription)")
                 }
             }
 
-            if let first = createdIds.first {
+            if let first = createdIds.first,
+               store.connectionGeneration == generation,
+               store.activeProfile?.environmentId == env {
+                store.showGridMonitor = false
                 store.mainDestination = .chat
                 store.selectThread(first)
                 if createdIds.count >= 2 {
                     store.selectSecondaryThread(createdIds[1])
                 }
+            }
+
+            if failures.isEmpty {
                 dismiss()
+            } else {
+                selectedTargets = failedTargets
+                errorMessage = failures.joined(separator: "\n")
             }
         }
     }

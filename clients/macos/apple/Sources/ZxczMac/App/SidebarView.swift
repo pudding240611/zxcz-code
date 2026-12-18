@@ -410,12 +410,18 @@ struct SidebarView: View {
         .tint(theme.accent)
         .sheet(item: $projectToDelete) { wrapper in
             let proj = wrapper.project
-            let count = store.sidebar.threads.filter { $0.projectId == proj.id && !$0.archived }.count
-            DeleteProjectSheet(project: proj, threadCount: count) { runCleanup, deleteFiles in
+            let expectedThreadIds = store.sidebar.threads.filter { $0.projectId == proj.id }.map(\.id)
+            let snapshotSequence = store.sidebar.snapshotSequence
+            let capturedEnvId = store.activeProfile?.environmentId
+            let capturedGen = store.connectionGeneration
+            DeleteProjectSheet(project: proj, threadCount: expectedThreadIds.count) { runCleanup in
                 try await store.deleteProjectCompletely(
                     project: proj,
                     runStorageCleanup: runCleanup,
-                    deleteFilesOnDisk: deleteFiles
+                    expectedThreadIds: expectedThreadIds,
+                    snapshotSequence: snapshotSequence,
+                    environmentId: capturedEnvId,
+                    on: capturedGen
                 )
             }
         }
@@ -449,7 +455,15 @@ struct SidebarView: View {
                     do {
                         switch target {
                         case .project(let id, _):
-                            try await store.deleteProject(projectId: id, force: true)
+                            let expectedThreadIds = store.sidebar.threads.filter { $0.projectId == id }.map(\.id)
+                            try await store.deleteProject(
+                                projectId: id,
+                                force: true,
+                                expectedThreadIds: expectedThreadIds,
+                                snapshotSequence: store.sidebar.snapshotSequence,
+                                environmentId: store.activeProfile?.environmentId,
+                                on: store.connectionGeneration
+                            )
                         case .thread(let id, _):
                             try await store.deleteThread(id)
                         }
@@ -460,7 +474,7 @@ struct SidebarView: View {
             }
         } message: {
             if case .project = deleteTarget {
-                Text("This removes the project from the workspace list (files on disk are not deleted).")
+                Text("This removes the project and its threads from zxcz Code (files on disk are not deleted).")
             } else {
                 Text("This permanently deletes the thread and its conversation history.")
             }
@@ -618,7 +632,14 @@ struct SidebarView: View {
                 .disabled(store.selectedThreadId == thread.id)
             }
             Button("Open in New Window") {
-                openWindow(id: "thread-window", value: ThreadWindowRef(threadId: thread.id, title: thread.title))
+                openWindow(
+                    id: "thread-window",
+                    value: ThreadWindowRef(
+                        threadId: thread.id,
+                        title: thread.title,
+                        environmentId: store.activeProfile?.environmentId
+                    )
+                )
             }
             Divider()
             Button("Rename…") {
@@ -633,25 +654,55 @@ struct SidebarView: View {
                 store.setThreadSettled(thread.id, settled: !thread.settled)
             }
             Button("Mark as Unread") {
-                Task { try? await store.markThreadUnread(thread.id) }
+                Task {
+                    do {
+                        try await store.markThreadUnread(thread.id)
+                    } catch {
+                        store.errorBanner = error.localizedDescription
+                    }
+                }
             }
             if thread.snoozedUntil != nil {
                 Button("Wake Up (Unsnooze)") {
-                    Task { try? await store.unsnoozeThread(thread.id) }
+                    Task {
+                        do {
+                            try await store.unsnoozeThread(thread.id)
+                        } catch {
+                            store.errorBanner = error.localizedDescription
+                        }
+                    }
                 }
             } else {
                 Menu("Snooze") {
                     Button("For 1 Hour") {
-                        Task { try? await store.snoozeThread(thread.id, until: Date().addingTimeInterval(3600)) }
+                        Task {
+                            do {
+                                try await store.snoozeThread(thread.id, until: Date().addingTimeInterval(3600))
+                            } catch {
+                                store.errorBanner = error.localizedDescription
+                            }
+                        }
                     }
                     Button("For 3 Hours") {
-                        Task { try? await store.snoozeThread(thread.id, until: Date().addingTimeInterval(3 * 3600)) }
+                        Task {
+                            do {
+                                try await store.snoozeThread(thread.id, until: Date().addingTimeInterval(3 * 3600))
+                            } catch {
+                                store.errorBanner = error.localizedDescription
+                            }
+                        }
                     }
                     Button("Until Tomorrow Morning") {
                         let cal = Calendar.current
                         let nextDay = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
                         let morning = cal.date(bySettingHour: 9, minute: 0, second: 0, of: nextDay) ?? nextDay
-                        Task { try? await store.snoozeThread(thread.id, until: morning) }
+                        Task {
+                            do {
+                                try await store.snoozeThread(thread.id, until: morning)
+                            } catch {
+                                store.errorBanner = error.localizedDescription
+                            }
+                        }
                     }
                 }
             }
@@ -882,7 +933,8 @@ private struct ThreadSidebarRowView: View {
                 if hasMetadataRow {
                     HStack(spacing: 5) {
                         if thread.pendingRequestId != nil {
-                            Text(thread.pendingRequestKind == "user-input" ? "Input" : "Approval")
+                            let isInput = ["user_input", "user-input", "question"].contains(thread.pendingRequestKind ?? "")
+                            Text(isInput ? "Input" : "Approval")
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(AppTheme.foxAccent)
                                 .padding(.horizontal, 5)
@@ -967,25 +1019,18 @@ private struct ThreadSidebarRowView: View {
     }
 }
 
-/// Smooth breathing pulse ring animation for running / pending-attention threads.
+/// Static halo dot indicator for running / pending-attention threads (avoids GPU repaints).
 private struct LiveRunningPulseDot: View {
     let color: Color
-    @State private var pulsing = false
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(color.opacity(pulsing ? 0.0 : 0.42))
-                .frame(width: 13, height: 13)
-                .scaleEffect(pulsing ? 1.35 : 0.65)
+                .fill(color.opacity(0.22))
+                .frame(width: 12, height: 12)
             Circle()
                 .fill(color)
                 .frame(width: 6.5, height: 6.5)
-        }
-        .onAppear {
-            withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: false)) {
-                pulsing = true
-            }
         }
     }
 }

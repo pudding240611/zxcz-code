@@ -30,7 +30,7 @@ use t3_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
     get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
     optimization_proposals_triage_payload, thread_runtime_mode_command, thread_simple_command,
-    thread_snooze_command,
+    thread_snooze_command, thread_unsnooze_command,
 };
 use thiserror::Error;
 
@@ -1123,7 +1123,7 @@ impl T3ClientCore {
         let handle = self.active_handle()?;
         let payload = match until_iso {
             Some(until) => thread_snooze_command(&thread_id, &until),
-            None => thread_simple_command("thread.unsnooze", &thread_id),
+            None => thread_unsnooze_command(&thread_id),
         };
         self.runtime.block_on(handle.dispatch_command(payload))?;
         Ok(())

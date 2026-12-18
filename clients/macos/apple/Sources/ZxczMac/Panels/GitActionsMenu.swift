@@ -14,6 +14,7 @@ struct GitActionsMenu: View {
     let onMutated: () -> Void
 
     @State private var vcsStream = ManagedStreamController()
+    @State private var actionStream = ManagedStreamController()
     @State private var branchName: String?
     @State private var isDirty: Bool = false
     @State private var aheadCount: Int = 0
@@ -98,10 +99,18 @@ struct GitActionsMenu: View {
             popoverContent
         }
         .onAppear { startVcsStream() }
-        .onDisappear { vcsStream.stop() }
+        .onDisappear {
+            vcsStream.stop()
+            actionStream.stop()
+        }
         .onChange(of: streamKey) { _, _ in startVcsStream() }
         .onChange(of: isLive) { _, live in
             vcsStream.handleConnectionStateChanged(isLive: live)
+            if !live && isRunningAction {
+                actionStream.stop()
+                isRunningAction = false
+                actionFeedback = "Failed: Connection lost during Git action."
+            }
         }
         .alert("Switch branch to \"\(pendingSwitchRef ?? "")\"?", isPresented: Binding(
             get: { pendingSwitchRef != nil },
@@ -261,17 +270,26 @@ struct GitActionsMenu: View {
         guard let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let status = (obj["status"] as? [String: Any]) ?? obj
-        if let ref = (status["branch"] as? String) ?? (status["refName"] as? String) {
+        let local = (obj["local"] as? [String: Any]) ?? status
+        if let ref = (local["refName"] as? String) ?? (local["branch"] as? String) {
             branchName = ref
         }
-        if let dirty = (status["hasWorkingTreeChanges"] as? Bool) ?? (status["dirty"] as? Bool) {
+        if let dirty = (local["hasWorkingTreeChanges"] as? Bool) ?? (local["dirty"] as? Bool) {
             isDirty = dirty
         }
-        if let ahead = (status["aheadCount"] as? NSNumber)?.intValue {
-            aheadCount = ahead
-        }
-        if let behind = (status["behindCount"] as? NSNumber)?.intValue {
-            behindCount = behind
+        if let remote = obj["remote"] as? [String: Any] {
+            aheadCount = (remote["aheadCount"] as? NSNumber)?.intValue ?? 0
+            behindCount = (remote["behindCount"] as? NSNumber)?.intValue ?? 0
+        } else if obj["remote"] is NSNull {
+            aheadCount = 0
+            behindCount = 0
+        } else {
+            if let ahead = (status["aheadCount"] as? NSNumber)?.intValue {
+                aheadCount = ahead
+            }
+            if let behind = (status["behindCount"] as? NSNumber)?.intValue {
+                behindCount = behind
+            }
         }
     }
 
@@ -282,9 +300,10 @@ struct GitActionsMenu: View {
     }
 
     private func runStackedAction(_ action: String) {
-        isRunningAction = true
-        actionFeedback = nil
-        createdPrUrl = nil
+        guard let envId = store.activeProfile?.environmentId else {
+            actionFeedback = "Failed: Not connected to a server."
+            return
+        }
         var payload: [String: Any] = [
             "actionId": "git:\(UUID().uuidString.lowercased())",
             "cwd": cwd,
@@ -295,24 +314,61 @@ struct GitActionsMenu: View {
         if !msg.isEmpty { payload["commitMessage"] = msg }
         if let threadId { payload["threadId"] = threadId }
         if let projectId { payload["projectId"] = projectId }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let payloadJson = String(data: data, encoding: .utf8) else { return }
 
-        Task {
-            do {
-                let res = try await store.callRpc("git.runStackedAction", payload: payload)
-                if let toast = res["toast"] as? [String: Any], let title = toast["title"] as? String {
-                    actionFeedback = title
-                    if let cta = toast["cta"] as? [String: Any], let url = cta["url"] as? String {
-                        createdPrUrl = url
+        isRunningAction = true
+        actionFeedback = "Starting \(action)…"
+        createdPrUrl = nil
+
+        actionStream.start(
+            transport: VcsCoreStreamTransport(core: store.core),
+            environmentId: envId,
+            method: "git.runStackedAction",
+            payloadJson: payloadJson,
+            reconnectOnLive: false,
+            onClosed: { reason in
+                if isRunningAction {
+                    isRunningAction = false
+                    if let reason, !reason.isEmpty {
+                        actionFeedback = "Failed: \(reason)"
                     }
+                }
+            }
+        ) { raw in
+            guard let rawData = raw.data(using: .utf8),
+                  let ev = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else { return }
+            let kind = ev["kind"] as? String ?? ""
+            switch kind {
+            case "phase_started":
+                if let label = ev["label"] as? String {
+                    actionFeedback = label
+                }
+            case "action_finished":
+                let res = (ev["result"] as? [String: Any]) ?? ev
+                let toast = res["toast"] as? [String: Any]
+                if let title = toast?["title"] as? String, !title.isEmpty {
+                    actionFeedback = title
                 } else {
                     actionFeedback = "Completed \(action)."
                 }
+                if let pr = res["pr"] as? [String: Any], let prUrl = pr["url"] as? String, !prUrl.isEmpty {
+                    createdPrUrl = prUrl
+                } else if let cta = toast?["cta"] as? [String: Any], let ctaUrl = cta["url"] as? String, !ctaUrl.isEmpty {
+                    createdPrUrl = ctaUrl
+                }
                 commitMessage = ""
+                isRunningAction = false
                 onMutated()
-            } catch {
-                actionFeedback = "Failed: \(error.localizedDescription)"
+                actionStream.stop()
+            case "action_failed":
+                let message = (ev["message"] as? String) ?? "Git action failed."
+                actionFeedback = "Failed: \(message)"
+                isRunningAction = false
+                actionStream.stop()
+            default:
+                break
             }
-            isRunningAction = false
         }
     }
 

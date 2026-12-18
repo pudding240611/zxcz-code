@@ -198,6 +198,7 @@ struct QuickSwitcherView: View {
     }
 
     private func open(_ item: ThreadSearchMatchItem, inSplit: Bool) {
+        store.showGridMonitor = false
         store.mainDestination = .chat
         if inSplit {
             store.selectSecondaryThread(item.threadId)

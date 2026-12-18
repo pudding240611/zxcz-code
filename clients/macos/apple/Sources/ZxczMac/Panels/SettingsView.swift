@@ -33,13 +33,13 @@ enum ServerRuntimeMode: String, CaseIterable, Identifiable, Codable {
 
 enum ServerBranchNamingMode: String, CaseIterable, Identifiable {
     case staticPrefix = "static"
-    case aiGenerated = "ai"
+    case semantic = "semantic"
 
     var id: Self { self }
     var label: String {
         switch self {
         case .staticPrefix: return "Static Prefix"
-        case .aiGenerated: return "AI Generated"
+        case .semantic: return "Semantic"
         }
     }
 }
@@ -167,7 +167,15 @@ struct SettingsView: View {
                     projectToDelete = nil
                     Task {
                         do {
-                            try await store.deleteProject(projectId: p.id, force: true)
+                            let expectedThreadIds = store.sidebar.threads.filter { $0.projectId == p.id }.map(\.id)
+                            try await store.deleteProject(
+                                projectId: p.id,
+                                force: true,
+                                expectedThreadIds: expectedThreadIds,
+                                snapshotSequence: store.sidebar.snapshotSequence,
+                                environmentId: store.activeProfile?.environmentId,
+                                on: store.connectionGeneration
+                            )
                         } catch {
                             projectActionError = error.localizedDescription
                         }
@@ -176,7 +184,7 @@ struct SettingsView: View {
             }
         } message: {
             if let p = projectToDelete {
-                Text("Remove project \"\(p.title)\" from zxcz Code? Files on disk will remain untouched.")
+                Text("Remove project \"\(p.title)\" and its threads from zxcz Code? Files on disk will remain untouched.")
             }
         }
         .alert("Remove Saved Server?", isPresented: Binding(
@@ -1023,15 +1031,40 @@ struct SettingsView: View {
 
     private func toggleProviderEnabled(provider: FfiProviderEntry, enabled: Bool) {
         providerActionError = nil
+        let targetEnv = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
         Task {
             do {
-                let payload: [String: Any] = [
-                    "providerInstances": [
-                        provider.instanceId: ["enabled": enabled]
-                    ]
-                ]
-                store.updateServerSettings(patch: payload)
+                let rawSettings = try await store.callRpc(
+                    "server.getSettings",
+                    payload: [:],
+                    environmentId: targetEnv,
+                    on: gen
+                )
+                let existingInstances = rawSettings["providerInstances"] as? [String: Any] ?? [:]
+                var instance = existingInstances[provider.instanceId] as? [String: Any] ?? [:]
+                if (instance["driver"] as? String)?.isEmpty ?? true {
+                    instance["driver"] = provider.driver
+                }
+                instance["enabled"] = enabled
+                _ = try await store.callRpc(
+                    "server.updateSettings",
+                    payload: [
+                        "patch": [:] as [String: Any],
+                        "providerInstanceMutation": [
+                            "operation": "upsert",
+                            "instanceId": provider.instanceId,
+                            "instance": instance,
+                        ],
+                    ],
+                    environmentId: targetEnv,
+                    on: gen
+                )
+                guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
+                store.loadServerSettings()
                 store.refreshServerProviders()
+            } catch {
+                providerActionError = error.localizedDescription
             }
         }
     }

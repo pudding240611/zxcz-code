@@ -23,7 +23,7 @@ struct NewThreadSheet: View {
     @State private var providerInstanceId: String = ""
     @State private var modelSlug: String = ""
     @State private var interactionMode: String = "default"
-    @State private var runtimeMode: String = "full-access"
+    @State private var runtimeMode: String = "approval-required"
     @State private var initialPrompt: String = ""
     @State private var errorMsg: String?
     @State private var isCreating: Bool = false
@@ -132,9 +132,10 @@ struct NewThreadSheet: View {
                 }
 
                 Picker("Runtime Mode", selection: $runtimeMode) {
-                    Text("Full Access").tag("full-access")
-                    Text("Auto-Accept Edits").tag("auto-accept-edits")
                     Text("Approval Required").tag("approval-required")
+                    Text("Auto-Accept Edits").tag("auto-accept-edits")
+                    Text("Auto").tag("auto")
+                    Text("Full Access").tag("full-access")
                 }
 
                 TextField("Initial message (optional)", text: $initialPrompt, axis: .vertical)
@@ -162,6 +163,7 @@ struct NewThreadSheet: View {
         .frame(width: 520)
         .onDisappear { work?.cancel() }
         .onAppear {
+            runtimeMode = store.preferredDefaultRuntimeMode
             if let preset = store.newThreadDefaultProjectId,
                store.sidebar.projects.contains(where: { $0.id == preset && !$0.archived }) {
                 projectId = preset
