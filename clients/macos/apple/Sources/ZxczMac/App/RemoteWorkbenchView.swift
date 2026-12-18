@@ -103,6 +103,8 @@ private struct WorkspaceSessionPane: View {
     @State private var composerHeight: CGFloat = 28
     @State private var reasoningEffort: ReasoningEffortLevel = .auto
     @State private var isDropTargeted: Bool = false
+    @State private var composerFocused: Bool = false
+    @State private var composerHovered: Bool = false
     @State private var mentionResults: [String] = []
     @State private var mentionQuery: String? = nil
     @State private var mentionTask: Task<Void, Never>?
@@ -930,6 +932,11 @@ private struct WorkspaceSessionPane: View {
                         slashQuery = nil
                         mentionQuery = nil
                         mentionResults = []
+                    },
+                    onFocusChange: { focused in
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            composerFocused = focused
+                        }
                     }
                 )
                 .id(visit)
@@ -1011,11 +1018,49 @@ private struct WorkspaceSessionPane: View {
         .padding(.horizontal, 14)
         .padding(.top, 11)
         .padding(.bottom, 10)
-        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isDropTargeted ? theme.accent : theme.borderDefault, lineWidth: isDropTargeted ? 1.5 : 0.8)
+        .background(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(colorScheme == .dark ? Color(hex: 0x1D1E24) : theme.bgSurface)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(
+                    isDropTargeted
+                        ? AnyShapeStyle(theme.accent)
+                        : composerFocused
+                            ? AnyShapeStyle(
+                                LinearGradient(
+                                    colors: [
+                                        theme.accent.opacity(0.62),
+                                        theme.accent.opacity(0.28),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            : AnyShapeStyle(
+                                LinearGradient(
+                                    colors: colorScheme == .dark
+                                        ? [
+                                            Color.white.opacity(composerHovered ? 0.20 : 0.14),
+                                            Color.white.opacity(composerHovered ? 0.10 : 0.065),
+                                        ]
+                                        : [
+                                            Color.black.opacity(composerHovered ? 0.16 : 0.11),
+                                            Color.black.opacity(composerHovered ? 0.11 : 0.08),
+                                        ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            ),
+                    lineWidth: isDropTargeted ? 1.5 : (composerFocused ? 1.15 : 1.0)
+                )
+        )
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                composerHovered = hovering
+            }
+        }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             let dropVisit = visit
             let secondaryPane = !isPrimary
@@ -1034,7 +1079,18 @@ private struct WorkspaceSessionPane: View {
             }
             return true
         }
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.06), radius: 14, y: 4)
+        .shadow(
+            color: composerFocused
+                ? theme.accent.opacity(colorScheme == .dark ? 0.14 : 0.10)
+                : Color.black.opacity(colorScheme == .dark ? 0.48 : 0.10),
+            radius: composerFocused ? 18 : 22,
+            y: composerFocused ? 6 : 10
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.06),
+            radius: 5,
+            y: 2
+        )
         .overlay(alignment: .bottom) {
             let row = store.sidebar.threads.first(where: { $0.id == threadId })
             HStack(spacing: 8) {

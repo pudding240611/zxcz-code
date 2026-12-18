@@ -39,6 +39,7 @@ struct ZxczMacApp: App {
             .frame(minWidth: 960, minHeight: 620)
             .preferredColorScheme(prefs.appearanceMode.colorScheme)
             .task {
+                ModernScrollbarsManager.shared.installIfNeeded()
                 if case .idle = startup.phase { await openLocalCache() }
             }
         }

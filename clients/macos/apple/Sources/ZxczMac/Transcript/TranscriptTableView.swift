@@ -405,6 +405,7 @@ private struct WorkGroupAccordionView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @State private var userExpanded: Bool = false
+    @State private var expandedContentHeight: CGFloat = 0
 
     private var containsHighlightedRow: Bool {
         guard let highlightedRowId else { return false }
@@ -691,15 +692,35 @@ private struct WorkGroupAccordionView: View {
     }
 
     private var expandedStepList: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(rows) { model in
-                WorkStepItemRow(
-                    model: model,
-                    isHighlighted: highlightedRowId == model.exactId
-                )
-                .id(model.exactId)
+        let maxScrollHeight: CGFloat = 320
+        let fallbackEstimate = CGFloat(rows.count) * 32 + 8
+        let measured = expandedContentHeight > 0 ? expandedContentHeight : fallbackEstimate
+        let clampedHeight = min(measured, maxScrollHeight)
+        let isOverflowing = measured > maxScrollHeight + 2
+
+        return ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(rows) { model in
+                    WorkStepItemRow(
+                        model: model,
+                        isHighlighted: highlightedRowId == model.exactId
+                    )
+                    .id(model.exactId)
+                }
+            }
+            .padding(.trailing, 8)
+            .padding(.vertical, 3)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                if abs(expandedContentHeight - newHeight) > 1 {
+                    expandedContentHeight = newHeight
+                }
             }
         }
+        .frame(height: max(28, clampedHeight))
+        .scrollIndicators(.automatic)
+        .borderlessOverlayScrollbars()
         .padding(.leading, 10)
         .overlay(alignment: .leading) {
             RoundedRectangle(cornerRadius: 1)
@@ -707,6 +728,20 @@ private struct WorkGroupAccordionView: View {
                 .frame(width: 1)
                 .padding(.leading, 4)
                 .padding(.vertical, 3)
+        }
+        .overlay(alignment: .bottom) {
+            if isOverflowing {
+                LinearGradient(
+                    colors: [
+                        Color.clear,
+                        AppTheme(scheme: colorScheme).bgApp.opacity(0.85),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 18)
+                .allowsHitTesting(false)
+            }
         }
     }
 }
