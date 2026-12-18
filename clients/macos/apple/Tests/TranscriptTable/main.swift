@@ -646,7 +646,7 @@ private func runCoreTableLifecycleChecks(
 
     // Remove 3 rows above targetInterleaveIdx BEFORE the deferred main-queue flush runs.
     rows.removeSubrange(0..<3)
-    coordinator.apply(rows: rows, style: baseStyle)
+    coordinator.apply(rows: rows, style: activeStyle)
     guard let shiftedTargetIdx = rows.firstIndex(where: { $0.itemId == targetInterleaveId }) else {
         check(false, "Expected shifted target row \(targetInterleaveId) after removing 3 preceding rows")
         return
@@ -1680,8 +1680,12 @@ private func runWorkGroupSubagentAndHighlightCheck(
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    let probeScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 120, height: 120))
+    probeScroll.hasVerticalScroller = true
+    probeScroll.hasHorizontalScroller = true
+    _ = probeScroll.scrollerStyle
     _ = NSScroller.preferredScrollerStyle
-    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.15))
 
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("transcript-table-check-\(UUID().uuidString)")
     try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
