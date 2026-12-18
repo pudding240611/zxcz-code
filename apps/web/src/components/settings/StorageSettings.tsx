@@ -432,7 +432,8 @@ function CleanupSection() {
       rules.worktreeSettledAfterDays !== null ||
       rules.worktreeOnMerge ||
       rules.worktreeOnDelete ||
-      rules.worktreeUnchanged;
+      rules.worktreeUnchanged ||
+      rules.worktreeMaxCount !== null;
     return (
       settings.storageCleanup.browserArtifactsAfterDays !== null ||
       settings.storageCleanup.logsAfterDays !== null ||
