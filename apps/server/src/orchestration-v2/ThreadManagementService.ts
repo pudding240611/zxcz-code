@@ -60,6 +60,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import { PrivateThreadAudience } from "../memory/PrivateMemoryThreads.ts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -699,7 +700,22 @@ function latestSteerableRun(
 const SETTLE_AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
 const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
+const MAX_IDLE_INTERRUPT_RECEIPTS = 4_096;
+const DEFAULT_UNPERSISTED_IDLE_OUTCOME_RETRIES = 5;
+const DEFAULT_UNPERSISTED_IDLE_OUTCOME_FLUSH_BATCH = 16;
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
+
+const ThreadManagementIdleOutcomeOptions = Context.Reference<{
+  readonly maxUnpersistedIdleOutcomes: number;
+  readonly maxUnpersistedIdleOutcomeRetries: number;
+  readonly maxUnpersistedIdleOutcomeFlushBatch: number;
+}>("t3/orchestration-v2/ThreadManagementService/IdleOutcomeOptions", {
+  defaultValue: () => ({
+    maxUnpersistedIdleOutcomes: MAX_IDLE_INTERRUPT_RECEIPTS,
+    maxUnpersistedIdleOutcomeRetries: DEFAULT_UNPERSISTED_IDLE_OUTCOME_RETRIES,
+    maxUnpersistedIdleOutcomeFlushBatch: DEFAULT_UNPERSISTED_IDLE_OUTCOME_FLUSH_BATCH,
+  }),
+});
 
 const make = Effect.gen(function* () {
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -742,13 +758,16 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  const hasReceipt: ThreadManagementServiceShape["hasReceipt"] = (commandId) =>
-    receipts.getByCommandId(commandId).pipe(
-      Effect.orElseSucceed(() => Option.none()),
-      Effect.map(Option.isSome),
-    );
-
-  const MAX_IDLE_INTERRUPT_RECEIPTS = 4_096;
+  const idleOutcomeOptions = yield* ThreadManagementIdleOutcomeOptions;
+  const maxUnpersistedIdleOutcomes = Math.max(1, idleOutcomeOptions.maxUnpersistedIdleOutcomes);
+  const maxUnpersistedIdleOutcomeRetries = Math.max(
+    1,
+    idleOutcomeOptions.maxUnpersistedIdleOutcomeRetries,
+  );
+  const maxUnpersistedIdleOutcomeFlushBatch = Math.max(
+    1,
+    idleOutcomeOptions.maxUnpersistedIdleOutcomeFlushBatch,
+  );
   interface IdleOutcomeRecord {
     readonly threadId: ThreadId;
     readonly status: "accepted" | "rejected";
@@ -756,8 +775,24 @@ const make = Effect.gen(function* () {
     readonly reserved?: boolean;
     readonly targetRunId?: RunId | null | undefined;
   }
-  const unpersistedIdleOutcomes = new Map<CommandId, IdleOutcomeRecord>();
+  interface UnpersistedIdleOutcomeEntry extends IdleOutcomeRecord {
+    readonly flushAttempts: number;
+  }
+  const unpersistedIdleOutcomes = new Map<CommandId, UnpersistedIdleOutcomeEntry>();
   const persistedIdleOutcomes = new Map<CommandId, IdleOutcomeRecord>();
+  const recordUnpersistedIdleOutcome = (commandId: CommandId, outcome: IdleOutcomeRecord) => {
+    const existing = unpersistedIdleOutcomes.get(commandId);
+    if (existing !== undefined) {
+      unpersistedIdleOutcomes.delete(commandId);
+    } else if (unpersistedIdleOutcomes.size >= maxUnpersistedIdleOutcomes) {
+      const oldest = unpersistedIdleOutcomes.keys().next().value;
+      if (oldest !== undefined) unpersistedIdleOutcomes.delete(oldest);
+    }
+    unpersistedIdleOutcomes.set(commandId, {
+      ...outcome,
+      flushAttempts: existing?.flushAttempts ?? 0,
+    });
+  };
   const recordPersistedIdleOutcome = (commandId: CommandId, outcome: IdleOutcomeRecord) => {
     unpersistedIdleOutcomes.delete(commandId);
     if (persistedIdleOutcomes.has(commandId)) {
@@ -1056,6 +1091,78 @@ const make = Effect.gen(function* () {
       ? finalizeReservedIdleInterruptReceipt(commandId, threadId, outcome)
       : persistIdleInterruptReceipt(commandId, threadId, outcome);
 
+  let flushingUnpersistedIdleOutcomes = false;
+  const flushUnpersistedIdleOutcomesBatch = Effect.fn(
+    "ThreadManagementService.flushUnpersistedIdleOutcomes",
+  )(function* (excludeCommandId?: CommandId) {
+    flushingUnpersistedIdleOutcomes = true;
+    yield* Effect.ensuring(
+      Effect.gen(function* () {
+        const candidates = [...unpersistedIdleOutcomes.entries()]
+          .filter(([commandId]) => commandId !== excludeCommandId && !commandIdLocks.has(commandId))
+          .toSorted((left, right) => left[1].flushAttempts - right[1].flushAttempts)
+          .slice(0, maxUnpersistedIdleOutcomeFlushBatch)
+          .map(([commandId]) => commandId);
+        for (const commandId of candidates) {
+          const outcome = yield* withCommandIdLock(
+            commandId,
+            Effect.gen(function* () {
+              const entry = unpersistedIdleOutcomes.get(commandId);
+              if (entry === undefined) return "skip" as const;
+              const writeExit = yield* Effect.exit(
+                writeIdleOutcome(commandId, entry.threadId, entry.reserved === true, {
+                  status: entry.status,
+                  error: entry.error,
+                  ...(entry.targetRunId !== undefined ? { targetRunId: entry.targetRunId } : {}),
+                }),
+              );
+              if (Exit.isSuccess(writeExit)) return "persisted" as const;
+              const nextAttempts = entry.flushAttempts + 1;
+              if (nextAttempts >= maxUnpersistedIdleOutcomeRetries) {
+                unpersistedIdleOutcomes.delete(commandId);
+                yield* Effect.logWarning(
+                  "Dropping unpersisted idle interrupt outcome after write-back retries exhausted",
+                  {
+                    commandId,
+                    threadId: entry.threadId,
+                    attempts: nextAttempts,
+                    cause: writeExit.cause,
+                  },
+                );
+              } else {
+                // Keep insertion order intact for FIFO capacity eviction while recording retry count.
+                unpersistedIdleOutcomes.set(commandId, {
+                  ...entry,
+                  flushAttempts: nextAttempts,
+                });
+              }
+              return "failed" as const;
+            }),
+          );
+          // Stop this pass after a persistence error so one outage does not burn every entry's retries.
+          if (outcome === "failed") break;
+        }
+      }),
+      Effect.sync(() => {
+        flushingUnpersistedIdleOutcomes = false;
+      }),
+    );
+  });
+
+  const flushUnpersistedIdleOutcomes = (excludeCommandId?: CommandId): Effect.Effect<void> =>
+    Effect.suspend(() =>
+      flushingUnpersistedIdleOutcomes || unpersistedIdleOutcomes.size === 0
+        ? Effect.void
+        : flushUnpersistedIdleOutcomesBatch(excludeCommandId),
+    );
+
+  const hasReceipt: ThreadManagementServiceShape["hasReceipt"] = (commandId) =>
+    flushUnpersistedIdleOutcomes().pipe(
+      Effect.andThen(receipts.getByCommandId(commandId)),
+      Effect.orElseSucceed(() => Option.none()),
+      Effect.map(Option.isSome),
+    );
+
   const enforceDispatchModeLimitUnderLock = Effect.fn(
     "ThreadManagementService.enforceDispatchModeLimitUnderLock",
   )(function* (
@@ -1232,7 +1339,7 @@ const make = Effect.gen(function* () {
                       updatedAt: DateTime.formatIso(confirmedAt),
                     });
                   }
-                  unpersistedIdleOutcomes.set(params.commandId, {
+                  recordUnpersistedIdleOutcome(params.commandId, {
                     threadId: params.threadId,
                     status: "accepted",
                     error: null,
@@ -1257,7 +1364,7 @@ const make = Effect.gen(function* () {
                   detail,
                   updatedAt: DateTime.formatIso(unknownAt),
                 });
-                unpersistedIdleOutcomes.set(params.commandId, {
+                recordUnpersistedIdleOutcome(params.commandId, {
                   threadId: params.threadId,
                   status: "rejected",
                   error: detail,
@@ -1295,7 +1402,7 @@ const make = Effect.gen(function* () {
                   detail: null,
                   updatedAt: DateTime.formatIso(confirmedAt),
                 });
-                unpersistedIdleOutcomes.set(params.commandId, {
+                recordUnpersistedIdleOutcome(params.commandId, {
                   threadId: params.threadId,
                   status: "accepted",
                   error: null,
@@ -1333,7 +1440,7 @@ const make = Effect.gen(function* () {
                   updatedAt: DateTime.formatIso(unknownAt),
                 });
               }
-              unpersistedIdleOutcomes.set(params.commandId, {
+              recordUnpersistedIdleOutcome(params.commandId, {
                 threadId: params.threadId,
                 status: "rejected",
                 error: detail,
@@ -1414,7 +1521,7 @@ const make = Effect.gen(function* () {
           const activeNow = latestActiveRun(currentTarget);
           if (activeNow !== undefined) {
             const targetRunId = params.requestedRunId ?? activeNow.id;
-            unpersistedIdleOutcomes.set(params.commandId, {
+            recordUnpersistedIdleOutcome(params.commandId, {
               threadId: params.threadId,
               status: "accepted",
               error: null,
@@ -1466,7 +1573,7 @@ const make = Effect.gen(function* () {
                 detail,
                 updatedAt: DateTime.formatIso(unknownAt),
               });
-              unpersistedIdleOutcomes.set(params.commandId, {
+              recordUnpersistedIdleOutcome(params.commandId, {
                 threadId: params.threadId,
                 status: "rejected",
                 error: detail,
@@ -1495,7 +1602,7 @@ const make = Effect.gen(function* () {
                 updatedAt: DateTime.formatIso(confirmedAt),
               });
             }
-            unpersistedIdleOutcomes.set(params.commandId, {
+            recordUnpersistedIdleOutcome(params.commandId, {
               threadId: params.threadId,
               status: "accepted",
               error: null,
@@ -1514,7 +1621,7 @@ const make = Effect.gen(function* () {
             (params.expectedRunId !== null ? params.expectedRunId : undefined) ??
             currentLatestStartedRun?.id ??
             null;
-          unpersistedIdleOutcomes.set(params.commandId, {
+          recordUnpersistedIdleOutcome(params.commandId, {
             threadId: params.threadId,
             status: "accepted",
             error: null,
@@ -1688,7 +1795,7 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+  const dispatchInner: ThreadManagementServiceShape["dispatch"] = (command) => {
     const core = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
@@ -1764,6 +1871,9 @@ const make = Effect.gen(function* () {
     }
     return core;
   };
+
+  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
+    flushUnpersistedIdleOutcomes(command.commandId).pipe(Effect.andThen(dispatchInner(command)));
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -2352,6 +2462,7 @@ const make = Effect.gen(function* () {
   const interruptThread: ThreadManagementServiceShape["interruptThread"] = Effect.fn(
     "ThreadManagementService.interruptThread",
   )(function* (input) {
+    yield* flushUnpersistedIdleOutcomes(input.commandId);
     return yield* withCommandIdLock(
       input.commandId,
       Effect.gen(function* () {
@@ -3629,18 +3740,36 @@ const layerLegacyV1ThreadImporterNoop = Layer.succeed(
   }),
 );
 
-export const layer: Layer.Layer<
+export const layerWithOptions = (options?: {
+  readonly maxUnpersistedIdleOutcomes?: number;
+  readonly maxUnpersistedIdleOutcomeRetries?: number;
+  readonly maxUnpersistedIdleOutcomeFlushBatch?: number;
+}): Layer.Layer<
   ThreadManagementService,
   never,
   | Orchestrator.OrchestratorV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | ServerSettings.ServerSettingsService
   | CommandReceiptStore.CommandReceiptStoreV2
-> = Layer.effect(ThreadManagementService, make).pipe(
-  Layer.provide(layerLegacyV1ThreadImporterNoop),
-  Layer.provide(layerThreadWorktreeRestoreNoop),
-  Layer.provide(ThreadCommandExecutor.layer),
-);
+> =>
+  Layer.effect(ThreadManagementService, make).pipe(
+    Layer.provide(
+      Layer.succeed(ThreadManagementIdleOutcomeOptions, {
+        maxUnpersistedIdleOutcomes:
+          options?.maxUnpersistedIdleOutcomes ?? MAX_IDLE_INTERRUPT_RECEIPTS,
+        maxUnpersistedIdleOutcomeRetries:
+          options?.maxUnpersistedIdleOutcomeRetries ?? DEFAULT_UNPERSISTED_IDLE_OUTCOME_RETRIES,
+        maxUnpersistedIdleOutcomeFlushBatch:
+          options?.maxUnpersistedIdleOutcomeFlushBatch ??
+          DEFAULT_UNPERSISTED_IDLE_OUTCOME_FLUSH_BATCH,
+      }),
+    ),
+    Layer.provide(layerLegacyV1ThreadImporterNoop),
+    Layer.provide(layerThreadWorktreeRestoreNoop),
+    Layer.provide(ThreadCommandExecutor.layer),
+  );
+
+export const layer = layerWithOptions();
 
 export const layerWithLegacyImporter: Layer.Layer<
   ThreadManagementService,
