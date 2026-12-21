@@ -81,7 +81,11 @@ private struct QuotaAndHostTabView: View {
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
                             ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { _, acct in
-                                QuotaAccountRingsView(account: acct, compact: true)
+                                QuotaAccountRingsView(
+                                    account: acct,
+                                    compact: true,
+                                    layoutMultiGroupHorizontally: true
+                                )
                                     .padding(12)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
