@@ -2449,6 +2449,16 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     core.setSendGate(nil)
     sendLockGate.finish()
     await lockedSend.value
+
+    // Regression 4 (transient NotConnected / transport errors in primaryError auto-clear when connection recovers to .live):
+    store.clearPrimaryError()
+    core.actionDispatchError = CoreError.NotConnected
+    await store.setActiveThreadRuntimeMode("auto")?.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError?.contains("Not connected to server") == true)
+    obsA3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+    precondition(store.primaryError == nil, "Transient NotConnected primaryError must auto-clear once connection is live")
 }
 
 try await check()
