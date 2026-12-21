@@ -99,6 +99,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { RemoteWorkspaceStopError } from "./ProviderTurnControlService.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
@@ -1601,51 +1602,51 @@ export const layer: Layer.Layer<
           return;
         }
         routes.retireConfirmedRoute(threadId);
-        const persistedRemoteStop = projection.thread.remoteStopStatus;
-        const persistedStopRunId = persistedRemoteStop?.runId;
-        if (
-          persistedRemoteStop !== undefined &&
-          persistedRemoteStop !== null &&
-          persistedRemoteStop.state !== "remote_terminal_confirmed" &&
-          persistedStopRunId != null &&
-          routes.hasConfirmedStop(threadId, (ownerRunId) => ownerRunId === persistedStopRunId)
-        ) {
+      }
+      // Retirement releases the writer but keeps the owner's confirmation until the next bind.
+      const persistedStop = projection.thread.remoteStopStatus;
+      const persistedStopRunId = persistedStop?.runId;
+      if (
+        !lease.release &&
+        routes &&
+        persistedStop?.state !== "remote_terminal_confirmed" &&
+        persistedStopRunId != null &&
+        routes.hasConfirmedStop(threadId, (owner) => owner === persistedStopRunId)
+      ) {
+        yield* Effect.gen(function* () {
           const confirmedAt = yield* DateTime.now;
-          yield* eventSink
-            .write({
-              events: [
-                {
-                  id: yield* idAllocator.allocate.event({ threadId }),
-                  type: "thread.remote-stop-updated",
-                  threadId,
+          yield* eventSink.write({
+            events: [
+              {
+                id: yield* idAllocator.allocate.event({ threadId }),
+                type: "thread.remote-stop-updated",
+                threadId,
+                runId: persistedStopRunId,
+                occurredAt: confirmedAt,
+                payload: {
+                  state: "remote_terminal_confirmed",
+                  needsAttention: false,
                   runId: persistedStopRunId,
-                  occurredAt: confirmedAt,
-                  payload: {
-                    state: "remote_terminal_confirmed",
-                    needsAttention: false,
-                    runId: persistedStopRunId,
-                    writerLockHolderThreadId: routes.getWriterLockHolder(threadId),
-                    detail: null,
-                    updatedAt: DateTime.formatIso(confirmedAt),
-                  },
+                  writerLockHolderThreadId: routes.getWriterLockHolder(threadId),
+                  detail: null,
+                  updatedAt: DateTime.formatIso(confirmedAt),
                 },
-              ],
-            })
-            .pipe(
-              Effect.catchCauseIf(
-                (cause) => !Cause.hasInterruptsOnly(cause),
-                (cause) =>
-                  Effect.logWarning(
-                    "orchestration-v2.turn-start-remote-stop-confirm-persist-failed",
-                    {
-                      threadId,
-                      runId: persistedStopRunId,
-                      cause: Cause.pretty(cause),
-                    },
-                  ),
+              },
+            ],
+          });
+        }).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.fail(
+                new RemoteWorkspaceStopError({
+                  threadId,
+                  reason: "persistence",
+                  cause: Cause.squash(cause),
+                }),
               ),
-            );
-        }
+          ),
+        );
       }
       if (effectiveRemoteBinding && routes && cwd && !lease.release) {
         const policy = resolvedPolicy.success;

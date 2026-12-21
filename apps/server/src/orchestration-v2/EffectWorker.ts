@@ -178,10 +178,12 @@ export const layerExecutor: Layer.Layer<
               Effect.andThen(
                 Effect.suspend(() => {
                   const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
-                  // A failed read cannot identify the attempt. Keep retry ownership
-                  // rather than settling whichever attempt happens to be current.
+                  // Failing the run would lose an outstanding stop write. A failed read
+                  // also cannot identify which attempt is safe to settle.
                   if (
                     !ProviderTurnStartService.isProviderTurnStartError(failure) ||
+                    (ProviderTurnControlService.isRemoteWorkspaceStopError(failure.cause) &&
+                      failure.cause.reason === "persistence") ||
                     failure.attemptId === undefined ||
                     failure.rootNodeId === undefined
                   ) {
