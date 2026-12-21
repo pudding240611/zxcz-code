@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -37,7 +38,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import { DispatchModeLimit } from "./DispatchModeLimit.ts";
+import { DelegatedStopScope, DispatchModeLimit } from "./DispatchModeLimit.ts";
 import { OrchestrationEffectRequestV2 } from "./EffectOutbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -4679,4 +4680,490 @@ it.effect(
         assert.isFalse(submittedPrompts.some((entry) => entry.runId === wakeRun!.id));
       }).pipe(Effect.provide(layerLive));
     }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "delayed provider shutdown does not overwrite Stop cutoff or mode limit for remote follow-ups",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const parentThreadId = ThreadId.make("thread:stop-delayed-shutdown-parent");
+      const remoteChild = {
+        environmentId: EnvironmentId.make("environment:linked-peer"),
+        label: "Linked peer",
+        threadId: ThreadId.make("thread:linked-child"),
+      };
+      const ceiling = {
+        runtimeMode: "approval-required" as const,
+        interactionMode: "default" as const,
+      };
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("stop-delayed:create"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:thread-stop"),
+        title: "Delayed shutdown Stop parent",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(parentThreadId, "parent work", "start_immediately");
+      const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+
+      const initial = yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("stop-delayed:remote-initial"),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Initial remote task",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild,
+        completionWake: "always",
+      });
+      const initialTaskEvent = initial.storedEvents.find(
+        (stored) => stored.event.type === "subagent.updated",
+      );
+      const initialTaskId =
+        initialTaskEvent?.event.type === "subagent.updated"
+          ? initialTaskEvent.event.payload.id
+          : undefined;
+      assert.isDefined(initialTaskId);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("stop-delayed:remote-initial-complete"),
+        parentThreadId,
+        taskId: initialTaskId!,
+        status: "completed",
+        result: "Initial remote result",
+        stoppedThere: "ran-out",
+      });
+
+      const preCutoffFollowUpStartedAt = yield* DateTime.now;
+      yield* TestClock.adjust("5 seconds");
+      const stopCommittedAt = yield* DateTime.now;
+
+      yield* orchestrator
+        .dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop-delayed:parent-stop"),
+          threadId: parentThreadId,
+        })
+        .pipe(Effect.provideService(DispatchModeLimit, ceiling));
+
+      // Start a new parent run after Stop and initiate a post-cutoff follow-up on it.
+      yield* TestClock.adjust("5 seconds");
+      yield* send(parentThreadId, "post-stop parent work", "start_immediately");
+      const postStopRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.at(-1)!;
+      const postCutoffFollowUpStartedAt = yield* DateTime.now;
+
+      // Delayed provider shutdown completes the stopped parent run after the post-cutoff follow-up started.
+      yield* TestClock.adjust("5 seconds");
+      const delayedShutdownAt = yield* DateTime.now;
+      const stoppedRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.find(
+        (run) => run.id === parentRun.id,
+      )!;
+      assert.equal(stoppedRun.delegatedCompletion?.disposition, "stopped");
+      assert.equal(
+        stoppedRun.delegatedCompletion?.stopCommittedAt,
+        DateTime.formatIso(stopCommittedAt),
+      );
+      assert.deepEqual(stoppedRun.delegatedCompletion?.stopModeLimit, ceiling);
+      yield* projections.apply({
+        id: EventId.make("event:stop-delayed:provider-shutdown"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: parentRun.id,
+        occurredAt: delayedShutdownAt,
+        payload: { ...stoppedRun, status: "interrupted", completedAt: delayedShutdownAt },
+      });
+
+      // Post-cutoff follow-up must not be interrupted by the later completedAt.
+      const postCutoff = yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("stop-delayed:remote-post-cutoff"),
+        parentThreadId,
+        parentRunId: postStopRun.id,
+        parentNodeId: postStopRun.rootNodeId!,
+        task: "Post-cutoff remote follow-up",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild,
+        startedAt: postCutoffFollowUpStartedAt,
+        completionWake: "always",
+      });
+      const postCutoffEvent = postCutoff.storedEvents.find(
+        (stored) => stored.event.type === "subagent.updated",
+      );
+      const postCutoffTask =
+        postCutoffEvent?.event.type === "subagent.updated"
+          ? postCutoffEvent.event.payload
+          : undefined;
+      assert.isDefined(postCutoffTask);
+      assert.equal(postCutoffTask!.status, "running");
+      assert.isNull(postCutoffTask!.completedAt);
+      assert.isUndefined(postCutoffTask!.remoteChild?.stopCommittedAt);
+      assert.isUndefined(postCutoffTask!.remoteChild?.stopModeLimit);
+
+      // Pre-cutoff follow-up arriving after delayed shutdown must retain the original Stop's cutoff and ceiling.
+      const preCutoff = yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("stop-delayed:remote-pre-cutoff"),
+        parentThreadId,
+        parentRunId: postStopRun.id,
+        parentNodeId: postStopRun.rootNodeId!,
+        task: "Pre-cutoff remote follow-up",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild,
+        startedAt: preCutoffFollowUpStartedAt,
+        completionWake: "always",
+      });
+      const preCutoffEvent = preCutoff.storedEvents.find(
+        (stored) => stored.event.type === "subagent.updated",
+      );
+      const preCutoffTask =
+        preCutoffEvent?.event.type === "subagent.updated"
+          ? preCutoffEvent.event.payload
+          : undefined;
+      assert.isDefined(preCutoffTask);
+      assert.equal(preCutoffTask!.status, "interrupted");
+      assert.deepEqual(preCutoffTask!.remoteChild?.stopCommittedAt, stopCommittedAt);
+      assert.deepEqual(preCutoffTask!.remoteChild?.stopModeLimit, ceiling);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "Send-now interrupting a delegated-completion wake does not set a thread-wide Stop cutoff",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const parentThreadId = ThreadId.make("thread:send-now-wake-no-cutoff");
+      const remoteChildA = {
+        environmentId: EnvironmentId.make("environment:linked-peer"),
+        label: "Linked peer A",
+        threadId: ThreadId.make("thread:linked-child-a"),
+      };
+      const remoteChildB = {
+        environmentId: EnvironmentId.make("environment:linked-peer"),
+        label: "Linked peer B",
+        threadId: ThreadId.make("thread:linked-child-b"),
+      };
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("send-now-wake:create"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:thread-stop"),
+        title: "Send-now wake parent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(parentThreadId, "parent work", "start_immediately");
+      const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+
+      // Spawn two remote delegated tasks in the same parent cohort.
+      const taskAResult = yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("send-now-wake:remote-a"),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Remote task A",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild: remoteChildA,
+        completionWake: "always",
+      });
+      const taskAEvent = taskAResult.storedEvents.find(
+        (stored) => stored.event.type === "subagent.updated",
+      );
+      const taskAId =
+        taskAEvent?.event.type === "subagent.updated" ? taskAEvent.event.payload.id : undefined;
+      assert.isDefined(taskAId);
+
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("send-now-wake:remote-b"),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Remote task B",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild: remoteChildB,
+        completionWake: "always",
+      });
+
+      // Settle parentRun so Task A's completion can wake the parent while Task B remains unsettled.
+      const settledAt = yield* DateTime.now;
+      const liveParentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+      yield* projections.apply({
+        id: EventId.make("event:send-now-wake:parent-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: liveParentRun.id,
+        occurredAt: settledAt,
+        payload: { ...liveParentRun, status: "completed", completedAt: settledAt },
+      });
+
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("send-now-wake:remote-a-complete"),
+        parentThreadId,
+        taskId: taskAId!,
+        status: "completed",
+        result: "Task A result",
+        stoppedThere: "ran-out",
+      });
+      const delivery = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.find(
+        (run) => run.id === parentRun.id,
+      )?.delegatedCompletion?.delivery;
+      assert.isNotNull(delivery);
+      assert.isDefined(delivery);
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-now-wake:dispatch-wake"),
+        threadId: parentThreadId,
+        messageId: delivery!.messageId,
+        text: "Delegated task A [completed]: Task A result",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: {
+          parentRunId: parentRun.id,
+          generation: delivery!.generation,
+          taskIds: delivery!.taskIds,
+        },
+      });
+
+      // Sibling B initiates a follow-up BEFORE Send-now interrupts the wake.
+      yield* TestClock.adjust("5 seconds");
+      const followUpStartedAt = yield* DateTime.now;
+      yield* TestClock.adjust("5 seconds");
+
+      // Send-now invokes run.interrupt without holdQueue; the cohort stays open for sibling B.
+      const wakeRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.find(
+        (run) => run.userMessageId === delivery!.messageId,
+      )!;
+      assert.isDefined(wakeRun);
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("send-now-wake:interrupt-wake"),
+        threadId: parentThreadId,
+        runId: wakeRun.id,
+        reason: "Stopped to send a new message",
+      });
+
+      // Start the new run after the run-only interrupt.
+      yield* send(parentThreadId, "user send-now message", "start_immediately");
+
+      const afterSendNow = yield* orchestrator.getThreadProjection(parentThreadId);
+      const originAfterSendNow = afterSendNow.runs.find((run) => run.id === parentRun.id)!;
+      assert.equal(originAfterSendNow.delegatedCompletion?.disposition, "open");
+      assert.isUndefined(originAfterSendNow.delegatedCompletion?.stopCommittedAt);
+      const sendNowRun = afterSendNow.runs.at(-1)!;
+      assert.equal(sendNowRun.status, "starting");
+
+      // Sibling B's follow-up registers against the new run after Send-now; it must NOT be marked interrupted.
+      const followUp = yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("send-now-wake:remote-b-followup"),
+        parentThreadId,
+        parentRunId: sendNowRun.id,
+        parentNodeId: sendNowRun.rootNodeId!,
+        task: "Sibling B follow-up",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild: remoteChildB,
+        startedAt: followUpStartedAt,
+        completionWake: "always",
+      });
+      const followUpEvent = followUp.storedEvents.find(
+        (stored) => stored.event.type === "subagent.updated",
+      );
+      const followUpTask =
+        followUpEvent?.event.type === "subagent.updated" ? followUpEvent.event.payload : undefined;
+      assert.isDefined(followUpTask);
+      assert.equal(followUpTask!.status, "running");
+      assert.isNull(followUpTask!.completedAt);
+      assert.isUndefined(followUpTask!.remoteChild?.stopCommittedAt);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("later unrestricted Stop clears an earlier Stop's mode ceiling on an open cohort", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const parentThreadId = ThreadId.make("thread:later-unrestricted-stop-clears-ceiling");
+    const remoteChild = {
+      environmentId: EnvironmentId.make("environment:linked-peer"),
+      label: "Linked peer",
+      threadId: ThreadId.make("thread:linked-child-ceiling"),
+    };
+    const ceiling = {
+      runtimeMode: "approval-required" as const,
+      interactionMode: "default" as const,
+    };
+
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("unrestricted-stop:create"),
+      threadId: parentThreadId,
+      projectId: ProjectId.make("project:thread-stop"),
+      title: "Unrestricted Stop ceiling parent",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* send(parentThreadId, "parent work", "start_immediately");
+    const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+
+    // Task 1 starts at t=0 and completes so parentRun has an open delegatedCompletion cohort.
+    const task1Result = yield* orchestrator.dispatch({
+      type: "delegated_task.remote.request",
+      commandId: CommandId.make("unrestricted-stop:task-1"),
+      parentThreadId,
+      parentRunId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      task: "Remote task 1",
+      driver: ProviderDriverKind.make("remote"),
+      modelSelection,
+      remoteChild,
+      completionWake: "always",
+    });
+    const task1Event = task1Result.storedEvents.find(
+      (stored) => stored.event.type === "subagent.updated",
+    );
+    const task1Id =
+      task1Event?.event.type === "subagent.updated" ? task1Event.event.payload.id : undefined;
+    assert.isDefined(task1Id);
+    yield* orchestrator.dispatch({
+      type: "delegated_task.remote.complete",
+      commandId: CommandId.make("unrestricted-stop:task-1-complete"),
+      parentThreadId,
+      taskId: task1Id!,
+      status: "completed",
+      result: "Task 1 result",
+      stoppedThere: "ran-out",
+    });
+
+    yield* TestClock.adjust("5 seconds");
+    const stop1At = yield* DateTime.now;
+
+    yield* TestClock.adjust("5 seconds");
+    yield* orchestrator.dispatch({
+      type: "delegated_task.remote.request",
+      commandId: CommandId.make("unrestricted-stop:task-2"),
+      parentThreadId,
+      parentRunId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      task: "Remote task 2",
+      driver: ProviderDriverKind.make("remote"),
+      modelSelection,
+      remoteChild,
+      completionWake: "always",
+    });
+
+    yield* TestClock.adjust("2 seconds");
+    const preStop2FollowUpStartedAt = yield* DateTime.now;
+
+    yield* TestClock.adjust("3 seconds");
+    const stop2At = yield* DateTime.now;
+
+    yield* TestClock.adjust("5 seconds");
+    yield* orchestrator.dispatch({
+      type: "delegated_task.remote.request",
+      commandId: CommandId.make("unrestricted-stop:task-3"),
+      parentThreadId,
+      parentRunId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      task: "Remote task 3 (post-stop2)",
+      driver: ProviderDriverKind.make("remote"),
+      modelSelection,
+      remoteChild,
+      completionWake: "always",
+    });
+
+    // Scoped Stop 1 (with mode ceiling) leaves the cohort open for task 2 and task 3.
+    yield* orchestrator
+      .dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("unrestricted-stop:stop-1"),
+        threadId: parentThreadId,
+      })
+      .pipe(
+        Effect.provideService(DelegatedStopScope, { stopCommittedAt: stop1At }),
+        Effect.provideService(DispatchModeLimit, ceiling),
+      );
+
+    const afterStop1 = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.find(
+      (run) => run.id === parentRun.id,
+    )!;
+    assert.equal(afterStop1.delegatedCompletion?.disposition, "open");
+    assert.equal(afterStop1.delegatedCompletion?.stopCommittedAt, DateTime.formatIso(stop1At));
+    assert.deepEqual(afterStop1.delegatedCompletion?.stopModeLimit, ceiling);
+
+    // Later scoped Stop 2 (unrestricted) leaves the cohort open for task 3 and must clear the old ceiling.
+    yield* orchestrator
+      .dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("unrestricted-stop:stop-2"),
+        threadId: parentThreadId,
+      })
+      .pipe(Effect.provideService(DelegatedStopScope, { stopCommittedAt: stop2At }));
+
+    const afterStop2 = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.find(
+      (run) => run.id === parentRun.id,
+    )!;
+    assert.equal(afterStop2.delegatedCompletion?.disposition, "open");
+    assert.equal(afterStop2.delegatedCompletion?.stopCommittedAt, DateTime.formatIso(stop2At));
+    assert.isUndefined(afterStop2.delegatedCompletion?.stopModeLimit);
+
+    // Start a post-Stop-2 run, then register a delayed follow-up initiated between Stop 1 and Stop 2.
+    // It must inherit Stop 2's unrestricted mode rather than Stop 1's stale ceiling.
+    yield* TestClock.adjust("5 seconds");
+    yield* send(parentThreadId, "post-stop2 parent work", "start_immediately");
+    const postStop2Run = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.at(-1)!;
+    const delayedFollowUp = yield* orchestrator.dispatch({
+      type: "delegated_task.remote.request",
+      commandId: CommandId.make("unrestricted-stop:delayed-followup"),
+      parentThreadId,
+      parentRunId: postStop2Run.id,
+      parentNodeId: postStop2Run.rootNodeId!,
+      task: "Delayed pre-stop2 follow-up",
+      driver: ProviderDriverKind.make("remote"),
+      modelSelection,
+      remoteChild,
+      startedAt: preStop2FollowUpStartedAt,
+      completionWake: "always",
+    });
+    const delayedEvent = delayedFollowUp.storedEvents.find(
+      (stored) => stored.event.type === "subagent.updated",
+    );
+    const delayedTask =
+      delayedEvent?.event.type === "subagent.updated" ? delayedEvent.event.payload : undefined;
+    assert.isDefined(delayedTask);
+    assert.equal(delayedTask!.status, "interrupted");
+    assert.deepEqual(delayedTask!.remoteChild?.stopCommittedAt, stop2At);
+    assert.isUndefined(delayedTask!.remoteChild?.stopModeLimit);
+  }).pipe(Effect.provide(layerTest)),
 );
