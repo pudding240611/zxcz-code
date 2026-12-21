@@ -133,6 +133,9 @@ it.effect.each([true, false])("filters relay exports at flush (%s)", (enabledAtF
         if (!enabledAtFlush) return;
         const sent = new TextDecoder().decode(fetchFn.mock.calls[0]?.[1]?.body as Uint8Array);
         expect(sent).toContain("/api/threads");
+        expect(sent).toContain('"key":"service.namespace","value":{"stringValue":"zxcz"}');
+        expect(sent).toContain('"key":"zxcz.component","value":{"stringValue":"relay-client"}');
+        expect(sent).toContain('"key":"zxcz.client.surface","value":{"stringValue":"test"}');
         expect(sent).not.toMatch(
           /studio-mac|cursor=secret|server\.port|private error detail|private-host/,
         );
