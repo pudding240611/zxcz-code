@@ -703,17 +703,13 @@ const make = Effect.gen(function* () {
       });
     }
     if (!RemoteBinding.isWindowsNetworkPath(project.workspaceRoot, path)) {
-      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
-        project.workspaceRoot,
-        capturedRemoteServices,
-      );
-      if (inspected.kind !== "native") {
+      const realRoot = yield* fileSystem
+        .realPath(project.workspaceRoot)
+        .pipe(Effect.orElseSucceed(() => project.workspaceRoot));
+      if (RemoteBinding.isRemotePlaceholderPath(realRoot)) {
         return yield* new TaskFolderError({
           operation,
-          detail:
-            inspected.kind === "remote-invalid"
-              ? inspected.detail
-              : "Local worktree creation is disabled for remote workspaces.",
+          detail: "Local worktree creation is disabled for remote workspaces.",
         });
       }
     }

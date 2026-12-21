@@ -1652,6 +1652,7 @@ effectIt.effect(
       );
 
       const probedPaths: Array<string> = [];
+      let bindingReadCount = 0;
       const recordIfRemoteRoot = (target: string) => {
         if (target.startsWith(env.placeholder) || target.startsWith(env.retiredRoot)) {
           probedPaths.push(target);
@@ -1669,7 +1670,14 @@ effectIt.effect(
         },
         readFileString: (target, encoding) => {
           recordIfRemoteRoot(target);
+          if (p.basename(target) === remoteWorkspaceBindingFile) {
+            bindingReadCount += 1;
+          }
           return baseFs.readFileString(target, encoding);
+        },
+        readLink: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.readLink(target);
         },
         stat: (target) => {
           recordIfRemoteRoot(target);
@@ -1709,8 +1717,13 @@ effectIt.effect(
         makeRow(symlinkProjectId, "symlink-remote", symlinkRoot),
         makeRow(nativeProjectId, "native", nativeRoot),
       ];
+      let projectListCalls = 0;
       const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
-        list: () => Effect.succeed(projectRows),
+        list: () =>
+          Effect.sync(() => {
+            projectListCalls += 1;
+            return projectRows;
+          }),
         get: (id) =>
           Effect.succeed(Option.fromNullishOr(projectRows.find((r) => r.projectId === id))),
       });
@@ -1814,12 +1827,142 @@ effectIt.effect(
         expect(symlinkErr._tag).toBe("TaskFolderError");
         expect(symlinkErr.operation).toBe("plan");
         expect(symlinkErr.message).toMatch(/remote workspace/i);
+        expect(projectListCalls).toBe(0);
 
-        // Native/local projects remain unaffected.
+        // Native/local projects remain unaffected and never list all projects or probe unrelated bound roots.
+        probedPaths.length = 0;
+        projectListCalls = 0;
+        bindingReadCount = 0;
         const nativePlan = yield* taskFolders.plan({ projectId: nativeProjectId });
         expect(nativePlan).not.toBeNull();
         expect(nativePlan!.repositories.map((repo) => repo.name)).toEqual(["app"]);
+        expect(projectListCalls).toBe(0);
+        expect(probedPaths).toEqual([]);
+        expect(bindingReadCount).toBe(1);
       }).pipe(Effect.provide(launchLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "plans native projects in TaskFolders.plan without listing projects or probing unrelated bound roots, including when remote-workspace.json is absent",
+  () =>
+    Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem;
+      const p = yield* Path.Path;
+      const baseDir = yield* baseFs.realPath(
+        yield* baseFs.makeTempDirectoryScoped({
+          prefix: "zxcz-native-plan-no-remote-scan-",
+          directory: NodeOS.tmpdir(),
+        }),
+      );
+      const stateDir = p.join(baseDir, "userdata");
+      const nativeProjectId = ProjectId.make("proj-native-only");
+      const nativeRoot = p.join(baseDir, "native-repo");
+      const unrelatedRetiredId = ProjectId.make("proj-unrelated-retired");
+      const unrelatedRetiredRoot = p.join(baseDir, "unresponsive-mount-retired");
+      yield* baseFs.makeDirectory(stateDir, { recursive: true });
+      yield* baseFs.makeDirectory(p.join(nativeRoot, "service", ".git"), { recursive: true });
+
+      const guardFs = FileSystem.makeNoop({
+        ...baseFs,
+        exists: (target) =>
+          target.startsWith(unrelatedRetiredRoot)
+            ? Effect.die(`must not probe unrelated retired root: ${target}`)
+            : baseFs.exists(target),
+        readLink: (target) =>
+          target.startsWith(unrelatedRetiredRoot)
+            ? Effect.die(`must not readLink unrelated retired root: ${target}`)
+            : baseFs.readLink(target),
+        realPath: (target) =>
+          target.startsWith(unrelatedRetiredRoot)
+            ? Effect.die(`must not realPath unrelated retired root: ${target}`)
+            : baseFs.realPath(target),
+        stat: (target) =>
+          target.startsWith(unrelatedRetiredRoot)
+            ? Effect.die(`must not stat unrelated retired root: ${target}`)
+            : baseFs.stat(target),
+      });
+
+      const nativeRow = {
+        projectId: nativeProjectId,
+        title: "native",
+        hasCustomTitle: false,
+        workspaceRoot: nativeRoot,
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        faviconPath: null,
+        projectIcon: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: "2026-12-15T00:00:00Z" as never,
+        updatedAt: "2026-12-15T00:00:00Z" as never,
+        deletedAt: null,
+      };
+      const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.die("TaskFolders.plan must not list all projects"),
+        get: (id) =>
+          Effect.succeed(id === nativeProjectId ? Option.some(nativeRow) : Option.none()),
+      });
+      const taskFoldersLayer = TaskFolders.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest(),
+            ManagedPolicy.layerTest(),
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              hasCommit: () => Effect.succeed(true),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(TaskFolderStore.TaskFolderStore)({}),
+            Layer.mock(VcsProcess.VcsProcess)({}),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+            Layer.mock(LayoutCommandApprovals.LayoutCommandApprovals)({}),
+          ),
+        ),
+        Layer.provideMerge(
+          Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), projectStoreLayer).pipe(
+            Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, guardFs)),
+            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(NodeCrypto.layer),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const taskFolders = yield* TaskFolders.TaskFolders;
+
+        // 1. Native planning succeeds cleanly when remote-workspace.json is absent.
+        const absentPlan = yield* taskFolders.plan({ projectId: nativeProjectId });
+        expect(absentPlan).not.toBeNull();
+        expect(absentPlan!.repositories.map((repo) => repo.name)).toEqual(["service"]);
+
+        // 2. Native planning succeeds without listing projects or probing unrelated bound/retired roots.
+        yield* baseFs.writeFileString(
+          p.join(stateDir, remoteWorkspaceBindingFile),
+          JSON.stringify({
+            projects: {
+              [unrelatedRetiredId]: "agent:cloudnium-seattle:seattle-dev",
+            },
+          }),
+        );
+        const withUnrelatedBindingPlan = yield* taskFolders.plan({ projectId: nativeProjectId });
+        expect(withUnrelatedBindingPlan).not.toBeNull();
+        expect(withUnrelatedBindingPlan!.repositories.map((repo) => repo.name)).toEqual([
+          "service",
+        ]);
+
+        // 3. Corrupt/malformed remote-workspace.json fails closed with TaskFolderError.
+        yield* baseFs.writeFileString(
+          p.join(stateDir, remoteWorkspaceBindingFile),
+          "{not-valid-json",
+        );
+        const corruptErr = yield* Effect.flip(taskFolders.plan({ projectId: nativeProjectId }));
+        expect(corruptErr._tag).toBe("TaskFolderError");
+        expect(corruptErr.operation).toBe("plan");
+        expect(corruptErr.message).toMatch(/remote workspace configuration/i);
+      }).pipe(Effect.provide(taskFoldersLayer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
