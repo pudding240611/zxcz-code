@@ -1393,7 +1393,7 @@
   "4aeadf219a407b1e": "Ce lien désigne une pull request que zxcz Code ne peut pas lire.",
   "df1915cc1c939ef9": "Ce lien ne contient aucun prompt.",
   "8003a27bc58d2daa": "Ce lien désigne un dépôt que zxcz Code ne peut pas lire.",
-  "207267a58d3542ba": "Une fois l’enregistrement arrêté, {environment} l’envoie à OpenRouter. OpenRouter choisit qui exécute votre modèle. T3 demande une conservation nulle des données ; votre compte OpenRouter peut autoriser une conservation à des fins de sécurité.",
+  "8c3ad64973bd0179": "Une fois l’enregistrement arrêté, {environment} l’envoie à OpenRouter. OpenRouter choisit qui exécute votre modèle. zxcz Code demande une conservation nulle des données ; votre compte OpenRouter peut autoriser une conservation à des fins de sécurité.",
   "0b84bfc6240a8b7f": "Une fois arrêté, {environment} envoie votre enregistrement et vos indices de vocabulaire, y compris les noms de projet, à votre point de terminaison de transcription personnalisé.",
   "81b64c298285297c": "Une fois l’enregistrement arrêté, {environment} envoie votre enregistrement et des indications de vocabulaire, y compris les noms de projets, à {provider}.",
   "615ce9f2edf7208f": "Associer une pull request",
@@ -2387,6 +2387,8 @@
   "b550d04490078bda": "Les agents d’ici pourront alors lancer des fils sur chaque machine choisie, leur envoyer des messages et les attendre. Chaque association apparaît sous Clients autorisés dans Partage et accès de la machine concernée, où elle peut être révoquée.",
   "c2553b323479499a": "Cette app ne connaît aucune autre machine. Ajoutez-les d’abord dans Environnements.",
   "03860d65c4052ab5": "Vérification des machines déjà associées…",
+  "2595c662f9daa600": "Oublier {title}",
+  "20ffe8337f8f30ba": "Oublier",
   "a81dc81a4cea9a24": "Associé depuis {environment}",
   "33386c89f3b07fea": "Expirée. Associez-la à nouveau avec un nouveau code d’appairage.",
   "13d91e967cd9065c": "Ne répond pas pour le moment.",
@@ -4175,7 +4177,6 @@
   "ed72aea6c71f7f6d": "La saisie vocale utilise le premier microphone connecté de cette liste. Un microphone filaire ou Bluetooth est ajouté par son nom la première fois que vous dictez avec lui ; d’ici là, il est classé dans Autre. Balayez vers la gauche sur un microphone nommé pour l’oublier.",
   "49295375b18e1eaa": "{title}, {kind}, {position} sur {count}",
   "ae4287de15deb58a": "Oublier",
-  "2595c662f9daa600": "Oublier {title}",
   "a71ffae963a09dca": "Sélectionnez un paramètre",
   "f0e853acd2006d53": "Environnements associés",
   "0b83813eb16a9bc0": "Permet aux agents d’une machine de travailler sur vos autres machines, et aux leurs de travailler sur celle-ci. Activez l’option sur chaque machine. Tant qu’elle est désactivée, rien de nouveau ne démarre via une association ; les tâches en cours se terminent.",
@@ -6079,6 +6080,5 @@
   "ad208e3e32c85029": "Tout masquer",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Appels d’outils dans la discussion",
-  "8d545d54c0a9e950": "Masque les commandes, modifications et recherches lancées par les agents. Masquer les réussis garde les échecs. Zen n’affiche que les réponses finales. Les approbations, questions et erreurs s’affichent toujours.",
-  "20ffe8337f8f30ba": "Oublier"
+  "8d545d54c0a9e950": "Masque les commandes, modifications et recherches lancées par les agents. Masquer les réussis garde les échecs. Zen n’affiche que les réponses finales. Les approbations, questions et erreurs s’affichent toujours."
 }
