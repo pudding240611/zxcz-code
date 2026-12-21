@@ -262,68 +262,184 @@ it.effect("resumes a session whose history exceeds the status-probe output limit
   }).pipe(Effect.provide(Layer.merge(realQueryRunner, NodeServices.layer))),
 );
 
-it.effect("reopens a stalled MCP registration before delivering the resumed prompt", () =>
+it.effect(
+  "reopens a stalled MCP registration with every server before delivering the resumed prompt",
+  () =>
+    Effect.gen(function* () {
+      const input = {
+        ...resumedMcpQueryInput,
+        options: {
+          ...resumedMcpQueryInput.options,
+          mcpServers: {
+            tracker: { type: "http", url: "http://localhost:3900/mcp/" },
+            offline: { type: "http", url: "http://10.255.255.1:3900/mcp/" },
+            ...resumedMcpQueryInput.options.mcpServers,
+          },
+        },
+      } satisfies ClaudeAgentSdkQueryOpenInput;
+      const registrationStarted = Promise.withResolvers<void>();
+      const disposalStarted = Promise.withResolvers<void>();
+      const finishDisposal = Promise.withResolvers<void>();
+      const prompts: AsyncIterable<ClaudeSdk.SDKUserMessage>[] = [];
+      const firstClose = vi.fn();
+      const secondClose = vi.fn();
+      const firstRegistration = vi.fn(() => {
+        registrationStarted.resolve();
+        return new Promise<ClaudeSdk.McpSetServersResult>(() => {});
+      });
+      const secondRegistration = vi.fn(async () => ({
+        added: ["tracker", "offline", "workspace"],
+        removed: [],
+        errors: { offline: "connection timed out" },
+      }));
+      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ prompt }) => {
+        assert.notTypeOf(prompt, "string");
+        if (typeof prompt === "string") throw new Error("Expected streaming input");
+        prompts.push(prompt);
+        return {
+          initializationResult: async () => ({}),
+          setMcpServers: prompts.length === 1 ? firstRegistration : secondRegistration,
+          close: prompts.length === 1 ? firstClose : secondClose,
+          [Symbol.asyncDispose]: async () => {
+            firstClose();
+            disposalStarted.resolve();
+            await finishDisposal.promise;
+          },
+        } as unknown as ClaudeSdk.Query;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+      const runner = yield* ClaudeAgentSdkQueryRunner;
+      const opening = yield* runner.open(input).pipe(Effect.forkChild);
+      yield* Effect.promise(() => registrationStarted.promise);
+      yield* TestClock.adjust("90 seconds");
+      yield* Effect.promise(() => disposalStarted.promise);
+      assert.equal(querySpy.mock.calls.length, 1);
+      finishDisposal.resolve();
+      const session = yield* Fiber.join(opening);
+      yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
+
+      assert.equal(firstClose.mock.calls.length, 1);
+      assert.equal(secondClose.mock.calls.length, 0);
+      assert.equal(querySpy.mock.calls.length, 2);
+      for (const [call] of querySpy.mock.calls) {
+        assert.equal(call.options?.resume, FORK_SESSION_ID);
+        assert.isUndefined(call.options?.mcpServers);
+      }
+      assert.deepEqual(secondRegistration.mock.calls, [[input.options.mcpServers]]);
+      assert.isUndefined(session.unavailableMcpServers);
+      const message = {
+        type: "user",
+        message: { role: "user", content: "Continue where you left off." },
+        parent_tool_use_id: null,
+        session_id: FORK_SESSION_ID,
+      } satisfies ClaudeSdk.SDKUserMessage;
+      yield* session.offer(message);
+      assert.isTrue((yield* Effect.promise(() => prompts[0]![Symbol.asyncIterator]().next())).done);
+      const delivered = yield* Effect.promise(() => prompts[1]![Symbol.asyncIterator]().next());
+      assert.deepEqual(delivered.value, message);
+      assert.isFalse(delivered.done);
+    }).pipe(Effect.provide(realQueryRunner)),
+);
+
+it.effect("drops the user's MCP servers when registration stalls on the retry too", () =>
   Effect.gen(function* () {
-    const registrationStarted = Promise.withResolvers<void>();
-    const disposalStarted = Promise.withResolvers<void>();
-    const finishDisposal = Promise.withResolvers<void>();
-    const prompts: AsyncIterable<ClaudeSdk.SDKUserMessage>[] = [];
-    const firstClose = vi.fn();
-    const secondClose = vi.fn();
-    const firstRegistration = vi.fn(() => {
-      registrationStarted.resolve();
-      return new Promise<ClaudeSdk.McpSetServersResult>(() => {});
-    });
-    const secondRegistration = vi.fn(async () => ({
-      added: ["workspace"],
-      removed: [],
-      errors: {},
-    }));
-    const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ prompt }) => {
-      assert.notTypeOf(prompt, "string");
-      if (typeof prompt === "string") throw new Error("Expected streaming input");
-      prompts.push(prompt);
+    const input = {
+      ...resumedMcpQueryInput,
+      options: {
+        ...resumedMcpQueryInput.options,
+        mcpServers: {
+          offline: { type: "http", url: "http://10.255.255.1:3900/mcp/" },
+          ...resumedMcpQueryInput.options.mcpServers,
+        },
+      },
+    } satisfies ClaudeAgentSdkQueryOpenInput;
+    const stalled = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const registrations: Array<Record<string, ClaudeSdk.McpServerConfig>> = [];
+    const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(() => {
+      const attempt = registrations.length;
       return {
         initializationResult: async () => ({}),
-        setMcpServers: prompts.length === 1 ? firstRegistration : secondRegistration,
-        close: prompts.length === 1 ? firstClose : secondClose,
-        [Symbol.asyncDispose]: async () => {
-          firstClose();
-          disposalStarted.resolve();
-          await finishDisposal.promise;
+        setMcpServers: (servers: Record<string, ClaudeSdk.McpServerConfig>) => {
+          registrations.push(servers);
+          if (attempt === 2) {
+            return Promise.resolve({ added: ["workspace"], removed: [], errors: {} });
+          }
+          stalled[attempt]!.resolve();
+          return new Promise<ClaudeSdk.McpSetServersResult>(() => {});
         },
+        close: vi.fn(),
+        [Symbol.asyncDispose]: async () => {},
       } as unknown as ClaudeSdk.Query;
     });
     yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
     const runner = yield* ClaudeAgentSdkQueryRunner;
-    const opening = yield* runner.open(resumedMcpQueryInput).pipe(Effect.forkChild);
-    yield* Effect.promise(() => registrationStarted.promise);
-    yield* TestClock.adjust("90 seconds");
-    yield* Effect.promise(() => disposalStarted.promise);
-    assert.equal(querySpy.mock.calls.length, 1);
-    finishDisposal.resolve();
+    const opening = yield* runner.open(input).pipe(Effect.forkChild);
+    for (const attempt of stalled) {
+      yield* Effect.promise(() => attempt.promise);
+      yield* TestClock.adjust("90 seconds");
+    }
     const session = yield* Fiber.join(opening);
     yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
 
-    assert.equal(firstClose.mock.calls.length, 1);
-    assert.equal(secondClose.mock.calls.length, 0);
-    assert.equal(querySpy.mock.calls.length, 2);
-    for (const [call] of querySpy.mock.calls) {
-      assert.equal(call.options?.resume, FORK_SESSION_ID);
-      assert.isUndefined(call.options?.mcpServers);
+    assert.deepEqual(registrations, [
+      input.options.mcpServers,
+      input.options.mcpServers,
+      resumedMcpQueryInput.options.mcpServers,
+    ]);
+    assert.deepEqual(session.unavailableMcpServers, ["offline"]);
+  }).pipe(Effect.provide(realQueryRunner)),
+);
+
+it.effect("keeps a renamed built-in MCP server when dropping stalled user servers", () =>
+  Effect.gen(function* () {
+    const builtinServers = {
+      "workspace-session": resumedMcpQueryInput.options.mcpServers.workspace,
+    };
+    const input = {
+      ...resumedMcpQueryInput,
+      builtinMcpServerName: "workspace-session",
+      options: {
+        ...resumedMcpQueryInput.options,
+        mcpServers: {
+          workspace: { type: "http", url: "http://10.255.255.1:3900/mcp/" },
+          ...builtinServers,
+        },
+      },
+    } satisfies ClaudeAgentSdkQueryOpenInput;
+    const stalled = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const registrations: Array<Record<string, ClaudeSdk.McpServerConfig>> = [];
+    const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(() => {
+      const attempt = registrations.length;
+      return {
+        initializationResult: async () => ({}),
+        setMcpServers: (servers: Record<string, ClaudeSdk.McpServerConfig>) => {
+          registrations.push(servers);
+          if (attempt === 2) {
+            return Promise.resolve({ added: ["workspace-session"], removed: [], errors: {} });
+          }
+          stalled[attempt]!.resolve();
+          return new Promise<ClaudeSdk.McpSetServersResult>(() => {});
+        },
+        close: vi.fn(),
+        [Symbol.asyncDispose]: async () => {},
+      } as unknown as ClaudeSdk.Query;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+    const runner = yield* ClaudeAgentSdkQueryRunner;
+    const opening = yield* runner.open(input).pipe(Effect.forkChild);
+    for (const attempt of stalled) {
+      yield* Effect.promise(() => attempt.promise);
+      yield* TestClock.adjust("90 seconds");
     }
-    assert.deepEqual(secondRegistration.mock.calls, [[resumedMcpQueryInput.options.mcpServers]]);
-    const message = {
-      type: "user",
-      message: { role: "user", content: "Continue where you left off." },
-      parent_tool_use_id: null,
-      session_id: FORK_SESSION_ID,
-    } satisfies ClaudeSdk.SDKUserMessage;
-    yield* session.offer(message);
-    assert.isTrue((yield* Effect.promise(() => prompts[0]![Symbol.asyncIterator]().next())).done);
-    const delivered = yield* Effect.promise(() => prompts[1]![Symbol.asyncIterator]().next());
-    assert.deepEqual(delivered.value, message);
-    assert.isFalse(delivered.done);
+    const session = yield* Fiber.join(opening);
+    yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
+
+    assert.deepEqual(registrations, [
+      input.options.mcpServers,
+      input.options.mcpServers,
+      builtinServers,
+    ]);
+    assert.deepEqual(session.unavailableMcpServers, ["workspace"]);
   }).pipe(Effect.provide(realQueryRunner)),
 );
 

@@ -837,6 +837,7 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+  readonly builtinMcpServerName?: string;
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
 }
@@ -894,6 +895,8 @@ export interface ClaudeAgentSdkQuerySession {
   >;
   readonly interrupt: Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
   readonly close: Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
+  /** User MCP servers left out after Claude never finished registering them. */
+  readonly unavailableMcpServers?: ReadonlyArray<string>;
 }
 
 type ClaudeQueryStreamExit = Exit.Exit<void, ClaudeAgentSdkQueryRunnerError>;
@@ -2366,15 +2369,50 @@ export const layerQueryRunner: Layer.Layer<
       ) {
         // A fresh ID may already have a transcript, so a fresh session retries under a new ID;
         // the adapter adopts it from the init message, as it does after /clear.
+        const reopen = Effect.fnUntraced(function* (retry: ClaudeAgentSdkQueryOpenInput) {
+          const { resume, ...options } = retry.options;
+          if (resume !== undefined) return yield* openQuery(retry);
+          const sessionId = yield* random.uuidV4();
+          return yield* openQuery({ ...retry, options: { ...options, sessionId } });
+        });
+        const builtinServerName = input.builtinMcpServerName ?? CLAUDE_T3_MCP_SERVER;
+        const servers = input.options.mcpServers ?? {};
+        const userServers = Object.keys(servers).filter((name) => name !== builtinServerName);
+        // Claude answers no request while it retries one server's connect, so which server
+        // held registration twice is unknown; the last reopen keeps only zxcz's own server.
+        const withoutUserServers = reopen({
+          ...input,
+          options: {
+            ...input.options,
+            mcpServers: Object.fromEntries(
+              Object.entries(servers).filter(([name]) => name === builtinServerName),
+            ),
+          },
+        }).pipe(
+          Effect.tap(() =>
+            Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
+              threadId: input.threadId,
+              servers: userServers,
+            }),
+          ),
+          Effect.map((session): ClaudeAgentSdkQuerySession => ({
+            ...session,
+            unavailableMcpServers: userServers,
+          })),
+        );
         return yield* openQuery(input).pipe(
           Effect.catchIf(
             (error) => isClaudeMcpRegistrationTimeoutError(error.cause),
-            Effect.fnUntraced(function* () {
-              const { resume, ...options } = input.options;
-              if (resume !== undefined) return yield* openQuery(input);
-              const sessionId = yield* random.uuidV4();
-              return yield* openQuery({ ...input, options: { ...options, sessionId } });
-            }),
+            () =>
+              reopen(input).pipe(
+                Effect.catchIf(
+                  (error) =>
+                    userServers.length > 0 &&
+                    isClaudeMcpRegistrationTimeoutError(error.cause) &&
+                    error.cause.phase === "setMcpServers",
+                  () => withoutUserServers,
+                ),
+              ),
           ),
         );
       }),
@@ -6056,6 +6094,7 @@ interface ClaudeLiveQueryContext {
   receivedInit: boolean;
   // Init listed a server still connecting or needing a sign-in; a result checks which it was.
   checkMcpSignIns: boolean;
+  announcedUnavailableMcpServers: boolean;
   // From system/init; feature-detects control requests such as MCP Apps.
   capabilities: ReadonlySet<string>;
   claudeCodeVersion: string | undefined;
@@ -14875,6 +14914,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   threadId: turnInput.threadId,
                   providerSessionId: input.providerSessionId,
                   options: queryOptions,
+                  ...(builtinMcpServerName === undefined ? {} : { builtinMcpServerName }),
                   ...(turnInput.resume ? { resume: true } : {}),
                   onStartupPhase: reportStartupPhase,
                 })
@@ -14932,6 +14972,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resumed: shouldResume,
             receivedInit: false,
             checkMcpSignIns: false,
+            announcedUnavailableMcpServers: (querySession.unavailableMcpServers?.length ?? 0) === 0,
             capabilities: new Set(),
             claudeCodeVersion: undefined,
             permissionMode: queryOptions.permissionMode,
@@ -15451,6 +15492,44 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     updatedAt: startedAt,
                   },
                 });
+              }
+              if (
+                !isClaudeProviderContinuationTurn(turnInput) &&
+                !querySession.announcedUnavailableMcpServers
+              ) {
+                querySession.announcedUnavailableMcpServers = true;
+                for (const server of querySession.query.unavailableMcpServers ?? []) {
+                  const nativeItemId = `mcp-startup-failed:${context.providerTurnId}:${server}`;
+                  yield* emitProviderEvent({
+                    type: "turn_item.updated",
+                    driver: CLAUDE_PROVIDER,
+                    turnItem: {
+                      id: idAllocator.derive.turnItemFromProviderItem({
+                        driver: CLAUDE_PROVIDER,
+                        nativeItemId,
+                      }),
+                      threadId: turnInput.threadId,
+                      runId: turnInput.runId,
+                      nodeId: turnInput.rootNodeId,
+                      providerThreadId: turnInput.providerThread.id,
+                      providerTurnId: context.providerTurnId,
+                      nativeItemRef: {
+                        driver: CLAUDE_PROVIDER,
+                        nativeId: nativeItemId,
+                        strength: "weak",
+                      },
+                      parentItemId: null,
+                      ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+                      type: "system_notice",
+                      status: "completed",
+                      title: `MCP server ${server} failed to start`,
+                      message: `Claude timed out while connecting to the ${server} MCP server, so this turn started without it.`,
+                      startedAt,
+                      completedAt: startedAt,
+                      updatedAt: startedAt,
+                    },
+                  });
+                }
               }
               // An init that arrived before this turn attached, as on a reused session.
               yield* announceAutoFallback(context, querySession);

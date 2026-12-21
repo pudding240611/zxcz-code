@@ -3956,11 +3956,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly backgroundTasks?: (
       toolUseId: string,
     ) => Effect.Effect<boolean, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
-    readonly mcp?: Pick<
-      ClaudeAdapterV2.ClaudeAgentSdkQuerySession,
-      "mcpServerStatus" | "readMcpResource" | "callMcpTool"
-    > &
-      Partial<Pick<ClaudeAdapterV2.ClaudeAgentSdkQuerySession, "listPermissionRules">>;
+    readonly mcp?: Partial<
+      Pick<
+        ClaudeAdapterV2.ClaudeAgentSdkQuerySession,
+        | "mcpServerStatus"
+        | "readMcpResource"
+        | "callMcpTool"
+        | "listPermissionRules"
+        | "unavailableMcpServers"
+      >
+    >;
     readonly environment?: NodeJS.ProcessEnv;
     readonly onSessionInit?: (cwd: string) => Effect.Effect<void>;
     readonly subagentLaunchToolUseId?: string;
@@ -4104,6 +4109,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
                   reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
                   listPermissionRules: Effect.die("unexpected permission rules read"),
+                  ...(options?.mcp?.unavailableMcpServers === undefined
+                    ? {}
+                    : { unavailableMcpServers: options.mcp.unavailableMcpServers }),
                   stopTask: options?.stopTask ?? (() => Effect.void),
                   interrupt: Effect.void,
                   close: Queue.shutdown(processMessages),
@@ -4150,6 +4158,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
                 reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
                 listPermissionRules: options?.mcp?.listPermissionRules ?? Effect.succeed([]),
+                ...(options?.mcp?.unavailableMcpServers === undefined
+                  ? {}
+                  : { unavailableMcpServers: options.mcp.unavailableMcpServers }),
                 stopTask: options?.stopTask ?? (() => Effect.void),
                 interrupt: options?.interrupt ?? Effect.void,
                 close: options?.close?.(sdkMessages) ?? Effect.void,
@@ -8012,6 +8023,59 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* runTurn(reopened, resumed, 4);
 
         assert.deepEqual(noticesAfterTurn, [1, 1, 1, 2]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "reports an MCP server left out after a stalled registration once for the opened query",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          mcp: { unavailableMcpServers: ["offline"] },
+        });
+        const runTurn = Effect.fnUntraced(function* (ordinal: number) {
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(`mcp-unavailable-${ordinal}`),
+              providerTurnOrdinal: ordinal,
+              nativeThreadHasTurns: ordinal > 1,
+              text: "Plan the sprint",
+              attachments: [],
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeResultFrame({ uuid: `mcp-unavailable-result-${ordinal}`, result: "Planned" }),
+          );
+          yield* Queue.take(harness.terminalReceipts);
+        });
+
+        yield* runTurn(1);
+        yield* runTurn(2);
+
+        const notices = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "system_notice"
+            ? [[event.turnItem.title, event.turnItem.message]]
+            : [],
+        );
+        assert.deepEqual(notices, [
+          [
+            "MCP server offline failed to start",
+            "Claude timed out while connecting to the offline MCP server, so this turn started without it.",
+          ],
+        ]);
       }).pipe(
         Effect.scoped,
         Effect.provide(
