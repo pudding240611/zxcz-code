@@ -73,4 +73,27 @@ enum QuotaPlanLabelFormatter {
         candidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         return candidate.isEmpty ? trimmed : candidate
     }
+
+    static func compactDriverLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        switch trimmed.lowercased() {
+        case "antigravity":
+            return "Antigravity"
+        case "codex":
+            return "Codex"
+        case "claudeagent", "claude":
+            return "Claude"
+        case "cursor":
+            return "Cursor"
+        case "grok", "xai":
+            return "Grok"
+        case "opencode":
+            return "OpenCode"
+        case "devin":
+            return "Devin"
+        default:
+            return trimmed
+        }
+    }
 }

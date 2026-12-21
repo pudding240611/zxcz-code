@@ -56,6 +56,16 @@ private func testRemainingPercent() {
     check(QuotaPlanLabelFormatter.remainingPercent(from: .nan) == 0, "NaN returns 0")
 }
 
+private func testCompactDriverLabels() {
+    check(QuotaPlanLabelFormatter.compactDriverLabel("antigravity") == "Antigravity", "antigravity -> Antigravity")
+    check(QuotaPlanLabelFormatter.compactDriverLabel("codex") == "Codex", "codex -> Codex")
+    check(QuotaPlanLabelFormatter.compactDriverLabel("claudeAgent") == "Claude", "claudeAgent -> Claude")
+    check(QuotaPlanLabelFormatter.compactDriverLabel("cursor") == "Cursor", "cursor -> Cursor")
+    check(QuotaPlanLabelFormatter.compactDriverLabel("grok") == "Grok", "grok -> Grok")
+    check(QuotaPlanLabelFormatter.compactDriverLabel("custom") == "custom", "unknown driver preserved")
+}
+
 testCompactPlanLabels()
+testCompactDriverLabels()
 testRemainingPercent()
 print("QuotaFormatting tests passed.")
