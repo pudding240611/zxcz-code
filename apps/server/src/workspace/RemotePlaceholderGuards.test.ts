@@ -46,6 +46,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
+import { removeLinkedWorktree } from "../vcs/worktreeRemoval.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProvisioningService from "../vcs/VcsProvisioningService.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -1434,6 +1435,149 @@ effectIt.effect(
       }).pipe(
         Effect.provide(assetGuardLayer),
         Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "rejects remote-project worktree removal before probing the local filesystem for .git",
+  () =>
+    Effect.gen(function* () {
+      const env = yield* setupRemoteEnv();
+      const baseFs = yield* FileSystem.FileSystem;
+      const p = yield* Path.Path;
+      const nativeDir = p.join(env.baseDir, "native-wt");
+      yield* baseFs.makeDirectory(nativeDir, { recursive: true });
+
+      const fsCalls: Array<{ readonly op: string; readonly target: string }> = [];
+      const track =
+        <A extends ReadonlyArray<unknown>, R>(op: string, fn: (target: string, ...rest: A) => R) =>
+        (target: string, ...rest: A): R => {
+          fsCalls.push({ op, target });
+          return fn(target, ...rest);
+        };
+      const spyingFs: FileSystem.FileSystem = {
+        ...baseFs,
+        exists: track("exists", baseFs.exists),
+        lstat: track("lstat", baseFs.lstat),
+        stat: track("stat", baseFs.stat),
+        realPath: track("realPath", baseFs.realPath),
+        readLink: track("readLink", baseFs.readLink),
+        readDirectory: track("readDirectory", baseFs.readDirectory),
+        readFileString: track("readFileString", baseFs.readFileString),
+      };
+      const spyingEnvLayer = Layer.merge(
+        env.envLayer,
+        Layer.succeed(FileSystem.FileSystem, spyingFs),
+      );
+      const workflowLayer = GitWorkflowService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+              get: () => Effect.die("must not invoke local VCS registry"),
+              resolve: () => Effect.die("must not invoke local VCS registry"),
+              detect: () => Effect.die("must not invoke local VCS registry"),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              removeWorktree: () => Effect.die("must not invoke git.removeWorktree"),
+            }),
+            Layer.mock(GitManager.GitManager)({}),
+          ),
+        ),
+        Layer.provideMerge(spyingEnvLayer),
+      );
+      const gitProbeCalls = () =>
+        fsCalls.filter(
+          (call) => p.basename(call.target) === ".git" || call.target.includes(".git"),
+        );
+
+      // 1. GitWorkflowService.removeWorktree rejects placeholder paths with zero local FS calls.
+      yield* Effect.gen(function* () {
+        const wf = yield* GitWorkflowService.GitWorkflowService;
+        for (const input of [
+          { cwd: env.placeholder, path: nativeDir },
+          { cwd: nativeDir, path: env.placeholder },
+          { cwd: env.placeholder, path: "wt-sub" },
+        ]) {
+          fsCalls.length = 0;
+          const err = yield* Effect.flip(wf.removeWorktree(input));
+          expect(err._tag).toBe("GitCommandError");
+          expect(err.detail).toContain("remote");
+          expect(fsCalls).toEqual([]);
+        }
+        // Retired (non-placeholder) remote project rejects before any .git probing.
+        for (const input of [
+          { cwd: env.retiredRoot, path: nativeDir },
+          { cwd: nativeDir, path: env.retiredRoot },
+        ]) {
+          fsCalls.length = 0;
+          const err = yield* Effect.flip(wf.removeWorktree(input));
+          expect(err._tag).toBe("GitCommandError");
+          expect(gitProbeCalls()).toEqual([]);
+        }
+      }).pipe(Effect.provide(workflowLayer));
+
+      // 2. removeLinkedWorktree rejects remote placeholder paths with zero FS calls and retired roots before .git probing.
+      yield* Effect.gen(function* () {
+        for (const input of [
+          { cwd: env.placeholder, worktreePath: nativeDir },
+          { cwd: nativeDir, worktreePath: env.placeholder },
+        ]) {
+          fsCalls.length = 0;
+          const err = yield* Effect.flip(
+            removeLinkedWorktree({
+              operation: "test.removeLinkedWorktree",
+              cwd: input.cwd,
+              worktreePath: input.worktreePath,
+              force: false,
+              execute: () => Effect.die("must not execute git"),
+              run: () => Effect.die("must not run git"),
+            }),
+          );
+          expect(err._tag).toBe("GitCommandError");
+          expect(err.detail).toContain("remote");
+          expect(fsCalls).toEqual([]);
+        }
+        fsCalls.length = 0;
+        const retiredErr = yield* Effect.flip(
+          removeLinkedWorktree({
+            operation: "test.removeLinkedWorktree",
+            cwd: env.retiredRoot,
+            worktreePath: nativeDir,
+            force: false,
+            execute: () => Effect.die("must not execute git"),
+            run: () => Effect.die("must not run git"),
+          }),
+        );
+        expect(retiredErr._tag).toBe("GitCommandError");
+        expect(gitProbeCalls()).toEqual([]);
+      }).pipe(Effect.provide(spyingEnvLayer));
+
+      // 3. GitVcsDriverCore.removeWorktree rejects placeholder and retired remote projects before probing .git.
+      yield* Effect.gen(function* () {
+        const driver = yield* makeGitVcsDriverCore();
+        fsCalls.length = 0;
+        const placeholderErr = yield* Effect.flip(
+          driver.removeWorktree({ cwd: env.placeholder, path: nativeDir }),
+        );
+        expect(placeholderErr._tag).toBe("GitCommandError");
+        expect(fsCalls).toEqual([]);
+
+        fsCalls.length = 0;
+        const retiredErr = yield* Effect.flip(
+          driver.removeWorktree({ cwd: env.retiredRoot, path: nativeDir }),
+        );
+        expect(retiredErr._tag).toBe("GitCommandError");
+        expect(gitProbeCalls()).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            spyingEnvLayer,
+            Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+              spawn: () => Effect.die("must not spawn git"),
+            }),
+          ),
+        ),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
