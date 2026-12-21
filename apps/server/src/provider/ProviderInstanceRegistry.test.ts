@@ -197,9 +197,9 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }),
     ),
     Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
-    Layer.provideMerge(ServerSettings.layerTest()),
+    // The readiness fixtures exercise the mock CLIs, not the separate background npm lookup.
+    Layer.provideMerge(ServerSettings.layerTest({ enableProviderUpdateChecks: false })),
     Layer.provideMerge(layerTestHttpClient),
-    Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provideMerge(
       Layer.succeed(
         ProviderEventLoggers.ProviderEventLoggers,
