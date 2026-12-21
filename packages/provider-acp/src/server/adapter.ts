@@ -9292,14 +9292,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return mcpBridge;
         });
 
+        // If an external owner (for example an auth flow stopping owned processes) closes the
+        // live runtime scope directly, ensure the next turn restarts instead of prompting a closed runtime.
+        const watchExternalRuntimeScopeClose = (scope: Scope.Closeable) =>
+          Scope.addFinalizer(
+            scope,
+            Effect.suspend(() =>
+              runtimeScope === scope ? Ref.set(runtimeRestartRequired, true) : Effect.void,
+            ),
+          );
+
         const spawnAcpRuntime = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
         ) {
           if (runtimeScope !== undefined) {
-            yield* Scope.close(runtimeScope, Exit.void);
+            const previousScope = runtimeScope;
+            runtimeScope = undefined;
+            yield* Scope.close(previousScope, Exit.void);
           }
           runtimeScope = yield* Scope.make();
+          yield* watchExternalRuntimeScopeClose(runtimeScope);
           runtimeStartedAt = yield* Clock.currentTimeMillis;
           const mcpContext = yield* readMcpContext(threadId);
           runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
@@ -9351,6 +9364,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // Keep live callbacks active until replacement startup succeeds.
           const replacementGeneration = yield* allocateRuntimeCallbackGeneration;
           const replacementScope = yield* Scope.make();
+          yield* watchExternalRuntimeScopeClose(replacementScope);
           const replacementStartedAt = yield* Clock.currentTimeMillis;
           const replacementAgentRequests = new Set<string>();
           type CandidateLifecycle =
@@ -10630,6 +10644,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           const candidateGeneration = yield* allocateRuntimeCallbackGeneration;
           const candidateScope = yield* Scope.make();
+          yield* watchExternalRuntimeScopeClose(candidateScope);
           const candidateStartedAt = yield* Clock.currentTimeMillis;
           const candidateAgentRequests = new Set<string>();
           type CandidateLifecycle =
@@ -11683,18 +11698,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       error.success._tag === "AcpRequestError" &&
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
-                  // A resumed prompt stands in for an outcome failure, which always restarts.
-                  if (
-                    !interrupted &&
-                    (context.outcomeResumed ||
-                      flavor.restartRuntimeAfterPromptError?.(failure) === true)
-                  ) {
-                    yield* Ref.set(runtimeRestartRequired, true);
-                  }
                   // An agent that answered with an error may still finish tools it started,
                   // never pending ones; any other failure means its process or pipe is gone.
                   const agentAnswered =
                     Result.isSuccess(error) && error.success._tag === "AcpRequestError";
+                  // A resumed prompt stands in for an outcome failure, which always restarts;
+                  // a transport/process failure means the runtime's process or pipe is gone.
+                  if (
+                    !interrupted &&
+                    (!agentAnswered ||
+                      context.outcomeResumed ||
+                      flavor.restartRuntimeAfterPromptError?.(failure) === true)
+                  ) {
+                    yield* Ref.set(runtimeRestartRequired, true);
+                  }
                   if (!interrupted) {
                     yield* terminalizeOpenForegroundTools(context, "failed", {
                       unstartedOnly: agentAnswered,

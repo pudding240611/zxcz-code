@@ -33,6 +33,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -760,6 +761,8 @@ function layerTest(input: {
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
   readonly installationGateLayer?: Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>;
+  readonly instanceToken?: Ref.Ref<object | undefined>;
+  readonly instanceChanges?: PubSub.PubSub<void>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -815,7 +818,48 @@ function layerTest(input: {
       ...(input.eventStreamsEnded === undefined
         ? {}
         : { eventStreamsEnded: input.eventStreamsEnded }),
-    }).pipe(Effect.map(ProviderAdapterRegistry.layerSingle)),
+    }).pipe(
+      Effect.map((adapter) => {
+        if (input.instanceToken === undefined) {
+          return ProviderAdapterRegistry.layerSingle(adapter);
+        }
+        const tokenRef = input.instanceToken;
+        const adapterTokens = new WeakMap<object, object>();
+        return Layer.succeed(
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+            get: (instanceId) =>
+              Effect.gen(function* () {
+                if (instanceId !== adapter.instanceId) {
+                  return yield* new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({
+                    instanceId,
+                  });
+                }
+                const token = yield* Ref.get(tokenRef);
+                if (token === undefined) {
+                  return yield* new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({
+                    instanceId,
+                  });
+                }
+                const wrapped = { ...adapter };
+                adapterTokens.set(wrapped, token);
+                return wrapped;
+              }),
+            list: () =>
+              Ref.get(tokenRef).pipe(
+                Effect.map((token) => (token === undefined ? [] : [adapter.instanceId])),
+              ),
+            instanceTokenOf: (candidate) => adapterTokens.get(candidate),
+            getInstanceToken: (instanceId) =>
+              instanceId === adapter.instanceId ? Ref.get(tokenRef) : Effect.succeed(undefined),
+            subscribeChanges:
+              input.instanceChanges === undefined
+                ? Effect.never
+                : PubSub.subscribe(input.instanceChanges),
+          }),
+        );
+      }),
+    ),
   );
   const layerConfiguredMcpRegistry =
     input.pauseResolve === undefined
@@ -6812,5 +6856,138 @@ it.effect(
         assert.equal(yield* archivesOfChild, 1);
         assert.equal(yield* archivesOfChild, 0);
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000, unloads })), Effect.scoped);
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 releases live sessions when their provider instance is replaced", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const firstToken = { generation: 1 };
+    const secondToken = { generation: 2 };
+    const instanceToken = yield* Ref.make<object | undefined>(firstToken);
+    const instanceChanges = yield* PubSub.unbounded<void>();
+    const releaseRecorded = yield* Deferred.make<void>();
+    const effect = Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-instance-replaced-watch");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      assert.equal((yield* Ref.get(state)).openCount, 1);
+
+      // Give the background registry watcher fiber a turn to subscribe before publishing.
+      yield* Effect.yieldNow;
+      yield* Ref.set(instanceToken, secondToken);
+      yield* PubSub.publish(instanceChanges, undefined);
+      yield* Deferred.await(releaseRecorded);
+
+      assert.equal((yield* Ref.get(state)).closeCount, 1);
+      assert.isTrue(Option.isNone(yield* manager.get(providerSessionId)));
+
+      yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      assert.equal((yield* Ref.get(state)).openCount, 2);
+      assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
+    });
+
+    yield* effect.pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          instanceToken,
+          instanceChanges,
+          releaseRecorded,
+        }),
+      ),
+      Effect.scoped,
+    );
+  }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 synchronously evicts a retired provider instance on get and open",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const firstToken = { generation: 1 };
+      const secondToken = { generation: 2 };
+      const thirdToken = { generation: 3 };
+      const instanceToken = yield* Ref.make<object | undefined>(firstToken);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-instance-replaced-sync");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+
+        // Even before any async change notification arrives, `get` detects the replaced instance.
+        yield* Ref.set(instanceToken, secondToken);
+        assert.isTrue(Option.isNone(yield* manager.get(providerSessionId)));
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+
+        // Reopen on the replacement instance, then replace again and go straight to `open`.
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+
+        yield* Ref.set(instanceToken, thirdToken);
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal((yield* Ref.get(state)).closeCount, 2);
+        assert.equal((yield* Ref.get(state)).openCount, 3);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            instanceToken,
+          }),
+        ),
+        Effect.scoped,
+      );
     }),
 );
