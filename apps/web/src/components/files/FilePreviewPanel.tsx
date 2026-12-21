@@ -176,10 +176,16 @@ const MermaidFilePreview = lazy(() =>
   import("./MermaidFilePreview").then((module) => ({ default: module.MermaidFilePreview })),
 );
 
-const FILE_EXPLORER_STORAGE_KEY = "t3code.fileExplorerOpen";
-const RENDER_MARKDOWN_STORAGE_KEY = "t3code.renderMarkdown";
-const RENDER_BROWSER_FILE_STORAGE_KEY = "t3code.renderBrowserFile";
-const RENDER_TABLE_STORAGE_KEY = "t3code.renderTable";
+const FILE_EXPLORER_STORAGE_KEY = "zxcz:file-explorer-open";
+const LEGACY_FILE_EXPLORER_STORAGE_KEYS = ["t3code.fileExplorerOpen"] as const;
+const RENDER_MARKDOWN_STORAGE_KEY = "zxcz:render-markdown";
+const LEGACY_RENDER_MARKDOWN_STORAGE_KEYS = ["t3code.renderMarkdown"] as const;
+const RENDER_BROWSER_FILE_STORAGE_KEY = "zxcz:render-browser-file";
+const LEGACY_RENDER_BROWSER_FILE_STORAGE_KEYS = ["t3code.renderBrowserFile"] as const;
+const RENDER_TABLE_STORAGE_KEY = "zxcz:render-table";
+const LEGACY_RENDER_TABLE_STORAGE_KEYS = ["t3code.renderTable"] as const;
+const RENDER_MERMAID_STORAGE_KEY = "zxcz:render-mermaid";
+const LEGACY_RENDER_MERMAID_STORAGE_KEYS = ["t3code.renderMermaid"] as const;
 type FilePostRender = <LAnnotation>(
   fileContainer: HTMLElement,
   instance: FileInstance<LAnnotation, undefined>,
@@ -1252,7 +1258,13 @@ function renderedToggleLabel(
 
 function initialExplorerOpen(): boolean {
   try {
-    return getLocalStorageItem(FILE_EXPLORER_STORAGE_KEY, Schema.Boolean) ?? true;
+    return (
+      getLocalStorageItem(
+        FILE_EXPLORER_STORAGE_KEY,
+        Schema.Boolean,
+        LEGACY_FILE_EXPLORER_STORAGE_KEYS,
+      ) ?? true
+    );
   } catch (error) {
     console.error(error);
     return true;
@@ -1358,16 +1370,19 @@ export default function FilePreviewPanel({
     RENDER_MARKDOWN_STORAGE_KEY,
     false,
     Schema.Boolean,
+    LEGACY_RENDER_MARKDOWN_STORAGE_KEYS,
   );
   const [renderBrowserFilePreferred, setRenderBrowserFilePreferred] = useLocalStorage(
     RENDER_BROWSER_FILE_STORAGE_KEY,
     true,
     Schema.Boolean,
+    LEGACY_RENDER_BROWSER_FILE_STORAGE_KEYS,
   );
   const [renderTablePreferred, setRenderTablePreferred] = useLocalStorage(
     RENDER_TABLE_STORAGE_KEY,
     true,
     Schema.Boolean,
+    LEGACY_RENDER_TABLE_STORAGE_KEYS,
   );
   // Reveal ids restart at one per file; pair with the path so dismissal cannot swallow another file's reveal.
   const [handledReveal, setHandledReveal] = useState<{ path: string; requestId: number } | null>(
@@ -1377,9 +1392,10 @@ export default function FilePreviewPanel({
   const isMarkdown = previewPath ? isMarkdownPreviewFile(previewPath) : false;
   const isMermaid = previewPath !== null && /\.(mmd|mermaid)$/i.test(previewPath);
   const [renderMermaidPreferred, setRenderMermaidPreferred] = useLocalStorage(
-    "t3code.renderMermaid",
+    RENDER_MERMAID_STORAGE_KEY,
     true,
     Schema.Boolean,
+    LEGACY_RENDER_MERMAID_STORAGE_KEYS,
   );
   const tableDelimiter =
     previewPath && attachment === undefined ? filePreviewDelimiter({ name: previewPath }) : null;
@@ -1556,7 +1572,12 @@ export default function FilePreviewPanel({
     setExplorerOpen((current) => {
       const next = !current;
       try {
-        setLocalStorageItem(FILE_EXPLORER_STORAGE_KEY, next, Schema.Boolean);
+        setLocalStorageItem(
+          FILE_EXPLORER_STORAGE_KEY,
+          next,
+          Schema.Boolean,
+          LEGACY_FILE_EXPLORER_STORAGE_KEYS,
+        );
       } catch (error) {
         console.error(error);
       }

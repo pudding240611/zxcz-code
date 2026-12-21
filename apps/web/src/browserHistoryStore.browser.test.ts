@@ -4,7 +4,9 @@ import { expect, it, vi } from "vite-plus/test";
 import { resetBrowserHistoryForTests, useBrowserHistoryStore } from "./browserHistoryStore";
 import { randomUUID } from "./lib/utils";
 
-const storageKey = "t3code:browser-history:v1";
+const idbKey = "t3code:browser-history:v1";
+const storageKey = "zxcz:browser-history:v1";
+const legacyStorageKey = "t3code:browser-history:v1";
 const oldEntry = { url: "http://example.test/removed", lastVisitedAt: 1 };
 const otherEntry = { url: "http://example.test/other", lastVisitedAt: 2 };
 const page = { url: "http://localhost:3000/page", lastVisitedAt: 3, title: "Page" };
@@ -15,7 +17,7 @@ function storedHistory(): unknown {
 
 function openHistoryFixture(disposables: DisposableStack) {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(storageKey, 1);
+    const request = indexedDB.open(idbKey, 1);
     request.onupgradeneeded = () => request.result.createObjectStore("history");
     request.onsuccess = () => {
       const db = request.result;
@@ -28,7 +30,7 @@ function openHistoryFixture(disposables: DisposableStack) {
 
 function readHistoryFixture(db: IDBDatabase): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const request = db.transaction("history").objectStore("history").get(storageKey);
+    const request = db.transaction("history").objectStore("history").get(idbKey);
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
@@ -37,7 +39,7 @@ function readHistoryFixture(db: IDBDatabase): Promise<unknown> {
 function writeHistoryFixture(db: IDBDatabase, state: unknown): Promise<void> {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction("history", "readwrite");
-    transaction.objectStore("history").put(state, storageKey);
+    transaction.objectStore("history").put(state, idbKey);
     transaction.oncomplete = () => resolve();
     transaction.onabort = () => reject(transaction.error);
   });
@@ -177,7 +179,7 @@ async function openHistoryDocument() {
 
 function deleteHistoryDatabase() {
   return new Promise<void>((resolve, reject) => {
-    const request = indexedDB.deleteDatabase(storageKey);
+    const request = indexedDB.deleteDatabase(idbKey);
     request.onsuccess = () => resolve();
     request.onerror = () => reject(request.error);
   });
@@ -185,6 +187,7 @@ function deleteHistoryDatabase() {
 
 async function resetHistoryFixture() {
   localStorage.removeItem(storageKey);
+  localStorage.removeItem(legacyStorageKey);
   await deleteHistoryDatabase();
   resetBrowserHistoryForTests();
 }
@@ -192,13 +195,14 @@ async function resetHistoryFixture() {
 it("moves the legacy snapshot into the shared database", async () => {
   await resetHistoryFixture();
   localStorage.setItem(
-    storageKey,
+    legacyStorageKey,
     JSON.stringify({ state: { byProjectKey: { a: [page] } }, version: 1 }),
   );
   try {
     const first = await openHistoryDocument();
     await vi.waitFor(() => expect(first.getState().byProjectKey).toEqual({ a: [page] }));
     expect(localStorage.getItem(storageKey)).toBeNull();
+    expect(localStorage.getItem(legacyStorageKey)).toBeNull();
     first.getState().recordVisit("b", otherEntry.url, otherEntry.lastVisitedAt);
     await vi.waitFor(() => expect(first.getState().byProjectKey.b).toEqual([otherEntry]));
 

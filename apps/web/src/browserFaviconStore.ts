@@ -26,8 +26,13 @@ import {
 } from "./browserFaviconLogic";
 import { useComposerDraftStore } from "./composerDraftStore";
 import { createMemoryStorage, type StateStorage } from "./lib/storage";
+import {
+  readMigratedStorageValue,
+  removeMigratedStorageValue,
+  writeMigratedStorageValue,
+} from "./lib/zxczStorage";
 
-const BROWSER_FAVICON_STORAGE_KEY = "t3code:browser-favicons:v1";
+const BROWSER_FAVICON_STORAGE_KEY = "zxcz:browser-favicons:v1";
 const MAX_PENDING_ORIGINS_PER_THREAD = 10;
 const MAX_PENDING_THREADS = 20;
 
@@ -90,7 +95,7 @@ export function resolveBrowserFaviconStorage(): StateStorage {
     getItem: (name) => {
       if (shadowedNames.has(name)) return fallback.getItem(name);
       try {
-        return primary.getItem(name);
+        return readMigratedStorageValue(primary, name);
       } catch {
         return fallback.getItem(name);
       }
@@ -98,7 +103,7 @@ export function resolveBrowserFaviconStorage(): StateStorage {
     setItem: (name, value) => {
       fallback.setItem(name, value);
       try {
-        primary.setItem(name, value);
+        writeMigratedStorageValue(primary, name, value);
         shadowedNames.delete(name);
       } catch {
         shadowedNames.add(name);
@@ -107,7 +112,7 @@ export function resolveBrowserFaviconStorage(): StateStorage {
     removeItem: (name) => {
       fallback.removeItem(name);
       try {
-        primary.removeItem(name);
+        removeMigratedStorageValue(primary, name);
         shadowedNames.delete(name);
       } catch {
         shadowedNames.add(name);

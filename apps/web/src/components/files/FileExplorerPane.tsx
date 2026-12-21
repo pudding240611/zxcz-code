@@ -9,6 +9,8 @@ import { cn } from "~/lib/utils";
 const MIN_WIDTH = 160;
 const MAX_WIDTH = 560;
 const FILE_CONTENT_MIN_WIDTH = 256;
+const DEFAULT_FILE_EXPLORER_WIDTH_STORAGE_KEY = "zxcz:file-explorer-width";
+const LEGACY_FILE_EXPLORER_WIDTH_STORAGE_KEYS = ["t3code.fileExplorerWidth"] as const;
 
 /** A persisted, resizable file-tree column; fills the row when resizing is disabled.
  * Callers can retain a responsive initial width via defaultWidthFraction (a fraction of the row),
@@ -17,7 +19,7 @@ const FILE_CONTENT_MIN_WIDTH = 256;
 export function FileExplorerPane({
   resizable,
   children,
-  storageKey = "t3code.fileExplorerWidth",
+  storageKey = DEFAULT_FILE_EXPLORER_WIDTH_STORAGE_KEY,
   defaultWidth = 256,
   defaultWidthFraction,
   minWidth = MIN_WIDTH,
@@ -36,6 +38,10 @@ export function FileExplorerPane({
   const [responsiveDefaultWidth, setResponsiveDefaultWidth] = useState(defaultWidth);
   const { width, setWidth, handlers } = useResizableWidth({
     storageKey,
+    legacyStorageKeys:
+      storageKey === DEFAULT_FILE_EXPLORER_WIDTH_STORAGE_KEY
+        ? LEGACY_FILE_EXPLORER_WIDTH_STORAGE_KEYS
+        : undefined,
     defaultWidth: responsiveDefaultWidth,
     minWidth,
     maxWidth,

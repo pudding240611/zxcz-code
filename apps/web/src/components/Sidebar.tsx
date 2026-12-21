@@ -346,9 +346,9 @@ const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
 
 const SETTLED_TAIL_INITIAL_COUNT = 10;
 const SETTLED_TAIL_PAGE_COUNT = 25;
-const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
-const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
-const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
+const SETTLED_SHELF_EXPANDED_KEY = "zxcz:sidebar:settled-expanded";
+const SNOOZED_SHELF_EXPANDED_KEY = "zxcz:sidebar:snoozed-expanded";
+const WORKING_SHELF_EXPANDED_KEY = "zxcz:sidebar:working-expanded";
 
 const inboxReturns = createInboxReturnTracker();
 

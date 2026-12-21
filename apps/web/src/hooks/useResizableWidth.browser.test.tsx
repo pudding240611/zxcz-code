@@ -5,9 +5,18 @@ import { RESIZABLE_WIDTH_PROPERTY, useResizableWidth } from "./useResizableWidth
 
 const STORAGE_KEY = "test:responsive-panel-width";
 
-function Panel({ defaultWidth }: { defaultWidth: number }) {
+function Panel({
+  defaultWidth,
+  storageKey = STORAGE_KEY,
+  legacyStorageKeys,
+}: {
+  defaultWidth: number;
+  storageKey?: string;
+  legacyStorageKeys?: ReadonlyArray<string>;
+}) {
   const { width, setWidth, handlers } = useResizableWidth({
-    storageKey: STORAGE_KEY,
+    storageKey,
+    legacyStorageKeys,
     defaultWidth,
     minWidth: 160,
     maxWidth: 560,
@@ -80,6 +89,39 @@ describe("useResizableWidth", () => {
     } finally {
       if (previous === null) localStorage.removeItem(STORAGE_KEY);
       else localStorage.setItem(STORAGE_KEY, previous);
+    }
+  });
+
+  it("migrates parameterized widthStorageKey and explicit legacyStorageKeys in place", async () => {
+    const newParamKey = "zxcz:preview-panel-width:env-1:thread-1";
+    const legacyParamKey = "t3code:preview-panel-width:env-1:thread-1";
+    const newDotKey = "zxcz:file-explorer-width";
+    const legacyDotKey = "t3code.fileExplorerWidth";
+    localStorage.removeItem(newParamKey);
+    localStorage.setItem(legacyParamKey, "420");
+    localStorage.removeItem(newDotKey);
+    localStorage.setItem(legacyDotKey, "310");
+    try {
+      await using paramScreen = await render(
+        <Panel defaultWidth={240} storageKey={newParamKey} />,
+        { router: false },
+      );
+      expect(paramScreen.container.textContent).toBe("420");
+      expect(localStorage.getItem(newParamKey)).toBe("420");
+      expect(localStorage.getItem(legacyParamKey)).toBeNull();
+
+      await using dotScreen = await render(
+        <Panel defaultWidth={240} storageKey={newDotKey} legacyStorageKeys={[legacyDotKey]} />,
+        { router: false },
+      );
+      expect(dotScreen.container.textContent).toBe("310");
+      expect(localStorage.getItem(newDotKey)).toBe("310");
+      expect(localStorage.getItem(legacyDotKey)).toBeNull();
+    } finally {
+      localStorage.removeItem(newParamKey);
+      localStorage.removeItem(legacyParamKey);
+      localStorage.removeItem(newDotKey);
+      localStorage.removeItem(legacyDotKey);
     }
   });
 });

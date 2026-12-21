@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { readUsagePagePreferences, saveUsagePagePreferences } from "./usagePagePreferences";
 
-const key = "t3code:usage-page-preferences:v1";
+const key = "zxcz:usage-page-preferences:v1";
 let values: Map<string, string>;
-let storage: Pick<Storage, "getItem" | "setItem">;
+let storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
 beforeEach(() => {
   values = new Map();
@@ -12,6 +12,9 @@ beforeEach(() => {
     getItem: (key) => values.get(key) ?? null,
     setItem: (key, value) => {
       values.set(key, value);
+    },
+    removeItem: (key) => {
+      values.delete(key);
     },
   };
   vi.stubGlobal("window", { localStorage: storage });
@@ -42,5 +45,12 @@ describe("Usage page preferences", () => {
     expect(readUsagePagePreferences()).toEqual({ metric: "limits", windowDays: 30 });
     saveUsagePagePreferences({ metric: "tokens", windowDays: 7 });
     expect(readUsagePagePreferences()).toEqual({ metric: "tokens", windowDays: 7 });
+  });
+
+  it("migrates legacy t3code usage preferences in place on first read", () => {
+    values.set("t3code:usage-page-preferences:v1", '{"metric":"cost","windowDays":90}');
+    expect(readUsagePagePreferences()).toEqual({ metric: "cost", windowDays: 90 });
+    expect(values.get(key)).toBe('{"metric":"cost","windowDays":90}');
+    expect(values.has("t3code:usage-page-preferences:v1")).toBe(false);
   });
 });

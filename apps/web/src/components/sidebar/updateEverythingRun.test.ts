@@ -17,12 +17,16 @@ import {
   startDesktopUpdateLaunchNotice,
 } from "./updateEverythingRun";
 
-function relaunchWhileRestarting(environmentId: EnvironmentId, updateId?: string) {
+function relaunchWhileRestarting(
+  environmentId: EnvironmentId,
+  updateId?: string,
+  storageKey = "zxcz:update-everything-result:v1",
+) {
   const now = 1_800_000_000_000;
   vi.useFakeTimers({ now });
   const store = new Map([
     [
-      "t3code:update-everything-result:v1",
+      storageKey,
       JSON.stringify({
         savedAt: now,
         localVersion: null,
@@ -44,10 +48,11 @@ function relaunchWhileRestarting(environmentId: EnvironmentId, updateId?: string
   vi.stubGlobal("window", {
     localStorage: {
       getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
       removeItem: (key: string) => store.delete(key),
     },
   });
-  return startDesktopUpdateLaunchNotice();
+  return { stop: startDesktopUpdateLaunchNotice(), store };
 }
 
 describe("startDesktopUpdateLaunchNotice", () => {
@@ -110,7 +115,7 @@ describe("startDesktopUpdateLaunchNotice", () => {
 
   it("keeps a server that is still restarting from looking idle after the app relaunches", async () => {
     const environmentId = EnvironmentId.make("slow-machine");
-    const stop = relaunchWhileRestarting(environmentId);
+    const { stop } = relaunchWhileRestarting(environmentId);
     try {
       // Lets the registry run its cleanup of unobserved atoms before the UI mounts.
       await vi.advanceTimersByTimeAsync(1_000);
@@ -119,6 +124,27 @@ describe("startDesktopUpdateLaunchNotice", () => {
         stage: "resuming",
         targetVersion: "9.9.9",
       });
+    } finally {
+      await vi.advanceTimersByTimeAsync(32 * 60 * 1000);
+      stop();
+    }
+  });
+
+  it("restores and cleans up a legacy t3code update result saved before upgrade", async () => {
+    const environmentId = EnvironmentId.make("legacy-update-machine");
+    const { stop, store } = relaunchWhileRestarting(
+      environmentId,
+      undefined,
+      "t3code:update-everything-result:v1",
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(appAtomRegistry.get(serverEnvironment.updateStateAtom(environmentId))).toMatchObject({
+        status: "running",
+        stage: "resuming",
+        targetVersion: "9.9.9",
+      });
+      expect(store.size).toBe(0);
     } finally {
       await vi.advanceTimersByTimeAsync(32 * 60 * 1000);
       stop();
@@ -135,7 +161,7 @@ describe("startDesktopUpdateLaunchNotice", () => {
         ) as unknown as ReturnType<typeof environmentCatalog.stateAtom>,
       );
     using retryNow = vi.spyOn(environmentCatalog.retryNow, "run").mockReturnValue(Effect.void);
-    const stop = relaunchWhileRestarting(environmentId);
+    const { stop } = relaunchWhileRestarting(environmentId);
     try {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(retryNow).toHaveBeenCalledWith(appAtomRegistry, environmentId);
@@ -148,7 +174,7 @@ describe("startDesktopUpdateLaunchNotice", () => {
   it("clears the restored state when the server never comes back", async () => {
     const environmentId = EnvironmentId.make("lost-machine");
     const stateAtom = serverEnvironment.updateStateAtom(environmentId);
-    const stop = relaunchWhileRestarting(environmentId);
+    const { stop } = relaunchWhileRestarting(environmentId);
     // Observed like the UI does, so the registry cannot reset it by dropping the atom.
     const release = appAtomRegistry.mount(stateAtom);
     try {
@@ -168,7 +194,7 @@ describe("startDesktopUpdateLaunchNotice", () => {
     );
     using _outcome = vi.spyOn(serverEnvironment, "updateOutcome").mockReturnValue(outcomeAtom);
     using addToast = vi.spyOn(toastManager, "add");
-    const stop = relaunchWhileRestarting(environmentId, "update-2");
+    const { stop } = relaunchWhileRestarting(environmentId, "update-2");
     const release = appAtomRegistry.mount(stateAtom);
     const outcome = (id: string, reason: string) =>
       AsyncResult.success<ServerSelfUpdateOutcome>({

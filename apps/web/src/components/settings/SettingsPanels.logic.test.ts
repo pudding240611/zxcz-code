@@ -1,6 +1,6 @@
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   autoSettleDaysField,
   type AutoSettleDaysField,
@@ -11,6 +11,7 @@ import {
   failAutoSettleDaysField,
   getChangedBrowserSettingLabels,
   hasChangedBackgroundActivitySettings,
+  readLastEnabledProjectGroupingMode,
   syncAutoSettleDaysField,
 } from "./SettingsPanels.logic";
 
@@ -170,5 +171,25 @@ describe("auto-settle days field", () => {
   it("keeps a draft in progress when the saved value changes underneath it", () => {
     const typing = type(autoSettleDaysField(14), "4");
     expect(syncAutoSettleDaysField(typing, 30)).toMatchObject({ saved: 30, draft: "4" });
+  });
+});
+
+describe("readLastEnabledProjectGroupingMode", () => {
+  it("migrates legacy t3code:last-enabled-project-grouping-mode in place", () => {
+    const store = new Map<string, string>([
+      ["t3code:last-enabled-project-grouping-mode", "repository_path"],
+    ]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+    });
+    try {
+      expect(readLastEnabledProjectGroupingMode()).toBe("repository_path");
+      expect(store.get("zxcz:last-enabled-project-grouping-mode")).toBe("repository_path");
+      expect(store.has("t3code:last-enabled-project-grouping-mode")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

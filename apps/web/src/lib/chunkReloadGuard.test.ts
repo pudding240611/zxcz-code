@@ -51,6 +51,17 @@ describe("reloadOnceForChunkLoadError", () => {
     expect(reloadOnceForChunkLoadError(blocked, reload)).toBe(false);
     expect(reload).not.toHaveBeenCalled();
   });
+
+  it("migrates legacy t3code:chunk-load-reloaded in sessionStorage without reloading again", () => {
+    const storage = createStorageStub();
+    storage.setItem("t3code:chunk-load-reloaded", "1.0.0");
+    const reload = vi.fn();
+
+    expect(reloadOnceForChunkLoadError(() => storage, reload, "1.0.0")).toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+    expect(storage.getItem("zxcz:chunk-load-reloaded")).toBe("1.0.0");
+    expect(storage.getItem("t3code:chunk-load-reloaded")).toBeNull();
+  });
 });
 
 describe("isChunkLoadError", () => {
