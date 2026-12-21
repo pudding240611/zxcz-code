@@ -47,6 +47,7 @@ let paired = false;
 export const test = base.extend<{ t3: MobileT3 }>({
   t3: async ({ device, screen }, use) => {
     const { state, cli, cleanup } = makeState(MOBILE_T3_HOME, {
+      ZXCZ_PORT: String(MOBILE.serverPort),
       T3CODE_PORT: String(MOBILE.serverPort),
     });
     const pairingUrl = Effect.gen(function* () {

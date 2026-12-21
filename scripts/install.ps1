@@ -3,27 +3,29 @@
 #
 #   irm https://raw.githubusercontent.com/pudding240611/zxcz-code/HEAD/scripts/install.ps1 | iex
 #
-# Environment:
-#   T3CODE_CHANNEL           release train to follow: stable, nightly, or preview
-#                            (default: stable; preview is a maintainers' test train)
-#   T3CODE_VERSION           exact version to install (overrides T3CODE_CHANNEL)
-#   T3CODE_HOME              T3 home directory (default: ~\.t3)
-#   T3CODE_INSTALL_BIN_DIR   where t3.exe is linked (default: ~\.local\bin)
-#   T3CODE_RELEASE_BASE_URL  mirror for releases/download (default: GitHub)
+# Environment (legacy T3CODE_* names are also accepted as fallbacks):
+#   ZXCZ_CHANNEL           release train to follow: stable, nightly, or preview
+#                          (default: stable; preview is a maintainers' test train)
+#   ZXCZ_VERSION           exact version to install (overrides ZXCZ_CHANNEL)
+#   ZXCZ_HOME              zxcz home directory (default: ~\.t3)
+#   ZXCZ_INSTALL_BIN_DIR   where zxcz.cmd is linked (default: ~\.local\bin)
+#   ZXCZ_RELEASE_BASE_URL  mirror for releases/download (default: GitHub)
 #
-# The archive is unpacked into $T3CODE_HOME\runtime\versions\<version>, the
+# The archive is unpacked into $ZXCZ_HOME\runtime\versions\<version>, the
 # same layout `t3 service install` uses, so the service reuses this download.
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+function Get-PreferredEnv([string] $primary, [string] $legacy, [string] $default = "") {
+  if (-not [string]::IsNullOrWhiteSpace($primary)) { return $primary }
+  if (-not [string]::IsNullOrWhiteSpace($legacy)) { return $legacy }
+  return $default
+}
+
 $repo = "pudding240611/zxcz-code"
-$baseUrl = if ($env:T3CODE_RELEASE_BASE_URL) { $env:T3CODE_RELEASE_BASE_URL.TrimEnd("/") } else { "https://github.com/$repo/releases/download" }
-$t3Home = $env:ZXCZ_HOME
-if ([string]::IsNullOrWhiteSpace($t3Home)) { $t3Home = $env:T3CODE_HOME }
-if ([string]::IsNullOrWhiteSpace($t3Home)) { $t3Home = Join-Path $HOME ".t3" }
-$binDir = $env:ZXCZ_INSTALL_BIN_DIR
-if ([string]::IsNullOrWhiteSpace($binDir)) { $binDir = $env:T3CODE_INSTALL_BIN_DIR }
-if ([string]::IsNullOrWhiteSpace($binDir)) { $binDir = Join-Path $HOME ".local\bin" }
+$baseUrl = (Get-PreferredEnv $env:ZXCZ_RELEASE_BASE_URL $env:T3CODE_RELEASE_BASE_URL "https://github.com/$repo/releases/download").TrimEnd("/")
+$t3Home = Get-PreferredEnv $env:ZXCZ_HOME $env:T3CODE_HOME (Join-Path $HOME ".t3")
+$binDir = Get-PreferredEnv $env:ZXCZ_INSTALL_BIN_DIR $env:T3CODE_INSTALL_BIN_DIR (Join-Path $HOME ".local\bin")
 # Absolute, so PATH never gets a folder that changes with the working directory.
 $binDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($binDir)
 
@@ -158,11 +160,12 @@ function Test-NewerVersion([string] $candidate, [string] $current) {
   return $left.Length -gt $right.Length
 }
 
-$channel = if ($env:T3CODE_CHANNEL) { $env:T3CODE_CHANNEL } else { "stable" }
-$version = $env:T3CODE_VERSION
+$channel = Get-PreferredEnv $env:ZXCZ_CHANNEL $env:T3CODE_CHANNEL "stable"
+$explicitVersion = Get-PreferredEnv $env:ZXCZ_VERSION $env:T3CODE_VERSION
+$version = $explicitVersion
 if (-not $version) {
   if (@("stable", "nightly", "preview") -notcontains $channel) {
-    Fail "T3CODE_CHANNEL must be stable, nightly, or preview"
+    Fail "ZXCZ_CHANNEL (or T3CODE_CHANNEL) must be stable, nightly, or preview"
   }
   for ($page = 1; $page -le 10; $page++) {
     $releases = Invoke-Retrying {
@@ -185,10 +188,10 @@ if (-not $version) {
     }
     if ($version -or @($releases).Count -lt 100) { break }
   }
-  if (-not $version) { Fail "could not find a $channel release; set T3CODE_VERSION" }
+  if (-not $version) { Fail "could not find a $channel release; set ZXCZ_VERSION (or T3CODE_VERSION)" }
 }
-if ($version -match '-preview\.' -and ($channel -eq "preview" -or $env:T3CODE_VERSION)) {
-  Write-Warning "t3 $version is a preview build. Preview builds are cut by maintainers from unreleased branches to exercise the release pipeline. They can be broken, receive no fixes, and are never offered as updates. Set T3CODE_CHANNEL=stable (the default) for a supported build."
+if ($version -match '-preview\.' -and ($channel -eq "preview" -or $explicitVersion)) {
+  Write-Warning "t3 $version is a preview build. Preview builds are cut by maintainers from unreleased branches to exercise the release pipeline. They can be broken, receive no fixes, and are never offered as updates. Set ZXCZ_CHANNEL=stable (the default) for a supported build."
 }
 
 $stem = "zxcz-$version-win32-$arch"

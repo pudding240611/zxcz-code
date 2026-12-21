@@ -97,8 +97,59 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         const web = yield* createDevRunnerEnv({ ...input, mode: "dev" });
         const desktop = yield* createDevRunnerEnv({ ...input, mode: "dev:desktop" });
 
+        assert.equal(web.ZXCZ_DEV_AUTH_TOKEN, input.baseEnv.T3CODE_DEV_AUTH_TOKEN);
         assert.equal(web.T3CODE_DEV_AUTH_TOKEN, input.baseEnv.T3CODE_DEV_AUTH_TOKEN);
+        assert.equal(desktop.ZXCZ_DEV_AUTH_TOKEN, undefined);
         assert.equal(desktop.T3CODE_DEV_AUTH_TOKEN, undefined);
+      }),
+    );
+
+    it.effect("prefers ZXCZ_* over T3CODE_* and falls back when ZXCZ_* is blank", () =>
+      Effect.gen(function* () {
+        const makeEnv = (baseEnv: NodeJS.ProcessEnv) =>
+          createDevRunnerEnv({
+            mode: "dev",
+            baseEnv,
+            serverOffset: 0,
+            webOffset: 0,
+            t3Home: undefined,
+            browser: undefined,
+            autoBootstrapProjectFromCwd: undefined,
+            logWebSocketEvents: undefined,
+            host: undefined,
+            port: undefined,
+            devUrl: undefined,
+          });
+        const zxczWins = yield* makeEnv({
+          ZXCZ_TELEMETRY_ENABLED: "true",
+          T3CODE_TELEMETRY_ENABLED: "false",
+          ZXCZ_DEV_AUTH_TOKEN: "zxcz-token",
+          T3CODE_DEV_AUTH_TOKEN: "legacy-token",
+        });
+        const blankFallback = yield* makeEnv({
+          ZXCZ_TELEMETRY_ENABLED: " \t ",
+          T3CODE_TELEMETRY_ENABLED: "true",
+          ZXCZ_DEV_AUTH_TOKEN: " \t ",
+          T3CODE_DEV_AUTH_TOKEN: "legacy-token",
+        });
+        assert.deepStrictEqual(
+          [
+            zxczWins.ZXCZ_TELEMETRY_ENABLED,
+            zxczWins.T3CODE_TELEMETRY_ENABLED,
+            zxczWins.ZXCZ_DEV_AUTH_TOKEN,
+            zxczWins.T3CODE_DEV_AUTH_TOKEN,
+          ],
+          ["true", "true", "zxcz-token", "zxcz-token"],
+        );
+        assert.deepStrictEqual(
+          [
+            blankFallback.ZXCZ_TELEMETRY_ENABLED,
+            blankFallback.T3CODE_TELEMETRY_ENABLED,
+            blankFallback.ZXCZ_DEV_AUTH_TOKEN,
+            blankFallback.T3CODE_DEV_AUTH_TOKEN,
+          ],
+          ["true", "true", "legacy-token", "legacy-token"],
+        );
       }),
     );
 
@@ -203,7 +254,14 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
       Effect.gen(function* () {
         const env = yield* createDevRunnerEnv({
           mode: "dev",
-          baseEnv: { T3CODE_PORT: "3773", T3CODE_HOST: "0.0.0.0", T3CODE_LAN: "true" },
+          baseEnv: {
+            ZXCZ_PORT: "3773",
+            ZXCZ_HOST: "0.0.0.0",
+            ZXCZ_LAN: "true",
+            T3CODE_PORT: "3773",
+            T3CODE_HOST: "0.0.0.0",
+            T3CODE_LAN: "true",
+          },
           serverOffset: 0,
           webOffset: 0,
           t3Home: undefined,
@@ -215,8 +273,11 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
           devUrl: undefined,
         });
 
+        assert.equal(env.ZXCZ_PORT, "13773");
         assert.equal(env.T3CODE_PORT, "13773");
+        assert.equal(env.ZXCZ_HOST, undefined);
         assert.equal(env.T3CODE_HOST, undefined);
+        assert.equal(env.ZXCZ_LAN, undefined);
         assert.equal(env.T3CODE_LAN, undefined);
       }),
     );
@@ -695,7 +756,49 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
       it.effect("keeps an explicit T3CODE_BUNDLED_DEV=0 opt-out", () =>
         Effect.gen(function* () {
           const { env } = yield* shareSpawned({ ambientBundledDev: "0" });
+          assert.equal(env?.ZXCZ_BUNDLED_DEV, "0");
           assert.equal(env?.T3CODE_BUNDLED_DEV, "0");
+        }),
+      );
+
+      it.effect("honors ZXCZ_PORT_OFFSET with T3CODE_PORT_OFFSET fallback", () =>
+        Effect.gen(function* () {
+          const resolvePort = (env: Record<string, string>) => {
+            let captured: Record<string, string | undefined> | undefined;
+            const spawnerLayer = Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make((command) => {
+                captured = (
+                  command as {
+                    readonly options?: { readonly env?: Record<string, string | undefined> };
+                  }
+                ).options?.env;
+                return Effect.succeed(mockProcess(0));
+              }),
+            );
+            return runDevRunnerWithInput({ ...devServerInput, port: undefined }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+                  netServiceLayer,
+                  spawnerLayer,
+                ),
+              ),
+              Effect.provideService(HostProcess.Platform, "linux"),
+              Effect.scoped,
+              Effect.map(() => captured?.ZXCZ_PORT),
+            );
+          };
+
+          assert.equal(yield* resolvePort({ T3CODE_PORT_OFFSET: "7" }), "13780");
+          assert.equal(
+            yield* resolvePort({ ZXCZ_PORT_OFFSET: "11", T3CODE_PORT_OFFSET: "7" }),
+            "13784",
+          );
+          assert.equal(
+            yield* resolvePort({ ZXCZ_PORT_OFFSET: " \t ", T3CODE_PORT_OFFSET: "7" }),
+            "13780",
+          );
         }),
       );
 

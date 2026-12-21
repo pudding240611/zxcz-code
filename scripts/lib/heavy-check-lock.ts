@@ -6,9 +6,23 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 /** Set while a process tree holds the lock, so nested heavy checks run inside it instead of deadlocking. */
-export const HEAVY_CHECK_LOCK_HELD_ENV = "T3CODE_HEAVY_CHECK_LOCK_HELD";
+export const HEAVY_CHECK_LOCK_HELD_ENV = "ZXCZ_HEAVY_CHECK_LOCK_HELD";
 /** A lock file path to share, or `off` to disable queueing. */
-export const HEAVY_CHECK_LOCK_ENV = "T3CODE_HEAVY_CHECK_LOCK";
+export const HEAVY_CHECK_LOCK_ENV = "ZXCZ_HEAVY_CHECK_LOCK";
+const LEGACY_HEAVY_CHECK_LOCK_HELD_ENV = "T3CODE_HEAVY_CHECK_LOCK_HELD";
+const LEGACY_HEAVY_CHECK_LOCK_ENV = "T3CODE_HEAVY_CHECK_LOCK";
+
+function readPreferredEnv(
+  env: NodeJS.ProcessEnv,
+  primaryName: string,
+  legacyName: string,
+): string | undefined {
+  const primary = env[primaryName];
+  if (primary !== undefined && primary.trim() !== "") return primary;
+  const legacy = env[legacyName];
+  if (legacy !== undefined && legacy.trim() !== "") return legacy;
+  return undefined;
+}
 
 const SHARED_LOCK_DIR = "/tmp";
 
@@ -27,8 +41,20 @@ export function planHeavyCheckLock(input: {
   readonly uid: number | undefined;
   readonly hasFlock: boolean;
 }): HeavyCheckLockPlan {
-  if (input.env[HEAVY_CHECK_LOCK_HELD_ENV] === "1") return { kind: "skip", reason: "held" };
-  const configured = input.env[HEAVY_CHECK_LOCK_ENV]?.trim();
+  if (
+    readPreferredEnv(
+      input.env,
+      HEAVY_CHECK_LOCK_HELD_ENV,
+      LEGACY_HEAVY_CHECK_LOCK_HELD_ENV,
+    )?.trim() === "1"
+  ) {
+    return { kind: "skip", reason: "held" };
+  }
+  const configured = readPreferredEnv(
+    input.env,
+    HEAVY_CHECK_LOCK_ENV,
+    LEGACY_HEAVY_CHECK_LOCK_ENV,
+  )?.trim();
   if (configured === "off" || configured === "0") return { kind: "skip", reason: "disabled" };
   if (input.platform === "win32" || !input.hasFlock) return { kind: "skip", reason: "unsupported" };
   // A fixed per-user path, never $TMPDIR: test setups and agents point TMPDIR at per-worktree or
@@ -76,7 +102,11 @@ export function runWithHeavyCheckLock(command: ReadonlyArray<string>, label: str
     return result.status ?? 1;
   };
   if (plan.kind === "skip") return run(executable, args, process.env);
-  const env = { ...process.env, [HEAVY_CHECK_LOCK_HELD_ENV]: "1" };
+  const env = {
+    ...process.env,
+    [HEAVY_CHECK_LOCK_HELD_ENV]: "1",
+    [LEGACY_HEAVY_CHECK_LOCK_HELD_ENV]: "1",
+  };
   // exit 75 from `flock -n -E 75 ... true` means another process holds the lock.
   const probe = NodeChildProcess.spawnSync("flock", ["-n", "-E", "75", plan.path, "true"], {
     stdio: "ignore",
@@ -141,6 +171,7 @@ export async function acquireHeavyCheckLock(label: string): Promise<() => void> 
     throw error;
   }
   process.env[HEAVY_CHECK_LOCK_HELD_ENV] = "1";
+  process.env[LEGACY_HEAVY_CHECK_LOCK_HELD_ENV] = "1";
   let released = false;
   return () => {
     if (released) return;
@@ -149,6 +180,7 @@ export async function acquireHeavyCheckLock(label: string): Promise<() => void> 
     if (owned.refs > 0) return;
     if (scope[processLockKey] === owned) delete scope[processLockKey];
     delete process.env[HEAVY_CHECK_LOCK_HELD_ENV];
+    delete process.env[LEGACY_HEAVY_CHECK_LOCK_HELD_ENV];
     owned.release();
   };
 }
