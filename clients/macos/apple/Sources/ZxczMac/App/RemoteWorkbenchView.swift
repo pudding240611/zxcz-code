@@ -23,6 +23,7 @@ struct RemoteWorkbenchView: View {
     @Binding var compactSession: WorkbenchSession
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
+    var commandBridge: WorkbenchCommandBridge? = nil
     @State private var primarySurface: SessionSurface = .conversation
     @State private var secondarySurface: SessionSurface = .conversation
     @State private var primaryFileID: DiffFileID?
@@ -86,6 +87,13 @@ struct RemoteWorkbenchView: View {
             store.secondaryDiffError = nil
             compactSession = value == nil ? .primary : .secondary
         }
+        .onChange(of: commandBridge?.surfaceRequestSignal ?? 0) { _, _ in
+            guard let raw = commandBridge?.requestedSurface,
+                  let target = SessionSurface(rawValue: raw) else { return }
+            withAnimation(.easeInOut(duration: 0.14)) {
+                primarySurface = target
+            }
+        }
     }
 
     private func pane(_ lane: WorkbenchSession) -> some View {
@@ -94,7 +102,8 @@ struct RemoteWorkbenchView: View {
             surface: lane == .primary ? $primarySurface : $secondarySurface,
             selectedFileID: lane == .primary ? $primaryFileID : $secondaryFileID,
             showSidebarToggle: lane == .primary && showSidebarToggle,
-            onExpandSidebar: lane == .primary ? onExpandSidebar : nil
+            onExpandSidebar: lane == .primary ? onExpandSidebar : nil,
+            commandBridge: lane == .primary ? commandBridge : nil
         )
             .id(lane)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -109,6 +118,7 @@ private struct WorkspaceSessionPane: View {
     @Binding var selectedFileID: DiffFileID?
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
+    var commandBridge: WorkbenchCommandBridge? = nil
     @State private var composerHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
     @State private var popup = ComposerPopupState()
@@ -219,6 +229,40 @@ private struct WorkspaceSessionPane: View {
                 loadSlashCommandsIfNeeded()
             }
         }
+        .modifier(
+            CommandBridgeObserverModifier(
+                isPrimary: isPrimary,
+                commandBridge: commandBridge,
+                capabilityKey: bridgeCapabilityKey,
+                onSyncCapabilities: { syncCommandBridgeCapabilities() },
+                onToggleTerminal: {
+                    guard isPrimary, thread != nil, store.workspaceRoot(for: threadId) != nil else { return }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showTerminalDrawer.toggle()
+                    }
+                },
+                onToggleModelPicker: {
+                    guard isPrimary, canAct, thread != nil, draft.visit != nil else { return }
+                    showModelPopover.toggle()
+                },
+                onCycleEffort: {
+                    guard isPrimary else { return }
+                    cyclePrimaryReasoningEffort()
+                },
+                onFocusFindField: {
+                    guard isPrimary, store.showTranscriptFind else { return }
+                    DispatchQueue.main.async {
+                        findFieldFocused = true
+                    }
+                },
+                onFindStep: { direction in
+                    guard isPrimary, store.showTranscriptFind, !cachedFindMatches.isEmpty else { return }
+                    let step = direction >= 0 ? 1 : -1
+                    let count = cachedFindMatches.count
+                    findMatchIndex = (findMatchIndex + step + count) % count
+                }
+            )
+        )
         .onDisappear {
             mentionTask?.cancel()
             mentionTask = nil
@@ -380,7 +424,6 @@ private struct WorkspaceSessionPane: View {
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(showTerminalDrawer ? theme.accent.opacity(0.35) : theme.borderSubtle, lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut("j", modifiers: [.command])
                 .help("Toggle Remote Terminal (⌘J)")
             }
 
@@ -1501,6 +1544,78 @@ private struct WorkspaceSessionPane: View {
         if isPrimary { store.refreshActiveDiff() }
         else { store.refreshSecondaryDiff() }
     }
+
+    private var bridgeCapabilityKey: BridgeCapabilityKey {
+        BridgeCapabilityKey(
+            canAct: canAct,
+            threadId: threadId,
+            hasThread: thread != nil,
+            hasVisit: draft.visit != nil,
+            model: thread?.modelSelection?.model,
+            modelSwitchPending: store.isActiveThreadModelSwitchPending,
+            providerCount: store.providers.count,
+            showFind: store.showTranscriptFind,
+            findMatchCount: cachedFindMatches.count
+        )
+    }
+
+    private func syncCommandBridgeCapabilities() {
+        guard isPrimary, let bridge = commandBridge else { return }
+        bridge.canToggleTerminal = thread != nil && store.workspaceRoot(for: threadId) != nil
+        bridge.canToggleModelPicker = canAct && thread != nil && draft.visit != nil
+        bridge.canNavigateFindMatches = store.showTranscriptFind && !cachedFindMatches.isEmpty
+        if canAct, !store.isActiveThreadModelSwitchPending, let thread {
+            let selection = thread.modelSelection?.descriptor
+            let providerDescriptors = store.providers.map(\.descriptor)
+            if let target = ThreadModelSelectionResolver.resolveTarget(
+                selection: selection,
+                providers: providerDescriptors
+            ), target.supportsEffortEditing {
+                bridge.canCycleEffort = ThreadModelSelectionResolver.effortMenuChoices(for: target).count > 1
+            } else {
+                bridge.canCycleEffort = false
+            }
+        } else {
+            bridge.canCycleEffort = false
+        }
+    }
+
+    private func cyclePrimaryReasoningEffort() {
+        guard isPrimary, let thread, let visit = draft.visit, owns(visit), canAct,
+              !store.isActiveThreadModelSwitchPending else { return }
+        let selection = thread.modelSelection?.descriptor
+        let providerDescriptors = store.providers.map(\.descriptor)
+        guard let target = ThreadModelSelectionResolver.resolveTarget(
+            selection: selection,
+            providers: providerDescriptors
+        ), target.supportsEffortEditing else { return }
+        let currentEffort = ThreadModelSelectionResolver.effort(
+            from: selection,
+            preferredOptionId: target.effortOptionId,
+            knownChoices: target.reasoningOptions,
+            excludedOptionIds: target.excludedReasoningOptionIds
+        )
+        let choices = ThreadModelSelectionResolver.effortMenuChoices(for: target)
+        let currentIndex = choices.firstIndex { choice in
+            choice.id.isEmpty
+                ? !currentEffort.isExplicit
+                : (currentEffort.rawValue?.caseInsensitiveCompare(choice.id) == .orderedSame
+                    || currentEffort.level?.rawValue == choice.id)
+        }
+        guard let nextIndex = ReasoningEffortCycler.nextChoiceIndex(
+            currentIndex: currentIndex,
+            count: choices.count
+        ) else { return }
+        let choice = choices[nextIndex]
+        store.setActiveThreadModelWithEffort(
+            providerInstanceId: target.providerInstanceId,
+            driver: target.driver,
+            model: target.model,
+            effortValue: choice.wireValue,
+            effortOptionId: target.effortOptionId,
+            preservedOptions: target.preservedOptions
+        )
+    }
 }
 
 private struct TranscriptFindKey: Equatable {
@@ -1635,5 +1750,51 @@ private struct TelemetryHudPillView: View {
             .layoutPriority(1)
             .help("Host CPU & Memory RSS (click to open Usage & Monitor)")
         }
+    }
+}
+
+private struct BridgeCapabilityKey: Equatable {
+    let canAct: Bool
+    let threadId: String?
+    let hasThread: Bool
+    let hasVisit: Bool
+    let model: String?
+    let modelSwitchPending: Bool
+    let providerCount: Int
+    let showFind: Bool
+    let findMatchCount: Int
+}
+
+private struct CommandBridgeObserverModifier: ViewModifier {
+    let isPrimary: Bool
+    let commandBridge: WorkbenchCommandBridge?
+    let capabilityKey: BridgeCapabilityKey
+    let onSyncCapabilities: () -> Void
+    let onToggleTerminal: () -> Void
+    let onToggleModelPicker: () -> Void
+    let onCycleEffort: () -> Void
+    let onFocusFindField: () -> Void
+    let onFindStep: (Int) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: capabilityKey, initial: true) { _, _ in
+                if isPrimary { onSyncCapabilities() }
+            }
+            .onChange(of: commandBridge?.toggleTerminalSignal ?? 0) { _, _ in
+                if isPrimary { onToggleTerminal() }
+            }
+            .onChange(of: commandBridge?.toggleModelPickerSignal ?? 0) { _, _ in
+                if isPrimary { onToggleModelPicker() }
+            }
+            .onChange(of: commandBridge?.cycleEffortSignal ?? 0) { _, _ in
+                if isPrimary { onCycleEffort() }
+            }
+            .onChange(of: commandBridge?.focusFindFieldSignal ?? 0) { _, _ in
+                if isPrimary { onFocusFindField() }
+            }
+            .onChange(of: commandBridge?.findStepSignal ?? 0) { _, _ in
+                if isPrimary { onFindStep(commandBridge?.findStepDirection ?? 1) }
+            }
     }
 }
