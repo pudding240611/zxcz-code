@@ -21,21 +21,21 @@ use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::RenderCache;
 use t3_sync::{
-    AttentionEvent, CachedThreadSeed, ConnectionState, HudSummary, ModelSelectionOption,
-    ModelSelectionOptionValue, PendingQuestion, PendingQuestionOption, PendingRequestCard,
-    QueuedRunSummary, SessionCredentials, ShellPendingRequest, SidebarProjectRow, SidebarThreadRow,
-    SidebarViewModel, SubagentSummary, SupervisorEvent, SupervisorHandle, SyncError, SyncStatus,
-    ThreadDelta, ThreadDetailViewModel, ThreadMetadata, ThreadModelSelection, ThreadVisit,
-    TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
+    AttentionEvent, CachedThreadSeed, CheckpointTurnSummary, ConnectionState, HudSummary,
+    ModelSelectionOption, ModelSelectionOptionValue, PendingQuestion, PendingQuestionOption,
+    PendingRequestCard, QueuedRunSummary, SessionCredentials, ShellPendingRequest,
+    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary, SupervisorEvent,
+    SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel, ThreadMetadata,
+    ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
-    get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
-    optimization_proposals_triage_payload, queue_resume_command,
-    queued_message_promote_to_steer_command, queued_run_cancel_command, queued_run_edit_command,
-    queued_run_reorder_command, queued_run_start_command, thread_simple_command,
-    thread_snooze_command, thread_unsnooze_command,
+    get_full_thread_diff_payload_with_options, get_turn_diff_payload, launch_thread_payload,
+    optimization_proposals_list_payload, optimization_proposals_triage_payload,
+    queue_resume_command, queued_message_promote_to_steer_command, queued_run_cancel_command,
+    queued_run_edit_command, queued_run_reorder_command, queued_run_start_command,
+    thread_simple_command, thread_snooze_command, thread_unsnooze_command,
 };
 use thiserror::Error;
 
@@ -640,6 +640,23 @@ impl From<SubagentSummary> for FfiSubagentSummary {
             result: s.result,
             started_at: s.started_at,
             completed_at: s.completed_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCheckpointTurn {
+    pub turn_count: u64,
+    pub run_id: String,
+    pub prompt_preview: Option<String>,
+}
+
+impl From<CheckpointTurnSummary> for FfiCheckpointTurn {
+    fn from(value: CheckpointTurnSummary) -> Self {
+        Self {
+            turn_count: value.turn_count,
+            run_id: value.run_id,
+            prompt_preview: value.prompt_preview,
         }
     }
 }
@@ -1509,6 +1526,15 @@ impl T3ClientCore {
         environment_id: String,
         thread_id: String,
     ) -> Result<Option<FfiParsedDiff>, CoreError> {
+        self.get_full_thread_diff_with_options(environment_id, thread_id, false)
+    }
+
+    pub fn get_full_thread_diff_with_options(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        ignore_whitespace: bool,
+    ) -> Result<Option<FfiParsedDiff>, CoreError> {
         let (active_env, handle) = self.active_env_and_handle()?;
         if active_env != environment_id {
             return Ok(None);
@@ -1516,10 +1542,61 @@ impl T3ClientCore {
         let Some(to_turn_count) = self.runtime.block_on(handle.diff_turn_count_for(&thread_id)) else {
             return Ok(None);
         };
-        let payload = get_full_thread_diff_payload(&thread_id, to_turn_count);
+        let payload = get_full_thread_diff_payload_with_options(
+            &thread_id,
+            to_turn_count,
+            ignore_whitespace,
+        );
         let res = self
             .runtime
             .block_on(handle.call_rpc(methods::GET_FULL_THREAD_DIFF, payload))?;
+        checkpoint_diff::parse(&res).map(Some)
+    }
+
+    pub fn list_checkpoint_turns(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Vec<FfiCheckpointTurn> {
+        let Ok((active_env, handle)) = self.active_env_and_handle() else {
+            return Vec::new();
+        };
+        if active_env != environment_id {
+            return Vec::new();
+        }
+        self.runtime
+            .block_on(handle.checkpoint_turns_for(&thread_id))
+            .into_iter()
+            .map(FfiCheckpointTurn::from)
+            .collect()
+    }
+
+    pub fn get_turn_diff(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        from_turn_count: u64,
+        to_turn_count: u64,
+        ignore_whitespace: bool,
+    ) -> Result<Option<FfiParsedDiff>, CoreError> {
+        if to_turn_count < from_turn_count {
+            return Err(CoreError::InvalidArgument {
+                message: "toTurnCount must be >= fromTurnCount".into(),
+            });
+        }
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Ok(None);
+        }
+        let payload = get_turn_diff_payload(
+            &thread_id,
+            from_turn_count,
+            to_turn_count,
+            ignore_whitespace,
+        );
+        let res = self
+            .runtime
+            .block_on(handle.call_rpc(methods::GET_TURN_DIFF, payload))?;
         checkpoint_diff::parse(&res).map(Some)
     }
 

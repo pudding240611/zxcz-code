@@ -22,7 +22,8 @@ use crate::config::{
 };
 use crate::shell::{AttentionEvent, ShellStore, SidebarViewModel};
 use crate::thread::{
-    CachedThreadSeed, ThreadDelta, ThreadDetailViewModel, ThreadStore, ThreadUpdate, ThreadVisit,
+    CachedThreadSeed, CheckpointTurnSummary, ThreadDelta, ThreadDetailViewModel, ThreadStore,
+    ThreadUpdate, ThreadVisit,
 };
 
 const COALESCE_INTERVAL: Duration = Duration::from_millis(16); // ~60 Hz UI push cap
@@ -225,6 +226,21 @@ impl SupervisorHandle {
             }
         }
         None
+    }
+
+    pub async fn checkpoint_turns_for(&self, thread_id: &str) -> Vec<CheckpointTurnSummary> {
+        for slot in &self.threads {
+            let guard = slot.read().await;
+            if let Some(turns) = guard
+                .as_ref()
+                .filter(|store| store.visit.as_ref().is_some_and(ThreadVisit::is_current))
+                .map(|store| store.checkpoint_turns_for(thread_id))
+                .filter(|turns| !turns.is_empty())
+            {
+                return turns;
+            }
+        }
+        Vec::new()
     }
 
     pub fn reserve_thread_visit(&self) -> ThreadVisit {

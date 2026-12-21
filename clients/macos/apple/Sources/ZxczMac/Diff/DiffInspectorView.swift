@@ -12,33 +12,13 @@ struct DiffInspectorView: View {
                 Image(systemName: "doc.text.magnifyingglass")
                 Text("Thread Diff")
                     .font(.headline)
-                if let diff = store.activeDiff {
-                    Text("\(diff.files.count) files")
-                        .font(.caption)
+                if let title = store.activeThread?.title, !title.isEmpty {
+                    Text(verbatim: title)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("+\(diff.totalAdditions)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.green)
-                    Text("-\(diff.totalDeletions)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.red)
-                    if diff.truncated {
-                        Text("Truncated")
-                            .font(.caption2)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.orange.opacity(0.2), in: Capsule())
-                    }
+                        .lineLimit(1)
                 }
                 Spacer()
-                Button {
-                    store.refreshActiveDiff()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .controlSize(.small)
-                .disabled(store.isLoadingDiff)
-
                 Button("Done") {
                     dismiss()
                 }
@@ -49,70 +29,20 @@ struct DiffInspectorView: View {
 
             Divider()
 
-            if store.isLoadingDiff {
-                ProgressView("Loading diff...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let diff = store.activeDiff, !diff.files.isEmpty {
-                let files = DiffFileList(diff.files)
-                HSplitView {
-                    List(files.files, id: \.diffID, selection: $selectedFileID) { file in
-                        let repository = files.repositoryLabel(for: file)
-                        let fStyle = FileTypeStyle.forPath(file.path)
-                        let split = FileTypeStyle.splitPath(file.path)
-                        HStack(spacing: 7) {
-                            Image(systemName: fStyle.symbol)
-                                .font(.system(size: 12))
-                                .foregroundStyle(fStyle.color)
-                                .frame(width: 14)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(verbatim: split.name)
-                                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                                    .accessibilityLabel(Text(verbatim: repository.map { "\(file.path), \($0)" } ?? file.path))
-                                if let sub = split.directory ?? repository {
-                                    Text(verbatim: sub)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.tertiary)
-                                        .accessibilityHidden(true)
-                                }
-                            }
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                            Spacer()
-                            if file.additions > 0 {
-                                Text("+\(file.additions)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.green)
-                            }
-                            if file.deletions > 0 {
-                                Text("-\(file.deletions)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                        .tag(file.diffID)
-                    }
-                    .frame(minWidth: 220, idealWidth: 260, maxWidth: 360)
-
-                    if let file = files.selected(selectedFileID) {
-                        FileDiffView(file: file)
-                            .id(file.diffID)
-                    }
-                }
-                .onChange(of: diff.files.map(\.diffID), initial: true) { _, ids in
-                    if !ids.contains(where: { $0 == selectedFileID }) {
-                        selectedFileID = ids.first
-                    }
-                }
-            } else {
-                ContentUnavailableView(
-                    "No Changes",
-                    systemImage: "checkmark.circle",
-                    description: Text("No git checkpoint diff was returned for this thread.")
-                )
-            }
+            InlineThreadChanges(
+                threadId: store.selectedThreadId,
+                workspaceRoot: store.workspaceRoot(for: store.selectedThreadId),
+                initialBranch: store.threadBranch(for: store.selectedThreadId),
+                checkpointDiff: store.activeDiff,
+                isLoadingCheckpoint: store.isLoadingDiff,
+                canRefresh: store.actionableSelectedThreadId != nil,
+                checkpointErrorMessage: store.diffError,
+                refreshCheckpoint: { store.refreshActiveDiff() },
+                selectedFileID: $selectedFileID,
+                initialScope: .allTurns
+            )
         }
-        .frame(minWidth: 860, minHeight: 560)
-        .onAppear { store.refreshActiveDiff() }
+        .frame(minWidth: 960, minHeight: 620)
     }
 }
 
@@ -123,11 +53,13 @@ struct DiffReviewComment: Identifiable, Hashable {
     let body: String
 }
 
-/// Live Git Working Tree + Branch Diff + Checkpoint Diff inspector with branch switcher & pull.
+/// Live Git Working Tree + Branch Diff + Per-Turn Checkpoint Diff inspector with Split/Unified view,
+/// Hide Whitespace, collapsible file tree, and branch switcher.
 struct InlineThreadChanges: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
 
+    let threadId: String?
     let workspaceRoot: String?
     let initialBranch: String?
     let checkpointDiff: FfiParsedDiff?
@@ -136,24 +68,75 @@ struct InlineThreadChanges: View {
     let checkpointErrorMessage: String?
     let refreshCheckpoint: () -> Void
     @Binding var selectedFileID: DiffFileID?
+    var initialScope: DiffScopeChoice? = nil
     var onSendReview: ((String) -> Void)? = nil
 
-    @State private var sourceMode: ChangesSourceMode = .workingTree
+    @State private var scope: DiffScopeChoice = .workingTree
+    @State private var didApplyInitialScope = false
+    @State private var checkpointTurns: [FfiCheckpointTurn] = []
+    @State private var scopedTurnDiff: FfiParsedDiff?
+    @State private var isLoadingTurnDiff = false
+    @State private var turnDiffError: String?
+    @State private var turnDiffTask: Task<Void, Never>?
     @State private var controller = LiveGitChangesController<LiveDiffPreviewResult, GitRefItem>()
     @State private var reviewComments: [DiffReviewComment] = []
+    @State private var collapsedFolderIds: Set<String> = []
+
+    @AppStorage("zxcz.diffViewStyle") private var viewStyleRaw: String = DiffViewStyle.unified.rawValue
+    @AppStorage("zxcz.diffHideWhitespace") private var hideWhitespace: Bool = false
+    @AppStorage("zxcz.diffShowFileTree") private var showFileTree: Bool = true
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+    private var viewStyle: DiffViewStyle {
+        DiffViewStyle(rawValue: viewStyleRaw) ?? .unified
+    }
+
+    private var usesCustomCheckpointFetch: Bool {
+        switch scope {
+        case .latestTurn, .turn:
+            return true
+        case .allTurns:
+            return hideWhitespace
+        case .workingTree, .branchRange:
+            return false
+        }
+    }
+
     private var activeDiff: FfiParsedDiff? {
-        sourceMode == .checkpoint ? checkpointDiff : controller.liveDiff?.parsed
+        if scope.isLiveGit {
+            return controller.liveDiff?.parsed
+        }
+        if usesCustomCheckpointFetch {
+            return scopedTurnDiff
+        }
+        return checkpointDiff
     }
+
     private var activeLoading: Bool {
-        sourceMode == .checkpoint ? isLoadingCheckpoint : controller.isLoadingLive
+        if scope.isLiveGit {
+            return controller.isLoadingLive
+        }
+        if usesCustomCheckpointFetch {
+            return isLoadingTurnDiff
+        }
+        return isLoadingCheckpoint
     }
+
     private var activeError: String? {
-        sourceMode == .checkpoint ? checkpointErrorMessage : controller.liveError
+        if scope.isLiveGit {
+            return controller.liveError
+        }
+        if usesCustomCheckpointFetch {
+            return turnDiffError
+        }
+        return checkpointErrorMessage
     }
+
     private var currentBranchLabel: String {
-        controller.gitRefs.first(where: { $0.current })?.name ?? controller.liveDiff?.headRef ?? initialBranch ?? "Git"
+        controller.gitRefs.first(where: { $0.current })?.name
+            ?? controller.liveDiff?.headRef
+            ?? initialBranch
+            ?? "Git"
     }
 
     var body: some View {
@@ -166,48 +149,14 @@ struct InlineThreadChanges: View {
             } else if let diff = activeDiff, !diff.files.isEmpty {
                 let files = DiffFileList(diff.files)
                 HSplitView {
-                    List(files.files, id: \.diffID, selection: $selectedFileID) { file in
-                        let repository = files.repositoryLabel(for: file)
-                        let fStyle = FileTypeStyle.forPath(file.path)
-                        let split = FileTypeStyle.splitPath(file.path)
-                        HStack(spacing: 7) {
-                            Image(systemName: fStyle.symbol)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(fStyle.color)
-                                .frame(width: 14)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(verbatim: split.name)
-                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                if let sub = split.directory ?? repository {
-                                    Text(verbatim: sub)
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                            Spacer(minLength: 4)
-                            if file.additions > 0 {
-                                Text("+\(file.additions)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.green)
-                            }
-                            if file.deletions > 0 {
-                                Text("-\(file.deletions)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                        .tag(file.diffID)
-                    }
-                    .listStyle(.sidebar)
-                    .scrollContentBackground(.hidden)
-                    .background(theme.bgSidebar)
-                    .frame(minWidth: 190, idealWidth: 235, maxWidth: 320)
+                    fileSidebar(files: files)
+                        .frame(minWidth: 200, idealWidth: 245, maxWidth: 340)
 
                     if let file = files.selected(selectedFileID) {
                         FileDiffView(
                             file: file,
+                            viewStyle: viewStyle,
+                            hideWhitespace: hideWhitespace,
                             comments: reviewComments.filter { $0.filePath == file.path },
                             onAddComment: onSendReview == nil ? nil : { hunkHeader, body in
                                 reviewComments.append(DiffReviewComment(filePath: file.path, hunkHeader: hunkHeader, body: body))
@@ -215,11 +164,14 @@ struct InlineThreadChanges: View {
                             onRemoveComment: { id in
                                 reviewComments.removeAll { $0.id == id }
                             }
-                        ).id(file.diffID)
+                        )
+                        .id(file.diffID)
                     }
                 }
                 .onChange(of: diff.files.map(\.diffID), initial: true) { _, ids in
-                    if !ids.contains(where: { $0 == selectedFileID }) { selectedFileID = ids.first }
+                    if !ids.contains(where: { $0 == selectedFileID }) {
+                        selectedFileID = ids.first
+                    }
                 }
             } else if let errorMessage = activeError {
                 ContentUnavailableView {
@@ -238,9 +190,7 @@ struct InlineThreadChanges: View {
                 ContentUnavailableView(
                     "No Changes",
                     systemImage: "checkmark.circle",
-                    description: Text(sourceMode == .workingTree
-                        ? "Working tree is clean."
-                        : (sourceMode == .branchRange ? "No branch diff against base ref." : "This conversation has no checkpoint diff to show."))
+                    description: Text(emptyDescription)
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -276,80 +226,69 @@ struct InlineThreadChanges: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            controller.setWorkspaceRoot(workspaceRoot)
-            if workspaceRoot == nil {
-                sourceMode = .checkpoint
+            if !didApplyInitialScope {
+                didApplyInitialScope = true
+                if let initialScope {
+                    scope = initialScope
+                } else if workspaceRoot == nil {
+                    scope = .allTurns
+                }
             }
+            controller.setWorkspaceRoot(workspaceRoot)
+            loadCheckpointTurns()
             triggerRefresh()
             loadRefsIfNeeded()
         }
         .onDisappear {
+            turnDiffTask?.cancel()
+            turnDiffTask = nil
             controller.invalidate()
         }
-        .onChange(of: sourceMode) { _, _ in
+        .onChange(of: scope) { _, _ in
             selectedFileID = nil
             triggerRefresh()
+        }
+        .onChange(of: hideWhitespace) { _, _ in
+            if !scope.isLiveGit {
+                triggerRefresh()
+            }
+        }
+        .onChange(of: threadId) { _, _ in
+            scopedTurnDiff = nil
+            turnDiffError = nil
+            checkpointTurns = []
+            loadCheckpointTurns()
+            if !scope.isLiveGit {
+                triggerRefresh()
+            }
         }
         .onChange(of: workspaceRoot) { _, updatedRoot in
             controller.setWorkspaceRoot(updatedRoot)
             selectedFileID = nil
-            if updatedRoot == nil {
-                sourceMode = .checkpoint
+            if updatedRoot == nil, scope.isLiveGit {
+                scope = .allTurns
             }
             triggerRefresh()
             loadRefsIfNeeded(force: true)
         }
     }
 
+    private var emptyDescription: String {
+        switch scope {
+        case .workingTree: return "Working tree is clean."
+        case .branchRange: return "No branch diff against base ref."
+        case .latestTurn: return "The latest completed turn recorded no checkpoint diff."
+        case .allTurns: return "This conversation has no checkpoint diff to show."
+        case .turn(let n): return "Turn \(n) recorded no file changes."
+        }
+    }
+
     private var header: some View {
         HStack(spacing: 8) {
-            Picker("Diff Source", selection: $sourceMode) {
-                ForEach(ChangesSourceMode.allCases) { mode in
-                    Text(mode.label).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .fixedSize()
-            .disabled(workspaceRoot == nil)
+            scopeMenu
 
             if let cwd = workspaceRoot {
-                Menu {
-                    let localRefs = controller.gitRefs.filter { !$0.isRemote }
-                    if localRefs.isEmpty {
-                        Text("No branches loaded")
-                    } else {
-                        ForEach(localRefs) { ref in
-                            Button {
-                                switchBranch(cwd: cwd, refName: ref.name)
-                            } label: {
-                                if ref.current {
-                                    Label(ref.name, systemImage: "checkmark")
-                                } else {
-                                    Text(ref.name)
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("Reload Branches") { loadRefsIfNeeded(force: true) }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10))
-                        Text(currentBranchLabel)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(theme.bgSubtle, in: Capsule())
-                    .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(!canRefresh || controller.isGitBusy)
+                branchMenu(cwd: cwd)
 
                 Button {
                     pullBranch(cwd: cwd)
@@ -360,11 +299,6 @@ struct InlineThreadChanges: View {
                 .buttonStyle(.borderless)
                 .disabled(!canRefresh || controller.isGitBusy)
                 .help("Git Pull")
-            } else {
-                Text("Checkout unavailable")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .help("Live Git actions are disabled because this thread's checkout path is unavailable.")
             }
 
             if let diff = activeDiff {
@@ -372,7 +306,7 @@ struct InlineThreadChanges: View {
                     .foregroundStyle(.secondary)
                 Text("+\(diff.totalAdditions)").foregroundStyle(.green)
                 Text("-\(diff.totalDeletions)").foregroundStyle(.red)
-                if diff.truncated || (controller.liveDiff?.truncated == true && sourceMode != .checkpoint) {
+                if diff.truncated || (controller.liveDiff?.truncated == true && scope.isLiveGit) {
                     Label("Partial", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                         .help("This diff is truncated.")
@@ -386,7 +320,48 @@ struct InlineThreadChanges: View {
                     .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 6)
+
+            // Unified <-> Split toggle
+            Picker("Diff Layout", selection: $viewStyleRaw) {
+                ForEach(DiffViewStyle.allCases) { style in
+                    Text(style.label).tag(style.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .help("Switch between Unified and Side-by-Side Split diff view")
+
+            Button {
+                hideWhitespace.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: hideWhitespace ? "eye.slash" : "space")
+                        .font(.system(size: 10))
+                    Text("WS")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(hideWhitespace ? theme.accent : Color.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(hideWhitespace ? theme.accent.opacity(0.14) : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(hideWhitespace ? theme.accent.opacity(0.35) : theme.borderSubtle, lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help(hideWhitespace ? "Showing diff without whitespace changes (click to include whitespace)" : "Hide whitespace-only changes")
+
+            Button {
+                showFileTree.toggle()
+            } label: {
+                Image(systemName: showFileTree ? "list.bullet.indent" : "list.bullet")
+                    .font(.system(size: 11))
+                    .foregroundStyle(showFileTree ? theme.accent : Color.secondary)
+                    .frame(width: 22, height: 20)
+            }
+            .buttonStyle(.plain)
+            .help(showFileTree ? "Switch to flat file list" : "Switch to hierarchical file tree")
 
             Button(action: triggerRefresh) {
                 Label("Refresh Changes", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
@@ -402,23 +377,345 @@ struct InlineThreadChanges: View {
         .background(theme.bgHeader)
     }
 
+    private var scopeMenu: some View {
+        Menu {
+            if workspaceRoot != nil {
+                Button {
+                    scope = .workingTree
+                } label: {
+                    scopeMenuLabel("Uncommitted (Working Tree)", active: scope == .workingTree)
+                }
+                Button {
+                    scope = .branchRange
+                } label: {
+                    scopeMenuLabel("Branch Diff", active: scope == .branchRange)
+                }
+                Divider()
+            }
+
+            Button {
+                scope = .allTurns
+            } label: {
+                scopeMenuLabel("All Thread Turns", active: scope == .allTurns)
+            }
+
+            if !checkpointTurns.isEmpty {
+                Button {
+                    scope = .latestTurn
+                } label: {
+                    let latest = checkpointTurns.last?.turnCount ?? 0
+                    scopeMenuLabel("Latest Turn (Turn \(latest))", active: scope == .latestTurn)
+                }
+
+                Divider()
+
+                ForEach(checkpointTurns.reversed(), id: \.turnCount) { turn in
+                    let label = turn.promptPreview.map { "Turn \(turn.turnCount) — \($0)" } ?? "Turn \(turn.turnCount)"
+                    Button {
+                        scope = .turn(turn.turnCount)
+                    } label: {
+                        scopeMenuLabel(label, active: scope == .turn(turn.turnCount))
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: scope.isLiveGit ? "point.3.connected.trianglepath.dotted" : "clock.arrow.circlepath")
+                    .font(.system(size: 10))
+                Text(scope.shortLabel)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Select diff scope (Uncommitted, Branch, Latest Turn, or a specific Turn)")
+    }
+
+    @ViewBuilder
+    private func scopeMenuLabel(_ title: String, active: Bool) -> some View {
+        if active {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
+    }
+
+    private func branchMenu(cwd: String) -> some View {
+        Menu {
+            let localRefs = controller.gitRefs.filter { !$0.isRemote }
+            if localRefs.isEmpty {
+                Text("No branches loaded")
+            } else {
+                ForEach(localRefs) { ref in
+                    Button {
+                        switchBranch(cwd: cwd, refName: ref.name)
+                    } label: {
+                        if ref.current {
+                            Label(ref.name, systemImage: "checkmark")
+                        } else {
+                            Text(ref.name)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Reload Branches") { loadRefsIfNeeded(force: true) }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10))
+                Text(currentBranchLabel)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(theme.bgSubtle, in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!canRefresh || controller.isGitBusy)
+    }
+
+    @ViewBuilder
+    private func fileSidebar(files: DiffFileList) -> some View {
+        if showFileTree {
+            let inputs = files.files.map { file in
+                DiffFileTreeInput(
+                    id: file.diffID,
+                    path: file.path,
+                    repository: files.repositoryLabel(for: file),
+                    additions: file.additions,
+                    deletions: file.deletions
+                )
+            }
+            let tree = DiffFileTreeBuilder.build(inputs)
+            let rows = DiffFileTreeBuilder.flatten(tree, collapsedFolderIds: collapsedFolderIds)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(rows) { row in
+                        switch row.kind {
+                        case .folder(let folderId, let fileCount, let isCollapsed):
+                            Button {
+                                if isCollapsed {
+                                    collapsedFolderIds.remove(folderId)
+                                } else {
+                                    collapsedFolderIds.insert(folderId)
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 10)
+                                    Image(systemName: isCollapsed ? "folder.fill" : "folder.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(theme.folderBlue)
+                                    Text(verbatim: row.name)
+                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Text("\(fileCount)")
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.leading, CGFloat(row.depth) * 12 + 8)
+                                .padding(.trailing, 8)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                        case .file(let fileId, let fullPath, _, let additions, let deletions):
+                            let selected = selectedFileID == fileId
+                            let fStyle = FileTypeStyle.forPath(fullPath)
+                            Button {
+                                selectedFileID = fileId
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: fStyle.symbol)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(fStyle.color)
+                                        .frame(width: 14)
+                                    Text(verbatim: row.name)
+                                        .font(.system(size: 12, weight: selected ? .semibold : .regular, design: .monospaced))
+                                        .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.88))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    if additions > 0 {
+                                        Text("+\(additions)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.green)
+                                    }
+                                    if deletions > 0 {
+                                        Text("-\(deletions)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.red)
+                                    }
+                                }
+                                .padding(.leading, CGFloat(row.depth) * 12 + 12)
+                                .padding(.trailing, 8)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    selected ? theme.accent.opacity(0.16) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(fullPath)
+                        }
+                    }
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 4)
+            }
+            .background(theme.bgSidebar)
+        } else {
+            List(files.files, id: \.diffID, selection: $selectedFileID) { file in
+                let repository = files.repositoryLabel(for: file)
+                let fStyle = FileTypeStyle.forPath(file.path)
+                let split = FileTypeStyle.splitPath(file.path)
+                HStack(spacing: 7) {
+                    Image(systemName: fStyle.symbol)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(fStyle.color)
+                        .frame(width: 14)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(verbatim: split.name)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        if let sub = split.directory ?? repository {
+                            Text(verbatim: sub)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                    Spacer(minLength: 4)
+                    if file.additions > 0 {
+                        Text("+\(file.additions)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.green)
+                    }
+                    if file.deletions > 0 {
+                        Text("-\(file.deletions)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.red)
+                    }
+                }
+                .tag(file.diffID)
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .background(theme.bgSidebar)
+        }
+    }
+
+    private func loadCheckpointTurns() {
+        guard let tid = threadId else {
+            checkpointTurns = []
+            return
+        }
+        let envId = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        Task {
+            let turns = await store.fetchCheckpointTurns(for: tid, environmentId: envId, on: generation)
+            guard store.connectionGeneration == generation, threadId == tid else { return }
+            checkpointTurns = turns
+            if case .turn(let selectedTurn) = scope,
+               !turns.contains(where: { $0.turnCount == selectedTurn }) {
+                scope = .allTurns
+            }
+        }
+    }
+
     private func triggerRefresh() {
-        if sourceMode == .checkpoint {
-            controller.cancelLiveDiff()
+        turnDiffTask?.cancel()
+        turnDiffTask = nil
+
+        if let kind = scope.liveSourceKind {
+            guard workspaceRoot != nil else { return }
+            let envId = store.activeProfile?.environmentId
+            let generation = store.connectionGeneration
+            controller.refreshLiveDiff(sourceKind: kind) { cwd, sourceKind in
+                try await store.fetchLiveGitDiff(
+                    cwd: cwd,
+                    sourceKind: sourceKind,
+                    environmentId: envId,
+                    on: generation
+                )
+            }
+            return
+        }
+
+        controller.cancelLiveDiff()
+        loadCheckpointTurns()
+
+        if !usesCustomCheckpointFetch {
             refreshCheckpoint()
             return
         }
-        guard workspaceRoot != nil else { return }
-        let kind = sourceMode.rawValue
+
+        guard let tid = threadId else {
+            scopedTurnDiff = nil
+            turnDiffError = nil
+            return
+        }
         let envId = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
-        controller.refreshLiveDiff(sourceKind: kind) { cwd, sourceKind in
-            try await store.fetchLiveGitDiff(
-                cwd: cwd,
-                sourceKind: sourceKind,
-                environmentId: envId,
-                on: generation
-            )
+        let requestedScope = scope
+        let ignoreWS = hideWhitespace
+        isLoadingTurnDiff = true
+        turnDiffError = nil
+
+        turnDiffTask = Task {
+            do {
+                let turns = await store.fetchCheckpointTurns(for: tid, environmentId: envId, on: generation)
+                guard !Task.isCancelled, store.connectionGeneration == generation else { return }
+                checkpointTurns = turns
+
+                let parsed: FfiParsedDiff?
+                if let range = requestedScope.turnRange(availableTurns: turns.map(\.turnCount)) {
+                    parsed = try await store.fetchTurnDiff(
+                        threadId: tid,
+                        fromTurnCount: range.from,
+                        toTurnCount: range.to,
+                        ignoreWhitespace: ignoreWS,
+                        environmentId: envId,
+                        on: generation
+                    )
+                } else {
+                    parsed = try await store.fetchFullThreadDiff(
+                        threadId: tid,
+                        ignoreWhitespace: ignoreWS,
+                        environmentId: envId,
+                        on: generation
+                    )
+                }
+                guard !Task.isCancelled, store.connectionGeneration == generation, scope == requestedScope else { return }
+                scopedTurnDiff = parsed
+                isLoadingTurnDiff = false
+            } catch is CancellationError {
+                isLoadingTurnDiff = false
+            } catch {
+                guard !Task.isCancelled, store.connectionGeneration == generation, scope == requestedScope else { return }
+                turnDiffError = error.localizedDescription
+                scopedTurnDiff = nil
+                isLoadingTurnDiff = false
+            }
         }
     }
 
@@ -466,6 +763,7 @@ struct InlineThreadChanges: View {
             }
         )
     }
+
     private func formatReviewMarkdown(_ comments: [DiffReviewComment]) -> String {
         var lines: [String] = ["Please address the following diff review comments:"]
         var seenFiles: [String] = []
@@ -483,8 +781,22 @@ struct InlineThreadChanges: View {
     }
 }
 
+private extension FfiDiffLine {
+    var pairInput: DiffLineInput {
+        let mappedKind: DiffLineInput.Kind
+        switch kind {
+        case .added: mappedKind = .added
+        case .removed: mappedKind = .removed
+        case .context: mappedKind = .context
+        }
+        return DiffLineInput(kind: mappedKind, oldLine: oldLine, newLine: newLine, text: text)
+    }
+}
+
 private struct FileDiffView: View {
     let incomingFile: FfiDiffFile
+    let viewStyle: DiffViewStyle
+    let hideWhitespace: Bool
     let comments: [DiffReviewComment]
     let onAddComment: ((String, String) -> Void)?
     let onRemoveComment: ((UUID) -> Void)?
@@ -495,11 +807,15 @@ private struct FileDiffView: View {
 
     init(
         file: FfiDiffFile,
+        viewStyle: DiffViewStyle = .unified,
+        hideWhitespace: Bool = false,
         comments: [DiffReviewComment] = [],
         onAddComment: ((String, String) -> Void)? = nil,
         onRemoveComment: ((UUID) -> Void)? = nil
     ) {
         incomingFile = file
+        self.viewStyle = viewStyle
+        self.hideWhitespace = hideWhitespace
         self.comments = comments
         self.onAddComment = onAddComment
         self.onRemoveComment = onRemoveComment
@@ -519,6 +835,11 @@ private struct FileDiffView: View {
                     } else {
                         Text("No text changes")
                     }
+                    Text(verbatim: file.path)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
                     Spacer()
                     Button {
                         show(navigation.previous, revision: revision, using: reader)
@@ -539,7 +860,7 @@ private struct FileDiffView: View {
                 .padding(.vertical, 6)
                 Divider()
 
-                ScrollView([.vertical, .horizontal]) {
+                ScrollView(viewStyle == .split ? [.vertical] : [.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if file.isBinary {
                             Text("Binary file changed (\(file.path))")
@@ -581,7 +902,6 @@ private struct FileDiffView: View {
                                 .accessibilityFocused($focusedHeading, equals: location)
                                 .id(location)
                                 .onChange(of: review.pendingFocus, initial: true) { _, pending in
-                                    // A distant heading cannot receive VoiceOver focus until the lazy stack mounts it.
                                     if pending == location, review.takeFocus(for: location, revision: revision) {
                                         focusedHeading = location
                                     }
@@ -656,10 +976,19 @@ private struct FileDiffView: View {
                                     .background(Color.secondary.opacity(0.06))
                                 }
 
-                                DiffHunkLinesView(
-                                    hunk: hunk,
-                                    language: FileTypeStyle.forPath(file.path).language
-                                )
+                                if viewStyle == .split {
+                                    SplitDiffHunkLinesView(
+                                        hunk: hunk,
+                                        language: FileTypeStyle.forPath(file.path).language,
+                                        hideWhitespace: hideWhitespace
+                                    )
+                                } else {
+                                    DiffHunkLinesView(
+                                        hunk: hunk,
+                                        language: FileTypeStyle.forPath(file.path).language,
+                                        hideWhitespace: hideWhitespace
+                                    )
+                                }
                             }
                         }
                     }
@@ -703,16 +1032,29 @@ private struct DiffHunkTaskKey: Equatable {
 private struct DiffHunkLinesView: View {
     let hunk: FfiDiffHunk
     let language: String?
+    let hideWhitespace: Bool
     @Environment(\.colorScheme) private var colorScheme
     @State private var highlightedLines: [AttributedString]?
+    @State private var expandedLargeHunk = false
+
+    private static let initialLineCap = 450
 
     private var taskKey: DiffHunkTaskKey {
         DiffHunkTaskKey(lines: hunk.lines, language: language, isDark: colorScheme == .dark)
     }
 
+    private var mutedIndices: Set<Int> {
+        guard hideWhitespace else { return [] }
+        return DiffSplitPairer.whitespaceMutedUnifiedIndices(hunk.lines.map(\.pairInput))
+    }
+
     var body: some View {
+        let total = hunk.lines.count
+        let visibleCount = (expandedLargeHunk || total <= Self.initialLineCap) ? total : Self.initialLineCap
+        let muted = mutedIndices
         LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(hunk.lines.enumerated()), id: \.offset) { index, line in
+            ForEach(0..<visibleCount, id: \.self) { index in
+                let line = hunk.lines[index]
                 let preHighlighted: AttributedString? = {
                     if let lines = highlightedLines, index < lines.count {
                         return lines[index]
@@ -723,11 +1065,25 @@ private struct DiffHunkLinesView: View {
                         colorScheme: colorScheme
                     )
                 }()
-                DiffLineRowView(line: line, highlightedText: preHighlighted)
+                DiffLineRowView(
+                    line: line,
+                    highlightedText: preHighlighted,
+                    isWhitespaceMuted: muted.contains(index)
+                )
+            }
+            if visibleCount < total {
+                Button("Show remaining \(total - visibleCount) lines…") {
+                    expandedLargeHunk = true
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
             }
         }
         .task(id: taskKey) {
-            let texts = hunk.lines.map(\.text)
+            let texts = hunk.lines.prefix(expandedLargeHunk ? hunk.lines.count : Self.initialLineCap).map(\.text)
             let lang = language
             let scheme = colorScheme
             let computed = await Task.detached(priority: .userInitiated) {
@@ -739,9 +1095,112 @@ private struct DiffHunkLinesView: View {
     }
 }
 
+private struct SplitDiffHunkLinesView: View {
+    let hunk: FfiDiffHunk
+    let language: String?
+    let hideWhitespace: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var highlightedLines: [AttributedString]?
+    @State private var expandedLargeHunk = false
+
+    private static let initialRowCap = 350
+
+    private var taskKey: DiffHunkTaskKey {
+        DiffHunkTaskKey(lines: hunk.lines, language: language, isDark: colorScheme == .dark)
+    }
+
+    var body: some View {
+        let pairedRows = DiffSplitPairer.pair(hunk.lines.map(\.pairInput), hideWhitespace: hideWhitespace)
+        let visibleCount = (expandedLargeHunk || pairedRows.count <= Self.initialRowCap) ? pairedRows.count : Self.initialRowCap
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(0..<visibleCount, id: \.self) { idx in
+                let row = pairedRows[idx]
+                HStack(spacing: 0) {
+                    splitCellView(row.left, sidePrefix: row.left.kind == .removed ? "-" : " ")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider().opacity(0.5)
+                    splitCellView(row.right, sidePrefix: row.right.kind == .added ? "+" : " ")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if visibleCount < pairedRows.count {
+                Button("Show remaining \(pairedRows.count - visibleCount) split rows…") {
+                    expandedLargeHunk = true
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+        }
+        .task(id: taskKey) {
+            let texts = hunk.lines.prefix(expandedLargeHunk ? hunk.lines.count : Self.initialRowCap * 2).map(\.text)
+            let lang = language
+            let scheme = colorScheme
+            let computed = await Task.detached(priority: .userInitiated) {
+                texts.map { CodeSyntaxHighlighter.highlight($0, language: lang, colorScheme: scheme) }
+            }.value
+            guard !Task.isCancelled else { return }
+            highlightedLines = computed
+        }
+    }
+
+    private func highlighted(for cell: DiffSplitCell) -> AttributedString? {
+        guard cell.kind != .empty else { return nil }
+        if let src = cell.sourceIndex, let lines = highlightedLines, src < lines.count {
+            return lines[src]
+        }
+        return CodeSyntaxHighlighter.cachedHighlight(cell.text, language: language, colorScheme: colorScheme)
+    }
+
+    @ViewBuilder
+    private func splitCellView(_ cell: DiffSplitCell, sidePrefix: String) -> some View {
+        let bg: Color = {
+            switch cell.kind {
+            case .added: return .green.opacity(0.12)
+            case .removed: return .red.opacity(0.12)
+            case .empty: return .secondary.opacity(0.04)
+            case .context, .whitespaceMuted: return .clear
+            }
+        }()
+        let prefixColor: Color = {
+            switch cell.kind {
+            case .added: return .green
+            case .removed: return .red
+            case .context, .whitespaceMuted, .empty: return .secondary
+            }
+        }()
+        HStack(alignment: .top, spacing: 6) {
+            Text(cell.lineNumber.map(String.init) ?? "")
+                .frame(width: 36, alignment: .trailing)
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+            Text(sidePrefix)
+                .foregroundStyle(prefixColor)
+                .accessibilityHidden(true)
+            Group {
+                if let attr = highlighted(for: cell) {
+                    Text(attr)
+                } else {
+                    Text(verbatim: cell.text)
+                }
+            }
+            .opacity(cell.kind == .whitespaceMuted ? 0.55 : 1.0)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.system(size: 11.5, design: .monospaced))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 1.5)
+        .background(bg)
+    }
+}
+
 private struct DiffLineRowView: View {
     let line: FfiDiffLine
     let highlightedText: AttributedString?
+    var isWhitespaceMuted: Bool = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -763,8 +1222,9 @@ private struct DiffLineRowView: View {
                     Text(verbatim: line.text)
                 }
             }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityLabel(Text(verbatim: line.spokenDescription))
+            .opacity(isWhitespaceMuted ? 0.55 : 1.0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel(Text(verbatim: line.spokenDescription))
         }
         .font(.system(size: 12, design: .monospaced))
         .padding(.horizontal, 10)
@@ -773,6 +1233,7 @@ private struct DiffLineRowView: View {
     }
 
     private var prefix: String {
+        if isWhitespaceMuted { return "·" }
         switch line.kind {
         case .added: return "+"
         case .removed: return "-"
@@ -781,6 +1242,7 @@ private struct DiffLineRowView: View {
     }
 
     private var prefixColor: Color {
+        if isWhitespaceMuted { return .secondary }
         switch line.kind {
         case .added: return .green
         case .removed: return .red
@@ -789,6 +1251,7 @@ private struct DiffLineRowView: View {
     }
 
     private var background: Color {
+        if isWhitespaceMuted { return .clear }
         switch line.kind {
         case .added: return .green.opacity(0.12)
         case .removed: return .red.opacity(0.12)

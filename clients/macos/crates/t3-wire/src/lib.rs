@@ -1137,10 +1137,39 @@ pub fn launch_thread_payload(
 }
 
 pub fn get_full_thread_diff_payload(thread_id: &str, to_turn_count: u64) -> Value {
-    serde_json::json!({
+    get_full_thread_diff_payload_with_options(thread_id, to_turn_count, false)
+}
+
+pub fn get_full_thread_diff_payload_with_options(
+    thread_id: &str,
+    to_turn_count: u64,
+    ignore_whitespace: bool,
+) -> Value {
+    let mut obj = serde_json::json!({
         "threadId": thread_id,
         "toTurnCount": to_turn_count,
-    })
+    });
+    if ignore_whitespace {
+        obj["ignoreWhitespace"] = Value::Bool(true);
+    }
+    obj
+}
+
+pub fn get_turn_diff_payload(
+    thread_id: &str,
+    from_turn_count: u64,
+    to_turn_count: u64,
+    ignore_whitespace: bool,
+) -> Value {
+    let mut obj = serde_json::json!({
+        "threadId": thread_id,
+        "fromTurnCount": from_turn_count,
+        "toTurnCount": to_turn_count,
+    });
+    if ignore_whitespace {
+        obj["ignoreWhitespace"] = Value::Bool(true);
+    }
+    obj
 }
 
 pub fn optimization_proposals_list_payload(
@@ -1243,6 +1272,22 @@ mod tests {
         let json = serde_json::to_string(&input).unwrap();
         assert!(!json.contains("afterSequence"));
         assert!(json.contains("\"requestCompletionMarker\":true"));
+    }
+
+    #[test]
+    fn builds_turn_and_full_thread_diff_payloads_with_whitespace_option() {
+        let turn_plain = get_turn_diff_payload("t-1", 1, 2, false);
+        assert_eq!(turn_plain["threadId"], "t-1");
+        assert_eq!(turn_plain["fromTurnCount"], 1);
+        assert_eq!(turn_plain["toTurnCount"], 2);
+        assert!(turn_plain.get("ignoreWhitespace").is_none());
+
+        let turn_ws = get_turn_diff_payload("t-1", 2, 3, true);
+        assert_eq!(turn_ws["ignoreWhitespace"], true);
+
+        let full_ws = get_full_thread_diff_payload_with_options("t-1", 3, true);
+        assert_eq!(full_ws["toTurnCount"], 3);
+        assert_eq!(full_ws["ignoreWhitespace"], true);
     }
 
     #[test]

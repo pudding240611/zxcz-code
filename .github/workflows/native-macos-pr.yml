@@ -65,6 +65,9 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Diff/DiffHunkNavigation.swift \
             Tests/DiffHunkNavigation/main.swift -o "$RUNNER_TEMP/diff-hunk-check"
           "$RUNNER_TEMP/diff-hunk-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Diff/DiffPresentationLogic.swift \
+            Tests/DiffPresentation/main.swift -o "$RUNNER_TEMP/diff-presentation-check"
+          "$RUNNER_TEMP/diff-presentation-check"
           swiftc -swift-version 5 Sources/ZxczMac/Diff/ThreadCheckoutResolver.swift \
             Tests/ThreadCheckoutResolver/main.swift -o "$RUNNER_TEMP/thread-checkout-check"
           "$RUNNER_TEMP/thread-checkout-check"
