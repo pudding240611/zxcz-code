@@ -440,8 +440,8 @@ describe("CommandPalette open intents", () => {
       updatedAt: "2026-07-28T10:01:00.000Z",
     };
     const registry = AtomRegistry.make();
-    const detailStatusAtom = Atom.make<OrchestrationV2RemoteStopStatus | null | undefined>(
-      unknownStatus,
+    const detailStatusAtom = Atom.keepAlive(
+      Atom.make<OrchestrationV2RemoteStopStatus | null | undefined>(unknownStatus),
     );
     using _remoteStopAtom = vi
       .spyOn(environmentThreadDetails, "remoteStopStatusAtom")
