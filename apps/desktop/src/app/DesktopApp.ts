@@ -43,6 +43,7 @@ import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { preferredZxczEnvValue } from "@t3tools/shared/zxczEnv";
 import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
 
@@ -78,7 +79,7 @@ export class DesktopDevelopmentBackendPortRequiredError extends Schema.TaggedErr
   {},
 ) {
   override get message(): string {
-    return "T3CODE_PORT is required in desktop development.";
+    return "ZXCZ_PORT (or T3CODE_PORT) is required in desktop development.";
   }
 }
 
@@ -175,23 +176,28 @@ const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(
 
 // Spawns the local backend as soon as the protocol, IPC, and legacy storage that every window needs exist.
 /**
- * The server reads T3CODE_FEATURE_FLAGS once at start, from the value cached at the last
- * discovery. When the login shell now sets different flags, restart it so they apply.
+ * The server reads ZXCZ_FEATURE_FLAGS / T3CODE_FEATURE_FLAGS once at start, from the value cached
+ * at the last discovery. When the login shell now sets different flags, restart it so they apply.
  */
 const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange")(function* (
   backend: DesktopBackendManager.DesktopBackendInstance,
 ) {
   const state = yield* DesktopState.DesktopState;
   const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
-  let startedWith = (yield* HostProcess.Environment).T3CODE_FEATURE_FLAGS;
+  const readFeatureFlags = (env: Readonly<Record<string, string | null | undefined>>) =>
+    preferredZxczEnvValue(
+      env.ZXCZ_FEATURE_FLAGS ?? undefined,
+      env.T3CODE_FEATURE_FLAGS ?? undefined,
+    );
+  let startedWith = readFeatureFlags(yield* HostProcess.Environment);
   yield* shellEnvironment.updates.pipe(
     Stream.filter((snapshot) => snapshot.discovered),
     Stream.runForEach(
       Effect.fnUntraced(function* (snapshot) {
-        const flags = snapshot.environment.T3CODE_FEATURE_FLAGS ?? undefined;
+        const flags = readFeatureFlags(snapshot.environment);
         if (flags === startedWith || (yield* Ref.get(state.quitting))) return;
         startedWith = flags;
-        yield* logBootstrapInfo("restarting backend for changed T3CODE_FEATURE_FLAGS");
+        yield* logBootstrapInfo("restarting backend for changed feature flags");
         yield* backend.stop();
         yield* backend.start;
       }),

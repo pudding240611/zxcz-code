@@ -1155,4 +1155,38 @@ describe("DesktopShellEnvironment", () => {
       assert.equal(env.XDG_SESSION_TYPE, "wayland");
     }),
   );
+
+  it.effect(
+    "hydrates ZXCZ_* and T3CODE_* shell vars with ZXCZ_* precedence, blank fallback, and inherited protection",
+    () =>
+      Effect.gen(function* () {
+        const env: NodeJS.ProcessEnv = {
+          SHELL: "/bin/zsh",
+          PATH: "/usr/bin",
+          T3CODE_RELEASE_BASE_URL: "https://inherited.example",
+        };
+
+        yield* runShellEnvironment({
+          env,
+          platform: "darwin",
+          handler: () =>
+            envOutput({
+              PATH: "/opt/homebrew/bin:/usr/bin",
+              ZXCZ_FEATURE_FLAGS: "new_flag",
+              T3CODE_FEATURE_FLAGS: "old_flag",
+              ZXCZ_TELEMETRY_ENABLED: "   ",
+              T3CODE_TELEMETRY_ENABLED: "false",
+              ZXCZ_RELEASE_BASE_URL: "https://shell.example",
+            }),
+        });
+
+        assert.equal(env.ZXCZ_FEATURE_FLAGS, "new_flag");
+        assert.equal(env.T3CODE_FEATURE_FLAGS, "new_flag");
+        assert.equal(env.ZXCZ_TELEMETRY_ENABLED, "false");
+        assert.equal(env.T3CODE_TELEMETRY_ENABLED, "false");
+        // Shell ZXCZ_* must not shadow an inherited T3CODE_* setting.
+        assert.isUndefined(env.ZXCZ_RELEASE_BASE_URL);
+        assert.equal(env.T3CODE_RELEASE_BASE_URL, "https://inherited.example");
+      }),
+  );
 });

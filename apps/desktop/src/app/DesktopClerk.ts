@@ -18,6 +18,7 @@ import { promptLinkAppPath, promptLinkDeepLink } from "@t3tools/shared/promptLin
 import { readPairingAppLink } from "@t3tools/shared/remote";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
+import { zxczConfig } from "@t3tools/shared/zxczEnv";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -106,7 +107,7 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const hostedAppUrl =
     Option.getOrUndefined(
-      yield* Config.String("T3CODE_HOSTED_APP_URL").pipe(Effect.option),
+      yield* zxczConfig("HOSTED_APP_URL", Config.String).pipe(Effect.option),
     )?.trim() || undefined;
 
   // Must not yield: the bridge registers a scheme Electron rejects once ready.

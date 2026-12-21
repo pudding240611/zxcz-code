@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as FeatureFlags from "./FeatureFlags.ts";
+import * as HostProcess from "./HostProcess.ts";
 
 it.effect("resolves T3CODE_FEATURE_FLAGS lists", () =>
   Effect.gen(function* () {
@@ -28,4 +29,30 @@ it.effect("resolves T3CODE_FEATURE_FLAGS lists", () =>
       });
     }
   }),
+);
+
+it.effect(
+  "FeatureFlags.layer prefers nonblank ZXCZ_FEATURE_FLAGS and falls back to T3CODE_FEATURE_FLAGS",
+  () =>
+    Effect.gen(function* () {
+      const fromZxcz = yield* FeatureFlags.FeatureFlags.pipe(
+        Effect.provide(FeatureFlags.layer),
+        Effect.provideService(HostProcess.Environment, {
+          ZXCZ_FEATURE_FLAGS: "secret_providers",
+          T3CODE_FEATURE_FLAGS: "tanstack_source",
+        }),
+      );
+      assert.isTrue(fromZxcz.secretProviders);
+      assert.isFalse(fromZxcz.tanstackSource);
+
+      const fromFallback = yield* FeatureFlags.FeatureFlags.pipe(
+        Effect.provide(FeatureFlags.layer),
+        Effect.provideService(HostProcess.Environment, {
+          ZXCZ_FEATURE_FLAGS: " \t ",
+          T3CODE_FEATURE_FLAGS: "tanstack_source",
+        }),
+      );
+      assert.isFalse(fromFallback.secretProviders);
+      assert.isTrue(fromFallback.tanstackSource);
+    }),
 );
