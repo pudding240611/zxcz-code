@@ -1393,7 +1393,7 @@
   "4aeadf219a407b1e": "Den här länken pekar på en pull request som zxcz Code inte kan läsa.",
   "df1915cc1c939ef9": "Den här länken har ingen prompt.",
   "8003a27bc58d2daa": "Den här länken pekar på ett repo som zxcz Code inte kan läsa.",
-  "207267a58d3542ba": "När du stoppar skickar {environment} inspelningen till OpenRouter. OpenRouter väljer vem som kör din modell. T3 begär att ingen data sparas; ditt OpenRouter-konto kan tillåta lagring av säkerhetsskäl.",
+  "8c3ad64973bd0179": "När du stoppar skickar {environment} inspelningen till OpenRouter. OpenRouter väljer vem som kör din modell. zxcz Code begär att ingen data sparas; ditt OpenRouter-konto kan tillåta lagring av säkerhetsskäl.",
   "0b84bfc6240a8b7f": "När du stoppar skickar {environment} din inspelning och ordlistehints, inklusive projektnamn, till din anpassade transkriberingsslutpunkt.",
   "81b64c298285297c": "När du stoppar skickar {environment} din inspelning och dina ordförrådstips, inklusive projektnamn, till {provider}.",
   "615ce9f2edf7208f": "Länka en pull request",
@@ -2387,6 +2387,8 @@
   "b550d04490078bda": "Agenter här kan sedan starta, skicka meddelanden till och vänta på trådar på varje dator du väljer. Varje länk visas under Auktoriserade klienter i den datorns Delning och åtkomst, där den kan återkallas.",
   "c2553b323479499a": "Den här appen känner inte till några andra datorer. Lägg först till dem under Miljöer.",
   "03860d65c4052ab5": "Kontrollerar vilka datorer som redan är länkade…",
+  "2595c662f9daa600": "Glöm {title}",
+  "20ffe8337f8f30ba": "Glöm",
   "a81dc81a4cea9a24": "Länkad från {environment}",
   "33386c89f3b07fea": "Har gått ut. Länka den igen med en ny parkopplingskod.",
   "13d91e967cd9065c": "Svarar inte just nu.",
@@ -4181,7 +4183,6 @@
   "ed72aea6c71f7f6d": "Röstinmatning använder den första anslutna mikrofonen i listan. En trådbunden mikrofon eller Bluetooth-mikrofon läggs till med namn första gången du dikterar med den ansluten; fram till dess hamnar den under Annan. Svep åt vänster på en namngiven mikrofon för att glömma den.",
   "49295375b18e1eaa": "{title}, {kind}, {position} av {count}",
   "ae4287de15deb58a": "Glöm",
-  "2595c662f9daa600": "Glöm {title}",
   "a71ffae963a09dca": "Välj en inställning",
   "f0e853acd2006d53": "Länkade miljöer",
   "0b83813eb16a9bc0": "Låt agenter på en dator arbeta på dina andra datorer, och deras på den. Aktivera det på varje dator. När det är av startar inget nytt via en länk; pågående uppgifter slutförs.",
@@ -6085,6 +6086,5 @@
   "ad208e3e32c85029": "Dölj alla",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Verktygsanrop i chatten",
-  "8d545d54c0a9e950": "Dölj kommandon, redigeringar och sökningar som agenter kör. Dölj lyckade behåller misslyckanden. Zen visar bara slutliga svar. Godkännanden, frågor och fel visas alltid.",
-  "20ffe8337f8f30ba": "Glöm"
+  "8d545d54c0a9e950": "Dölj kommandon, redigeringar och sökningar som agenter kör. Dölj lyckade behåller misslyckanden. Zen visar bara slutliga svar. Godkännanden, frågor och fel visas alltid."
 }
