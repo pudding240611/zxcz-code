@@ -1,4 +1,4 @@
-import { resolveStorage, type StateStorage } from "./storage";
+import type { StateStorage } from "./storage";
 
 const ZXCZ_STORAGE_PREFIX = "zxcz:";
 const LEGACY_T3CODE_STORAGE_PREFIX = "t3code:";
@@ -84,11 +84,33 @@ function safeLocalStorage(): Storage | undefined {
   return undefined;
 }
 
+function resolveBaseStorage(storage: Partial<StateStorage> | null | undefined): StateStorage {
+  if (
+    storage !== null &&
+    storage !== undefined &&
+    typeof storage.getItem === "function" &&
+    typeof storage.setItem === "function" &&
+    typeof storage.removeItem === "function"
+  ) {
+    return storage as StateStorage;
+  }
+  const store = new Map<string, string>();
+  return {
+    getItem: (name) => store.get(name) ?? null,
+    setItem: (name, value) => {
+      store.set(name, value);
+    },
+    removeItem: (name) => {
+      store.delete(name);
+    },
+  };
+}
+
 export function createMigratedZustandStorage(
   legacyKeyMap: Readonly<Record<string, ReadonlyArray<string>>> = {},
   storage?: Partial<StateStorage> | null,
 ): StateStorage {
-  const base = resolveStorage(storage === undefined ? safeLocalStorage() : storage);
+  const base = resolveBaseStorage(storage === undefined ? safeLocalStorage() : storage);
   const keysFor = (name: string): ReadonlyArray<string> =>
     Object.hasOwn(legacyKeyMap, name) ? legacyKeyMap[name]! : defaultLegacyStorageKeys(name);
   const sync: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
