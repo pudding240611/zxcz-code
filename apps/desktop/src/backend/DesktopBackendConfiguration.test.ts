@@ -1132,4 +1132,43 @@ describe("DesktopBackendConfiguration", () => {
       await runtime.dispose();
     }
   });
+
+  it.effect(
+    "resolvePrimary dual-forwards canonical-only ZXCZ_* and blank-fallback T3CODE_* paired vars",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-backend-config-test-",
+        });
+
+        yield* Effect.gen(function* () {
+          const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+          const config = yield* configuration.resolvePrimary;
+
+          assert.equal(config.env.ZXCZ_FEATURE_FLAGS, "secret_providers");
+          assert.equal(config.env.T3CODE_FEATURE_FLAGS, "secret_providers");
+          assert.equal(config.env.ZXCZ_TELEMETRY_ENABLED, "0");
+          assert.equal(config.env.T3CODE_TELEMETRY_ENABLED, "0");
+          assert.equal(config.env.ZXCZ_RELEASE_BASE_URL, "https://releases.example.com");
+          assert.equal(config.env.T3CODE_RELEASE_BASE_URL, "https://releases.example.com");
+        }).pipe(
+          Effect.provide(
+            layerBackendConfiguration().pipe(
+              Layer.provideMerge(layerServerExposure),
+              Layer.provideMerge(DesktopAppSettings.layerTest()),
+              Layer.provideMerge(DesktopWslServerTree.layerTest()),
+              Layer.provideMerge(DesktopWslEnvironment.layerTest()),
+              Layer.provideMerge(layerEnvironment(baseDir)),
+            ),
+          ),
+          Effect.provideService(HostProcess.Environment, {
+            ZXCZ_FEATURE_FLAGS: "secret_providers",
+            ZXCZ_TELEMETRY_ENABLED: " \t ",
+            T3CODE_TELEMETRY_ENABLED: "0",
+            ZXCZ_RELEASE_BASE_URL: "https://releases.example.com",
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
 });

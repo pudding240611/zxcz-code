@@ -190,7 +190,7 @@ describe("renderCliShim", () => {
     expect(zxczWinsOut).toContain("home=/zxcz-home");
     expect(zxczWinsOut).toContain("zxcz_home=/zxcz-home");
     const blankFallbackOut = run(shim, [], {
-      ZXCZ_HOME: "   ",
+      ZXCZ_HOME: "  \t ",
       T3CODE_HOME: "/elsewhere",
     }).stdout;
     expect(blankFallbackOut).toContain("home=/elsewhere");
@@ -236,6 +236,9 @@ describe("renderCliShim", () => {
     expect(bare).toEqual([]);
     expect(lines).toContain('set "ZXCZ_CLI_PATH=C:\\Users\\José\\.t3\\bin\\t3.cmd"');
     expect(lines).toContain('set "T3CODE_CLI_PATH=C:\\Users\\José\\.t3\\bin\\t3.cmd"');
+    expect(lines).toContain('if defined T3CODE_HOME set "t3_check=%T3CODE_HOME: =%"');
+    expect(lines).toContain('if defined t3_check set "t3_check=%t3_check:\t=%"');
+    expect(lines).toContain('if defined ZXCZ_HOME set "t3_check=%ZXCZ_HOME: =%"');
     expect(lines).toContain('set "ZXCZ_HOME=%t3_home%"');
     expect(lines).toContain('set "T3CODE_HOME=%t3_home%"');
     expect(lines).toContain('set "ZXCZ_DESKTOP_CLI_LAUNCHER=1"');

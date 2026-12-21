@@ -139,8 +139,28 @@ const nodeBinDirOf = (nodePath: string): string => {
   return lastSlash > 0 ? nodePath.slice(0, lastSlash) : "/usr/bin";
 };
 
-const backendChildEnvPatch = (): Record<string, string | undefined> =>
-  Object.fromEntries(DESKTOP_BACKEND_ENV_NAMES.map((name) => [name, undefined]));
+const PRIMARY_CHILD_PAIRED_ZXCZ_ENV_SUFFIXES = [
+  ...WSL_FORWARDED_ZXCZ_ENV_SUFFIXES,
+  "RELEASE_BASE_URL",
+] as const;
+
+const backendChildEnvPatch = (
+  env?: Readonly<Record<string, string | undefined>>,
+): Record<string, string | undefined> => {
+  const patch: Record<string, string | undefined> = Object.fromEntries(
+    DESKTOP_BACKEND_ENV_NAMES.map((name) => [name, undefined]),
+  );
+  if (env !== undefined) {
+    for (const suffix of PRIMARY_CHILD_PAIRED_ZXCZ_ENV_SUFFIXES) {
+      const value = readZxczEnv(env, suffix);
+      if (value !== undefined) {
+        patch[zxczEnvName(suffix)] = value;
+        patch[legacyT3CodeEnvName(suffix)] = value;
+      }
+    }
+  }
+  return patch;
+};
 
 const getWslEnvEntryName = (entry: string): string => {
   const slashIndex = entry.indexOf("/");
@@ -550,6 +570,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
     const backendExposure = yield* serverExposure.backendConfig;
+    const hostEnv = yield* HostProcess.Environment;
 
     const bootstrap = {
       mode: "desktop" as const,
@@ -587,7 +608,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       entryPath: environment.backendEntryPath,
       cwd: environment.backendCwd,
       env: {
-        ...backendChildEnvPatch(),
+        ...backendChildEnvPatch(hostEnv),
         ELECTRON_RUN_AS_NODE: "1",
         ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
