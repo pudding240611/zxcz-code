@@ -97,6 +97,10 @@ jobs:
             Sources/ZxczMac/App/RunSpeedTracker.swift \
             Tests/PendingImageAttachment/main.swift -o "$RUNNER_TEMP/pending-attachment-check"
           "$RUNNER_TEMP/pending-attachment-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/PendingImageAttachment.swift \
+            Sources/ZxczMac/Platform/ThreadExportLogic.swift \
+            Tests/DragDropAndExport/main.swift -o "$RUNNER_TEMP/dnd-export-check"
+          "$RUNNER_TEMP/dnd-export-check"
           swiftc -swift-version 5 Sources/ZxczMac/App/SidebarGrouping.swift \
             Sources/ZxczMac/Panels/ServerSettingsSnapshot.swift \
             Sources/ZxczMac/App/RunSpeedTracker.swift \

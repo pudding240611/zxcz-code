@@ -649,6 +649,9 @@ struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onDrag {
+            NSItemProvider(object: ThreadDragTransfer.encode(threadId: thread.id) as NSString)
+        }
         .contextMenu {
             if store.secondaryThreadId == thread.id {
                 Button("Close Second Session") {

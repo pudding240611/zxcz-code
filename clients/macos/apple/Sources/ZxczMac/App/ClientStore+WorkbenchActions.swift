@@ -558,22 +558,53 @@ extension ClientStore {
         let messageId = "msg:\(UUID().uuidString.lowercased())"
         let attachJson: String
         if !images.isEmpty {
-            // Base64-encode image data URLs and serialize/parse the upload JSON off MainActor.
+            // Upload image attachments via persistChatAttachments and arbitrary files via signed upload URLs off MainActor.
             attachJson = try await Task.detached(priority: .userInitiated) {
-                let payloadJson = try PendingImageAttachment.encodePersistAttachmentsRequestJson(
-                    threadId: threadId,
-                    messageId: messageId,
-                    images: images
-                )
-                let raw = try core.callRpcJson(
-                    environmentId: environmentId,
-                    method: "assets.persistChatAttachments",
-                    payloadJson: payloadJson
-                )
-                return try PendingImageAttachment.extractPersistedAttachmentsJson(
-                    from: raw,
-                    expectedCount: images.count
-                )
+                var persistedItems: [[String: Any]] = []
+                let imageOnly = images.filter { $0.kind == .image }
+                let fileOnly = images.filter { $0.kind == .file }
+
+                if !imageOnly.isEmpty {
+                    let payloadJson = try PendingImageAttachment.encodePersistAttachmentsRequestJson(
+                        threadId: threadId,
+                        messageId: messageId,
+                        images: imageOnly
+                    )
+                    let raw = try core.callRpcJson(
+                        environmentId: environmentId,
+                        method: "assets.persistChatAttachments",
+                        payloadJson: payloadJson
+                    )
+                    let extractedJson = try PendingImageAttachment.extractPersistedAttachmentsJson(
+                        from: raw,
+                        expectedCount: imageOnly.count
+                    )
+                    if let data = extractedJson.data(using: .utf8),
+                       let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                        persistedItems.append(contentsOf: arr)
+                    }
+                }
+
+                for file in fileOnly {
+                    let recordJson = try core.uploadChatAttachment(
+                        environmentId: environmentId,
+                        attachmentType: "file",
+                        name: file.name,
+                        mimeType: file.mimeType,
+                        data: file.data
+                    )
+                    guard let data = recordJson.data(using: .utf8),
+                          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        throw PendingImageAttachment.UploadResponseError.invalidResponse
+                    }
+                    persistedItems.append(dict)
+                }
+
+                guard let encoded = try? JSONSerialization.data(withJSONObject: persistedItems, options: []),
+                      let finalJson = String(data: encoded, encoding: .utf8) else {
+                    throw PendingImageAttachment.UploadResponseError.invalidResponse
+                }
+                return finalJson
             }.value
         } else {
             attachJson = "[]"

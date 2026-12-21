@@ -145,6 +145,7 @@ private struct WorkspaceSessionPane: View {
     var commandBridge: WorkbenchCommandBridge? = nil
     @State private var composerHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
+    @State private var isThreadDropTargeted: Bool = false
     @State private var popup = ComposerPopupState()
     @State private var composerFocused: Bool = false
     @State private var composerHovered: Bool = false
@@ -237,6 +238,39 @@ private struct WorkspaceSessionPane: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.bgApp)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(theme.accent, lineWidth: isThreadDropTargeted ? 2 : 0)
+                .allowsHitTesting(false)
+        )
+        .onDrop(of: [.utf8PlainText, .plainText], isTargeted: $isThreadDropTargeted) { providers in
+            guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
+                return false
+            }
+            let targetStore = store
+            let generation = store.connectionGeneration
+            let primaryPane = isPrimary
+            _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                guard let raw = object as? String,
+                      let droppedThreadId = ThreadDragTransfer.decode(raw) else { return }
+                Task { @MainActor in
+                    guard targetStore.connectionGeneration == generation,
+                          targetStore.sidebar.threads.contains(where: { $0.id == droppedThreadId && !$0.archived }) else {
+                        return
+                    }
+                    if primaryPane {
+                        if targetStore.selectedThreadId == nil {
+                            _ = targetStore.selectThread(droppedThreadId)
+                        } else if targetStore.selectedThreadId != droppedThreadId {
+                            _ = targetStore.selectSecondaryThread(droppedThreadId)
+                        }
+                    } else if targetStore.selectedThreadId != droppedThreadId {
+                        _ = targetStore.selectSecondaryThread(droppedThreadId)
+                    }
+                }
+            }
+            return true
+        }
         .tint(theme.accent)
         .onChange(of: surface, initial: true) { _, value in
             if value == .changes, canAct, diff == nil, diffError == nil, !isLoadingDiff { refreshDiff() }
@@ -400,6 +434,55 @@ private struct WorkspaceSessionPane: View {
             }
 
             if thread != nil {
+                Menu {
+                    Button {
+                        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
+                        ThreadShareExporter.saveMarkdownWithPanel(
+                            title: thread?.title,
+                            branch: store.threadBranch(for: threadId),
+                            rows: rows
+                        )
+                    } label: {
+                        Label("Export as Markdown…", systemImage: "square.and.arrow.down")
+                    }
+
+                    Button {
+                        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
+                        let md = ThreadShareExporter.buildMarkdown(
+                            title: thread?.title,
+                            branch: store.threadBranch(for: threadId),
+                            rows: rows
+                        )
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(md, forType: .string)
+                    } label: {
+                        Label("Copy as Markdown", systemImage: "doc.on.doc")
+                    }
+
+                    Divider()
+
+                    Button {
+                        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
+                        ThreadShareExporter.shareMarkdown(
+                            title: thread?.title,
+                            branch: store.threadBranch(for: threadId),
+                            rows: rows
+                        )
+                    } label: {
+                        Label("Share…", systemImage: "square.and.arrow.up")
+                    }
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
+                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Export or Share Thread as Markdown")
+
                 Button {
                     showThreadFamilySheet = true
                 } label: {
@@ -1079,23 +1162,40 @@ private struct WorkspaceSessionPane: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(pendingImages) { img in
+                            let fileStyle = FileTypeStyle.forPath(img.name)
                             HStack(spacing: 6) {
-                                if let nsImg = NSImage(data: img.data) {
-                                    Image(nsImage: nsImg)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 28, height: 28)
-                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                Button {
+                                    QuickLookPreviewController.shared.previewAttachment(img)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if img.isImage, let nsImg = NSImage(data: img.data) {
+                                            Image(nsImage: nsImg)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 28, height: 28)
+                                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        } else {
+                                            Image(systemName: fileStyle.symbol)
+                                                .font(.system(size: 14, weight: .medium))
+                                                .foregroundStyle(fileStyle.color)
+                                                .frame(width: 28, height: 28)
+                                                .background(fileStyle.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        }
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(img.name)
+                                                .font(.system(size: 11, weight: .medium))
+                                                .lineLimit(1)
+                                            Text(img.formattedSize)
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .frame(maxWidth: 130, alignment: .leading)
+                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(img.name)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .lineLimit(1)
-                                    Text(img.formattedSize)
-                                        .font(.system(size: 9.5))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .frame(maxWidth: 120, alignment: .leading)
+                                .buttonStyle(.plain)
+                                .help("Preview \(img.name) with Quick Look")
+
                                 Button {
                                     store.removeAttachment(id: img.id, on: visit, secondary: !isPrimary)
                                 } label: {
@@ -1104,6 +1204,7 @@ private struct WorkspaceSessionPane: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .help("Remove attachment")
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 5)
@@ -1196,7 +1297,7 @@ private struct WorkspaceSessionPane: View {
                 Button {
                     pickImages(for: visit)
                 } label: {
-                    Image(systemName: "photo.badge.plus")
+                    Image(systemName: "paperclip")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .frame(width: 24, height: 24)
@@ -1204,7 +1305,7 @@ private struct WorkspaceSessionPane: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canAct || sending)
-                .help("Attach image (PNG, JPG, WebP, GIF)")
+                .help("Attach files or images (or drag & drop any file)")
 
                 modelMenuPill
                 modeTogglePill
@@ -1325,7 +1426,7 @@ private struct WorkspaceSessionPane: View {
                     Task {
                         let result: AttachmentImportResult
                         if let url {
-                            result = await PendingImageAttachment.importFileURLs([url])
+                            result = await PendingImageAttachment.importAnyFileURLs([url])
                         } else {
                             let reason = error?.localizedDescription ?? "dropped item is not a readable file URL"
                             result = AttachmentImportResult(
@@ -1384,7 +1485,7 @@ private struct WorkspaceSessionPane: View {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.png, .jpeg, .webP, .gif]
+        panel.allowedContentTypes = [.item]
         if panel.runModal() == .OK {
             loadImageURLs(panel.urls, on: visit)
         }
@@ -1394,7 +1495,7 @@ private struct WorkspaceSessionPane: View {
         guard !urls.isEmpty else { return }
         let secondaryPane = !isPrimary
         Task {
-            let result = await PendingImageAttachment.importFileURLs(urls)
+            let result = await PendingImageAttachment.importAnyFileURLs(urls)
             store.applyAttachmentImport(result, on: visit, secondary: secondaryPane)
         }
     }

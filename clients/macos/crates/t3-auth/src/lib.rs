@@ -661,6 +661,42 @@ impl AuthClient {
         Self::check_json_response(resp).await
     }
 
+    /// Uploads raw attachment bytes to a server-minted `/api/attachments/upload/...` URL.
+    pub async fn upload_attachment(
+        &self,
+        relative_url: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), AuthError> {
+        if !relative_url.starts_with("/api/attachments/upload/")
+            || relative_url.contains("..")
+            || relative_url.contains("://")
+        {
+            return Err(AuthError::InvalidUrl(
+                "invalid attachment upload path".to_string(),
+            ));
+        }
+        let url = self.endpoint(relative_url)?;
+        let mime = mime_type.to_string();
+        let resp = self
+            .send_with_transient_retry(false, || {
+                let req = self
+                    .http
+                    .post(url.clone())
+                    .header("Content-Type", &mime)
+                    .body(bytes.clone());
+                Ok(self.apply_gateway_headers(req, &url))
+            })
+            .await?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        Self::check_response_status(status, content_type)
+    }
+
     /// Requests a short-lived RPC WebSocket ticket and constructs the signed `/ws` URL.
     pub async fn resolve_ws_url(
         &self,
@@ -1200,6 +1236,40 @@ mod tests {
         assert_eq!(page.snapshot_sequence, 42);
         assert_eq!(page.next_cursor.as_deref(), Some("cur-2"));
         assert!(page.has_more_history);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_posts_raw_bytes_and_rejects_invalid_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /api/attachments/upload/tok.sig HTTP/1.1"));
+            assert!(req.to_ascii_lowercase().contains("content-type: application/pdf"));
+            assert!(req.ends_with("%PDF-1.7"));
+            let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        assert!(client
+            .upload_attachment("/api/other/path", "text/plain", b"hi".to_vec())
+            .await
+            .is_err());
+        client
+            .upload_attachment(
+                "/api/attachments/upload/tok.sig",
+                "application/pdf",
+                b"%PDF-1.7".to_vec(),
+            )
+            .await
+            .expect("upload_attachment should succeed on 204");
         server.await.unwrap();
     }
 }
