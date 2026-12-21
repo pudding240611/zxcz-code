@@ -703,6 +703,7 @@ const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const MAX_IDLE_INTERRUPT_RECEIPTS = 4_096;
 const DEFAULT_UNPERSISTED_IDLE_OUTCOME_RETRIES = 5;
 const DEFAULT_UNPERSISTED_IDLE_OUTCOME_FLUSH_BATCH = 16;
+const MAX_UNPERSISTED_IDLE_OUTCOME_RECOVERY_BACKOFF_SHIFT = 6;
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
 
 const ThreadManagementIdleOutcomeOptions = Context.Reference<{
@@ -778,11 +779,27 @@ const make = Effect.gen(function* () {
   interface UnpersistedIdleOutcomeEntry extends IdleOutcomeRecord {
     readonly version: number;
     readonly flushAttempts: number;
+    readonly lastAttemptSeq: number;
+    readonly recoveryFailures: number;
+    readonly nextRecoveryPersistSeq: number | null;
   }
   const unpersistedIdleOutcomes = new Map<CommandId, UnpersistedIdleOutcomeEntry>();
   const inFlightNewIdleOutcomes = new Set<CommandId>();
   const persistedIdleOutcomes = new Map<CommandId, IdleOutcomeRecord>();
   let nextUnpersistedOutcomeVersion = 0;
+  let nextFlushAttemptSeq = 0;
+  let receiptPersistSuccessSeq = 0;
+  const noteReceiptPersistSuccess = () => {
+    receiptPersistSuccessSeq += 1;
+  };
+  const isUnpersistedEntryFlushEligible = (
+    entry: UnpersistedIdleOutcomeEntry,
+    includeExhausted: boolean,
+  ) =>
+    includeExhausted ||
+    entry.flushAttempts < maxUnpersistedIdleOutcomeRetries ||
+    (entry.nextRecoveryPersistSeq !== null &&
+      receiptPersistSuccessSeq >= entry.nextRecoveryPersistSeq);
   const hasUnpersistedIdleOutcomeCapacity = (commandId: CommandId) =>
     unpersistedIdleOutcomes.has(commandId) ||
     inFlightNewIdleOutcomes.has(commandId) ||
@@ -818,6 +835,9 @@ const make = Effect.gen(function* () {
       ...outcome,
       version: ++nextUnpersistedOutcomeVersion,
       flushAttempts: existing?.flushAttempts ?? 0,
+      lastAttemptSeq: existing?.lastAttemptSeq ?? 0,
+      recoveryFailures: existing?.recoveryFailures ?? 0,
+      nextRecoveryPersistSeq: existing?.nextRecoveryPersistSeq ?? null,
     });
   };
   const recordPersistedIdleOutcome = (commandId: CommandId, outcome: IdleOutcomeRecord) => {
@@ -1014,6 +1034,7 @@ const make = Effect.gen(function* () {
       });
       return;
     }
+    noteReceiptPersistSuccess();
     recordPersistedIdleOutcome(commandId, {
       threadId,
       status: outcome.status,
@@ -1046,22 +1067,24 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-    if (!inserted) {
-      const existing = yield* readIdleReceipt(commandId, threadId);
-      if (Option.isNone(existing)) {
-        return yield* new Orchestrator.OrchestratorDispatchError({
-          commandId,
-          commandType: "run.interrupt",
-          cause: "Command ID already exists.",
-        });
-      }
-      if (existing.value.commandType !== "run.interrupt") {
-        return yield* new Orchestrator.OrchestratorDispatchError({
-          commandId,
-          commandType: "run.interrupt",
-          cause: `Command ID was already used for ${existing.value.commandType}.`,
-        });
-      }
+    if (inserted) {
+      noteReceiptPersistSuccess();
+      return;
+    }
+    const existing = yield* readIdleReceipt(commandId, threadId);
+    if (Option.isNone(existing)) {
+      return yield* new Orchestrator.OrchestratorDispatchError({
+        commandId,
+        commandType: "run.interrupt",
+        cause: "Command ID already exists.",
+      });
+    }
+    if (existing.value.commandType !== "run.interrupt") {
+      return yield* new Orchestrator.OrchestratorDispatchError({
+        commandId,
+        commandType: "run.interrupt",
+        cause: `Command ID was already used for ${existing.value.commandType}.`,
+      });
     }
   });
 
@@ -1097,6 +1120,7 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+    noteReceiptPersistSuccess();
     recordPersistedIdleOutcome(commandId, {
       threadId,
       status: outcome.status,
@@ -1132,9 +1156,13 @@ const make = Effect.gen(function* () {
             ([commandId, entry]) =>
               commandId !== excludeCommandId &&
               !commandIdLocks.has(commandId) &&
-              (includeExhausted || entry.flushAttempts < maxUnpersistedIdleOutcomeRetries),
+              isUnpersistedEntryFlushEligible(entry, includeExhausted),
           )
-          .toSorted((left, right) => left[1].flushAttempts - right[1].flushAttempts)
+          .toSorted(
+            (left, right) =>
+              left[1].lastAttemptSeq - right[1].lastAttemptSeq ||
+              left[1].flushAttempts - right[1].flushAttempts,
+          )
           .slice(0, maxUnpersistedIdleOutcomeFlushBatch)
           .map(([commandId]) => commandId);
         for (const commandId of candidates) {
@@ -1144,7 +1172,7 @@ const make = Effect.gen(function* () {
               const entry = unpersistedIdleOutcomes.get(commandId);
               if (
                 entry === undefined ||
-                (!includeExhausted && entry.flushAttempts >= maxUnpersistedIdleOutcomeRetries)
+                !isUnpersistedEntryFlushEligible(entry, includeExhausted)
               ) {
                 return "skip" as const;
               }
@@ -1165,14 +1193,33 @@ const make = Effect.gen(function* () {
                 maxUnpersistedIdleOutcomeRetries,
                 current.flushAttempts + 1,
               );
+              const transitionedToExhausted =
+                current.flushAttempts < maxUnpersistedIdleOutcomeRetries &&
+                nextAttempts >= maxUnpersistedIdleOutcomeRetries;
+              let recoveryFailures = current.recoveryFailures;
+              let nextRecoveryPersistSeq = current.nextRecoveryPersistSeq;
+              if (transitionedToExhausted) {
+                recoveryFailures = 0;
+                nextRecoveryPersistSeq = receiptPersistSuccessSeq + 1;
+              } else if (
+                nextAttempts >= maxUnpersistedIdleOutcomeRetries &&
+                current.nextRecoveryPersistSeq !== null &&
+                receiptPersistSuccessSeq >= current.nextRecoveryPersistSeq
+              ) {
+                recoveryFailures = current.recoveryFailures + 1;
+                const backoff =
+                  2 **
+                  Math.min(MAX_UNPERSISTED_IDLE_OUTCOME_RECOVERY_BACKOFF_SHIFT, recoveryFailures);
+                nextRecoveryPersistSeq = receiptPersistSuccessSeq + backoff;
+              }
               unpersistedIdleOutcomes.set(commandId, {
                 ...current,
                 flushAttempts: nextAttempts,
+                lastAttemptSeq: ++nextFlushAttemptSeq,
+                recoveryFailures,
+                nextRecoveryPersistSeq,
               });
-              if (
-                current.flushAttempts < maxUnpersistedIdleOutcomeRetries &&
-                nextAttempts >= maxUnpersistedIdleOutcomeRetries
-              ) {
+              if (transitionedToExhausted) {
                 yield* Effect.logWarning(
                   "Pausing opportunistic write-back for unpersisted idle interrupt outcome after retries exhausted",
                   {
@@ -1204,10 +1251,10 @@ const make = Effect.gen(function* () {
       if (flushingUnpersistedIdleOutcomes || unpersistedIdleOutcomes.size === 0) {
         return Effect.void;
       }
+      const includeExhausted = options?.includeExhausted === true;
       if (
-        options?.includeExhausted !== true &&
-        ![...unpersistedIdleOutcomes.values()].some(
-          (entry) => entry.flushAttempts < maxUnpersistedIdleOutcomeRetries,
+        ![...unpersistedIdleOutcomes.values()].some((entry) =>
+          isUnpersistedEntryFlushEligible(entry, includeExhausted),
         )
       ) {
         return Effect.void;
@@ -1951,7 +1998,16 @@ const make = Effect.gen(function* () {
   };
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
-    flushUnpersistedIdleOutcomes(command.commandId).pipe(Effect.andThen(dispatchInner(command)));
+    flushUnpersistedIdleOutcomes(command.commandId).pipe(
+      Effect.andThen(dispatchInner(command)),
+      Effect.tap((result) =>
+        Effect.sync(() => {
+          if ((result?.storedEvents?.length ?? 0) > 0 || Number(result?.sequence ?? 0) > 0) {
+            noteReceiptPersistSuccess();
+          }
+        }),
+      ),
+    );
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -2543,7 +2599,8 @@ const make = Effect.gen(function* () {
     yield* flushUnpersistedIdleOutcomes(input.commandId, {
       includeExhausted: !hasUnpersistedIdleOutcomeCapacity(input.commandId),
     });
-    return yield* withCommandIdLock(
+    const persistSeqBefore = receiptPersistSuccessSeq;
+    const result = yield* withCommandIdLock(
       input.commandId,
       Effect.gen(function* () {
         const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"]);
@@ -2716,6 +2773,7 @@ const make = Effect.gen(function* () {
                     }),
                 ),
               );
+            noteReceiptPersistSuccess();
             recordPersistedIdleOutcome(input.commandId, {
               threadId: input.threadId,
               status: "rejected",
@@ -2877,6 +2935,17 @@ const make = Effect.gen(function* () {
         return { type: "interrupt_requested", run: interruptibleRun, dispatch } as const;
       }),
     );
+    if (
+      receiptPersistSuccessSeq > persistSeqBefore &&
+      [...unpersistedIdleOutcomes.values()].some(
+        (entry) =>
+          entry.nextRecoveryPersistSeq !== null &&
+          receiptPersistSuccessSeq >= entry.nextRecoveryPersistSeq,
+      )
+    ) {
+      yield* flushUnpersistedIdleOutcomes(input.commandId);
+    }
+    return result;
   });
 
   const forceStopThread: ThreadManagementServiceShape["forceStopThread"] = Effect.fn(
