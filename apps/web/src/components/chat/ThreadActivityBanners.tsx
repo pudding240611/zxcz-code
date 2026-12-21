@@ -9,6 +9,8 @@ import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-ru
 import {
   presentPendingBackgroundWork,
   presentProviderGoal,
+  presentUnconfirmedRemoteStop,
+  type RemoteStopStatusLike,
   type RunStopPresentation,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { childThreadInputsTitle } from "@t3tools/client-runtime/state/threads";
@@ -298,6 +300,44 @@ export function backgroundWorkNowItem(
         </InlineButton>
       </>
     ),
+  };
+}
+
+/** A remote stop that was not confirmed; offers Retry stop while remote state stays unknown. */
+export function remoteStopBannerItem(
+  input: {
+    readonly threadId: ThreadId;
+    readonly status: RemoteStopStatusLike | null | undefined;
+    readonly writerLockHolderTitle?: string | null;
+    readonly canRetry: boolean;
+    readonly retrying: boolean;
+    readonly onRetry: () => void;
+  },
+  resolve: MessageResolver = m,
+): ComposerBannerStackItem | null {
+  const presentation = presentUnconfirmedRemoteStop(
+    {
+      threadId: input.threadId,
+      status: input.status,
+      writerLockHolderTitle: input.writerLockHolderTitle,
+    },
+    resolve,
+  );
+  if (presentation === null) return null;
+  return {
+    id: `remote-stop-unknown:${input.threadId}`,
+    variant: "warning",
+    icon: <TriangleAlertIcon className="text-warning-foreground" />,
+    title: presentation.title,
+    description:
+      presentation.detail === null
+        ? presentation.summary
+        : `${presentation.summary} · ${presentation.detail}`,
+    actions: input.canRetry ? (
+      <Button size="xs" variant="ghost" disabled={input.retrying} onClick={input.onRetry}>
+        {input.retrying ? presentation.retryingLabel : presentation.retryLabel}
+      </Button>
+    ) : undefined,
   };
 }
 

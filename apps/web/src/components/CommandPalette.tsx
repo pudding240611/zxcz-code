@@ -91,10 +91,12 @@ import {
   ShieldCheckIcon,
   SquarePenIcon,
   TextSearchIcon,
+  TriangleAlertIcon,
   UserPlusIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
+import { useForceStopThread } from "./chat/useForceStopThread";
 import { parseAuditCommand } from "@t3tools/shared/crossModelAudit";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
@@ -543,6 +545,9 @@ function OpenCommandPaletteDialog(props: {
   );
   const canShareActiveThreadWithGuest = useAtomValue(
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
+  );
+  const activeThreadForceStop = useForceStopThread(
+    activeThread?.environmentId ?? ("" as EnvironmentId),
   );
   const activeThreadReferenceCopyTarget =
     referenceThreadRef === null || (pathname === "/pull-requests" && !openPanelPullRequestUrl)
@@ -1624,6 +1629,22 @@ function OpenCommandPaletteDialog(props: {
 
   if (activeThread !== null) {
     const thread = activeThread;
+    if (
+      thread.remoteStopStatus?.state === "remote_state_unknown" &&
+      activeThreadForceStop.canForceStop
+    ) {
+      const remoteStopRunId = thread.remoteStopStatus.runId ?? undefined;
+      actionItems.push({
+        kind: "action",
+        value: "action:retry-remote-stop",
+        searchTerms: ["retry", "stop", "force stop", "remote", "unlock", "writer lock"],
+        title: gt("Retry stop"),
+        icon: <TriangleAlertIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await activeThreadForceStop.forceStopThread(thread.id, remoteStopRunId);
+        },
+      });
+    }
     actionItems.push({
       kind: "action",
       value: "action:restart-agent-session",

@@ -14,10 +14,12 @@ import {
   type ModelSelection,
   type ProviderDriverKind,
   type ProviderInstanceId,
+  type OrchestrationV2ForceStopThreadResult,
   type OrchestrationV2NotificationSource,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderGoal,
   type OrchestrationV2ProviderSession,
+  type OrchestrationV2RemoteStopStatus,
   type ProviderOptionDescriptor,
   type ServerProvider,
   type ServerProviderModel,
@@ -745,6 +747,131 @@ export function presentRunStop(
     requestedAt: DateTime.formatIso(request.startedAt ?? request.updatedAt),
     background: active === null,
   };
+}
+
+export type RemoteStopStatusLike = Pick<
+  OrchestrationV2RemoteStopStatus,
+  "state" | "runId" | "writerLockHolderThreadId" | "detail" | "needsAttention"
+>;
+
+export interface UnconfirmedRemoteStopPresentation {
+  readonly runId: RunId | undefined;
+  readonly title: string;
+  readonly summary: string;
+  readonly detail: string | null;
+  readonly writerLockHolderThreadId: ThreadId | null;
+  readonly retryLabel: string;
+  readonly retryingLabel: string;
+  readonly needsAttention: boolean;
+}
+
+export function resolveThreadRemoteStopStatus(
+  detailStatus: OrchestrationV2RemoteStopStatus | null | undefined,
+  shellStatus: OrchestrationV2RemoteStopStatus | null | undefined,
+): OrchestrationV2RemoteStopStatus | null {
+  return detailStatus !== undefined ? detailStatus : (shellStatus ?? null);
+}
+
+/**
+ * Presentation for an unconfirmed remote stop (`remote_state_unknown`). Returns `null`
+ * for normal `stop_accepted`, confirmed stops, or threads without remote stop state.
+ */
+export function presentUnconfirmedRemoteStop(
+  input: {
+    readonly threadId: ThreadId;
+    readonly status: RemoteStopStatusLike | null | undefined;
+    readonly writerLockHolderTitle?: string | null | undefined;
+  },
+  resolve: MFunctionType = mFallback,
+): UnconfirmedRemoteStopPresentation | null {
+  const { status } = input;
+  if (status == null || status.state !== "remote_state_unknown") return null;
+  const writerLockHolderThreadId = status.writerLockHolderThreadId ?? null;
+  const holderTitle = input.writerLockHolderTitle?.trim();
+  const holder = holderTitle && holderTitle.length > 0 ? holderTitle : writerLockHolderThreadId;
+  const detail = status.detail?.trim() || null;
+  const summary =
+    writerLockHolderThreadId === null
+      ? resolve(msg("The remote job may still be running and holding the workspace."))
+      : writerLockHolderThreadId === input.threadId
+        ? resolve(msg("The remote job may still be running. Writer lock held by this thread."))
+        : resolve(
+            msg("The remote job may still be running. Writer lock held by {holder}.", {
+              holder: holder!,
+            }),
+          );
+  return {
+    runId: status.runId ?? undefined,
+    title: resolve(msg("Remote job not confirmed stopped")),
+    summary,
+    detail,
+    writerLockHolderThreadId,
+    retryLabel: resolve(msg("Retry stop")),
+    retryingLabel: resolve(msg("Retrying stop...")),
+    needsAttention: status.needsAttention === true,
+  };
+}
+
+export interface ForceStopOutcomeNotice {
+  readonly tone: "info" | "warning";
+  readonly title: string;
+  readonly description?: string;
+}
+
+/**
+ * Feedback shown after `forceStopThread` returns. `remote_state_unknown` stays distinct
+ * from local `releasing`/`shared` teardown so clients never claim the remote job stopped.
+ */
+export function presentForceStopOutcome(
+  input: {
+    readonly threadId: ThreadId;
+    readonly result: OrchestrationV2ForceStopThreadResult;
+    readonly writerLockHolderTitle?: string | null | undefined;
+  },
+  resolve: MFunctionType = mFallback,
+): ForceStopOutcomeNotice | null {
+  const { result } = input;
+  switch (result.outcome) {
+    case "killed":
+    case "released":
+      return null;
+    case "releasing":
+      return {
+        tone: "info",
+        title: resolve(msg("Turn stopped; the agent is still shutting down")),
+      };
+    case "shared": {
+      const count = result.sharedWithThreadIds.length;
+      return {
+        tone: "info",
+        title: resolve(msg("Turn stopped; the agent process kept running")),
+        description: resolve(
+          msg(
+            "{count, plural, =0 {It is shared with other working threads. Stop those to free it.} one {It is shared with {count} working thread. Stop that thread to free it.} other {It is shared with {count} working threads. Stop those to free it.}}",
+            { count },
+          ),
+        ),
+      };
+    }
+    case "remote_state_unknown": {
+      const presentation = presentUnconfirmedRemoteStop(
+        {
+          threadId: input.threadId,
+          status: result.remoteStop ?? { state: "remote_state_unknown" },
+          writerLockHolderTitle: input.writerLockHolderTitle,
+        },
+        resolve,
+      )!;
+      return {
+        tone: "warning",
+        title: presentation.title,
+        description:
+          presentation.detail === null
+            ? presentation.summary
+            : `${presentation.summary} ${presentation.detail}`,
+      };
+    }
+  }
 }
 
 export interface PendingBackgroundWorkItem {
