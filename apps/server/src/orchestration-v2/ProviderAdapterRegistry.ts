@@ -195,11 +195,11 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
         };
       }),
       instanceTokenOf: (adapter) => adapterInstanceTokens.get(adapter),
-      getInstanceToken: Effect.fn("ProviderAdapterRegistryV2.getInstanceToken")(function (
-        instanceId,
-      ) {
-        return instances.getInstance(instanceId);
-      }),
+      getInstanceToken: Effect.fn("ProviderAdapterRegistryV2.getInstanceToken")(
+        function (instanceId) {
+          return instances.getInstance(instanceId);
+        },
+      ),
       subscribeChanges: instances.subscribeChanges,
     });
   }),
