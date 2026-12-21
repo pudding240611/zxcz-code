@@ -17,8 +17,10 @@ export class CaptureSetupRequiredError extends Schema.TaggedError<CaptureSetupRe
     return `${this.state} Open Settings → SnapShots to continue setup.`;
   }
 }
-export const NIRI_CAPTURE_PATH = "/com/t3tools/SnapShot";
-export const NIRI_CAPTURE_INTERFACE = "com.t3tools.SnapShot";
+export const NIRI_CAPTURE_PATH = "/de/zxcz/code/SnapShot";
+export const NIRI_CAPTURE_INTERFACE = "de.zxcz.code.SnapShot";
+export const LEGACY_NIRI_CAPTURE_PATH = "/com/t3tools/SnapShot";
+export const LEGACY_NIRI_CAPTURE_INTERFACE = "com.t3tools.SnapShot";
 
 function isDesktopSession(env: NodeJS.ProcessEnv, desktop: string): boolean {
   return (
@@ -40,8 +42,16 @@ export function isHyprlandCaptureSession(env = process.env): boolean {
   return isDesktopSession(env, "hyprland");
 }
 
+function formatNiriCaptureBinding(appId: string, path: string, iface: string): string {
+  return `Ctrl+Shift+2 repeat=false { spawn "gdbus" "call" "--session" "--dest" "${appId}.SnapShot" "--object-path" "${path}" "--method" "${iface}.Capture"; }`;
+}
+
 export function niriCaptureBinding(appId: string): string {
-  return `Ctrl+Shift+2 repeat=false { spawn "gdbus" "call" "--session" "--dest" "${appId}.SnapShot" "--object-path" "${NIRI_CAPTURE_PATH}" "--method" "${NIRI_CAPTURE_INTERFACE}.Capture"; }`;
+  return formatNiriCaptureBinding(appId, NIRI_CAPTURE_PATH, NIRI_CAPTURE_INTERFACE);
+}
+
+export function legacyNiriCaptureBinding(appId: string): string {
+  return formatNiriCaptureBinding(appId, LEGACY_NIRI_CAPTURE_PATH, LEGACY_NIRI_CAPTURE_INTERFACE);
 }
 
 const KEY_NAMES: Readonly<Record<string, string>> = {

@@ -2,6 +2,8 @@
 import { Message, MessageType, NameFlag, RequestNameReply, sessionBus } from "dbus-next";
 
 import {
+  LEGACY_NIRI_CAPTURE_INTERFACE as LEGACY_INTERFACE,
+  LEGACY_NIRI_CAPTURE_PATH as LEGACY_PATH,
   NIRI_CAPTURE_INTERFACE as INTERFACE,
   NIRI_CAPTURE_PATH as PATH,
 } from "./linuxCaptureSession.ts";
@@ -27,8 +29,9 @@ export async function startNiriCaptureShortcut(
   });
   void failure.catch(() => undefined);
   bus.addMethodHandler((message: Message) => {
-    if (message.path !== PATH || message.interface !== INTERFACE || message.member !== "Capture")
-      return false;
+    const isCurrentCapture = message.path === PATH && message.interface === INTERFACE;
+    const isLegacyCapture = message.path === LEGACY_PATH && message.interface === LEGACY_INTERFACE;
+    if ((!isCurrentCapture && !isLegacyCapture) || message.member !== "Capture") return false;
     if (message.signature || message.body.length) {
       // Preserve dbus-next's numeric reply serial; its newError factory has incorrect types.
       const reply = Message.newMethodReturn(message, "s", ["Capture takes no arguments."]);

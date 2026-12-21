@@ -11,6 +11,7 @@ import * as HostProcess from "./HostProcess.ts";
 
 import {
   LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
+  LEGACY_WINDOWS_POLICY_KEY,
   MACOS_MANAGED_PREFERENCES_PATH,
   managedPolicyPath,
   readManagedPolicy,
@@ -31,6 +32,31 @@ type CommandReply = Result | ((args: ReadonlyArray<string>) => Result);
 type RegistryAnswer = Readonly<Record<string, RegistryKey>> | WindowsRegistryError;
 const isRegistryError = Schema.is(WindowsRegistryError);
 const POLICY_SUBKEY = WINDOWS_POLICY_KEY.slice("HKLM\\".length);
+const LEGACY_POLICY_SUBKEY = LEGACY_WINDOWS_POLICY_KEY.slice("HKLM\\".length);
+
+const lookupRegistryKey = (
+  registry: Readonly<Record<string, RegistryKey>>,
+  subkey: string,
+): RegistryKey | undefined => {
+  if (subkey in registry) return registry[subkey];
+  if (subkey === POLICY_SUBKEY) return registry[""];
+  if (subkey.startsWith(`${POLICY_SUBKEY}\\`)) {
+    return registry[subkey.slice(POLICY_SUBKEY.length + 1)];
+  }
+  return undefined;
+};
+
+/** Prefix a `policyKey(...)` map with an explicit HKLM subkey. */
+const atSubkey = (
+  rootSubkey: string,
+  entries: Readonly<Record<string, RegistryKey>>,
+): Readonly<Record<string, RegistryKey>> =>
+  Object.fromEntries(
+    Object.entries(entries).map(([relative, key]) => [
+      relative === "" ? rootSubkey : `${rootSubkey}\\${relative}`,
+      key,
+    ]),
+  );
 
 /** Files that exist, what a command prints and exits with by command name, and the registry. */
 const machine = (
@@ -45,7 +71,7 @@ const machine = (
         readMachineKey: (subkey) =>
           isRegistryError(registry)
             ? Effect.fail(registry)
-            : Effect.succeed(registry[subkey.slice(POLICY_SUBKEY.length + 1)]),
+            : Effect.succeed(lookupRegistryKey(registry, subkey)),
       }),
     ),
     FileSystem.layerNoop({
@@ -288,6 +314,109 @@ describe("readManagedPolicy", () => {
         assert.equal(
           yield* win32({}, policyKey([text("Policy", policy)], { Clients: {} })),
           WINDOWS_POLICY_KEY,
+        );
+      }),
+  );
+
+  it.effect(
+    "reads legacy Windows registry policy and prefers HKLM\\SOFTWARE\\Policies\\zxcz\\Code when both exist",
+    () =>
+      Effect.gen(function* () {
+        assert.equal(WINDOWS_POLICY_KEY, "HKLM\\SOFTWARE\\Policies\\zxcz\\Code");
+        assert.equal(LEGACY_WINDOWS_POLICY_KEY, "HKLM\\SOFTWARE\\Policies\\T3Tools\\T3Code");
+        const readFull = (files: Readonly<Record<string, string>>, registry: RegistryAnswer) =>
+          readManagedPolicy("win32", ["codex", "claudeAgent"]).pipe(
+            Effect.provide(machine(files, {}, registry)),
+          );
+        const primaryPolicy = JSON.stringify({ schemaVersion: 1, organization: "New Corp" });
+        const legacyPolicy = JSON.stringify({ schemaVersion: 1, organization: "Legacy Corp" });
+
+        // Legacy-only JSON Policy value.
+        assert.deepStrictEqual(
+          yield* readFull(
+            {},
+            atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
+          ),
+          {
+            source: LEGACY_WINDOWS_POLICY_KEY,
+            document: { schemaVersion: 1, organization: "Legacy Corp" },
+          },
+        );
+
+        // Legacy-only Group Policy template values + checkbox subkey.
+        assert.deepStrictEqual(
+          yield* readFull(
+            {},
+            atSubkey(
+              LEGACY_POLICY_SUBKEY,
+              policyKey([text("Organization", "Legacy GPO"), dword("Clients", 1)], {
+                Clients: { desktop: 1 },
+              }),
+            ),
+          ),
+          {
+            source: LEGACY_WINDOWS_POLICY_KEY,
+            document: {
+              schemaVersion: 1,
+              organization: "Legacy GPO",
+              limits: { clients: ["desktop"] },
+            },
+          },
+        );
+
+        // Primary key takes precedence over legacy when both exist.
+        assert.deepStrictEqual(
+          yield* readFull(
+            {},
+            {
+              ...atSubkey(POLICY_SUBKEY, policyKey([text("Policy", primaryPolicy)])),
+              ...atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
+            },
+          ),
+          {
+            source: WINDOWS_POLICY_KEY,
+            document: { schemaVersion: 1, organization: "New Corp" },
+          },
+        );
+
+        // Empty primary key falls back to active legacy key.
+        assert.deepStrictEqual(
+          yield* readFull(
+            {},
+            {
+              ...atSubkey(POLICY_SUBKEY, policyKey([])),
+              ...atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
+            },
+          ),
+          {
+            source: LEGACY_WINDOWS_POLICY_KEY,
+            document: { schemaVersion: 1, organization: "Legacy Corp" },
+          },
+        );
+
+        // Invalid primary key fails closed instead of falling back to legacy.
+        assert.include(
+          yield* read(
+            "win32",
+            {},
+            {},
+            {
+              ...atSubkey(POLICY_SUBKEY, policyKey([text("Policy", "{ not json")])),
+              ...atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
+            },
+          ),
+          "does not match the policy schema",
+        );
+
+        // Legacy registry policy beside a policy file still refuses rather than merging.
+        assert.include(
+          yield* read(
+            "win32",
+            { [managedPolicyPath("win32")]: policy },
+            {},
+            atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
+          ),
+          "deploy the policy one way",
         );
       }),
   );

@@ -322,9 +322,9 @@ it.each(["app", "server"])(
         `import {generatePreparedServerCache} from ${JSON.stringify(helper)}; await generatePreparedServerCache(${JSON.stringify(producer)});`,
       );
       NodeFS.cpSync(producer, consumer, { recursive: true });
-      const consume = (home: string, appImage = false) =>
+      const consume = (home: string, appImage = false, expectPrepared = true) =>
         run(
-          `if (${appImage}) process.env.APPIMAGE = "fixture"; import {enablePreparedServerCache} from ${JSON.stringify(helper)}; import {pathToFileURL} from 'node:url'; if(!enablePreparedServerCache(${JSON.stringify(NodePath.join(consumer, relative))},${JSON.stringify(NodePath.join(root, home))})) throw Error('cache disabled'); const m = await import(pathToFileURL(${JSON.stringify(NodePath.join(consumer, relative))}).href); if(m.answer!==42 || (await m.loadServer()).answer!==43) throw Error('source fallback failed');`,
+          `if (${appImage}) process.env.APPIMAGE = "fixture"; import {enablePreparedServerCache} from ${JSON.stringify(helper)}; import {pathToFileURL} from 'node:url'; if(!enablePreparedServerCache(${JSON.stringify(NodePath.join(consumer, relative))},${JSON.stringify(NodePath.join(root, home))})) throw Error('cache disabled'); const hasPrimary = Boolean(Reflect.get(globalThis, Symbol.for('zxcz.preparedServerCache'))); const hasLegacy = Boolean(Reflect.get(globalThis, Symbol.for('t3code.preparedServerCache'))); if(hasPrimary !== ${expectPrepared} || hasLegacy !== ${expectPrepared}) throw Error(\`unexpected prepared symbols: primary=\${hasPrimary} legacy=\${hasLegacy}\`); const m = await import(pathToFileURL(${JSON.stringify(NodePath.join(consumer, relative))}).href); if(m.answer!==42 || (await m.loadServer()).answer!==43) throw Error('source fallback failed');`,
         );
       const prepared = NodePath.join(consumer, "server-compile-cache");
       NodeFS.chmodSync(prepared, 0o555);
@@ -345,7 +345,7 @@ it.each(["app", "server"])(
         expect(NodeFS.readFileSync(NodePath.join(prepared, file), "utf8")).toBe("broken");
       }
       NodeFS.rmSync(prepared, { recursive: true });
-      expect(consume("third-user")).toContain("was not initialized");
+      expect(consume("third-user", false, false)).toContain("was not initialized");
     } finally {
       NodeFS.rmSync(root, { recursive: true, force: true });
     }
