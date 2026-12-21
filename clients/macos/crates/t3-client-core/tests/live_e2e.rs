@@ -2,8 +2,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use t3_client_core::{
-    ClientObserver, FfiConnectionState, FfiHostTelemetry, FfiProviderEntry, FfiQuotaAccount,
-    FfiSidebarViewModel, FfiSyncStatus, FfiThreadDelta, FfiThreadDetailViewModel, T3ClientCore,
+    ClientObserver, FfiAttentionEvent, FfiConnectionState, FfiHostTelemetry, FfiProviderEntry,
+    FfiQuotaAccount, FfiSidebarViewModel, FfiSyncStatus, FfiThreadDelta, FfiThreadDetailViewModel,
+    T3ClientCore,
 };
 
 #[derive(Default)]
@@ -134,6 +135,8 @@ impl ClientObserver for RecordingObserver {
         guard.telemetry = Some(telemetry);
         cv.notify_all();
     }
+
+    fn on_attention_events(&self, _events: Vec<FfiAttentionEvent>) {}
 }
 
 fn wait_until<F>(
