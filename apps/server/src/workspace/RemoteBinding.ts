@@ -10,6 +10,12 @@ import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { type RemoteStopResult } from "./RemoteJobBridge.ts";
+import {
+  createRemoteRoutesPersistenceWriter,
+  type PersistedUnsettledRemoteWorkspace,
+  type RemoteRoutesOptions,
+  type RemoteRoutesPersistenceWriter,
+} from "./RemotePersistence.ts";
 import { connectWorkspace, type RemoteWorkspaceProxy } from "./RemotePolicy.ts";
 
 export const unavailable = () => ({ _tag: "RemoteWorkspaceUnavailable" as const });
@@ -144,6 +150,8 @@ export function selectBinding(
 type Proxy = RemoteWorkspaceProxy;
 interface RouteEntry {
   readonly binding: RemoteBinding;
+  readonly projectId: ProjectId | undefined;
+  readonly cwd: string | undefined;
   readonly proxy: Proxy;
   readonly lease: symbol;
   readonly ownerRunId: RunId | undefined;
@@ -151,6 +159,12 @@ interface RouteEntry {
   fenced: boolean;
   stopping: Promise<RemoteStopResult> | undefined;
   unconfirmedStop: boolean;
+  unsubscribeStateChange: (() => void) | undefined;
+}
+
+interface RemoteBindMetadata {
+  readonly projectId?: ProjectId | undefined;
+  readonly cwd?: string | undefined;
 }
 
 const NOOP_STOP_RESULT: RemoteStopResult = {
@@ -219,6 +233,106 @@ export class RemoteRoutes {
     string,
     { readonly lease: symbol; readonly threadId: ThreadId }
   >();
+  private readonly persistenceWriter: RemoteRoutesPersistenceWriter | undefined;
+
+  constructor(options?: RemoteRoutesOptions) {
+    this.persistenceWriter = options?.persistence
+      ? createRemoteRoutesPersistenceWriter(options.persistence, options.onPersistenceError)
+      : undefined;
+  }
+
+  flushPersistence(): Promise<void> {
+    return this.persistenceWriter?.flush() ?? Promise.resolve();
+  }
+
+  closePersistence(): void {
+    this.persistenceWriter?.close();
+  }
+
+  private toPersistedRecord(
+    threadId: ThreadId,
+    entry: RouteEntry,
+  ): PersistedUnsettledRemoteWorkspace | undefined {
+    if (entry.binding.access !== "write") return undefined;
+    const exp = entry.proxy.exportPendingState?.();
+    const pendingWork = Boolean(entry.proxy.hasPendingStopWork?.());
+    const inFlightExec =
+      exp?.hasInFlightExecute === true || (exp?.inFlightExecutes?.length ?? 0) > 0;
+    const inFlightMut =
+      exp?.hasInFlightMutation === true || (exp?.inFlightMutations?.length ?? 0) > 0;
+    const uncertainExecute = exp ? exp.uncertainExecute || inFlightExec : pendingWork;
+    const uncertainMutation = exp?.uncertainMutation === true || inFlightMut;
+    const activeJobIds = exp ? [...exp.activeJobIds] : [];
+    const contradictedJobIds = exp?.contradictedJobIds?.length
+      ? [...exp.contradictedJobIds]
+      : undefined;
+    const unconfirmedStop = entry.unconfirmedStop || entry.stopping !== undefined;
+    if (
+      !unconfirmedStop &&
+      !pendingWork &&
+      activeJobIds.length === 0 &&
+      !contradictedJobIds &&
+      !uncertainExecute &&
+      !uncertainMutation
+    ) {
+      return undefined;
+    }
+    const graceMs = (rem?: number, deadline?: number) =>
+      rem !== undefined && Number.isFinite(rem)
+        ? Math.max(0, Math.ceil(rem))
+        : deadline !== undefined && deadline > 0
+          ? Math.max(0, Math.ceil(deadline - performance.now()))
+          : undefined;
+    const execGrace = uncertainExecute
+      ? graceMs(exp?.uncertainExecuteGraceRemainingMs, exp?.uncertainExecuteDeadlineMs)
+      : undefined;
+    const mutGrace = uncertainMutation
+      ? graceMs(
+          exp?.uncertainMutationGraceRemainingMs,
+          exp?.uncertainMutation ? exp.uncertainMutationDeadlineMs : undefined,
+        )
+      : undefined;
+    return {
+      threadId,
+      binding: entry.binding,
+      ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
+      ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
+      ...(entry.ownerRunId !== undefined ? { ownerRunId: entry.ownerRunId } : {}),
+      activeJobIds,
+      ...(exp?.ownedJobIds?.length ? { ownedJobIds: [...exp.ownedJobIds] } : {}),
+      ...(exp?.confirmedProjectJobIds?.length
+        ? { confirmedProjectJobIds: [...exp.confirmedProjectJobIds] }
+        : {}),
+      ...(contradictedJobIds ? { contradictedJobIds } : {}),
+      uncertainExecute,
+      ...(inFlightExec ? { hasInFlightExecute: true } : {}),
+      ...(execGrace !== undefined ? { uncertainExecuteGraceRemainingMs: execGrace } : {}),
+      ...(uncertainMutation ? { uncertainMutation: true } : {}),
+      ...(inFlightMut ? { hasInFlightMutation: true } : {}),
+      ...(mutGrace !== undefined ? { uncertainMutationGraceRemainingMs: mutGrace } : {}),
+      unconfirmedStop,
+    };
+  }
+
+  private persistState(released?: ThreadId): void {
+    if (!this.persistenceWriter) return;
+    const records: Array<PersistedUnsettledRemoteWorkspace> = [];
+    const seen = new Set<ThreadId>();
+    const consider = (threadId: ThreadId, entry: RouteEntry) => {
+      if (seen.has(threadId)) return;
+      seen.add(threadId);
+      const record = this.toPersistedRecord(threadId, entry);
+      if (record) records.push(record);
+    };
+    for (const [id, active] of this.routes) if (active !== null) consider(id, active);
+    for (const [id, pending] of this.pendingStopEntries) consider(id, pending);
+    this.persistenceWriter.enqueue(records, released);
+  }
+
+  private detachStateListener(entry: RouteEntry): void {
+    entry.unsubscribeStateChange?.();
+    entry.unsubscribeStateChange = undefined;
+  }
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
     return entry === undefined ? undefined : entry === null || entry.fenced ? null : entry.proxy;
@@ -255,6 +369,7 @@ export class RemoteRoutes {
         !pending.unconfirmedStop &&
         !pending.proxy.hasPendingStopWork?.()
       ) {
+        this.detachStateListener(pending);
         this.pendingStopEntries.delete(thread);
         if (!this.hasActiveRoute(thread)) {
           this.confirmedStops.set(thread, { ownerRunId: pending.ownerRunId });
@@ -265,6 +380,7 @@ export class RemoteRoutes {
         ) {
           this.writers.delete(pending.binding.remoteProject);
         }
+        if (pending.binding.access === "write") this.persistState(thread);
       }
     }
   }
@@ -315,6 +431,7 @@ export class RemoteRoutes {
       return;
     }
     active.released = true;
+    this.detachStateListener(active);
     this.fenceEntry(active);
     active.proxy.close();
     this.routes.set(thread, null);
@@ -327,6 +444,7 @@ export class RemoteRoutes {
     ) {
       this.writers.delete(active.binding.remoteProject);
     }
+    if (active.binding.access === "write") this.persistState(thread);
   }
   markRemote(thread: ThreadId): void {
     if (!this.routes.has(thread)) {
@@ -336,6 +454,8 @@ export class RemoteRoutes {
   private stopRouteEntry(thread: ThreadId, entry: RouteEntry): Promise<RemoteStopResult> {
     this.fenceEntry(entry);
     if (!entry.stopping) {
+      const hadPendingBeforeStop =
+        entry.unconfirmedStop || Boolean(entry.proxy.hasPendingStopWork?.());
       entry.stopping = (
         entry.proxy.stopJobs ? entry.proxy.stopJobs() : Promise.resolve(NOOP_STOP_RESULT)
       )
@@ -355,6 +475,9 @@ export class RemoteRoutes {
             if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
               this.pendingStopEntries.delete(thread);
             }
+            if (entry.released) {
+              this.detachStateListener(entry);
+            }
             if (
               entry.released &&
               entry.binding.access === "write" &&
@@ -362,9 +485,11 @@ export class RemoteRoutes {
             ) {
               this.writers.delete(entry.binding.remoteProject);
             }
+            if (entry.binding.access === "write") this.persistState(thread);
             return result;
           }
           this.confirmedStops.delete(thread);
+          this.persistState();
           return {
             ...result,
             confirmed: false,
@@ -374,6 +499,9 @@ export class RemoteRoutes {
         .finally(() => {
           entry.stopping = undefined;
         });
+      if (hadPendingBeforeStop) {
+        this.persistState();
+      }
     }
     return entry.stopping;
   }
@@ -439,7 +567,13 @@ export class RemoteRoutes {
     const pending = this.pendingStopEntries.get(thread);
     return pending ? this.stopRouteEntry(thread, pending) : undefined;
   }
-  bind(thread: ThreadId, binding: RemoteBinding, proxy: Proxy, ownerRunId?: RunId) {
+  bind(
+    thread: ThreadId,
+    binding: RemoteBinding,
+    proxy: Proxy,
+    ownerRunId?: RunId,
+    metadata?: RemoteBindMetadata,
+  ) {
     this.pruneSettledPendingEntries();
     const target = binding.remoteProject;
     const current = this.routes.get(thread);
@@ -464,6 +598,7 @@ export class RemoteRoutes {
       throw new Error("Remote workspace busy");
     }
     if (priorPending !== undefined) {
+      this.detachStateListener(priorPending);
       const pendingState = priorPending.proxy.exportPendingState?.();
       if (pendingState) {
         proxy.adoptPendingState?.(pendingState);
@@ -476,6 +611,8 @@ export class RemoteRoutes {
     }
     const entry: RouteEntry = {
       binding,
+      projectId: metadata?.projectId,
+      cwd: metadata?.cwd,
       proxy,
       lease,
       ownerRunId,
@@ -483,9 +620,17 @@ export class RemoteRoutes {
       fenced: false,
       stopping: undefined,
       unconfirmedStop: false,
+      unsubscribeStateChange: undefined,
     };
+    if (binding.access === "write") {
+      entry.unsubscribeStateChange = proxy.onStateChange?.(() => {
+        if (entry.released) this.pruneSettledPendingEntries();
+        if (!entry.released || this.pendingStopEntries.get(thread) === entry) this.persistState();
+      });
+    }
     this.confirmedStops.delete(thread);
     this.routes.set(thread, entry);
+    if (binding.access === "write") this.persistState();
     return () => {
       if (entry.released) return;
       entry.released = true;
@@ -496,6 +641,8 @@ export class RemoteRoutes {
       const hasPending = Boolean(proxy.hasPendingStopWork?.()) || entry.unconfirmedStop;
       if (hasPending || entry.stopping) {
         this.pendingStopEntries.set(thread, entry);
+      } else {
+        this.detachStateListener(entry);
       }
       // Keep the exclusive writer lock until active/unconfirmed remote work settles cleanly.
       if (!entry.stopping && !hasPending) {
@@ -506,6 +653,8 @@ export class RemoteRoutes {
           this.writers.delete(target);
         }
       }
+      if (binding.access === "write")
+        this.persistState(hasPending || entry.stopping ? undefined : thread);
     };
   }
 }

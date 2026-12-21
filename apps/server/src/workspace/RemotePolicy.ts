@@ -441,6 +441,7 @@ export interface RemoteWorkspaceProxy {
   readonly stopJobs?: () => Promise<RemoteStopResult>;
   readonly exportPendingState?: () => RemotePendingWorkState;
   readonly adoptPendingState?: (state: RemotePendingWorkState) => void;
+  readonly onStateChange?: (listener: () => void) => () => void;
 }
 
 async function readChunkWithAbort(
@@ -1122,6 +1123,7 @@ export async function connectWorkspace(
     controlOptions?: RemoteControlCallOptions,
   ) => sendControlInternal(method, params, timeoutMs, "stop", controlOptions);
 
+  const stateListeners = new Set<() => void>();
   tracker = createRemoteJobTracker({
     binding,
     rawToolNames,
@@ -1133,6 +1135,11 @@ export async function connectWorkspace(
     mutationRecoveryGraceMs: options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
     executeRecoveryGraceMs:
       options?.executeRecoveryGraceMs ?? options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
+    onStateChange: () => {
+      for (const listener of stateListeners) {
+        listener();
+      }
+    },
   });
   const call = async (name: string, args: unknown, failOnToolError = false) => {
     const injectProject = jobControl.has(name)
@@ -1245,6 +1252,12 @@ export async function connectWorkspace(
     adoptPendingState: (state: RemotePendingWorkState) => {
       tracker.adoptPendingState(state);
       policy.recordOwnedJobs(state.ownedJobIds ?? []);
+    },
+    onStateChange: (listener: () => void) => {
+      stateListeners.add(listener);
+      return () => {
+        stateListeners.delete(listener);
+      };
     },
     async handle(message: unknown) {
       const { method, params } = record(message);

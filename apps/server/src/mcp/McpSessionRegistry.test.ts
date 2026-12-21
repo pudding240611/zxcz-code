@@ -8,6 +8,8 @@ import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../config.ts";
+import { makeFileBackedRemoteRoutesPersistence } from "../workspace/RemotePersistence.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 
@@ -35,6 +37,52 @@ const makeRegistry = (now: (() => number) | undefined, httpServer = fakeHttpServ
       Effect.provideService(ServerEnvironment.ServerEnvironment, fakeEnvironment),
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
+
+it.effect("drains pending remote writes on scope close and ignores later releases", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const store = makeFileBackedRemoteRoutesPersistence({ stateDir });
+      const thread = ThreadId.make("thread-shutdown");
+      let pending = true;
+      const { routes, release } = yield* Effect.gen(function* () {
+        const routes = (yield* McpSessionRegistry.McpSessionRegistry).remoteRoutes!;
+        const release = routes.bind(
+          thread,
+          {
+            workspaceKind: "remote",
+            backend: "mcp",
+            mcpEndpoint: "http://127.0.0.1:18480/mcp",
+            remoteProject: "agent:runner:repo",
+            runnerId: "runner",
+            access: "write",
+          },
+          { handle: async () => undefined, close: () => {}, hasPendingStopWork: () => pending },
+        );
+        return { routes, release };
+      }).pipe(Effect.provide(McpSessionRegistry.layer));
+      const saved = yield* Effect.promise(store.load);
+      expect(saved).toMatchObject([{ threadId: thread, uncertainExecute: true }]);
+      pending = false;
+      release();
+      yield* Effect.promise(() => routes.flushPersistence());
+      expect(yield* Effect.promise(store.load)).toEqual(saved);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest("/", { prefix: "mcp-shutdown-" }).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.succeed(HttpServer.HttpServer, fakeHttpServer),
+              Layer.succeed(ServerEnvironment.ServerEnvironment, fakeEnvironment),
+            ),
+          ),
+        ),
+      ),
+    ),
+  ),
+);
 
 it.effect("stores only a token hash, resolves the bearer token, and revokes by thread", () =>
   Effect.gen(function* () {
