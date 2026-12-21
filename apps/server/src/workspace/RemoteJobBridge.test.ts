@@ -4750,7 +4750,7 @@ effectIt.effect(
           tm.interruptThread({ projectId, commandId: cmdCrashReplay, threadId: t1 }),
         );
         expect(crashErr._tag).toBe("OrchestratorDispatchError");
-        failUpsertOnly = false;
+        // Keep upsert down until the simulated restart so write-back does not finalize cmdCrashReplay pre-crash.
         for (let i = 0; i < 4_105; i += 1) {
           yield* tm.interruptThread({
             projectId,
@@ -4758,6 +4758,7 @@ effectIt.effect(
             threadId: t2,
           });
         }
+        failUpsertOnly = false;
         t1Runs = [{ id: activeRunB, ordinal: 3, status: "running" }];
         const freshPreRunLayer = Layer.fresh(
           Layer.fresh(ThreadManagementService.layer).pipe(

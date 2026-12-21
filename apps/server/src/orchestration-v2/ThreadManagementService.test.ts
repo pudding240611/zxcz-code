@@ -3,6 +3,7 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
+  NonNegativeInt,
   type OrchestrationV2Command,
   type OrchestrationV2Run,
   type OrchestrationV2ProviderThread,
@@ -1477,7 +1478,7 @@ it.effect(
 );
 
 it.effect(
-  "caps and evicts unpersisted idle outcomes and stops retrying after the write-back bound",
+  "refuses new idle interrupts when the unpersisted buffer is full, preserves idempotency, and bounds opportunistic retries",
   () =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("project:thread-management:idle-eviction");
@@ -1485,9 +1486,16 @@ it.effect(
       const cmd1 = CommandId.make("command:idle-eviction:1");
       const cmd2 = CommandId.make("command:idle-eviction:2");
       const cmd3 = CommandId.make("command:idle-eviction:3");
-      const cmdFlush = CommandId.make("command:idle-eviction:flush");
       const cmdPoison = CommandId.make("command:idle-eviction:poison");
+      const activeRunId = RunId.make("run:idle-eviction:active");
       const failingCommandIds = new Set<CommandId>([cmd1, cmd2, cmd3, cmdPoison]);
+      const insertedAttempts: Array<CommandId> = [];
+      const dispatchedCommands: Array<CommandId> = [];
+      let runs: Array<{
+        readonly id: RunId;
+        readonly ordinal: number;
+        readonly status: "running";
+      }> = [];
       let poisonWriteAttempts = 0;
 
       const flakyReceiptsLayer = Layer.effect(
@@ -1497,6 +1505,7 @@ it.effect(
           return CommandReceiptStore.CommandReceiptStoreV2.of({
             ...base,
             insertIfAbsent: (input) => {
+              insertedAttempts.push(input.commandId);
               if (input.commandId === cmdPoison) poisonWriteAttempts += 1;
               return failingCommandIds.has(input.commandId)
                 ? Effect.fail(
@@ -1527,6 +1536,193 @@ it.effect(
                   runtimeMode: "full-access",
                   interactionMode: "default",
                 },
+                runs,
+                providerTurns: [],
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatchedCommands.push(command.commandId);
+                return { sequence: NonNegativeInt.make(1), storedEvents: [] };
+              }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provideMerge(flakyReceiptsLayer),
+      );
+
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+
+        // Fill capacity (2) with unpersisted outcomes for cmd1 and cmd2.
+        for (const commandId of [cmd1, cmd2]) {
+          const error = yield* Effect.flip(
+            threads.interruptThread({ projectId, threadId, commandId }),
+          );
+          expect(error._tag).toBe("OrchestratorDispatchError");
+        }
+
+        // Buffer is full: a new idle interrupt (cmd3) must fail visibly BEFORE attempting
+        // receipt persistence or evicting cmd1/cmd2.
+        const fullError = yield* Effect.flip(
+          threads.interruptThread({ projectId, threadId, commandId: cmd3 }),
+        );
+        expect(fullError._tag).toBe("OrchestratorDispatchError");
+        expect(insertedAttempts).not.toContain(cmd3);
+
+        // Even after a brand-new active run starts on the thread, retrying cmd1 once storage
+        // recovers must stay idempotent (no_active_run, no dispatch onto activeRunId) and flush cmd2.
+        runs = [{ id: activeRunId, ordinal: 1, status: "running" }];
+        failingCommandIds.delete(cmd1);
+        failingCommandIds.delete(cmd2);
+        failingCommandIds.delete(cmd3);
+
+        const retryCmd1 = yield* threads.interruptThread({
+          projectId,
+          threadId,
+          commandId: cmd1,
+        });
+        expect(retryCmd1.type).toBe("no_active_run");
+        expect(dispatchedCommands).toEqual([]);
+        expect(Option.isSome(yield* receipts.getByCommandId(cmd1))).toBe(true);
+        expect(Option.isSome(yield* receipts.getByCommandId(cmd2))).toBe(true);
+
+        // Once the buffer has drained, cmd3 (which was cleanly refused earlier) can execute when idle.
+        runs = [];
+        const retriedCmd3 = yield* threads.interruptThread({
+          projectId,
+          threadId,
+          commandId: cmd3,
+        });
+        expect(retriedCmd3.type).toBe("no_active_run");
+        expect(Option.isSome(yield* receipts.getByCommandId(cmd3))).toBe(true);
+
+        // Opportunistic write-back stops after the retry bound (2) without dropping idempotency.
+        const poisonError = yield* Effect.flip(
+          threads.interruptThread({ projectId, threadId, commandId: cmdPoison }),
+        );
+        expect(poisonError._tag).toBe("OrchestratorDispatchError");
+        expect(poisonWriteAttempts).toBe(1);
+
+        expect(yield* threads.hasReceipt(cmdPoison)).toBe(false);
+        expect(poisonWriteAttempts).toBe(2);
+        expect(yield* threads.hasReceipt(cmdPoison)).toBe(false);
+        expect(poisonWriteAttempts).toBe(3);
+
+        // Opportunistic flushes no longer hammer cmdPoison once retries are exhausted.
+        expect(yield* threads.hasReceipt(cmdPoison)).toBe(false);
+        expect(poisonWriteAttempts).toBe(3);
+
+        // Direct caller retry after storage recovers still preserves idempotency (does not interrupt activeRunId).
+        runs = [{ id: activeRunId, ordinal: 2, status: "running" }];
+        failingCommandIds.delete(cmdPoison);
+        const poisonRetry = yield* threads.interruptThread({
+          projectId,
+          threadId,
+          commandId: cmdPoison,
+        });
+        expect(poisonRetry.type).toBe("no_active_run");
+        expect(dispatchedCommands).toEqual([]);
+        expect(Option.isSome(yield* receipts.getByCommandId(cmdPoison))).toBe(true);
+
+        // Even if the buffer fills with retry-exhausted entries, a new idle interrupt drains them once storage recovers.
+        runs = [];
+        const cmdExhaust1 = CommandId.make("command:idle-eviction:exhaust-1");
+        const cmdExhaust2 = CommandId.make("command:idle-eviction:exhaust-2");
+        const cmdAfterRecovery = CommandId.make("command:idle-eviction:after-recovery");
+        failingCommandIds.add(cmdExhaust1);
+        failingCommandIds.add(cmdExhaust2);
+        for (const commandId of [cmdExhaust1, cmdExhaust2]) {
+          expect(
+            (yield* Effect.flip(threads.interruptThread({ projectId, threadId, commandId })))._tag,
+          ).toBe("OrchestratorDispatchError");
+        }
+        // Exhaust opportunistic retries on both entries while storage is down.
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          expect(yield* threads.hasReceipt(cmdExhaust1)).toBe(false);
+        }
+        failingCommandIds.delete(cmdExhaust1);
+        failingCommandIds.delete(cmdExhaust2);
+        const recovered = yield* threads.interruptThread({
+          projectId,
+          threadId,
+          commandId: cmdAfterRecovery,
+        });
+        expect(recovered.type).toBe("no_active_run");
+        expect(Option.isSome(yield* receipts.getByCommandId(cmdExhaust1))).toBe(true);
+        expect(Option.isSome(yield* receipts.getByCommandId(cmdExhaust2))).toBe(true);
+        expect(Option.isSome(yield* receipts.getByCommandId(cmdAfterRecovery))).toBe(true);
+      }).pipe(Effect.provide(layerTest));
+    }),
+);
+
+it.effect(
+  "does not exceed unpersisted capacity or resurrect entries while a write-back flush is in flight",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project:thread-management:idle-flush-race");
+      const threadId = ThreadId.make("thread:thread-management:idle-flush-race");
+      const cmd1 = CommandId.make("command:idle-flush-race:1");
+      const cmd2 = CommandId.make("command:idle-flush-race:2");
+      const flushStarted = yield* Deferred.make<void>();
+      const releaseFlushFail = yield* Deferred.make<void>();
+      let cmd1InsertCount = 0;
+      let failCmd1 = true;
+      let cmd2InsertCount = 0;
+
+      const flakyReceiptsLayer = Layer.effect(
+        CommandReceiptStore.CommandReceiptStoreV2,
+        Effect.gen(function* () {
+          const base = yield* CommandReceiptStore.CommandReceiptStoreV2;
+          return CommandReceiptStore.CommandReceiptStoreV2.of({
+            ...base,
+            insertIfAbsent: (input) => {
+              if (input.commandId === cmd1) {
+                cmd1InsertCount += 1;
+                if (cmd1InsertCount === 2) {
+                  return Effect.gen(function* () {
+                    yield* Deferred.succeed(flushStarted, undefined);
+                    yield* Deferred.await(releaseFlushFail);
+                    return yield* new CommandReceiptStore.CommandReceiptStoreWriteError({
+                      commandId: input.commandId,
+                      cause: new Error("flush write failed"),
+                    });
+                  });
+                }
+                if (failCmd1) {
+                  return Effect.fail(
+                    new CommandReceiptStore.CommandReceiptStoreWriteError({
+                      commandId: input.commandId,
+                      cause: new Error("initial write failed"),
+                    }),
+                  );
+                }
+              }
+              if (input.commandId === cmd2) {
+                cmd2InsertCount += 1;
+              }
+              return base.insertIfAbsent(input);
+            },
+          });
+        }),
+      ).pipe(Layer.provide(layerReceiptsTest));
+
+      const layerTest = ThreadManagementService.layerWithOptions({
+        maxUnpersistedIdleOutcomes: 1,
+        maxUnpersistedIdleOutcomeRetries: 3,
+      }).pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                },
                 runs: [],
                 providerTurns: [],
               } as unknown as OrchestrationV2ThreadProjection),
@@ -1540,41 +1736,33 @@ it.effect(
         const threads = yield* ThreadManagementService.ThreadManagementService;
         const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
 
-        // Exceed capacity (2): cmd1 is evicted when cmd3 is recorded.
-        for (const commandId of [cmd1, cmd2, cmd3]) {
-          const error = yield* Effect.flip(
-            threads.interruptThread({ projectId, threadId, commandId }),
-          );
-          expect(error._tag).toBe("OrchestratorDispatchError");
-        }
-
-        failingCommandIds.delete(cmd1);
-        failingCommandIds.delete(cmd2);
-        failingCommandIds.delete(cmd3);
-
-        // Next opportunity flushes the retained entries (cmd2, cmd3) but not the evicted cmd1.
-        yield* threads.interruptThread({ projectId, threadId, commandId: cmdFlush });
-        expect(Option.isNone(yield* receipts.getByCommandId(cmd1))).toBe(true);
-        expect(Option.isSome(yield* receipts.getByCommandId(cmd2))).toBe(true);
-        expect(Option.isSome(yield* receipts.getByCommandId(cmd3))).toBe(true);
-        expect(Option.isSome(yield* receipts.getByCommandId(cmdFlush))).toBe(true);
-
-        // A persistently failing outcome is retried up to the bound (2) and then dropped.
-        const poisonError = yield* Effect.flip(
-          threads.interruptThread({ projectId, threadId, commandId: cmdPoison }),
+        // Fill the single slot with cmd1.
+        const firstErr = yield* Effect.flip(
+          threads.interruptThread({ projectId, threadId, commandId: cmd1 }),
         );
-        expect(poisonError._tag).toBe("OrchestratorDispatchError");
-        expect(poisonWriteAttempts).toBe(1);
+        expect(firstErr._tag).toBe("OrchestratorDispatchError");
 
-        expect(yield* threads.hasReceipt(cmdPoison)).toBe(false);
-        expect(poisonWriteAttempts).toBe(2);
-        expect(yield* threads.hasReceipt(cmdPoison)).toBe(false);
-        expect(poisonWriteAttempts).toBe(3);
+        // Start a write-back flush for cmd1 and pause while writeIdleOutcome is yielded.
+        const flushFiber = yield* Effect.forkScoped(threads.hasReceipt(cmd1));
+        yield* Deferred.await(flushStarted);
 
-        // Now dropped after 2 write-back retries: further opportunities do not retry it again.
-        failingCommandIds.delete(cmdPoison);
-        expect(yield* threads.hasReceipt(cmdPoison)).toBe(false);
-        expect(poisonWriteAttempts).toBe(3);
+        // Concurrent new idle interrupt cmd2 must be rejected cleanly instead of evicting cmd1.
+        const concurrentErr = yield* Effect.flip(
+          threads.interruptThread({ projectId, threadId, commandId: cmd2 }),
+        );
+        expect(concurrentErr._tag).toBe("OrchestratorDispatchError");
+        expect(cmd2InsertCount).toBe(0);
+
+        // Release the failing flush; cmd1 stays intact without exceeding capacity.
+        yield* Deferred.succeed(releaseFlushFail, undefined);
+        expect(yield* Fiber.join(flushFiber)).toBe(false);
+
+        // Once storage recovers, cmd1 flushes durably and cmd2 then succeeds.
+        failCmd1 = false;
+        const second = yield* threads.interruptThread({ projectId, threadId, commandId: cmd2 });
+        expect(second.type).toBe("no_active_run");
+        expect(Option.isSome(yield* receipts.getByCommandId(cmd1))).toBe(true);
+        expect(Option.isSome(yield* receipts.getByCommandId(cmd2))).toBe(true);
       }).pipe(Effect.provide(layerTest));
-    }),
+    }).pipe(Effect.scoped),
 );
