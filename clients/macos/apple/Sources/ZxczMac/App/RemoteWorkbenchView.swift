@@ -668,6 +668,12 @@ private struct WorkspaceSessionPane: View {
                     },
                     formatTimestamp: { raw in
                         SystemTimeFormatter.formatClock(raw)
+                    },
+                    hasMoreHistory: thread.hasMoreHistory && thread.historyCursor != nil,
+                    isLoadingOlderHistory: isPrimary ? store.isLoadingOlderHistory : store.isLoadingOlderSecondaryHistory,
+                    olderHistoryError: isPrimary ? store.olderHistoryError : store.olderSecondaryHistoryError,
+                    onLoadOlderHistory: {
+                        store.loadOlderHistory(secondary: !isPrimary)
                     }
                 )
                 .equatable()

@@ -508,6 +508,22 @@ pub struct ProjectedTurnItem {
     pub item: Value,
 }
 
+/// Wire shape for `GET /api/orchestration/threads/:threadId/history?cursor=...`
+/// (`OrchestrationV2ThreadHistoryPage`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHistoryPage {
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub items: Vec<ProjectedTurnItem>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more_history: bool,
+    #[serde(default)]
+    pub subagents: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DomainEvent {

@@ -41,10 +41,15 @@ struct TranscriptTableView: View, Equatable {
     private let onForkResponse: ((String, String?) -> Void)?
     private let onOpenChildThread: ((String) -> Void)?
     private let formatTimestamp: ((String?) -> String?)?
+    private let hasMoreHistory: Bool
+    private let isLoadingOlderHistory: Bool
+    private let olderHistoryError: String?
+    private let onLoadOlderHistory: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var prefs = MacPreferences.shared
     @State private var isPinnedToBottom = true
+    @State private var isNearTop = false
     @State private var scrollToLatestToken = 0
 
     init(
@@ -57,7 +62,11 @@ struct TranscriptTableView: View, Equatable {
         onReusePrompt: ((String) -> Void)? = nil,
         onForkResponse: ((String, String?) -> Void)? = nil,
         onOpenChildThread: ((String) -> Void)? = nil,
-        formatTimestamp: ((String?) -> String?)? = nil
+        formatTimestamp: ((String?) -> String?)? = nil,
+        hasMoreHistory: Bool = false,
+        isLoadingOlderHistory: Bool = false,
+        olderHistoryError: String? = nil,
+        onLoadOlderHistory: (() -> Void)? = nil
     ) {
         self.rowStore = rowStore
         self.staticRows = nil
@@ -71,6 +80,10 @@ struct TranscriptTableView: View, Equatable {
         self.onForkResponse = onForkResponse
         self.onOpenChildThread = onOpenChildThread
         self.formatTimestamp = formatTimestamp
+        self.hasMoreHistory = hasMoreHistory
+        self.isLoadingOlderHistory = isLoadingOlderHistory
+        self.olderHistoryError = olderHistoryError
+        self.onLoadOlderHistory = onLoadOlderHistory
     }
 
     init(
@@ -78,7 +91,11 @@ struct TranscriptTableView: View, Equatable {
         renderMarkdown: @escaping @Sendable (String, String) -> [FfiRenderedBlock],
         highlightedRowId: ExactItemID? = nil,
         isThreadRunLive: Bool = false,
-        groupWorkItems: Bool = false
+        groupWorkItems: Bool = false,
+        hasMoreHistory: Bool = false,
+        isLoadingOlderHistory: Bool = false,
+        olderHistoryError: String? = nil,
+        onLoadOlderHistory: (() -> Void)? = nil
     ) {
         self.rowStore = nil
         self.staticRows = rows
@@ -92,13 +109,20 @@ struct TranscriptTableView: View, Equatable {
         self.onForkResponse = nil
         self.onOpenChildThread = nil
         self.formatTimestamp = nil
+        self.hasMoreHistory = hasMoreHistory
+        self.isLoadingOlderHistory = isLoadingOlderHistory
+        self.olderHistoryError = olderHistoryError
+        self.onLoadOlderHistory = onLoadOlderHistory
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.highlightedRowId == rhs.highlightedRowId,
               lhs.isSecondary == rhs.isSecondary,
               lhs.isThreadRunLive == rhs.isThreadRunLive,
-              lhs.groupWorkItems == rhs.groupWorkItems else { return false }
+              lhs.groupWorkItems == rhs.groupWorkItems,
+              lhs.hasMoreHistory == rhs.hasMoreHistory,
+              lhs.isLoadingOlderHistory == rhs.isLoadingOlderHistory,
+              lhs.olderHistoryError == rhs.olderHistoryError else { return false }
         if let lStore = lhs.rowStore, let rStore = rhs.rowStore {
             return lStore === rStore && lhs.core === rhs.core
         }
@@ -125,7 +149,12 @@ struct TranscriptTableView: View, Equatable {
                 onForkResponse: onForkResponse,
                 onOpenChildThread: onOpenChildThread,
                 formatTimestamp: formatTimestamp,
-                onPinnedChange: { isPinnedToBottom = $0 }
+                hasMoreHistory: hasMoreHistory,
+                isLoadingOlderHistory: isLoadingOlderHistory,
+                olderHistoryError: olderHistoryError,
+                onLoadOlderHistory: onLoadOlderHistory,
+                onPinnedChange: { isPinnedToBottom = $0 },
+                onNearTopChange: { isNearTop = $0 }
             )
 
             if !isPinnedToBottom && !isEmpty {
@@ -147,6 +176,67 @@ struct TranscriptTableView: View, Equatable {
                 .padding(.bottom, 12)
             }
         }
+        .overlay(alignment: .top) {
+            if !isEmpty && (isLoadingOlderHistory || olderHistoryError != nil || (hasMoreHistory && isNearTop)) {
+                historyTopBanner
+                    .padding(.top, 8)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var historyTopBanner: some View {
+        if isLoadingOlderHistory {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Loading earlier messages…")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6))
+            .shadow(color: .black.opacity(0.16), radius: 5, y: 1)
+        } else if let olderHistoryError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                Text(olderHistoryError)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let onLoadOlderHistory {
+                    Button("Retry") { onLoadOlderHistory() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.7))
+            .shadow(color: .black.opacity(0.16), radius: 5, y: 1)
+        } else if hasMoreHistory, let onLoadOlderHistory {
+            Button {
+                onLoadOlderHistory()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.up.circle")
+                        .font(.system(size: 11))
+                    Text("Load earlier messages")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6))
+                .shadow(color: .black.opacity(0.16), radius: 5, y: 1)
+            }
+            .buttonStyle(.plain)
+        }
     }
 }
 
@@ -164,7 +254,12 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let onForkResponse: ((String, String?) -> Void)?
     let onOpenChildThread: ((String) -> Void)?
     let formatTimestamp: ((String?) -> String?)?
+    let hasMoreHistory: Bool
+    let isLoadingOlderHistory: Bool
+    let olderHistoryError: String?
+    let onLoadOlderHistory: (() -> Void)?
     let onPinnedChange: (Bool) -> Void
+    let onNearTopChange: (Bool) -> Void
 
     init(
         rowStore: ThreadRowStore<FfiTranscriptRow>?,
@@ -180,7 +275,12 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         onForkResponse: ((String, String?) -> Void)?,
         onOpenChildThread: ((String) -> Void)?,
         formatTimestamp: ((String?) -> String?)?,
-        onPinnedChange: @escaping (Bool) -> Void
+        hasMoreHistory: Bool,
+        isLoadingOlderHistory: Bool,
+        olderHistoryError: String?,
+        onLoadOlderHistory: (() -> Void)?,
+        onPinnedChange: @escaping (Bool) -> Void,
+        onNearTopChange: @escaping (Bool) -> Void
     ) {
         self.rowStore = rowStore
         self.staticRows = staticRows
@@ -195,7 +295,12 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         self.onForkResponse = onForkResponse
         self.onOpenChildThread = onOpenChildThread
         self.formatTimestamp = formatTimestamp
+        self.hasMoreHistory = hasMoreHistory
+        self.isLoadingOlderHistory = isLoadingOlderHistory
+        self.olderHistoryError = olderHistoryError
+        self.onLoadOlderHistory = onLoadOlderHistory
         self.onPinnedChange = onPinnedChange
+        self.onNearTopChange = onNearTopChange
     }
 
     func makeCoordinator() -> TranscriptTableCoordinator {
@@ -212,6 +317,11 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         coord.onForkResponse = onForkResponse
         coord.onOpenChildThread = onOpenChildThread
         coord.formatTimestamp = formatTimestamp
+        coord.hasMoreHistory = hasMoreHistory
+        coord.isLoadingOlderHistory = isLoadingOlderHistory
+        coord.olderHistoryError = olderHistoryError
+        coord.onLoadOlderHistory = onLoadOlderHistory
+        coord.onNearTopChange = onNearTopChange
         return coord
     }
 
@@ -251,6 +361,11 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         coord.onForkResponse = onForkResponse
         coord.onOpenChildThread = onOpenChildThread
         coord.formatTimestamp = formatTimestamp
+        coord.hasMoreHistory = hasMoreHistory
+        coord.isLoadingOlderHistory = isLoadingOlderHistory
+        coord.olderHistoryError = olderHistoryError
+        coord.onLoadOlderHistory = onLoadOlderHistory
+        coord.onNearTopChange = onNearTopChange
         applyCurrentSource(to: coord)
         coord.updateHighlightedRowId(highlightedRowId)
         coord.handleScrollToLatestRequest(scrollToLatestToken)
@@ -530,6 +645,12 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     var onForkResponse: ((String, String?) -> Void)?
     var onOpenChildThread: ((String) -> Void)?
     var formatTimestamp: ((String?) -> String?)?
+    var hasMoreHistory: Bool = false
+    var isLoadingOlderHistory: Bool = false
+    var olderHistoryError: String?
+    var onLoadOlderHistory: (() -> Void)?
+    var onNearTopChange: ((Bool) -> Void)?
+    private var lastReportedNearTop = false
     private(set) var highlightedRowId: ExactItemID?
     private var showAssistantActionBar: Bool { onForkResponse != nil }
 
@@ -549,6 +670,11 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
     private struct ScrollAnchor {
         let row: Int
+        let offsetFromClipTop: CGFloat
+    }
+
+    private struct ItemScrollAnchor {
+        let itemId: String
         let offsetFromClipTop: CGFloat
     }
 
@@ -860,6 +986,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         let wasPinned = tailFollow.isPinnedToBottom
         let prevDocH = tableView.frame.height
         let styleAnchor = (!wasPinned && (fontChanged || thinkingChanged)) ? captureVisibleScrollAnchor() : nil
+        let itemAnchor = (!wasPinned && !prevEntries.isEmpty) ? captureVisibleItemScrollAnchor() : nil
         withProgrammaticScroll {
             switch changes {
             case .noChange:
@@ -872,9 +999,11 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 }
 
             case .reloadAll:
+                var isThreadSwitch = false
                 if !prevEntries.isEmpty {
                     let prevIds = Set(prevEntries.map(\.itemId))
                     if !nextEntries.contains(where: { prevIds.contains($0.itemId) }) {
+                        isThreadSwitch = true
                         scrollGeneration &+= 1
                         activeAnimatedScrolls = 0
                         tailFollow.resetForThreadSwitch()
@@ -884,6 +1013,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                             stickyExpandedThinkingIds.insert(entry.itemId)
                         }
                         reportPinnedIfNeeded(true)
+                        reportNearTopIfNeeded(false)
                     }
                 }
                 sessionGeneration &+= 1
@@ -902,9 +1032,13 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 fullReloadCount += 1
                 lastRemovedIndexes = IndexSet(); lastInsertedIndexes = IndexSet(); lastReloadedIndexes = IndexSet()
                 tableView.reloadData()
-                if (wasPinned || !tailFollow.hasInitializedScroll) && !nextEntries.isEmpty {
+                if (isThreadSwitch || wasPinned || !tailFollow.hasInitializedScroll) && !nextEntries.isEmpty {
                     scrollToBottomImmediate()
                     tailFollow.markInitialScrollDone()
+                } else if !wasPinned && !nextEntries.isEmpty {
+                    restoreVisibleItemScrollAnchor(itemAnchor)
+                    tableView.tile()
+                    recheckPinnedAfterClamp(docShrankOrViewportGrew: tableView.frame.height < prevDocH - 0.5)
                 }
                 scheduleAsyncPreparationForRows(availableAndPreparedRowIndexes(in: tableView))
 
@@ -1001,7 +1135,11 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                     scrollToBottomImmediate()
                     tailFollow.markInitialScrollDone()
                 } else if !wasPinned && !nextEntries.isEmpty {
-                    if fontChanged || thinkingChanged { restoreVisibleScrollAnchor(styleAnchor) }
+                    if !inserted.isEmpty || !removed.isEmpty {
+                        restoreVisibleItemScrollAnchor(itemAnchor)
+                    } else if fontChanged || thinkingChanged {
+                        restoreVisibleScrollAnchor(styleAnchor)
+                    }
                     tableView.tile()
                     recheckPinnedAfterClamp(docShrankOrViewportGrew: tableView.frame.height < prevDocH - 0.5)
                 }
@@ -1228,6 +1366,23 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             movedDown: movedDown
         )
         if changed { reportPinnedIfNeeded(tailFollow.isPinnedToBottom) }
+        let topThreshold = -scrollView.contentInsets.top + 80
+        let nearTop = !entries.isEmpty && curMinY <= topThreshold
+        reportNearTopIfNeeded(nearTop)
+        if !isProgrammaticScroll,
+           nearTop,
+           movedUp || curMinY <= -scrollView.contentInsets.top + 4,
+           hasMoreHistory,
+           !isLoadingOlderHistory,
+           olderHistoryError == nil {
+            onLoadOlderHistory?()
+        }
+    }
+
+    private func reportNearTopIfNeeded(_ nearTop: Bool) {
+        guard nearTop != lastReportedNearTop else { return }
+        lastReportedNearTop = nearTop
+        onNearTopChange?(nearTop)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
@@ -1525,6 +1680,17 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
         scrollView.reflectScrolledClipView(scrollView.contentView)
         previousBoundsMinY = scrollView.contentView.bounds.minY
+    }
+
+    private func captureVisibleItemScrollAnchor() -> ItemScrollAnchor? {
+        guard let anchor = captureVisibleScrollAnchor(), anchor.row < entries.count else { return nil }
+        return ItemScrollAnchor(itemId: entries[anchor.row].itemId, offsetFromClipTop: anchor.offsetFromClipTop)
+    }
+
+    private func restoreVisibleItemScrollAnchor(_ anchor: ItemScrollAnchor?) {
+        guard let anchor,
+              let newRow = entries.firstIndex(where: { $0.itemId == anchor.itemId }) else { return }
+        restoreVisibleScrollAnchor(ScrollAnchor(row: newRow, offsetFromClipTop: anchor.offsetFromClipTop))
     }
 
     private func recheckPinnedAfterClamp(docShrankOrViewportGrew: Bool) {
