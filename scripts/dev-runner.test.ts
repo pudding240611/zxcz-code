@@ -153,6 +153,64 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
       }),
     );
 
+    it.effect("normalizes BUNDLED_DEV and BUILT_DEV for non-shared runs", () =>
+      Effect.gen(function* () {
+        const makeEnv = (baseEnv: NodeJS.ProcessEnv) =>
+          createDevRunnerEnv({
+            mode: "dev",
+            baseEnv,
+            serverOffset: 0,
+            webOffset: 0,
+            t3Home: undefined,
+            browser: undefined,
+            autoBootstrapProjectFromCwd: undefined,
+            logWebSocketEvents: undefined,
+            host: undefined,
+            port: undefined,
+            devUrl: undefined,
+          });
+        const zxczOnly = yield* makeEnv({ ZXCZ_BUNDLED_DEV: "1", ZXCZ_BUILT_DEV: "1" });
+        const conflict = yield* makeEnv({
+          ZXCZ_BUNDLED_DEV: "0",
+          T3CODE_BUNDLED_DEV: "1",
+          ZXCZ_BUILT_DEV: "0",
+          T3CODE_BUILT_DEV: "1",
+        });
+        const blankFallback = yield* makeEnv({
+          ZXCZ_BUNDLED_DEV: " \t ",
+          T3CODE_BUNDLED_DEV: "1",
+        });
+        const blankOnly = yield* makeEnv({ ZXCZ_BUNDLED_DEV: " \t " });
+
+        assert.deepStrictEqual(
+          [
+            zxczOnly.ZXCZ_BUNDLED_DEV,
+            zxczOnly.T3CODE_BUNDLED_DEV,
+            zxczOnly.ZXCZ_BUILT_DEV,
+            zxczOnly.T3CODE_BUILT_DEV,
+          ],
+          ["1", "1", "1", "1"],
+        );
+        assert.deepStrictEqual(
+          [
+            conflict.ZXCZ_BUNDLED_DEV,
+            conflict.T3CODE_BUNDLED_DEV,
+            conflict.ZXCZ_BUILT_DEV,
+            conflict.T3CODE_BUILT_DEV,
+          ],
+          ["0", "0", "0", "0"],
+        );
+        assert.deepStrictEqual(
+          [blankFallback.ZXCZ_BUNDLED_DEV, blankFallback.T3CODE_BUNDLED_DEV],
+          ["1", "1"],
+        );
+        assert.deepStrictEqual(
+          [blankOnly.ZXCZ_BUNDLED_DEV, blankOnly.T3CODE_BUNDLED_DEV],
+          [undefined, undefined],
+        );
+      }),
+    );
+
     it.effect("turns product analytics off unless the developer opts in", () =>
       Effect.gen(function* () {
         const input = {

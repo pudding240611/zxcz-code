@@ -359,11 +359,22 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   const telemetry = readZxczEnv(baseEnv, "TELEMETRY_ENABLED")?.trim() || "false";
   setDualEnv(output, "TELEMETRY_ENABLED", telemetry);
 
+  for (const suffix of ["BUNDLED_DEV", "BUILT_DEV"] as const) {
+    const value = readZxczEnv(baseEnv, suffix);
+    if (value !== undefined) {
+      setDualEnv(output, suffix, value);
+    } else {
+      deleteDualEnv(output, suffix);
+    }
+  }
+
   if (!isDesktopMode) {
     setDualEnv(output, "PORT", String(serverPort));
     const devAuthToken = readZxczEnv(baseEnv, "DEV_AUTH_TOKEN");
     if (devAuthToken !== undefined) {
       setDualEnv(output, "DEV_AUTH_TOKEN", devAuthToken);
+    } else {
+      deleteDualEnv(output, "DEV_AUTH_TOKEN");
     }
     // An inherited HOST pins Vite's HMR socket via explicitHost in apps/web/vite.config.ts.
     // Only desktop mode should set it.
