@@ -6859,68 +6859,70 @@ it.effect(
     }),
 );
 
-it.effect("ProviderSessionManagerV2 releases live sessions when their provider instance is replaced", () =>
-  Effect.gen(function* () {
-    const state = yield* Ref.make(emptyState);
-    const firstToken = { generation: 1 };
-    const secondToken = { generation: 2 };
-    const instanceToken = yield* Ref.make<object | undefined>(firstToken);
-    const instanceChanges = yield* PubSub.unbounded<void>();
-    const releaseRecorded = yield* Deferred.make<void>();
-    const effect = Effect.gen(function* () {
-      const eventSink = yield* EventSink.EventSinkV2;
-      const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
-      const now = yield* DateTime.now;
-      const threadId = ThreadId.make("thread-provider-instance-replaced-watch");
-      const providerSessionId = yield* idAllocator.allocate.providerSession({
-        providerInstanceId: modelSelection.instanceId,
-        threadId,
+it.effect(
+  "ProviderSessionManagerV2 releases live sessions when their provider instance is replaced",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const firstToken = { generation: 1 };
+      const secondToken = { generation: 2 };
+      const instanceToken = yield* Ref.make<object | undefined>(firstToken);
+      const instanceChanges = yield* PubSub.unbounded<void>();
+      const releaseRecorded = yield* Deferred.make<void>();
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-instance-replaced-watch");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+
+        // Give the background registry watcher fiber a turn to subscribe before publishing.
+        yield* Effect.yieldNow;
+        yield* Ref.set(instanceToken, secondToken);
+        yield* PubSub.publish(instanceChanges, undefined);
+        yield* Deferred.await(releaseRecorded);
+
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+        assert.isTrue(Option.isNone(yield* manager.get(providerSessionId)));
+
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+        assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
       });
 
-      yield* eventSink.write({
-        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
-      });
-      yield* manager.open({
-        threadId,
-        providerSessionId,
-        modelSelection,
-        runtimePolicy,
-      });
-      assert.equal((yield* Ref.get(state)).openCount, 1);
-
-      // Give the background registry watcher fiber a turn to subscribe before publishing.
-      yield* Effect.yieldNow;
-      yield* Ref.set(instanceToken, secondToken);
-      yield* PubSub.publish(instanceChanges, undefined);
-      yield* Deferred.await(releaseRecorded);
-
-      assert.equal((yield* Ref.get(state)).closeCount, 1);
-      assert.isTrue(Option.isNone(yield* manager.get(providerSessionId)));
-
-      yield* manager.open({
-        threadId,
-        providerSessionId,
-        modelSelection,
-        runtimePolicy,
-      });
-      assert.equal((yield* Ref.get(state)).openCount, 2);
-      assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
-    });
-
-    yield* effect.pipe(
-      Effect.provide(
-        layerTest({
-          state,
-          idleTimeoutMs: 60_000,
-          instanceToken,
-          instanceChanges,
-          releaseRecorded,
-        }),
-      ),
-      Effect.scoped,
-    );
-  }),
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            instanceToken,
+            instanceChanges,
+            releaseRecorded,
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
 );
 
 it.effect(

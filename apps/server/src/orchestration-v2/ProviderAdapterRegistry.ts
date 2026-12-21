@@ -67,9 +67,7 @@ export interface ProviderAdapterRegistryV2Shape {
    * Returns the opaque identity token of the currently live provider instance for `instanceId`,
    * or `undefined` when no live instance is registered.
    */
-  readonly getInstanceToken?: (
-    instanceId: ProviderInstanceId,
-  ) => Effect.Effect<object | undefined>;
+  readonly getInstanceToken?: (instanceId: ProviderInstanceId) => Effect.Effect<object | undefined>;
   /**
    * Subscribes to provider instance registry changes (reconcile / rebuild / removal).
    */
