@@ -2432,6 +2432,9 @@ export const layerWithOptions = (
                 },
               );
               if (unloadsLoadedThread === null) return "skipped" as const;
+              if (archive && entry.runtime.isThreadArchived?.(pending.providerThread) === true) {
+                return "skipped" as const;
+              }
               const unload = (archiveThread: boolean) =>
                 unloadThread({
                   providerThread: pending.providerThread,
@@ -4090,8 +4093,30 @@ export const layerWithOptions = (
                     ) {
                       return;
                     }
-                    yield* unloadThread({ providerThread }).pipe(
-                      Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+                    // An unattached child has no idle unload of its own, so archive a delivered one here.
+                    const archive = (yield* delegatedChildArchive(ownerThreadId)) === "ready";
+                    // Every parent detach walks every child it ever had; an archived one is done.
+                    if (archive && entry.runtime.isThreadArchived?.(providerThread) === true) {
+                      return;
+                    }
+                    const unload = (archiveThread: boolean) =>
+                      unloadThread({ providerThread, archive: archiveThread }).pipe(
+                        Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+                      );
+                    yield* unload(archive).pipe(
+                      Effect.catch((cause) =>
+                        archive
+                          ? Effect.logWarning(
+                              "orchestration-v2.driver-session.detach-archive-failed",
+                              {
+                                providerSessionId: input.providerSessionId,
+                                threadId: ownerThreadId,
+                                providerThreadId: providerThread.id,
+                                cause,
+                              },
+                            ).pipe(Effect.andThen(unload(false)))
+                          : Effect.fail(cause),
+                      ),
                       Effect.catchCause((cause) =>
                         Effect.logWarning("orchestration-v2.driver-session.detach-unload-failed", {
                           providerSessionId: input.providerSessionId,
