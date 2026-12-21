@@ -1229,6 +1229,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     runner.run({ command, args, timeout: Duration.seconds(5) }).pipe(Effect.option);
   const succeeded = (result: Option.Option<ProcessRunner.ProcessRunOutput>) =>
     Option.isSome(result) && result.value.code === 0;
+  const isLaunchdServiceMissing = (output: ProcessRunner.ProcessRunOutput): boolean =>
+    !output.timedOut &&
+    (output.code === 113 || /could not find (?:specified )?service/i.test(output.stderr));
   const launchdJobState = (label: string = BOOT_SERVICE_LAUNCHD_LABEL) =>
     probe("launchctl", ["print", `gui/${uid}/${label}`]).pipe(
       Effect.map((result) =>
@@ -1236,7 +1239,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           ? ("unknown" as const)
           : result.value.code === 0
             ? ("loaded" as const)
-            : ("unloaded" as const),
+            : isLaunchdServiceMissing(result.value)
+              ? ("unloaded" as const)
+              : ("unknown" as const),
       ),
     );
   const launchdJobLoaded = (label: string = BOOT_SERVICE_LAUNCHD_LABEL) =>
@@ -1489,11 +1494,14 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       ]).pipe(Effect.ignore);
       return;
     }
-    if (
-      legacyManager.kind === "launchd" &&
-      (yield* launchdJobState(LEGACY_BOOT_SERVICE_LAUNCHD_LABEL)) === "loaded"
-    ) {
-      return;
+    if (legacyManager.kind === "launchd") {
+      const [primaryState, legacyState] = yield* Effect.all([
+        launchdJobState(BOOT_SERVICE_LAUNCHD_LABEL),
+        launchdJobState(LEGACY_BOOT_SERVICE_LAUNCHD_LABEL),
+      ]);
+      if (primaryState !== "unloaded" || legacyState !== "unloaded") {
+        return;
+      }
     }
     yield* runSteps(legacyManager.restart.map((step) => ({ ...step, optional: true }))).pipe(
       Effect.ignore,
@@ -1532,6 +1540,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 
   const rollbackLegacyMigration = Effect.fn("cloud.boot_service.rollback_legacy_migration")(
     function* (
+      primaryManager: BootServiceManager,
       legacyManager: BootServiceManager,
       options: {
         readonly snapshot?: LegacyMigrationSnapshot;
@@ -1539,6 +1548,20 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         readonly restartLegacy: boolean;
       },
     ) {
+      if (legacyManager.kind === "launchd") {
+        let primaryState = yield* launchdJobState(BOOT_SERVICE_LAUNCHD_LABEL);
+        if (primaryState !== "unloaded") {
+          yield* stopForRestart(
+            primaryManager.stop.map((step) => ({ ...step, optional: false })),
+          ).pipe(Effect.ignore);
+          primaryState = yield* launchdJobState(BOOT_SERVICE_LAUNCHD_LABEL);
+        }
+        // Never remove the primary plist or restore the legacy job while the primary launchd job
+        // may still be loaded, or both labels could run concurrently.
+        if (primaryState !== "unloaded") {
+          return;
+        }
+      }
       const snapshot = options.snapshot ?? (yield* readPersistedMigrationSnapshot());
       const shouldRemoveUnit = options.removeUnit === true || snapshot?.wroteUnit === true;
       if (snapshot !== undefined || shouldRemoveUnit) {
@@ -1841,7 +1864,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       yield* stopLegacyForMigration(legacyManager, { restoreOnFailure: !installed }).pipe(
         Effect.tapError(() =>
           installed
-            ? rollbackLegacyMigration(legacyManager, { removeUnit: true, restartLegacy: true })
+            ? rollbackLegacyMigration(manager, legacyManager, {
+                removeUnit: true,
+                restartLegacy: true,
+              })
             : Effect.void,
         ),
       );
@@ -1851,7 +1877,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       yield* stopForRestart(manager.stop).pipe(
         Effect.tapError(() =>
           legacyInstalledForThisHome && legacyManager !== undefined
-            ? rollbackLegacyMigration(legacyManager, { removeUnit: true, restartLegacy: true })
+            ? rollbackLegacyMigration(manager, legacyManager, {
+                removeUnit: true,
+                restartLegacy: true,
+              })
             : Effect.void,
         ),
       );
@@ -2031,7 +2060,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       Effect.tapError(() =>
         legacyInstalledForThisHome && legacyManager !== undefined
           ? legacyMigrationRollback !== undefined || legacyActivationAttempted
-            ? rollbackLegacyMigration(legacyManager, {
+            ? rollbackLegacyMigration(manager, legacyManager, {
                 ...(legacyMigrationRollback === undefined
                   ? {}
                   : { snapshot: legacyMigrationRollback }),
@@ -2133,7 +2162,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         yield* runSteps(manager.activate);
       }).pipe(
         Effect.tapError(() =>
-          rollbackLegacyMigration(legacyManager, {
+          rollbackLegacyMigration(manager, legacyManager, {
             removeUnit: true,
             restartLegacy: true,
           }),
