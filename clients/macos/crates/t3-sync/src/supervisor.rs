@@ -31,9 +31,11 @@ const CACHE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const RENEW_BEFORE_EXPIRY_SECS: i64 = 300;
 const INITIAL_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
-const HANDSHAKE_TRANSIENT_RETRY_DELAYS: [Duration; 2] = [
-    Duration::from_millis(250),
-    Duration::from_millis(600),
+const HANDSHAKE_TRANSIENT_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(150),
+    Duration::from_millis(350),
+    Duration::from_millis(700),
+    Duration::from_millis(1200),
 ];
 const SHORT_SESSION_THRESHOLD: Duration = Duration::from_secs(2);
 const HEAVY_RPC_TIMEOUT: Duration = Duration::from_secs(180);
@@ -457,14 +459,18 @@ struct EstablishedConnection {
 
 async fn establish_connection(
     creds: &mut SessionCredentials,
+    cached_auth: &mut Option<AuthClient>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
     state: &Arc<RwLock<ConnectionState>>,
 ) -> Result<EstablishedConnection, SyncError> {
     set_conn_state(state, ev_tx, ConnectionState::Connecting).await;
-    let auth = AuthClient::new(&creds.url, creds.cf_access.clone())?;
+    if cached_auth.is_none() {
+        *cached_auth = Some(AuthClient::new(&creds.url, creds.cf_access.clone())?);
+    }
+    let auth = cached_auth.as_ref().expect("auth client initialized");
 
     // Proactive DPoP renewal before connecting if close to expiry.
-    if let Err(err) = maybe_renew_token(creds, &auth, ev_tx, false).await {
+    if let Err(err) = maybe_renew_token(creds, auth, ev_tx, false).await {
         tracing::warn!(error = %err, "proactive DPoP renewal failed; trying current token");
     }
 
@@ -474,23 +480,19 @@ async fn establish_connection(
     };
     let signer_ref: Option<&dyn DpopSigner> = signer.as_ref().map(|s| s as &dyn DpopSigner);
 
-    let (ws_url_res, session_res) = tokio::join!(
-        auth.resolve_ws_url(&creds.access_token, signer_ref),
-        auth.fetch_session_state(&creds.access_token, signer_ref),
-    );
-    let (ws_url, session_res) = match ws_url_res {
-        Ok(url) => (url, session_res),
+    // Fetch WS ticket first, then query /api/auth/session sequentially on the same AuthClient so
+    // the second request reuses the warm TLS keep-alive socket instead of opening a second cold
+    // TLS handshake through local TUN/proxy hops.
+    let ws_url = match auth.resolve_ws_url(&creds.access_token, signer_ref).await {
+        Ok(url) => url,
         Err(AuthError::Rejected { status: 401, .. }) if creds.dpop_private_key_pem.is_some() => {
             // Token expired on server -> attempt one in-place DPoP renewal before surfacing AuthRequired.
-            maybe_renew_token(creds, &auth, ev_tx, true).await?;
-            let (renewed_url_res, renewed_session_res) = tokio::join!(
-                auth.resolve_ws_url(&creds.access_token, signer_ref),
-                auth.fetch_session_state(&creds.access_token, signer_ref),
-            );
-            (renewed_url_res?, renewed_session_res)
+            maybe_renew_token(creds, auth, ev_tx, true).await?;
+            auth.resolve_ws_url(&creds.access_token, signer_ref).await?
         }
         Err(err) => return Err(SyncError::Auth(err)),
     };
+    let session_res = auth.fetch_session_state(&creds.access_token, signer_ref).await;
 
     let session_permissions = match session_res {
         Ok(session) => session.effective_permissions(),
@@ -595,6 +597,7 @@ async fn run_supervisor(
     }
 
     let mut attempt: u32 = 0;
+    let mut cached_auth: Option<AuthClient> = None;
 
     'outer: loop {
         if *shutdown_rx.borrow() {
@@ -606,7 +609,7 @@ async fn run_supervisor(
                 set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
                 break 'outer;
             }
-            res = establish_connection(&mut creds, &ev_tx, &state) => res,
+            res = establish_connection(&mut creds, &mut cached_auth, &ev_tx, &state) => res,
         };
         match connect_result {
             Ok(EstablishedConnection {
