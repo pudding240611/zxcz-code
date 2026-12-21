@@ -1,7 +1,7 @@
 import { resolveStorage, type StateStorage } from "./storage";
 
-export const ZXCZ_STORAGE_PREFIX = "zxcz:";
-export const LEGACY_T3CODE_STORAGE_PREFIX = "t3code:";
+const ZXCZ_STORAGE_PREFIX = "zxcz:";
+const LEGACY_T3CODE_STORAGE_PREFIX = "t3code:";
 
 type ReadableStorage = Pick<Storage, "getItem"> & Partial<Pick<Storage, "setItem" | "removeItem">>;
 type WritableStorage = Pick<Storage, "setItem"> & Partial<Pick<Storage, "removeItem">>;

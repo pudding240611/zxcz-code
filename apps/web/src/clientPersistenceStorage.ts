@@ -3,7 +3,7 @@ import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts";
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
 import { matchesStorageKey } from "./lib/zxczStorage";
 
-export const CLIENT_SETTINGS_STORAGE_KEY = "zxcz:client-settings:v1";
+const CLIENT_SETTINGS_STORAGE_KEY = "zxcz:client-settings:v1";
 
 function hasWindow(): boolean {
   return typeof window !== "undefined";

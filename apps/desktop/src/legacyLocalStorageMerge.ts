@@ -1,8 +1,11 @@
 interface MergeStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
+const ZXCZ_PREFIX = "zxcz:";
+const LEGACY_T3CODE_PREFIX = "t3code:";
 const PROMPT_STASH_KEYS = new Set(["zxcz:prompt-stash:v2", "t3code:prompt-stash:v2"]);
 const COMPOSER_DRAFTS_KEYS = new Set(["zxcz:composer-drafts:v1", "t3code:composer-drafts:v1"]);
 const NOT_IMPORTED_KEYS = new Set([
@@ -76,15 +79,45 @@ function mergeValue(key: string, current: string, legacy: string): string | null
   return merged === null ? null : JSON.stringify(merged);
 }
 
-function resolveTargetKey(storage: MergeStorage, key: string): string {
-  if (key.startsWith("t3code:")) {
-    const migratedKey = `zxcz:${key.slice("t3code:".length)}`;
-    if (storage.getItem(migratedKey) !== null) return migratedKey;
-  } else if (key.startsWith("zxcz:") && storage.getItem(key) === null) {
-    const legacyKey = `t3code:${key.slice("zxcz:".length)}`;
-    if (storage.getItem(legacyKey) !== null) return legacyKey;
+function migratedKeyFor(key: string): string | null {
+  return key.startsWith(LEGACY_T3CODE_PREFIX)
+    ? `${ZXCZ_PREFIX}${key.slice(LEGACY_T3CODE_PREFIX.length)}`
+    : null;
+}
+
+function legacyKeyFor(key: string): string | null {
+  return key.startsWith(ZXCZ_PREFIX)
+    ? `${LEGACY_T3CODE_PREFIX}${key.slice(ZXCZ_PREFIX.length)}`
+    : null;
+}
+
+function normalizeLegacyItems(legacyItems: Readonly<Record<string, string>>): Map<string, string> {
+  const normalized = new Map<string, string>();
+  const deferredLegacy: Array<[string, string]> = [];
+
+  for (const [key, value] of Object.entries(legacyItems)) {
+    if (NOT_IMPORTED_KEYS.has(key)) continue;
+    if (key.startsWith(LEGACY_T3CODE_PREFIX)) {
+      deferredLegacy.push([key, value]);
+      continue;
+    }
+    normalized.set(key, value);
   }
-  return key;
+
+  for (const [legacyKey, legacyValue] of deferredLegacy) {
+    const migratedKey = migratedKeyFor(legacyKey)!;
+    const migratedValue = normalized.get(migratedKey);
+    if (migratedValue === undefined) {
+      normalized.set(legacyKey, legacyValue);
+      continue;
+    }
+    const merged = mergeValue(migratedKey, migratedValue, legacyValue);
+    if (merged !== null) {
+      normalized.set(migratedKey, merged);
+    }
+  }
+
+  return normalized;
 }
 
 export function mergeLegacyLocalStorage(
@@ -92,21 +125,56 @@ export function mergeLegacyLocalStorage(
   legacyItems: Readonly<Record<string, string>>,
 ): boolean {
   let complete = true;
+  const normalized = normalizeLegacyItems(legacyItems);
   // Stash and drafts first, so a full quota costs layout state rather than prompts.
-  const keys = Object.keys(legacyItems).sort(
-    (left, right) => Number(isMergedKey(right)) - Number(isMergedKey(left)),
+  const entries = [...normalized.entries()].sort(
+    ([left], [right]) => Number(isMergedKey(right)) - Number(isMergedKey(left)),
   );
-  for (const key of keys) {
-    if (NOT_IMPORTED_KEYS.has(key)) continue;
-    const legacy = legacyItems[key]!;
-    const targetKey = resolveTargetKey(storage, key);
-    const current = storage.getItem(targetKey);
-    const next = current === null ? legacy : mergeValue(targetKey, current, legacy);
+  for (const [key, importedValue] of entries) {
+    const migratedKey = migratedKeyFor(key);
+    const legacyKey = legacyKeyFor(key);
+
+    let targetKey = key;
+    let current: string | null;
+    let next: string | null;
+    let supersededLegacyKey: string | null = null;
+
+    if (migratedKey !== null) {
+      const migratedCurrent = storage.getItem(migratedKey);
+      if (migratedCurrent !== null) {
+        targetKey = migratedKey;
+        current = migratedCurrent;
+        next = mergeValue(targetKey, current, importedValue);
+      } else {
+        current = storage.getItem(key);
+        next = current === null ? importedValue : mergeValue(targetKey, current, importedValue);
+      }
+    } else {
+      current = storage.getItem(key);
+      if (current === null && legacyKey !== null) {
+        const staleLegacy = storage.getItem(legacyKey);
+        if (staleLegacy !== null) {
+          supersededLegacyKey = legacyKey;
+          next = mergeValue(targetKey, importedValue, staleLegacy) ?? importedValue;
+        } else {
+          next = importedValue;
+        }
+      } else {
+        next = current === null ? importedValue : mergeValue(targetKey, current, importedValue);
+      }
+    }
+
     if (next === null || next === current) continue;
     try {
       storage.setItem(targetKey, next);
     } catch {
       complete = false;
+      continue;
+    }
+    if (supersededLegacyKey !== null && typeof storage.removeItem === "function") {
+      try {
+        storage.removeItem(supersededLegacyKey);
+      } catch {}
     }
   }
   return complete;
