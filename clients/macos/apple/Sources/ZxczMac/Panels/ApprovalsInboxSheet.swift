@@ -54,7 +54,12 @@ struct ApprovalsInboxSheet: View {
                 ScrollView {
                     LazyVStack(spacing: 8) {
                         ForEach(pendingThreads, id: \.id) { thread in
-                            let isInput = ["user_input", "user-input", "question"].contains(thread.pendingRequestKind ?? "")
+                            let req = thread.pendingRequest
+                            let kind = req?.kind ?? thread.pendingRequestKind ?? ""
+                            let isInput = ["user_input", "user-input", "question"].contains(kind)
+                            let canAnswerInline = !isInput
+                                && (req?.responseCapability ?? "live") != "user_only"
+                                && (req?.id ?? thread.pendingRequestId) != nil
                             HStack(alignment: .top, spacing: 12) {
                                 Image(systemName: isInput ? "questionmark.bubble.fill" : "hand.raised.fill")
                                     .font(.system(size: 14))
@@ -66,7 +71,7 @@ struct ApprovalsInboxSheet: View {
                                         Text(thread.title)
                                             .font(.system(size: 13.5, weight: .semibold))
                                             .lineLimit(1)
-                                        Text(isInput ? "Input" : "Approval")
+                                        Text(req?.title ?? (isInput ? "Input" : "Approval"))
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(.orange)
                                             .padding(.horizontal, 6)
@@ -85,8 +90,8 @@ struct ApprovalsInboxSheet: View {
                                                 .foregroundStyle(.tertiary)
                                         }
                                     }
-                                    if let preview = thread.latestMessagePreview, !preview.isEmpty {
-                                        Text(preview.replacingOccurrences(of: "\n", with: " "))
+                                    if let summary = req?.summary ?? thread.latestMessagePreview, !summary.isEmpty {
+                                        Text(summary.replacingOccurrences(of: "\n", with: " "))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(2)
@@ -96,22 +101,36 @@ struct ApprovalsInboxSheet: View {
                                 Spacer(minLength: 8)
 
                                 HStack(spacing: 6) {
-                                    Button("Split") {
-                                        store.showGridMonitor = false
-                                        store.mainDestination = .chat
-                                        store.selectSecondaryThread(thread.id)
-                                        dismiss()
-                                    }
-                                    .controlSize(.small)
+                                    if canAnswerInline, let reqId = req?.id ?? thread.pendingRequestId {
+                                        Button("Deny", role: .destructive) {
+                                            store.answerPendingRequest(threadId: thread.id, requestId: reqId, decision: "deny")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
 
-                                    Button("Jump & Resolve") {
-                                        store.showGridMonitor = false
-                                        store.mainDestination = .chat
-                                        store.selectThread(thread.id)
-                                        dismiss()
+                                        Button("Approve") {
+                                            store.answerPendingRequest(threadId: thread.id, requestId: reqId, decision: "approve")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    } else {
+                                        Button("Split") {
+                                            store.showGridMonitor = false
+                                            store.mainDestination = .chat
+                                            store.selectSecondaryThread(thread.id)
+                                            dismiss()
+                                        }
+                                        .controlSize(.small)
+
+                                        Button("Jump & Resolve") {
+                                            store.showGridMonitor = false
+                                            store.mainDestination = .chat
+                                            store.selectThread(thread.id)
+                                            dismiss()
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
                                 }
                             }
                             .padding(12)

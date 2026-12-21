@@ -10,8 +10,9 @@ pub use config::{
 };
 pub use telemetry::{TurnTelemetry, derive_turn_telemetry};
 pub use shell::{
-    HudSummary, ShellApplyOutcome, ShellStore, SidebarProjectRow, SidebarThreadRow,
-    SidebarViewModel, SyncStatus, merge_shell_snapshot_projects,
+    AttentionEvent, HudSummary, ShellApplyOutcome, ShellPendingRequest, ShellStore,
+    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SyncStatus,
+    merge_shell_snapshot_projects,
 };
 pub use supervisor::{
     ConnectionState, SessionCredentials, SupervisorEvent, SupervisorHandle, SyncError,

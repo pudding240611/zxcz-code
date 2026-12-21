@@ -152,6 +152,7 @@ final class ClientStore {
     private var credentialWarning: String?
 
     var onSidebarUpdated: (@MainActor (FfiSidebarViewModel) -> Void)?
+    var onAttentionEvents: (@MainActor ([FfiAttentionEvent], String) -> Void)?
     var onLiveEnvironmentConnected: (@MainActor (String) -> Void)?
     var onServerTimeZoneUpdated: (@MainActor (String?) -> Void)?
     var serverTimeZone: String?
@@ -1321,6 +1322,28 @@ final class ClientStore {
         }
     }
 
+    func answerPendingRequest(
+        threadId: String,
+        requestId: String,
+        decision: String,
+        feedback: String? = nil
+    ) {
+        guard let environmentId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.answerPendingRequest(
+                environmentId: environmentId,
+                threadId: threadId,
+                requestId: requestId,
+                decision: decision,
+                feedback: feedback
+            )
+        }) { result in
+            if case .failure(let err) = result {
+                self.errorBanner = Self.friendlyError(err)
+            }
+        }
+    }
+
     func openServerWebSettingsInBrowser() {
         guard let rawUrl = activeProfile?.url,
               let base = URL(string: rawUrl) else { return }
@@ -2455,6 +2478,10 @@ final class ClientStore {
     fileprivate func handleTelemetryUpdated(_ telemetry: FfiHostTelemetry) {
         self.hostTelemetry = telemetry
     }
+
+    fileprivate func handleAttentionEvents(_ events: [FfiAttentionEvent], environmentId: String) {
+        onAttentionEvents?(events, environmentId)
+    }
 }
 
 private extension FfiServerProfile {
@@ -2512,6 +2539,9 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
         deliver { $0.handleSessionPermissionsUpdated(permissions) }
     }
     func onTelemetryUpdated(telemetry: FfiHostTelemetry) { deliver { $0.handleTelemetryUpdated(telemetry) } }
+    func onAttentionEvents(events: [FfiAttentionEvent]) {
+        deliver { [environmentId] in $0.handleAttentionEvents(events, environmentId: environmentId) }
+    }
 }
 
 extension WorkbenchSession {

@@ -21,12 +21,12 @@ use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::RenderCache;
 use t3_sync::{
-    CachedThreadSeed, ConnectionState, HudSummary, ModelSelectionOption, ModelSelectionOptionValue,
-    PendingQuestion, PendingQuestionOption, PendingRequestCard, QueuedRunSummary,
-    SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary,
-    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
-    ThreadMetadata, ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend,
-    spawn_supervisor,
+    AttentionEvent, CachedThreadSeed, ConnectionState, HudSummary, ModelSelectionOption,
+    ModelSelectionOptionValue, PendingQuestion, PendingQuestionOption, PendingRequestCard,
+    QueuedRunSummary, SessionCredentials, ShellPendingRequest, SidebarProjectRow, SidebarThreadRow,
+    SidebarViewModel, SubagentSummary, SupervisorEvent, SupervisorHandle, SyncError, SyncStatus,
+    ThreadDelta, ThreadDetailViewModel, ThreadMetadata, ThreadModelSelection, ThreadVisit,
+    TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
@@ -206,6 +206,63 @@ impl From<SidebarProjectRow> for FfiProjectRow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiShellPendingRequest {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub response_capability: String,
+}
+
+impl From<ShellPendingRequest> for FfiShellPendingRequest {
+    fn from(r: ShellPendingRequest) -> Self {
+        Self {
+            id: r.id,
+            kind: r.kind,
+            title: r.title,
+            summary: r.summary,
+            response_capability: r.response_capability,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAttentionEvent {
+    RequestPending {
+        thread_id: String,
+        thread_title: String,
+        request: FfiShellPendingRequest,
+    },
+    RequestResolved {
+        thread_id: String,
+        request_id: String,
+    },
+}
+
+impl From<AttentionEvent> for FfiAttentionEvent {
+    fn from(ev: AttentionEvent) -> Self {
+        match ev {
+            AttentionEvent::RequestPending {
+                thread_id,
+                thread_title,
+                request,
+            } => Self::RequestPending {
+                thread_id,
+                thread_title,
+                request: request.into(),
+            },
+            AttentionEvent::RequestResolved {
+                thread_id,
+                request_id,
+            } => Self::RequestResolved {
+                thread_id,
+                request_id,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiThreadRow {
     pub id: String,
@@ -220,6 +277,7 @@ pub struct FfiThreadRow {
     pub snoozed_until: Option<String>,
     pub pending_request_id: Option<String>,
     pub pending_request_kind: Option<String>,
+    pub pending_request: Option<FfiShellPendingRequest>,
     pub latest_message_preview: Option<String>,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
@@ -242,6 +300,7 @@ impl From<SidebarThreadRow> for FfiThreadRow {
             snoozed_until: t.snoozed_until,
             pending_request_id: t.pending_request_id,
             pending_request_kind: t.pending_request_kind,
+            pending_request: t.pending_request.map(Into::into),
             latest_message_preview: t.latest_message_preview,
             branch: t.branch,
             worktree_path: t.worktree_path,
@@ -817,6 +876,7 @@ pub trait ClientObserver: Send + Sync {
     );
     fn on_session_permissions_updated(&self, permissions: Vec<String>);
     fn on_telemetry_updated(&self, telemetry: FfiHostTelemetry);
+    fn on_attention_events(&self, events: Vec<FfiAttentionEvent>);
 }
 
 struct ActiveSession {
@@ -1212,6 +1272,24 @@ impl T3ClientCore {
             message: e.to_string(),
         })?;
         self.prepare_thread_action(&environment_id, payload)
+    }
+
+    /// Answers a pending approval request by `(thread_id, request_id)` without requiring the thread to be open (#269).
+    pub fn answer_pending_request(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        request_id: String,
+        decision: String,
+        feedback: Option<String>,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let cmd = RespondRuntimeRequestCommand::approval(thread_id, request_id, decision, feedback);
+        let payload = serde_json::to_value(cmd).map_err(|e| CoreError::Internal {
+            message: e.to_string(),
+        })?;
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
     }
 
     pub fn prepare_user_input_response(
@@ -2224,6 +2302,11 @@ fn spawn_observer_delivery(
                     SupervisorEvent::TelemetryUpdated(telemetry) => {
                         observer.on_telemetry_updated(telemetry.into());
                     }
+                    SupervisorEvent::AttentionEvents(events) => {
+                        if !events.is_empty() {
+                            observer.on_attention_events(events.into_iter().map(Into::into).collect());
+                        }
+                    }
                 }
             }
             queue_for_observer.close();
@@ -2392,6 +2475,7 @@ mod tests {
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+            fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
         }
 
         let core = T3ClientCore::new_in_memory().unwrap();
@@ -2445,6 +2529,7 @@ mod tests {
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+            fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
         }
 
         let core = T3ClientCore::new_in_memory().unwrap();
@@ -2555,6 +2640,7 @@ mod tests {
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+            fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
         }
 
         let core = T3ClientCore::new_in_memory().unwrap();
@@ -2707,6 +2793,7 @@ mod tests {
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+            fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
         }
 
         let core = T3ClientCore::new_in_memory().unwrap();
