@@ -96,7 +96,12 @@ impl ServerConfigStore {
                 let Ok(val) = serde_json::from_str::<Value>(raw.get()) else {
                     return false;
                 };
-                if let Some(providers) = val.get("providers").and_then(Value::as_array) {
+                if let Some(providers) = val
+                    .get("payload")
+                    .and_then(|p| p.get("providers"))
+                    .or_else(|| val.get("providers"))
+                    .and_then(Value::as_array)
+                {
                     self.providers_raw = providers.clone();
                     return true;
                 }
@@ -106,7 +111,12 @@ impl ServerConfigStore {
                 let Ok(val) = serde_json::from_str::<Value>(raw.get()) else {
                     return false;
                 };
-                let Some(deltas) = val.get("providers").and_then(Value::as_array) else {
+                let Some(deltas) = val
+                    .get("payload")
+                    .and_then(|p| p.get("providers"))
+                    .or_else(|| val.get("providers"))
+                    .and_then(Value::as_array)
+                else {
                     return false;
                 };
                 let prev_by_id: HashMap<String, Value> = self
@@ -140,9 +150,10 @@ impl ServerConfigStore {
                 let Ok(val) = serde_json::from_str::<Value>(raw.get()) else {
                     return false;
                 };
-                if let Some(sources) = val
-                    .get("usageLimitSources")
-                    .or_else(|| val.get("sources"))
+                let container = val.get("payload").unwrap_or(&val);
+                if let Some(sources) = container
+                    .get("sources")
+                    .or_else(|| container.get("usageLimitSources"))
                     .and_then(Value::as_array)
                 {
                     self.usage_sources_raw = sources.clone();
@@ -897,5 +908,129 @@ mod tests {
         assert!(after[0].installed);
         assert!(after[0].can_install && after[0].can_authenticate);
         assert_eq!(after[0].auth_status, "unauthenticated");
+    }
+
+    #[test]
+    fn applies_payload_wrapped_provider_statuses_deltas_and_usage_sources() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "status": "ready",
+                            "models": [{"slug": "gpt-5", "name": "GPT-5"}]
+                        },
+                        {
+                            "instanceId": "antigravity_agy_ultra2",
+                            "driver": "antigravity",
+                            "displayName": "agy_ultra2",
+                            "enabled": false,
+                            "installed": false,
+                            "status": "disabled",
+                            "models": []
+                        }
+                    ],
+                    "usageLimitSources": []
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap_raw).unwrap()));
+        assert_eq!(store.providers().len(), 2);
+
+        // Real server wire format wraps `providers` under `payload` when an instance is removed.
+        let statuses_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "providerStatuses",
+                "payload": {
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "status": "ready",
+                            "models": [{"slug": "gpt-5", "name": "GPT-5"}]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(statuses_raw).unwrap()));
+        let providers = store.providers();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].instance_id, "codex");
+
+        // Payload-wrapped providerStatusDeltas preserves models and updates status.
+        let delta_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "providerStatusDeltas",
+                "payload": {
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": false,
+                            "installed": true,
+                            "status": "disabled"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(delta_raw).unwrap()));
+        let after_delta = store.providers();
+        assert_eq!(after_delta.len(), 1);
+        assert!(!after_delta[0].enabled);
+        assert_eq!(after_delta[0].models.len(), 1);
+
+        // Payload-wrapped usageLimitSourcesUpdated populates quota accounts.
+        let usage_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "usageLimitSourcesUpdated",
+                "payload": {
+                    "sources": [{
+                        "label": "CPA",
+                        "accounts": [{
+                            "id": "acct-1",
+                            "driver": "codex",
+                            "email": "a@example.com",
+                            "usageLimits": {
+                                "windows": [{ "label": "5h", "usedPercent": 25.0, "resetsAt": "2026-12-21T10:00:00Z" }]
+                            }
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(usage_raw).unwrap()));
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].windows[0].used_percent, 25.0);
     }
 }

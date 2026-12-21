@@ -135,4 +135,55 @@ expect(inst != nil && inst!.isActive && inst!.canRemove, "install state must dec
 expect(abs((inst!.progressFraction ?? 0) - 0.5) < 0.001, "expected 0.5 progress fraction")
 expect(inst!.byteProgressLabel == "5.0 MB / 10.0 MB", "expected '5.0 MB / 10.0 MB', got \(inst!.byteProgressLabel ?? "nil")")
 
-print("ProviderSetup slug validation, mutation payloads, and auth/install state decoding checks passed.")
+// 6. Web-parity provider settings list visibility
+let settingsJson = """
+{
+  "providerInstances": {
+    "codex_phi": { "driver": "codex", "enabled": true },
+    "antigravity_pro": { "driver": "antigravity", "enabled": true },
+    "opencode": { "driver": "opencode", "enabled": false }
+  }
+}
+"""
+let explicitIds = ProviderSettingsVisibility.explicitInstanceIds(fromServerSettingsJson: settingsJson)
+expect(explicitIds == Set(["codex_phi", "antigravity_pro", "opencode"]), "explicitInstanceIds mismatch")
+expect(
+    ProviderSettingsVisibility.shouldDisplayInSettings(
+        instanceId: "codex", driver: "codex", isDefault: true, enabled: false, explicitInstanceIds: explicitIds
+    ),
+    "codex default slot must always display even when disabled and unconfigured"
+)
+expect(
+    ProviderSettingsVisibility.shouldDisplayInSettings(
+        instanceId: "claudeAgent", driver: "claudeAgent", isDefault: true, enabled: false, explicitInstanceIds: explicitIds
+    ),
+    "claudeAgent default slot must always display even when disabled and unconfigured"
+)
+for unused in ["antigravity", "fx", "kiro", "muse", "pi", "grok", "cursor"] {
+    expect(
+        !ProviderSettingsVisibility.shouldDisplayInSettings(
+            instanceId: unused, driver: unused, isDefault: true, enabled: false, explicitInstanceIds: explicitIds
+        ),
+        "unused disabled default driver '\(unused)' must be hidden to match Web"
+    )
+}
+expect(
+    ProviderSettingsVisibility.shouldDisplayInSettings(
+        instanceId: "opencode", driver: "opencode", isDefault: true, enabled: false, explicitInstanceIds: explicitIds
+    ),
+    "explicitly configured default driver must remain visible"
+)
+expect(
+    ProviderSettingsVisibility.shouldDisplayInSettings(
+        instanceId: "pi", driver: "pi", isDefault: true, enabled: true, explicitInstanceIds: explicitIds
+    ),
+    "enabled default driver must remain visible"
+)
+expect(
+    ProviderSettingsVisibility.shouldDisplayInSettings(
+        instanceId: "antigravity_pro", driver: "antigravity", isDefault: false, enabled: false, explicitInstanceIds: []
+    ),
+    "custom non-default instance must remain visible"
+)
+
+print("ProviderSetup slug validation, mutation payloads, auth/install decoding, and visibility checks passed.")

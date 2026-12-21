@@ -1001,12 +1001,29 @@ struct SettingsView: View {
             if store.providers.isEmpty {
                 serverOfflineNotice
             } else {
-                settingsCard {
-                    ForEach(Array(store.providers.enumerated()), id: \.element.instanceId) { idx, provider in
-                        if idx > 0 { Divider().opacity(0.5) }
-                        let isExpanded = expandedProviderIds.contains(provider.instanceId)
-                        let isDeleting = deletingProviderIds.contains(provider.instanceId)
-                        let isDefaultDirty = provider.isDefault && hasExplicitProviderOverride(provider.instanceId)
+                let explicitIds = explicitProviderInstanceIds
+                let visibleProviders = store.providers.filter { provider in
+                    ProviderSettingsVisibility.shouldDisplayInSettings(
+                        instanceId: provider.instanceId,
+                        driver: provider.driver,
+                        isDefault: provider.isDefault,
+                        enabled: provider.enabled,
+                        explicitInstanceIds: explicitIds
+                    )
+                }
+                if visibleProviders.isEmpty {
+                    settingsCard {
+                        Text("No configured providers yet. Click Add Provider to add one.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    settingsCard {
+                        ForEach(Array(visibleProviders.enumerated()), id: \.element.instanceId) { idx, provider in
+                            if idx > 0 { Divider().opacity(0.5) }
+                            let isExpanded = expandedProviderIds.contains(provider.instanceId)
+                            let isDeleting = deletingProviderIds.contains(provider.instanceId)
+                            let isDefaultDirty = provider.isDefault && explicitIds.contains(provider.instanceId)
                         let supportsSetup = provider.canAuthenticate || provider.canInstall || provider.canLogout
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 10) {
@@ -1222,6 +1239,7 @@ struct SettingsView: View {
                                 }
                                 .padding(.bottom, 4)
                             }
+                            }
                         }
                     }
                 }
@@ -1294,14 +1312,10 @@ struct SettingsView: View {
         return "Setup"
     }
 
-    private func hasExplicitProviderOverride(_ instanceId: String) -> Bool {
-        guard let rawJson = store.serverSettingsJson,
-              let data = rawJson.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let instances = root["providerInstances"] as? [String: Any] else {
-            return false
-        }
-        return instances[instanceId] != nil
+    private var explicitProviderInstanceIds: Set<String> {
+        ProviderSettingsVisibility.explicitInstanceIds(
+            fromServerSettingsJson: store.hasLoadedServerSettingsForActiveProfile ? store.serverSettingsJson : nil
+        )
     }
 
     private func removeProviderInstance(_ provider: FfiProviderEntry) {

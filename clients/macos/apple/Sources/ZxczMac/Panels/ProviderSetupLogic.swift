@@ -329,3 +329,33 @@ struct ProviderInstallStateModel: Equatable {
         return from(dict: dict)
     }
 }
+
+/// Web-parity visibility rules for `Settings -> Providers` (matches `apps/web/src/components/settings/ProviderSettingsPanel.tsx`).
+enum ProviderSettingsVisibility {
+    /// Built-in default drivers shown even when disabled and unconfigured.
+    static let alwaysVisibleDefaultDrivers: Set<String> = ["codex", "claudeAgent"]
+
+    static func explicitInstanceIds(fromServerSettingsJson rawJson: String?) -> Set<String> {
+        guard let rawJson,
+              let data = rawJson.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let instances = root["providerInstances"] as? [String: Any] else {
+            return []
+        }
+        return Set(instances.keys)
+    }
+
+    static func shouldDisplayInSettings(
+        instanceId: String,
+        driver: String,
+        isDefault: Bool,
+        enabled: Bool,
+        explicitInstanceIds: Set<String>
+    ) -> Bool {
+        if !isDefault { return true }
+        if alwaysVisibleDefaultDrivers.contains(driver) { return true }
+        if explicitInstanceIds.contains(instanceId) { return true }
+        if enabled { return true }
+        return false
+    }
+}
