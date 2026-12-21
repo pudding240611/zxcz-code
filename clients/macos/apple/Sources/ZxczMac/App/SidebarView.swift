@@ -107,7 +107,7 @@ struct SidebarView: View {
                 sidebarIconButton("command", help: "Command Palette (⌘K)") {
                     store.showCommandPalette = true
                 }
-                sidebarIconButton("sparkles.rectangle.stack", help: "Multi-Model Broadcast (⌘⇧M)") {
+                sidebarIconButton("sparkles.rectangle.stack", help: "Multi-Model Broadcast (⌥⌘M)") {
                     store.showMultiModelSheet = true
                 }
                 Spacer(minLength: 0)

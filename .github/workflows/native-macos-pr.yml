@@ -98,6 +98,9 @@ jobs:
             Tests/ThreadDelta/main.swift -framework CoreFoundation \
             -o "$RUNNER_TEMP/thread-delta-check"
           "$RUNNER_TEMP/thread-delta-check"
+          swiftc -swift-version 5 Sources/ZxczMac/App/MenuNavigationState.swift \
+            Tests/MenuCommands/main.swift -o "$RUNNER_TEMP/menu-commands-check"
+          "$RUNNER_TEMP/menu-commands-check"
 
       - name: Test AppKit command palette keyboard handling
         working-directory: clients/macos/apple

@@ -58,119 +58,7 @@ struct ZxczMacApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1360, height: 840)
         .commands {
-            CommandGroup(after: .appInfo) {
-                Button("Check for Updates…") {
-                    AppUpdater.shared.checkForUpdates(interactive: true)
-                }
-            }
-            CommandGroup(replacing: .newItem) {
-                Button("New Thread") {
-                    store?.quickCreateThread()
-                }
-                .keyboardShortcut("n", modifiers: .command)
-                .disabled(store == nil)
-
-                Button("New Worktree / Custom Thread...") {
-                    store?.showNewThreadSheet = true
-                }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-                .disabled(store == nil)
-
-                Button("Multi-Model Broadcast...") {
-                    store?.showMultiModelSheet = true
-                }
-                .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(store == nil)
-
-                Button("Quick Prompt Panel...") {
-                    if let store {
-                        QuickPromptPanelController.shared.toggle(store: store)
-                    }
-                }
-                .keyboardShortcut("j", modifiers: [.command, .shift])
-                .disabled(store == nil)
-
-                Button("Toggle 2×2 Grid Monitor") {
-                    store?.showGridMonitor.toggle()
-                }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
-                .disabled(store == nil)
-            }
-            CommandGroup(after: .appSettings) {
-                Button("View Releases…") {
-                    store?.openReleases()
-                }
-                .disabled(store == nil)
-
-                Divider()
-
-                Button("Quick Switcher (Search Threads)...") {
-                    store?.showQuickSwitcher = true
-                }
-                .keyboardShortcut("p", modifiers: .command)
-                .disabled(store == nil)
-
-                Button("Approvals & Input Inbox...") {
-                    store?.showApprovalsInbox = true
-                }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
-                .disabled(store == nil)
-
-                Button("Find in Conversation...") {
-                    store?.showGridMonitor = false
-                    store?.mainDestination = .chat
-                    store?.showTranscriptFind.toggle()
-                }
-                .keyboardShortcut("f", modifiers: .command)
-                .disabled(store?.selectedThreadId == nil)
-
-                Button("Command Palette...") {
-                    store?.showCommandPalette = true
-                }
-                .keyboardShortcut("k", modifiers: .command)
-                .disabled(store == nil)
-
-                Button("Inspect Primary Thread Diff") {
-                    store?.openDiffInspector()
-                }
-                .keyboardShortcut("d", modifiers: .command)
-                .disabled(store?.actionableSelectedThreadId == nil)
-
-                Button("Personal Command Center (Quota / Dispatch)") {
-                    store?.openControlCenter(.quota)
-                }
-                .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(store == nil)
-
-                Divider()
-
-                Button("Connect / Pair Server...") {
-                    store?.showPairingSheet = true
-                }
-                .keyboardShortcut(",", modifiers: [.command, .shift])
-                .disabled(store == nil)
-
-                Button("Reconnect Now") {
-                    store?.reconnectNow()
-                }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(store == nil)
-
-                Button("Open Primary Thread in Browser") {
-                    store?.openSelectedThreadInBrowser()
-                }
-                .keyboardShortcut("o", modifiers: [.command, .shift])
-                .disabled(store?.actionableSelectedThreadId == nil)
-
-                Divider()
-
-                Button("Chat") { store?.showGridMonitor = false; store?.mainDestination = .chat }.keyboardShortcut("1", modifiers: .command)
-                Button("Usage & Quotas") { store?.showGridMonitor = false; store?.mainDestination = .usage }.keyboardShortcut("2", modifiers: .command)
-                Button("Pull Requests") { store?.showGridMonitor = false; store?.mainDestination = .pullRequests }.keyboardShortcut("3", modifiers: .command)
-                Button("Issues") { store?.showGridMonitor = false; store?.mainDestination = .issues }.keyboardShortcut("4", modifiers: .command)
-                Button("Workflows") { store?.showGridMonitor = false; store?.mainDestination = .workflows }.keyboardShortcut("5", modifiers: .command)
-                Button("Scheduled Tasks") { store?.showGridMonitor = false; store?.mainDestination = .scheduledTasks }.keyboardShortcut("6", modifiers: .command)
-            }
+            ZxczMenuCommands(store: store)
         }
 
         MenuBarExtra {
@@ -266,11 +154,170 @@ private struct MainContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var compactSession: WorkbenchSession = .primary
     @State private var showSidebar: Bool = true
+    @State private var commandBridge = WorkbenchCommandBridge()
+    @State private var threadHistory = ThreadNavigationHistory()
+    @State private var pendingHistoryTargetId: String? = nil
     @SceneStorage("zxcz.lastSelectedThreadId") private var savedThreadId: String = ""
     @SceneStorage("zxcz.lastMainDestination") private var savedDestinationRaw: String = ""
     @State private var didRestoreScene = false
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    private var orderedSidebarThreadIds: [String] {
+        let pinnedIds = store.sidebarSections.flatMap(\.threads).filter(\.pinned).map(\.id)
+        let sectionIds = store.sidebarSections.flatMap(\.threads).map(\.id)
+        return ThreadSidebarNavigation.orderedThreadIds(pinnedIds: pinnedIds, sectionThreadIds: sectionIds)
+    }
+
+    private var validNonArchivedThreadIds: Set<String> {
+        Set(store.sidebar.threads.filter { !$0.archived }.map(\.id))
+    }
+
+    private var focusedActions: WorkbenchFocusedActions {
+        let activeId = store.actionableSelectedThreadId
+        let activeRow = activeId.flatMap { store.threadsById[$0] }
+        let orderedIds = orderedSidebarThreadIds
+        let validIds = validNonArchivedThreadIds
+        let isChatVisible = !store.showGridMonitor && store.mainDestination == .chat
+        let isLive: Bool = {
+            if case .live = store.connectionState { return true }
+            return false
+        }()
+        let jumpTitles = orderedIds.prefix(9).map { tid -> String in
+            let title = store.threadsById[tid]?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return title.isEmpty ? "Untitled Thread" : title
+        }
+        return WorkbenchFocusedActions(
+            toggleSidebar: {
+                withAnimation(.easeInOut(duration: 0.18)) { showSidebar.toggle() }
+            },
+            toggleTerminal: {
+                store.showGridMonitor = false
+                store.mainDestination = .chat
+                commandBridge.requestToggleTerminal()
+            },
+            canToggleTerminal: isChatVisible && commandBridge.canToggleTerminal,
+            openFind: {
+                store.showGridMonitor = false
+                store.mainDestination = .chat
+                commandBridge.requestSurface("conversation")
+                store.showTranscriptFind = true
+                commandBridge.requestFocusFindField()
+            },
+            findNext: { commandBridge.requestFindStep(1) },
+            findPrevious: { commandBridge.requestFindStep(-1) },
+            canFind: store.selectedThreadId != nil,
+            canNavigateFindMatches: isChatVisible && commandBridge.canNavigateFindMatches,
+            toggleModelPicker: {
+                store.showGridMonitor = false
+                store.mainDestination = .chat
+                commandBridge.requestToggleModelPicker()
+            },
+            canToggleModelPicker: isChatVisible && commandBridge.canToggleModelPicker,
+            cycleReasoningEffort: {
+                store.showGridMonitor = false
+                store.mainDestination = .chat
+                commandBridge.requestCycleEffort()
+            },
+            canCycleReasoningEffort: isChatVisible && commandBridge.canCycleEffort,
+            togglePlanMode: {
+                guard let thread = store.activeThread else { return }
+                let next = thread.interactionMode == "plan" ? "default" : "plan"
+                _ = store.setActiveThreadInteractionMode(next)
+            },
+            isPlanMode: store.activeThread?.interactionMode == "plan",
+            canTogglePlanMode: isLive && activeId != nil && store.activeThread != nil,
+            openConversationSurface: {
+                store.showGridMonitor = false
+                store.mainDestination = .chat
+                commandBridge.requestSurface("conversation")
+            },
+            openChangesSurface: {
+                store.showGridMonitor = false
+                store.mainDestination = .chat
+                commandBridge.requestSurface("changes")
+            },
+            openFilesSurface: {
+                store.showGridMonitor = false
+                store.mainDestination = .chat
+                commandBridge.requestSurface("files")
+            },
+            canSwitchSurface: store.activeThread != nil,
+            goBack: {
+                if let target = threadHistory.goBack(validThreadIds: validNonArchivedThreadIds) {
+                    pendingHistoryTargetId = target
+                    store.showGridMonitor = false
+                    store.mainDestination = .chat
+                    _ = store.selectThread(target)
+                }
+            },
+            canGoBack: threadHistory.canGoBack(validThreadIds: validIds),
+            goForward: {
+                if let target = threadHistory.goForward(validThreadIds: validNonArchivedThreadIds) {
+                    pendingHistoryTargetId = target
+                    store.showGridMonitor = false
+                    store.mainDestination = .chat
+                    _ = store.selectThread(target)
+                }
+            },
+            canGoForward: threadHistory.canGoForward(validThreadIds: validIds),
+            selectPreviousThread: {
+                let ids = orderedSidebarThreadIds
+                if let target = ThreadSidebarNavigation.adjacentThreadId(
+                    from: store.displayedSelectedThreadId,
+                    direction: -1,
+                    orderedThreadIds: ids
+                ) {
+                    store.showGridMonitor = false
+                    store.mainDestination = .chat
+                    _ = store.selectThread(target)
+                }
+            },
+            selectNextThread: {
+                let ids = orderedSidebarThreadIds
+                if let target = ThreadSidebarNavigation.adjacentThreadId(
+                    from: store.displayedSelectedThreadId,
+                    direction: 1,
+                    orderedThreadIds: ids
+                ) {
+                    store.showGridMonitor = false
+                    store.mainDestination = .chat
+                    _ = store.selectThread(target)
+                }
+            },
+            jumpToThread: { oneBasedIndex in
+                let ids = orderedSidebarThreadIds
+                if let target = ThreadSidebarNavigation.threadId(
+                    atOneBasedIndex: oneBasedIndex,
+                    orderedThreadIds: ids
+                ) {
+                    store.showGridMonitor = false
+                    store.mainDestination = .chat
+                    _ = store.selectThread(target)
+                }
+            },
+            jumpThreadTitles: jumpTitles,
+            toggleSettleThread: {
+                guard let tid = store.actionableSelectedThreadId else { return }
+                let settled = store.threadsById[tid]?.settled ?? false
+                _ = store.setThreadSettled(tid, settled: !settled)
+            },
+            isActiveThreadSettled: activeRow?.settled ?? false,
+            togglePinThread: {
+                guard let tid = store.actionableSelectedThreadId else { return }
+                let pinned = store.threadsById[tid]?.pinned ?? false
+                _ = store.setThreadPinned(tid, pinned: !pinned)
+            },
+            isActiveThreadPinned: activeRow?.pinned ?? false,
+            archiveActiveThread: {
+                guard let tid = store.actionableSelectedThreadId else { return }
+                _ = store.setThreadArchived(tid, archived: true, on: store.connectionGeneration)
+            },
+            stopActiveRun: { store.interruptActiveRun() },
+            hasActiveRun: store.activeThread?.activeRunId != nil,
+            hasActionableThread: isLive && activeId != nil
+        )
+    }
 
     var body: some View {
         @Bindable var bindable = store
@@ -299,7 +346,8 @@ private struct MainContentView: View {
                                 showSidebarToggle: !showSidebar,
                                 onExpandSidebar: {
                                     withAnimation(.easeInOut(duration: 0.18)) { showSidebar = true }
-                                }
+                                },
+                                commandBridge: commandBridge
                             )
                         case .usage:
                             UsageDashboardView()
@@ -379,6 +427,9 @@ private struct MainContentView: View {
         }
         .onAppear {
             restoreSceneStateIfNeeded()
+            if let current = store.selectedThreadId {
+                threadHistory.record(current)
+            }
         }
         .onChange(of: store.sidebar.threads.count) { _, _ in
             restoreSceneStateIfNeeded()
@@ -386,11 +437,21 @@ private struct MainContentView: View {
         .onChange(of: store.selectedThreadId) { _, newValue in
             if let newValue {
                 savedThreadId = newValue
+                if pendingHistoryTargetId == newValue {
+                    pendingHistoryTargetId = nil
+                } else {
+                    threadHistory.record(newValue)
+                }
             }
+        }
+        .onChange(of: store.connectionGeneration) { _, _ in
+            threadHistory.reset()
+            pendingHistoryTargetId = nil
         }
         .onChange(of: store.mainDestination) { _, newDest in
             savedDestinationRaw = newDest.rawValue
         }
+        .focusedSceneValue(\.workbenchActions, focusedActions)
         .id(store.connectionGeneration)
     }
 
@@ -416,15 +477,76 @@ private struct DedicatedThreadWindowView: View {
     @Environment(\.colorScheme) private var colorScheme
     let ref: ThreadWindowRef
     @State private var compactSession: WorkbenchSession = .primary
+    @State private var commandBridge = WorkbenchCommandBridge()
     @State private var windowStore: ClientStore?
     @State private var loadError: String?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
+    private var dedicatedFocusedActions: WorkbenchFocusedActions {
+        guard let windowStore else { return WorkbenchFocusedActions() }
+        let activeId = windowStore.actionableSelectedThreadId
+        let activeRow = activeId.flatMap { windowStore.threadsById[$0] }
+        let isLive: Bool = {
+            if case .live = windowStore.connectionState { return true }
+            return false
+        }()
+        return WorkbenchFocusedActions(
+            toggleTerminal: { commandBridge.requestToggleTerminal() },
+            canToggleTerminal: commandBridge.canToggleTerminal,
+            openFind: {
+                commandBridge.requestSurface("conversation")
+                windowStore.showTranscriptFind = true
+                commandBridge.requestFocusFindField()
+            },
+            findNext: { commandBridge.requestFindStep(1) },
+            findPrevious: { commandBridge.requestFindStep(-1) },
+            canFind: windowStore.selectedThreadId != nil,
+            canNavigateFindMatches: commandBridge.canNavigateFindMatches,
+            toggleModelPicker: { commandBridge.requestToggleModelPicker() },
+            canToggleModelPicker: commandBridge.canToggleModelPicker,
+            cycleReasoningEffort: { commandBridge.requestCycleEffort() },
+            canCycleReasoningEffort: commandBridge.canCycleEffort,
+            togglePlanMode: {
+                guard let thread = windowStore.activeThread else { return }
+                let next = thread.interactionMode == "plan" ? "default" : "plan"
+                _ = windowStore.setActiveThreadInteractionMode(next)
+            },
+            isPlanMode: windowStore.activeThread?.interactionMode == "plan",
+            canTogglePlanMode: isLive && activeId != nil && windowStore.activeThread != nil,
+            openConversationSurface: { commandBridge.requestSurface("conversation") },
+            openChangesSurface: { commandBridge.requestSurface("changes") },
+            openFilesSurface: { commandBridge.requestSurface("files") },
+            canSwitchSurface: windowStore.activeThread != nil,
+            toggleSettleThread: {
+                guard let tid = windowStore.actionableSelectedThreadId else { return }
+                let settled = windowStore.threadsById[tid]?.settled ?? false
+                _ = windowStore.setThreadSettled(tid, settled: !settled)
+            },
+            isActiveThreadSettled: activeRow?.settled ?? false,
+            togglePinThread: {
+                guard let tid = windowStore.actionableSelectedThreadId else { return }
+                let pinned = windowStore.threadsById[tid]?.pinned ?? false
+                _ = windowStore.setThreadPinned(tid, pinned: !pinned)
+            },
+            isActiveThreadPinned: activeRow?.pinned ?? false,
+            archiveActiveThread: {
+                guard let tid = windowStore.actionableSelectedThreadId else { return }
+                _ = windowStore.setThreadArchived(tid, archived: true, on: windowStore.connectionGeneration)
+            },
+            stopActiveRun: { windowStore.interruptActiveRun() },
+            hasActiveRun: windowStore.activeThread?.activeRunId != nil,
+            hasActionableThread: isLive && activeId != nil
+        )
+    }
+
     var body: some View {
         Group {
             if let windowStore {
-                RemoteWorkbenchView(compactSession: $compactSession)
+                RemoteWorkbenchView(
+                    compactSession: $compactSession,
+                    commandBridge: commandBridge
+                )
                     .environment(windowStore)
             } else if let loadError {
                 ContentUnavailableView(
@@ -442,6 +564,7 @@ private struct DedicatedThreadWindowView: View {
         .padding(8)
         .background(theme.bgShell)
         .navigationTitle(ref.title)
+        .focusedSceneValue(\.workbenchActions, dedicatedFocusedActions)
         .task(id: "\(ref.environmentId ?? ""):\(ref.threadId)") {
             await openIsolatedStore()
         }
