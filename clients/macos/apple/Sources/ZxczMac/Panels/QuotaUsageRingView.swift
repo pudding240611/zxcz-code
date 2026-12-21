@@ -60,7 +60,11 @@ enum QuotaWindowFormatter {
     }
 
     static func remainingPercent(from usedPercent: Double) -> Int {
-        max(0, min(100, Int((100.0 - usedPercent).rounded())))
+        QuotaPlanLabelFormatter.remainingPercent(from: usedPercent)
+    }
+
+    static func compactPlanLabel(_ raw: String) -> String {
+        QuotaPlanLabelFormatter.compactLabel(raw)
     }
 
     static func resetCountdown(from isoString: String?, now: Date = Date()) -> String? {
@@ -193,30 +197,41 @@ struct QuotaAccountRingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 10 : 12) {
             if showAccountHeader {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
                     Text(account.sourceLabel)
                         .font(.system(size: compact ? 12 : 13, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(0.8)
                     if let email = account.email, !email.isEmpty, email != account.sourceLabel {
                         Text(email)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .layoutPriority(0)
                     }
                     Spacer(minLength: 4)
                     if let plan = account.plan, !plan.isEmpty {
-                        Text(plan)
+                        let badge = QuotaWindowFormatter.compactPlanLabel(plan)
+                        Text(badge)
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
                             .background(Color.primary.opacity(0.07), in: Capsule())
+                            .layoutPriority(1)
+                            .help(plan)
                     } else {
                         Text(account.driver)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                     }
                 }
             }
