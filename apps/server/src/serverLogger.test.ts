@@ -174,7 +174,10 @@ describe("ServerLoggerLive", () => {
       });
 
       const body = requests.map((request) => request.body).join("\n");
-      assert.include(body, '"key":"t3code.server.managed_by","value":{"stringValue":"desktop"}');
+      assert.include(body, '"key":"service.name","value":{"stringValue":"zxcz-server"}');
+      assert.include(body, '"key":"service.namespace","value":{"stringValue":"zxcz"}');
+      assert.include(body, '"key":"service.runtime","value":{"stringValue":"zxcz-server"}');
+      assert.include(body, '"key":"zxcz.server.managed_by","value":{"stringValue":"desktop"}');
       assert.notInclude(body, "service.mode");
     }),
   );

@@ -16,7 +16,7 @@ const channels = [
     brand: "development",
   },
   { dir: "nightly", prefix: "nightly", webPrefix: "nightly", color: "#271B47", brand: "nightly" },
-  { dir: "prod", prefix: "black", webPrefix: "t3-black", color: "#09090B", brand: "production" },
+  { dir: "prod", prefix: "black", webPrefix: "zxcz-black", color: "#09090B", brand: "production" },
 ] as const satisfies ReadonlyArray<{
   dir: string;
   prefix: string;

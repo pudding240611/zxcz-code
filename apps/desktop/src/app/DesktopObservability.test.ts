@@ -388,7 +388,9 @@ describe("DesktopObservability", () => {
         body,
         `"key":"process.runtime.version","value":{"stringValue":"${process.versions.node}"}`,
       );
-      assert.include(body, '"key":"t3code.desktop.mode","value":{"stringValue":"development"}');
+      assert.include(body, '"key":"service.name","value":{"stringValue":"zxcz-desktop"}');
+      assert.include(body, '"key":"service.namespace","value":{"stringValue":"zxcz"}');
+      assert.include(body, '"key":"zxcz.desktop.mode","value":{"stringValue":"development"}');
       assert.notInclude(body, "service.mode");
     }).pipe(
       Effect.scoped,

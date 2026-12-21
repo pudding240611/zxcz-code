@@ -10,15 +10,34 @@ describe("releaseResourceAttributes", () => {
     ["preview", {}, "preview", "staging"],
     [
       "stable",
-      { "deployment.environment.name": "staging", "t3code.release.channel": "" },
+      { "deployment.environment.name": "staging", "zxcz.release.channel": "" },
       "stable",
       "staging",
+    ],
+    ["stable", { "t3code.release.channel": "legacy-canary" }, "legacy-canary", "production"],
+    [
+      "stable",
+      { "zxcz.release.channel": "canary", "t3code.release.channel": "legacy-canary" },
+      "canary",
+      "production",
+    ],
+    [
+      "stable",
+      { "zxcz.release.channel": "", "t3code.release.channel": "legacy-canary" },
+      "legacy-canary",
+      "production",
+    ],
+    [
+      "stable",
+      { "zxcz.release.channel": "", "t3code.release.channel": "" },
+      "stable",
+      "production",
     ],
   ] as const)(
     "%s (operator: %o) reports %s in %s",
     (channel, operatorAttributes, expectedChannel, environment) => {
       expect(releaseResourceAttributes(channel, operatorAttributes)).toEqual({
-        "t3code.release.channel": expectedChannel,
+        "zxcz.release.channel": expectedChannel,
         "deployment.environment.name": environment,
       });
     },
