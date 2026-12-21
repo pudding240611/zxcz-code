@@ -15,6 +15,7 @@ import * as ServerConfig from "../config.ts";
 import { RemoteRoutes, type RemoteBinding } from "./RemoteBinding.ts";
 import {
   createRemoteRoutesPersistenceWriter,
+  makeFileBackedRemoteRoutesOptions,
   makeFileBackedRemoteRoutesPersistence,
   RemoteWorkspaceStateCorruptError,
   type PersistedUnsettledRemoteWorkspace,
@@ -80,13 +81,21 @@ const setupFixture = Effect.fn("RemotePersistenceTest.setupFixture")(function* (
       ),
     ),
   );
+  const placeholderA = path.join(baseDir, ".zxcz-remote", PROJECT_A);
   yield* fs.makeDirectory(config.stateDir, { recursive: true });
+  yield* fs.makeDirectory(config.secretsDir, { recursive: true });
+  yield* fs.makeDirectory(placeholderA, { recursive: true });
+  yield* fs.chmod(placeholderA, 0o555);
+  const tokenPath = path.join(config.secretsDir, `workspace-${PROJECT_A}.token`);
+  yield* fs.writeFileString(tokenPath, "tok\n");
+  yield* fs.chmod(tokenPath, 0o600);
   return {
     baseDir,
     stateDir: config.stateDir,
+    secretsDir: config.secretsDir,
     stateFile: path.join(config.stateDir, remoteWorkspaceStateFile),
     configLayer: ServerConfig.layer(config).pipe(Layer.provideMerge(NodeServices.layer)),
-    placeholderA: path.join(baseDir, ".zxcz-remote", PROJECT_A),
+    placeholderA,
     placeholderB: path.join(baseDir, ".zxcz-remote", PROJECT_B),
   };
 });
@@ -95,9 +104,14 @@ function makeMockRunner(jobId: string) {
   const rpc = (id: unknown, result: unknown, headers?: Record<string, string>) =>
     Response.json({ jsonrpc: "2.0", id, result }, headers ? { headers } : undefined);
   const text = (id: unknown, body: string) => rpc(id, { content: [{ type: "text", text: body }] });
+  const calls: Array<string> = [];
   const state = {
+    calls,
     jobState: "running" as "running" | "stopped" | "completed",
     stopTransitionsToStopped: false,
+    stopMode: "ok" as "ok" | "http_503" | "mcp_error",
+    observeMode: "normal" as "normal" | "transient_error" | "unavailable",
+    listMode: "normal" as "normal" | "empty" | "running_only_empty",
     failExecute: false,
     failWrite: false,
     corruptObserve: false,
@@ -116,10 +130,20 @@ function makeMockRunner(jobId: string) {
         { "mcp-session-id": "sess-1" },
       );
     if (req.method === "notifications/initialized") return new Response(null, { status: 204 });
-    if (req.method === "tools/list") return rpc(req.id, { tools: MOCK_TOOLS });
+    if (req.method === "tools/list") {
+      return rpc(req.id, {
+        tools:
+          state.observeMode === "unavailable"
+            ? MOCK_TOOLS.filter((t) => t.name !== "observe_jobs")
+            : MOCK_TOOLS,
+      });
+    }
     const name = req.params?.name;
     const args = req.params?.arguments ?? {};
-    if (typeof name === "string") await state.onToolCall?.(name);
+    if (typeof name === "string") {
+      calls.push(name);
+      await state.onToolCall?.(name);
+    }
     if (name === "list_project_files") return text(req.id, "README.md\n");
     if (name === "write_project_file")
       return state.failWrite ? new Response("Unavailable", { status: 503 }) : text(req.id, "ok");
@@ -133,23 +157,38 @@ function makeMockRunner(jobId: string) {
               : `running\njob_id: ${jobId}\n`,
           );
     if (name === "stop_job") {
+      if (state.stopMode === "http_503") return new Response("Unavailable", { status: 503 });
+      if (state.stopMode === "mcp_error") {
+        return rpc(req.id, {
+          isError: true,
+          content: [{ type: "text", text: "error: stop failed" }],
+        });
+      }
       const id = String(args.job_id ?? "");
       if (state.stopTransitionsToStopped && id === jobId) state.jobState = "stopped";
       return text(req.id, `job_id: ${id}\nstatus: ${state.jobState}\n`);
     }
     if (name === "observe_jobs") {
       if (state.corruptObserve) return text(req.id, "unparseable-observe-output");
+      if (state.observeMode === "transient_error") {
+        return text(req.id, JSON.stringify({ ok: false, error: "wait timed out" }));
+      }
       const id = (args.items as Array<{ job_id?: string }> | undefined)?.[0]?.job_id ?? jobId;
       return text(
         req.id,
         `${state.jobState === "running" ? "running" : `${state.jobState}; exit_code: 0`}\njob_id: ${id}\n`,
       );
     }
-    if (name === "call_runtime_tool" && args.tool === "list_jobs")
+    if (name === "call_runtime_tool" && args.tool === "list_jobs") {
+      if (state.listMode === "empty") return text(req.id, "No jobs.\n");
+      if (state.listMode === "running_only_empty") {
+        return text(req.id, JSON.stringify({ status_filter: "running", jobs: [] }));
+      }
       return text(
         req.id,
-        state.jobState === "running" ? `running\njob_id: ${jobId}\n` : "No jobs.\n",
+        state.jobState === "running" ? `${jobId} | running | sleep 60\n` : "No jobs.\n",
       );
+    }
     return Response.json({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "bad" } });
   }) as typeof fetch;
   return Object.assign(state, { transport });
@@ -216,8 +255,8 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
     () =>
       Effect.gen(function* () {
         const base = makeFileBackedRemoteRoutesPersistence(yield* setupFixture());
-        yield* runP(() => base.save([unsettled]));
         const routes = new RemoteRoutes({ persistence: base });
+        yield* runP(() => routes.loadPersistedState());
         let pending = true;
         const listeners = new Set<() => void>();
         const release = routes.bind(THREAD_A, BINDING_A, {
@@ -470,7 +509,7 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const { stateDir, stateFile, placeholderA } = yield* setupFixture();
+        const { stateDir, stateFile, placeholderA, placeholderB } = yield* setupFixture();
         const base = makeFileBackedRemoteRoutesPersistence({ stateDir });
         const snapshots: Array<ReadonlyArray<PersistedUnsettledRemoteWorkspace>> = [];
         const runnerA = makeMockRunner("wc_job_persist_a");
@@ -484,6 +523,7 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
             },
           },
         });
+        yield* runP(() => routes.loadPersistedState());
         const flush = (r = routes) => runP(() => r.flushPersistence());
         const load = () => runP(() => base.load());
 
@@ -539,17 +579,19 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
           unconfirmedStop: true,
         });
 
-        // A restart does not restore locks. Another thread can write the same project.
+        // A restart reloads persisted locks and blocks writes to the same project until reconciled.
         const restarted = new RemoteRoutes({ persistence: base });
-        expect(restarted.hasPendingStop(THREAD_A)).toBe(false);
-        const proxyB = yield* connect(BINDING_A, runnerB, {
+        yield* runP(() => restarted.loadPersistedState());
+        expect(restarted.hasPendingStop(THREAD_A)).toBe(true);
+        const proxyB = yield* connect(BINDING_B, runnerB, {
           stopTimeoutMs: 1_500,
           mutationRecoveryGraceMs: 1,
           executeRecoveryGraceMs: 1,
         });
-        const releaseB = restarted.bind(THREAD_B, BINDING_A, proxyB, RUN_B, {
-          projectId: PROJECT_A,
-          cwd: placeholderA,
+        expect(() => restarted.bind(THREAD_B, BINDING_A, proxyB, RUN_B)).toThrow(/reconciled/);
+        const releaseB = restarted.bind(THREAD_B, BINDING_B, proxyB, RUN_B, {
+          projectId: PROJECT_B,
+          cwd: placeholderB,
         });
         runnerB.failExecute = true;
         yield* runP(() =>
@@ -565,9 +607,9 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
         runnerB.failWrite = false;
         yield* flush(restarted);
         const afterRestart = yield* load();
-        expect(afterRestart.map((e) => e.threadId)).toEqual([THREAD_A, THREAD_B]);
-        expect(afterRestart[0]).toEqual(savedA[0]);
-        expect(afterRestart[1]).toMatchObject({
+        expect(afterRestart.map((e) => e.threadId).toSorted()).toEqual([THREAD_A, THREAD_B]);
+        expect(afterRestart.find((e) => e.threadId === THREAD_A)).toEqual(savedA[0]);
+        expect(afterRestart.find((e) => e.threadId === THREAD_B)).toMatchObject({
           threadId: THREAD_B,
           uncertainExecute: true,
           uncertainMutation: true,
@@ -579,33 +621,22 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
         yield* flush(restarted);
         expect(yield* load()).toEqual(savedA);
 
-        const proxyCleanA = yield* connect(BINDING_A, runnerA);
-        const releaseCleanA = restarted.bind(THREAD_A, BINDING_A, proxyCleanA, RUN_A, {
-          projectId: PROJECT_A,
-          cwd: placeholderA,
-        });
-        yield* runP(() => callTool(proxyCleanA, "run_shell", { command: "echo done" }));
-        yield* flush(restarted);
-        expect(yield* load()).toEqual(savedA);
-        releaseCleanA();
-        yield* flush(restarted);
-        expect(yield* load()).toEqual([]);
-
         runnerA.stopTransitionsToStopped = true;
         expect((yield* runP(() => routes.prepareStop(THREAD_A))).confirmed).toBe(true);
         yield* flush();
         expect(yield* fs.exists(stateFile)).toBe(false);
 
-        // Corrupt prior file stays fail-closed: execute succeeds, load error logged, file untouched.
+        // Corrupt prior file stays fail-closed: writer bind fails, load error logged, file untouched.
         yield* fs.writeFileString(stateFile, "{corrupted-json");
         const errors: Array<{ readonly op: "load" | "save"; readonly error: unknown }> = [];
         const corruptRoutes = new RemoteRoutes({
           persistence: base,
           onPersistenceError: (op, error) => errors.push({ op, error }),
         });
+        yield* runP(() => corruptRoutes.loadPersistedState());
         const proxyC = yield* connect(BINDING_B, runnerB);
-        corruptRoutes.bind(THREAD_B, BINDING_B, proxyC, RUN_B);
-        yield* runP(() => callTool(proxyC, "run_shell", { command: "sleep 60" }));
+        expect(() => corruptRoutes.bind(THREAD_B, BINDING_B, proxyC, RUN_B)).toThrow(/corrupted/);
+        proxyC.close();
         yield* flush(corruptRoutes);
         expect(yield* fs.readFileString(stateFile)).toBe("{corrupted-json");
         expect(errors).toEqual([
@@ -657,6 +688,7 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
           },
           onPersistenceError: (op, error) => errors.push({ op, error }),
         });
+        yield* runP(() => routes.loadPersistedState());
 
         const proxyA = yield* connect(BINDING_A, runnerA, {
           executeTimeoutMs: 500,
@@ -701,6 +733,114 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
         yield* runP(() => routes.flushPersistence());
         expect(errors).toEqual([{ op: "save", error: expect.any(Error) }]);
         expect(saveCount).toBe(4);
+      }),
+  );
+
+  it.effect(
+    "reloads unsettled jobs after restart, blocks bind until observe_jobs confirms terminal, and keeps lock when stop_job fails",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir, secretsDir, stateFile, placeholderA } = yield* setupFixture();
+        const runner = makeMockRunner("wc_job_restart_1");
+        const opts = makeFileBackedRemoteRoutesOptions({
+          stateDir,
+          secretsDir,
+          transport: runner.transport,
+          connectOptions: { stopTimeoutMs: 1_500 },
+        });
+        const store = makeFileBackedRemoteRoutesPersistence({ stateDir });
+        yield* runP(() =>
+          store.save([
+            {
+              threadId: THREAD_A,
+              binding: BINDING_A,
+              projectId: PROJECT_A,
+              cwd: placeholderA,
+              ownerRunId: RUN_A,
+              activeJobIds: ["wc_job_restart_1"],
+              ownedJobIds: ["wc_job_restart_1"],
+              uncertainExecute: false,
+              unconfirmedStop: false,
+            },
+          ]),
+        );
+
+        const restarted = new RemoteRoutes(opts);
+        yield* runP(() => restarted.loadPersistedState());
+        expect(restarted.getWriterLockHolder(THREAD_A)).toBe(THREAD_A);
+        expect(restarted.needsReconcile(THREAD_A)).toBe(true);
+        const proxyB = yield* connect(BINDING_A, runner);
+        expect(() => restarted.bind(THREAD_A, BINDING_A, proxyB, RUN_A)).toThrow(/reconciled/);
+        expect(() => restarted.bind(THREAD_B, BINDING_A, proxyB, RUN_B)).toThrow(/reconciled/);
+        const running = yield* runP(() => restarted.reconcileProject(BINDING_A.remoteProject));
+        expect(running.confirmed).toBe(false);
+        expect(running.detail).toContain("wc_job_restart_1");
+        expect(runner.calls).toContain("observe_jobs");
+        expect(runner.calls).not.toContain("stop_job");
+
+        for (const [stopMode, listMode] of [
+          ["http_503", "empty"],
+          ["mcp_error", "running_only_empty"],
+        ] as const) {
+          runner.stopMode = stopMode;
+          runner.observeMode = "transient_error";
+          runner.listMode = listMode;
+          expect((yield* runP(() => restarted.prepareStop(THREAD_A))).confirmed).toBe(false);
+          expect(restarted.getWriterLockHolder(THREAD_A)).toBe(THREAD_A);
+        }
+        runner.stopMode = "ok";
+        runner.observeMode = "unavailable";
+        expect((yield* runP(() => restarted.prepareStop(THREAD_A))).confirmed).toBe(false);
+
+        runner.observeMode = "normal";
+        runner.listMode = "normal";
+        runner.jobState = "stopped";
+        expect(
+          (yield* runP(() => restarted.reconcileProject(BINDING_A.remoteProject))).confirmed,
+        ).toBe(true);
+        expect(restarted.hasConfirmedStop(THREAD_A, (o) => o === RUN_A)).toBe(true);
+        yield* runP(() => restarted.flushPersistence());
+        expect(yield* fs.exists(stateFile)).toBe(false);
+        restarted.bind(THREAD_B, BINDING_A, proxyB, RUN_B, {
+          projectId: PROJECT_A,
+          cwd: placeholderA,
+        })();
+        yield* runP(() => restarted.flushPersistence());
+
+        // Duplicate remoteProject across threads fails closed without granting writer locks.
+        yield* fs.writeFileString(
+          stateFile,
+          JSON.stringify({
+            version: 1,
+            entries: [
+              {
+                ...unsettled,
+                threadId: THREAD_A,
+                activeJobIds: ["wc_job_1"],
+                uncertainExecute: false,
+              },
+              {
+                ...unsettled,
+                threadId: THREAD_B,
+                activeJobIds: ["wc_job_2"],
+                uncertainExecute: false,
+              },
+            ],
+          }),
+        );
+        const dupErrors: Array<unknown> = [];
+        const dupRoutes = new RemoteRoutes({
+          persistence: store,
+          onPersistenceError: (_op, err) => dupErrors.push(err),
+        });
+        yield* runP(() => dupRoutes.loadPersistedState());
+        expect(dupErrors).toEqual([expect.objectContaining({ reason: "duplicate_entry" })]);
+        expect(() => dupRoutes.bind(THREAD_A, BINDING_A, proxyB, RUN_A)).toThrow(/corrupted/);
+        expect(yield* runP(() => dupRoutes.reconcilePersisted())).toMatchObject({
+          corrupt: true,
+          unconfirmed: 1,
+        });
       }),
   );
 });

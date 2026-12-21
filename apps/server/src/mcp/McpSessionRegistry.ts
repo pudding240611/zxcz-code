@@ -1,5 +1,5 @@
 import { RemoteRoutes } from "../workspace/RemoteBinding.ts";
-import { makeFileBackedRemoteRoutesPersistence } from "../workspace/RemotePersistence.ts";
+import { makeFileBackedRemoteRoutesOptions } from "../workspace/RemotePersistence.ts";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -104,12 +104,14 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const httpServer = yield* HttpServer.HttpServer;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const remoteRoutes = Option.isSome(serverConfig)
-    ? new RemoteRoutes({
-        persistence: makeFileBackedRemoteRoutesPersistence({
+    ? new RemoteRoutes(
+        makeFileBackedRemoteRoutesOptions({
           stateDir: serverConfig.value.stateDir,
+          secretsDir: serverConfig.value.secretsDir,
         }),
-      })
+      )
     : new RemoteRoutes();
+  yield* Effect.promise(() => remoteRoutes.loadPersistedState());
   const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
   const { now } = options;
   const currentAliveMark: Effect.Effect<AliveMark> = now

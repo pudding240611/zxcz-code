@@ -439,6 +439,7 @@ export interface RemoteWorkspaceProxy {
   readonly fenceStop?: () => void;
   readonly hasPendingStopWork?: () => boolean;
   readonly stopJobs?: () => Promise<RemoteStopResult>;
+  readonly reconcilePendingWork?: () => Promise<RemoteStopResult>;
   readonly exportPendingState?: () => RemotePendingWorkState;
   readonly adoptPendingState?: (state: RemotePendingWorkState) => void;
   readonly onStateChange?: (listener: () => void) => () => void;
@@ -1248,6 +1249,7 @@ export async function connectWorkspace(
     },
     hasPendingStopWork: () => tracker.hasPendingStopWork(),
     stopJobs: () => tracker.stopJobs(),
+    reconcilePendingWork: () => tracker.reconcilePendingWork(),
     exportPendingState: () => tracker.exportPendingState(),
     adoptPendingState: (state: RemotePendingWorkState) => {
       tracker.adoptPendingState(state);
