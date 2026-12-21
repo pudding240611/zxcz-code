@@ -16,7 +16,9 @@ import {
   ThreadId,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type ServerProvider,
 } from "@t3tools/contracts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -40,6 +42,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import {
@@ -72,6 +75,7 @@ import * as TurnItemPositionStore from "../orchestration-v2/TurnItemPositionStor
 import { ThreadWorktreeRestore } from "./restoreMissingWorktree.ts";
 import { RemoteRoutes, type RemoteBinding } from "./RemoteBinding.ts";
 import { REMOTE_TOOL_NAMES } from "./RemotePolicy.ts";
+import * as WorkspaceFolders from "./WorkspaceFolders.ts";
 
 const REMOTE_BINDING: RemoteBinding = {
   workspaceKind: "remote",
@@ -81,6 +85,44 @@ const REMOTE_BINDING: RemoteBinding = {
   runnerId: "seattle",
   access: "write",
 };
+
+const makeRemoteRuntimePolicyLayer = <E>(
+  projectId: ProjectId,
+  placeholder: string,
+  configLayer: Layer.Layer<ServerConfig.ServerConfig, E>,
+) =>
+  RuntimePolicy.layerFromProjectStore.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(
+      Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+        getInstance: () =>
+          Effect.succeed({
+            snapshot: {
+              getSnapshot: Effect.succeed({
+                supportedRuntimeModes: undefined,
+              } as ServerProvider),
+            },
+          } as ProviderInstance),
+        listInstances: Effect.succeed([]),
+        listUnavailable: Effect.succeed([]),
+        streamChanges: Stream.empty,
+        subscribeChanges: Effect.never,
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(ProjectStore.ProjectStoreV2)({
+        get: () => Effect.succeedSome({ projectId, workspaceRoot: placeholder } as never),
+        list: () =>
+          Effect.succeed([{ projectId, workspaceRoot: placeholder, deletedAt: null } as never]),
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(WorkspaceFolders.WorkspaceFolders)({
+        forThread: () => Effect.die("must not call folder discovery for remote thread start"),
+      }),
+    ),
+    Layer.provide(configLayer),
+  );
 
 const makeMockUpstreamFetch = () =>
   vi.fn(async (_url: unknown, init?: RequestInit) => {
@@ -436,14 +478,7 @@ effectIt.effect(
                   isLive: () => Effect.succeed(false),
                 }),
                 runExecutionLayer,
-                Layer.mock(RuntimePolicy.RuntimePolicyV2)({
-                  resolve: () =>
-                    Effect.succeed({
-                      runtimeMode: "full-access",
-                      interactionMode: "default",
-                      cwd: placeholder,
-                    }),
-                }),
+                makeRemoteRuntimePolicyLayer(projectId, placeholder, configLayer),
                 Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
                   allocate: () => Effect.succeed(1),
                 }),
@@ -1262,14 +1297,7 @@ effectIt.effect(
                   isLive: () => Effect.succeed(false),
                 }),
                 runExecutionLayer,
-                Layer.mock(RuntimePolicy.RuntimePolicyV2)({
-                  resolve: () =>
-                    Effect.succeed({
-                      runtimeMode: "full-access",
-                      interactionMode: "default",
-                      cwd: placeholder,
-                    }),
-                }),
+                makeRemoteRuntimePolicyLayer(projectId, placeholder, configLayer),
                 Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
                   allocate: () => Effect.succeed(1),
                 }),
@@ -1735,14 +1763,7 @@ effectIt.effect(
                   isLive: () => Effect.succeed(false),
                 }),
                 runExecutionLayer,
-                Layer.mock(RuntimePolicy.RuntimePolicyV2)({
-                  resolve: () =>
-                    Effect.succeed({
-                      runtimeMode: "full-access",
-                      interactionMode: "default",
-                      cwd: placeholder,
-                    }),
-                }),
+                makeRemoteRuntimePolicyLayer(projectId, placeholder, configLayer),
                 Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
                   allocate: () => Effect.succeed(1),
                 }),

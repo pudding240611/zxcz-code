@@ -6,6 +6,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Checkpoint,
   ProjectId,
   ProviderDriverKind,
@@ -13,9 +14,11 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  type ServerProvider,
   SourceControlProviderKind,
   ThreadId,
 } from "@t3tools/contracts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -42,6 +45,9 @@ import * as CheckpointService from "../orchestration-v2/CheckpointService.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -1435,5 +1441,172 @@ effectIt.effect(
         Effect.provide(assetGuardLayer),
         Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),
       );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "skips local folder discovery in RuntimePolicy.resolve and WorkspaceFolders for remote projects",
+  () =>
+    Effect.gen(function* () {
+      const env = yield* setupRemoteEnv();
+      const baseFs = yield* FileSystem.FileSystem;
+      const p = yield* Path.Path;
+      const now = DateTime.makeUnsafe("2026-12-15T20:00:00Z");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = {
+        instanceId: providerInstanceId,
+        model: "gpt-5.4",
+      } satisfies ModelSelection;
+
+      // Put a nested git repo in retiredRoot to prove discovery would find it if not skipped.
+      yield* baseFs.makeDirectory(p.join(env.retiredRoot, "nested-repo", ".git"), {
+        recursive: true,
+      });
+
+      const probedPaths: Array<string> = [];
+      const recordIfRemoteRoot = (target: string) => {
+        if (target.startsWith(env.placeholder) || target.startsWith(env.retiredRoot)) {
+          probedPaths.push(target);
+        }
+      };
+      const spyingFs = FileSystem.makeNoop({
+        ...baseFs,
+        exists: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.exists(target);
+        },
+        readDirectory: (target, options) => {
+          recordIfRemoteRoot(target);
+          return baseFs.readDirectory(target, options);
+        },
+        readFileString: (target, encoding) => {
+          recordIfRemoteRoot(target);
+          return baseFs.readFileString(target, encoding);
+        },
+        stat: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.stat(target);
+        },
+        lstat: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.lstat(target);
+        },
+        realPath: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.realPath(target);
+        },
+      });
+      const spyingEnvLayer = env.envLayer.pipe(
+        Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, spyingFs)),
+      );
+      const mockProviderRegistryLayer = Layer.succeed(
+        ProviderInstanceRegistry.ProviderInstanceRegistry,
+        {
+          getInstance: () =>
+            Effect.succeed({
+              snapshot: {
+                getSnapshot: Effect.succeed({
+                  supportedRuntimeModes: undefined,
+                } as ServerProvider),
+              },
+            } as ProviderInstance),
+          listInstances: Effect.succeed([]),
+          listUnavailable: Effect.succeed([]),
+          streamChanges: Stream.empty,
+          subscribeChanges: Effect.never,
+        },
+      );
+      const makeThread = (projectId: ProjectId): OrchestrationV2AppThread => {
+        const threadId = ThreadId.make(`thread:${projectId}`);
+        return {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId,
+          title: "Remote thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: threadId,
+          },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+      };
+
+      // 1. RuntimePolicy.resolve never invokes WorkspaceFolders.forThread for remote projects.
+      let forThreadCalls = 0;
+      const runtimePolicySpyLayer = RuntimePolicy.layerFromProjectStore.pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(mockProviderRegistryLayer),
+        Layer.provide(
+          Layer.mock(WorkspaceFolders.WorkspaceFolders)({
+            forThread: () =>
+              Effect.sync(() => {
+                forThreadCalls += 1;
+                return { folders: [], extraRoots: [] };
+              }),
+          }),
+        ),
+        Layer.provideMerge(spyingEnvLayer),
+      );
+      yield* Effect.gen(function* () {
+        const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+        const placeholderPolicy = yield* runtimePolicy.resolve({
+          thread: makeThread(env.projectId),
+          modelSelection,
+        });
+        expect(placeholderPolicy.cwd).toBe(env.placeholder);
+        expect(placeholderPolicy.workspace).toBeUndefined();
+
+        const retiredPolicy = yield* runtimePolicy.resolve({
+          thread: makeThread(env.retiredProjectId),
+          modelSelection,
+        });
+        expect(retiredPolicy.cwd).toBe(env.retiredRoot);
+        expect(retiredPolicy.workspace).toBeUndefined();
+      }).pipe(Effect.provide(runtimePolicySpyLayer));
+      expect(forThreadCalls).toBe(0);
+      expect(probedPaths).toEqual([]);
+
+      // 2. Real WorkspaceFolders.forThread / submodules / discoverFolders never probe remote roots.
+      const realFoldersLayer = WorkspaceFolders.layer.pipe(
+        Layer.provide(
+          Layer.mock(TaskFolderStore.TaskFolderStore)({
+            findContaining: () => Effect.die("must not probe task folders for remote project"),
+          }),
+        ),
+        Layer.provideMerge(spyingEnvLayer),
+      );
+      yield* Effect.gen(function* () {
+        const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+        for (const pid of [env.projectId, env.retiredProjectId]) {
+          expect(yield* workspaceFolders.forThread({ projectId: pid, worktreePath: null })).toEqual(
+            { folders: [], extraRoots: [] },
+          );
+          expect(
+            yield* workspaceFolders.submodules({
+              projectId: pid,
+              worktreePath: null,
+              folders: [],
+            }),
+          ).toEqual([]);
+        }
+        expect(yield* WorkspaceFolders.discoverFolders(env.placeholder)).toEqual([]);
+      }).pipe(Effect.provide(realFoldersLayer));
+      expect(probedPaths).toEqual([]);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
