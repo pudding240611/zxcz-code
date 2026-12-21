@@ -638,6 +638,7 @@ private struct WorkspaceSessionPane: View {
                     providers: store.providers.filter { $0.enabled && !$0.models.isEmpty },
                     currentProviderInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
                     currentModelLabel: thread.modelSelection?.model ?? thread.modelLabel,
+                    isTurnRunning: thread.activeRunId != nil,
                     quotaAccounts: store.quotaAccounts,
                     allProviderInstanceIds: Set(store.providers.map(\.instanceId)),
                     onRefreshProviders: { store.refreshServerProviders() },

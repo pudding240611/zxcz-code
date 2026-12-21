@@ -6,6 +6,7 @@ struct TwoColumnModelPickerPopover: View {
     let providers: [FfiProviderEntry]
     let currentProviderInstanceId: String?
     let currentModelLabel: String?
+    var isTurnRunning: Bool = false
     var quotaAccounts: [FfiQuotaAccount] = []
     var allProviderInstanceIds: Set<String> = []
     var onRefreshProviders: (() -> Void)? = nil
@@ -40,6 +41,15 @@ struct TwoColumnModelPickerPopover: View {
         let windows = matched.flatMap(\.windows)
         guard !windows.isEmpty else { return nil }
         return windows.map { QuotaWindowFormatter.remainingPercent(from: $0.usedPercent) }.min()
+    }
+
+    private func isProviderLockedMidTurn(_ provider: FfiProviderEntry) -> Bool {
+        guard isTurnRunning,
+              let currentId = currentProviderInstanceId,
+              !currentId.isEmpty else {
+            return false
+        }
+        return provider.instanceId != currentId
     }
 
     private func isCurrentSelection(provider: FfiProviderEntry, model: FfiProviderModel) -> Bool {
@@ -115,20 +125,26 @@ struct TwoColumnModelPickerPopover: View {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(Array(matches.enumerated()), id: \.offset) { _, item in
                                 let isCurrent = isCurrentSelection(provider: item.provider, model: item.model)
+                                let locked = isProviderLockedMidTurn(item.provider)
                                 Button {
+                                    guard !locked else { return }
                                     onSelect(item.provider, item.model)
                                 } label: {
                                     HStack(spacing: 8) {
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(item.model.name)
                                                 .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
-                                                .foregroundStyle(.primary)
+                                                .foregroundStyle(locked ? .tertiary : .primary)
                                             Text(item.provider.displayName)
                                                 .font(.system(size: 10))
                                                 .foregroundStyle(.tertiary)
                                         }
                                         Spacer()
-                                        if isCurrent {
+                                        if locked {
+                                            Image(systemName: "lock.fill")
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(.tertiary)
+                                        } else if isCurrent {
                                             Image(systemName: "checkmark")
                                                 .font(.system(size: 10.5, weight: .semibold))
                                                 .foregroundStyle(theme.accent)
@@ -140,6 +156,8 @@ struct TwoColumnModelPickerPopover: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(locked)
+                                .help(locked ? "Wait for the current turn to finish before switching providers." : "")
                             }
                         }
                         .padding(8)
@@ -152,20 +170,25 @@ struct TwoColumnModelPickerPopover: View {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(providers, id: \.instanceId) { provider in
                                 let selected = activeProvider?.instanceId == provider.instanceId
+                                let locked = isProviderLockedMidTurn(provider)
                                 let minLeft = lowestRemainingPercent(for: provider)
                                 Button {
                                     selectedProviderId = provider.instanceId
                                 } label: {
                                     HStack(spacing: 7) {
                                         Circle()
-                                            .fill(theme.doneGreen)
+                                            .fill(locked ? Color.secondary.opacity(0.45) : theme.doneGreen)
                                             .frame(width: 6, height: 6)
                                         Text(provider.displayName)
                                             .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                            .foregroundStyle(selected ? .primary : .secondary)
+                                            .foregroundStyle(locked ? .tertiary : (selected ? .primary : .secondary))
                                             .lineLimit(1)
                                         Spacer(minLength: 4)
-                                        if let minLeft {
+                                        if locked {
+                                            Image(systemName: "lock.fill")
+                                                .font(.system(size: 9))
+                                                .foregroundStyle(.tertiary)
+                                        } else if let minLeft {
                                             QuotaCircularRing(remainingPercent: minLeft, size: 12, lineWidth: 1.8)
                                         }
                                         Text("\(provider.models.count)")
@@ -189,42 +212,64 @@ struct TwoColumnModelPickerPopover: View {
 
                     // Right column: Models for selected Provider
                     if let provider = activeProvider {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 2) {
-                                ForEach(provider.models, id: \.slug) { model in
-                                    let isCurrent = isCurrentSelection(provider: provider, model: model)
-                                    Button {
-                                        onSelect(provider, model)
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text(model.name)
-                                                    .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                if model.slug != model.name {
-                                                    Text(model.slug)
-                                                        .font(.system(size: 10, design: .monospaced))
-                                                        .foregroundStyle(.tertiary)
+                        let locked = isProviderLockedMidTurn(provider)
+                        VStack(spacing: 0) {
+                            if locked {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "clock.badge.exclamationmark")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.orange)
+                                    Text("Wait for the current turn to finish before switching providers.")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Color.orange.opacity(0.1))
+                                Divider().opacity(0.5)
+                            }
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(provider.models, id: \.slug) { model in
+                                        let isCurrent = isCurrentSelection(provider: provider, model: model)
+                                        Button {
+                                            guard !locked else { return }
+                                            onSelect(provider, model)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(model.name)
+                                                        .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                                                        .foregroundStyle(locked ? .tertiary : .primary)
                                                         .lineLimit(1)
+                                                    if model.slug != model.name {
+                                                        Text(model.slug)
+                                                            .font(.system(size: 10, design: .monospaced))
+                                                            .foregroundStyle(.tertiary)
+                                                            .lineLimit(1)
+                                                    }
+                                                }
+                                                Spacer(minLength: 4)
+                                                if isCurrent {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                        .foregroundStyle(theme.accent)
                                                 }
                                             }
-                                            Spacer(minLength: 4)
-                                            if isCurrent {
-                                                Image(systemName: "checkmark")
-                                                    .font(.system(size: 10.5, weight: .semibold))
-                                                    .foregroundStyle(theme.accent)
-                                            }
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 6)
+                                            .background(isCurrent ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            .contentShape(Rectangle())
                                         }
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 6)
-                                        .background(isCurrent ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                        .contentShape(Rectangle())
+                                        .buttonStyle(.plain)
+                                        .disabled(locked)
                                     }
-                                    .buttonStyle(.plain)
                                 }
+                                .padding(7)
                             }
-                            .padding(7)
+                            .frame(maxWidth: .infinity)
                         }
                         .frame(maxWidth: .infinity)
                     }
