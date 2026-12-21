@@ -21,6 +21,7 @@ pub mod methods {
     pub const SERVER_GET_SETTINGS: &str = "server.getSettings";
     pub const SERVER_UPDATE_SETTINGS: &str = "server.updateSettings";
     pub const SERVER_REFRESH_PROVIDERS: &str = "server.refreshProviders";
+    pub const SERVER_REPORT_CLIENT_ACTIVITY: &str = "server.reportClientActivity";
     pub const SUBSCRIBE_SHELL: &str = "orchestration.subscribeShell";
     pub const SUBSCRIBE_THREAD: &str = "orchestration.subscribeThread";
     pub const DISPATCH_COMMAND: &str = "orchestration.dispatchCommand";

@@ -9,6 +9,7 @@ struct TwoColumnModelPickerPopover: View {
     var quotaAccounts: [FfiQuotaAccount] = []
     var allProviderInstanceIds: Set<String> = []
     var onRefreshProviders: (() -> Void)? = nil
+    var onRefreshUsageLimits: (() -> Void)? = nil
     let onSelect: (FfiProviderEntry, FfiProviderModel) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -236,6 +237,9 @@ struct TwoColumnModelPickerPopover: View {
             // so the outer NSPopover keeps a constant width and never clips.
             Button {
                 showUsagePanel.toggle()
+                if showUsagePanel {
+                    onRefreshUsageLimits?()
+                }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "gauge.with.dots.needle.33percent")

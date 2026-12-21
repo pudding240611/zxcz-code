@@ -72,7 +72,7 @@ private struct QuotaAndHostTabView: View {
                     }
                 }
 
-                GroupBox("CPA & Provider Usage Quotas (\(store.quotaAccounts.count))") {
+                GroupBox {
                     if store.quotaAccounts.isEmpty {
                         Text("No active quota windows reported yet.")
                             .font(.callout)
@@ -89,9 +89,29 @@ private struct QuotaAndHostTabView: View {
                         }
                         .padding(6)
                     }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("CPA & Provider Usage Quotas (\(store.quotaAccounts.count))")
+                        if store.isRefreshingQuotaLimits {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Spacer()
+                        Button {
+                            store.refreshUsageLimits(force: true)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isRefreshingQuotaLimits)
+                        .help("Refresh quotas now")
+                    }
                 }
             }
             .padding(16)
+        }
+        .onAppear {
+            store.refreshUsageLimits(force: false)
         }
     }
 
