@@ -3726,19 +3726,24 @@ export const layerWsRpc = (
           const targetPath = isNetworkPath(input.path)
             ? input.path
             : path.resolve(input.cwd, input.path);
-          if (
-            isNetworkPath(input.cwd) ||
-            isNetworkPath(targetPath) ||
-            (yield* expandSymlinkHops(fileSystem, path, input.cwd)).hitNetworkPath ||
-            (yield* expandSymlinkHops(fileSystem, path, targetPath)).hitNetworkPath ||
-            (yield* findNearestLocalGitMetadata(input.cwd)).kind === "unsafe_network" ||
-            (yield* findNearestLocalGitMetadata(targetPath)).kind === "unsafe_network"
-          ) {
+          if (isNetworkPath(input.cwd) || isNetworkPath(targetPath)) {
             return yield* new GitCommandError({
               operation: "TaskFolders.remove",
               command: "git worktree remove",
               cwd: input.cwd,
               detail: "Refusing to remove a worktree on a network path.",
+            });
+          }
+          if (
+            RemoteBinding.isRemotePlaceholderPath(input.cwd) ||
+            RemoteBinding.isRemotePlaceholderPath(input.path) ||
+            RemoteBinding.isRemotePlaceholderPath(targetPath)
+          ) {
+            return yield* new GitCommandError({
+              operation: "GitWorkflowService.removeWorktree",
+              command: "git worktree remove",
+              cwd: input.cwd,
+              detail: "Local worktree removal is disabled for remote workspaces.",
             });
           }
           const [cwdInspected, targetInspected] = yield* Effect.all([
@@ -3751,6 +3756,19 @@ export const layerWsRpc = (
               command: "git worktree remove",
               cwd: input.cwd,
               detail: "Local worktree removal is disabled for remote workspaces.",
+            });
+          }
+          if (
+            (yield* expandSymlinkHops(fileSystem, path, input.cwd)).hitNetworkPath ||
+            (yield* expandSymlinkHops(fileSystem, path, targetPath)).hitNetworkPath ||
+            (yield* findNearestLocalGitMetadata(input.cwd)).kind === "unsafe_network" ||
+            (yield* findNearestLocalGitMetadata(targetPath)).kind === "unsafe_network"
+          ) {
+            return yield* new GitCommandError({
+              operation: "TaskFolders.remove",
+              command: "git worktree remove",
+              cwd: input.cwd,
+              detail: "Refusing to remove a worktree on a network path.",
             });
           }
           const taskFolder = yield* taskFolders.find(targetPath).pipe(
