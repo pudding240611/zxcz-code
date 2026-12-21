@@ -119,4 +119,26 @@ do {
     check(ReasoningEffortCycler.nextChoiceIndex(currentIndex: 0, count: 1) == nil, "Single option cannot cycle")
 }
 
+// 5. Verify WindowTitleFormatter.
+do {
+    let full = WindowTitleFormatter.format(
+        threadTitle: "Fix Diff Split",
+        projectTitle: "zxcz-code",
+        branch: "feat/diff-split"
+    )
+    check(full.title == "Fix Diff Split", "Thread title used")
+    check(full.subtitle == "zxcz-code › feat/diff-split", "Project and branch subtitle")
+
+    let grid = WindowTitleFormatter.format(
+        threadTitle: "Ignored",
+        projectTitle: "zxcz-code",
+        branch: "main",
+        isGridMonitor: true
+    )
+    check(grid.title == "Grid Monitor" && grid.subtitle == "zxcz Code", "Grid monitor title")
+
+    let empty = WindowTitleFormatter.format(threadTitle: nil, projectTitle: nil, branch: nil)
+    check(empty.title == "zxcz Code" && empty.subtitle == "", "Fallback app title")
+}
+
 print("MenuCommands tests passed.")

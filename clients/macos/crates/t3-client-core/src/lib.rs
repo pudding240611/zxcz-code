@@ -661,6 +661,12 @@ impl From<CheckpointTurnSummary> for FfiCheckpointTurn {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiScrollAnchor {
+    pub anchor_item_id: Option<String>,
+    pub pinned_to_bottom: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiQueuedRunSummary {
     pub run_id: String,
@@ -1053,6 +1059,37 @@ impl T3ClientCore {
     ) -> Result<Option<String>, CoreError> {
         let guard = self.cache.lock().map_err(lock_err)?;
         Ok(guard.load_draft(&environment_id, &thread_id)?.map(|d| d.text))
+    }
+
+    pub fn save_thread_scroll_anchor(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        anchor_item_id: Option<String>,
+        pinned_to_bottom: bool,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.cache.lock().map_err(lock_err)?;
+        guard.save_scroll_anchor(
+            &environment_id,
+            &thread_id,
+            anchor_item_id.as_deref(),
+            pinned_to_bottom,
+        )?;
+        Ok(())
+    }
+
+    pub fn load_thread_scroll_anchor(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Result<Option<FfiScrollAnchor>, CoreError> {
+        let guard = self.cache.lock().map_err(lock_err)?;
+        Ok(guard
+            .load_scroll_anchor(&environment_id, &thread_id)?
+            .map(|a| FfiScrollAnchor {
+                anchor_item_id: a.anchor_item_id,
+                pinned_to_bottom: a.pinned_to_bottom,
+            }))
     }
 
     pub fn inspect_server(

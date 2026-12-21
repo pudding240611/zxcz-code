@@ -24,8 +24,11 @@ struct RemoteWorkbenchView: View {
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
     var commandBridge: WorkbenchCommandBridge? = nil
+    @SceneStorage("zxcz.lastPrimarySurface") private var savedPrimarySurfaceRaw: String = SessionSurface.conversation.rawValue
+    @SceneStorage("zxcz.lastSecondarySurface") private var savedSecondarySurfaceRaw: String = SessionSurface.conversation.rawValue
     @State private var primarySurface: SessionSurface = .conversation
     @State private var secondarySurface: SessionSurface = .conversation
+    @State private var didRestoreSurfaces = false
     @State private var primaryFileID: DiffFileID?
     @State private var secondaryFileID: DiffFileID?
 
@@ -75,14 +78,35 @@ struct RemoteWorkbenchView: View {
                 }
             }
         }
-        .onChange(of: store.selectedThreadId) { _, _ in
-            primarySurface = .conversation
+        .onAppear {
+            if !didRestoreSurfaces {
+                didRestoreSurfaces = true
+                if let restored = SessionSurface(rawValue: savedPrimarySurfaceRaw) {
+                    primarySurface = restored
+                }
+                if let restoredSec = SessionSurface(rawValue: savedSecondarySurfaceRaw) {
+                    secondarySurface = restoredSec
+                }
+            }
+        }
+        .onChange(of: primarySurface) { _, newValue in
+            savedPrimarySurfaceRaw = newValue.rawValue
+        }
+        .onChange(of: secondarySurface) { _, newValue in
+            savedSecondarySurfaceRaw = newValue.rawValue
+        }
+        .onChange(of: store.selectedThreadId) { oldValue, newValue in
+            if oldValue != nil && oldValue != newValue {
+                primarySurface = .conversation
+            }
             primaryFileID = nil
             store.diffError = nil
             compactSession = .primary
         }
-        .onChange(of: store.secondaryThreadId) { _, value in
-            secondarySurface = .conversation
+        .onChange(of: store.secondaryThreadId) { oldValue, value in
+            if oldValue != nil && oldValue != value {
+                secondarySurface = .conversation
+            }
             secondaryFileID = nil
             store.secondaryDiffError = nil
             compactSession = value == nil ? .primary : .secondary
@@ -725,6 +749,14 @@ private struct WorkspaceSessionPane: View {
                     olderHistoryError: isPrimary ? store.olderHistoryError : store.olderSecondaryHistoryError,
                     onLoadOlderHistory: {
                         store.loadOlderHistory(secondary: !isPrimary)
+                    },
+                    initialScrollAnchor: store.loadThreadScrollAnchor(for: threadId),
+                    onScrollAnchorChanged: { anchorItemId, pinnedToBottom in
+                        store.saveThreadScrollAnchor(
+                            for: threadId,
+                            anchorItemId: anchorItemId,
+                            pinnedToBottom: pinnedToBottom
+                        )
                     }
                 )
                 .equatable()

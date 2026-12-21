@@ -723,6 +723,26 @@ extension ClientStore {
         return parsed
     }
 
+    // MARK: - Persisted Per-Thread Scroll Anchor (#282)
+
+    func loadThreadScrollAnchor(for threadId: String?) -> FfiScrollAnchor? {
+        guard let threadId, let env = activeProfile?.environmentId else { return nil }
+        return try? core.loadThreadScrollAnchor(environmentId: env, threadId: threadId)
+    }
+
+    func saveThreadScrollAnchor(for threadId: String?, anchorItemId: String?, pinnedToBottom: Bool) {
+        guard let threadId, let env = activeProfile?.environmentId else { return }
+        let core = self.core
+        Task.detached(priority: .utility) {
+            try? core.saveThreadScrollAnchor(
+                environmentId: env,
+                threadId: threadId,
+                anchorItemId: anchorItemId,
+                pinnedToBottom: pinnedToBottom
+            )
+        }
+    }
+
     func fetchGitRefs(
         cwd: String,
         environmentId: String? = nil,

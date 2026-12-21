@@ -88,6 +88,7 @@ struct WorkbenchFocusedActions {
     var stopActiveRun: (() -> Void)?
     var hasActiveRun: Bool = false
     var hasActionableThread: Bool = false
+    var openThreadInNewWindow: (() -> Void)?
 }
 
 private struct WorkbenchFocusedActionsKey: FocusedValueKey {
@@ -416,6 +417,12 @@ struct ZxczMenuCommands: Commands {
         // MARK: - Window Menu
         CommandGroup(after: .windowArrangement) {
             Divider()
+
+            Button("Open Primary Thread in New Window / Tab") {
+                actions?.openThreadInNewWindow?()
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(actions?.openThreadInNewWindow == nil || store?.selectedThreadId == nil)
 
             Button("Close Second Session") {
                 store?.selectSecondaryThread(nil)
