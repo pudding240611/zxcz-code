@@ -254,8 +254,7 @@ it.effect("exposes live provider instance tokens that change when an instance is
         layerRegistry.pipe(
           Layer.provide(
             Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
-              getInstance: (id) =>
-                id === personalId ? Ref.get(currentInstance) : Effect.succeed(undefined),
+              getInstance: (id) => (id === personalId ? Ref.get(currentInstance) : Effect.undefined),
               listInstances: Ref.get(currentInstance).pipe(
                 Effect.map((instance) => (instance === undefined ? [] : [instance])),
               ),

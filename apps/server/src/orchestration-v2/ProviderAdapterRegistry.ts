@@ -195,8 +195,7 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
         };
       }),
       instanceTokenOf: (adapter) => adapterInstanceTokens.get(adapter),
-      getInstanceToken: (instanceId) =>
-        instances.getInstance(instanceId).pipe(Effect.map((instance) => instance)),
+      getInstanceToken: (instanceId) => instances.getInstance(instanceId),
       subscribeChanges: instances.subscribeChanges,
     });
   }),

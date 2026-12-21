@@ -3760,20 +3760,18 @@ export const layerWithOptions = (
                   },
                 )
                 .pipe(
-                  Effect.flatMap((opened) =>
+                  Effect.tap((opened) =>
                     providerInstanceToken !== undefined && registry.getInstanceToken !== undefined
                       ? registry
                           .getInstanceToken(opened.instanceId)
                           .pipe(
-                            Effect.flatMap((latestToken) =>
-                              latestToken === providerInstanceToken
-                                ? Effect.succeed(opened)
-                                : Effect.fail(
-                                    `Provider instance ${opened.instanceId} was reloaded while opening session.`,
-                                  ),
+                            Effect.filterOrFail(
+                              (latestToken) => latestToken === providerInstanceToken,
+                              () =>
+                                `Provider instance ${opened.instanceId} was reloaded while opening session.`,
                             ),
                           )
-                      : Effect.succeed(opened),
+                      : Effect.void,
                   ),
                   Effect.provideService(Scope.Scope, sessionScope),
                   // Bound scope close after cleanup; a wedged finalizer must not hold the open lock or interrupter.

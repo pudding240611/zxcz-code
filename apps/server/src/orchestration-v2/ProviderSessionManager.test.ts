@@ -851,7 +851,7 @@ function layerTest(input: {
               ),
             instanceTokenOf: (candidate) => adapterTokens.get(candidate),
             getInstanceToken: (instanceId) =>
-              instanceId === adapter.instanceId ? Ref.get(tokenRef) : Effect.succeed(undefined),
+              instanceId === adapter.instanceId ? Ref.get(tokenRef) : Effect.undefined,
             subscribeChanges:
               input.instanceChanges === undefined
                 ? Effect.never
