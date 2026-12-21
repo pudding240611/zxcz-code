@@ -1573,6 +1573,9 @@ export const layer: Layer.Layer<
           : remote
             ? { ...remote, access: "read-only" as const }
             : undefined;
+      if (!lease.release && routes) {
+        yield* Effect.promise(() => routes.loadPersistedState());
+      }
       if (
         !lease.release &&
         routes &&
@@ -1602,6 +1605,46 @@ export const layer: Layer.Layer<
           return;
         }
         routes.retireConfirmedRoute(threadId);
+      }
+      // Shares the enclosing start span while deduplicating thread/project reconciliation checks.
+      const reconcileOrFail = Effect.fnUntraced(function* (
+        reconcile: Effect.Effect<{ readonly confirmed: boolean; readonly detail?: string }>,
+      ) {
+        if (!(yield* isCurrentAttemptInStatus("starting"))) return false;
+        const res = yield* reconcile;
+        if (res.confirmed) return true;
+        const recoveryError = new ProviderTurnStartError({
+          runId: run.id,
+          attemptId: attempt.id,
+          rootNodeId: rootNode.id,
+          cause: new Error(res.detail ?? "Remote workspace still has unsettled remote work."),
+        });
+        if (input.willRetry === true) return yield* recoveryError;
+        yield* settleStartFailure({
+          signal: "provider-turn-recovery-failure",
+          title: "Provider turn recovery failed",
+          error: recoveryError,
+        });
+        return false;
+      });
+      if (
+        !lease.release &&
+        routes &&
+        routes.needsReconcile(threadId) &&
+        !(yield* reconcileOrFail(RemoteBinding.reconcileRemoteThreadEffect(routes, threadId)))
+      ) {
+        return;
+      }
+      if (
+        !lease.release &&
+        routes &&
+        effectiveRemoteBinding?.access === "write" &&
+        routes.hasUnreconciledWriter(effectiveRemoteBinding.remoteProject) &&
+        !(yield* reconcileOrFail(
+          RemoteBinding.reconcileRemoteProjectEffect(routes, effectiveRemoteBinding.remoteProject),
+        ))
+      ) {
+        return;
       }
       // Retirement releases the writer but keeps the owner's confirmation until the next bind.
       const persistedStop = projection.thread.remoteStopStatus;
@@ -1662,11 +1705,20 @@ export const layer: Layer.Layer<
               cwd,
             });
           },
-          catch: RemoteBinding.unavailable,
+          catch: (cause) => ({
+            _tag: "RemoteBindError" as const,
+            detail: cause instanceof Error ? cause.message : "Remote workspace busy",
+          }),
         }).pipe(Effect.result);
         if (acquired._tag === "Failure") {
           prepared.value.close();
-          return yield* failRemote();
+          routes.markRemote(threadId);
+          return yield* settleStartFailure({
+            signal: "remote-unavailable",
+            title: "Remote workspace unavailable",
+            error: new Error(acquired.failure.detail),
+            message: acquired.failure.detail,
+          });
         }
       }
       const resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = remote

@@ -421,6 +421,7 @@ const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.laye
   Layer.provide(
     Layer.mergeAll(
       layerEffectWorkerProvided,
+      layerProviderSessionManagerProvided,
       layerStores,
       layerEventSink,
       IdAllocator.layer,
