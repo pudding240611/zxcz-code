@@ -328,10 +328,12 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
 export const discoverFolders = Effect.fn("WorkspaceFolders.discover")(function* (
   workspaceRoot: string,
 ): Effect.fn.Return<ReadonlyArray<ProjectTrackedFolder>, never, FileSystem.FileSystem | Path.Path> {
+  if (RemoteBinding.isRemotePlaceholderPath(workspaceRoot)) return [];
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const { realPath, ownsHistory } = yield* folderProbes;
   const root = path.resolve(expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory));
+  if (RemoteBinding.isRemotePlaceholderPath(root)) return [];
+  const { realPath, ownsHistory } = yield* folderProbes;
   const ignored = (
     parseT3ProjectFile(
       yield* fileSystem
@@ -555,9 +557,33 @@ const make = Effect.gen(function* () {
     return { folders, extraRoots: [...new Set(outside.flat())] };
   });
 
+  // Untraced: called at the entry of `forThread` and `submodules` within their spans.
+  const isRemoteThread = Effect.fnUntraced(function* (input: {
+    readonly projectId: ProjectId;
+    readonly worktreePath: string | null;
+  }) {
+    if (
+      yield* RemoteBinding.isRemoteThreadOrCwdTarget({
+        thread: input,
+        captured: capturedRemoteServices,
+      })
+    ) {
+      return true;
+    }
+    if (input.worktreePath !== null) {
+      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        input.worktreePath,
+        capturedRemoteServices,
+      );
+      if (inspected.kind !== "native") return true;
+    }
+    return false;
+  });
+
   const forThread: WorkspaceFolders["Service"]["forThread"] = Effect.fn(
     "WorkspaceFolders.forThread",
   )(function* (input) {
+    if (yield* isRemoteThread(input)) return EMPTY_WORKSPACE;
     if (input.worktreePath !== null) {
       const taskFolder = yield* taskFolders
         .findContaining(input.worktreePath)
@@ -594,6 +620,7 @@ const make = Effect.gen(function* () {
   const submodules: WorkspaceFolders["Service"]["submodules"] = Effect.fn(
     "WorkspaceFolders.submodules",
   )(function* (input) {
+    if (yield* isRemoteThread(input)) return [];
     // A worktree can outlive its project record; its submodules are then named by where they are.
     const projectRoot = yield* readProject(input.projectId).pipe(
       Effect.map((project) => path.resolve(project.workspaceRoot)),

@@ -51,6 +51,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import {
   discoverFolders,
   mergeProjectFolders,
@@ -213,6 +214,7 @@ export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const capturedRemoteServices = yield* RemoteBinding.captureOptionalRemoteServices();
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
   const isWorktreeContainer = yield* makeIsWorktreeContainer.pipe(
     Effect.provide(ProcessRunner.layer),
@@ -249,6 +251,14 @@ export const make = Effect.gen(function* () {
   const syncFolders = Effect.fn("ProjectService.syncFolders")(function* (
     row: ProjectStore.ProjectRow,
   ) {
+    if (
+      yield* RemoteBinding.isRemoteThreadOrCwdTarget({
+        thread: { projectId: row.projectId, worktreePath: null },
+        captured: capturedRemoteServices,
+      })
+    ) {
+      return;
+    }
     const now = yield* Clock.currentTimeMillis;
     if ((folderSyncDue.get(row.projectId) ?? 0) > now) return;
     folderSyncDue.set(row.projectId, now + FOLDER_SYNC_INTERVAL_MS);

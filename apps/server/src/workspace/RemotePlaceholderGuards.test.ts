@@ -6,6 +6,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Checkpoint,
   ProjectId,
   ProviderDriverKind,
@@ -13,9 +14,11 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  type ServerProvider,
   SourceControlProviderKind,
   ThreadId,
 } from "@t3tools/contracts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -42,6 +45,9 @@ import * as CheckpointService from "../orchestration-v2/CheckpointService.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -63,6 +69,21 @@ import * as NativeAppIconResolver from "../assets/NativeAppIconResolver.ts";
 import * as WorkspacePreviewRevisions from "../assets/WorkspacePreviewRevisions.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
+import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
@@ -1436,6 +1457,512 @@ effectIt.effect(
         Effect.provide(assetGuardLayer),
         Effect.provideService(HostProcess.HomeDirectory, emptyCfgBase),
       );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "skips local folder discovery in RuntimePolicy.resolve and WorkspaceFolders for remote projects",
+  () =>
+    Effect.gen(function* () {
+      const env = yield* setupRemoteEnv();
+      const baseFs = yield* FileSystem.FileSystem;
+      const p = yield* Path.Path;
+      const now = DateTime.makeUnsafe("2026-12-15T20:00:00Z");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = {
+        instanceId: providerInstanceId,
+        model: "gpt-5.4",
+      } satisfies ModelSelection;
+
+      // Put a nested git repo in retiredRoot to prove discovery would find it if not skipped.
+      yield* baseFs.makeDirectory(p.join(env.retiredRoot, "nested-repo", ".git"), {
+        recursive: true,
+      });
+
+      const probedPaths: Array<string> = [];
+      const recordIfRemoteRoot = (target: string) => {
+        if (target.startsWith(env.placeholder) || target.startsWith(env.retiredRoot)) {
+          probedPaths.push(target);
+        }
+      };
+      const spyingFs = FileSystem.makeNoop({
+        ...baseFs,
+        exists: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.exists(target);
+        },
+        readDirectory: (target, options) => {
+          recordIfRemoteRoot(target);
+          return baseFs.readDirectory(target, options);
+        },
+        readFileString: (target, encoding) => {
+          recordIfRemoteRoot(target);
+          return baseFs.readFileString(target, encoding);
+        },
+        stat: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.stat(target);
+        },
+        lstat: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.lstat(target);
+        },
+        realPath: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.realPath(target);
+        },
+      });
+      const spyingEnvLayer = env.envLayer.pipe(
+        Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, spyingFs)),
+      );
+      const mockProviderRegistryLayer = Layer.succeed(
+        ProviderInstanceRegistry.ProviderInstanceRegistry,
+        {
+          getInstance: () =>
+            Effect.succeed({
+              snapshot: {
+                getSnapshot: Effect.succeed({
+                  supportedRuntimeModes: undefined,
+                } as ServerProvider),
+              },
+            } as ProviderInstance),
+          listInstances: Effect.succeed([]),
+          listUnavailable: Effect.succeed([]),
+          streamChanges: Stream.empty,
+          subscribeChanges: Effect.never,
+        },
+      );
+      const makeThread = (projectId: ProjectId): OrchestrationV2AppThread => {
+        const threadId = ThreadId.make(`thread:${projectId}`);
+        return {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId,
+          title: "Remote thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: threadId,
+          },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+      };
+
+      // 1. RuntimePolicy.resolve never invokes WorkspaceFolders.forThread for remote projects.
+      let forThreadCalls = 0;
+      const runtimePolicySpyLayer = RuntimePolicy.layerFromProjectStore.pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(mockProviderRegistryLayer),
+        Layer.provide(
+          Layer.mock(WorkspaceFolders.WorkspaceFolders)({
+            forThread: () =>
+              Effect.sync(() => {
+                forThreadCalls += 1;
+                return { folders: [], extraRoots: [] };
+              }),
+          }),
+        ),
+        Layer.provideMerge(spyingEnvLayer),
+      );
+      yield* Effect.gen(function* () {
+        const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+        const placeholderPolicy = yield* runtimePolicy.resolve({
+          thread: makeThread(env.projectId),
+          modelSelection,
+        });
+        expect(placeholderPolicy.cwd).toBe(env.placeholder);
+        expect(placeholderPolicy.workspace).toBeUndefined();
+
+        const retiredPolicy = yield* runtimePolicy.resolve({
+          thread: makeThread(env.retiredProjectId),
+          modelSelection,
+        });
+        expect(retiredPolicy.cwd).toBe(env.retiredRoot);
+        expect(retiredPolicy.workspace).toBeUndefined();
+      }).pipe(Effect.provide(runtimePolicySpyLayer));
+      expect(forThreadCalls).toBe(0);
+      expect(probedPaths).toEqual([]);
+
+      // 2. Real WorkspaceFolders.forThread / submodules / discoverFolders never probe remote roots.
+      const realFoldersLayer = WorkspaceFolders.layer.pipe(
+        Layer.provide(
+          Layer.mock(TaskFolderStore.TaskFolderStore)({
+            findContaining: () => Effect.die("must not probe task folders for remote project"),
+          }),
+        ),
+        Layer.provideMerge(spyingEnvLayer),
+      );
+      yield* Effect.gen(function* () {
+        const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+        for (const pid of [env.projectId, env.retiredProjectId]) {
+          expect(yield* workspaceFolders.forThread({ projectId: pid, worktreePath: null })).toEqual(
+            { folders: [], extraRoots: [] },
+          );
+          expect(
+            yield* workspaceFolders.submodules({
+              projectId: pid,
+              worktreePath: null,
+              folders: [],
+            }),
+          ).toEqual([]);
+        }
+        expect(yield* WorkspaceFolders.discoverFolders(env.placeholder)).toEqual([]);
+      }).pipe(Effect.provide(realFoldersLayer));
+      expect(probedPaths).toEqual([]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "rejects remote project worktree planning in TaskFolders.plan and ThreadLaunchService.checkWorktreeBase before touching local files",
+  () =>
+    Effect.gen(function* () {
+      const env = yield* setupRemoteEnv();
+      const baseFs = yield* FileSystem.FileSystem;
+      const p = yield* Path.Path;
+
+      const nativeProjectId = ProjectId.make("proj-native-plan");
+      const nativeRoot = p.join(env.baseDir, "native-local");
+      const symlinkProjectId = ProjectId.make("proj-symlink-remote");
+      const symlinkRoot = p.join(env.baseDir, "symlink-to-remote");
+      yield* baseFs.makeDirectory(p.join(nativeRoot, "app", ".git"), { recursive: true });
+      yield* baseFs.symlink(env.placeholder, symlinkRoot);
+
+      // Seed retiredRoot with both a nested repo and a t3.json layout command to prove neither is read.
+      yield* baseFs.makeDirectory(p.join(env.retiredRoot, "nested-repo", ".git"), {
+        recursive: true,
+      });
+      yield* baseFs.writeFileString(
+        p.join(env.retiredRoot, "t3.json"),
+        JSON.stringify({ worktreeLayout: { create: "echo should-not-run" } }),
+      );
+
+      const probedPaths: Array<string> = [];
+      let bindingReadCount = 0;
+      const recordIfRemoteRoot = (target: string) => {
+        if (target.startsWith(env.placeholder) || target.startsWith(env.retiredRoot)) {
+          probedPaths.push(target);
+        }
+      };
+      const spyingFs = FileSystem.makeNoop({
+        ...baseFs,
+        exists: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.exists(target);
+        },
+        readDirectory: (target, options) => {
+          recordIfRemoteRoot(target);
+          return baseFs.readDirectory(target, options);
+        },
+        readFileString: (target, encoding) => {
+          recordIfRemoteRoot(target);
+          if (p.basename(target) === remoteWorkspaceBindingFile) {
+            bindingReadCount += 1;
+          }
+          return baseFs.readFileString(target, encoding);
+        },
+        readLink: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.readLink(target);
+        },
+        stat: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.stat(target);
+        },
+        lstat: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.lstat(target);
+        },
+        realPath: (target) => {
+          recordIfRemoteRoot(target);
+          return baseFs.realPath(target);
+        },
+      });
+
+      const makeRow = (projectId: ProjectId, title: string, workspaceRoot: string) => ({
+        projectId,
+        title,
+        hasCustomTitle: false,
+        workspaceRoot,
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        faviconPath: null,
+        projectIcon: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: "2026-12-15T00:00:00Z" as never,
+        updatedAt: "2026-12-15T00:00:00Z" as never,
+        deletedAt: null,
+      });
+      const projectRows = [
+        makeRow(env.projectId, "remote", env.placeholder),
+        makeRow(env.retiredProjectId, "retired", env.retiredRoot),
+        makeRow(symlinkProjectId, "symlink-remote", symlinkRoot),
+        makeRow(nativeProjectId, "native", nativeRoot),
+      ];
+      let projectListCalls = 0;
+      const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () =>
+          Effect.sync(() => {
+            projectListCalls += 1;
+            return projectRows;
+          }),
+        get: (id) =>
+          Effect.succeed(Option.fromNullishOr(projectRows.find((r) => r.projectId === id))),
+      });
+      const baseLayer = Layer.mergeAll(
+        ServerConfig.layerTest(env.baseDir, env.baseDir),
+        projectStoreLayer,
+      ).pipe(
+        Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, spyingFs)),
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(NodeCrypto.layer),
+      );
+      const gitMock = Layer.mock(GitWorkflowService.GitWorkflowService)({
+        repositoryRoot: () => Effect.die("must not call local git for remote project"),
+        hasCommit: ({ cwd }) =>
+          cwd.startsWith(nativeRoot)
+            ? Effect.succeed(true)
+            : Effect.die("must not call local git for remote project"),
+        listLocalBranchNames: () => Effect.die("must not call local git for remote project"),
+      });
+      const taskFoldersLayer = TaskFolders.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest(),
+            ManagedPolicy.layerTest(),
+            gitMock,
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(TaskFolderStore.TaskFolderStore)({}),
+            Layer.mock(VcsProcess.VcsProcess)({}),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+            Layer.mock(LayoutCommandApprovals.LayoutCommandApprovals)({}),
+          ),
+        ),
+        Layer.provideMerge(baseLayer),
+      );
+      const launchLayer = ThreadLaunchService.layer.pipe(
+        Layer.provide(taskFoldersLayer),
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest(),
+            gitMock,
+            IdAllocator.layer,
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (id) =>
+                Effect.succeed(
+                  Option.fromNullishOr(
+                    projectRows
+                      .filter((r) => r.projectId === id)
+                      .map((r) => ({
+                        id: r.projectId,
+                        title: r.title,
+                        workspaceRoot: r.workspaceRoot,
+                      }))[0],
+                  ) as never,
+                ),
+            }),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              isScratchProject: () => Effect.succeed(false),
+              namedProjectsRoot: env.baseDir,
+            }),
+            Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
+              getByCommandId: () => Effect.succeedNone,
+            }),
+            Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
+            Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+            Layer.mock(TerminalManager.TerminalManager)({}),
+            Layer.mock(CheckpointStore.CheckpointStore)({}),
+            Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+            Layer.mock(TextGeneration.TextGeneration)({}),
+            Layer.mock(ThreadManagement.ThreadManagementService)({}),
+            Layer.mock(EventSink.EventSinkV2)({}),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+          ),
+        ),
+        Layer.provideMerge(taskFoldersLayer),
+      );
+
+      yield* Effect.gen(function* () {
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const launches = yield* ThreadLaunchService.ThreadLaunchService;
+
+        for (const remoteId of [env.projectId, env.retiredProjectId]) {
+          const planErr = yield* Effect.flip(taskFolders.plan({ projectId: remoteId }));
+          expect(planErr._tag).toBe("TaskFolderError");
+          expect(planErr.operation).toBe("plan");
+          expect(planErr.message).toMatch(/remote workspace/i);
+
+          const checkErr = yield* Effect.flip(
+            launches.checkWorktreeBase({
+              projectId: remoteId,
+              workspaceStrategy: { type: "worktree", baseRef: "HEAD" },
+            }),
+          );
+          expect(checkErr._tag).toBe("TaskFolderError");
+          expect(checkErr.message).toMatch(/remote workspace/i);
+        }
+        expect(probedPaths).toEqual([]);
+
+        const symlinkErr = yield* Effect.flip(taskFolders.plan({ projectId: symlinkProjectId }));
+        expect(symlinkErr._tag).toBe("TaskFolderError");
+        expect(symlinkErr.operation).toBe("plan");
+        expect(symlinkErr.message).toMatch(/remote workspace/i);
+        expect(projectListCalls).toBe(0);
+
+        // Native/local projects remain unaffected and never list all projects or probe unrelated bound roots.
+        probedPaths.length = 0;
+        projectListCalls = 0;
+        bindingReadCount = 0;
+        const nativePlan = yield* taskFolders.plan({ projectId: nativeProjectId });
+        expect(nativePlan).not.toBeNull();
+        expect(nativePlan!.repositories.map((repo) => repo.name)).toEqual(["app"]);
+        expect(projectListCalls).toBe(0);
+        expect(probedPaths).toEqual([]);
+        expect(bindingReadCount).toBe(1);
+      }).pipe(Effect.provide(launchLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "plans native projects in TaskFolders.plan without listing projects or probing unrelated bound roots, including when remote-workspace.json is absent",
+  () =>
+    Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem;
+      const p = yield* Path.Path;
+      const baseDir = yield* baseFs.realPath(
+        yield* baseFs.makeTempDirectoryScoped({
+          prefix: "zxcz-native-plan-no-remote-scan-",
+          directory: NodeOS.tmpdir(),
+        }),
+      );
+      const stateDir = p.join(baseDir, "userdata");
+      const nativeProjectId = ProjectId.make("proj-native-only");
+      const nativeRoot = p.join(baseDir, "native-repo");
+      const unrelatedRetiredId = ProjectId.make("proj-unrelated-retired");
+      const unrelatedRetiredRoot = p.join(baseDir, "unresponsive-mount-retired");
+      yield* baseFs.makeDirectory(stateDir, { recursive: true });
+      yield* baseFs.makeDirectory(p.join(nativeRoot, "service", ".git"), { recursive: true });
+
+      const guardFs = FileSystem.makeNoop({
+        ...baseFs,
+        exists: (target) =>
+          target.startsWith(unrelatedRetiredRoot)
+            ? Effect.die(`must not probe unrelated retired root: ${target}`)
+            : baseFs.exists(target),
+        readLink: (target) =>
+          target.startsWith(unrelatedRetiredRoot)
+            ? Effect.die(`must not readLink unrelated retired root: ${target}`)
+            : baseFs.readLink(target),
+        realPath: (target) =>
+          target.startsWith(unrelatedRetiredRoot)
+            ? Effect.die(`must not realPath unrelated retired root: ${target}`)
+            : baseFs.realPath(target),
+        stat: (target) =>
+          target.startsWith(unrelatedRetiredRoot)
+            ? Effect.die(`must not stat unrelated retired root: ${target}`)
+            : baseFs.stat(target),
+      });
+
+      const nativeRow = {
+        projectId: nativeProjectId,
+        title: "native",
+        hasCustomTitle: false,
+        workspaceRoot: nativeRoot,
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        faviconPath: null,
+        projectIcon: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: "2026-12-15T00:00:00Z" as never,
+        updatedAt: "2026-12-15T00:00:00Z" as never,
+        deletedAt: null,
+      };
+      const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.die("TaskFolders.plan must not list all projects"),
+        get: (id) =>
+          Effect.succeed(id === nativeProjectId ? Option.some(nativeRow) : Option.none()),
+      });
+      const taskFoldersLayer = TaskFolders.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest(),
+            ManagedPolicy.layerTest(),
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              hasCommit: () => Effect.succeed(true),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(TaskFolderStore.TaskFolderStore)({}),
+            Layer.mock(VcsProcess.VcsProcess)({}),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+            Layer.mock(LayoutCommandApprovals.LayoutCommandApprovals)({}),
+          ),
+        ),
+        Layer.provideMerge(
+          Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), projectStoreLayer).pipe(
+            Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, guardFs)),
+            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(NodeCrypto.layer),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const taskFolders = yield* TaskFolders.TaskFolders;
+
+        // 1. Native planning succeeds cleanly when remote-workspace.json is absent.
+        const absentPlan = yield* taskFolders.plan({ projectId: nativeProjectId });
+        expect(absentPlan).not.toBeNull();
+        expect(absentPlan!.repositories.map((repo) => repo.name)).toEqual(["service"]);
+
+        // 2. Native planning succeeds without listing projects or probing unrelated bound/retired roots.
+        yield* baseFs.writeFileString(
+          p.join(stateDir, remoteWorkspaceBindingFile),
+          JSON.stringify({
+            projects: {
+              [unrelatedRetiredId]: "agent:cloudnium-seattle:seattle-dev",
+            },
+          }),
+        );
+        const withUnrelatedBindingPlan = yield* taskFolders.plan({ projectId: nativeProjectId });
+        expect(withUnrelatedBindingPlan).not.toBeNull();
+        expect(withUnrelatedBindingPlan!.repositories.map((repo) => repo.name)).toEqual([
+          "service",
+        ]);
+
+        // 3. Corrupt/malformed remote-workspace.json fails closed with TaskFolderError.
+        yield* baseFs.writeFileString(
+          p.join(stateDir, remoteWorkspaceBindingFile),
+          "{not-valid-json",
+        );
+        const corruptErr = yield* Effect.flip(taskFolders.plan({ projectId: nativeProjectId }));
+        expect(corruptErr._tag).toBe("TaskFolderError");
+        expect(corruptErr.operation).toBe("plan");
+        expect(corruptErr.message).toMatch(/remote workspace configuration/i);
+      }).pipe(Effect.provide(taskFoldersLayer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
