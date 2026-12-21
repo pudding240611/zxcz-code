@@ -5576,10 +5576,24 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
         for (const p of [`${targetDir}/lib.a`, targetDir, `${scratchDir}/target`, scratchDir]) {
           yield* fs.utimes(p, mtime, mtime);
         }
-        return { convBrain, scratchDir, dbPath: `${convRoot}/${nativeId}.db`, annPath: `${annRoot}/${nativeId}.pbtxt` };
+        return {
+          convBrain,
+          scratchDir,
+          dbPath: `${convRoot}/${nativeId}.db`,
+          annPath: `${annRoot}/${nativeId}.pbtxt`,
+        };
       });
 
-      return { ...fixture, sql, acpRoot, brainRoot, convRoot, annRoot, addAntigravityThread, seedConversationFiles };
+      return {
+        ...fixture,
+        sql,
+        acpRoot,
+        brainRoot,
+        convRoot,
+        annRoot,
+        addAntigravityThread,
+        seedConversationFiles,
+      };
     });
 
     it.live(
@@ -5667,28 +5681,30 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
         ),
     );
 
-    it.live("skips symlinked Antigravity scratch directories so cleanup cannot escape managed storage", () =>
-      runCleanupTest(
-        Effect.gen(function* () {
-          const { service, fs, brainRoot } = yield* setupAntigravityCleanup();
-          const outside = yield* fs.realPath(
-            yield* fs.makeTempDirectoryScoped({ prefix: "outside-scratch-" }),
-          );
-          yield* fs.writeFileString(`${outside}/important.txt`, "keep");
-          const nowMs = yield* Clock.currentTimeMillis;
-          const oldDate = DateTime.toDateUtc(DateTime.makeUnsafe(nowMs - 24 * 3600 * 1000));
-          yield* fs.utimes(`${outside}/important.txt`, oldDate, oldDate);
-          yield* fs.utimes(outside, oldDate, oldDate);
+    it.live(
+      "skips symlinked Antigravity scratch directories so cleanup cannot escape managed storage",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            const { service, fs, brainRoot } = yield* setupAntigravityCleanup();
+            const outside = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({ prefix: "outside-scratch-" }),
+            );
+            yield* fs.writeFileString(`${outside}/important.txt`, "keep");
+            const nowMs = yield* Clock.currentTimeMillis;
+            const oldDate = DateTime.toDateUtc(DateTime.makeUnsafe(nowMs - 24 * 3600 * 1000));
+            yield* fs.utimes(`${outside}/important.txt`, oldDate, oldDate);
+            yield* fs.utimes(outside, oldDate, oldDate);
 
-          const convBrain = `${brainRoot}/66666666-6666-4666-8666-666666666666`;
-          yield* fs.makeDirectory(convBrain, { recursive: true });
-          yield* fs.symlink(outside, `${convBrain}/scratch`);
+            const convBrain = `${brainRoot}/66666666-6666-4666-8666-666666666666`;
+            yield* fs.makeDirectory(convBrain, { recursive: true });
+            yield* fs.symlink(outside, `${convBrain}/scratch`);
 
-          yield* service.runNow;
+            yield* service.runNow;
 
-          expect(yield* fs.exists(`${outside}/important.txt`)).toBe(true);
-        }).pipe(Effect.provide(Sqlite.layerMemory)),
-      ),
+            expect(yield* fs.exists(`${outside}/important.txt`)).toBe(true);
+          }).pipe(Effect.provide(Sqlite.layerMemory)),
+        ),
     );
   });
 });
