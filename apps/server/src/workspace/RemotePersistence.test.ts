@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Inject read failures even when running as root.
+import * as NodeFSP from "node:fs/promises";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
@@ -17,6 +20,11 @@ import {
   type PersistedUnsettledRemoteWorkspace,
 } from "./RemotePersistence.ts";
 import { connectWorkspace, type ConnectWorkspaceOptions } from "./RemotePolicy.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFSP>();
+  return { ...actual, readFile: vi.fn(actual.readFile) };
+});
 
 const PROJECT_A = ProjectId.make("proj-remote-persist-a");
 const PROJECT_B = ProjectId.make("proj-remote-persist-b");
@@ -228,6 +236,46 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
         expect(yield* runP(base.load)).toEqual([]);
         expect(routes.hasConfirmedStop(THREAD_A)).toBe(true);
         expect(listeners.size).toBe(0);
+      }),
+  );
+
+  it.effect.each([
+    { action: "load", next: [{ ...unsettled, threadId: THREAD_B, binding: BINDING_B }] },
+    { action: "replace", next: [{ ...unsettled, unconfirmedStop: true }] },
+    { action: "remove", next: [] },
+  ] as const)(
+    "preserves state and retries a transient read failure during $action",
+    ({ action, next }) =>
+      Effect.gen(function* () {
+        const base = makeFileBackedRemoteRoutesPersistence(yield* setupFixture());
+        const failed = makeGate();
+        const onError = vi.fn(() => failed.resolve());
+        const writer = createRemoteRoutesPersistenceWriter(base, onError);
+        if (action === "load") {
+          yield* runP(() => base.save([unsettled]));
+        } else {
+          writer.enqueue([unsettled]);
+          yield* runP(writer.flush);
+        }
+
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+          vi.mocked(NodeFSP.readFile).mockRejectedValueOnce(
+            Object.assign(new Error(), { code: "EACCES" }),
+          );
+          writer.enqueue(next, action === "remove" ? THREAD_A : undefined);
+          yield* runP(() => failed.promise);
+          expect(onError).toHaveBeenCalledWith(
+            action === "load" ? "load" : "save",
+            expect.objectContaining({ reason: "read_failed" }),
+          );
+          expect(yield* runP(base.load)).toEqual([unsettled]);
+          yield* runP(writer.flush);
+          expect(yield* runP(base.load)).toEqual(action === "load" ? [unsettled, ...next] : next);
+        } finally {
+          writer.close();
+          vi.useRealTimers();
+        }
       }),
   );
 

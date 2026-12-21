@@ -185,7 +185,7 @@ export function createRemoteRoutesPersistenceWriter(
           retryMs = 100;
         } catch (error) {
           onError(prior ? "save" : "load", error);
-          if (closed || isCorruptError(error)) return close();
+          if (closed || (isCorruptError(error) && error.reason !== "read_failed")) return close();
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, retryMs);
             wakeRetry = () => {
