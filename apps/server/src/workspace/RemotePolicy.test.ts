@@ -1,5 +1,9 @@
+import { it as effectIt } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
-import { expect, it } from "vite-plus/test";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as TestClock from "effect/testing/TestClock";
+import { expect, it, vi } from "vite-plus/test";
 import {
   normalizedBinding,
   selectBinding,
@@ -1157,3 +1161,162 @@ it("fails closed and redacts irreversibly on outer error envelopes", async () =>
     readProxy.close();
   }
 });
+
+effectIt.effect(
+  "drops queued and pre-send expired remote writes without sending or leaking the writer slot",
+  () =>
+    Effect.gen(function* () {
+      let virtualNow = yield* Clock.currentTimeMillis;
+      using _now = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+      const advance = (ms: number) =>
+        Effect.gen(function* () {
+          yield* TestClock.adjust(`${ms} millis`);
+          virtualNow = yield* Clock.currentTimeMillis;
+        });
+
+      const sentEditTags: Array<string> = [];
+      let editGate:
+        | {
+            readonly started: PromiseWithResolvers<void>;
+            readonly release: PromiseWithResolvers<void>;
+          }
+        | undefined;
+
+      const proxy = yield* Effect.promise(() =>
+        connectWorkspace(
+          binding,
+          "test-token",
+          async (_input, init) => {
+            const req = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: number;
+              method: string;
+              params?: { name?: string; arguments?: { tag?: string } };
+            };
+            if (req.method === "initialize") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { capabilities: {} },
+              });
+            }
+            if (req.method === "notifications/initialized") {
+              return new Response(null, { status: 202 });
+            }
+            if (req.method === "tools/list") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  tools: [
+                    {
+                      name: "list_project_files",
+                      inputSchema: {
+                        type: "object",
+                        properties: { project: { type: "string" } },
+                        required: ["project"],
+                      },
+                    },
+                    {
+                      name: "edit_project_files",
+                      inputSchema: {
+                        type: "object",
+                        properties: {
+                          project: { type: "string" },
+                          tag: { type: "string" },
+                        },
+                        required: ["project"],
+                      },
+                    },
+                  ],
+                },
+              });
+            }
+            if (req.params?.name === "edit_project_files") {
+              const tag = String(req.params.arguments?.tag ?? "");
+              sentEditTags.push(tag);
+              if (tag === "first" && editGate) {
+                editGate.started.resolve();
+                await editGate.release.promise;
+              }
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { content: [{ type: "text", text: `ok:${tag}` }] },
+              });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { content: [{ type: "text", text: "ok" }] },
+            });
+          },
+          { toolTimeoutMs: 60_000 },
+        ),
+      );
+
+      try {
+        // Case 1: second edit queued at t=0 expires at t=60001ms while first edit is in flight;
+        // third edit queued at t=30000ms still has budget and must proceed after first completes.
+        editGate = {
+          started: Promise.withResolvers<void>(),
+          release: Promise.withResolvers<void>(),
+        };
+        const firstEdit = proxy.handle({
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: { tag: "first" } },
+        });
+        yield* Effect.promise(() => editGate!.started.promise);
+
+        const expiredQueuedEdit = proxy.handle({
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: { tag: "expired-queued" } },
+        });
+
+        yield* advance(30_000);
+        const stillValidQueuedEdit = proxy.handle({
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: { tag: "valid-queued" } },
+        });
+
+        yield* advance(30_001);
+        editGate.release.resolve();
+
+        yield* Effect.promise(() => expect(firstEdit).resolves.toBeDefined());
+        yield* Effect.promise(() => expect(expiredQueuedEdit).rejects.toThrow(/timed out/i));
+        yield* Effect.promise(() => expect(stillValidQueuedEdit).resolves.toBeDefined());
+        expect(sentEditTags).toEqual(["first", "valid-queued"]);
+        expect(proxy.hasPendingStopWork()).toBe(false);
+
+        // Case 2: deadline elapses right after taking the write slot and before sending;
+        // request fails with timeout without sending or leaking the slot.
+        let expireOnNextAllocation = true;
+        const unsubscribe = proxy.onStateChange(() => {
+          if (expireOnNextAllocation) {
+            expireOnNextAllocation = false;
+            virtualNow += 60_001;
+          }
+        });
+        const preSendExpired = proxy.handle({
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: { tag: "expired-pre-send" } },
+        });
+        unsubscribe();
+        yield* Effect.promise(() => expect(preSendExpired).rejects.toThrow(/timed out/i));
+        expect(sentEditTags).toEqual(["first", "valid-queued"]);
+        expect(proxy.hasPendingStopWork()).toBe(false);
+
+        // Writer slot remains usable after both expired requests.
+        yield* Effect.promise(() =>
+          expect(
+            proxy.handle({
+              method: "tools/call",
+              params: { name: "edit_project_files", arguments: { tag: "after-expiry" } },
+            }),
+          ).resolves.toBeDefined(),
+        );
+        expect(sentEditTags).toEqual(["first", "valid-queued", "after-expiry"]);
+      } finally {
+        proxy.close();
+      }
+    }),
+);

@@ -34,9 +34,10 @@ interface RemoteJobTracker {
     kind: "mutation" | "execute",
     timeoutMs: number,
     signal?: AbortSignal,
+    deadlineMs?: number,
   ) => Promise<
     | { readonly ok: true; readonly seq: number; readonly epoch: number }
-    | { readonly ok: false; readonly reason: "uncertain_mutation" | "fenced_or_timeout" }
+    | { readonly ok: false; readonly reason: "uncertain_mutation" | "fenced" | "timeout" }
   >;
   readonly endExecute: (tokenSeq: number, transportFailed: boolean) => void;
   readonly endMutation: (tokenSeq: number, transportFailed: boolean) => void;
@@ -4429,7 +4430,10 @@ export function createRemoteJobTracker(input: {
   };
 
   return {
-    acquireWriteSlot: (kind, timeoutMs, signal) => {
+    acquireWriteSlot: (kind, timeoutMs, signal, deadlineMs) => {
+      const waitDeadline =
+        deadlineMs !== undefined ? deadlineMs : performance.now() + Math.floor(timeoutMs);
+      const remainingWaitMs = () => Math.floor(waitDeadline - performance.now());
       if (
         !writeSlotBusy &&
         writeSlotWaiters === 0 &&
@@ -4437,20 +4441,22 @@ export function createRemoteJobTracker(input: {
         !uncertainMutation
       ) {
         if (fenced || signal?.aborted) {
-          return Promise.resolve({ ok: false as const, reason: "fenced_or_timeout" as const });
+          return Promise.resolve({ ok: false as const, reason: "fenced" as const });
+        }
+        if (!(remainingWaitMs() > 0)) {
+          return Promise.resolve({ ok: false as const, reason: "timeout" as const });
         }
         invalidateInFlightReconcile();
         return Promise.resolve(allocateWriteSlot(kind));
       }
-      const waitDeadline = performance.now() + Math.max(1, Math.floor(timeoutMs));
       return withWriteSlotLock(async () => {
         while (hasUnsettledMutations()) {
           if (fenced || signal?.aborted) {
-            return { ok: false as const, reason: "fenced_or_timeout" as const };
+            return { ok: false as const, reason: "fenced" as const };
           }
-          const remaining = Math.floor(waitDeadline - performance.now());
-          if (remaining <= 0) {
-            return { ok: false as const, reason: "fenced_or_timeout" as const };
+          const remaining = remainingWaitMs();
+          if (!(remaining > 0)) {
+            return { ok: false as const, reason: "timeout" as const };
           }
           const timerSignal = AbortSignal.timeout(remaining);
           let onTimerAbort: (() => void) | undefined;
@@ -4477,10 +4483,13 @@ export function createRemoteJobTracker(input: {
           }
         }
         if (fenced || signal?.aborted || hasUnsettledMutations()) {
-          return { ok: false as const, reason: "fenced_or_timeout" as const };
+          return { ok: false as const, reason: "fenced" as const };
+        }
+        if (!(remainingWaitMs() > 0)) {
+          return { ok: false as const, reason: "timeout" as const };
         }
         if (uncertainMutation) {
-          const remaining = Math.floor(waitDeadline - performance.now());
+          const remaining = remainingWaitMs();
           if (remaining > 0 && performance.now() >= uncertainMutationDeadlineMs) {
             await probeAndRecoverUncertainMutation(Math.min(3_000, remaining));
           }
@@ -4488,7 +4497,10 @@ export function createRemoteJobTracker(input: {
             return { ok: false as const, reason: "uncertain_mutation" as const };
           }
           if (fenced || signal?.aborted || hasUnsettledMutations()) {
-            return { ok: false as const, reason: "fenced_or_timeout" as const };
+            return { ok: false as const, reason: "fenced" as const };
+          }
+          if (!(remainingWaitMs() > 0)) {
+            return { ok: false as const, reason: "timeout" as const };
           }
         }
         invalidateInFlightReconcile();
