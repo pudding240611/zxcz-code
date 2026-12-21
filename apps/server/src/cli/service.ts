@@ -92,11 +92,27 @@ export const upsertServiceEnv = (
 export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = (yield* Path.Path).join(baseDir, SERVICE_ENV_FILE);
-  const contents = (yield* fs.exists(path)) ? yield* fs.readFileString(path) : "";
+  const exists = yield* fs.exists(path);
+  const contents = exists ? yield* fs.readFileString(path) : "";
   const entries = Object.entries(NodeUtil.parseEnv(contents)).flatMap(([key, value]) =>
     value === undefined ? [] : [[key, value] as const],
   );
-  return { path, contents, entries: Object.fromEntries(entries) };
+  return { path, exists, contents, entries: Object.fromEntries(entries) };
+});
+
+export const restoreServiceEnv = Effect.fn("cli.service.restore_env")(function* (snapshot: {
+  readonly path: string;
+  readonly exists: boolean;
+  readonly contents: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  if (!snapshot.exists) {
+    yield* fs.remove(snapshot.path, { force: true });
+    return;
+  }
+  const path = yield* Path.Path;
+  yield* fs.makeDirectory(path.dirname(snapshot.path), { recursive: true });
+  yield* fs.writeFileString(snapshot.path, snapshot.contents);
 });
 
 export const writeServiceEnv = Effect.fn("cli.service.write_env")(function* (

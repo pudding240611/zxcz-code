@@ -355,9 +355,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     !routes.connect && (current.connect || before.connectRevoked)
       ? (yield* disconnectCloud({ clearAuthorization: false })).status === "failed"
       : false;
-  const previousEntries = (yield* CliService.readServiceEnv(baseDir)).entries;
-  const previousZxczLan = previousEntries.ZXCZ_LAN;
-  const previousLegacyLan = previousEntries.T3CODE_LAN;
+  const previousServiceEnv = yield* CliService.readServiceEnv(baseDir);
   // Also with no service manager: the file records the choice that `zxcz status` shows.
   yield* CliService.writeServiceEnv(baseDir, {
     ZXCZ_LAN: String(routes.lan),
@@ -368,10 +366,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   // A new T3 Connect link is undone too, with any tunnel the failed start saved, so a
   // rerun sees it as a change and restarts. The sign-in stays.
   const restoreServiceEnv = before.service.installed
-    ? CliService.writeServiceEnv(baseDir, {
-        ZXCZ_LAN: previousZxczLan,
-        T3CODE_LAN: previousLegacyLan,
-      }).pipe(
+    ? CliService.restoreServiceEnv(previousServiceEnv).pipe(
         Effect.andThen(
           !routes.connect || current.connect
             ? Effect.void

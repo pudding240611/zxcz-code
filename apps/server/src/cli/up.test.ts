@@ -267,6 +267,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       envAfter: "T3CODE_LAN=false\n",
     },
     {
+      label: "a failed restart restores quoted multiline legacy LAN entries byte-for-byte",
+      installed: true,
+      restartFails: true,
+      env: '# user comment\nZXCZ_LAN=false\nexport T3CODE_LAN="legacy\nCUSTOM=embedded"\nOTHER=1\n',
+      args: ["--lan"],
+      installs: 0,
+      restarts: 2,
+      envAfter:
+        '# user comment\nZXCZ_LAN=false\nexport T3CODE_LAN="legacy\nCUSTOM=embedded"\nOTHER=1\n',
+    },
+    {
       label: "declining an update changes nothing",
       installed: true,
       status: { current: false },
