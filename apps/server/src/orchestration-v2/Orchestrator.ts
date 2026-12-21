@@ -1846,6 +1846,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ThreadId,
     { readonly stopCommittedAt: DateTime.Utc; readonly stopModeLimit: DispatchModes | undefined }
   >();
+  const mergeStopCutoff = (
+    existing:
+      | {
+          readonly stopCommittedAt: DateTime.Utc;
+          readonly stopModeLimit: DispatchModes | undefined;
+        }
+      | undefined,
+    incoming: {
+      readonly stopCommittedAt: DateTime.Utc;
+      readonly stopModeLimit: DispatchModes | undefined;
+    },
+  ) => {
+    if (
+      existing === undefined ||
+      DateTime.isGreaterThan(incoming.stopCommittedAt, existing.stopCommittedAt)
+    ) {
+      return incoming;
+    }
+    if (DateTime.isLessThan(incoming.stopCommittedAt, existing.stopCommittedAt)) {
+      return existing;
+    }
+    return {
+      stopCommittedAt: existing.stopCommittedAt,
+      stopModeLimit: narrowDispatchModes(existing.stopModeLimit, incoming.stopModeLimit),
+    };
+  };
 
   /** The driver when this provider runs `/goal` natively, else undefined. */
   const goalDriverFor = Effect.fn("Orchestrator.goalDriverFor")(function* (
@@ -4291,9 +4317,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       deliveryRun?.status === "queued" &&
       (closeCohort || (prunedDelivery && remainingDeliveryTaskIds.length === 0));
     const clearDelivery = closeCohort || (prunedDelivery && remainingDeliveryTaskIds.length === 0);
+    const stopRecord =
+      input.disposition === "stopped" && cohort?.disposition !== "disposed"
+        ? mergeStopCutoff(
+            cohort?.stopCommittedAt === undefined
+              ? undefined
+              : {
+                  stopCommittedAt: DateTime.makeUnsafe(cohort.stopCommittedAt),
+                  stopModeLimit: cohort.stopModeLimit,
+                },
+            {
+              stopCommittedAt: stopScope?.stopCommittedAt ?? input.now,
+              stopModeLimit: narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling),
+            },
+          )
+        : undefined;
+    const stopMetadata =
+      stopRecord === undefined
+        ? {}
+        : {
+            stopCommittedAt: DateTime.formatIso(stopRecord.stopCommittedAt),
+            ...(stopRecord.stopModeLimit === undefined
+              ? {}
+              : { stopModeLimit: stopRecord.stopModeLimit }),
+          };
     const nextCohort = closeCohort
       ? ({
           disposition: cohort?.disposition === "disposed" ? "disposed" : input.disposition,
+          ...stopMetadata,
           nextGeneration: cohort?.nextGeneration ?? 1,
           delivery: null,
         } as const)
@@ -4302,17 +4353,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : clearDelivery
           ? ({
               ...cohort,
+              ...stopMetadata,
               delivery: null,
             } as const)
           : prunedDelivery
             ? ({
                 ...cohort,
+                ...stopMetadata,
                 delivery: {
                   ...delivery,
                   taskIds: remainingDeliveryTaskIds,
                 },
               } as const)
-            : cohort;
+            : stopRecord === undefined
+              ? cohort
+              : ({
+                  ...cohort,
+                  ...stopMetadata,
+                } as const);
     if (nextCohort !== undefined) {
       yield* emitEvent({
         type: "run.updated",
@@ -11348,12 +11406,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         stopModeLimit: DispatchModes | undefined,
       ) => {
         if (DateTime.isGreaterThan(taskStartedAt, stopCommittedAt)) return;
-        if (
-          supersededStop === undefined ||
-          DateTime.isGreaterThan(stopCommittedAt, supersededStop.stopCommittedAt)
-        ) {
-          supersededStop = { stopCommittedAt, stopModeLimit };
-        }
+        supersededStop = mergeStopCutoff(supersededStop, { stopCommittedAt, stopModeLimit });
       };
       const recentStop = lastStopByThread.get(command.parentThreadId);
       if (recentStop !== undefined) {
@@ -11369,8 +11422,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
       for (const run of parentProjection.runs) {
-        if (run.delegatedCompletion?.disposition === "stopped" && run.completedAt !== null) {
-          considerStop(run.completedAt, undefined);
+        if (run.delegatedCompletion?.stopCommittedAt !== undefined) {
+          considerStop(
+            DateTime.makeUnsafe(run.delegatedCompletion.stopCommittedAt),
+            run.delegatedCompletion.stopModeLimit,
+          );
         }
       }
     }
@@ -14642,18 +14698,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const effectiveStopAt = stopCommittedAt ?? input.now;
     const stopLimit = narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling);
     const previousStop = lastStopByThread.get(thread.id);
-    if (
-      previousStop === undefined ||
-      DateTime.isGreaterThan(effectiveStopAt, previousStop.stopCommittedAt)
-    ) {
+    const nextStop = mergeStopCutoff(previousStop, {
+      stopCommittedAt: effectiveStopAt,
+      stopModeLimit: stopLimit,
+    });
+    if (previousStop === undefined || nextStop !== previousStop) {
       if (lastStopByThread.size >= 4_096 && !lastStopByThread.has(thread.id)) {
         const oldest = lastStopByThread.keys().next().value;
         if (oldest !== undefined) lastStopByThread.delete(oldest);
       }
-      lastStopByThread.set(thread.id, {
-        stopCommittedAt: effectiveStopAt,
-        stopModeLimit: stopLimit,
-      });
+      lastStopByThread.set(thread.id, nextStop);
     }
     const isAfterStopIso = (timestamp: string | null | undefined) =>
       stopCommittedAt !== undefined &&
